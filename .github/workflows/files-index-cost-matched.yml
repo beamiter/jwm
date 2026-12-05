@@ -1,7 +1,7 @@
-name: Files isolated warm index-cost decomposition
+name: Files isolate multi-row index-insert cost
 on:
   push:
-    branches: [ci/files-index-cost-20261205]
+    branches: [ci/files-index-multirow-ab-dec5]
 permissions:
   contents: read
 
@@ -45,7 +45,7 @@ jobs:
           print(xs[0])
           PY
           sha256sum "$(cat "$dir/binary.txt")" > "$dir/binary.sha256"
-      - name: Measure both corpus sizes in warm no-reusable-index processes
+      - name: Alternate row and multi-row index builds on each warm corpus
         timeout-minutes: 18
         run: |
           set -euo pipefail
@@ -56,15 +56,15 @@ jobs:
           for size in 10000 100000; do
             runuser -u index-test -- /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py \
               "$data/corpus-$size" --files "$size" > "$dir/manifest-$size.json"
-            runuser -u index-test -- /usr/bin/python3 crates/jwm_files/tests/profile-search-index.py \
+            runuser -u index-test -- /usr/bin/python3 crates/jwm_files/tests/profile-index-insert-ab.py \
               --manifest "$data/corpus-$size/manifest.json" --test-binary "$(cat "$dir/binary.txt")" \
-              --output "$dir/$size" --samples 30 --modes walk watch build attach --timeout-seconds 20
+              --output "$dir/$size"
           done
       - name: Preserve raw probe and resource evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: files-index-cost-decomposition
+          name: files-index-multirow-ab
           path: ${{ runner.temp }}/index-cost-evidence
           if-no-files-found: error
           retention-days: 14

@@ -4,7 +4,10 @@ mod delta;
 mod query;
 
 pub use delta::DirectoryDelta;
-use delta::{INSERT_ENTRY, advance_generation, insert_entry};
+use delta::{
+    INSERT_ENTRY, REBUILD_ROW_BATCH, RebuildRow, advance_generation, insert_entry,
+    insert_rebuild_batch,
+};
 pub use query::{SearchKind, SearchOrder};
 
 use jwm_file_core::{
@@ -209,6 +212,9 @@ impl NameIndex {
         let mut count = 0usize;
         let mut bytes = 0usize;
         let mut insert = tx.prepare(INSERT_ENTRY)?;
+        let batch = std::env::var_os("JWM_FILES_BENCHMARK_MULTIROW_INSERT").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let mut pending = Vec::with_capacity(if batch { REBUILD_ROW_BATCH } else { 0 });
         let mut written = Ok(());
         let mut visit = |entry: IndexEntry<'_>| {
             if written.is_err() {
@@ -226,7 +232,18 @@ impl NameIndex {
                 regular: entry.kind == FileKind::Regular,
                 directory: entry.kind == FileKind::Directory,
             };
-            written = insert_entry(&mut insert, &mut self.characters, id, entry.relative, item);
+            written = if batch {
+                RebuildRow::new(&mut self.characters, entry.relative, item).and_then(|row| {
+                    pending.push(row);
+                    if pending.len() == REBUILD_ROW_BATCH {
+                        insert_rebuild_batch(&tx, id, &pending, cancel)?;
+                        pending.clear();
+                    }
+                    Ok(())
+                })
+            } else {
+                insert_entry(&mut insert, &mut self.characters, id, entry.relative, item)
+            };
         };
         let summary = match watch {
             Some(watch) => {
@@ -239,6 +256,9 @@ impl NameIndex {
         drop(insert);
         if summary.incomplete {
             return Err(IndexError::Incomplete);
+        }
+        if batch {
+            insert_rebuild_batch(&tx, id, &pending, cancel)?;
         }
         cancel.check().map_err(IndexError::Walk)?;
         write_rebuild_trigrams(&tx, id, || cancel.check().map_err(IndexError::Walk))?;

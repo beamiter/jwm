@@ -40,6 +40,91 @@ pub(super) fn insert_entry(
     Ok(())
 }
 
+// Private A/B candidate: only the opt-in full-build test uses this staging
+// buffer. Preserve the same bindings and predicates as INSERT_ENTRY.
+pub(super) const REBUILD_ROW_BATCH: usize = 32;
+
+struct PackedIdentity([u8; 16]);
+
+impl rusqlite::ToSql for PackedIdentity {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(rusqlite::types::ToSqlOutput::Borrowed(
+            rusqlite::types::ValueRef::Blob(&self.0),
+        ))
+    }
+}
+
+pub(super) struct RebuildRow {
+    raw: Vec<u8>,
+    parent: Vec<u8>,
+    depth: i64,
+    folded: String,
+    item_identity: PackedIdentity,
+    parent_identity: PackedIdentity,
+    regular: bool,
+    directory: bool,
+}
+
+impl RebuildRow {
+    pub(super) fn new(
+        characters: &mut query::CharacterSet,
+        path: &Path,
+        item: IndexedItem,
+    ) -> Result<Self, IndexError> {
+        let name = path.file_name().ok_or(IndexError::Incomplete)?;
+        let parent = path.parent().ok_or(IndexError::Incomplete)?;
+        let folded = jwm_file_core::display_native_name(name).to_lowercase();
+        characters.observe(&folded);
+        Ok(Self {
+            raw: path.as_os_str().as_bytes().to_vec(),
+            parent: parent.as_os_str().as_bytes().to_vec(),
+            depth: parent.components().count() as i64,
+            folded,
+            item_identity: PackedIdentity(encode_identity(item.identity)),
+            parent_identity: PackedIdentity(encode_identity(item.parent_identity)),
+            regular: item.regular,
+            directory: item.directory,
+        })
+    }
+}
+
+pub(super) fn insert_rebuild_batch(
+    tx: &Transaction<'_>,
+    root: i64,
+    rows: &[RebuildRow],
+    cancel: &Cancellation,
+) -> Result<(), IndexError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    cancel.check().map_err(IndexError::Walk)?;
+    assert!(rows.len() <= REBUILD_ROW_BATCH);
+    use rusqlite::ToSql;
+    let sql = format!(
+        "INSERT INTO entries(root_id,raw_key,parent_key,depth,folded,item_identity,parent_identity,regular,directory) VALUES {}",
+        std::iter::repeat_n("(?1,?,?,?,?,?,?,?,?)", rows.len())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let mut bindings: Vec<&dyn ToSql> = Vec::with_capacity(1 + rows.len() * 8);
+    bindings.push(&root);
+    for row in rows {
+        bindings.extend_from_slice(&[
+            &row.raw,
+            &row.parent,
+            &row.depth,
+            &row.folded,
+            &row.item_identity,
+            &row.parent_identity,
+            &row.regular,
+            &row.directory,
+        ]);
+    }
+    tx.prepare_cached(&sql)?
+        .execute(rusqlite::params_from_iter(bindings))?;
+    Ok(())
+}
+
 pub(super) fn advance_generation(
     tx: &Transaction<'_>,
     id: i64,
