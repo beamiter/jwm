@@ -1747,6 +1747,7 @@ mod tests {
         let find = |name| named(widget, name).unwrap();
         let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
         let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
+        let submit: gtk::Button = find("jwm-knowledge-search").downcast().unwrap();
         let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
         let collect: gtk::Button = find("jwm-knowledge-search-collect").downcast().unwrap();
         let status: gtk::Label = find("jwm-knowledge-status").downcast().unwrap();
@@ -1759,11 +1760,17 @@ mod tests {
             "PDF search workspace ready",
         );
         entry.set_text("\"Rotated evidence\"");
-        let select = || {
+        let select = |phase: &str| {
+            // Signal emission bypasses GTK sensitivity. Wait for the same
+            // readiness that lets the user submit from the search form.
+            until(
+                || submit.is_visible() && submit.is_sensitive(),
+                &format!("{phase}: search form ready"),
+            );
             entry.emit_activate();
             until(
                 || results.row_at_index(0).is_some() && results.is_sensitive(),
-                "one PDF hit displayed",
+                &format!("{phase}: one PDF hit displayed"),
             );
             let hit = results.row_at_index(0).unwrap();
             assert!(hit.tooltip_text().unwrap().ends_with("paper.pdf"));
@@ -1771,7 +1778,7 @@ mod tests {
             results.select_row(Some(&hit));
             assert!(collect.is_sensitive());
         };
-        select();
+        select("initial phrase");
         assert!(store.documents(space, None).unwrap().is_empty());
         let mut changed = PDF.to_vec();
         changed.extend_from_slice(b"\n% newer revision\n");
@@ -1784,7 +1791,7 @@ mod tests {
         assert!(store.documents(space, None).unwrap().is_empty());
 
         index.rebuild(&store, space, &root, &cancel).unwrap();
-        select();
+        select("phrase after source mutation and reindex");
         collect.emit_clicked();
         until(
             || page.text() == "2 / 3",
@@ -1798,7 +1805,7 @@ mod tests {
         assert_eq!(store.documents(space, None).unwrap()[0].path, paper);
 
         entry.set_text("type:pdf evidence");
-        select();
+        select("type-filtered query after collection");
         let matches: gtk::Button = find("jwm-knowledge-search-pdf-matches").downcast().unwrap();
         assert!(matches.is_visible() && matches.is_sensitive());
         matches.emit_clicked();
