@@ -262,8 +262,11 @@ def run(args, out, report):
             app_env = {**native, "GDK_BACKEND": "wayland"}
             if args.shortcuts:
                 app_env["JWM_FILES_PINYIN_SHORTCUTS"] = "1"
-            files = launch("files", args.files, "--exact",
-                           "index_native_name_acceptance::native_fcitx_pinyin_commit_does_not_submit_filename_search",
+            native_test = ("remote_view::tests::native_remote_filter_escape_preserves_active_pinyin_until_composition_cancels"
+                           if args.remote_filter else
+                           "index_native_name_acceptance::native_fcitx_pinyin_commit_does_not_submit_filename_search")
+            title = "JWM Files · 远程名称筛选" if args.remote_filter else "JWM Files · 查找子目录文件名"
+            files = launch("files", args.files, "--exact", native_test,
                            "--ignored", "--nocapture", "--test-threads=1",
                            e=app_env)
             fcitx_log, files_log = out / "fcitx.log", out / "files.log"
@@ -271,8 +274,7 @@ def run(args, out, report):
             def tracked_panel():
                 require(files.poll() is None and fcitx.poll() is None, "Files or Fcitx exited")
                 rows = [r for r in ipc("query", "get_windows")
-                        if r.get("pid") == files.pid and r.get("name") ==
-                        "JWM Files · 查找子目录文件名"]
+                        if r.get("pid") == files.pid and r.get("name") == title]
                 require(len(rows) <= 1, "ambiguous Files filename-search panel")
                 return rows[0] if rows else None
 
@@ -336,7 +338,7 @@ def run(args, out, report):
                 return fl, nl, active
 
             fl, nl, active = compose_pinyin()
-            if args.shortcuts:
+            if args.shortcuts or args.remote_filter:
                 report["phase"] = "escape-cancels-preedit"
                 save()
                 preedit_end = len(read(files_log))
@@ -354,6 +356,20 @@ def run(args, out, report):
                 (receipt / "escape-delivered").touch(exist_ok=False)
                 wait(lambda: (receipt / "escape-checked").is_file() and files.poll() is None,
                      "Files did not retain entry focus and remain query-free after Escape")
+                if args.remote_filter:
+                    report["phase"] = "plain-escape-closes-filter"
+                    save()
+                    cmd("fcitx5-remote", "-c", e=native)
+                    key("Escape")
+                    require(files.wait(timeout=15) == 0, "remote filter plain-Escape assertion failed")
+                    marker = ("files-remote-pinyin-escape-v1 preedit_cancelled=true "
+                              "filter_retained=true plain_escape_closed=true")
+                    require(read(files_log).splitlines().count(marker) == 1,
+                            "exact remote filter receipt missing")
+                    report.update(phase="complete", receipt=marker)
+                    save()
+                    print(marker, flush=True)
+                    return
                 fl, nl, _ = compose_pinyin()
 
             report["phase"] = "candidate-commit-no-query"
@@ -447,7 +463,10 @@ def main():
     p.add_argument("--files", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--shortcuts", action="store_true")
+    p.add_argument("--remote-filter", action="store_true")
     a = p.parse_args()
+    if a.shortcuts and a.remote_filter:
+        p.error("choose only one native acceptance mode")
     a.jwm, a.files, a.out = (path.resolve() for path in (a.jwm, a.files, a.out))
     if (os.geteuid() == 0 or os.getenv("JWM_FCITX_ISOLATED") != "1"
             or os.getenv("DISPLAY") or os.getenv("XAUTHORITY")
@@ -461,7 +480,7 @@ def main():
             return hashlib.file_digest(f, "sha256").hexdigest()
 
     report = {"binary_sha256": {"jwm": digest(a.jwm), "files": digest(a.files)},
-              "mode": "shortcuts" if a.shortcuts else "digit-1",
+              "mode": "remote-filter" if a.remote_filter else "shortcuts" if a.shortcuts else "digit-1",
               "status": "failed", "phase": "startup",
               "scope": "nested JWM wayland-winit, not physical hardware or installed desktop"}
     signal.signal(signal.SIGTERM, timeout_signal)

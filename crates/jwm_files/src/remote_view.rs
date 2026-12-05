@@ -1720,6 +1720,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the private JWM/Fcitx native Wayland driver"]
+    fn native_remote_filter_escape_preserves_active_pinyin_until_composition_cancels() {
+        let receipt = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap())
+            .join("files-pinyin-acceptance");
+        assert!(receipt.is_dir());
+        gtk::init().unwrap();
+        let view = RemoteView::new();
+        let window = gtk::Window::builder()
+            .default_width(620)
+            .default_height(330)
+            .title("JWM Files · 远程名称筛选")
+            .child(&view.widget)
+            .build();
+        let wanted = OsString::from_vec(b"target-row-040-\xff\n".to_vec());
+        view.set_entries(listing(&wanted, false), OrderProjection::default(), false);
+        window.present();
+        view.open_search();
+        view.search_entry.set_text("target");
+        view.search_entry.set_position(-1);
+        let mut children = vec![view.search_entry.clone().upcast::<gtk::Widget>()];
+        let input = loop {
+            let widget = children.pop().expect("GtkSearchEntry editable child");
+            if let Ok(text) = widget.clone().downcast::<gtk::Text>() {
+                break text;
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                children.push(widget);
+            }
+        };
+        let composition = Rc::new(RefCell::new(Vec::new()));
+        let observations = composition.clone();
+        input.connect_preedit_changed(move |_, s| {
+            observations.borrow_mut().push(s.to_owned());
+        });
+        let search_has_focus = || {
+            gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|widget| {
+                widget == *view.search_entry.upcast_ref::<gtk::Widget>()
+                    || widget.is_ancestor(&view.search_entry)
+            })
+        };
+        until(|| window.is_mapped() && view.entries.n_items() == 121 && search_has_focus());
+        stdfs::write(receipt.join("ready"), b"").unwrap();
+        let native_wait = |label, predicate: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "{label}");
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        native_wait("Pinyin first Escape did not cancel", &|| {
+            receipt.join("escape-delivered").is_file()
+                && composition.borrow().iter().any(|s| s == "ni hao")
+                && composition.borrow().last().is_some_and(String::is_empty)
+        });
+        assert!(
+            view.search_bar.is_visible(),
+            "preedit Escape closed the remote filter"
+        );
+        assert!(
+            search_has_focus(),
+            "preedit Escape moved away from the remote filter"
+        );
+        assert_eq!(view.search_entry.text(), "target");
+        assert_eq!(view.entries.n_items(), 121);
+        stdfs::write(receipt.join("escape-checked"), b"").unwrap();
+        native_wait("plain Escape did not close the remote filter", &|| {
+            !view.search_bar.is_visible() && view.entries.n_items() == 122 && !search_has_focus()
+        });
+        assert!(view.search_entry.text().is_empty());
+        assert!(window.is_mapped());
+        println!(
+            "files-remote-pinyin-escape-v1 preedit_cancelled=true filter_retained=true plain_escape_closed=true"
+        );
+        window.close();
+    }
+
+    #[test]
     #[ignore = "requires a private GTK display"]
     fn cached_view_restores_filter_selection_and_scroll_after_verification() {
         gtk::init().unwrap();

@@ -1,0 +1,84 @@
+name: Preflight native Fcitx Escape in Files remote filters
+on:
+  push:
+    branches: [ci/files-remote-filter-pinyin-dec5]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: files-native-pinyin-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pinyin:
+    name: JWM Winit, native GTK Files and Fcitx Pinyin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Record exact tested tree
+        run: |
+          mkdir -m 700 evidence
+          git rev-parse HEAD 'HEAD^{tree}' > evidence/revision.txt
+          python3 -I -m py_compile crates/jwm_files/tests/nested-pinyin.py
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+      - name: Install native Wayland, GTK4, and offline Fcitx dependencies
+        env:
+          JWM_CI_PREFETCH_CJK: '1'
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcb1-dev \
+            libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
+            libgtk-4-dev libjpeg-dev xvfb xauth xdotool x11-utils xwayland dbus-x11 fonts-noto-cjk \
+            fcitx5 fcitx5-pinyin fcitx5-modules
+          dpkg-query -W libgtk-4-1 fcitx5 fcitx5-pinyin libgl1-mesa-dri > evidence/versions.txt
+      - name: Build the tested compositor and exact Files test executable
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --no-default-features --features backend-wayland-nested --bin jwm
+          cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files \
+            --no-run --message-format=json > evidence/files-build.jsonl
+          /usr/bin/python3 -I - <<'PY' > evidence/files-binary.txt
+          import json
+          from pathlib import Path
+          items = [json.loads(line) for line in Path("evidence/files-build.jsonl").read_text().splitlines()]
+          binaries = [x["executable"] for x in items if x["reason"] == "compiler-artifact"
+                      and x["target"]["name"] == "jwm-files" and x["profile"]["test"]
+                      and x.get("executable")]
+          assert len(binaries) == 1, binaries
+          print(binaries[0])
+          PY
+      - name: Prove native Pinyin commit, cancel, search and preview shortcuts
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          scope=$(mktemp -d)
+          trap 'rm -rf -- "$scope"' EXIT
+          native_case() {
+            local output="$1"
+            shift
+            env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME="$scope" \
+              JWM_FCITX_ISOLATED=1 GSETTINGS_BACKEND=memory \
+              timeout -k 15s 120s dbus-run-session -- /usr/bin/python3 -I \
+              crates/jwm_files/tests/nested-pinyin.py --jwm "$PWD/target/release/jwm" \
+              --files "$(cat evidence/files-binary.txt)" --out "$PWD/evidence/$output" "$@"
+          }
+          native_case remote --remote-filter
+          grep -Fx 'files-remote-pinyin-escape-v1 preedit_cancelled=true filter_retained=true plain_escape_closed=true' evidence/remote/files.log
+      - name: Retain evidence and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: files-native-pinyin-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
