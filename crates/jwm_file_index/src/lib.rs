@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 
 mod delta;
+#[cfg(test)]
+mod initial_hit_diagnostic;
 mod query;
 
 pub use delta::DirectoryDelta;
@@ -276,6 +278,8 @@ impl NameIndex {
         let mut insert = tx.prepare(INSERT_ENTRY)?;
         let mut written = Ok(());
         let mut visit = |entry: IndexEntry<'_>| {
+            #[cfg(test)]
+            initial_hit_diagnostic::inspect(&entry);
             if written.is_err() {
                 return;
             }
