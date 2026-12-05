@@ -910,6 +910,193 @@ mod tests {
 
     #[cfg(feature = "files-hint-validation")]
     #[test]
+    #[ignore = "canonical corpus and a fresh process per matched observation"]
+    fn compare_dense_sparse_and_empty_page_costs() {
+        use jwm_file_core::{
+            DirectoryHandle, FileKind, HintBenchWitness, HintPageMarker, HintParityProbe,
+            validate_indexed_entry,
+        };
+        use std::ffi::OsStr;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+
+        enum Mode {
+            Staged(IndexWorker),
+            Hint(HintParityProbe),
+        }
+        enum Cursor {
+            Staged(SearchCursor),
+            Hint(HintPageMarker),
+        }
+        let root = PathBuf::from(std::env::var_os("JWM_FILE_SEARCH_PILOT_ROOT").unwrap());
+        let mode = std::env::var("JWM_HINT_COMPARISON_MODE").unwrap();
+        let profile = std::env::var("JWM_HINT_QUERY_PROFILE").unwrap();
+        let files: usize = std::env::var("JWM_FILE_SEARCH_PROFILE_FILES")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(matches!(files, 10_000 | 100_000));
+        let id = DirectoryHandle::open(&root).unwrap().identity();
+        let cancel = Cancellation::default();
+        let (term, order, dense) = match profile.as_str() {
+            "dense-path" => ("entry-", SearchOrder::Path, true),
+            "dense-ranked" => ("entry-", SearchOrder::Relevance, true),
+            "sparse" => ("机房交接", SearchOrder::Path, false),
+            "miss" => (
+                "never-present-guarded-component-benchmark",
+                SearchOrder::Path,
+                false,
+            ),
+            _ => panic!("unknown query profile"),
+        };
+        let context = gtk4::glib::MainContext::new();
+        let start = Instant::now();
+        let mut backend = match mode.as_str() {
+            "staged" => {
+                let (worker, ready) = IndexWorker::start(root.clone(), id).unwrap();
+                let summary = context.block_on(ready).unwrap().unwrap();
+                assert!(!summary.incomplete && !worker.limited_monitoring());
+                Mode::Staged(worker)
+            }
+            "hint" => Mode::Hint(HintParityProbe::build(&root, id, OPTIONS, &cancel).unwrap()),
+            _ => panic!("unknown backend"),
+        };
+        let build_us = start.elapsed().as_micros();
+        let mut page = |after: Option<Cursor>| -> (Vec<HintBenchWitness>, Option<Cursor>, u128) {
+            let begin = Instant::now();
+            match &mut backend {
+                Mode::Staged(worker) => {
+                    let after = match after {
+                        None => None,
+                        Some(Cursor::Staged(cursor)) => Some(cursor),
+                        _ => panic!("crossed staged cursor"),
+                    };
+                    let result = context
+                        .block_on(
+                            worker
+                                .query_filtered(term.to_owned(), after, order, SearchKind::Regular)
+                                .unwrap(),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let elapsed = begin.elapsed().as_micros();
+                    let rows = result
+                        .paths
+                        .into_iter()
+                        .zip(result.items)
+                        .map(|(raw, item)| {
+                            assert_eq!(item.reveal_kind(), Some(FileKind::Regular));
+                            (raw, item.identity, item.parent_identity)
+                        })
+                        .collect();
+                    (rows, result.next.map(Cursor::Staged), elapsed)
+                }
+                Mode::Hint(probe) => {
+                    let after = match &after {
+                        None => None,
+                        Some(Cursor::Hint(cursor)) => Some(cursor),
+                        _ => panic!("crossed hint cursor"),
+                    };
+                    let result = probe
+                        .query_page(
+                            term,
+                            Some(FileKind::Regular),
+                            order == SearchOrder::Relevance,
+                            after,
+                            &cancel,
+                        )
+                        .unwrap();
+                    let elapsed = begin.elapsed().as_micros();
+                    let rows = result
+                        .rows
+                        .into_iter()
+                        .map(|(row, kind)| {
+                            assert_eq!(kind, Some(FileKind::Regular));
+                            row
+                        })
+                        .collect();
+                    (rows, result.next.map(Cursor::Hint), elapsed)
+                }
+            }
+        };
+        let mut digest = DefaultHasher::new();
+        let mut verify = |rows: &[HintBenchWitness], offset: usize| {
+            let expected: Vec<_> = match profile.as_str() {
+                "dense-path" | "dense-ranked" => (offset..offset + 50)
+                    .map(|i| {
+                        (
+                            format!(
+                                "dataset/group-{:03}/section-{:02}/entry-{i:05}.txt",
+                                i / 100,
+                                i / 20 % 5
+                            ),
+                            format!(
+                                "synthetic search fixture {i:05}
+"
+                            ),
+                        )
+                    })
+                    .collect(),
+                "sparse" => [
+                    (
+                        "projects/alpha/records/机房交接.txt",
+                        "alpha-proof-4701
+",
+                    ),
+                    (
+                        "projects/beta/records/机房交接.txt",
+                        "beta-proof-7193
+",
+                    ),
+                ]
+                .into_iter()
+                .map(|(path, body)| (path.to_owned(), body.to_owned()))
+                .collect(),
+                "miss" => Vec::new(),
+                _ => unreachable!(),
+            };
+            assert_eq!(rows.len(), expected.len());
+            for ((raw, item, parent), (path, body)) in rows.iter().zip(expected) {
+                assert_eq!(raw, path.as_bytes());
+                let path = Path::new(OsStr::from_bytes(raw));
+                validate_indexed_entry(&root, id, path, *parent, *item, FileKind::Regular, &cancel)
+                    .unwrap();
+                let bytes = fs::read(root.join(path)).unwrap();
+                assert_eq!(bytes, body.as_bytes());
+                (raw, item, parent, bytes).hash(&mut digest);
+            }
+        };
+        let (first, next, first_us) = page(None);
+        verify(&first, 0);
+        assert_eq!(next.is_some(), dense);
+        const THINK_MS: u64 = 800;
+        std::thread::sleep(Duration::from_millis(THINK_MS));
+        let next_us = if dense {
+            let (rows, more, elapsed) = page(next);
+            verify(&rows, 50);
+            assert!(more.is_some());
+            Some(elapsed)
+        } else {
+            None
+        };
+        let (repeat, repeat_cursor, repeat_us) = page(None);
+        assert_eq!(repeat, first);
+        assert_eq!(repeat_cursor.is_some(), dense);
+        verify(&repeat, 0);
+        println!(
+            "watch-page-ab {}",
+            serde_json::json!({
+                "mode": mode, "profile": profile, "files": files, "think_ms": THINK_MS,
+                "build_us": build_us, "first_us": first_us, "cold_total_us": build_us+first_us,
+                "next_us": next_us, "repeat_us": repeat_us, "first_rows": first.len(),
+                "digest": format!("{:016x}", digest.finish()),
+            })
+        );
+    }
+
+    #[cfg(feature = "files-hint-validation")]
+    #[test]
     fn bounded_hint_pagination_preserves_staged_order_cursor_and_kind() {
         use jwm_file_core::{DirectoryHandle, FileKind, HintParityError, HintParityProbe};
         use std::ffi::OsStr;
