@@ -1,0 +1,136 @@
+{
+  "schema": "jwm-folio-fresh-comparison-1",
+  "workflow_run_id": 47551330775,
+  "measurement": "invocation-to-verified-GDK-after-paint",
+  "cohorts": [
+    {
+      "file_count": 10000,
+      "artifact_id": 15945564725,
+      "manifest_sha256": "435006dc237729151b8b2ec1cab4b6de571e788d076d6461982a3e6f00c76546",
+      "source_sha": "1687ef34d0187502ad59160ce648802ce1ede62b",
+      "application_binary_sha256": {
+        "jwm-files": "9a2c6d5c0094d52c850cf5536f59b0bc6c6f473e6c4685974a4462a2dbd4296b",
+        "folio": "6de1e7bc10b5ea4d61e60da21a1b0275e5ddcf27c7302c5b45654b3719446cd9"
+      },
+      "cpu_model": [
+        "model name\t: AMD EPYC 9V74 80-Core Processor"
+      ],
+      "host": {
+        "cpu": "AMD EPYC 9V74 80-Core Processor",
+        "os": "Arch Linux",
+        "filesystem": "overlayfs",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "machine": "setup-ff18fa51a8ddefb23b66"
+      },
+      "results": {
+        "jwm-files": {
+          "attempts": 32,
+          "valid": 32,
+          "failed": 0,
+          "p50_ms": 433.967,
+          "p95_ms": 460.089,
+          "min_ms": 428.015,
+          "max_ms": 460.552,
+          "actions": {
+            "5": 32
+          },
+          "observer_p50_ms": 5.034,
+          "observer_max_ms": 11.071
+        },
+        "folio": {
+          "attempts": 32,
+          "valid": 32,
+          "failed": 0,
+          "p50_ms": 546.176,
+          "p95_ms": 568.219,
+          "min_ms": 466.243,
+          "max_ms": 573.949,
+          "actions": {
+            "4": 32
+          },
+          "observer_p50_ms": 9.044,
+          "observer_max_ms": 13.923
+        }
+      },
+      "paired_faster": {
+        "jwm-files": 32
+      },
+      "artifact_sha256": "39a8475bd4b0707f3b4655c6f57a7693ed29e78fae78e486b5c66570fc2ae587",
+      "raw_trace_sha256": "874c81b119242d3039ee27b105415f6272c77fb2f7d10060041c62c5abba3da4",
+      "query_dispatch_to_select_p50_ms": {
+        "jwm-files": 78.106,
+        "folio": 262.108
+      }
+    },
+    {
+      "file_count": 100000,
+      "artifact_id": 15945948162,
+      "manifest_sha256": "9c2d0b5d8514e4a5b36a853a3b237a80ac074b0705f8d56d2b267e9efa780b70",
+      "source_sha": "1687ef34d0187502ad59160ce648802ce1ede62b",
+      "application_binary_sha256": {
+        "jwm-files": "9a2c6d5c0094d52c850cf5536f59b0bc6c6f473e6c4685974a4462a2dbd4296b",
+        "folio": "15ca9232aebdacf3e644a299fb9d2f8e9cd8918eb8e21ec47b11e04756297114"
+      },
+      "cpu_model": [
+        "model name\t: AMD EPYC 9V74 80-Core Processor"
+      ],
+      "host": {
+        "cpu": "AMD EPYC 9V74 80-Core Processor",
+        "os": "Arch Linux",
+        "filesystem": "overlayfs",
+        "display": "private-Xvfb-X11-1600x1000x24",
+        "machine": "setup-ff18fa51a8ddefb23b66"
+      },
+      "results": {
+        "jwm-files": {
+          "attempts": 32,
+          "valid": 32,
+          "failed": 0,
+          "p50_ms": 1850.317,
+          "p95_ms": 1900.88,
+          "min_ms": 1794.425,
+          "max_ms": 1916.454,
+          "actions": {
+            "5": 32
+          },
+          "observer_p50_ms": 28.513,
+          "observer_max_ms": 37.018
+        },
+        "folio": {
+          "attempts": 32,
+          "valid": 32,
+          "failed": 0,
+          "p50_ms": 706.357,
+          "p95_ms": 729.104,
+          "min_ms": 668.93,
+          "max_ms": 772.911,
+          "actions": {
+            "4": 32
+          },
+          "observer_p50_ms": 11.294,
+          "observer_max_ms": 14.746
+        }
+      },
+      "paired_faster": {
+        "folio": 32
+      },
+      "artifact_sha256": "1386064c8867ef5ca32590c736a71a13c3774efe8198c12fcb017ca6ec93df59",
+      "raw_trace_sha256": "90907503ce645c9f4867c669bbd850f4b4cb512564c4fbeb7c577112e2835a5a",
+      "query_dispatch_to_select_p50_ms": {
+        "jwm-files": 1465.392,
+        "folio": 381.415
+      }
+    }
+  ],
+  "job_ids": {
+    "10000": 145771478704,
+    "100000": 145771478434
+  },
+  "provenance": {
+    "jwm_product_source": "64459b947b1543c4043d6c4fd64889e30f735ad3",
+    "folio_tag": "v0.8.5",
+    "folio_source": "155b807249958fdda04a0a4e924b8bc9cec195e2",
+    "percentile": "P50 median; P95 nearest rank",
+    "limits": "Fresh process, warm corpus, synthetic 2-result filename query; X11 private Arch runner per file count. Observer times recorded, not subtracted. No physical monitor or cross-size host comparison."
+  }
+}

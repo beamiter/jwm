@@ -591,6 +591,50 @@ encoding or offline OCR in a timed interval. Keep the previously
 defined native result-readiness metrics separate if the two apps'
 observations cannot be made equivalent.
 
+### JWM and Folio: interleaved fresh search comparison
+
+[Run 47551330775](https://github.com/beamiter/jwm/actions/runs/47551330775)
+compared the `64459b9` JWM Files release build with Folio v0.8.5 on
+warm synthetic duplicate-name corpora. The builds ran in the same
+private Arch X11 session within each file-count job. This is **fresh
+application process**, not a cold filesystem cache test. Neither the
+hosts nor the absolute times are pooled across corpus sizes.
+
+Each size ran 32 pairs, balanced across the alpha and beta targets
+and the two app orders. All 128 attempts opened the independently
+verified exact relative path and SHA-256. Timing started just before
+native search invocation and ended at the controlled GTK viewer's
+GDK after-paint receipt. Both adapters used in-memory visual readiness
+checks, with screenshot encoding and OCR after the endpoint. Observer
+time is recorded, not subtracted. An action is one bound input command;
+clipboard staging and observer probes are not counted as user actions.
+
+| Warm corpus | Manager | Valid / attempted | P50 | P95 | Actions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 10,000 files | JWM Files | 32 / 32 | 0.434 s | 0.460 s | 5 |
+| 10,000 files | Folio | 32 / 32 | 0.546 s | 0.568 s | 4 |
+| 100,000 files | JWM Files | 32 / 32 | 1.850 s | 1.901 s | 5 |
+| 100,000 files | Folio | 32 / 32 | 0.706 s | 0.729 s | 4 |
+
+P50 is the median; P95 is nearest rank. JWM was faster in all 32
+10K pairs, while Folio was faster in all 32 100K pairs. At 100K the
+median from query dispatch to selection was 1.465 s in JWM versus
+0.381 s in Folio. This interval includes foreground lookup or index
+construction, result rendering and visual observation; it is **not**
+an isolated index measurement. Median visual capture work in that
+cohort was 28.513 ms for JWM and 11.294 ms for Folio. This points to the
+100K first-result path as the next place to instrument and optimize,
+rather than attributing the entire difference to the index.
+
+[Audit summary](benchmarks/files-search/2026-12-05/ci-47551330775/summary.json) ·
+[10K audited trial rows](benchmarks/files-search/2026-12-05/ci-47551330775/fresh-10000.jsonl) ·
+[100K audited trial rows](benchmarks/files-search/2026-12-05/ci-47551330775/fresh-100000.jsonl).
+The original artifacts retain the screenshots, complete receipts and
+fixture manifest. These timings do not establish a ranking for reused
+search, cold storage, physical-display presentation, Finder or overall
+file-manager experience. Do not combine them with the earlier
+JWM/Nemo/Nautilus protocol.
+
 ### Orca preview speech pilot
 
 [Run 47506432657](https://github.com/beamiter/jwm/actions/runs/47506432657)
