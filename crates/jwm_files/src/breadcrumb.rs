@@ -8,6 +8,7 @@ use std::{
 
 const TAIL_COUNT: usize = 2;
 const COMPACT_WIDTH: f64 = 270.0;
+const CONTEXT_NAME: &str = "jwm-files-breadcrumb-context";
 
 fn crumbs(path: &Path) -> Vec<PathBuf> {
     let mut result: Vec<_> = path
@@ -39,11 +40,6 @@ pub(super) struct Breadcrumb {
 }
 
 impl Breadcrumb {
-    #[cfg(test)]
-    pub(super) fn new(navigate: impl Fn(PathBuf) + 'static) -> Rc<Self> {
-        Self::with_new_tab(navigate, |_| {})
-    }
-
     pub(super) fn with_new_tab(
         navigate: impl Fn(PathBuf) + 'static,
         open_in_tab: impl Fn(PathBuf) + 'static,
@@ -183,10 +179,12 @@ impl Breadcrumb {
         let button = gtk::Button::builder()
             .child(&name)
             .tooltip_text(format!(
-                "{displayed}\n中键：在新标签页打开 · 右键：更多操作"
+                "{displayed}\n中键：在新标签页打开 · 右键或 Shift+F10：更多操作"
             ))
             .build();
         button.add_css_class("flat");
+        let description = format!("{displayed}。Shift+F10：更多操作");
+        crate::browser_chrome::accessible_text(&button, &label(path), Some(&description));
         let (navigate, open_in_tab, path_buf) = (
             self.navigate.clone(),
             self.open_in_tab.clone(),
@@ -209,50 +207,85 @@ impl Breadcrumb {
 
         let secondary = gtk::GestureClick::new();
         secondary.set_button(gtk::gdk::BUTTON_SECONDARY);
-        let weak_button = button.downgrade();
-        secondary.connect_pressed(move |gesture, _, _, _| {
-            let Some(button) = weak_button.upgrade() else {
-                return;
-            };
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            let popover = gtk::Popover::new();
-            popover.set_parent(&button);
-            let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            menu_box.add_css_class("jwm-crumb-popover");
-            let open_tab_btn = gtk::Button::with_label("在新标签页打开");
-            open_tab_btn.add_css_class("flat");
-            open_tab_btn.connect_clicked({
-                let (open_in_tab, path, popover) =
-                    (open_in_tab.clone(), path_buf.clone(), popover.downgrade());
-                move |_| {
-                    if let Some(popover) = popover.upgrade() {
-                        popover.popdown();
-                    }
-                    open_in_tab(path.clone());
+        secondary.connect_pressed({
+            let (button, path, open_in_tab) =
+                (button.downgrade(), path_buf.clone(), open_in_tab.clone());
+            move |gesture, _, _, _| {
+                if let Some(button) = button.upgrade() {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    show_context(&button, &path, &open_in_tab, false);
                 }
-            });
-            let copy_btn = gtk::Button::with_label("复制路径");
-            copy_btn.add_css_class("flat");
-            copy_btn.connect_clicked({
-                let (path, popover) = (path_buf.clone(), popover.downgrade());
-                move |btn| {
-                    let text = crate::native_path::path_text(&path).0;
-                    gtk::prelude::WidgetExt::display(btn)
-                        .clipboard()
-                        .set_text(&text);
-                    if let Some(popover) = popover.upgrade() {
-                        popover.popdown();
-                    }
-                }
-            });
-            menu_box.append(&open_tab_btn);
-            menu_box.append(&copy_btn);
-            popover.set_child(Some(&menu_box));
-            popover.connect_closed(|p| p.unparent());
-            popover.popup();
+            }
         });
         button.add_controller(secondary);
+        let keys = gtk::EventControllerKey::new();
+        let weak_button = button.downgrade();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            use gtk::gdk::{Key, ModifierType};
+            let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+            if !((key == Key::Menu && modifiers.is_empty())
+                || (key == Key::F10 && modifiers == ModifierType::SHIFT_MASK))
+            {
+                return gtk::glib::Propagation::Proceed;
+            }
+            if let Some(button) = weak_button.upgrade().filter(|button| button.has_focus()) {
+                show_context(&button, &path_buf, &open_in_tab, true);
+                gtk::glib::Propagation::Stop
+            } else {
+                gtk::glib::Propagation::Proceed
+            }
+        });
+        button.add_controller(keys);
         button
+    }
+}
+
+fn show_context(button: &gtk::Button, path: &Path, open_in_tab: &Navigate, keyboard: bool) {
+    let mut child = button.first_child();
+    while let Some(widget) = child {
+        if widget.widget_name() == CONTEXT_NAME {
+            return;
+        }
+        child = widget.next_sibling();
+    }
+    let popover = gtk::Popover::new();
+    popover.set_widget_name(CONTEXT_NAME);
+    popover.set_parent(button);
+    let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    menu_box.add_css_class("jwm-crumb-popover");
+    let open_tab_btn = gtk::Button::with_label("在新标签页打开");
+    open_tab_btn.add_css_class("flat");
+    open_tab_btn.connect_clicked({
+        let (open_in_tab, path, popover) =
+            (open_in_tab.clone(), path.to_path_buf(), popover.downgrade());
+        move |_| {
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+            open_in_tab(path.clone());
+        }
+    });
+    let copy_btn = gtk::Button::with_label("复制路径");
+    copy_btn.add_css_class("flat");
+    copy_btn.connect_clicked({
+        let (path, popover) = (path.to_path_buf(), popover.downgrade());
+        move |btn| {
+            let text = crate::native_path::path_text(&path).0;
+            gtk::prelude::WidgetExt::display(btn)
+                .clipboard()
+                .set_text(&text);
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+        }
+    });
+    menu_box.append(&open_tab_btn);
+    menu_box.append(&copy_btn);
+    popover.set_child(Some(&menu_box));
+    popover.connect_closed(|popover| popover.unparent());
+    popover.popup();
+    if keyboard {
+        open_tab_btn.grab_focus();
     }
 }
 
@@ -299,10 +332,17 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         gtk::init().unwrap();
         let open = Rc::new(RefCell::new(Vec::new()));
-        let breadcrumb = Breadcrumb::new({
-            let open = open.clone();
-            move |path| open.borrow_mut().push(path)
-        });
+        let opened_in_tab = Rc::new(RefCell::new(Vec::new()));
+        let breadcrumb = Breadcrumb::with_new_tab(
+            {
+                let open = open.clone();
+                move |path| open.borrow_mut().push(path)
+            },
+            {
+                let opened_in_tab = opened_in_tab.clone();
+                move |path| opened_in_tab.borrow_mut().push(path)
+            },
+        );
         let path = |raw: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(raw));
         let full = path(b"/home/raw\x80/ordinary/raw\x81/target");
         breadcrumb.show(&full);
@@ -338,6 +378,7 @@ mod tests {
             ]
         );
         let window = gtk::Window::builder()
+            .title("JWM breadcrumb keyboard fixture")
             .default_width(190)
             .child(&breadcrumb.container)
             .build();
@@ -353,6 +394,67 @@ mod tests {
         assert!(current.has_css_class("jwm-current-crumb"));
         current.emit_clicked();
         assert_eq!(open.borrow().last(), Some(&full));
+
+        let xdo = |args: &[&str]| {
+            let result = std::process::Command::new("timeout")
+                .args(["5s", "xdotool"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let until = |check: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                while context.iteration(false) {}
+                if check() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "breadcrumb keyboard state"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let xid = xdo(&[
+            "search",
+            "--onlyvisible",
+            "--name",
+            "^JWM breadcrumb keyboard fixture$",
+        ]);
+        xdo(&["windowfocus", "--sync", xid.trim()]);
+        let options = || {
+            let mut child = current.first_child();
+            while let Some(widget) = child {
+                if widget.widget_name() == CONTEXT_NAME {
+                    return widget.downcast::<gtk::Popover>().ok();
+                }
+                child = widget.next_sibling();
+            }
+            None
+        };
+        for (index, key) in ["Menu", "shift+F10"].into_iter().enumerate() {
+            assert!(current.grab_focus());
+            until(&|| current.has_focus());
+            xdo(&["key", "--clearmodifiers", key]);
+            until(&|| {
+                options()
+                    .and_then(|popup| popup.child())
+                    .and_then(|menu| menu.first_child())
+                    .is_some_and(|action| action.has_focus())
+            });
+            xdo(&["key", "--clearmodifiers", "Return"]);
+            until(&|| opened_in_tab.borrow().len() == index + 1 && options().is_none());
+            assert_eq!(opened_in_tab.borrow().last(), Some(&full));
+            assert_eq!(open.borrow().len(), 3, "must not navigate the current tab");
+        }
+        println!("GTK4 X11 breadcrumb: Menu and Shift+F10 opened the exact path in a new tab");
         let ancestors = children.item(0).and_downcast::<gtk::MenuButton>().unwrap();
         let all_parents = ancestors
             .popover()
