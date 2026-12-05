@@ -2420,9 +2420,23 @@ fn open_window_for_tabs(
         let tree_hidden = Rc::new(Cell::new(hidden.is_active()));
         let (tree_state, tree_address, tree_status) =
             (state.clone(), address.clone(), status.clone());
-        match tree::TreeSidebar::new(tree_hidden.clone(), move |path| {
-            start_scan(&tree_state, path, &tree_address, &tree_status);
-        }) {
+        let tree_window = window.downgrade();
+        match tree::TreeSidebar::new(
+            tree_hidden.clone(),
+            move |path| {
+                start_scan(&tree_state, path, &tree_address, &tree_status);
+            },
+            move |path| {
+                if let Some(window) = tree_window.upgrade() {
+                    let bytes = path.as_os_str().as_encoded_bytes().to_vec();
+                    let _ = gtk::prelude::WidgetExt::activate_action(
+                        &window,
+                        "win.open-path-in-tab",
+                        Some(&bytes.to_variant()),
+                    );
+                }
+            },
+        ) {
             Ok(tree) => {
                 let tree_root = if initial_remote {
                     home.to_path_buf()
