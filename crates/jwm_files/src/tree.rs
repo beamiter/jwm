@@ -164,6 +164,7 @@ impl TreeSidebar {
     pub(crate) fn new(
         show_hidden: Rc<Cell<bool>>,
         navigate: impl Fn(PathBuf) + 'static,
+        open_in_tab: impl Fn(PathBuf) + 'static,
     ) -> std::io::Result<Self> {
         let (send, receive) = mpsc::sync_channel::<Work>(MAX_PENDING);
         std::thread::Builder::new()
@@ -308,8 +309,35 @@ impl TreeSidebar {
                 expander.set_list_row(None::<&gtk::TreeListRow>);
             }
         });
-        let list = gtk::ListView::new(Some(selection), Some(factory));
+        let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
         list.set_single_click_activate(false);
+        crate::browser_chrome::accessible_text(
+            &list,
+            "目录树",
+            Some("Enter 打开目录；Ctrl+Enter 在新标签页打开选中的目录"),
+        );
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            use gtk::gdk::{Key, ModifierType};
+            let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+            if !matches!(key, Key::Return | Key::KP_Enter) || modifiers != ModifierType::CONTROL_MASK
+            {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(item) = selection
+                .selected_item()
+                .and_downcast::<gtk::TreeListRow>()
+                .and_then(|row| row.item())
+                .and_downcast::<glib::BoxedAnyObject>()
+                && let Row::Folder(folder) = &*item.borrow::<Row>()
+            {
+                open_in_tab(folder.path.clone());
+            }
+            // Do not let a modified Return fall through to ordinary activation.
+            glib::Propagation::Stop
+        });
+        list.add_controller(keys);
         list.connect_activate(move |_, index| {
             if let Some(value) = model
                 .row(index)
@@ -394,17 +422,23 @@ mod tests {
         symlink(&fixture, fixture.join("cycle")).unwrap();
         let navigated = Rc::new(RefCell::new(None));
         let hidden = Rc::new(Cell::new(false));
-        let tree = TreeSidebar::new(hidden.clone(), {
-            let navigated = navigated.clone();
-            move |path| *navigated.borrow_mut() = Some(path)
-        })
+        let opened_in_tab = Rc::new(RefCell::new(None));
+        let tree = TreeSidebar::new(
+            hidden.clone(),
+            {
+                let navigated = navigated.clone();
+                move |path| *navigated.borrow_mut() = Some(path)
+            },
+            {
+                let opened_in_tab = opened_in_tab.clone();
+                move |path| *opened_in_tab.borrow_mut() = Some(path)
+            },
+        )
         .unwrap();
         tree.set_root(fixture.clone());
         let list = tree.view.child().and_downcast::<gtk::ListView>().unwrap();
-        let model = list
-            .model()
-            .and_downcast::<gtk::SingleSelection>()
-            .unwrap()
+        let selection = list.model().and_downcast::<gtk::SingleSelection>().unwrap();
+        let model = selection
             .model()
             .and_downcast::<gtk::TreeListModel>()
             .unwrap();
@@ -441,6 +475,43 @@ mod tests {
         spin_until(|| row_index(&model, &c).is_some());
         assert_eq!(model.n_items(), 4);
         assert!(row_index(&model, &fixture.join("cycle")).is_none());
+
+        let window = gtk::Window::builder()
+            .title("JWM directory tree keyboard fixture")
+            .default_width(420)
+            .default_height(360)
+            .child(&tree.view)
+            .build();
+        window.present();
+        spin_until(|| list.is_mapped());
+        let xdo = |args: &[&str]| {
+            let output = std::process::Command::new("timeout")
+                .args(["5s", "xdotool"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let xid = xdo(&[
+            "search",
+            "--onlyvisible",
+            "--name",
+            "^JWM directory tree keyboard fixture$",
+        ]);
+        xdo(&["windowfocus", "--sync", xid.trim()]);
+        assert!(list.grab_focus());
+        selection.set_selected(row_index(&model, &a).unwrap());
+        navigated.borrow_mut().take();
+        xdo(&["key", "--clearmodifiers", "ctrl+Return"]);
+        spin_until(|| opened_in_tab.borrow().as_ref() == Some(&a));
+        assert!(navigated.borrow().is_none(), "current view must not navigate");
+        window.close();
+        println!("GTK4 X11 tree: Ctrl+Return opened the exact raw path in a new tab");
         println!(
             "GTK4 X11 tree: requested branches expanded independently and exact paths activated"
         );

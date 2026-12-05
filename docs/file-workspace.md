@@ -1781,8 +1781,9 @@ filesystem cannot supply notifications.
 On Linux, the sidebar's folder tree starts at the launch directory, with
 **以当前目录为树根** to make the already-open folder its root. Expand an
 arrow to load just that branch; double-click a folder or activate it with
-the keyboard to open it in the main list. The separate bounded worker
-allows other branches and the main list to remain independent. Only real
+the keyboard to open it in the main list. With focus in the tree,
+**Ctrl+Enter** opens the selected folder in a new tab. The separate bounded
+worker allows other branches and the main list to remain independent. Only real
 directories appear, and symlink children and repeated directory identities
 are not expanded. Collapsing and reopening refreshes a branch. The hidden
 items toggle rebuilds the tree from its selected root. File lists and their
