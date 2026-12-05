@@ -1,4 +1,4 @@
-name: Files selective metadata prefilter diagnostic
+name: Files selective metadata prefilter guard tests
 on:
   push:
     branches: [ci/files-selective-metadata-probe-dec5]
@@ -43,28 +43,8 @@ jobs:
           print(xs[0])
           PY
           sha256sum "$(cat "$dir/binary.txt")" > "$dir/binary.sha256"
-      - name: Measure matched opens and no-match costs with unchanged scope
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/selective-prefilter-evidence"
-          data=$(mktemp -d /tmp/jwm-selective-prefilter.XXXXXX)
-          trap 'rm -rf -- "$data"' EXIT
-          chown files-test "$data"
-          runuser -u files-test -- /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py \
-            "$data/corpus" --files 100000 > "$dir/corpus.json"
-          root="$data/corpus/search-root"
-          runuser -u files-test -- ln -s ../outside-root/机房交接.txt "$root/机房交接-link.txt"
-          for query in sparse miss; do
-            for i in $(seq -w 1 16); do
-              if (( 10#$i % 2 )); then modes=(full prefilter); else modes=(prefilter full); fi
-              for mode in "${modes[@]}"; do
-                runuser -u files-test -- env JWM_PREFILTER_FIXTURE="$root" JWM_PREFILTER_MODE="$mode" JWM_PREFILTER_QUERY="$query" \
-                  "$(cat "$dir/binary.txt")" index_walk::name_prefilter_diagnostic::compare_selective_scan_with_and_without_name_prefilter \
-                  --exact --ignored --nocapture --test-threads=1 > "$dir/$query-$i-$mode.log" 2>&1
-                grep -F "prefilter-scan mode=$mode case=$query" "$dir/$query-$i-$mode.log"
-              done
-            done
-          done
+          runuser -u files-test -- "$(cat "$dir/binary.txt")" \
+            index_walk::name_prefilter_diagnostic --nocapture --test-threads=1 2>&1 | tee "$dir/race-tests.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

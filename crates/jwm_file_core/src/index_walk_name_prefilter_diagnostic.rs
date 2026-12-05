@@ -11,6 +11,7 @@ struct Prefilter {
 }
 thread_local! {
     static ACTIVE: RefCell<Option<Prefilter>> = const { RefCell::new(None) };
+    static BEFORE_NONMATCH: RefCell<Option<(std::ffi::OsString, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
 }
 
 fn matches_name(name: &OsStr, term: &str) -> bool {
@@ -21,7 +22,7 @@ pub(super) fn skip(hint: FileType, name: &OsStr) -> bool {
     if hint != FileType::RegularFile {
         return false;
     }
-    ACTIVE.with_borrow_mut(|slot| {
+    let skipped = ACTIVE.with_borrow_mut(|slot| {
         if let Some(p) = slot
             && !matches_name(name, &p.term)
         {
@@ -29,7 +30,20 @@ pub(super) fn skip(hint: FileType, name: &OsStr) -> bool {
             return true;
         }
         false
-    })
+    });
+    if skipped {
+        let hook = BEFORE_NONMATCH.with_borrow_mut(|slot| {
+            if slot.as_ref().is_some_and(|(expected, _)| expected == name) {
+                slot.take().map(|(_, action)| action)
+            } else {
+                None
+            }
+        });
+        if let Some(action) = hook {
+            action();
+        }
+    }
+    skipped
 }
 
 #[test]
@@ -131,5 +145,128 @@ fn compare_selective_scan_with_and_without_name_prefilter() {
         summary.read_directories,
         kept.len(),
         signer.finish()
+    );
+}
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "jwm-selective-query-race-{}-{ns}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn accepts_unchanged_watch(watch: &mut crate::IndexWatchSet, summary: &WalkSummary) -> bool {
+    !summary.incomplete
+        && !watch.unavailable()
+        && matches!(watch.changes(), Ok(crate::IndexChanges::Directories(d)) if d.is_empty())
+}
+
+#[test]
+fn regular_hint_replacement_cannot_pass_the_selection_snapshot_gate() {
+    let root = Scratch::new();
+    let unchanged = root.0.join("target-already.txt");
+    let pivot = root.0.join("ordinary");
+    std::fs::write(&unchanged, b"stable").unwrap();
+    std::fs::write(&pivot, b"regular before the pass").unwrap();
+    let id = DirectoryHandle::open_without_symlinks(&root.0)
+        .unwrap()
+        .identity();
+    let cancel = Cancellation::default();
+    let options = WalkOptions {
+        entries: 32,
+        directories: 8,
+        depth: 4,
+        show_hidden: false,
+    };
+    ACTIVE.with_borrow_mut(|slot| {
+        *slot = Some(Prefilter {
+            term: "target".into(),
+            skipped: 0,
+        })
+    });
+    BEFORE_NONMATCH.with_borrow_mut(|slot| {
+        *slot = Some((
+            "ordinary".into(),
+            Box::new(move || {
+                std::fs::remove_file(&pivot).unwrap();
+                std::fs::create_dir(&pivot).unwrap();
+                std::fs::write(pivot.join("target-new.txt"), b"new child").unwrap();
+            }),
+        ));
+    });
+    let scan = |watch: &mut crate::IndexWatchSet| {
+        let mut seen = Vec::new();
+        let summary = visit_watched_local_index(&root.0, id, options, &cancel, watch, |entry| {
+            if entry.kind == FileKind::Regular
+                && matches_name(entry.relative.file_name().unwrap(), "target")
+            {
+                seen.push(entry.relative.to_owned());
+            }
+        })
+        .unwrap();
+        seen.sort();
+        (summary, seen)
+    };
+    let mut first_watch = crate::IndexWatchSet::new().unwrap();
+    let (partial, stale_result) = scan(&mut first_watch);
+    let was_modified = BEFORE_NONMATCH
+        .with_borrow_mut(|slot| slot.take())
+        .is_none();
+    ACTIVE.with_borrow_mut(|slot| *slot = None);
+    assert!(was_modified);
+    assert_eq!(stale_result, [PathBuf::from("target-already.txt")]);
+    assert!(!accepts_unchanged_watch(&mut first_watch, &partial));
+    let mut retry_watch = crate::IndexWatchSet::new().unwrap();
+    let (retry, complete) = scan(&mut retry_watch);
+    assert!(accepts_unchanged_watch(&mut retry_watch, &retry));
+    assert_eq!(
+        complete,
+        [
+            PathBuf::from("ordinary/target-new.txt"),
+            PathBuf::from("target-already.txt")
+        ]
+    );
+}
+
+#[test]
+fn unknown_hint_and_candidate_kinds_never_skip_validation() {
+    ACTIVE.with_borrow_mut(|slot| {
+        *slot = Some(Prefilter {
+            term: "find".into(),
+            skipped: 0,
+        })
+    });
+    let name = OsStr::new("unmatched");
+    for hint in [
+        FileType::from_raw_mode(0),
+        FileType::Directory,
+        FileType::Symlink,
+    ] {
+        assert!(!skip(hint, name));
+    }
+    assert!(!skip(FileType::RegularFile, OsStr::new("FIND-me")));
+    assert!(skip(FileType::RegularFile, name));
+    assert_eq!(
+        ACTIVE.with_borrow_mut(|slot| slot.take().unwrap().skipped),
+        1
     );
 }
