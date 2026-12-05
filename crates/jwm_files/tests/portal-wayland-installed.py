@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
+import shutil
 import signal
 import socket
 import struct
@@ -84,6 +86,63 @@ def stop_xvfb(child):
     except subprocess.TimeoutExpired:
         child.kill()
         return "SIGKILL-fallback", child.wait(timeout=2)
+
+
+def prepare_flatpak(work, env, log, source):
+    sandbox = work / "flatpak-build"
+    runtime = sandbox / "runtime"
+    app = sandbox / "app"
+    libraries = runtime / "usr/lib"
+    for path in (libraries, runtime / "files", app / "files/bin", app / "export"):
+        path.mkdir(parents=True, exist_ok=True)
+    app_id = "org.jwm.FilesProbe"
+    platform = app_id + ".Platform"
+
+    def tool(*argv, timeout=20):
+        result = subprocess.run(list(map(str, argv)), capture_output=True, text=True,
+                                env=env, timeout=timeout)
+        with log.open("a", encoding="utf-8") as f:
+            f.write(f"{argv!r} rc={result.returncode}\n{result.stdout}{result.stderr}\n")
+        require(result.returncode == 0, f"sandbox fixture command failed: {argv[0]}")
+        return result.stdout.strip()
+
+    arch = tool("flatpak", "--default-arch")
+    require(arch == "x86_64", "this isolated fixture packages the runner's x86_64 libraries")
+    (runtime / "metadata").write_text(f"[Runtime]\nname={platform}\n")
+    (app / "metadata").write_text(
+        f"[Application]\nname={app_id}\nruntime={platform}/{arch}/probe\ncommand=chooser-probe\n")
+    flags = shlex.split(tool("pkg-config", "--cflags", "--libs", "gio-2.0"))
+    build = ("gcc", "-O2", "-Wall", "-Wextra", "-Werror", source)
+    bootstrap = sandbox / "probe-host-abi"
+    tool(*build, "-o", bootstrap, *flags)
+    dependencies = tool("ldd", bootstrap)
+    interpreter = re.search(r"Requesting program interpreter: ([^]]+)\]", tool("readelf", "-l", bootstrap))
+    require(interpreter is not None and "not found" not in dependencies, "incomplete runtime bootstrap")
+    loader = Path(interpreter[1])
+    earlier = set()
+    for line in dependencies.splitlines():
+        dep = re.search(r"(?:=>\s*|^\s*)(/\S+)", line)
+        if dep:
+            path = Path(dep[1])
+            require(path.name not in earlier, "duplicate runtime SONAME")
+            earlier.add(path.name)
+            shutil.copy2(path, libraries / path.name)
+    require((libraries / loader.name).is_file(), "stock glibc loader was not included")
+    binary = app / "files/bin/chooser-probe"
+    tool(*build, "-o", binary, f"-Wl,--dynamic-linker=/usr/lib/{loader.name}",
+         "-Wl,--disable-new-dtags,-rpath,/usr/lib", *flags)
+    repo = sandbox / "repo"
+    tool("flatpak", "build-export", "--runtime", repo, runtime, "probe")
+    tool("flatpak", "build-export", repo, app, "probe")
+    tool("flatpak", "remote-add", "--user", "--no-gpg-verify", "--no-enumerate", "fixture", repo.as_uri())
+    tool("flatpak", "install", "--user", "--noninteractive", "--assumeyes",
+         "fixture", f"runtime/{platform}/{arch}/probe")
+    tool("flatpak", "install", "--user", "--noninteractive", "--assumeyes",
+         "fixture", f"app/{app_id}/{arch}/probe")
+    permissions = tool("flatpak", "info", "--user", "--show-permissions", app_id)
+    require(not re.search(r"(^filesystems=|^shared=.*network|^sockets=.*(session-bus|system-bus))",
+                          permissions, re.MULTILINE), "sandbox fixture unexpectedly gained broad permissions")
+    return app_id, hashlib.sha256(binary.read_bytes()).hexdigest()
 
 
 def run(args, out, report):
@@ -316,6 +375,117 @@ def run(args, out, report):
                         "cancel case unexpectedly changed its host fixture")
             finally:
                 con.signal_unsubscribe(ident)
+            report["phase"] = "flatpak-setup"
+            save()
+            app_id, app_sha = prepare_flatpak(work, native, out / "flatpak-build.log", args.flatpak_source)
+            documents = "org.freedesktop.portal.Documents"
+            document_path = "/org/freedesktop/portal/documents"
+            call(documents, document_path, documents, "GetMountPoint", None, "(ay)")
+            require(cmd("findmnt", "-n", "-o", "FSTYPE", "--mountpoint",
+                        work / "run/doc", e=native).startswith("fuse."), "no real Documents FUSE mount")
+            report["flatpak"] = {"app_id": app_id, "fixture_binary_sha256": app_sha, "cases": []}
+
+            def lookup_document(path):
+                return call(documents, document_path, documents, "Lookup",
+                            GLib.Variant("(ay)", (os.fsencode(path) + b"\0",)), "(s)")[0]
+
+            def app_documents():
+                return call(documents, document_path, documents, "List",
+                            GLib.Variant("(s)", (app_id,)), "(a{say})")[0]
+
+            def app_case(mode):
+                report["phase"] = "sandbox-" + mode
+                save()
+                folder = work / ("sandbox-fixture-" + mode)
+                folder.mkdir()
+                target = folder / ("另存为 100% proof.txt" if mode == "save" else "机房 100% proof.txt")
+                decoy = folder / "机房 100% proof copy.txt"
+                decoy_payload = b"wrong document remains ungranted\n"
+                decoy.write_bytes(decoy_payload)
+                payload = (b"JWM Flatpak selected destination payload\n" if mode == "save"
+                           else b"exact chooser content verified inside the sandbox\n")
+                if mode != "save":
+                    target.write_bytes(payload)
+                require((mode == "save" and not target.exists() or mode != "save" and not lookup_document(target))
+                        and not lookup_document(decoy),
+                        "host fixtures unexpectedly already present in the document store")
+                previous_grants = app_documents()
+                title = "JWM Flatpak Wayland chooser " + mode
+                client = launch("sandbox-" + mode, "flatpak", "run", "--user", app_id,
+                                mode, folder, target.name, decoy.name, title, e=native)
+                client_log = out / ("sandbox-" + mode + ".log")
+                def sandbox_denied():
+                    require(client.poll() is None, "Flatpak client exited before consent: " + read(client_log)[-500:])
+                    return "sandbox-preflight: exact-and-decoy-denied" in read(client_log)
+                wait(sandbox_denied, "no sandbox denial receipt before user choice")
+
+                def active():
+                    matches = [row for row in ipc("query", "get_windows")
+                               if row.get("name") == title]
+                    require(len(matches) <= 1, "ambiguous Flatpak chooser window")
+                    if not matches:
+                        return None
+                    require(matches[0].get("pid") == gtk_pid, "wrong owner of the Flatpak chooser dialog")
+                    return matches[0]
+
+                dlg = wait(active, "Flatpak request never created a native GTK chooser", 15)
+                ipc("command", "focus_window", {"id": dlg["id"]})
+                wait(lambda: (active() or {}).get("is_focused"), "sandbox chooser did not receive focus")
+                cmd("import", "-window", xid, str(out / ("flatpak-" + mode + ".png")), command_timeout=8)
+
+                def press(*keys):
+                    require((active() or {}).get("is_focused"), "inner chooser focus changed")
+                    require(cmd("xdotool", "getwindowfocus", "-f") == xid, "outer input focus changed")
+                    cmd("xdotool", "key", "--clearmodifiers", *keys)
+
+                if mode == "cancel":
+                    press("Escape")
+                elif mode == "save":
+                    require(not target.exists(), "save target appeared before confirmation")
+                    press("Return")
+                else:
+                    # Enter the literal path with GTK's Unicode input sequence on the
+                    # Wayland surface, avoiding the unrelated outer X11 clipboard.
+                    press("ctrl+l", "ctrl+a")
+                    for part in re.findall(r"[\x20-\x7e]+|[^\x20-\x7e]", str(target)):
+                        require((active() or {}).get("is_focused"), "inner path entry lost focus")
+                        if part.isascii():
+                            cmd("xdotool", "type", "--clearmodifiers", "--delay", "12", "--", part)
+                        else:
+                            press("ctrl+shift+u", *format(ord(part), "x"), "space")
+                    press("Return")
+                require(client.wait(timeout=25) == 0, "sandbox client failed: " + read(client_log)[-800:])
+                wait(lambda: active() is None, "native sandbox chooser did not close")
+                trace = read(client_log)
+                require(decoy.read_bytes() == decoy_payload and not lookup_document(decoy),
+                        "same-name-like decoy changed or was granted")
+                receipt = {"operation": mode, "window_id": dlg["id"], "direct_denial": True}
+                if mode == "cancel":
+                    require(re.search(r"^sandbox-cancel: status=[12] uris=0$", trace, re.MULTILINE)
+                            and not lookup_document(target) and app_documents() == previous_grants
+                            and target.read_bytes() == payload, "fresh cancellation granted or changed a file")
+                    receipt["uris"] = 0
+                else:
+                    match = re.search(rf"^sandbox-document: mode={mode} id=([a-f0-9]+) sha256=([a-f0-9]{{64}})$",
+                                      trace, re.MULTILINE)
+                    require(match is not None and target.read_bytes() == payload
+                            and match[2] == hashlib.sha256(payload).hexdigest(),
+                            "sandbox content was not the exact expected byte stream")
+                    grant, sha = match.groups()
+                    raw_path, allowed = call(documents, document_path, documents, "Info",
+                                             GLib.Variant("(s)", (grant,)), "(aya{sas})")
+                    require(Path(os.fsdecode(bytes(raw_path).rstrip(b"\0"))) == target
+                            and lookup_document(target) == grant and "read" in allowed.get(app_id, ())
+                            and (mode != "save" or "write" in allowed.get(app_id, ())),
+                            "document grant did not point to this exact host path/app")
+                    receipt.update(document_id=grant, sha256=sha, host_path=str(target),
+                                   application_permissions=allowed[app_id])
+                report["flatpak"]["cases"].append(receipt)
+                save()
+                print("Flatpak Wayland " + json.dumps(receipt, ensure_ascii=False), flush=True)
+
+            for mode in ("cancel", "open", "save"):
+                app_case(mode)
             report.update(phase="complete", cancel={"status": code, "uris": [], "native_window": window["id"]})
             save()
             print("installed Wayland chooser: GTK provider owned the native window; Escape granted no URI", flush=True)
@@ -358,7 +528,9 @@ def main():
     p.add_argument("--jwm", type=Path, required=True)
     p.add_argument("--broker", type=Path, required=True)
     p.add_argument("--gtk", type=Path, required=True)
+    p.add_argument("--flatpak-source", type=Path, required=True)
     a = p.parse_args()
+    a.flatpak_source = a.flatpak_source.resolve(strict=True)
     a.root, a.out, a.jwm, a.broker, a.gtk = (
         path.resolve() for path in (a.root, a.out, a.jwm, a.broker, a.gtk)
     )
@@ -374,7 +546,7 @@ def main():
     with a.jwm.open("rb") as file:
         report = {"jwm_sha256": hashlib.file_digest(file, "sha256").hexdigest(),
                   "status": "failed", "phase": "startup",
-                  "scope": "installed metadata, true nested JWM Wayland, non-sandboxed caller; not hardware"}
+                  "scope": "installed metadata, nested JWM Wayland, locked-down Flatpak fixture; not hardware"}
     signal.signal(signal.SIGTERM, timeout_signal)
     try:
         run(a, a.out, report)
