@@ -1190,5 +1190,6 @@ mod tests {
 mod name_prefilter_diagnostic;
 #[cfg(feature = "files-hint-validation")]
 pub use name_prefilter_diagnostic::{
-    HintBenchPhase, HintBenchReport, HintBenchWitness, benchmark_watched_hints,
+    HintBenchPhase, HintBenchReport, HintBenchWitness, HintParityError, HintParityProbe,
+    benchmark_watched_hints,
 };

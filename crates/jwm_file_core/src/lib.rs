@@ -25,7 +25,10 @@ mod directory_usage;
 #[cfg(target_os = "linux")]
 mod index_walk;
 #[cfg(all(target_os = "linux", feature = "files-hint-validation"))]
-pub use index_walk::{HintBenchPhase, HintBenchReport, HintBenchWitness, benchmark_watched_hints};
+pub use index_walk::{
+    HintBenchPhase, HintBenchReport, HintBenchWitness, HintParityError, HintParityProbe,
+    benchmark_watched_hints,
+};
 #[cfg(target_os = "linux")]
 mod intact_move_hold;
 mod local;

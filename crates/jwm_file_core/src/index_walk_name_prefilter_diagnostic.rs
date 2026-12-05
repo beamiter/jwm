@@ -1277,3 +1277,94 @@ pub fn benchmark_watched_hints(
         repeat,
     }
 }
+
+/// Opaque diagnostic handle; not a product query or a released API.
+#[cfg(feature = "files-hint-validation")]
+pub struct HintParityProbe(WatchedHints);
+
+#[cfg(feature = "files-hint-validation")]
+#[derive(Debug, Eq, PartialEq)]
+pub enum HintParityError {
+    Fallback,
+    Cancelled,
+    Invalidated,
+}
+
+#[cfg(feature = "files-hint-validation")]
+impl From<Unservable> for HintParityError {
+    fn from(value: Unservable) -> Self {
+        match value {
+            Unservable::Fallback => Self::Fallback,
+            Unservable::Cancelled => Self::Cancelled,
+            Unservable::Invalidated => Self::Invalidated,
+        }
+    }
+}
+
+#[cfg(feature = "files-hint-validation")]
+impl HintParityProbe {
+    pub fn build(
+        root: &Path,
+        identity: FileIdentity,
+        options: WalkOptions,
+        cancel: &Cancellation,
+    ) -> Result<Self, HintParityError> {
+        Ok(Self(WatchedHints::build(
+            root,
+            identity,
+            options,
+            32 * 1024 * 1024,
+            cancel,
+            linux_mount_witness,
+        )?))
+    }
+
+    pub fn query(
+        &mut self,
+        literal: &str,
+        kind: Option<FileKind>,
+        relevance: bool,
+        cancel: &Cancellation,
+    ) -> Result<Vec<(HintBenchWitness, Option<FileKind>)>, HintParityError> {
+        let kind = match kind {
+            None => KindChoice::Any,
+            Some(FileKind::Regular) => KindChoice::Regular,
+            Some(FileKind::Directory) => KindChoice::Directory,
+            _ => return Err(HintParityError::Fallback),
+        };
+        let order = if relevance {
+            OrderChoice::Relevance
+        } else {
+            OrderChoice::Path
+        };
+        let rows = self
+            .0
+            .query_as(literal, kind, order, cancel, linux_mount_witness)?;
+        rows.iter()
+            .map(|row| {
+                let kind = match row.kind {
+                    kind @ (FileKind::Regular | FileKind::Directory) => {
+                        self.0.validate_selected(row, cancel, linux_mount_witness)?;
+                        Some(kind)
+                    }
+                    _ => {
+                        match self.0.validate_selected(row, cancel, linux_mount_witness) {
+                            Err(Unservable::Fallback) => {}
+                            Err(e) => return Err(e.into()),
+                            Ok(()) => panic!("non-activatable hint unexpectedly validated"),
+                        }
+                        None
+                    }
+                };
+                Ok((
+                    (
+                        row.checked.relative.as_os_str().as_bytes().to_vec(),
+                        row.checked.item,
+                        row.checked.parent,
+                    ),
+                    kind,
+                ))
+            })
+            .collect()
+    }
+}

@@ -908,6 +908,143 @@ mod tests {
 
     #[cfg(feature = "files-hint-validation")]
     #[test]
+    fn watched_hint_pages_match_staged_search_or_decline() {
+        use jwm_file_core::{
+            DirectoryHandle, FileKind, HintParityError, HintParityProbe, display_native_name,
+        };
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let _isolate = CACHE_TEST.lock().unwrap();
+        let root = Fixture(std::env::temp_dir().join(format!(
+            "jwm-hint-parity-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        fs::create_dir_all(root.0.join("nested/deep")).unwrap();
+        fs::create_dir(root.0.join("report-folder")).unwrap();
+        for name in [
+            b"report".as_slice(),
+            b"nested/deep/report",
+            b"report-prefix.txt",
+            b"interior-report.txt",
+            b".report-hidden",
+            b"item-\x80",
+            b"item-\\x80",
+        ] {
+            fs::write(root.0.join(OsStr::from_bytes(name)), b"").unwrap();
+        }
+        symlink("report", root.0.join("report-link")).unwrap();
+        let long_name = vec![0x81; 100];
+        let long_query = display_native_name(OsStr::from_bytes(&long_name));
+        assert!(long_query.len() > 256);
+        fs::write(root.0.join(OsStr::from_bytes(&long_name)), b"").unwrap();
+        for count in [1, 49, 50, 51, 500] {
+            for i in 0..count {
+                fs::write(root.0.join(format!("count{count:03}-{i:03}")), b"").unwrap();
+            }
+        }
+
+        let id = DirectoryHandle::open(&root.0).unwrap().identity();
+        let cancel = Cancellation::default();
+        for hidden in [false, true] {
+            let mut hint = HintParityProbe::build(
+                &root.0,
+                id,
+                WalkOptions {
+                    show_hidden: hidden,
+                    ..OPTIONS
+                },
+                &cancel,
+            )
+            .unwrap();
+            let (worker, ready) =
+                IndexWorker::start_with_hidden(root.0.clone(), id, hidden).unwrap();
+            assert!(!receive(ready).unwrap().incomplete && !worker.limited_monitoring());
+            for order in [SearchOrder::Path, SearchOrder::Relevance] {
+                for (kind, observed_kind) in [
+                    (SearchKind::Any, None),
+                    (SearchKind::Regular, Some(FileKind::Regular)),
+                    (SearchKind::Directory, Some(FileKind::Directory)),
+                ] {
+                    for (query, count, declines) in [
+                        ("no-match-marker", 0, false),
+                        ("count001-", 1, false),
+                        ("count049-", 49, false),
+                        ("count050-", 50, false),
+                        ("count051-", 51, true),
+                        ("count500-", 500, true),
+                        ("report", 0, false),
+                        (r"\x80", 1, false),
+                        (r"\\x80", 1, false),
+                        (long_query.as_str(), 1, true),
+                    ] {
+                        let candidate = hint.query(
+                            query,
+                            observed_kind,
+                            order == SearchOrder::Relevance,
+                            &cancel,
+                        );
+                        let mut staged = Vec::new();
+                        let mut cursor = None;
+                        loop {
+                            let page = receive(
+                                worker
+                                    .query_filtered(query.to_owned(), cursor, order, kind)
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                            staged.extend(page.paths.into_iter().zip(page.items).map(
+                                |(raw, item)| {
+                                    (
+                                        (raw, item.identity, item.parent_identity),
+                                        item.reveal_kind(),
+                                    )
+                                },
+                            ));
+                            cursor = page.next;
+                            if cursor.is_none() {
+                                break;
+                            }
+                            assert!(staged.len() < 500);
+                        }
+                        if query != "report" {
+                            assert_eq!(
+                                staged.len(),
+                                if kind == SearchKind::Directory {
+                                    0
+                                } else {
+                                    count
+                                },
+                                "{hidden} {order:?} {kind:?} {query:?}",
+                            );
+                        } else {
+                            let expected = match kind {
+                                SearchKind::Any => 6 + usize::from(hidden),
+                                SearchKind::Regular => 4 + usize::from(hidden),
+                                SearchKind::Directory => 1,
+                            };
+                            assert_eq!(staged.len(), expected);
+                        }
+                        if declines
+                            && (query == long_query.as_str() || kind != SearchKind::Directory)
+                        {
+                            assert_eq!(candidate, Err(HintParityError::Fallback));
+                        } else {
+                            assert_eq!(
+                                candidate.unwrap(),
+                                staged,
+                                "{hidden} {order:?} {kind:?} {query:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "files-hint-validation")]
+    #[test]
     #[ignore = "requires a disposable canonical 10k or 100k fixture"]
     fn compare_staged_worker_with_watched_hints() {
         use jwm_file_core::{DirectoryHandle, FileKind, HintBenchPhase, HintBenchWitness};
