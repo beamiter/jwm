@@ -706,19 +706,44 @@ mod tests {
                 (summary, elapsed)
             }
             "attach" => {
+                use std::hash::{DefaultHasher, Hash, Hasher};
                 let (worker, ready) = IndexWorker::start(root, identity).unwrap();
                 let summary = context.block_on(ready).unwrap().unwrap();
                 let elapsed = started.elapsed();
                 assert!(!worker.limited_monitoring());
-                let page = context
-                    .block_on(
-                        worker
-                            .query("机房交接".into(), None, SearchOrder::Path)
-                            .unwrap(),
-                    )
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(page.paths, expected);
+                for (label, literal, order, kind, follow) in [
+                    ("sparse-path", "机房交接", SearchOrder::Path, SearchKind::Any, false),
+                    ("sparse-rank", "机房交接", SearchOrder::Relevance, SearchKind::Regular, false),
+                    ("miss", "not-present-fixture", SearchOrder::Path, SearchKind::Any, false),
+                    ("dense-path", "entry-", SearchOrder::Path, SearchKind::Regular, true),
+                    ("dense-rank", "entry-", SearchOrder::Relevance, SearchKind::Regular, true),
+                    ("directory", "group-", SearchOrder::Path, SearchKind::Directory, true),
+                ] {
+                    let mut after = None;
+                    for n in 1..=if follow { 2 } else { 1 } {
+                        let begin = Instant::now();
+                        let page = context
+                            .block_on(worker.query_filtered(literal.into(), after, order, kind).unwrap())
+                            .unwrap()
+                            .unwrap();
+                        let query_ms = begin.elapsed().as_secs_f64() * 1_000.0;
+                        if label.starts_with("sparse") {
+                            assert_eq!(page.paths, expected);
+                        } else if label == "miss" {
+                            assert!(page.paths.is_empty());
+                        } else {
+                            assert_eq!(page.paths.len(), 50);
+                            assert!(page.next.is_some());
+                        }
+                        let mut checksum = DefaultHasher::new();
+                        page.paths.hash(&mut checksum);
+                        format!("{:?}", page.items).hash(&mut checksum);
+                        page.next.is_some().hash(&mut checksum);
+                        println!("search-strategy-query {label} page={n} ms={query_ms:.3} checksum={:016x}",
+                                 checksum.finish());
+                        after = page.next;
+                    }
+                }
                 (summary, elapsed)
             }
             _ => panic!("profile mode must be walk, watch, build, or attach"),

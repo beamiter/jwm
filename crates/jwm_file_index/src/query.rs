@@ -221,7 +221,8 @@ impl NameIndex {
                 ..Default::default()
             });
         }
-        let phrase = (size >= 3).then(|| format!("\"{}\"", folded.replace('"', "\"\"")));
+        let phrase = (size >= 3 && !self.benchmark_direct_scan)
+            .then(|| format!("\"{}\"", folded.replace('"', "\"\"")));
         let after = cursor.map_or(&[][..], |c| c.after.as_slice());
         let mut hits = match order {
             SearchOrder::Path => self.path_hits(id, after, &folded, phrase.as_deref(), kind)?,

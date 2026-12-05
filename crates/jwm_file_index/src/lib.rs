@@ -99,6 +99,7 @@ pub struct SearchPage {
 pub struct NameIndex {
     connection: Connection,
     characters: query::CharacterSet,
+    benchmark_direct_scan: bool,
 }
 
 impl NameIndex {
@@ -107,8 +108,15 @@ impl NameIndex {
         let connection = Connection::open_in_memory()?;
         query::register_display_predicate(&connection)?;
         connection.execute_batch(SCHEMA)?;
-        connection.execute_batch(INSERT_TRIGGER)?;
+        let benchmark_direct_scan = std::env::var_os("JWM_FILES_BENCHMARK_DIRECT_SCAN")
+            .as_deref() == Some(std::ffi::OsStr::new("1"));
+        if benchmark_direct_scan {
+            connection.execute_batch("DROP TRIGGER entries_delete")?;
+        } else {
+            connection.execute_batch(INSERT_TRIGGER)?;
+        }
         Ok(Self {
+            benchmark_direct_scan,
             connection,
             characters: query::CharacterSet::default(),
         })
@@ -205,7 +213,9 @@ impl NameIndex {
         // The delete trigger retires the previous names above. Batch new
         // trigrams only during this full rebuild; incremental updates keep
         // both triggers. SQLite rolls back schema and data together.
-        tx.execute_batch("DROP TRIGGER entries_insert")?;
+        if !self.benchmark_direct_scan {
+            tx.execute_batch("DROP TRIGGER entries_insert")?;
+        }
         let mut count = 0usize;
         let mut bytes = 0usize;
         let mut insert = tx.prepare(INSERT_ENTRY)?;
@@ -241,7 +251,9 @@ impl NameIndex {
             return Err(IndexError::Incomplete);
         }
         cancel.check().map_err(IndexError::Walk)?;
-        write_rebuild_trigrams(&tx, id, || cancel.check().map_err(IndexError::Walk))?;
+        if !self.benchmark_direct_scan {
+            write_rebuild_trigrams(&tx, id, || cancel.check().map_err(IndexError::Walk))?;
+        }
         tx.execute(
             "UPDATE roots SET entry_count=?1,path_bytes=?2,max_entries=?4,max_dirs=?5,max_depth=?6,
              show_hidden=?7 WHERE id=?3",
