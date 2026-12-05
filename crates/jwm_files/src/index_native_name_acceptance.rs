@@ -1730,6 +1730,13 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
     );
     if shortcut_flow {
         assert!(query.grab_focus());
+        // GTK selects the whole entry when it receives focus from a
+        // different widget. Start an additive preedit, not a replacement of
+        // the already committed query whose results are under test.
+        let end = query.text_length().into();
+        query.select_region(end, end);
+        assert!(query.selection_bounds().is_none());
+        assert_eq!(query.position(), end);
         let query_has_focus = || {
             gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| {
                 focus == *query.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&query)
@@ -1740,6 +1747,10 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
             || preedit.borrow().last().is_some_and(|text| !text.is_empty()),
             "real Pinyin preedit started with the existing results still visible",
         );
+        assert!(query_has_focus());
+        assert_eq!(query.text().as_str(), "你好");
+        assert_eq!(row_names(&results), ["sub/你好.txt"]);
+        assert_eq!(count(), 1);
         fs::write(receipt.join("result-preedit"), b"").unwrap();
         until(
             || receipt.join("result-preedit-shortcut-sent").is_file(),
