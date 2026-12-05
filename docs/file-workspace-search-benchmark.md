@@ -552,6 +552,45 @@ return-and-second-open comparison must interleave both target orders on
 one compatible host, define the second-open timing boundary, and tally
 failures as well as successes.
 
+### Same-host Folio and JWM correctness preflight
+
+[Run 47547419076](https://github.com/beamiter/jwm/actions/runs/47547419076)
+built release binaries for [Folio v0.8.5 at
+`155b8072`](https://github.com/omacom/folio/tree/155b807249958fdda04a0a4e924b8bc9cec195e2)
+and JWM Files from the `64459b9` product tree. The diagnostic commit
+`9c5d2a24` adds only benchmark fixtures on top of that tree. Each
+corpus-size job ran both binaries on the same private Arch Linux X11
+runner and reused the same corpus and exact manifest. The 10K and
+100K jobs are separate hardware observations; do not pool them.
+
+| Corpus | JWM fresh search | JWM reused search | Folio second open from one query |
+| --- | --- | --- | --- |
+| [10,000 files](https://github.com/beamiter/jwm/actions/runs/47547419076/artifacts/15944222789) | 2/2 exact opens | 2/2 exact opens | 2/2 exact opens |
+| [100,000 files](https://github.com/beamiter/jwm/actions/runs/47547419076/artifacts/15943857848) | 2/2 exact opens | 2/2 exact opens | 2/2 exact opens |
+
+Both apps opened both same-named Unicode files through the native
+default action. The controlled GTK handler recorded the exact paths
+and payload SHA-256 after paint. In this Folio version and private Qt
+fixture, the AT-SPI app tree was present but did not identify the two
+result rows or their selection. The independent Folio check instead
+verified the visible full parent path and unique preview text in the
+selected details pane before Return. The screenshot digest binds each
+selection audit to its saved frame. A swapped-target offline check of
+the preceding 10K captures rejected both incorrect selections. This
+does not generalize to the accessibility of other Folio views or builds.
+
+This is a shared-host correctness preflight, **not** a timing or
+action-count comparison. The JWM reused state and the Folio one-query
+pair exercise different tasks. The order was not interleaved, the Folio
+pilot contains fixed waits, and the sample counts are insufficient.
+A separate timed comparison should interleave matching task states on
+each host, use the same clock boundary for invoking search and the GTK
+handler's after-paint receipt, record observer work separately, and
+retain failed as well as successful attempts. Do not put screenshot
+encoding or offline OCR in a timed interval. Keep the previously
+defined native result-readiness metrics separate if the two apps'
+observations cannot be made equivalent.
+
 ### Orca preview speech pilot
 
 [Run 47506432657](https://github.com/beamiter/jwm/actions/runs/47506432657)
