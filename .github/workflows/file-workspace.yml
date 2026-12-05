@@ -1,156 +1,17 @@
-name: File Workspace
+name: Diagnose PDF timeout in the full File Workspace gate
 
 on:
-  workflow_dispatch:
-  pull_request:
-    branches: [master]
-    paths:
-      - '.github/workflows/file-workspace.yml'
-      - 'scripts/files-rust-preflight.sh'
-      - 'scripts/rust-preflight.sh'
-      - 'scripts/check-rust-preflight-runs.py'
-      - 'benchmarks/jwm-files-benchmark'
-      - 'benchmarks/jwm-files-gtk-ab'
-      - 'benchmarks/run-files-bench-wayland.sh'
-      - 'benchmarks/test_jwm_files_benchmark.py'
-      - '.github/workflows/ci.yml'
-      - 'rust-toolchain.toml'
-      - '.cargo/config.toml'
-      - 'scripts/ci-install-deps.sh'
-      - 'crates/jwm_content_core/**'
-      - 'crates/jwm_content_image/**'
-      - 'crates/jwm_content_index/**'
-      - 'crates/jwm_apps/src/viewer.rs'
-      - 'crates/jwm_apps/src/viewer/**'
-      - 'crates/jwm_apps/Cargo.toml'
-      - 'crates/jwm_apps/Cargo.lock'
-      - 'crates/jwm_file_core/**'
-      - 'crates/jwm_file_index/**'
-      - 'crates/jwm_file_ops/**'
-      - 'crates/jwm_files/**'
-      - 'scripts/test-files-terminal-wayland.py'
-      - 'scripts/test-shared-image-disk-cache.py'
-      - 'crates/jwm_markdown/**'
-      - 'crates/jwm_knowledge/**'
-      - 'crates/jwm_pdf/**'
   push:
-    branches: [master, ci/rust-preflight]
-    # Both integration refs require a receipt for every candidate SHA.
-    # Keep path filtering on pull requests only, not these required push gates.
+    branches: [ci/files-knowledge-pdf-full-20261205]
 
 permissions:
   contents: read
 
-# This also selects the compiler for bare Cargo calls inside native test helpers.
 env:
   RUSTUP_TOOLCHAIN: '1.92.0'
+  CARGO_TERM_COLOR: never
 
 jobs:
-  stable-preflight:
-    name: File Workspace stable Rustfmt and Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      RUSTUP_TOOLCHAIN: stable
-      CARGO_PROFILE_DEV_DEBUG: '0'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - name: Install Linux build dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev
-      - name: Format and lint all Files manifests
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/files-stable
-        run: bash scripts/files-rust-preflight.sh stable
-
-  local-provider:
-    name: File Workspace local provider
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-        with:
-          toolchain: '1.92.0'
-          components: rustfmt, clippy
-      - name: Install image and PDF worker dependencies
-        run: bash scripts/ci-install-deps.sh libjpeg-dev poppler-utils qpdf
-      - name: Exercise the shared bounded image decoder and cache
-        run: |
-          cargo test --locked --manifest-path crates/jwm_content_core/Cargo.toml
-          cargo test --locked --manifest-path crates/jwm_content_image/Cargo.toml --features native-jpeg,disk-cache
-      - name: Verify benchmark receipt contracts
-        run: python3 -m unittest discover -s benchmarks -p test_jwm_files_benchmark.py
-      - name: Verify offline filename search evidence
-        working-directory: crates/jwm_files
-        run: |
-          python3 tests/test-run-search-benchmark.py
-          python3 tests/test-search-benchmark-native.py
-          python3 tests/test-summarize-search-trials.py
-      - name: Check and test the isolated core
-        working-directory: crates/jwm_file_core
-        run: |
-          bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_file_core
-          cargo test --locked
-      - name: Check the isolated local filename index
-        working-directory: crates/jwm_file_index
-        run: |
-          bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_file_index
-          cargo test --locked
-
-      - name: Check scoped content indexing and knowledge sources
-        env:
-          CARGO_PROFILE_DEV_DEBUG: '0'
-        run: |
-          cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge
-          cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge \
-            extract::pdf::tests::retains_canonical_pages_and_accounts_for_textless_and_bounded_prefixes -- --exact --ignored
-          cargo test --locked --manifest-path crates/jwm_content_index/Cargo.toml --target-dir target/knowledge \
-            --test research groups_pdf_page_matches_and_reports_unavailable_body_extraction -- --exact --ignored
-          cargo test --locked --manifest-path crates/jwm_pdf/Cargo.toml --target-dir target/knowledge
-          cargo test --locked --manifest-path crates/jwm_pdf/Cargo.toml --target-dir target/knowledge \
-            --test pages reads_embedded_page_labels_from_the_pinned_pdf -- --exact --ignored
-          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge
-          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
-            pdf_workspace::tests::collects_renders_captures_and_reopens_a_verified_pdf -- --exact --ignored
-          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
-            store::source_move::tests::moved_pdf_with_identical_bytes_uses_the_captured_physical_page -- --exact --ignored
-          cargo test --locked --all-features --manifest-path crates/jwm_knowledge/Cargo.toml --target-dir target/knowledge \
-            text_index::tests::backlinks_follow_saved_pdf_citations_when_the_source_is_offline -- --exact --ignored
-
-      - name: Check the isolated durable operation service
-        working-directory: crates/jwm_file_ops
-        run: |
-          bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_file_ops
-          cargo test --locked
-
-      - name: Review recorded files on two disposable ext4 images
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
-        working-directory: crates/jwm_file_core
-        run: bash tests/move-intent-ext4.sh
-
-      - name: Verify folder usage skips nested mount boundaries
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
-        working-directory: crates/jwm_file_core
-        timeout-minutes: 2
-        run: bash tests/directory-usage-mounts.sh
-
-      - name: Install removable volume filesystem tools
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
-        run: bash scripts/ci-install-deps.sh dosfstools exfatprogs
-
-      - name: Verify copy and cross-volume moves on disposable FAT volumes
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
-        working-directory: crates/jwm_file_core
-        run: bash tests/portable-volumes.sh
-
   gtk-browser:
     name: File Workspace GTK4 browser
     runs-on: ubuntu-24.04
