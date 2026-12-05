@@ -11,13 +11,14 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.92.0'
       CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
       BASELINE: '4b6ba7cacd9f271e5c2e100e9679e89459cdca32'
       CANDIDATE: 'eb3705c2de260b59388365e8c8b4cd00c2d44898'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: '1.92.0'
@@ -39,7 +40,7 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/pdf-target"
           report() {
             local arm="$1" dir="$2" number="$3" profile rc=0
-            profile=$(mktemp -d "$RUNNER_TEMP/pdf-profile.XXXXXX")
+            profile=$(mktemp -d)
             (
               cd "$dir/crates/jwm_files"
               XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" \
@@ -50,7 +51,7 @@ jobs:
                   knowledge_ui::search::tests::native_knowledge_pdf_search_reaches_the_verified_matching_page \
                   -- --exact --ignored --nocapture
             ) >"$output/$arm-$number.log" 2>&1 || rc=$?
-            grep -E 'running 1 test|PDF search phase|test result:|error:|timed out' "$output/$arm-$number.log" || true
+            grep -E 'running 1 test|PDF search phase|test result:|error:|timed out|panicked|assertion failed' "$output/$arm-$number.log" || true
             printf '%s %s exit=%s\n' "$arm" "$number" "$rc" | tee -a "$output/runs.txt"
             rm -rf -- "$profile"
           }
