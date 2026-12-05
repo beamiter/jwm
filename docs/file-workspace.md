@@ -1787,7 +1787,8 @@ watchers remain independent; expanded tree branches are not live-watched.
 
 The confirmed directory is shown as clickable path segments. Middle-clicking a
 breadcrumb segment or sidebar place opens that directory in a new tab, and
-right-clicking a breadcrumb offers **在新标签页打开** and **复制路径**. The ellipsis
+right-clicking a breadcrumb offers **在新标签页打开** and **复制路径**. With the
+breadcrumb focused, Menu or Shift+F10 opens the same actions. The ellipsis
 opens older ancestors when the path is deep. Labels may be shortened, but
 clicks use the underlying native path. **Ctrl+L** opens the address editor.
 With the cursor at the end of the path, **Tab** completes a matching local
