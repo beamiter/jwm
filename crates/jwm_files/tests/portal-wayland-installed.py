@@ -153,7 +153,9 @@ def run(args, out, report):
                "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={work}/no-system-bus",
                "LIBGL_ALWAYS_SOFTWARE": "1", "WINIT_X11_SCALE_FACTOR": "1",
                "GSETTINGS_BACKEND": "memory", "RUST_LOG": "info"}
-        for key, leaf in (("HOME", "home"), ("XDG_RUNTIME_DIR", "run"),
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+        env["XDG_RUNTIME_DIR"] = str(runtime)
+        for key, leaf in (("HOME", "home"),
                           ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"),
                           ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state")):
             (work / leaf).mkdir(mode=0o700, exist_ok=True)
@@ -197,7 +199,7 @@ def run(args, out, report):
         def ipc(key, name, args_=None):
             with socket.socket(socket.AF_UNIX) as conn:
                 conn.settimeout(2)
-                conn.connect(str(work / "run/jwm-ipc.sock"))
+                conn.connect(str(runtime / "jwm-ipc.sock"))
                 peer = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 require(peer[:2] == (jwm.pid, os.getuid()), "wrong inner IPC peer")
                 conn.sendall(json.dumps({key: name, "args": args_ or {}}).encode() + b"\n")
@@ -213,7 +215,7 @@ def run(args, out, report):
             except (OSError, ValueError):
                 return None
             require(version["backend"] == "wayland-winit", "unexpected JWM backend")
-            paths = [p for p in (work / "run").glob("wayland-*") if p.is_socket()]
+            paths = [p for p in runtime.glob("wayland-*") if p.is_socket()]
             require(len(paths) <= 1, "ambiguous inner Wayland display")
             if paths:
                 with socket.socket(socket.AF_UNIX) as check:
@@ -389,7 +391,7 @@ def run(args, out, report):
             document_path = "/org/freedesktop/portal/documents"
             call(documents, document_path, documents, "GetMountPoint", None, "(ay)")
             require(cmd("findmnt", "-n", "-o", "FSTYPE", "--mountpoint",
-                        work / "run/doc", e=native).startswith("fuse."), "no real Documents FUSE mount")
+                        runtime / "doc", e=native).startswith("fuse."), "no real Documents FUSE mount")
             report["flatpak"] = {"app_id": app_id, "fixture_binary_sha256": app_sha, "cases": []}
 
             def lookup_document(path):
@@ -547,8 +549,12 @@ def main():
                                                    "WAYLAND_SOCKET", "XDG_DESKTOP_PORTAL_DIR"))
             or Path(os.environ["HOME"]).resolve() != a.root / "home"
             or Path(os.environ["XDG_DATA_HOME"]).resolve() != a.root / "data"
-            or Path(os.environ["XDG_RUNTIME_DIR"]).resolve() != a.root / "run"):
+            or Path(os.environ["XDG_RUNTIME_DIR"]).resolve() != Path(f"/run/user/{os.getuid()}")):
         p.error("requires an owned CI workspace and a fresh private D-Bus session")
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    lease = runtime.stat()
+    if lease.st_uid != os.getuid() or lease.st_mode & 0o077 or any(runtime.iterdir()):
+        p.error("requires a fresh owner-only canonical login runtime directory")
     a.out.mkdir(parents=True, exist_ok=True)
     with a.jwm.open("rb") as file:
         report = {"jwm_sha256": hashlib.file_digest(file, "sha256").hexdigest(),

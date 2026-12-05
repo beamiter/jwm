@@ -59,9 +59,37 @@ jobs:
         run: |
           set -euo pipefail
           root=$(mktemp -d)
-          trap 'if mountpoint -q "$root/run/doc"; then /usr/bin/fusermount3 -uz "$root/run/doc" || true; fi; rm -rf -- "$root"' EXIT
+          fixture="jwmfx${GITHUB_RUN_ID}"
+          runtime=
+          created=false
+          results="$PWD/evidence/native"
+          cleanup() {
+            if sudo test -d "$root/evidence"; then
+              sudo cp -a -- "$root/evidence" "$results"
+              sudo chown -R "$(id -u):$(id -g)" "$results"
+            fi
+            if [[ -n "$runtime" ]]; then
+              if mountpoint -q "$runtime/doc"; then
+                sudo -u "$fixture" /usr/bin/fusermount3 -uz "$runtime/doc" || true
+              fi
+              if ! mountpoint -q "$runtime/doc"; then sudo rm -rf -- "$runtime"; fi
+            fi
+            if [[ "$created" == true ]]; then sudo userdel "$fixture"; fi
+            sudo rm -rf -- "$root"
+          }
+          trap cleanup EXIT
+          ! getent passwd "$fixture" || { echo 'isolated fixture account exists' >&2; exit 1; }
+          sudo useradd --no-create-home --user-group --home-dir "$root/home" "$fixture"
+          created=true
+          candidate="/run/user/$(id -u "$fixture")"
+          if [[ -e "$candidate" || -L "$candidate" ]]; then
+            echo 'fixture runtime directory already exists' >&2
+            exit 1
+          fi
+          sudo install -d -m 0700 -o "$fixture" -g "$fixture" "$candidate"
+          runtime="$candidate"
           install -d -m 0700 "$root/home/.local/libexec" "$root/config/xdg-desktop-portal" "$root/data/dbus-1/services" \
-            "$root/data/xdg-desktop-portal/portals" "$root/cache" "$root/state" "$root/run"
+            "$root/data/xdg-desktop-portal/portals" "$root/cache" "$root/state" "$root/bin"
           binary="$root/home/.local/libexec/jwm-portal"
           install -m755 target/release/jwm-portal "$binary"
           install -m644 portal/dist/jwm.portal "$root/data/xdg-desktop-portal/portals/jwm.portal"
@@ -72,14 +100,19 @@ jobs:
           broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
           gtk=$(dpkg -L xdg-desktop-portal-gtk | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal-gtk$')
           test -x "$broker" && test -x "$gtk"
-          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME="$root/home" \
+          install -m755 target/release/jwm "$root/bin/jwm"
+          install -m644 crates/jwm_files/tests/portal-wayland-installed.py "$root/bin/driver.py"
+          install -m644 crates/jwm_files/tests/portal-flatpak-client.c "$root/bin/client.c"
+          sudo chown -R "$fixture:$fixture" "$root"
+          cd /
+          sudo -u "$fixture" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME="$root/home" \
             XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XDG_CACHE_HOME="$root/cache" \
-            XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"  XDG_CURRENT_DESKTOP=JWM \
+            XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$runtime" XDG_CURRENT_DESKTOP=JWM \
             JWM_INSTALLED_PORTAL_ISOLATED=1 GSETTINGS_BACKEND=memory \
             timeout -k 10s 180s dbus-run-session -- /usr/bin/python3 -I \
-              crates/jwm_files/tests/portal-wayland-installed.py --root "$root" --out "$PWD/evidence/native" \
-              --jwm "$PWD/target/release/jwm" --broker "$broker" --gtk "$gtk" \
-              --flatpak-source "$PWD/crates/jwm_files/tests/portal-flatpak-client.c"
+              "$root/bin/driver.py" --root "$root" --out "$root/evidence" \
+              --jwm "$root/bin/jwm" --broker "$broker" --gtk "$gtk" \
+              --flatpak-source "$root/bin/client.c"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

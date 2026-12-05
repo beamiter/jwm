@@ -108,9 +108,12 @@ main(int argc, char **argv)
     const char *runtime = g_getenv("XDG_RUNTIME_DIR");
     g_autofree char *mount = runtime ? g_build_filename(runtime, "doc", NULL) : NULL;
     g_autofree char *prefix = mount ? g_strconcat(mount, "/", NULL) : NULL;
-    if (!document || !prefix || !g_str_has_prefix(document, prefix) ||
-        !direct_denied(source) || !direct_denied(decoy))
+    gboolean denied_source = direct_denied(source), denied_decoy = direct_denied(decoy);
+    if (!document || !prefix || !g_str_has_prefix(document, prefix) || !denied_source || !denied_decoy) {
+        g_printerr("grant-path diagnostic: uri=%s mount=%s direct-denied=%d decoy-denied=%d\n",
+                   uri, mount ? mount : "(unset)", denied_source, denied_decoy);
         fail("not a grant through the app-scoped document mount");
+    }
     const char *crossing = document + strlen(prefix);
     const char *sep = strchr(crossing, '/');
     if (!sep || sep == crossing || !g_str_equal(sep + 1, target))
