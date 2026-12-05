@@ -188,6 +188,25 @@ impl NameIndex {
         self.rebuild_inner(id, scope, options, cancel, Some(watch))
     }
 
+    // Separate diagnostics for the full rebuild only. Relative times share
+    // one process-local origin and never contain file or query data.
+    fn rebuild_phase(phase: &'static str) {
+        static START: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+        let Some(origin) = START.get_or_init(|| {
+            (std::env::var_os("JWM_FILES_BENCHMARK_PHASES").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(std::time::Instant::now)
+        }) else {
+            return;
+        };
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "jwm-index-build-phase-v1 {phase} {}",
+            origin.elapsed().as_nanos()
+        );
+    }
+
     fn rebuild_inner(
         &mut self,
         id: i64,
@@ -228,6 +247,7 @@ impl NameIndex {
             };
             written = insert_entry(&mut insert, &mut self.characters, id, entry.relative, item);
         };
+        Self::rebuild_phase("walk-and-row-inserts-started");
         let summary = match watch {
             Some(watch) => {
                 visit_watched_local_index(&root, identity, options, cancel, watch, &mut visit)
@@ -237,11 +257,14 @@ impl NameIndex {
         .map_err(IndexError::Walk)?;
         written?;
         drop(insert);
+        Self::rebuild_phase("walk-and-row-inserts-finished");
         if summary.incomplete {
             return Err(IndexError::Incomplete);
         }
         cancel.check().map_err(IndexError::Walk)?;
+        Self::rebuild_phase("trigram-fill-started");
         write_rebuild_trigrams(&tx, id, || cancel.check().map_err(IndexError::Walk))?;
+        Self::rebuild_phase("trigram-fill-finished");
         tx.execute(
             "UPDATE roots SET entry_count=?1,path_bytes=?2,max_entries=?4,max_dirs=?5,max_depth=?6,
              show_hidden=?7 WHERE id=?3",
@@ -255,7 +278,9 @@ impl NameIndex {
                 options.show_hidden
             ],
         )?;
+        Self::rebuild_phase("sqlite-commit-started");
         tx.commit()?;
+        Self::rebuild_phase("sqlite-commit-finished");
         Ok((fresh, summary))
     }
 
