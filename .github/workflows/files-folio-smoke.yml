@@ -32,7 +32,7 @@ jobs:
           pacman -S --noconfirm --needed cmake ninja gcc make pkgconf glib2 fontconfig zlib \
             qt6-base qt6-declarative qt6-imageformats qt6-multimedia qt6-svg qt6-wayland \
             libarchive xdg-utils mesa xorg-server-xvfb xorg-xauth xdotool xclip dbus \
-            noto-fonts-cjk imagemagick python
+            noto-fonts-cjk imagemagick python python-gobject gtk3 desktop-file-utils
           useradd -M folio-test
       - name: Build frozen upstream Folio, not a distribution package
         run: |
@@ -40,50 +40,100 @@ jobs:
           dir="$RUNNER_TEMP/folio-smoke"
           mkdir -p "$dir"
           test "$(git -C folio-source rev-parse HEAD)" = "$FOLIO_SOURCE"
-          printf 'folio-source=%s\njwm-fixture-source=%s\n' "$FOLIO_SOURCE" "$(git rev-parse HEAD)" > "$dir/source.txt"
+          printf 'folio-source=%s\njwm-fixture-source=%s\n' "$FOLIO_SOURCE" "$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)" > "$dir/source.txt"
           cat /etc/os-release >> "$dir/source.txt"
           pacman -Q qt6-base qt6-declarative mesa >> "$dir/source.txt"
           cmake -S folio-source -B "$RUNNER_TEMP/folio-build" -G Ninja \
             -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release 2>&1 | tee "$dir/configure.log"
           cmake --build "$RUNNER_TEMP/folio-build" --parallel 2 2>&1 | tee "$dir/build.log"
           sha256sum "$RUNNER_TEMP/folio-build/folio" > "$dir/folio.sha256"
-      - name: Capture a real recursive search on the shared 10K fixture
-        shell: bash
+      - name: Open both duplicate search results through the private painted viewer
+        timeout-minutes: 6
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/folio-smoke"
           chown folio-test "$dir"
-          runuser -u folio-test -- bash -s -- "$RUNNER_TEMP/folio-build/folio" "$dir" <<'PRIVATE'
+          viewer="$GITHUB_WORKSPACE/crates/jwm_files/tests/search_benchmark_viewer.py"
+          runuser -u folio-test -- bash -s -- "$RUNNER_TEMP/folio-build/folio" "$dir" "$viewer" <<'PRIVATE'
           set -euo pipefail
           folio="$1"
           dir="$2"
+          viewer="$3"
           profile=$(mktemp -d)
           trap 'rm -rf -- "$profile"' EXIT
           /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py "$profile/corpus" --files 10000 > "$dir/manifest.json"
           export HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data"
           export XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/run"
-          install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
-          export QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software LANG=C.UTF-8
+          install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME/applications" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          cat > "$XDG_DATA_HOME/applications/org.jwm.SearchBenchmarkViewer.desktop" <<DESKTOP
+          [Desktop Entry]
+          Type=Application
+          Name=JWM search benchmark viewer
+          Exec=/usr/bin/python3 "$viewer" %f
+          MimeType=text/plain;
+          Terminal=false
+          NoDisplay=true
+          DESKTOP
+          cat > "$XDG_CONFIG_HOME/mimeapps.list" <<'MIME'
+          [Default Applications]
+          text/plain=org.jwm.SearchBenchmarkViewer.desktop;
+          [Added Associations]
+          text/plain=org.jwm.SearchBenchmarkViewer.desktop;
+          MIME
+          update-desktop-database "$XDG_DATA_HOME/applications"
+          export QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software LANG=C.UTF-8 GSETTINGS_BACKEND=memory
+          export JWM_SEARCH_PROFILE_ROOT="$profile" JWM_SEARCH_OUTPUT_ROOT="$dir" JWM_SEARCH_CORPUS_PARENT="$profile/corpus"
           unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
           dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp -noreset' bash -s -- \
             "$folio" "$profile/corpus/search-root" "$dir" <<'SH'
           set -euo pipefail
-          "$1" "$2" > "$3/folio.log" 2>&1 &
-          app=$!
-          trap 'kill "$app" 2>/dev/null || :; wait "$app" 2>/dev/null || :' EXIT
-          window=$(timeout 20 xdotool search --sync --onlyvisible --pid "$app" | head -n 1)
-          xdotool windowsize "$window" 1540 940
-          xdotool windowfocus --sync "$window"
-          xdotool getwindowname "$window" > "$3/window-title.txt"
-          import -window "$window" "$3/before.png"
-          xdotool key --clearmodifiers slash
-          printf '%s' '机房交接' | xclip -selection clipboard -in
-          xdotool key --clearmodifiers ctrl+v
-          sleep 2
-          import -window "$window" "$3/search.png"
-          xdotool key --clearmodifiers Down
-          import -window "$window" "$3/after-down.png"
-          printf 'Native capture only; no result identity, open receipt or comparison score asserted.\n' > "$3/limitations.txt"
+          export JWM_SEARCH_PRIVATE_DISPLAY="$DISPLAY"
+          gio mime text/plain > "$3/default-handler.txt"
+          grep -Fq org.jwm.SearchBenchmarkViewer.desktop "$3/default-handler.txt"
+          app=
+          trap 'if [[ -n "$app" ]]; then kill "$app" 2>/dev/null || :; wait "$app" 2>/dev/null || :; fi' EXIT
+          for candidate in alpha beta; do
+            export JWM_SEARCH_VIEWER_EVENTS="$3/$candidate.jsonl"
+            "$1" "$2" > "$3/$candidate-folio.log" 2>&1 &
+            app=$!
+            window=$(timeout 20 xdotool search --sync --onlyvisible --pid "$app" | head -n 1)
+            xdotool windowsize "$window" 1540 940
+            xdotool windowfocus --sync "$window"
+            sleep .25
+            xdotool key --clearmodifiers slash
+            printf '%s' '机房交接' | xclip -selection clipboard -in
+            xdotool key --clearmodifiers ctrl+v
+            sleep 2
+            xdotool key --clearmodifiers Down
+            if [[ "$candidate" == beta ]]; then xdotool key --clearmodifiers Down; fi
+            sleep .25
+            import -window "$window" "$3/$candidate-before-open.png"
+            xdotool key --clearmodifiers Return
+            for attempt in $(seq 1 80); do
+              [[ -s "$JWM_SEARCH_VIEWER_EVENTS" ]] && break
+              sleep .15
+            done
+            python3 - "$2" "$3" "$candidate" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root, out, target = map(Path, sys.argv[1:])
+          candidate = f"projects/{target}/records/机房交接.txt"
+          expected = json.loads((out / "manifest.json").read_text())["target_paths"][candidate]
+          [receipt] = list(map(json.loads, (out / f"{target}.jsonl").read_text().splitlines()))
+          assert receipt["event"] == "visible-open" and receipt["paint_boundary"] == "gdk-frame-clock-after-paint"
+          assert Path(receipt["opened_path"]) == root / candidate, receipt
+          assert receipt["opened_sha256"] == expected["sha256"] and receipt["opened_content"] == expected["content"]
+          print(f"Folio opened exact {candidate}: {receipt['opened_sha256']}")
+          PY
+            view=$(timeout 5 xdotool search --sync --onlyvisible --name '^JWM search benchmark viewer$' | head -n 1)
+            import -window "$view" "$3/$candidate-viewer.png"
+            xdotool windowfocus --sync "$view"
+            xdotool key --clearmodifiers ctrl+w
+            kill "$app"
+            wait "$app" || :
+            app=
+          done
+          printf 'Two correctness observations only. No timing or cross-manager rank.\n' > "$3/limitations.txt"
           SH
           PRIVATE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
