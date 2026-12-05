@@ -53,6 +53,8 @@ pub(crate) enum Busy {
 struct Published {
     scope: Option<IndexScope>,
     limited_monitoring: bool,
+    #[cfg(test)]
+    trigrams_ready: bool,
 }
 
 struct Service {
@@ -71,6 +73,8 @@ struct ExpansionGate(Mutex<ExpansionState>);
 struct ExpansionState {
     owners: usize,
     active: Option<Cancellation>,
+    #[cfg(test)]
+    pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
 }
 
 enum ExpansionPoll<T> {
@@ -117,6 +121,28 @@ impl ExpansionGate {
                 state.active = Some(cancel.clone());
                 ExpansionPoll::Armed(cancel)
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn pause_next(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (notice, armed) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).pause = Some((notice, wait));
+        (armed, release)
+    }
+
+    #[cfg(test)]
+    fn pause_if_requested(&self) {
+        let pause = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pause
+            .take();
+        if let Some((notice, wait)) = pause {
+            let _ = notice.send(());
+            let _ = wait.recv_timeout(Duration::from_secs(10));
         }
     }
 
@@ -362,6 +388,8 @@ fn serve(
         *published.lock().unwrap_or_else(|e| e.into_inner()) = Published {
             scope: index.published_scope(),
             limited_monitoring: index.limited_monitoring(),
+            #[cfg(test)]
+            trigrams_ready: index.trigrams_ready_for_test(),
         };
     };
     let mut index: Option<cache::RootIndex> = None;
@@ -395,8 +423,12 @@ fn serve(
                     ExpansionPoll::Disconnected => return,
                     ExpansionPoll::Idle => continue,
                     ExpansionPoll::Armed(cancel) => {
+                        #[cfg(test)]
+                        expansion.pause_if_requested();
                         index.expand_trigrams(&cancel);
                         expansion.finish();
+                        #[cfg(test)]
+                        publish(index);
                         continue;
                     }
                 }
@@ -527,6 +559,116 @@ mod tests {
         gate.send(&send, 13).unwrap();
         assert!(matches!(gate.poll(&receive), ExpansionPoll::Request(13)));
         gate.close();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable canonical 10k or 100k filename fixture"]
+    fn staged_index_repeated_queries_keep_scope_and_preempt_background_work() {
+        use jwm_file_core::DirectoryHandle;
+
+        let _cache = CACHE_TEST.lock().unwrap();
+        let root = PathBuf::from(std::env::var_os("JWM_FILE_SEARCH_PILOT_ROOT").unwrap());
+        let files = std::env::var("JWM_FILE_SEARCH_PROFILE_FILES")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let expect_staged = match files {
+            10_000 => false,
+            100_000 => true,
+            _ => panic!("expected canonical 10k or 100k fixture"),
+        };
+        let identity = DirectoryHandle::open(&root).unwrap().identity();
+        let (worker, ready) = IndexWorker::start(root.clone(), identity).unwrap();
+        let phase = || worker.service.published.lock().unwrap().trigrams_ready;
+        let hold = expect_staged.then(|| worker.service.expansion.pause_next());
+        let summary = receive(ready).unwrap();
+        assert!(!summary.incomplete);
+        assert!(!worker.limited_monitoring());
+        assert_eq!(phase(), !expect_staged);
+        let expected = [
+            "projects/alpha/records/机房交接.txt".as_bytes().to_vec(),
+            "projects/beta/records/机房交接.txt".as_bytes().to_vec(),
+        ];
+        let first = if let Some((armed, release)) = hold {
+            armed.recv_timeout(Duration::from_secs(10)).unwrap();
+            let foreground = worker
+                .query("机房交接".into(), None, SearchOrder::Path)
+                .unwrap();
+            release.send(()).unwrap();
+            let result = receive(foreground).unwrap();
+            assert!(!phase(), "racing foreground must prevent staged commit");
+            println!("staged-index foreground query preempted an armed expansion");
+            result
+        } else {
+            receive(
+                worker
+                    .query("机房交接".into(), None, SearchOrder::Path)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(first.paths, expected);
+        let dense = receive(
+            worker
+                .query("entry-".into(), None, SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        let cursor = dense.next.unwrap();
+        let tail = receive(
+            worker
+                .query("entry-".into(), Some(cursor.clone()), SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tail.paths.len(), 50);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !phase() {
+            assert!(
+                Instant::now() < deadline,
+                "quiet expansion did not become ready"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let again = receive(
+            worker
+                .query("机房交接".into(), None, SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        let same_page = receive(
+            worker
+                .query("entry-".into(), Some(cursor), SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again.scope, first.scope);
+        assert_eq!(again.paths, first.paths);
+        assert_eq!(again.items, first.items);
+        assert_eq!(same_page.scope, tail.scope);
+        assert_eq!(same_page.paths, tail.paths);
+        assert_eq!(same_page.items, tail.items);
+        let changed = "projects/alpha/records/机房交接-变更.txt";
+        fs::rename(
+            root.join(std::str::from_utf8(&expected[0]).unwrap()),
+            root.join(changed),
+        )
+        .unwrap();
+        let latest = receive(
+            worker
+                .query("机房交接".into(), None, SearchOrder::Path)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(latest.scope, first.scope);
+        assert_eq!(
+            latest.paths,
+            [changed.as_bytes().to_vec(), expected[1].clone()]
+        );
+        assert_eq!(latest.items, first.items);
+        println!(
+            "staged-index files={files} scoped-first-and-repeat exact, cursor stable, live rename fresh"
+        );
     }
 
     #[test]

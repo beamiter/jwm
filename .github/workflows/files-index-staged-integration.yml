@@ -1,0 +1,69 @@
+name: Files staged-index integrated fixture
+on:
+  push:
+    branches: [ci/files-index-staged-integration-dec5]
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 35
+    steps:
+      - name: Prepare Git
+        run: pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install dependencies on the disposable runner
+        run: |
+          pacman -S --noconfirm --needed rust gcc make pkgconf libjpeg-turbo gtk4 glib2-devel python
+          useradd -M files-test
+      - name: Build and verify the exact release search worker
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/staged-integration-evidence"
+          mkdir -m 0755 "$dir"
+          git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD 'HEAD^{tree}' | tee "$dir/revision.txt"
+          rustc --version --verbose > "$dir/toolchain.txt"
+          export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$RUNNER_TEMP/jwm-target"
+          cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml \
+            --bin jwm-files --no-run --message-format=json-render-diagnostics > "$dir/build.jsonl"
+          python - "$dir/build.jsonl" <<'PY' > "$dir/binary.txt"
+          import json,sys
+          from pathlib import Path
+          rows=[json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+          xs=[r["executable"] for r in rows if r["reason"]=="compiler-artifact" and
+              r["target"]["name"]=="jwm-files" and r["profile"]["test"] and r.get("executable")]
+          assert len(xs)==1, xs
+          print(xs[0])
+          PY
+          binary=$(cat "$dir/binary.txt")
+          sha256sum "$binary" > "$dir/binary.sha256"
+          runuser -u files-test -- "$binary" 'index_worker::' --nocapture --test-threads=1 \
+            2>&1 | tee "$dir/tests.log"
+          data=$(mktemp -d /tmp/staged-index-fixture.XXXXXX)
+          trap 'rm -rf -- "$data"' EXIT
+          chown files-test "$data"
+          for size in 10000 100000; do
+            runuser -u files-test -- /usr/bin/python3 crates/jwm_files/tests/make-search-benchmark-corpus.py \
+              "$data/corpus-$size" --files "$size" > "$dir/manifest-$size.json"
+            sha256sum "$data/corpus-$size/manifest.json" > "$dir/corpus-$size.sha256"
+            runuser -u files-test -- env \
+              JWM_FILE_SEARCH_PILOT_ROOT="$data/corpus-$size/search-root" \
+              JWM_FILE_SEARCH_PROFILE_FILES="$size" \
+              "$binary" 'index_worker::tests::staged_index_repeated_queries_keep_scope_and_preempt_background_work' \
+              --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$dir/staged-$size.log"
+            grep -F "staged-index files=$size scoped-first-and-repeat exact, cursor stable, live rename fresh" "$dir/staged-$size.log"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: staged-file-index-integration
+          path: ${{ runner.temp }}/staged-integration-evidence
+          if-no-files-found: warn
+          retention-days: 7

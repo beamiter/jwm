@@ -244,6 +244,11 @@ impl RootIndex {
         (!self.rebuild_due).then_some(self.scope)
     }
 
+    #[cfg(test)]
+    pub fn trigrams_ready_for_test(&self) -> bool {
+        self.db.trigrams_ready()
+    }
+
     pub fn can_expand_trigrams(&self) -> bool {
         !self.rebuild_due
             && !self.limited_monitoring()
