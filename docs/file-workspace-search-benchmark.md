@@ -526,3 +526,28 @@ observations per supported state and corpus size. Treat continuity
 after returning from an opened file as a separate task: prove that the
 original search surface and scope survive, then open the other result
 and verify its different digest without silently rerunning the search.
+
+### Same-query return and second-open pilots
+
+On the 10K duplicate-name fixture, both managers opened two different
+files from **one** submitted query, with no refresh or re-entry. These
+are independent correctness pilots, not a same-host comparison:
+
+| Manager and fixture | Native route and result |
+| --- | --- |
+| [Folio v0.8.4, run 47490300410](https://github.com/beamiter/jwm/actions/runs/47490300410), private Arch X11 with Qt 6.12.1 | Down and Return opened alpha. After closing the text viewer, the same Folio window and process opened beta with Down and Return. |
+| [JWM Files, run 47491917809](https://github.com/beamiter/jwm/actions/runs/47491917809), release build from master `d09ec8a` plus diagnostic-only harness, private Ubuntu X11 | Selected beta and pressed Return. After closing the viewer, AT-SPI verified the original query, list order and selection in the same search window. Selected alpha from those results and pressed Return. |
+
+The independent GTK text handler recorded two ordered after-paint
+receipts per pilot. The exact path, full SHA-256 and decoded text matched
+for each result. The JWM artifact includes `same-query-pair.json`, both
+viewer captures and a native-completion status of 0. Its workflow still
+returned 1 at the separate comparative validator because a single pair
+does not meet the required sample counts, not because either native
+open failed.
+
+Do not use these observations for a latency or action-count ranking:
+the hosts, selection routes and observation overhead differ. A formal
+return-and-second-open comparison must interleave both target orders on
+one compatible host, define the second-open timing boundary, and tally
+failures as well as successes.
