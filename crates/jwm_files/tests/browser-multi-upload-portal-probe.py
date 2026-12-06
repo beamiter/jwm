@@ -81,7 +81,7 @@ def visible(pid):
     return set(found.stdout.splitlines())
 
 
-def select_when_ready(pid, window):
+def select_when_ready(pid, window, label="Select"):
     title = xdo("getwindowname", window, capture_output=True, text=True).stdout.strip()
     assert title
 
@@ -96,7 +96,7 @@ def select_when_ready(pid, window):
             if node is None:
                 continue
             in_dialog = in_dialog or node.name == title
-            if in_dialog and node.name == "Select" and node.getRole() == pyatspi.ROLE_PUSH_BUTTON:
+            if in_dialog and node.name == label and node.getRole() == pyatspi.ROLE_PUSH_BUTTON:
                 states = node.getState()
                 if all(states.contains(state) for state in
                        (pyatspi.STATE_SHOWING, pyatspi.STATE_ENABLED, pyatspi.STATE_SENSITIVE)):
@@ -282,22 +282,25 @@ def main():
                     expected = {"id": field, "type": "change", "count": 1, "name": desired.name,
                                 "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
                 elif field.startswith("multi"):
-                    xdo("key", "--clearmodifiers", "ctrl+l")
-                    subprocess.run(("xclip", "-selection", "clipboard", "-in"),
-                                   input=os.fsencode(fixture) + b"/", stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, check=True, timeout=4)
-                    xdo("key", "--clearmodifiers", "ctrl+v")
-                    xdo("key", "--clearmodifiers", "Return")
+                    # Chrome's accepted single-file control left this actual
+                    # portal in the intended temporary folder. The two exact
+                    # filename rows prove readiness before entering selection
+                    # and avoid changing to the alternate typed-location UI.
                     rect = dict(line.split("=",1) for line in xdo(
                         "getwindowgeometry", "--shell",window,capture_output=True,text=True).stdout.splitlines()
                                 if "=" in line)
                     dims=tuple(int(rect[key]) for key in ("X","Y","WIDTH","HEIGHT"))
                     title=xdo("getwindowname",window,capture_output=True,text=True).stdout.strip()
-                    click_exact_files(title,window,gtk_pid,(desired,second),dims)
+                    try:
+                        click_exact_files(title,window,gtk_pid,(desired,second),dims)
+                    except Exception:
+                        subprocess.run(("import","-window",window,str(out/f"browser-{field}-selection-failed.png")),
+                                       check=False,timeout=5)
+                        raise
                     subprocess.run(("import","-window",window,str(out/f"browser-{field}-selected.png")),
                                    check=True,timeout=5)
                     if field == "multi":
-                        select_when_ready(gtk_pid,window)
+                        select_when_ready(gtk_pid,window,label="Open")
                         contents = [(desired,payload),(second,second_payload)]
                         expected = {"id":field,"type":"change","count":2,"files":
                             sorted([{"name":p.name,"size":len(data),"sha256":hashlib.sha256(data).hexdigest()}
