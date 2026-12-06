@@ -22,6 +22,7 @@ VIEWER = "JWM search benchmark viewer"
 BASENAME = "handoff 机房.txt"
 QUERY = "handoff"
 MIME = "org.jwm.SearchProbe.desktop"
+STOCK = "Stock GTK scoped menu control"
 
 
 def nodes(tree):
@@ -59,6 +60,29 @@ def desktop(root, scope):
                       JWM_SEARCH_CORPUS_PARENT=str(scope))
 
 
+def stock_menu():
+    gi.require_version("Gtk","4.0")
+    from gi.repository import Gio, Gtk
+    Gtk.init()
+    app=Gtk.Application(application_id="org.jwm.StockMenuProbe")
+    def activate(app):
+        win=Gtk.ApplicationWindow(application=app,title=STOCK,default_width=520,default_height=260)
+        menu=Gio.Menu()
+        group=Gio.Menu()
+        target=Gio.Menu()
+        item=Gio.SimpleAction.new("stock-leaf",None)
+        win.add_action(item)
+        target.append("Stock unique leaf text","win.stock-leaf")
+        group.append_submenu("Stock unique submenu text",target)
+        group.append("Stock sibling text","win.stock-leaf")
+        menu.append_section(None,group)
+        button=Gtk.MenuButton(label="Stock actions",menu_model=menu)
+        win.set_child(button)
+        win.present()
+    app.connect("activate",activate)
+    return app.run([sys.argv[0]])
+
+
 def main(binary, root):
     assert os.geteuid() != 0 and os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     assert not any(os.environ.get(k) for k in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK"))
@@ -94,6 +118,38 @@ def main(binary, root):
         assert "DISPLAY" not in os.environ and seat.anchor.poll() is None
         Atspi.init()
         Atspi.set_timeout(750, 1000)
+        # Use exactly the same GTK4 popover menu type on the owned Wayland
+        # server, before launching Files. This distinguishes toolkit names
+        # from app-specific accessibility exposure.
+        stock_log=(root / "stock.log").open("w")
+        control=subprocess.Popen([sys.executable,__file__,"--stock"],stdout=stock_log,stderr=stock_log)
+        try:
+            def stock_surface():
+                assert control.poll() is None, "stock GTK control exited"
+                return unique(n for n in nodes(seat.message("-t","get_tree"))
+                              if n.get("pid")==control.pid and n.get("name")==STOCK)
+            stock=fixture.wait_for(stock_surface,"stock GTK window mapped")
+            assert all(x.get("success") for x in seat.message(f'[con_id={stock["id"]}] focus'))
+            fixture.wait_for(lambda: stock_surface()["focused"],"stock GTK window focused")
+            fixture.verify_owned_socket(seat.wayland,seat.owner)
+            fixture.run("wtype","-k","Shift_L","-s","120","-k","Tab","-s","180","-k","space")
+            def stock_items():
+                access=fixture.shared.application(Atspi,control.pid)
+                if access is None:
+                    return None
+                items=[{"role":n.get_role_name(),"name":n.get_name(),
+                        "description":n.get_description(),
+                        "focused":n.get_state_set().contains(Atspi.StateType.FOCUSED)}
+                       for n in fixture.shared.descendants(access)
+                       if n.get_role() in (Atspi.Role.MENU,Atspi.Role.MENU_ITEM)
+                       and n.get_state_set().contains(Atspi.StateType.SHOWING)]
+                return items if any(x["role"]=="menu item" for x in items) else None
+            observation=fixture.wait_for(stock_items,"stock GTK menu has showing accessible items")
+            emit("stock-menu-observation",nodes=observation)
+            fixture.run("grim",str(root / "stock-menu.png"))
+        finally:
+            fixture.stop_process(control)
+            stock_log.close()
         app = subprocess.Popen([str(binary), str(scope)], stdout=log, stderr=log,
                                env={**os.environ, "WAYLAND_DEBUG":"client"})
         try:
@@ -330,4 +386,6 @@ def main(binary, root):
 
 
 if __name__=="__main__":
+    if sys.argv[1:]==["--stock"]:
+        raise SystemExit(stock_menu())
     main(Path(sys.argv[1]).resolve(strict=True),Path(sys.argv[2]).resolve())

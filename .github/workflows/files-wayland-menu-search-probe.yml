@@ -6,7 +6,11 @@ permissions:
   contents: read
 jobs:
   wayland:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-24.04, ubuntu-26.04]
     timeout-minutes: 20
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -20,10 +24,11 @@ jobs:
           toolchain: '1.92.0'
       - name: Install native Wayland and private AT-SPI dependencies
         run: |
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev dbus-x11 at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-gi desktop-file-utils sway wtype grim
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev dbus-x11 at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-gi desktop-file-utils sway wtype grim fonts-noto-cjk
       - name: Build default Files only
         run: |
           set -euo pipefail
+          dpkg-query -W libgtk-4-1 at-spi2-core sway || true
           git rev-parse HEAD 'HEAD^{tree}' > "$RUNNER_TEMP/files-native-revision.txt"
           /usr/bin/python3 -m py_compile crates/jwm_files/tests/files-wayland-menu-search-probe.py
           cargo build --locked --manifest-path crates/jwm_files/Cargo.toml
@@ -36,13 +41,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: files-native-wayland-search-menu
+          name: files-native-wayland-search-menu-${{ matrix.image }}
           path: |
             ${{ runner.temp }}/files-native-revision.txt
             ${{ runner.temp }}/files-native-binary.txt
             /tmp/fw-${{ github.run_id }}/steps.jsonl
             /tmp/fw-${{ github.run_id }}/viewer.jsonl
             /tmp/fw-${{ github.run_id }}/sway.log
+            /tmp/fw-${{ github.run_id }}/stock.log
             /tmp/fw-${{ github.run_id }}/files.log
             /tmp/fw-${{ github.run_id }}/*.png
           retention-days: 7
