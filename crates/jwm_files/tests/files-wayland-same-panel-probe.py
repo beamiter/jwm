@@ -143,7 +143,12 @@ def main(binary, root):
 
             def text(n):
                 value=n.get_text_iface()
-                return value.get_text(0,value.get_character_count()) if value else ""
+                if value is None:
+                    return ""
+                # The GI Accessible.get_text accessor shadows the actual
+                # Text.get_text(start, end) method on this GTK stack.
+                count=Atspi.Text.get_character_count(value)
+                return Atspi.Text.get_text(value,0,min(count,4096)) if count>0 else ""
 
             def rows():
                 window=accessible_for(app.pid,SEARCH)
@@ -225,12 +230,12 @@ def main(binary, root):
             for index,label in enumerate(("alpha","beta")):
                 node=wait(lambda: rows().get(label), f"{label} row exposes exact parent")
                 iface=node.get_component_iface()
-                assert iface is not None and iface.grab_focus(), "AT-SPI could not focus exact result"
+                assert iface is not None and Atspi.Component.grab_focus(iface), "AT-SPI could not focus exact result"
                 # Use the real list selection interface only if focus did not
                 # select the row. This is not presented as an all-keyboard test.
                 if not node.get_state_set().contains(Atspi.StateType.SELECTED):
                     selector=node.get_parent().get_selection_iface()
-                    assert selector is not None and selector.select_child(node.get_index_in_parent()), "exact row cannot be selected"
+                    assert selector is not None and Atspi.Selection.select_child(selector,node.get_index_in_parent()), "exact row cannot be selected"
                 wait(lambda: (item:=rows().get(label)) and all(item.get_state_set().contains(state)
                      for state in (Atspi.StateType.FOCUSED, Atspi.StateType.SELECTED)), f"{label} exact row selected and focused")
                 send(app.pid,panel["id"],["-k","Return"],title=SEARCH)
