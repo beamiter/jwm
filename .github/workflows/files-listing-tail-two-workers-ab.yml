@@ -1,4 +1,4 @@
-name: Files ordered metadata tail: serial versus two workers
+name: "Files ordered metadata tail: serial versus two workers"
 on:
   push:
     branches: [ci/files-listing-tail-two-workers-ab]
