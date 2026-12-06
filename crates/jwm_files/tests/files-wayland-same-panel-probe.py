@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Diagnostic: native Wayland Files opens two matching documents from one panel."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi, GLib
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("sftp_display", HERE / "sftp-native-open.py")
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+SEARCH = "JWM Files · 查找子目录文件名"
+VIEWER = "JWM search benchmark viewer"
+BASENAME = "handoff 机房.txt"
+QUERY = "handoff"
+MIME = "org.jwm.SearchProbe.desktop"
+
+
+def nodes(tree):
+    yield tree
+    for child in tree.get("nodes", []) + tree.get("floating_nodes", []):
+        yield from nodes(child)
+
+
+def unique(items):
+    items = list(items)
+    assert len(items) <= 1, "identity was ambiguous"
+    return next(iter(items), None)
+
+
+def quote(arg):
+    value = str(arg)
+    assert re.fullmatch(r"[/a-zA-Z0-9_.-]+", value), value
+    return value
+
+
+def desktop(root, scope):
+    applications = root / "data" / "applications"
+    applications.mkdir()
+    (applications / MIME).write_text(
+        f"[Desktop Entry]\nType=Application\nName={VIEWER}\n"
+        f"Exec={quote(sys.executable)} {quote(HERE / 'search_benchmark_viewer.py')} %f\n"
+        "MimeType=text/plain;\nTerminal=false\nNoDisplay=true\n", encoding="utf-8")
+    (root / "config" / "mimeapps.list").write_text(
+        f"[Default Applications]\ntext/plain={MIME};\n"
+        f"[Added Associations]\ntext/plain={MIME};\n", encoding="utf-8")
+    fixture.run("update-desktop-database", str(applications))
+    assert MIME in fixture.run("gio", "mime", "text/plain").splitlines()[0]
+    os.environ.update(JWM_SEARCH_PROFILE_ROOT=str(root), JWM_SEARCH_OUTPUT_ROOT=str(root),
+                      JWM_SEARCH_VIEWER_EVENTS=str(root / "viewer.jsonl"),
+                      JWM_SEARCH_CORPUS_PARENT=str(scope))
+
+
+def main(binary, root):
+    assert os.geteuid() != 0 and os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    assert not any(os.environ.get(k) for k in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK"))
+    assert "JWM_FILES_WATCHED_SEARCH" not in os.environ
+    root.mkdir(mode=0o700)
+    for part in ("home", "config", "data", "state", "cache", "run"):
+        (root / part).mkdir(mode=0o700)
+    original_bus = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    environment = fixture.environment(root, "wayland")
+    os.environ.clear()
+    os.environ.update(environment, DBUS_SESSION_BUS_ADDRESS=original_bus, GIO_USE_VFS="local")
+    scope = root / "search-root"
+    targets = {}
+    for label in ("alpha", "beta"):
+        parent = scope / label
+        parent.mkdir(parents=True)
+        path = parent / BASENAME
+        body = f"native-wayland-exact-{label}-sample\n"
+        path.write_text(body, encoding="utf-8")
+        targets[label] = (path, body, hashlib.sha256(body.encode()).hexdigest())
+    (scope / "unrelated.txt").write_text("not a matching filename", encoding="utf-8")
+    desktop(root, scope)
+    events = root / "viewer.jsonl"
+    events.touch()
+    audit = root / "steps.jsonl"
+    trace = root / "files.log"
+
+    def emit(kind, **detail):
+        with audit.open("a", encoding="utf-8") as out:
+            print(json.dumps(dict(event=kind, **detail), ensure_ascii=False), file=out)
+
+    with fixture.display_session(root, "wayland") as seat, trace.open("w") as log:
+        assert "DISPLAY" not in os.environ and seat.anchor.poll() is None
+        Atspi.init()
+        Atspi.set_timeout(750, 1000)
+        app = subprocess.Popen([str(binary), str(scope)], stdout=log, stderr=log,
+                               env={**os.environ, "WAYLAND_DEBUG":"client"})
+        try:
+            def wait(probe, message, seconds=15):
+                def attempt():
+                    assert app.poll() is None, "Files exited before validation"
+                    try:
+                        return probe()
+                    except GLib.Error:
+                        return None
+                value = fixture.wait_for(attempt, message, seconds=seconds)
+                emit("observed", step=message)
+                return value
+
+            def surface(pid, title=None):
+                return unique(n for n in nodes(seat.message("-t", "get_tree"))
+                              if n.get("pid")==pid and n.get("app_id") is not None
+                              and (n.get("name")==title if title else n.get("name","").startswith("JWM Files")))
+
+            def focus(pid, cid, title=None):
+                assert surface(pid,title)["id"]==cid
+                response=seat.message(f"[con_id={cid}] focus")
+                assert all(entry.get("success") for entry in response)
+                wait(lambda: (node := surface(pid,title)) and node["id"]==cid and node["focused"], "focused exact Wayland surface")
+
+            def send(pid, cid, args, *, title=None, files=True):
+                node=surface(pid,title)
+                assert node and node["id"]==cid and node["focused"] and seat.anchor.poll() is None
+                fixture.verify_owned_socket(seat.wayland, seat.owner)
+                offset=trace.stat().st_size
+                fixture.run("wtype","-k","Shift_L","-s","120",*args)
+                if files:
+                    def delivered():
+                        with trace.open("rb") as source:
+                            source.seek(offset)
+                            return re.search(r"wl_keyboard@\d+\.key\(\s*\d+,\s*\d+,\s*[2-9]\d*,\s*1\s*\)",
+                                             source.read().decode(errors="replace"))
+                    wait(delivered, "GTK received native Wayland key")
+                emit("input", con_id=cid, args=args, files_trace_checked=files)
+
+            def accessible_for(pid,title):
+                a=fixture.shared.application(Atspi,pid)
+                if a is None:
+                    return None
+                return unique(n for n in fixture.shared.descendants(a) if n.get_name()==title
+                              and n.get_role() in (Atspi.Role.FRAME, Atspi.Role.DIALOG))
+
+            def text(n):
+                value=n.get_text_iface()
+                return value.get_text(0,value.get_character_count()) if value else ""
+
+            def rows():
+                window=accessible_for(app.pid,SEARCH)
+                if window is None:
+                    return {}
+                found={}
+                for n in fixture.shared.descendants(window):
+                    if n.get_role()!=Atspi.Role.LIST_ITEM or not n.get_state_set().contains(Atspi.StateType.SHOWING):
+                        continue
+                    observed={s for c in fixture.shared.descendants(n)
+                              for field in (c.get_name(),c.get_description(),text(c)) if field
+                              for s in field.splitlines()}
+                    for label, (path,_,_) in targets.items():
+                        if str(path) in observed or (BASENAME in observed
+                            and any(s in observed for s in (label,str(path.parent),f"{label}/{BASENAME}"))):
+                            assert label not in found, "duplicate accessible row identity"
+                            found[label]=n
+                return found
+
+            def query_state():
+                window=accessible_for(app.pid,SEARCH)
+                if window is None:
+                    return None
+                return any(text(n)==QUERY and n.get_state_set().contains(Atspi.StateType.EDITABLE)
+                           for n in fixture.shared.descendants(window))
+
+            main=wait(lambda: surface(app.pid), "main Files Wayland window maps")
+            focus(app.pid,main["id"])
+            send(app.pid,main["id"],["-M","ctrl","-M","shift","-k","f","-m","shift","-m","ctrl"])
+            panel=wait(lambda: surface(app.pid,SEARCH), "native search panel maps")
+            focus(app.pid,panel["id"],SEARCH)
+            fixture.run("wtype", QUERY)
+            wait(query_state,"exact query visible in editable field")
+            send(app.pid,panel["id"],["-k","Return"],title=SEARCH)
+            wait(lambda: set(rows())==set(targets),"both same-name rows expose distinct paths")
+
+            for index,label in enumerate(("alpha","beta")):
+                node=wait(lambda: rows().get(label), f"{label} row exposes exact parent")
+                iface=node.get_component_iface()
+                assert iface is not None and iface.grab_focus(), "AT-SPI could not focus exact result"
+                # Use the real list selection interface only if focus did not
+                # select the row. This is not presented as an all-keyboard test.
+                if not node.get_state_set().contains(Atspi.StateType.SELECTED):
+                    selector=node.get_parent().get_selection_iface()
+                    assert selector is not None and selector.select_child(node.get_index_in_parent()), "exact row cannot be selected"
+                wait(lambda: (item:=rows().get(label)) and all(item.get_state_set().contains(state)
+                     for state in (Atspi.StateType.FOCUSED, Atspi.StateType.SELECTED)), f"{label} exact row selected and focused")
+                send(app.pid,panel["id"],["-k","Return"],title=SEARCH)
+                def painted():
+                    data=[json.loads(line) for line in events.read_text().splitlines()]
+                    assert not any(row["event"]!="visible-open" for row in data), data
+                    assert len(data)<=index+1, "unexpected extra external open"
+                    return data[index] if len(data)==index+1 else None
+                receipt=wait(painted,f"{label} viewer produced a paint receipt")
+                path,body,digest=targets[label]
+                assert (receipt["opened_path"],receipt["opened_content"],receipt["opened_sha256"])==(str(path),body,digest)
+                assert receipt["paint_boundary"]=="gdk-frame-clock-after-paint"
+                viewer=wait(lambda: surface(receipt["pid"],VIEWER), "independent native viewer maps")
+                def body_is_exposed():
+                    window=accessible_for(receipt["pid"],VIEWER)
+                    return window and any(n.get_state_set().contains(Atspi.StateType.SHOWING)
+                                          and body.strip() in (n.get_name().strip(),text(n).strip())
+                                          for n in fixture.shared.descendants(window))
+                wait(body_is_exposed, f"{label} exact body visible through AT-SPI")
+                emit("exact-open", target=label, receipt=receipt, panel=panel["id"], viewer=viewer["id"])
+                focus(receipt["pid"],viewer["id"],VIEWER)
+                assert not surface(app.pid,SEARCH)["focused"], "Files unexpectedly retained focus"
+                send(receipt["pid"],viewer["id"],["-M","ctrl","-k","w","-m","ctrl"],title=VIEWER,files=False)
+                wait(lambda: surface(receipt["pid"],VIEWER) is None,"exact external viewer closed")
+                focus(app.pid,panel["id"],SEARCH)
+                wait(lambda: query_state() and set(rows())==set(targets) and
+                     rows()[label].get_state_set().contains(Atspi.StateType.SELECTED),
+                     "original Wayland panel retained exact query, both rows and selected item")
+        finally:
+            fixture.stop_process(app)
+
+
+if __name__=="__main__":
+    main(Path(sys.argv[1]).resolve(strict=True),Path(sys.argv[2]).resolve())

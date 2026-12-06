@@ -1,0 +1,47 @@
+name: Files native Wayland same-panel external document continuation
+on:
+  push:
+    branches: [ci/files-wayland-same-panel-dec6]
+permissions:
+  contents: read
+jobs:
+  wayland:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.92.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install native Wayland and private AT-SPI dependencies
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev dbus-x11 at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-gi desktop-file-utils sway wtype
+      - name: Build default Files only
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD 'HEAD^{tree}' > "$RUNNER_TEMP/files-native-revision.txt"
+          /usr/bin/python3 -m py_compile crates/jwm_files/tests/files-wayland-same-panel-probe.py
+          cargo build --locked --manifest-path crates/jwm_files/Cargo.toml
+          sha256sum crates/jwm_files/target/debug/jwm-files > "$RUNNER_TEMP/files-native-binary.txt"
+      - name: Verify the exact same native Wayland search panel opens both duplicate files
+        run: |
+          env -u DBUS_SESSION_BUS_ADDRESS -u DISPLAY -u XAUTHORITY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SWAYSOCK \
+            dbus-run-session -- /usr/bin/python3 crates/jwm_files/tests/files-wayland-same-panel-probe.py \
+            crates/jwm_files/target/debug/jwm-files "/tmp/fw-${GITHUB_RUN_ID}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-same-panel-wayland
+          path: |
+            ${{ runner.temp }}/files-native-revision.txt
+            ${{ runner.temp }}/files-native-binary.txt
+            /tmp/fw-${{ github.run_id }}/steps.jsonl
+            /tmp/fw-${{ github.run_id }}/viewer.jsonl
+            /tmp/fw-${{ github.run_id }}/sway.log
+            /tmp/fw-${{ github.run_id }}/files.log
+          retention-days: 7
