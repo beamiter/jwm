@@ -1473,6 +1473,30 @@ impl HintParityProbe {
         )?))
     }
 
+    pub fn generation(&self) -> u64 { self.0.owner }
+    pub fn summary(&self) -> WalkSummary { self.0.summary }
+    pub fn check_live(&mut self) -> Result<(), HintParityError> {
+        Ok(self.0.check_scope(&mut linux_mount_witness)?)
+    }
+    pub fn validate_member(&mut self, relative: &Path, parent: FileIdentity, item: FileIdentity,
+        kind: FileKind, cancel: &Cancellation) -> Result<(), HintParityError> {
+        cancel.check().map_err(|_| HintParityError::Cancelled)?;
+        self.check_live()?;
+        if !matches!(kind,FileKind::Regular|FileKind::Directory) { return Err(HintParityError::Fallback); }
+        let raw=relative.as_os_str().as_bytes();
+        let i=self.0.hints.binary_search_by(|h|h.relative.as_os_str().as_bytes().cmp(raw))
+            .map_err(|_|HintParityError::Invalidated)?;
+        let h=&self.0.hints[i];
+        if h.kind!=kind || h.parent_identity!=parent || h.observed_identity.is_some_and(|id|id!=item) {
+            return Err(HintParityError::Invalidated);
+        }
+        match validate_indexed_entry(&self.0.root,self.0.identity,relative,parent,item,kind,cancel) {
+            Ok(())=>self.check_live(),
+            Err(ListError::Cancelled)=>Err(HintParityError::Cancelled),
+            Err(_)=>{self.0.invalidated=true; Err(HintParityError::Invalidated)}
+        }
+    }
+
     pub fn query_page(
         &mut self,
         literal: &str,

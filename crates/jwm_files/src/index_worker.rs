@@ -6,9 +6,15 @@ mod hint_handoff_validation;
 
 use futures_channel::oneshot;
 use jwm_file_core::{Cancellation, FileIdentity, WalkOptions, WalkSummary};
-use jwm_file_index::{
-    IndexError, IndexScope, IndexedItem, SearchCursor, SearchKind, SearchOrder, SearchPage,
-};
+use jwm_file_index::{IndexError, IndexedItem, SearchKind, SearchOrder};
+#[cfg(not(feature="files-hint-validation"))]
+pub(crate) use jwm_file_index::{IndexScope, SearchCursor, SearchPage};
+#[cfg(feature="files-hint-validation")]
+mod hint_front;
+#[cfg(feature="files-hint-validation")]
+mod hint_view;
+#[cfg(feature="files-hint-validation")]
+pub(crate) use hint_view::{IndexScope, SearchCursor, SearchPage};
 use std::cell::RefCell;
 use std::io;
 use std::path::PathBuf;
@@ -40,6 +46,8 @@ enum Request {
     Reveal {
         raw: Vec<u8>,
         shown_scope: IndexScope,
+        #[cfg(feature="files-hint-validation")]
+        expected: Option<IndexedItem>,
         cancel: Cancellation,
         reply: oneshot::Sender<RevealReply>,
     },
@@ -75,6 +83,8 @@ struct ExpansionGate(Mutex<ExpansionState>);
 struct ExpansionState {
     owners: usize,
     active: Option<Cancellation>,
+    #[cfg(feature="files-hint-validation")]
+    hint_prepare: Option<Cancellation>,
     #[cfg(test)]
     pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
 }
@@ -99,8 +109,23 @@ impl ExpansionGate {
         {
             cancel.cancel();
         }
+        #[cfg(feature="files-hint-validation")]
+        if state.owners == 0 && let Some(cancel)=&state.hint_prepare { cancel.cancel(); }
     }
 
+    #[cfg(feature="files-hint-validation")]
+    fn arm_hint_prepare(&self)->Option<Cancellation> {
+        let mut state=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if state.owners==0 { return None; }
+        let cancel=Cancellation::default();
+        debug_assert!(state.hint_prepare.is_none());
+        state.hint_prepare=Some(cancel.clone());
+        Some(cancel)
+    }
+    #[cfg(feature="files-hint-validation")]
+    fn finish_hint_prepare(&self) {
+        self.0.lock().unwrap_or_else(|e|e.into_inner()).hint_prepare=None;
+    }
     fn send<T>(&self, channel: &SyncSender<T>, request: T) -> Result<(), TrySendError<T>> {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cancel) = state.active.as_ref() {
@@ -343,15 +368,28 @@ impl IndexWorker {
         Ok(receive)
     }
 
+    #[cfg(test)]
     pub(crate) fn reveal(
         &self,
         raw: Vec<u8>,
         shown_scope: IndexScope,
     ) -> Result<oneshot::Receiver<RevealReply>, Busy> {
+        self.reveal_impl(raw, shown_scope, None)
+    }
+    pub(crate) fn reveal_checked(
+        &self, raw: Vec<u8>, shown_scope: IndexScope, expected: IndexedItem,
+    ) -> Result<oneshot::Receiver<RevealReply>, Busy> {
+        self.reveal_impl(raw, shown_scope, Some(expected))
+    }
+    fn reveal_impl(
+        &self, raw: Vec<u8>, shown_scope: IndexScope, _expected: Option<IndexedItem>,
+    ) -> Result<oneshot::Receiver<RevealReply>, Busy> {
         let (reply, receive) = oneshot::channel();
         self.send(Request::Reveal {
             raw,
             shown_scope,
+            #[cfg(feature="files-hint-validation")]
+            expected:_expected,
             cancel: self.cancel.clone(),
             reply,
         })?;
@@ -388,6 +426,9 @@ fn serve(
 ) {
     let publish = |index: &cache::RootIndex| {
         *published.lock().unwrap_or_else(|e| e.into_inner()) = Published {
+            #[cfg(feature="files-hint-validation")]
+            scope:index.published_scope().map(IndexScope::Staged),
+            #[cfg(not(feature="files-hint-validation"))]
             scope: index.published_scope(),
             limited_monitoring: index.limited_monitoring(),
             #[cfg(test)]
@@ -395,6 +436,8 @@ fn serve(
         };
     };
     let mut index: Option<cache::RootIndex> = None;
+    #[cfg(feature="files-hint-validation")]
+    let mut hints=hint_front::Front::new();
     let mut last_request = Instant::now();
     loop {
         let request = match requests.recv_timeout(Duration::from_millis(200)) {
@@ -412,6 +455,8 @@ fn serve(
                     continue;
                 }
                 drop(services);
+                #[cfg(feature="files-hint-validation")]
+                hints.maintain(&published);
                 let Some(index) = index.as_mut() else {
                     continue;
                 };
@@ -437,6 +482,10 @@ fn serve(
             }
         };
         last_request = Instant::now();
+        #[cfg(feature="files-hint-validation")]
+        let Some(request)=hints.forward(&root,identity,show_hidden,&expansion,&published,request) else {
+            continue;
+        };
         if index.is_none() {
             match cache::RootIndex::new(root.clone(), identity, show_hidden) {
                 Ok(new) => index = Some(new),
@@ -475,6 +524,11 @@ fn serve(
                 cancel,
                 reply,
             } => {
+                #[cfg(feature="files-hint-validation")]
+                let result=after.as_ref().map(SearchCursor::staged).transpose().and_then(|cursor|
+                    index.query_filtered(&literal,cursor,order,kind,&cancel).map(Into::into)
+                );
+                #[cfg(not(feature="files-hint-validation"))]
                 let result = index.query_filtered(&literal, after.as_ref(), order, kind, &cancel);
                 publish(index);
                 let _ = reply.send(result);
@@ -482,9 +536,14 @@ fn serve(
             Request::Reveal {
                 raw,
                 shown_scope,
+                #[cfg(feature="files-hint-validation")]
+                expected:_,
                 cancel,
                 reply,
             } => {
+                #[cfg(feature="files-hint-validation")]
+                let result=shown_scope.staged().and_then(|scope| index.reveal(&raw,scope,&cancel));
+                #[cfg(not(feature="files-hint-validation"))]
                 let result = index.reveal(&raw, shown_scope, &cancel);
                 publish(index);
                 let _ = reply.send(result);
@@ -906,6 +965,41 @@ mod tests {
             query(&plain, "needle").scope,
             scope_before_hidden_branch_change
         );
+    }
+
+    #[cfg(feature = "files-hint-validation")]
+    #[test]
+    #[ignore = "run in a separate process with JWM_FILES_HINT_VALIDATION=1"]
+    fn experimental_backend_drives_shared_worker_and_hands_off_without_rebinding() {
+        use jwm_file_core::DirectoryHandle;
+        assert!(std::env::var_os("JWM_FILES_HINT_VALIDATION").is_some_and(|v|v=="1"));
+        let _isolate=CACHE_TEST.lock().unwrap();
+        let root=Fixture(std::env::temp_dir().join(format!("jwm-files-opt-in-{}-{}",std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
+        fs::create_dir(&root.0).unwrap();
+        fs::write(root.0.join("机房交接.txt"),b"exact pinned file").unwrap();
+        for i in 0..105 {fs::write(root.0.join(format!("dense-{i:03}.txt")),b"").unwrap();}
+        let id=DirectoryHandle::open(&root.0).unwrap().identity();
+        let (a,ready)=IndexWorker::start(root.0.clone(),id).unwrap();receive(ready).unwrap();
+        let (b,ready)=IndexWorker::start(root.0.clone(),id).unwrap();receive(ready).unwrap();
+        let sparse=receive(a.query("机房交接".into(),None,SearchOrder::Path).unwrap()).unwrap();
+        assert_eq!(sparse.paths,["机房交接.txt".as_bytes()]);
+        let old=sparse.scope.unwrap();
+        assert!(matches!(old,IndexScope::Hint(_)));
+        let dense=receive(b.query("dense-".into(),None,SearchOrder::Relevance).unwrap()).unwrap();
+        assert_eq!(dense.scope,Some(old));
+        assert!(matches!(&dense.next,Some(SearchCursor::Hint(_))));
+        let second=receive(b.query("dense-".into(),dense.next,SearchOrder::Relevance).unwrap()).unwrap();
+        assert_eq!(second.paths.first().unwrap(),b"dense-050.txt");
+        let saved=sparse.items[0];
+        assert_eq!(receive(a.reveal_checked(sparse.paths[0].clone(),old,saved).unwrap()).unwrap(),Some(saved));
+        fs::rename(root.0.join("机房交接.txt"),root.0.join("已归档.txt")).unwrap();
+        assert!(matches!(receive(a.reveal_checked(sparse.paths[0].clone(),old,saved).unwrap()),Err(IndexError::StaleScope)));
+        let fresh=receive(b.query("已归档".into(),None,SearchOrder::Path).unwrap()).unwrap();
+        assert!(matches!(fresh.scope,Some(IndexScope::Staged(_))));
+        assert_eq!(fresh.paths,["已归档.txt".as_bytes()]);
+        assert_eq!(fresh.items[0].identity,saved.identity);
+        assert!(a.is_stale(old));
     }
 
     #[cfg(feature = "files-hint-validation")]
