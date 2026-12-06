@@ -229,14 +229,37 @@ def main(binary, root):
             wait(lambda: set(rows())==set(targets),"both same-name rows expose distinct paths")
 
             for index,label in enumerate(("alpha","beta")):
-                node=wait(lambda: rows().get(label), f"{label} row exposes exact parent")
-                iface=node.get_component_iface()
-                assert iface is not None and Atspi.Component.grab_focus(iface), "AT-SPI could not focus exact result"
-                # Use the real list selection interface only if focus did not
-                # select the row. This is not presented as an all-keyboard test.
+                def focused_row():
+                    items=rows()
+                    matches=[key for key,n in items.items()
+                             if n.get_state_set().contains(Atspi.StateType.FOCUSED)]
+                    assert len(matches)<=1, "more than one current result claims focus"
+                    return matches[0] if matches else None
+
+                # On some GTK Wayland stacks the remote Component.GrabFocus
+                # operation is unsupported. Send real Tab keys and observe
+                # the result focus instead; never use an assumed row index.
+                current=focused_row()
+                for _ in range(18):
+                    if current is not None:
+                        break
+                    send(app.pid,panel["id"],["-k","Tab"],title=SEARCH)
+                    current=focused_row()
+                assert current is not None, "native Tab did not reach an exact result row"
+                if current!=label:
+                    here=rows()[current].get_index_in_parent()
+                    there=rows()[label].get_index_in_parent()
+                    assert abs(there-here)==1, "fixture results are not adjacent"
+                    arrow="Down" if there>here else "Up"
+                    send(app.pid,panel["id"],["-k",arrow],title=SEARCH)
+                wait(lambda: focused_row()==label,f"{label} reached by native keyboard")
+                node=rows()[label]
                 if not node.get_state_set().contains(Atspi.StateType.SELECTED):
                     selector=node.get_parent().get_selection_iface()
                     assert selector is not None and Atspi.Selection.select_child(selector,node.get_index_in_parent()), "exact row cannot be selected"
+                    emit("selection", target=label, source="atspi-selection-fallback")
+                else:
+                    emit("selection", target=label, source="native-keyboard")
                 wait(lambda: (item:=rows().get(label)) and all(item.get_state_set().contains(state)
                      for state in (Atspi.StateType.FOCUSED, Atspi.StateType.SELECTED)), f"{label} exact row selected and focused")
                 send(app.pid,panel["id"],["-k","Return"],title=SEARCH)
