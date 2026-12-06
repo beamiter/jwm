@@ -143,13 +143,21 @@ def main(root, out, broker):
                         for name in choices:
                             n=cell(name)
                             parent=n.parent
-                            # GTK3 can expose the list as an accessible table.
-                            if parent.getRole()==pyatspi.ROLE_TABLE:
+                            # GTK3 labels its file list as a tree table on
+                            # this stack; role alone does not select the API.
+                            try:
                                 table=parent.queryTable()
+                            except NotImplementedError:
+                                table=None
+                            if table is not None:
                                 row=table.getRowAtIndex(n.getIndexInParent())
-                                assert row >= 0 and table.addRowSelection(row), (name,row)
+                                receipt({"selected_via":"table-row","name":name,"row":row,
+                                         "table_role":parent.getRoleName()})
+                                assert row >= 0
+                                if not table.isRowSelected(row):
+                                    assert table.addRowSelection(row), (name,row)
                             else:
-                                assert parent.querySelection().selectChild(n.getIndexInParent()), name
+                                assert parent.querySelection().selectChild(n.getIndexInParent()), (name,parent.getRoleName())
                         for name in choices:
                             wait(lambda: cell(name).getState().contains(pyatspi.STATE_SELECTED) or
                                  cell(name).parent.getState().contains(pyatspi.STATE_SELECTED),
