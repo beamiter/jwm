@@ -1,0 +1,172 @@
+"""Read-only FreeCAD chooser routing diagnostic on private nested JWM."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import time
+
+from gi.repository import Gio, GLib
+
+spec = importlib.util.spec_from_file_location(
+    "chooser_support", Path(__file__).with_name("portal-chooser-native-wayland.py"))
+support = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(support)
+fixture, nodes = support.fixture, support.nodes
+
+
+def bounded(check, why, seconds=25):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError(why)
+
+
+def stop_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=3)
+
+
+def main(root, out, broker, appimage, *, seat_context):
+    assert os.geteuid() != 0
+    assert all(Path(os.environ[k]).resolve().is_relative_to(root)
+               for k in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"))
+    assert not any(os.environ.get(k) for k in
+                   ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK"))
+    appimage = Path(appimage).resolve(strict=True)
+    with seat_context(root, "wayland") as seat:
+        fixture.verify_owned_socket(seat.wayland, seat.owner)
+        fixture.run("dbus-update-activation-environment", "WAYLAND_DISPLAY", "GDK_BACKEND",
+                    "XDG_CURRENT_DESKTOP", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                    "XDG_RUNTIME_DIR", "XDG_DESKTOP_PORTAL_DIR", "NO_AT_BRIDGE")
+        env = {**os.environ, "QT_QPA_PLATFORM": "wayland", "WAYLAND_DEBUG": "client",
+               "APPIMAGE_EXTRACT_AND_RUN": "1", "LC_ALL": "C.UTF-8",
+               "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1"}
+        env.pop("QT_QPA_PLATFORMTHEME", None)
+        env.pop("QT_PLUGIN_PATH", None)
+        wire_path = out / "freecad-wire.log"
+        with (out / "broker.log").open("wb") as blog, wire_path.open("wb") as wlog, (
+                out / "freecad-client.log").open("wb") as clog:
+            service = subprocess.Popen([str(broker), "--verbose"], stdout=blog, stderr=blog)
+            monitor = subprocess.Popen(("stdbuf", "-oL", "dbus-monitor", "--session",
+                "type='method_call',interface='org.freedesktop.portal.FileChooser'",
+                "type='signal',interface='org.freedesktop.portal.Request',member='Response'"),
+                stdout=wlog, stderr=wlog)
+            proc = None
+            try:
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+                def lookup(name, method, result):
+                    try:
+                        return bus.call_sync(support.DBUS, "/org/freedesktop/DBus", support.DBUS, method,
+                            GLib.Variant("(s)", (name,)), GLib.VariantType.new(result),
+                            Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
+                    except GLib.Error:
+                        return None
+
+                method = "GetConnectionUnixProcessID"
+                bounded(lambda: lookup(support.DEST, method, "(u)") == service.pid, "private portal broker PID")
+                owner = lookup(support.DEST, "GetNameOwner", "(s)")
+                assert owner
+                bounded(lambda: wire_path.stat().st_size > 0 and monitor.poll() is None, "private bus monitor")
+                proc = subprocess.Popen([str(appimage)], cwd=root, env=env, start_new_session=True,
+                                        stdout=clog, stderr=clog)
+
+                def owned(pid):
+                    try:
+                        return os.getpgid(pid) == proc.pid
+                    except (ProcessLookupError, TypeError):
+                        return False
+
+                def current():
+                    assert proc.poll() is None, f"FreeCAD exited: {proc.returncode}"
+                    return list(nodes(seat.message("-t", "get_tree")))
+
+                def original():
+                    return next((n for n in current() if n.get("pid") and owned(n["pid"])
+                                 and n.get("focused") and n.get("app_id")
+                                 and "freecad" in n.get("name", "").lower()), None)
+
+                parent = bounded(original, "FreeCAD main window on native Wayland", 120)
+                seat.screenshot(str(out / "freecad-main.png"))
+                prior = {n["id"] for n in current() if n.get("id") is not None}
+                before = wire_path.stat().st_size
+                seat.key_after_browser_focus("ctrl+o")
+
+                def events():
+                    return wire_path.read_bytes()[before:].decode(errors="replace")
+
+                def portal_call():
+                    for sender in re.findall(r"sender=(:[0-9.]+) -> destination=[^ ]+ .*?"
+                                             r"interface=org.freedesktop.portal.FileChooser; member=OpenFile",
+                                             events()):
+                        pid = lookup(sender, method, "(u)")
+                        if pid and owned(pid):
+                            return sender
+                    return None
+
+                # An in-process dialog must be focused and mapped under the
+                # same AppImage child, not a splash or unrelated window.
+                def detected():
+                    sender = portal_call()
+                    if sender:
+                        pid = lookup(support.GTK, method, "(u)")
+                        if pid:
+                            dialog = next((n for n in current() if n.get("pid") == pid
+                                           and n.get("focused") and n["id"] not in prior), None)
+                            if dialog:
+                                assert pid != service.pid and not owned(pid)
+                                return "portal", sender, dialog
+                        return None
+                    for n in current():
+                        if (n.get("pid") == parent["pid"] and n.get("focused")
+                                and n["id"] not in prior and "open" in n.get("name", "").lower()):
+                            return "app-picker", None, n
+                    return None
+
+                route, sender, dialog = bounded(detected, "Ctrl+O did not yield a classified chooser", 35)
+                seat.screenshot(str(out / "freecad-open-dialog.png"))
+                seat.key_after_browser_focus("Escape")
+                bounded(lambda: (n := original()) and n["id"] == parent["id"],
+                        "original FreeCAD Wayland window did not regain focus", 20)
+                code = None
+                if route == "portal":
+                    token, = re.findall(r'string "handle_token"\s+variant\s+string "([A-Za-z0-9_]+)"', events())
+                    path = "/org/freedesktop/portal/desktop/request/" + sender[1:].replace(".", "_") + "/" + token
+
+                    def response():
+                        codes = re.findall(rf"^signal [^\n]*sender={re.escape(owner)} -> destination={re.escape(sender)} "
+                                           rf"[^\n]*path={re.escape(path)}; interface=org\.freedesktop\.portal\.Request; member=Response\n"
+                                           r"\s+uint32 ([0-9]+)", events(), re.MULTILINE)
+                        return codes or None
+
+                    assert bounded(response, "directed FreeCAD cancellation response") == ["1"]
+                    code = 1
+                else:
+                    assert portal_call() is None
+                trace = (out / "freecad-client.log").read_text(errors="replace")
+                assert "xdg_wm_base" in trace and "wl_keyboard" in trace, "no native Wayland client trace"
+                result = {"open_route": route, "escape_cancel": True, "portal_code": code,
+                          "natural_focus_return": True, "app_pid": parent["pid"],
+                          "dialog_pid": dialog["pid"], "broker_pid": service.pid,
+                          "parent_window": parent["id"], "chooser_window": dialog["id"],
+                          "parent_title": parent["name"], "chooser_title": dialog["name"]}
+                (out / "freecad-result.json").write_text(json.dumps(result, ensure_ascii=False) + "\n")
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+            finally:
+                if proc is not None:
+                    stop_group(proc)
+                fixture.stop_process(monitor)
+                fixture.stop_process(service)

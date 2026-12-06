@@ -1,0 +1,71 @@
+name: Diagnose FreeCAD chooser on nested JWM
+on:
+  push:
+    branches: [ci/files-freecad-chooser-dec6]
+    paths:
+      - '.github/workflows/diagnose-freecad-chooser-dec6.yml'
+      - 'crates/jwm_files/tests/freecad-chooser-jwm-diagnostic.py'
+permissions:
+  contents: read
+jobs:
+  native-jwm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    env:
+      CARGO_TERM_COLOR: always
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      LP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install bounded native build and private display dependencies
+        timeout-minutes: 10
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcb1-dev libxcb-composite0-dev \
+            libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
+            qt6-base-dev qt6-wayland qt6-xdgdesktopportal-platformtheme xvfb xwayland xauth xdotool x11-utils dbus-daemon python3-pil libgtk-4-dev libopengl0 libglx0 libxkbcommon0 libxcb-cursor0 foot fonts-dejavu-core xdg-terminal-exec xdg-desktop-portal xdg-desktop-portal-gtk python3-gi python3-pyatspi python3-websocket at-spi2-core fonts-noto-cjk imagemagick dbus-x11
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: native-wayland-terminal-diagnostic
+          workspaces: |
+            . -> target
+            crates/jwm_shell -> target
+      - name: Build exact JWM compositor
+        run: |
+          python3 -m py_compile scripts/test-files-terminal-wayland.py crates/jwm_files/tests/freecad-chooser-jwm-diagnostic.py
+          cargo build --locked --release --no-default-features --features backend-wayland-nested --bin jwm --bin jwm-tool
+      - name: Probe official FreeCAD 26.3 chooser on private Wayland
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/jwm-freecad-chooser"
+          mkdir -p "$out"
+          git rev-parse HEAD 'HEAD^{tree}' > "$out/checkout.txt"
+          image="$RUNNER_TEMP/FreeCAD_26.3-Linux-x86_64.AppImage"
+          curl --fail --silent --show-error --location --retry 2 --max-time 210 --proto '=https' --proto-redir '=https' \
+            'https://github.com/FreeCAD/FreeCAD/releases/download/26.3/FreeCAD_26.3-Linux-x86_64.AppImage' -o "$image"
+          test "$(stat -c %s "$image")" = 767343096
+          printf '%s  %s\n' e2028091b1e4168ce75f62f49e9a6694932f7865911a712efed1368ee96c39b2 "$image" | sha256sum -c -
+          chmod 0700 "$image"
+          sha256sum target/release/jwm target/release/jwm-tool "$image" > "$out/executables.sha256"
+          broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
+          /usr/bin/python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm \
+            --jwm-tool target/release/jwm-tool --portal-probe crates/jwm_files/tests/freecad-chooser-jwm-diagnostic.py \
+            --broker "$broker" --chrome "$image" --evidence "$out"
+          grep -F "Using portal configuration file" "$out/broker.log" | grep -F "/portal-descriptors/jwm-portals.conf"
+          printf '%s\n' 'Fresh isolated profile, native Wayland requested, no application file-dialog preference or Qt theme forced. Open and Escape only; no document/save/GPU or installed desktop claim.' > "$out/limits.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: freecad-native-dialog-route
+          path: ${{ runner.temp }}/jwm-freecad-chooser
+          if-no-files-found: warn
+          retention-days: 10
