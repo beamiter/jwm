@@ -1,0 +1,52 @@
+{
+  "first_searches": 4,
+  "verified_opens": 8,
+  "binary_sha256": "5a47e5d181dc39eb8235c6392e34dba62396ceee9d777bfaef136cd047e2c421",
+  "explicit_focus_transition_not_counted_as_gesture": true,
+  "observations": [
+    {
+      "trial": "jwm-files-fresh-001",
+      "first": "projects/beta/records/机房交接.txt",
+      "second": "projects/alpha/records/机房交接.txt",
+      "same_search_window": true,
+      "gestures_after_first_open": 3,
+      "opened_sha256": [
+        "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc",
+        "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+      ]
+    },
+    {
+      "trial": "jwm-files-fresh-002",
+      "first": "projects/alpha/records/机房交接.txt",
+      "second": "projects/beta/records/机房交接.txt",
+      "same_search_window": true,
+      "gestures_after_first_open": 3,
+      "opened_sha256": [
+        "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760",
+        "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+      ]
+    },
+    {
+      "trial": "jwm-files-fresh-003",
+      "first": "projects/beta/records/机房交接.txt",
+      "second": "projects/alpha/records/机房交接.txt",
+      "same_search_window": true,
+      "gestures_after_first_open": 3,
+      "opened_sha256": [
+        "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc",
+        "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+      ]
+    },
+    {
+      "trial": "jwm-files-fresh-004",
+      "first": "projects/alpha/records/机房交接.txt",
+      "second": "projects/beta/records/机房交接.txt",
+      "same_search_window": true,
+      "gestures_after_first_open": 3,
+      "opened_sha256": [
+        "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760",
+        "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+      ]
+    }
+  ]
+}
