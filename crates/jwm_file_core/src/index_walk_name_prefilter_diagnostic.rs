@@ -1484,7 +1484,7 @@ impl HintParityProbe {
     pub fn generation(&self) -> u64 { self.state.owner }
     pub fn summary(&self) -> WalkSummary { self.state.summary }
     pub fn check_live(&mut self) -> Result<(), HintParityError> {
-        Ok(self.state.check_scope(&mut *self.mounts)?)
+        Ok(self.state.check_scope(&mut self.mounts)?)
     }
     pub fn validate_member(&mut self, relative: &Path, parent: FileIdentity, item: FileIdentity,
         kind: FileKind, cancel: &Cancellation) -> Result<(), HintParityError> {
