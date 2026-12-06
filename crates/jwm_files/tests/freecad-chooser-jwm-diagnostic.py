@@ -8,6 +8,7 @@ import signal
 import subprocess
 import time
 
+import pyatspi
 from gi.repository import Gio, GLib
 
 spec = importlib.util.spec_from_file_location(
@@ -130,73 +131,104 @@ def main(root, out, broker, appimage, *, seat_context):
                                            "main FreeCAD surface has not received native keyboard focus")
                 assert original()["id"] == parent["id"]
                 seat.screenshot(str(out / "freecad-main.png"))
-                prior = {n["id"] for n in current() if n.get("id") is not None}
-                before = wire_path.stat().st_size
-                seat.key_after_browser_focus("ctrl+o")
+                for dismissal in ("escape", "cancel-button"):
+                    prior = {n["id"] for n in current() if n.get("id") is not None}
+                    before = wire_path.stat().st_size
+                    seat.key_after_browser_focus("ctrl+o")
 
-                def events():
-                    return wire_path.read_bytes()[before:].decode(errors="replace")
+                    def events():
+                        return wire_path.read_bytes()[before:].decode(errors="replace")
 
-                def portal_call():
-                    for sender in re.findall(r"sender=(:[0-9.]+) -> destination=[^ ]+ .*?"
-                                             r"interface=org.freedesktop.portal.FileChooser; member=OpenFile",
-                                             events()):
-                        pid = lookup(sender, method, "(u)")
-                        if pid and owned(pid):
-                            return sender
-                    return None
-
-                # An in-process dialog must be focused and mapped under the
-                # same AppImage child, not a splash or unrelated window.
-                def detected():
-                    sender = portal_call()
-                    if sender:
-                        pid = lookup(support.GTK, method, "(u)")
-                        if pid:
-                            dialog = next((n for n in current() if n.get("pid") == pid
-                                           and n.get("focused") and n["id"] not in prior), None)
-                            if dialog:
-                                assert pid != service.pid and not owned(pid)
-                                return "portal", sender, dialog
+                    def portal_call():
+                        for sender in re.findall(r"sender=(:[0-9.]+) -> destination=[^ ]+ .*?"
+                                                 r"interface=org.freedesktop.portal.FileChooser; member=OpenFile",
+                                                 events()):
+                            pid = lookup(sender, method, "(u)")
+                            if pid and owned(pid):
+                                return sender
                         return None
-                    for n in current():
-                        if (n.get("pid") == parent["pid"] and n.get("focused")
-                                and n["id"] not in prior and "open" in n.get("name", "").lower()):
-                            return "app-picker", None, n
-                    return None
 
-                route, sender, dialog = bounded(detected, "Ctrl+O did not yield a classified chooser", 35)
-                seat.screenshot(str(out / "freecad-open-dialog.png"))
-                seat.key_after_browser_focus("Escape")
-                bounded(lambda: (n := original()) and n["id"] == parent["id"],
-                        "original FreeCAD Wayland window did not regain focus", 20)
-                assert bounded(lambda: focused_native_surface(client_trace(), main_title) == original_surface,
-                               "native keyboard has not returned to the same FreeCAD surface")
-                code = None
-                if route == "portal":
-                    token, = re.findall(r'string "handle_token"\s+variant\s+string "([A-Za-z0-9_]+)"', events())
-                    path = "/org/freedesktop/portal/desktop/request/" + sender[1:].replace(".", "_") + "/" + token
+                    # An in-process dialog must be focused and mapped under the
+                    # same AppImage child, not a splash or unrelated window.
+                    def detected():
+                        sender = portal_call()
+                        if sender:
+                            pid = lookup(support.GTK, method, "(u)")
+                            if pid:
+                                dialog = next((n for n in current() if n.get("pid") == pid
+                                               and n.get("focused") and n["id"] not in prior), None)
+                                if dialog:
+                                    assert pid != service.pid and not owned(pid)
+                                    return "portal", sender, dialog
+                            return None
+                        for n in current():
+                            if (n.get("pid") == parent["pid"] and n.get("focused")
+                                    and n["id"] not in prior and "open" in n.get("name", "").lower()):
+                                return "app-picker", None, n
+                        return None
 
-                    def response():
-                        codes = re.findall(rf"^signal [^\n]*sender={re.escape(owner)} -> destination={re.escape(sender)} "
-                                           rf"[^\n]*path={re.escape(path)}; interface=org\.freedesktop\.portal\.Request; member=Response\n"
-                                           r"\s+uint32 ([0-9]+)", events(), re.MULTILINE)
-                        return codes or None
+                    route, sender, dialog = bounded(detected, "Ctrl+O did not yield a classified chooser", 35)
+                    seat.screenshot(str(out / f"freecad-open-{dismissal}.png"))
+                    if dismissal == "escape":
+                        seat.key_after_browser_focus("Escape")
+                    else:
+                        def visible_cancel():
+                            desktop = pyatspi.Registry.getDesktop(0)
+                            entry = support.one(n for n in desktop if n.get_process_id() == dialog["pid"])
+                            window = support.one(n for n in support.accessible(entry) if n.name == dialog["name"]
+                                and n.getRole() in (pyatspi.ROLE_DIALOG, pyatspi.ROLE_FRAME, pyatspi.ROLE_WINDOW,
+                                                    getattr(pyatspi, "ROLE_FILE_CHOOSER", -1)))
+                            return support.one(n for n in support.accessible(window) if n.name == "Cancel"
+                                and n.getRole() == pyatspi.ROLE_PUSH_BUTTON
+                                and n.getState().contains(pyatspi.STATE_SHOWING)
+                                and n.getState().contains(pyatspi.STATE_SENSITIVE))
 
-                    assert bounded(response, "directed FreeCAD cancellation response") == ["1"]
-                    code = 1
-                else:
-                    assert portal_call() is None
-                trace = (out / "freecad-client.log").read_text(errors="replace")
-                assert "xdg_wm_base" in trace and "wl_keyboard" in trace, "no native Wayland client trace"
-                result = {"open_route": route, "escape_cancel": True, "portal_code": code,
-                          "natural_focus_return": True, "app_pid": parent["pid"],
-                          "dialog_pid": dialog["pid"], "broker_pid": service.pid,
-                          "parent_window": parent["id"], "chooser_window": dialog["id"],
-                          "native_parent_surface": original_surface,
-                          "parent_title": parent["name"], "chooser_title": dialog["name"]}
-                (out / "freecad-result.json").write_text(json.dumps(result, ensure_ascii=False) + "\n")
-                print(json.dumps(result, ensure_ascii=False), flush=True)
+                        button = bounded(visible_cancel, "visible enabled Cancel control in exact chooser")
+                        actions = button.queryAction()
+                        index, = (i for i in range(actions.nActions) if actions.getName(i) in ("click", "press"))
+                        assert actions.doAction(index)
+                    bounded(lambda: (n := original()) and n["id"] == parent["id"],
+                            "original FreeCAD Wayland window did not regain focus", 20)
+                    assert bounded(lambda: focused_native_surface(client_trace(), main_title) == original_surface,
+                                   "native keyboard has not returned to the same FreeCAD surface")
+                    assert all(n["id"] != dialog["id"] for n in current()), "chooser is still mapped"
+                    code = None
+                    if route == "portal":
+                        token, = re.findall(r'string "handle_token"\s+variant\s+string "([A-Za-z0-9_]+)"', events())
+                        path = "/org/freedesktop/portal/desktop/request/" + sender[1:].replace(".", "_") + "/" + token
+
+                        def response():
+                            return re.search(rf"^signal [^\n]*sender={re.escape(owner)} -> destination={re.escape(sender)} "
+                                             rf"[^\n]*path={re.escape(path)}; interface=org\.freedesktop\.portal\.Request; member=Response\n"
+                                             r"\s+uint32 ([0-9]+)\n((?:(?!^signal |^method call ).*\n)*)",
+                                             events(), re.MULTILINE)
+
+                        expected = 2 if dismissal == "escape" else 1
+                        # GTK portal 1.15.1 maps dialog delete to 2 and explicit Cancel to 1.
+                        def completed_response():
+                            match = response()
+                            if match and re.search(r'^\s*]\s*$', match[2], re.MULTILINE):
+                                return match
+                            return None
+
+                        match = bounded(completed_response, "directed FreeCAD dismissal response")
+                        assert int(match[1]) == expected, match[0]
+                        assert re.search(r'string "uris"\s+variant\s+array \[\s*]', match[2]), match[0]
+                        code = expected
+                    else:
+                        assert portal_call() is None
+                    trace = (out / "freecad-client.log").read_text(errors="replace")
+                    assert "xdg_wm_base" in trace and "wl_keyboard" in trace, "no native Wayland client trace"
+                    result = {"open_route": route, "dismissal": dismissal, "portal_code": code,
+                              "no_uri": route == "portal",
+                              "natural_focus_return": True, "app_pid": parent["pid"],
+                              "dialog_pid": dialog["pid"], "broker_pid": service.pid,
+                              "parent_window": parent["id"], "chooser_window": dialog["id"],
+                              "native_parent_surface": original_surface,
+                              "parent_title": parent["name"], "chooser_title": dialog["name"]}
+                    with (out / "freecad-results.jsonl").open("a") as results:
+                        print(json.dumps(result, ensure_ascii=False), file=results)
+                    print(json.dumps(result, ensure_ascii=False), flush=True)
             finally:
                 if proc is not None:
                     stop_group(proc)
