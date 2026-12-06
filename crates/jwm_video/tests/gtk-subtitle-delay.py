@@ -77,11 +77,24 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     def seek(seconds):
         track=value("Metadata").lookup_value("mpris:trackid",None).unpack();call(interface,"SetPosition",GLib.Variant("(ox)",(track,int(seconds*1_000_000))))
         wait(lambda:abs(value("Position").unpack()/1e6-seconds)<.06 and value("PlaybackStatus").unpack()=="Paused");time.sleep(.12)
+    def image_region():
+        # Keep the lookup and extents in the same attempt. GTK may destroy
+        # accessibility objects while updating the video widget.
+        best=None
+        for node in nodes():
+            try:
+                if node.getRoleName()!="image":continue
+                rect=node.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
+            except GLib.Error:
+                continue
+            if rect.width>300 and rect.height>100 and (
+                best is None or rect.width*rect.height>best.width*best.height
+            ):
+                best=rect
+        return best
     def capture(name):
         main=wait(lambda:windows("^JWM Video$"))[0]
-        pictures=[node for node in nodes() if node.getRoleName()=="image"]
-        regions=[node.queryComponent().getExtents(pyatspi.WINDOW_COORDS) for node in pictures]
-        region=max((rect for rect in regions if rect.width>300 and rect.height>100),key=lambda rect:rect.width*rect.height)
+        region=wait(image_region)
         file=root/(name+".png")
         subprocess.run(["import","-window",main,"-crop",f"{region.width}x{region.height}+{region.x}+{region.y}",str(file)],check=True)
         image=GdkPixbuf.Pixbuf.new_from_file(str(file));pixels=image.get_pixels();count=0
