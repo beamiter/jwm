@@ -54,6 +54,6 @@ jobs:
         if: always()
         with:
           name: jwm-files-qt-wayland-handoff
-          path: ${{ runner.temp }}/jwm-files-portal-wayland
+          path: ${{ runner.temp }}/jwm-files-qt-wayland
           if-no-files-found: error
           retention-days: 14
