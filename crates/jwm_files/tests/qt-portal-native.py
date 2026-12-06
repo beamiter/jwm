@@ -190,6 +190,11 @@ def main():
         active = subprocess.Popen((str(client), mode, title, str(corpus), name or "", label),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         window = wait(lambda: x11_title(title), case + " GTK portal dialog")
+        actual_pid = run("xdotool", "getwindowpid", window, capture_output=True, text=True).stdout.strip()
+        run("import", "-window", window, str(out / (case + "-initial.png")), stdout=subprocess.DEVNULL)
+        (out / (case + "-ownership.json")).write_text(json.dumps({
+            "qt_pid": active.pid, "chooser_pid": actual_pid,
+        }))
         def qt_call():
             data = monitor_path.read_bytes()[before:].decode(errors="strict")
             calls = re.findall(r"sender=(:[0-9.]+) -> destination=[^ ]+ .*?"
@@ -211,6 +216,13 @@ def main():
         run("xdotool", "windowfocus", "--sync", window)
         run("import", "-window", window, str(out / (case + ".png")), stdout=subprocess.DEVNULL)
         if multiple:
+            # Qt 6.4 sends initial folder only for SaveFile. Navigate using
+            # the actual GTK dialog before checking exact multi-row selection.
+            xkey(window, "ctrl+l")
+            run("xclip", "-selection", "clipboard", "-in", input=os.fsencode(str(corpus) + "/"),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            xkey(window, "ctrl+v")
+            xkey(window, "Return")
             click_exact_files(title, window, gtk_pid, expected, bounds)
             run("import", "-window", window, str(out / (case + "-selected.png")), stdout=subprocess.DEVNULL)
         if dismiss == "button":
