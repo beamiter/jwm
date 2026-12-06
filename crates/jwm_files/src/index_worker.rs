@@ -10,6 +10,8 @@ use jwm_file_index::{IndexError, IndexedItem, SearchKind, SearchOrder};
 #[cfg(not(feature="files-hint-validation"))]
 pub(crate) use jwm_file_index::{IndexScope, SearchCursor, SearchPage};
 #[cfg(feature="files-hint-validation")]
+mod hint_budget;
+#[cfg(feature="files-hint-validation")]
 mod hint_front;
 #[cfg(feature="files-hint-validation")]
 mod hint_view;

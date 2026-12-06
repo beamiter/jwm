@@ -6,8 +6,25 @@ use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, sync::Mutex};
 
 pub(super) struct Front {
     enabled: bool,
-    probe: Option<HintParityProbe>,
+    probe: Option<Resident>,
 }
+// Field order drops the catalogue (and its watches) before releasing a slot.
+struct Resident {
+    probe: HintParityProbe,
+    _slot: super::hint_budget::Permit<'static>,
+}
+impl std::ops::Deref for Resident {
+    type Target = HintParityProbe;
+    fn deref(&self) -> &Self::Target {
+        &self.probe
+    }
+}
+impl std::ops::DerefMut for Resident {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.probe
+    }
+}
+
 impl Front {
     pub(super) fn new() -> Self {
         Self {
@@ -63,6 +80,14 @@ impl Front {
                     });
                 }
                 if self.probe.is_none() {
+                    let Some(slot) = super::hint_budget::LIVE_CATALOGUES.try_acquire() else {
+                        self.retire(state);
+                        return Some(Request::Prepare {
+                            force,
+                            cancel,
+                            reply,
+                        });
+                    };
                     let Some(shared) = activity.arm_hint_prepare() else {
                         let _ = reply.send(Err(IndexError::Walk(ListError::Cancelled)));
                         return None;
@@ -80,7 +105,9 @@ impl Front {
                     );
                     activity.finish_hint_prepare();
                     match build {
-                        Ok(p) if shared.check().is_ok() => self.probe = Some(p),
+                        Ok(probe) if shared.check().is_ok() => {
+                            self.probe = Some(Resident { probe, _slot: slot })
+                        }
                         Ok(_) | Err(HintParityError::Cancelled) => {
                             let _ = reply.send(Err(IndexError::Walk(ListError::Cancelled)));
                             return None;

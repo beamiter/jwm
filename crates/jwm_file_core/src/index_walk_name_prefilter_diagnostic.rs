@@ -668,6 +668,7 @@ struct CatalogHint {
 struct HintBuilder {
     hints: Vec<CatalogHint>,
     bytes: usize,
+    string_capacity: usize,
     max_bytes: usize,
     overflow: bool,
 }
@@ -683,24 +684,82 @@ impl HintBuilder {
         if self.overflow {
             return;
         }
+        let relative = relative.to_owned();
         let folded = crate::display_native_name(relative.file_name().unwrap()).to_lowercase();
-        self.bytes = self
-            .bytes
-            .saturating_add(relative.as_os_str().as_bytes().len())
-            .saturating_add(folded.len())
-            .saturating_add(std::mem::size_of::<CatalogHint>());
-        if self.bytes > self.max_bytes || self.hints.len() == MAX_ENTRIES {
+        let slot_size = std::mem::size_of::<CatalogHint>();
+        let strings = self.string_capacity
+            .saturating_add(relative.capacity())
+            .saturating_add(folded.capacity());
+        let available_slots = self.max_bytes.saturating_sub(strings) / slot_size;
+        let needed = self.hints.len().saturating_add(1);
+        if needed > available_slots || needed > MAX_ENTRIES || self.hints.capacity() > available_slots {
             self.overflow = true;
             return;
         }
+        if self.hints.len() == self.hints.capacity() {
+            let target = self.hints.capacity().saturating_mul(2).max(16)
+                .min(available_slots).min(MAX_ENTRIES);
+            if self.hints.try_reserve_exact(target - self.hints.len()).is_err() {
+                self.overflow = true;
+                return;
+            }
+        }
+        // Charge unused backing slots and both owned string capacities, not
+        // just live record sizes. This is a capacity bound, not process RSS.
+        if self.hints.capacity() > available_slots {
+            // Do not retain an unexpectedly oversized allocation until walk completion.
+            self.hints = Vec::new();
+            self.string_capacity = 0;
+            self.bytes = 0;
+            self.overflow = true;
+            return;
+        }
+        self.string_capacity = strings;
+        self.bytes = self.bytes.saturating_add(relative.as_os_str().len())
+            .saturating_add(folded.len()).saturating_add(slot_size);
         self.hints.push(CatalogHint {
-            relative: relative.to_owned(),
+            relative,
             folded,
             parent_identity,
             kind,
             observed_identity,
         });
     }
+}
+
+#[test]
+fn watched_hint_storage_charges_reserved_capacity_before_publishing() {
+    let slot_size = std::mem::size_of::<CatalogHint>();
+    let mut builder = HintBuilder {
+        hints: Vec::new(), bytes: 0, string_capacity: 0,
+        max_bytes: slot_size * 12, overflow: false,
+    };
+    let parent = FileIdentity { device: 1, inode: 2 };
+    for i in 0..50 {
+        let path = PathBuf::from(format!("root/机房-{i:03}-same-name.txt"));
+        builder.record(&path, parent, FileKind::Regular, None);
+        if builder.overflow { break; }
+        assert!(builder.hints.capacity() * slot_size + builder.string_capacity <= builder.max_bytes);
+    }
+    assert!(builder.overflow && !builder.hints.is_empty() && builder.hints.len() < 12);
+}
+
+#[test]
+fn watched_hint_storage_fits_canonical_hundred_thousand_names() {
+    let mut builder = HintBuilder {
+        hints: Vec::new(), bytes: 0, string_capacity: 0,
+        max_bytes: 32 * 1024 * 1024, overflow: false,
+    };
+    let directory = FileIdentity { device: 1, inode: 2 };
+    for i in 0..100_000 {
+        let path = PathBuf::from(format!("dataset/group-{:03}/section-{:02}/entry-{i:05}.txt",
+            i / 100, i / 20 % 5));
+        builder.record(&path, directory, FileKind::Regular, None);
+    }
+    assert!(!builder.overflow);
+    assert_eq!(builder.hints.len(), 100_000);
+    let allocated = builder.hints.capacity() * std::mem::size_of::<CatalogHint>() + builder.string_capacity;
+    assert!(builder.bytes < allocated && allocated <= builder.max_bytes);
 }
 
 struct CatalogueMatch {
@@ -761,7 +820,7 @@ impl WatchedHints {
         let before = mount().ok_or(Unservable::Fallback)?;
         let mut watch = crate::IndexWatchSet::new().map_err(|_| Unservable::Fallback)?;
         let builder = RefCell::new(HintBuilder {
-            hints: Vec::new(), bytes: 0, max_bytes, overflow: false,
+            hints: Vec::new(), bytes: 0, string_capacity: 0, max_bytes, overflow: false,
         });
         let summary = visit_watched_name_hints(
             root, identity, options, cancel, &mut watch,

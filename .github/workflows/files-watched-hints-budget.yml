@@ -1,0 +1,106 @@
+name: Files bounded watched catalogue resources
+on:
+  push:
+    branches: [ci/files-watched-hints-budget-dec6]
+permissions:
+  contents: read
+jobs:
+  guarded-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [x11, wayland]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install private GTK4 displays and session bus
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev weston xvfb xauth xdotool x11-utils dbus-x11
+      - name: Build the feature-gated test executable and check normal defaults
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/watched-hints-budget"
+          mkdir -p "$dir"
+          git rev-parse HEAD 'HEAD^{tree}' > "$dir/revision.txt"
+          rustc --version --verbose > "$dir/toolchain.txt"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/watched-hints-target"
+          cargo test --locked --manifest-path crates/jwm_file_core/Cargo.toml --lib \
+            --features files-hint-validation watched_hint_storage \
+            -- --nocapture | tee "$dir/storage.log"
+          grep -F '2 passed; 0 failed' "$dir/storage.log"
+          cargo check --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files
+          cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files             --features files-hint-validation --no-run --message-format=json-render-diagnostics > "$dir/build.jsonl"
+          python3 - "$dir/build.jsonl" <<'PY' > "$dir/binary.txt"
+          import json,sys
+          from pathlib import Path
+          rows=[json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+          xs=[r["executable"] for r in rows if r["reason"]=="compiler-artifact" and
+              r["target"]["name"]=="jwm-files" and r["profile"]["test"] and r.get("executable")]
+          assert len(xs)==1, xs
+          print(xs[0])
+          PY
+          sha256sum "$(cat "$dir/binary.txt")" > "$dir/binary.sha256"
+      - name: Compare default and opt-in route in a real private browser
+        timeout-minutes: 10
+        env:
+          NATIVE_BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/watched-hints-budget"
+          binary="$(cat "$dir/binary.txt")"
+          test=index_native_name_acceptance::native_stale_pagination_recovers_first_page_without_rebinding_selection
+          env JWM_FILES_HINT_VALIDATION=1 "$binary"             --exact index_worker::tests::experimental_backend_drives_shared_worker_and_hands_off_without_rebinding             --ignored --nocapture --test-threads=1 | tee "$dir/worker.log"
+          grep -F '1 passed; 0 failed' "$dir/worker.log"
+          "$binary" --exact index_worker::hint_budget::tests::two_live_or_building_catalogues_but_never_three \
+            --nocapture | tee "$dir/permits.log"
+          grep -F '1 passed; 0 failed' "$dir/permits.log"
+          "$binary" --exact index_worker::tests::scoped_mount_decline_disables_old_catalogue_permanently \
+            --nocapture --test-threads=1 | tee "$dir/scoped-mount.log"
+          grep -F '1 passed; 0 failed' "$dir/scoped-mount.log"
+          "$binary" index_worker::cache::mount_table::tests:: --nocapture --test-threads=1 | tee "$dir/mount-table.log"
+          grep -F '0 failed' "$dir/mount-table.log"
+          grep -F 'watched_catalogue_declines_strict_nested_mounts_but_not_its_own_mount ... ok' "$dir/mount-table.log"
+          export binary test dir
+          export GSK_RENDERER=cairo GTK_A11Y=test
+          cat >"$dir/drive.sh" <<'SH'
+          set -euo pipefail
+          tree=$(mktemp -d)
+          pid=
+          trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$tree"' EXIT
+          mkdir -m 700 "$tree/runtime" "$tree/config" "$tree/data" "$tree/state"
+          export XDG_RUNTIME_DIR="$tree/runtime" XDG_CONFIG_HOME="$tree/config" XDG_DATA_HOME="$tree/data" XDG_STATE_HOME="$tree/state"
+          if [ "$NATIVE_BACKEND" = wayland ]; then
+            weston --backend=x11 --renderer=pixman --no-config --socket=files-hint-view               --width=1280 --height=800 --idle-time=0 >"$dir/weston.log" 2>&1 &
+            pid=$!
+            export WAYLAND_DISPLAY=files-hint-view
+            for n in {1..100}; do
+              test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break
+              kill -0 "$pid"
+              sleep 0.1
+            done
+            test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+            unset DISPLAY WAYLAND_SOCKET
+          fi
+          export GDK_BACKEND="$NATIVE_BACKEND"
+          "$binary" --exact "$test" --ignored --nocapture --test-threads=1
+          SH
+          for enabled in 0 1; do
+            export JWM_FILES_HINT_VALIDATION="$enabled"
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset'               bash "$dir/drive.sh" 2>&1 | tee "$dir/native-$enabled.log"
+            grep -F '1 passed; 0 failed' "$dir/native-$enabled.log"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: watched-hints-budget-${{ matrix.backend }}
+          path: ${{ runner.temp }}/watched-hints-budget
+          if-no-files-found: warn
+          retention-days: 14
