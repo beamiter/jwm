@@ -51,9 +51,11 @@ def main(root, out, broker, appimage, *, seat_context):
         fixture.run("dbus-update-activation-environment", "WAYLAND_DISPLAY", "GDK_BACKEND",
                     "XDG_CURRENT_DESKTOP", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                     "XDG_RUNTIME_DIR", "XDG_DESKTOP_PORTAL_DIR", "NO_AT_BRIDGE")
-        env = {**os.environ, "QT_QPA_PLATFORM": "wayland", "WAYLAND_DEBUG": "client",
+        # The official AppImage launcher selects its own Qt platform.
+        env = {**os.environ, "FREECAD_QT_QPA_PLATFORM": "wayland", "WAYLAND_DEBUG": "client",
                "APPIMAGE_EXTRACT_AND_RUN": "1", "LC_ALL": "C.UTF-8",
                "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1"}
+        env.pop("QT_QPA_PLATFORM", None)
         env.pop("QT_QPA_PLATFORMTHEME", None)
         env.pop("QT_PLUGIN_PATH", None)
         wire_path = out / "freecad-wire.log"
