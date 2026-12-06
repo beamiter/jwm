@@ -9,6 +9,9 @@ publish = false
 
 [workspace]
 
+[features]
+watched-name-search = ["jwm_file_core/watched-name-search"]
+
 [[bin]]
 name = "jwm-files"
 path = "src/main.rs"

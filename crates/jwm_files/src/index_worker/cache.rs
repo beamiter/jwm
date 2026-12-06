@@ -1,6 +1,11 @@
 //! All filesystem and database work for a root happens on its owning thread.
 mod mount_table;
 
+#[cfg(feature = "watched-name-search")]
+pub(super) fn hint_mount_snapshot(root: &std::path::Path) -> Option<Vec<u8>> {
+    mount_table::read_without_nested_mounts(root)
+}
+
 use super::{OPTIONS, ROOT_SLOT};
 use jwm_file_core::{
     Cancellation, FileIdentity, FileKind, IndexChanges, IndexWatchSet, ListError, WalkOptions,
