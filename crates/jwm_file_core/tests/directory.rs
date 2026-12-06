@@ -100,6 +100,7 @@ fn lists_directories_first_and_keeps_unicode_paths_and_sizes() {
         .unwrap();
     assert_eq!(snapshot.location, root.location());
     assert_eq!(snapshot.skipped_entries, 0);
+    assert_eq!(snapshot.hidden_entries, 1);
     assert_eq!(
         snapshot
             .entries
@@ -124,6 +125,7 @@ fn lists_directories_first_and_keeps_unicode_paths_and_sizes() {
         )
         .unwrap();
     assert_eq!(all.entries[1].name, ".hidden");
+    assert_eq!(all.hidden_entries, 0);
 }
 
 #[cfg(unix)]

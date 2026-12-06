@@ -649,6 +649,7 @@ mod tests {
                 location: location.clone(),
                 entries: Vec::new(),
                 skipped_entries: 0,
+                hidden_entries: 0,
                 #[cfg(target_os = "linux")]
                 local_parent: None,
                 #[cfg(target_os = "linux")]
@@ -985,6 +986,7 @@ mod tests {
                     location: location.clone(),
                     entries: Vec::new(),
                     skipped_entries: 0,
+                    hidden_entries: 0,
                     #[cfg(target_os = "linux")]
                     local_parent: None,
                     #[cfg(target_os = "linux")]
@@ -1084,6 +1086,7 @@ mod tests {
                     location: location.clone(),
                     entries: Vec::new(),
                     skipped_entries: 0,
+                    hidden_entries: 0,
                     #[cfg(target_os = "linux")]
                     local_parent: None,
                     #[cfg(target_os = "linux")]
@@ -1295,6 +1298,7 @@ mod tests {
                     location: location.clone(),
                     entries,
                     skipped_entries: 0,
+                    hidden_entries: 0,
                     #[cfg(target_os = "linux")]
                     local_parent: None,
                     #[cfg(target_os = "linux")]
@@ -1470,6 +1474,7 @@ mod tests {
                         })
                         .to_vec(),
                     skipped_entries: 0,
+                    hidden_entries: 0,
                     #[cfg(target_os = "linux")]
                     local_parent: None,
                     #[cfg(target_os = "linux")]
