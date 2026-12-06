@@ -87,7 +87,8 @@ def main(root, out, broker):
         fixture.verify_owned_socket(seat.wayland,seat.owner)
         fixture.run("dbus-update-activation-environment","WAYLAND_DISPLAY","GDK_BACKEND",
                     "XDG_CURRENT_DESKTOP","XDG_CONFIG_HOME","XDG_DATA_HOME",
-                    "XDG_RUNTIME_DIR","XDG_DESKTOP_PORTAL_DIR")
+                    "XDG_RUNTIME_DIR","XDG_DESKTOP_PORTAL_DIR","NO_AT_BRIDGE")
+        assert pyatspi.Registry.getDesktop(0) is not None, "private AT-SPI registry unavailable"
         with (out/"broker.log").open("w") as log:
             process = subprocess.Popen([str(broker),"--verbose"], stdout=log, stderr=log)
         try:
@@ -125,10 +126,13 @@ def main(root, out, broker):
                     flags=seat.message(f'[con_id={view["id"]}] focus')
                     assert flags and all(flag.get("success") for flag in flags)
                     wait(lambda: (node:=dialog()) and node["focused"],"exact GTK chooser focused")
+                    def atspi_backend():
+                        return one(n for n in pyatspi.Registry.getDesktop(0) if n.get_process_id()==pid)
                     def find_by_name(name, roles):
-                        control=one(n for n in pyatspi.Registry.getDesktop(0) if n.get_process_id()==pid)
-                        window=one(n for n in accessible(control) if n.name==title and
-                                   n.getRole() in (pyatspi.ROLE_FRAME,pyatspi.ROLE_DIALOG))
+                        control=atspi_backend()
+                        chooser_roles=(pyatspi.ROLE_FRAME, pyatspi.ROLE_DIALOG,
+                                       pyatspi.ROLE_WINDOW, getattr(pyatspi,"ROLE_FILE_CHOOSER",-1))
+                        window=one(n for n in accessible(control) if n.name==title and n.getRole() in chooser_roles)
                         return one(n for n in accessible(window) if n.name==name and n.getRole() in roles
                                    and n.getState().contains(pyatspi.STATE_SHOWING))
                     def cell(name):
@@ -183,7 +187,17 @@ def main(root, out, broker):
                         receipt({"case":mode,"status":code,"selected":choices,"uris":uris,"sha256":found,
                                  "wayland":True,"xwayland":False,"gtk_pid":pid,
                                  "portal_broker_pid":process.pid,"compositor_id":view["id"],"input":"atspi-actions"})
-                    except Exception:
+                    except Exception as error:
+                        try:
+                            control=atspi_backend()
+                            snapshot=[{"role":n.getRoleName(),"name":n.name,
+                                       "description":n.description,
+                                       "showing":n.getState().contains(pyatspi.STATE_SHOWING),
+                                       "selected":n.getState().contains(pyatspi.STATE_SELECTED)}
+                                      for n in accessible(control)]
+                            receipt({"diagnostic":mode,"error":str(error),"gtk_pid":pid,"nodes":snapshot})
+                        except Exception as snapshot_error:
+                            print("Accessibility diagnostic unavailable:",str(snapshot_error),flush=True)
                         fixture.run("grim",str(out/f"{mode}-failed.png"))
                         raise
             finally:
