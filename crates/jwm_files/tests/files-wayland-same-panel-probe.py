@@ -156,14 +156,15 @@ def main(binary, root):
                     return {}
                 found={}
                 for n in fixture.shared.descendants(window):
-                    if n.get_role()!=Atspi.Role.LIST_ITEM or not n.get_state_set().contains(Atspi.StateType.SHOWING):
+                    if n.get_role() not in (Atspi.Role.LIST_ITEM, Atspi.Role.TABLE_ROW) or not n.get_state_set().contains(Atspi.StateType.SHOWING):
                         continue
                     observed={s for c in fixture.shared.descendants(n)
                               for field in (c.get_name(),c.get_description(),text(c)) if field
                               for s in field.splitlines()}
                     for label, (path,_,_) in targets.items():
-                        if str(path) in observed or (BASENAME in observed
-                            and any(s in observed for s in (label,str(path.parent),f"{label}/{BASENAME}"))):
+                        rel=path.relative_to(scope).as_posix()
+                        if str(path) in observed or rel in observed or (BASENAME in observed
+                            and any(s in observed for s in (label,str(path.parent)))):
                             assert label not in found, "duplicate accessible row identity"
                             found[label]=n
                 return found
@@ -264,6 +265,18 @@ def main(binary, root):
                 wait(lambda: query_state() and set(rows())==set(targets) and
                      rows()[label].get_state_set().contains(Atspi.StateType.SELECTED),
                      "original Wayland panel retained exact query, both rows and selected item")
+        except Exception:
+            try:
+                access=fixture.shared.application(Atspi,app.pid)
+                if access is not None:
+                    snapshot=[{"role": n.get_role_name(), "name": n.get_name(),
+                               "description": n.get_description(), "text": text(n)}
+                              for n in fixture.shared.descendants(access)
+                              if n.get_state_set().contains(Atspi.StateType.SHOWING)]
+                    emit("native-visible-accessible-diagnostic", nodes=snapshot)
+            except Exception as diagnostic:
+                emit("snapshot-unavailable", error=str(diagnostic))
+            raise
         finally:
             fixture.stop_process(app)
 
