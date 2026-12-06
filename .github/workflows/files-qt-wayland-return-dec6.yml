@@ -1,0 +1,59 @@
+name: Files Qt Wayland native handoff pilot
+on:
+  push:
+    branches: [ci/files-qt-wayland-return-dec6]
+permissions:
+  contents: read
+jobs:
+  native-wayland:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci-install-deps.sh sway wtype grim qt6-base-dev qt6-wayland qt6-xdgdesktopportal-platformtheme dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk python3-gi python3-pyatspi python3-websocket at-spi2-core fonts-noto-cjk
+      - name: Verify the shipped GTK chooser through native Wayland
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/jwm-files-qt-wayland"
+          root=$(mktemp -d "/tmp/fpw.XXXXXXXX")
+          mkdir -p "$out"
+          c++ -std=c++17 -fPIC -no-pie crates/jwm_files/tests/qt-wayland-focus-probe.cpp \
+            -o "$RUNNER_TEMP/qt-wayland-focus-probe" $(pkg-config --cflags --libs Qt6Widgets)
+          export JWM_QT_CHOOSER_PROBE="$RUNNER_TEMP/qt-wayland-focus-probe"
+          export QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME=xdgdesktopportal
+          sha256sum "$JWM_QT_CHOOSER_PROBE" > "$out/probe.sha256"
+          git rev-parse HEAD 'HEAD^{tree}' > "$out/checkout.txt"
+          dpkg-query -W xdg-desktop-portal xdg-desktop-portal-gtk sway qt6-wayland qt6-xdgdesktopportal-platformtheme > "$out/versions.txt"
+          broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
+          gtk=$(dpkg -L xdg-desktop-portal-gtk | grep -E '/portals/gtk\.portal$')
+          test -x "$broker" && test -f "$gtk"
+          export HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data"
+          export XDG_CACHE_HOME="$root/cache" XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"
+          export XDG_DESKTOP_PORTAL_DIR="$root/descriptors" XDG_CURRENT_DESKTOP=JWM GDK_BACKEND=wayland LC_ALL=C.UTF-8 NO_AT_BRIDGE=0
+          install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME/xdg-desktop-portal" "$XDG_DATA_HOME" \
+            "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_DESKTOP_PORTAL_DIR"
+          cleanup() {
+            cp "$root/sway.log" "$out/" 2>/dev/null || true
+            if mountpoint -q "$XDG_RUNTIME_DIR/doc"; then timeout 3s fusermount3 -uz "$XDG_RUNTIME_DIR/doc"; fi
+            rm -rf -- "$root"
+          }
+          trap cleanup EXIT
+          cp "$gtk" portal/dist/jwm.portal "$XDG_DESKTOP_PORTAL_DIR/"
+          cp portal/dist/jwm-portals.conf "$XDG_CONFIG_HOME/xdg-desktop-portal/"
+          cp portal/dist/jwm-portals.conf "$XDG_DESKTOP_PORTAL_DIR/"
+          cp portal/dist/jwm-portals.conf "$out/"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
+          driver=crates/jwm_files/tests/qt-wayland-focus-native.py
+          /usr/bin/python3 -m py_compile "$driver"
+          timeout 90s dbus-run-session -- /usr/bin/python3 "$driver" "$root" "$out" "$broker"
+          grep -F "Using portal configuration file '$XDG_DESKTOP_PORTAL_DIR/jwm-portals.conf'" "$out/broker.log"
+          printf '%s\n' 'Private Sway with Xwayland disabled and real Qt Wayland caller. Native virtual input at parent; AT-SPI confirm/cancel in portal; no real desktop, KDE or Flatpak proof.' > "$out/limits.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: jwm-files-qt-wayland-handoff
+          path: ${{ runner.temp }}/jwm-files-portal-wayland
+          if-no-files-found: error
+          retention-days: 14
