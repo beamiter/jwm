@@ -48,7 +48,7 @@ impl Front {
         self.enabled = false;
     }
     pub(super) fn maintain(&mut self, state: &Mutex<Published>) {
-        if self.probe.as_mut().is_some_and(|p| p.check_live().is_err()) {
+        if self.probe.as_mut().is_some_and(|p| p.maintain().is_err()) {
             self.retire(state);
         }
     }

@@ -15,11 +15,13 @@ use std::{
     cell::RefCell,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const CATALOGUE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 160_000;
 const ONE_PAGE: usize = 50;
+const IDLE_MOUNT_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum WatchedNameError {
@@ -161,6 +163,7 @@ pub struct WatchedNameCatalogue {
     identity: FileIdentity,
     mounts: Vec<u8>,
     mount_reader: Box<dyn FnMut() -> Option<Vec<u8>> + Send>,
+    next_idle_mount_check: Option<Instant>,
     watch: crate::IndexWatchSet,
     summary: WalkSummary,
     hints: Vec<CatalogHint>,
@@ -236,6 +239,7 @@ impl WatchedNameCatalogue {
             identity,
             mounts: before,
             mount_reader: Box::new(mount),
+            next_idle_mount_check: None,
             watch,
             summary,
             hints: builder.hints,
@@ -252,8 +256,28 @@ impl WatchedNameCatalogue {
     }
 
     pub fn check_live(&mut self) -> Result<(), WatchedNameError> {
+        self.check_observations(true)
+    }
+
+    /// Background heartbeat only; foreground pages and actions must call check_live.
+    pub fn maintain(&mut self) -> Result<(), WatchedNameError> {
+        self.maintain_at(Instant::now())
+    }
+
+    fn maintain_at(&mut self, now: Instant) -> Result<(), WatchedNameError> {
+        let mount_due = self
+            .next_idle_mount_check
+            .is_none_or(|deadline| now >= deadline);
+        self.check_observations(mount_due)?;
+        if mount_due {
+            self.next_idle_mount_check = Some(now + IDLE_MOUNT_INTERVAL);
+        }
+        Ok(())
+    }
+
+    fn check_observations(&mut self, read_mounts: bool) -> Result<(), WatchedNameError> {
         if self.invalidated
-            || (self.mount_reader)().as_ref() != Some(&self.mounts)
+            || (read_mounts && (self.mount_reader)().as_ref() != Some(&self.mounts))
             || !accepts_unchanged_watch(&mut self.watch, &self.summary)
             || check_index_root(&self.root, self.identity).is_err()
         {
@@ -544,5 +568,99 @@ mod tests {
         );
         topology.store(true, Ordering::Release);
         assert_eq!(index.check_live(), Err(WatchedNameError::Invalidated));
+    }
+
+    #[test]
+    fn idle_mount_cadence_never_defers_foreground_or_watch_invalidation() {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = Fixture(std::env::temp_dir().join(format!(
+            "jwm-idle-mount-catalogue-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )));
+        std::fs::create_dir(&root.0).unwrap();
+        let file = root.0.join("selected.txt");
+        std::fs::write(&file, b"identity").unwrap();
+        let root_id = DirectoryHandle::open(&root.0).unwrap().identity();
+        let cancel = Cancellation::default();
+        let topology = Arc::new(AtomicBool::new(true));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            topology.store(true, Ordering::Release);
+            let (topology, reads) = (topology.clone(), reads.clone());
+            WatchedNameCatalogue::build(
+                &root.0,
+                root_id,
+                WalkOptions {
+                    entries: 20,
+                    directories: 10,
+                    depth: 3,
+                    show_hidden: false,
+                },
+                &cancel,
+                move || {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    topology.load(Ordering::Acquire).then(|| b"scoped".to_vec())
+                },
+            )
+            .unwrap()
+        };
+        let mut background = make();
+        let initial = Instant::now();
+        background.maintain_at(initial).unwrap();
+        let before = reads.load(Ordering::Relaxed);
+        topology.store(false, Ordering::Release);
+        for tick in 1..10 {
+            background
+                .maintain_at(initial + Duration::from_millis(tick * 200))
+                .unwrap();
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), before);
+        assert_eq!(
+            background.maintain_at(initial + IDLE_MOUNT_INTERVAL),
+            Err(WatchedNameError::Invalidated)
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), before + 1);
+
+        let mut query = make();
+        let mut selection = make();
+        query.maintain_at(initial).unwrap();
+        selection.maintain_at(initial).unwrap();
+        let shown = selection
+            .query_page("selected", Some(FileKind::Regular), false, None, &cancel)
+            .unwrap();
+        let selected = &shown.rows[0];
+        topology.store(false, Ordering::Release);
+        assert_eq!(
+            query
+                .query_page("selected", None, false, None, &cancel)
+                .unwrap_err(),
+            WatchedNameError::Invalidated
+        );
+        assert_eq!(
+            selection.validate_member(
+                Path::new("selected.txt"),
+                selected.parent_identity,
+                selected.item_identity,
+                selected.activation_kind.unwrap(),
+                &cancel,
+            ),
+            Err(WatchedNameError::Invalidated)
+        );
+
+        let mut watched = make();
+        watched.maintain_at(initial).unwrap();
+        let before = reads.load(Ordering::Relaxed);
+        std::fs::rename(file, root.0.join("renamed.txt")).unwrap();
+        assert_eq!(
+            watched.maintain_at(initial + Duration::from_millis(200)),
+            Err(WatchedNameError::Invalidated),
+            "the ordinary watch must not wait for the mount interval"
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), before);
     }
 }
