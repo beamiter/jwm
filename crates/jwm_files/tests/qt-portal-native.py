@@ -72,7 +72,8 @@ def main():
     monitor_path = out / "qt-chooser-dbus.log"
     monitor_file = monitor_path.open("wb")
     monitor = subprocess.Popen(("stdbuf", "-oL", "dbus-monitor", "--session",
-        "type='method_call',interface='org.freedesktop.portal.FileChooser'"),
+        "type='method_call',interface='org.freedesktop.portal.FileChooser'",
+        "type='signal',interface='org.freedesktop.portal.Request',member='Response'"),
         stdout=monitor_file, stderr=monitor_file)
     active = None
     wait(lambda: monitor_path.stat().st_size > 0 and monitor.poll() is None,
@@ -185,7 +186,7 @@ def main():
         nonlocal active
         assert active is None
         mode = "save" if method == "SaveFile" else ("multiple" if multiple else "open")
-        label = "JWM test save" if method == "SaveFile" else ("JWM test open both" if multiple else "")
+        label = "JWM test save" if method == "SaveFile" else ("JWM test open both" if multiple else "JWM test open")
         before = monitor_path.stat().st_size
         active = subprocess.Popen((str(client), mode, title, str(corpus), name or "", label),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -215,31 +216,30 @@ def main():
         bounds = wait(lambda: fully_visible(window), case + " unclipped window")
         run("xdotool", "windowfocus", "--sync", window)
         run("import", "-window", window, str(out / (case + ".png")), stdout=subprocess.DEVNULL)
-        if multiple:
-            # Qt 6.4 sends initial folder only for SaveFile. Navigate using
-            # the actual GTK dialog before checking exact multi-row selection.
+        if method == "OpenFile" and (dismiss is None or multiple):
+            # Qt 6.4 sends initial folder only for SaveFile. Navigate via
+            # GTK, prove exact visible row identities, then click accept.
             xkey(window, "ctrl+l")
+            time.sleep(.15)
             run("xclip", "-selection", "clipboard", "-in", input=os.fsencode(str(corpus) + "/"),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             xkey(window, "ctrl+v")
+            time.sleep(.15)
             xkey(window, "Return")
-            click_exact_files(title, window, gtk_pid, expected, bounds)
+            click_exact_files(title, window, gtk_pid, expected if multiple else (expected,), bounds)
             run("import", "-window", window, str(out / (case + "-selected.png")), stdout=subprocess.DEVNULL)
         if dismiss == "button":
             click_button(title, "Cancel", window, gtk_pid)
-        elif multiple:
-            click_button(title, "JWM test open both", window, gtk_pid)
         elif dismiss == "escape":
             xkey(window, "Escape")
-        elif method == "OpenFile":
-            xkey(window, "ctrl+l")
-            run("xclip", "-selection", "clipboard", "-in", input=os.fsencode(expected),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            xkey(window, "ctrl+v")
-            xkey(window, "Return")
         else:
-            click_button(title, "JWM test save", window, gtk_pid)
-        stdout, stderr = active.communicate(timeout=9)
+            click_button(title, label, window, gtk_pid)
+        try:
+            stdout, stderr = active.communicate(timeout=9)
+        except subprocess.TimeoutExpired:
+            if x11_title(title) == window:
+                run("import", "-window", window, str(out / (case + "-timed-out.png")), stdout=subprocess.DEVNULL)
+            raise
         assert active.returncode == 0, (active.returncode, stderr)
         active = None
         actual = json.loads(stdout)
