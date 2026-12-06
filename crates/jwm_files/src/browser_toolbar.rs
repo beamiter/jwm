@@ -161,13 +161,13 @@ impl Toolbar {
             "在当前目录查找",
             "Ctrl+F",
         ));
-        let recursive_search = gtk::Button::with_label("子目录");
+        let recursive_search = gtk::Button::with_label("搜子目录");
         recursive_search.set_action_name(Some("win.search-subdirectories"));
         recursive_search.set_tooltip_text(Some("查找子目录文件名（Ctrl+Shift+F）"));
         crate::browser_chrome::accessible_text(
             &recursive_search,
-            "查找子目录文件名",
-            Some("Ctrl+Shift+F"),
+            "搜子目录",
+            Some("查找子目录文件名（Ctrl+Shift+F）"),
         );
         recursive_search.set_widget_name("jwm-files-find-recursive");
         tools.append(&recursive_search);

@@ -200,11 +200,11 @@ def main(binary, root):
                     return None
                 return unique(n for n in fixture.shared.descendants(access)
                               if n.get_role() in (Atspi.Role.PUSH_BUTTON,getattr(Atspi.Role,"BUTTON",Atspi.Role.PUSH_BUTTON))
-                              and n.get_name()=="查找子目录文件名"
+                              and n.get_name()=="搜子目录"
                               and n.get_state_set().contains(Atspi.StateType.SHOWING))
             target=wait(toolbar_search,"unique named recursive search toolbar button is showing")
             fixture.run("grim",str(root / "toolbar-before.png"))
-            assert "Ctrl+Shift+F" in target.get_description(), target.get_description()
+            assert "Ctrl+Shift+F" in target.get_description() and "查找子目录文件名" in target.get_description(), target.get_description()
             for index in range(30):
                 target=toolbar_search()
                 if target and target.get_state_set().contains(Atspi.StateType.FOCUSED):
