@@ -86,17 +86,46 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
         held=uri();time.sleep(.25);assert uri()==held
         quit()
         process=subprocess.Popen([str(args.binary)],env=env,stdout=log,stderr=log)
+        def queued_paths():
+            with sqlite3.connect(root/"state/jwm-video/resume.sqlite3") as db:
+                return [os.fsdecode(path) for (path,) in db.execute(
+                    "SELECT path FROM video_queue ORDER BY slot"
+                )]
+
+        def chooser_windows():
+            return subprocess.run(
+                ["xdotool","search","--onlyvisible","--name","^Enqueue videos$"],
+                capture_output=True,text=True,timeout=3,
+            ).stdout.split()
+
         click("Restore queue");wait(lambda:value("CanGoNext"))
+        expected_before=list(map(str,clips[1:]))
+        expected_after=[*expected_before,str(clips[0])]
+        assert queued_paths()==expected_before
         click("Enqueue videos…")
-        dialog=wait(lambda:subprocess.run(["xdotool","search","--onlyvisible","--name","Enqueue videos"],capture_output=True,text=True).stdout.split())
+        dialog=wait(chooser_windows)
         subprocess.run(["xdotool","windowfocus","--sync",dialog[0]],check=True)
         subprocess.run(["xdotool","key","ctrl+l"],check=True);subprocess.run(["xdotool","type","--clearmodifiers",str(clips[0])],check=True);subprocess.run(["xdotool","key","Return"],check=True)
         time.sleep(.2)
         accept=button("Enqueue")
-        if accept:assert accept.queryAction().doAction(0)
-        def queued_count():
-            with sqlite3.connect(root/"state/jwm-video/resume.sqlite3") as db:return db.execute("SELECT count(*) FROM video_queue").fetchone()[0]
-        wait(lambda:queued_count()==3)
+        explicit_accept=None
+        if accept:
+            explicit_accept=bool(accept.queryAction().doAction(0))
+            assert explicit_accept
+        try:
+            wait(lambda:queued_paths()==expected_after)
+        except AssertionError as error:
+            # Collect after the gate expires: querying AT-SPI during the chooser
+            # transition would change the timing of the behavior under test.
+            visible=chooser_windows()
+            labels=[n.name for n in nodes() if n.getRoleName() in
+                    ("label","alert","status bar") and n.name][:24]
+            raise AssertionError(
+                f"Enqueue target={clips[0].name!r}; "
+                f"accept_action={explicit_accept!r}; chooser_visible={bool(visible)}; "
+                f"before={expected_before!r}; expected={expected_after!r}; "
+                f"actual={queued_paths()!r}; labels={labels!r}"
+            ) from error
         click("Play next queued video");wait(lambda:uri()==clips[1].as_uri() and value("PlaybackStatus")=="Playing")
         replacement=root/"replacement.mp4";replacement.write_bytes(clips[0].read_bytes());os.replace(replacement,clips[2])
         wait(lambda:value("PlaybackStatus")=="Paused" and any("changed" in n.name for n in nodes()))
