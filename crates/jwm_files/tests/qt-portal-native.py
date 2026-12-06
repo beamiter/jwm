@@ -175,18 +175,28 @@ def main():
         def snapshot(stage):
             run("import", "-window", window, str(out / (title.replace(" ", "-") + "-" + stage + ".png")),
                 stdout=subprocess.DEVNULL)
-        node, (_, cy) = hit(files[0].name)
+        initial = files[0] if len(files) == 1 else files[0].parent / "000 unrelated.txt"
+        if len(files) == 2:
+            # Directory navigation selects the first row asynchronously.
+            # Wait for that exact native selection instead of racing it.
+            wait(lambda: selected(initial), "new directory's default decoy selected")
+        node, (_, cy) = hit(initial.name)
         cell_x, _, cell_w, cell_h = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
         cx = cell_x + min(24, cell_w // 2)
         assert x <= cx < x + width and y <= cy < y + height
         assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
         run("xdotool", "mousemove", str(cx), str(cy), "sleep", "0.12", "click", "1")
         snapshot("after-single-click")
-        wait(lambda: selected(files[0]), "exact selected file " + files[0].name)
+        wait(lambda: selected(initial), "exact selected file " + initial.name)
         if len(files) == 2:
+            _, (_, first_y) = hit(files[0].name)
             _, (_, other_y) = hit(files[1].name)
-            assert 0 < abs(other_y - cy) <= cell_h + 6, "fixture must have adjacent exact rows"
-            xkey(window, "shift+Down" if other_y > cy else "shift+Up")
+            assert 0 < first_y - cy <= cell_h + 6
+            assert 0 < other_y - first_y <= cell_h + 6
+            xkey(window, "Down")
+            snapshot("after-native-down")
+            wait(lambda: selected(files[0]) and not selected(initial), "first exact row, decoy cleared")
+            xkey(window, "shift+Down")
             snapshot("after-native-range")
         else:
             assert len(files) == 1
