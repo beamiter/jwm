@@ -7,7 +7,7 @@ permissions:
 jobs:
   x11-smoke-pairs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       RUSTUP_TOOLCHAIN: '1.92.0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -46,27 +46,49 @@ jobs:
           grep -Fx c1aeb1b74cba4f9b84894e24c80e3f8512faf747 "$out/baseline.rev"
           grep -Fx 09524465ba1458875072300d440756041061572d "$out/candidate.rev"
           cmp baseline/crates/jwm_files/tests/x11-smoke.sh candidate/crates/jwm_files/tests/x11-smoke.sh
-      - name: Repeat the unchanged smoke test three adjacent pairs on one host
+      - name: Run twelve focused attempts per arm at the original failure boundary
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/files-x11-pairs"
           unset JWM_FILES_WATCHED_SEARCH GDK_BACKEND GSK_RENDERER GTK_A11Y WAYLAND_DISPLAY DISPLAY
-          for arm in baseline candidate candidate baseline baseline candidate; do
-            n=$((${n:-0}+1))
-            rc=0
-            timeout 90s xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-              bash "$arm/crates/jwm_files/tests/x11-smoke.sh" "$RUNNER_TEMP/pair-$arm/debug/jwm-files" \
-              > "$out/trial-$n-$arm.log" 2>&1 || rc=$?
-            marker=unclassified
-            if grep -Fq 'Segmentation fault' "$out/trial-$n-$arm.log"; then
-              marker=segmentation-fault
-            elif [ "$rc" = 0 ]; then
-              marker=pass
-            fi
-            printf '%s\t%s\t%s\t%s\n' "$n" "$arm" "$rc" "$marker" | tee -a "$out/trials.tsv"
-            grep -E 'GTK4 X11|Segmentation fault' "$out/trial-$n-$arm.log" | tail -n 12 || :
+          fixture="$RUNNER_TEMP/prefix-fixture"
+          mkdir -p "$fixture"
+          cp baseline/crates/jwm_files/tests/terminal-fixture-x11.sh "$fixture/"
+          python3 - "$fixture/x11-smoke.sh" <<'PY'
+          from pathlib import Path
+          import sys
+          text = Path("baseline/crates/jwm_files/tests/x11-smoke.sh").read_text()
+          end = "mkdir -p \"$root/rename-fixture\""
+          assert text.count(end) == 1
+          prefix = text.split(end)[0]
+          for cmd in ("visit_path open-link", "visit_path open-broken"):
+              marker = "printf 'diagnostic entering %s\\n' " + repr(cmd)
+              assert prefix.count(cmd) == 1
+              prefix = prefix.replace(cmd, marker + "\n" + cmd)
+          Path(sys.argv[1]).write_text(prefix)
+          PY
+          bash -n "$fixture/x11-smoke.sh"
+          sha256sum "$fixture/x11-smoke.sh" > "$out/prefix.sha256"
+          for pair in {1..12}; do
+            arms=(baseline candidate)
+            if ((pair % 2 == 0)); then arms=(candidate baseline); fi
+            for arm in "${arms[@]}"; do
+              log="$out/trial-$pair-$arm.log"
+              rc=0
+              timeout --kill-after=5s 38s xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+                bash "$fixture/x11-smoke.sh" "$RUNNER_TEMP/pair-$arm/debug/jwm-files" \
+                > "$log" 2>&1 || rc=$?
+              marker=unclassified
+              if grep -Fq 'Segmentation fault' "$log"; then
+                marker=segmentation-fault
+              elif [ "$rc" = 0 ] && grep -Fq 'directory links stayed in the browser' "$log"; then
+                marker=prefix-pass
+              fi
+              printf '%s\t%s\t%s\t%s\n' "$pair" "$arm" "$rc" "$marker" | tee -a "$out/trials.tsv"
+              grep -E 'GTK4 X11|diagnostic entering|Segmentation fault' "$log" | tail -n 3 || :
+            done
           done
-          test "$(wc -l < "$out/trials.tsv")" -eq 6
+          test "$(wc -l < "$out/trials.tsv")" -eq 24
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
