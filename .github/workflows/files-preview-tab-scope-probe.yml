@@ -25,7 +25,17 @@ jobs:
           set -euo pipefail
           git rev-parse HEAD 'HEAD^{tree}'
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_files
-          rustfmt --edition 2024 --check src/preview_ui.rs || true
-          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
-            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-            cargo test --locked --bin jwm-files preview_ui::tests::native_preview_cannot_publish_old_tab_after_switch -- --exact --ignored --nocapture
+          cargo test --locked --bin jwm-files --no-run
+          # Keep display startup separate from compilation and log its stderr.
+          root=$(mktemp -d)
+          trap 'rm -rf -- "$root"' EXIT
+          export XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XDG_CACHE_HOME="$root/cache"
+          export XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"
+          install -d -m 0700 "$XDG_RUNTIME_DIR"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
+          xvfb-run -a -e /dev/stderr -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            dbus-run-session -- bash -c '
+              printf "private X11 and session bus started\n"
+              cargo test --locked --bin jwm-files preview_ui::tests::native_preview_cannot_publish_old_tab_after_switch -- --exact --ignored --nocapture
+            '
