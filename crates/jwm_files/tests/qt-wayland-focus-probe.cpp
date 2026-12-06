@@ -2,6 +2,7 @@
 #include <QFileDialog>
 #include <QJsonArray>
 #include <QKeySequence>
+#include <QPointer>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QShortcut>
@@ -34,6 +35,15 @@ int main(int argc, char **argv) {
     });
     poll->start(50);
     bool started = false, finished = false;
+    QPointer<QFileDialog> pendingDialog;
+    auto *returnPoll = new QTimer(&caller);
+    QObject::connect(returnPoll, &QTimer::timeout, &caller, [&] {
+        if (!pendingDialog && !QApplication::activeModalWidget() &&
+            caller.isActiveWindow() && app.applicationState() == Qt::ApplicationActive) {
+            returnPoll->stop();
+            printReceipt({{"phase","caller-return-ready"},{"platform",app.platformName()}});
+        }
+    });
     QShortcut openShortcut(QKeySequence(Qt::Key_K), &caller);
     QShortcut returnShortcut(QKeySequence(Qt::Key_U), &caller);
     QObject::connect(&openShortcut, &QShortcut::activated, &caller, [&] {
@@ -42,6 +52,7 @@ int main(int argc, char **argv) {
         printReceipt({{"phase","open-key"},{"platform",app.platformName()}});
         const bool save = QString::fromUtf8(argv[1]) == QStringLiteral("save");
         auto *dialog = new QFileDialog(&caller, QString::fromUtf8(argv[3]), QString::fromUtf8(argv[4]));
+        pendingDialog = dialog;
         dialog->setAcceptMode(save ? QFileDialog::AcceptSave : QFileDialog::AcceptOpen);
         dialog->setFileMode(save ? QFileDialog::AnyFile : QFileDialog::ExistingFile);
         dialog->setLabelText(QFileDialog::Accept, QStringLiteral("JWM verify chosen file"));
@@ -57,6 +68,7 @@ int main(int argc, char **argv) {
             printReceipt({{"phase","closed"},{"accepted",accepted},{"urls",urls},
                           {"platform",app.platformName()}});
             dialog->deleteLater();
+            returnPoll->start(50);
         });
         dialog->open();
     });

@@ -81,7 +81,7 @@ def main(root, out, broker, probe, *, seat_context):
                     with (out / f"{action}.qt.stderr").open("wb") as err:
                         client = subprocess.Popen((str(probe), "save", title, chooser_title,
                                                   str(corpus), leaf), stdout=subprocess.PIPE,
-                                                  stderr=err, text=True, env=client_env)
+                                                  stderr=err, bufsize=0, env=client_env)
                         try:
                             original = wait(lambda: (n := native_window(client.pid, title)) and n["focused"] and n,
                                             "real Qt parent initially focused")
@@ -163,6 +163,9 @@ def main(root, out, broker, probe, *, seat_context):
                             wait(lambda: (n := native_window(client.pid, title)) and n["id"] == original["id"]
                                  and n["focused"], "focus naturally returned to same Qt Wayland window", seconds=5)
                             fixture.verify_owned_socket(seat.wayland, seat.owner)
+                            # Seat focus alone can precede Qt leaving its modal state.
+                            # The probe must observe that state without requesting focus.
+                            next_receipt(client, "caller-return-ready")
                             seat.key_after_browser_focus("u")
                             next_receipt(client, "returned-key")
                             assert client.wait(timeout=4) == 0
