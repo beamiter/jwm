@@ -172,11 +172,44 @@ def main(binary, root):
 
             main=wait(lambda: surface(app.pid), "main Files Wayland window maps")
             focus(app.pid,main["id"])
-            # wtype builds a one-level virtual keymap for the requested
-            # keysym. The lowercase-key trial delivered the chord on the
-            # Wayland socket but did not activate GTK's accelerator.
+            def scope_ready():
+                access=fixture.shared.application(Atspi,app.pid)
+                if access is None:
+                    return False
+                visible={n.get_name() for n in fixture.shared.descendants(access)
+                         if n.get_state_set().contains(Atspi.StateType.SHOWING)}
+                return all(any(value==name or value.endswith(" "+name) for value in visible)
+                           for name in ("alpha","beta","unrelated.txt"))
+            wait(scope_ready,"the exact Files directory is loaded before search invocation")
             send(app.pid,main["id"],["-M","ctrl","-M","shift","-k","F","-m","shift","-m","ctrl"])
-            panel=wait(lambda: surface(app.pid,SEARCH), "native search panel maps")
+            try:
+                panel=wait(lambda: surface(app.pid,SEARCH), "native search panel maps via shortcut", seconds=3)
+                emit("launcher", source="native-shortcut")
+            except AssertionError:
+                # Isolate the document-continuation flow from a virtual-keymap
+                # problem. Do not count this route as a shortcut success.
+                dest="org.jwm.Files"
+                pid=fixture.run("gdbus","call","--session","--dest","org.freedesktop.DBus",
+                                "--object-path","/org/freedesktop/DBus","--method",
+                                "org.freedesktop.DBus.GetConnectionUnixProcessID",dest)
+                assert re.findall(r"\d+",pid)==[str(app.pid)], pid
+                prefixes=["/org/jwm/Files/window","/org/gtk/Application/window"]
+                candidates=[]
+                for prefix in prefixes:
+                    lab=fixture.run("gdbus","introspect","--session","--dest",dest,
+                                    "--object-path",prefix,"--recurse")
+                    candidates.extend(re.findall(re.escape(prefix)+r"/\d+",lab))
+                valid=[]
+                for candidate in dict.fromkeys(candidates):
+                    call=["gdbus","call","--session","--dest",dest,"--object-path",candidate]
+                    lister=subprocess.run([*call,"--method","org.gtk.Actions.List"],
+                                          capture_output=True,text=True,timeout=5)
+                    if lister.returncode==0 and "'search-subdirectories'" in lister.stdout:
+                        valid.append(call)
+                call,=valid
+                fixture.run(*call,"--method","org.gtk.Actions.Activate","search-subdirectories","[]","{}")
+                panel=wait(lambda: surface(app.pid,SEARCH),"native panel maps via window action")
+                emit("launcher", source="private-dbus-window-action")
             focus(app.pid,panel["id"],SEARCH)
             fixture.run("wtype", QUERY)
             wait(query_state,"exact query visible in editable field")
