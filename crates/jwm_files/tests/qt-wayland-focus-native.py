@@ -124,10 +124,19 @@ def main(root, out, broker):
                             bus_fragment = wire_path.read_bytes()[before:].decode()
                             token, = re.findall(r'string "handle_token"\s+variant\s+string "([A-Za-z0-9_]+)"', bus_fragment)
                             path = "/org/freedesktop/portal/desktop/request/" + sender[1:].replace(".", "_") + "/" + token
-                            codes = re.findall(rf"^signal [^\n]*sender={re.escape(owner)} -> destination={re.escape(sender)} "
-                                              rf"[^\n]*path={re.escape(path)}; interface=org\.freedesktop\.portal\.Request; member=Response\n"
-                                              r"\s+uint32 ([0-9]+)", bus_fragment, re.MULTILINE)
-                            assert codes == (["0"] if action == "save" else ["1"]), codes
+
+                            def monitor_response():
+                                codes = re.findall(rf"^signal [^\n]*sender={re.escape(owner)} -> destination={re.escape(sender)} "
+                                                  rf"[^\n]*path={re.escape(path)}; interface=org\.freedesktop\.portal\.Request; member=Response\n"
+                                                  r"\s+uint32 ([0-9]+)", wire_path.read_bytes()[before:].decode(), re.MULTILINE)
+                                assert len(codes) <= 1, codes
+                                return codes or None
+
+                            # The Qt client and the monitor receive events on different
+                            # bus connections. The client can finish before the monitor
+                            # has flushed the matching response to its artifact.
+                            [portal_code] = wait(monitor_response, "exact monitored Qt portal response", seconds=4)
+                            assert portal_code == ("0" if action == "save" else "1"), portal_code
                             assert not result_path.exists(), "chooser already wrote a file"
                             if action == "save":
                                 raw, = closed["urls"]
@@ -142,6 +151,7 @@ def main(root, out, broker):
                             receipt = {"case": action,"qt_pid":client.pid,"gtk_pid":pid,"broker_pid":service.pid,
                                        "original_window":original["id"],"dialog_window":dialog["id"],
                                        "focused_dialog":focused,"exact_path_or_cancel":True,
+                                       "portal_response_code":int(portal_code),
                                        "caller_sha256":hashlib.sha256(payload).hexdigest() if action=="save" else None}
                             with (out/"qt-wayland-results.jsonl").open("a") as f:
                                 print(json.dumps({**receipt,"phase":"portal"},ensure_ascii=False),file=f)
