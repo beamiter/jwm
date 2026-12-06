@@ -9,6 +9,27 @@ import shutil
 import tempfile
 import time
 
+def evidence(probe):
+    """A disappearing optional probe must never hide the queue assertion."""
+    try:
+        return probe()
+    except Exception as error:
+        return f"unavailable ({type(error).__name__}): {str(error)[:240]}"
+
+
+def status_labels(nodes):
+    labels = []
+    for node in nodes:
+        label = evidence(lambda: (
+            node.name if node.getRoleName() in ("label", "alert", "status bar") else ""
+        ))
+        if label:
+            labels.append(label)
+        if len(labels) == 24:
+            break
+    return labels
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
 parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
@@ -117,14 +138,14 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
         except AssertionError as error:
             # Collect after the gate expires: querying AT-SPI during the chooser
             # transition would change the timing of the behavior under test.
-            visible=chooser_windows()
-            labels=[n.name for n in nodes() if n.getRoleName() in
-                    ("label","alert","status bar") and n.name][:24]
+            actual=evidence(queued_paths)
+            visible=evidence(lambda:bool(chooser_windows()))
+            labels=evidence(lambda:status_labels(nodes()))
             raise AssertionError(
                 f"Enqueue target={clips[0].name!r}; "
-                f"accept_action={explicit_accept!r}; chooser_visible={bool(visible)}; "
+                f"accept_action={explicit_accept!r}; chooser_visible={visible!r}; "
                 f"before={expected_before!r}; expected={expected_after!r}; "
-                f"actual={queued_paths()!r}; labels={labels!r}"
+                f"actual={actual!r}; labels={labels!r}"
             ) from error
         click("Play next queued video");wait(lambda:uri()==clips[1].as_uri() and value("PlaybackStatus")=="Playing")
         replacement=root/"replacement.mp4";replacement.write_bytes(clips[0].read_bytes());os.replace(replacement,clips[2])
