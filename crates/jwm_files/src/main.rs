@@ -8120,7 +8120,10 @@ mod wayland_acceptance {
         at(&project_b, "README.md");
         grid_selection.set_selected(0);
         action("win.quick-preview");
-        until(|| popup_for().is_some(), "new tab opened a separate preview");
+        until(
+            || popup_for().is_some(),
+            "new tab opened a separate preview",
+        );
         let new_popup = popup_for().unwrap();
         assert_ne!(new_popup, popup);
         let popup = new_popup;
