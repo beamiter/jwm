@@ -1205,7 +1205,7 @@ mod tests {
             let repeated =
                 receive(b.query("机房交接".into(), None, SearchOrder::Path).unwrap()).unwrap();
             assert_eq!(repeated.scope, Some(initial));
-            assert_eq!(repeated.paths, [raw.clone()]);
+            assert_eq!(repeated.paths.as_slice(), std::slice::from_ref(&raw));
             assert_eq!(repeated.items, [saved]);
             assert_eq!(
                 receive(b.reveal_checked(raw.clone(), initial, saved).unwrap()).unwrap(),
