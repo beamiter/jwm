@@ -198,6 +198,12 @@ grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 1, 1\)' "$client_log"
 grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 57, 1\)' "$client_log"
 kill -0 "$weston_pid"
 
+# A previously visible panel must not hide a search scoped to the new directory.
+scope_search_test=index_native_name_acceptance::native_search_replaces_visible_panel_after_its_directory_changes
+timeout 45s cargo test --locked "$scope_search_test" -- --exact --ignored --nocapture >"$client_log" 2>&1
+grep -Fx 'SCOPE_GATE: stale visible panel was replaced and exact new scope opened' "$client_log"
+kill -0 "$weston_pid"
+
 # F5 must arrive as a native Wayland key, not as an X11 GTK fallback.
 trash_test=trash_restore_acceptance::native_trash_undo_locates_verified_restored_originals
 WAYLAND_DEBUG=client JWM_FILE_TRASH_PRIVATE_WESTON_WINDOW="$weston_window" \
