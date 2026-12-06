@@ -8,6 +8,8 @@ on:
       - 'crates/jwm_files/tests/portal-chooser-native.py'
       - 'crates/jwm_files/tests/qt-portal-native.py'
       - 'crates/jwm_files/tests/qt-portal-probe.cpp'
+      - 'crates/jwm_files/tests/qt-wayland-focus-native.py'
+      - 'crates/jwm_files/tests/qt-wayland-focus-probe.cpp'
       - 'crates/jwm_files/tests/portal-chooser-native-wayland.py'
       - 'crates/jwm_files/tests/sftp-native-open.py'
       - 'crates/jwm_files/tests/browser-upload-portal.py'
@@ -22,6 +24,8 @@ on:
       - 'crates/jwm_files/tests/portal-chooser-native.py'
       - 'crates/jwm_files/tests/qt-portal-native.py'
       - 'crates/jwm_files/tests/qt-portal-probe.cpp'
+      - 'crates/jwm_files/tests/qt-wayland-focus-native.py'
+      - 'crates/jwm_files/tests/qt-wayland-focus-probe.cpp'
       - 'crates/jwm_files/tests/portal-chooser-native-wayland.py'
       - 'crates/jwm_files/tests/sftp-native-open.py'
       - 'crates/jwm_files/tests/browser-upload-portal.py'
@@ -145,7 +149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        caller: [dbus, chrome]
+        caller: [dbus, chrome, qt]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -153,6 +157,9 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/ci-install-deps.sh sway wtype grim dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk python3-gi python3-pyatspi python3-websocket at-spi2-core fonts-noto-cjk
+      - name: Install standalone Qt Wayland chooser test dependencies
+        if: matrix.caller == 'qt'
+        run: bash scripts/ci-install-deps.sh qt6-base-dev qt6-wayland qt6-xdgdesktopportal-platformtheme
       - name: Verify the shipped GTK chooser through native Wayland
         env:
           CHOOSER_CALLER: ${{ matrix.caller }}
@@ -191,12 +198,21 @@ jobs:
               test -x "$chrome"
               args+=("$chrome")
               ;;
+            qt)
+              driver=crates/jwm_files/tests/qt-wayland-focus-native.py
+              export JWM_QT_CHOOSER_PROBE="$RUNNER_TEMP/qt-wayland-focus-probe"
+              export QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME=xdgdesktopportal
+              c++ -std=c++17 -fPIC -no-pie crates/jwm_files/tests/qt-wayland-focus-probe.cpp \
+                -o "$JWM_QT_CHOOSER_PROBE" $(pkg-config --cflags --libs Qt6Widgets)
+              dpkg-query -W qt6-wayland qt6-xdgdesktopportal-platformtheme >> "$out/versions.txt"
+              sha256sum "$JWM_QT_CHOOSER_PROBE" > "$out/qt-probe.sha256"
+              ;;
             *) exit 2 ;;
           esac
           /usr/bin/python3 -m py_compile "$driver"
           timeout 90s dbus-run-session -- /usr/bin/python3 "$driver" "$root" "$out" "$broker" "${args[@]}"
           grep -F "Using portal configuration file '$XDG_DESKTOP_PORTAL_DIR/jwm-portals.conf'" "$out/broker.log"
-          printf '%s\n' 'Private Sway (Xwayland disabled), real GTK portal with AT-SPI chooser actions. The dbus case uses a synthetic caller; the chrome case checks the real browser via a loopback page. No Flatpak, JWM compositor or physical-input proof.' > "$out/limits.txt"
+          printf '%s\n' 'Private Sway (Xwayland disabled), real GTK portal with AT-SPI chooser actions. The dbus case uses a synthetic caller; Chrome uses a loopback page; Qt supplies a real Wayland parent and verifies natural focus return. No Flatpak, JWM compositor or physical-input proof.' > "$out/limits.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
