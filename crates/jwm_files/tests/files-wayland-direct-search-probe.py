@@ -92,6 +92,13 @@ def main(binary, root):
 
     with fixture.display_session(root, "wayland") as seat, trace.open("w") as log:
         assert "DISPLAY" not in os.environ and seat.anchor.poll() is None
+        result=seat.message("output HEADLESS-1 resolution 900x640")
+        assert result and all(x.get("success") for x in result)
+        def narrow_display():
+            targets=[x for x in seat.message("-t","get_outputs") if x.get("name")=="HEADLESS-1"]
+            return len(targets)==1 and targets[0]["rect"]["width"]==900 and targets[0]["rect"]["height"]==640
+        fixture.wait_for(narrow_display,"isolated 900x640 output configured")
+        emit("output-size", width=900, height=640)
         Atspi.init()
         Atspi.set_timeout(750, 1000)
         app = subprocess.Popen([str(binary), str(scope)], stdout=log, stderr=log,
