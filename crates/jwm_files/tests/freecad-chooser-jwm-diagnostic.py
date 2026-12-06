@@ -27,6 +27,25 @@ def bounded(check, why, seconds=25):
     raise AssertionError(why)
 
 
+def focused_native_surface(trace, title):
+    surfaces, toplevels = {}, {}
+    title_surface = None
+    keyboard_surface = None
+    for line in trace.splitlines():
+        if match := re.search(r"\bget_xdg_surface\(new id xdg_surface#(\d+), wl_surface#(\d+)\)", line):
+            surfaces[match[1]] = match[2]
+        elif match := re.search(r"\bxdg_surface#(\d+)\.get_toplevel\(new id xdg_toplevel#(\d+)\)", line):
+            toplevels[match[2]] = surfaces.get(match[1])
+        elif match := re.search(r'\bxdg_toplevel#(\d+)\.set_title\("([^"]+)"\)', line):
+            if match[2] == title:
+                title_surface = toplevels.get(match[1])
+        elif match := re.search(r"\bwl_keyboard#\d+\.enter\(\d+, wl_surface#(\d+),", line):
+            keyboard_surface = match[1]
+        elif re.search(r"\bwl_keyboard#\d+\.leave\(", line):
+            keyboard_surface = None
+    return title_surface if title_surface and title_surface == keyboard_surface else None
+
+
 def stop_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -96,12 +115,20 @@ def main(root, out, broker, appimage, *, seat_context):
                     assert proc.poll() is None, f"FreeCAD exited: {proc.returncode}"
                     return list(nodes(seat.message("-t", "get_tree")))
 
+                main_title = "FreeCAD 26.3.0"
+
+                def client_trace():
+                    return (out / "freecad-client.log").read_text(errors="replace")
+
                 def original():
                     return next((n for n in current() if n.get("pid") and owned(n["pid"])
                                  and n.get("focused") and n.get("app_id")
-                                 and "freecad" in n.get("name", "").lower()), None)
+                                 and n.get("name") == main_title), None)
 
                 parent = bounded(original, "FreeCAD main window on native Wayland", 120)
+                original_surface = bounded(lambda: focused_native_surface(client_trace(), main_title),
+                                           "main FreeCAD surface has not received native keyboard focus")
+                assert original()["id"] == parent["id"]
                 seat.screenshot(str(out / "freecad-main.png"))
                 prior = {n["id"] for n in current() if n.get("id") is not None}
                 before = wire_path.stat().st_size
@@ -143,6 +170,8 @@ def main(root, out, broker, appimage, *, seat_context):
                 seat.key_after_browser_focus("Escape")
                 bounded(lambda: (n := original()) and n["id"] == parent["id"],
                         "original FreeCAD Wayland window did not regain focus", 20)
+                assert bounded(lambda: focused_native_surface(client_trace(), main_title) == original_surface,
+                               "native keyboard has not returned to the same FreeCAD surface")
                 code = None
                 if route == "portal":
                     token, = re.findall(r'string "handle_token"\s+variant\s+string "([A-Za-z0-9_]+)"', events())
@@ -164,6 +193,7 @@ def main(root, out, broker, appimage, *, seat_context):
                           "natural_focus_return": True, "app_pid": parent["pid"],
                           "dialog_pid": dialog["pid"], "broker_pid": service.pid,
                           "parent_window": parent["id"], "chooser_window": dialog["id"],
+                          "native_parent_surface": original_surface,
                           "parent_title": parent["name"], "chooser_title": dialog["name"]}
                 (out / "freecad-result.json").write_text(json.dumps(result, ensure_ascii=False) + "\n")
                 print(json.dumps(result, ensure_ascii=False), flush=True)
