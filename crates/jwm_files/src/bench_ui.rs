@@ -609,6 +609,14 @@ impl ListingKeyProbe {
         self.attempted.set(Some(Instant::now()));
         let cancel = self.mode == "cancel";
         thread::spawn(move || {
+            if std::env::var("GDK_BACKEND").as_deref() == Ok("wayland") {
+                let mut command = std::process::Command::new("timeout");
+                command.args(["3s", "wtype", "-k", "Home"]);
+                if cancel { command.args(["-k", "Escape"]); }
+                let out = command.output().expect("send native Wayland keys");
+                assert!(out.status.success(), "{:?}", out);
+                return;
+            }
             let out = std::process::Command::new("xdotool")
                 .args(["search", "--onlyvisible", "--pid", &std::process::id().to_string()])
                 .output().expect("search private native X11 window");
@@ -632,7 +640,7 @@ fn listing_key_probe(
 ) -> Option<Rc<ListingKeyProbe>> {
     let mode = std::env::var("JWM_FILE_LISTING_KEY_PILOT").ok()?;
     assert!(matches!(mode.as_str(), "first" | "committed" | "cancel" | "none"));
-    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    assert!(matches!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11" | "wayland")));
     let probe = Rc::new(ListingKeyProbe {
         mode,
         attempted: Cell::new(None),
@@ -696,9 +704,14 @@ fn listing_key_result(window: &gtk::Window, list: &gtk::ListView, probe: &Listin
         probe.mode, probe.received.get(), probe.escaped_before_commit.get());
     if matches!(probe.mode.as_str(), "first" | "committed") {
         assert_eq!(selected, [std::ffi::OsString::from(FRESH_FILE)]);
-        let out = std::process::Command::new("xdotool")
-            .args(["key", "--clearmodifiers", "space"])
-            .output().expect("send separate native preview key");
+        let mut command = std::process::Command::new("timeout");
+        command.arg("3s");
+        if std::env::var("GDK_BACKEND").as_deref() == Ok("wayland") {
+            command.args(["wtype", "-k", "space"]);
+        } else {
+            command.args(["xdotool", "key", "--clearmodifiers", "space"]);
+        }
+        let out = command.output().expect("send separate native preview key");
         assert!(out.status.success());
         until(|| preview().is_some_and(|pane| visit(pane.upcast_ref(), &mut |widget| {
             widget.downcast_ref::<gtk::TextView>().is_some_and(|view| {
