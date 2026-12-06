@@ -5,6 +5,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QShortcut>
+#include <QTimer>
 #include <QUrl>
 #include <QWidget>
 
@@ -24,12 +25,21 @@ int main(int argc, char **argv) {
     caller.setWindowTitle(QString::fromUtf8(argv[2]));
     caller.resize(390, 230);
     caller.show();
+    auto *poll = new QTimer(&caller);
+    QObject::connect(poll, &QTimer::timeout, &caller, [&app, &caller, poll] {
+        if (caller.isActiveWindow() && app.applicationState() == Qt::ApplicationActive) {
+            poll->stop();
+            printReceipt({{"phase","caller-ready"},{"platform",app.platformName()}});
+        }
+    });
+    poll->start(50);
     bool started = false, finished = false;
-    QShortcut openShortcut(QKeySequence(Qt::Key_F7), &caller);
-    QShortcut returnShortcut(QKeySequence(Qt::Key_F8), &caller);
+    QShortcut openShortcut(QKeySequence(Qt::Key_K), &caller);
+    QShortcut returnShortcut(QKeySequence(Qt::Key_U), &caller);
     QObject::connect(&openShortcut, &QShortcut::activated, &caller, [&] {
         if (started || !caller.isActiveWindow()) { app.exit(3); return; }
         started = true;
+        printReceipt({{"phase","open-key"},{"platform",app.platformName()}});
         const bool save = QString::fromUtf8(argv[1]) == QStringLiteral("save");
         auto *dialog = new QFileDialog(&caller, QString::fromUtf8(argv[3]), QString::fromUtf8(argv[4]));
         dialog->setAcceptMode(save ? QFileDialog::AcceptSave : QFileDialog::AcceptOpen);

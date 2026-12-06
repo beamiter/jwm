@@ -40,7 +40,7 @@ def main(root, out, broker, probe, *, seat_context):
     with seat_context(root, "wayland") as seat:
         fixture.verify_owned_socket(seat.wayland, seat.owner)
         assert hasattr(seat, "key_after_browser_focus"), "nested JWM seat must provide real outer-window input"
-        client_env = {**os.environ, "QT_QPA_PLATFORM": "wayland", "QT_QPA_PLATFORMTHEME": "xdgdesktopportal"}
+        client_env = {**os.environ, "QT_QPA_PLATFORM": "wayland", "QT_QPA_PLATFORMTHEME": "xdgdesktopportal", "WAYLAND_DEBUG": "client"}
         fixture.run("dbus-update-activation-environment", "WAYLAND_DISPLAY", "GDK_BACKEND",
                     "XDG_CURRENT_DESKTOP", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                     "XDG_RUNTIME_DIR", "XDG_DESKTOP_PORTAL_DIR", "NO_AT_BRIDGE")
@@ -86,7 +86,10 @@ def main(root, out, broker, probe, *, seat_context):
                             original = wait(lambda: (n := native_window(client.pid, title)) and n["focused"] and n,
                                             "real Qt parent initially focused")
                             fixture.verify_owned_socket(seat.wayland, seat.owner)
-                            seat.key_after_browser_focus("F7")
+                            seat.screenshot(str(out / f"{action}-caller-initial.png"))
+                            next_receipt(client, "caller-ready")
+                            seat.key_after_browser_focus("k")
+                            next_receipt(client, "open-key")
 
                             def qt_call():
                                 wire_data = wire_path.read_bytes()[before:].decode()
@@ -160,7 +163,7 @@ def main(root, out, broker, probe, *, seat_context):
                             wait(lambda: (n := native_window(client.pid, title)) and n["id"] == original["id"]
                                  and n["focused"], "focus naturally returned to same Qt Wayland window", seconds=5)
                             fixture.verify_owned_socket(seat.wayland, seat.owner)
-                            seat.key_after_browser_focus("F8")
+                            seat.key_after_browser_focus("u")
                             next_receipt(client, "returned-key")
                             assert client.wait(timeout=4) == 0
                             receipt.update(phase="native-final",natural_focus_return=True,real_key=True)
