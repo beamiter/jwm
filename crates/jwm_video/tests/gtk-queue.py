@@ -30,6 +30,25 @@ def status_labels(nodes):
     return labels
 
 
+def focused_chooser_location(nodes):
+    for node in nodes:
+        try:
+            state = node.getState()
+            if not (state.contains(pyatspi.STATE_FOCUSED) and
+                    state.contains(pyatspi.STATE_EDITABLE)):
+                continue
+            parent = node.parent
+            for _ in range(16):
+                if parent is None:
+                    break
+                if parent.name == "Enqueue videos":
+                    return node.queryText()
+                parent = parent.parent
+        except (GLib.Error, NotImplementedError):
+            continue
+    return None
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
 parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
@@ -125,15 +144,29 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
         assert queued_paths()==expected_before
         click("Enqueue videos…")
         dialog=wait(chooser_windows)
-        subprocess.run(["xdotool","windowfocus","--sync",dialog[0]],check=True)
-        subprocess.run(["xdotool","key","ctrl+l"],check=True);subprocess.run(["xdotool","type","--clearmodifiers",str(clips[0])],check=True);subprocess.run(["xdotool","key","Return"],check=True)
-        time.sleep(.2)
-        accept=button("Enqueue")
-        explicit_accept=None
-        if accept:
-            explicit_accept=bool(accept.queryAction().doAction(0))
-            assert explicit_accept
+        location_observation={}
+        submitted=False
         try:
+            target=str(clips[0].resolve(strict=True))
+            subprocess.run(["xdotool","windowfocus","--sync",dialog[0]],check=True)
+            subprocess.run(["xdotool","key","ctrl+l"],check=True)
+            wait(lambda:focused_chooser_location(nodes()))
+            subprocess.run(["xdotool","key","ctrl+a"],check=True)
+            subprocess.run(["xdotool","type","--clearmodifiers","--",target],check=True)
+
+            def exact_location():
+                control=focused_chooser_location(nodes())
+                if control is None:
+                    return False
+                location_observation['text']=control.getText(0,-1)
+                return location_observation['text']==target
+
+            wait(exact_location)
+            # The GtkFileChooserDialog maps Return to its Accept response.
+            # Do not also activate the button while GTK is resolving the path.
+            subprocess.run(["xdotool","key","Return"],check=True)
+            submitted=True
+            wait(lambda:not chooser_windows())
             wait(lambda:queued_paths()==expected_after)
         except AssertionError as error:
             # Collect after the gate expires: querying AT-SPI during the chooser
@@ -143,7 +176,8 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
             labels=evidence(lambda:status_labels(nodes()))
             raise AssertionError(
                 f"Enqueue target={clips[0].name!r}; "
-                f"accept_action={explicit_accept!r}; chooser_visible={visible!r}; "
+                f"entered={location_observation.get('text','')[:512]!r}; submitted={submitted!r}; "
+                f"chooser_visible={visible!r}; "
                 f"before={expected_before!r}; expected={expected_after!r}; "
                 f"actual={actual!r}; labels={labels!r}"
             ) from error

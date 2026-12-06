@@ -146,6 +146,7 @@ jobs:
         run: |
           set -o pipefail
           /usr/bin/python3 crates/jwm_video/tests/gtk-subtitle-delay.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
+            --evidence-dir artifacts/content-suite/video-subtitle-pixels \
             2>&1 | tee artifacts/content-suite/video-subtitle-gtk.log
       - name: Verify media plugins and native installation
         run: |

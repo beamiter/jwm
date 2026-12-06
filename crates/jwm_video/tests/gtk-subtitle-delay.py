@@ -11,6 +11,7 @@ import time
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
+parser.add_argument("--evidence-dir", type=Path)
 parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
 if not args.private_bus_child:
@@ -22,8 +23,11 @@ if not args.private_bus_child:
             "XDG_RUNTIME_DIR":str(runtime),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0",
             "GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11"}
         try:
-            result=subprocess.call(["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
-                __file__, "--private-bus-child", "--binary", str(args.binary.resolve())],env=environment)
+            command=["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
+                __file__, "--private-bus-child", "--binary", str(args.binary.resolve())]
+            if args.evidence_dir is not None:
+                command.extend(["--evidence-dir",str(args.evidence_dir.resolve())])
+            result=subprocess.call(command,env=environment)
         finally:
             # Portal and GVfs services may leave disconnected FUSE mounts
             # after the private bus exits. Release only this test's mounts.
@@ -101,7 +105,8 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         for y in range(image.get_height()):
             for x in range(image.get_width()):
                 i=y*image.get_rowstride()+x*image.get_n_channels();count+=all(v>160 for v in pixels[i:i+3])
-        print(f"NATIVE_SUBTITLE_PNG {name} {image.get_width()}x{image.get_height()} white={count}",flush=True)
+        print(f"NATIVE_SUBTITLE_PNG {name} xid={main} crop={region.x},{region.y} "
+              f"{image.get_width()}x{image.get_height()} white={count}",flush=True)
         return count
     try:
         wait(lambda:value("PlaybackStatus").unpack()=="Playing");call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
@@ -144,5 +149,11 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         assert cue.read_text()=="1\n00:00:02,000 --> 00:00:03,000\nTIMING MARKER\n\n"
         print("PASS native subtitle chooser, signed edit survives refresh, zero/later/earlier PNG cue pixels, palette reset, paused2x state, untouched original and Quit")
     finally:
+        if args.evidence_dir is not None:
+            args.evidence_dir.mkdir(parents=True,exist_ok=True)
+            for stage in ("base","later","reset","before-earlier","earlier"):
+                image=root/(stage+".png")
+                if image.is_file():
+                    shutil.copyfile(image,args.evidence_dir/image.name)
         if process.poll() is None:process.terminate();process.wait(timeout=5)
         log.close()
