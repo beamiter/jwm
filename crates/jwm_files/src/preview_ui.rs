@@ -2159,6 +2159,119 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a private GTK display; run in its own process"]
+    fn native_preview_cannot_publish_old_tab_after_switch() {
+        use std::{
+            fs,
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        };
+
+        gtk::init().expect("private GTK display");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "jwm-files-preview-tab-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        for (path, body) in [(&alpha, "ALPHA-ONLY"), (&beta, "BETA-ONLY")] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("same.txt"), body).unwrap();
+        }
+
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.PreviewTabAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(&app, &alpha, &root, &[], &crate::copy_ui::CopyBuffer::default());
+        let parent = app.active_window().unwrap().downcast::<gtk::ApplicationWindow>().unwrap();
+        let preview = PREVIEWS.with_borrow(|list| {
+            list.iter().filter_map(std::rc::Weak::upgrade)
+                .find(|state| state.owner.upgrade().as_ref() == Some(&parent))
+                .unwrap()
+        });
+        let browser = preview.browser.upgrade().unwrap();
+        let selection = preview.selection.upgrade().unwrap();
+        let until = |why, predicate: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "fixture never reached {why}");
+                for _ in 0..16 {
+                    if !glib::MainContext::default().iteration(false) {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        };
+        let at = |path: &PathBuf| {
+            let state = browser.borrow();
+            state.path() == path && committed(&selection, &state) && state.entries.len() == 1
+                && state.entries[0].name == "same.txt"
+        };
+        let action = |name: &str, value: Option<&glib::Variant>| {
+            gtk::prelude::WidgetExt::activate_action(&parent, name, value).unwrap();
+        };
+
+        until("exact alpha listing", &|| at(&alpha));
+        let alpha_id = browser.borrow().tabs.active_id();
+        action("win.open-path-in-tab", Some(&beta.as_os_str().as_encoded_bytes().to_vec().to_variant()));
+        until("exact beta listing", &|| at(&beta));
+        let beta_id = browser.borrow().tabs.active_id();
+        assert_ne!(alpha_id, beta_id);
+        action("win.previous-tab", None);
+        until("return to already-open alpha", &|| at(&alpha));
+        assert_eq!(browser.borrow().tabs.active_id(), alpha_id);
+        assert!(selection.select_item(0, true));
+        action("win.quick-preview", None);
+        let old = preview.generation.requested.get().expect("real Quick Preview action requested");
+        let alpha_view = preview.current.borrow().clone().unwrap();
+        let popup = alpha_view.window.upgrade().unwrap();
+        assert!(popup.is_visible());
+        assert!(alpha_view.body.borrow().is_none(), "preview was not held at GTK boundary");
+        // No GTK main-context iteration between requesting alpha and switching
+        // tabs: the worker may finish, but it cannot paint alpha until we pump.
+        action("win.next-tab", None);
+        until("switch to exact beta and retire old worker", &|| {
+            at(&beta) && preview.running.borrow().is_none()
+        });
+        assert_eq!(browser.borrow().tabs.active_id(), beta_id);
+        let stale_body = alpha_view.text.upgrade().map(|text| {
+            let buffer = text.buffer();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        });
+        let alpha_visible = popup.is_visible();
+        let alpha_accepted = preview.generation.accepts(old);
+        println!("preview-tab-receipt alpha_visible={alpha_visible} alpha_accepted={alpha_accepted} body={stale_body:?}");
+        assert!(!alpha_visible && !alpha_accepted, "inactive tab kept its Quick Preview");
+        assert!(stale_body.is_none_or(|body| !body.contains("ALPHA-ONLY")));
+
+        assert!(selection.select_item(0, true));
+        action("win.quick-preview", None);
+        until("exact beta preview content", &|| {
+            preview.current.borrow().as_ref().and_then(|view| view.text.upgrade())
+                .is_some_and(|text| {
+                    let buffer = text.buffer();
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true) == "BETA-ONLY"
+                })
+        });
+        println!("preview-tab-receipt reopened=beta-only");
+        parent.close();
+    }
+
+    #[test]
     fn completion_waiters_survive_registration_before_and_after_worker_exit() {
         let completion = Completion::default();
         let pending = completion.wait();
