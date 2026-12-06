@@ -226,6 +226,15 @@ pub struct MediaCapture<'a> {
     pub comment: &'a str,
 }
 
+/// Measured from the same open player generation. This witness binds the
+/// measurement to source metadata; it does not grant access to any document.
+pub struct PlaybackRangeCapture<'a> {
+    pub request_id: &'a str,
+    pub source_version: [u8; METADATA_BYTES],
+    pub anchor: MediaAnchor,
+    pub comment: &'a str,
+}
+
 #[derive(Debug)]
 pub enum ReopenedMediaExcerpt {
     Exact {
@@ -344,6 +353,40 @@ pub fn capture_selection(
     };
     store.capture_media(space, &excerpt)?;
     Ok(excerpt)
+}
+
+/// Save an A/B interval reported by the player against a registered document
+/// in the selected workspace. No file lookup or registration is done from a
+/// display path supplied by the player.
+pub fn capture_playback_range(
+    store: &mut Store,
+    space: SpaceId,
+    displayed: &OpenMedia,
+    capture: PlaybackRangeCapture<'_>,
+    cancel: &Cancellation,
+) -> Result<MediaExcerpt> {
+    if displayed.space != space {
+        return Err(unverified());
+    }
+    if capture.source_version != displayed.playback_version_key() {
+        return Err(MediaWorkspaceError::VersionChanged);
+    }
+    if !capture.anchor.is_valid() || capture.anchor.selection().end_ns().is_none() {
+        return Err(MediaWorkspaceError::InvalidSelection);
+    }
+    capture_selection(
+        store,
+        space,
+        displayed,
+        MediaCapture {
+            request_id: capture.request_id,
+            timeline: capture.anchor.timeline(),
+            selection: capture.anchor.selection(),
+            tracks: capture.anchor.tracks(),
+            comment: capture.comment,
+        },
+        cancel,
+    )
 }
 
 /// Resolve the saved timestamp against its exact locally witnessed revision.
@@ -626,6 +669,101 @@ mod tests {
             },
             comment: "Signal onset and decay",
         }
+    }
+
+    #[test]
+    fn playback_range_requires_matching_version_and_scope_before_writing() {
+        let fixture = Fixture::new();
+        let path = fixture.root.join("session.wav");
+        let name = Path::new("session.wav");
+        fs::write(&path, wav(18)).unwrap();
+        let (mut store, space) = fixture.store();
+        let other = store.create_space("Other").unwrap();
+        text_workspace::attach_root(&mut store, other, &fixture.root).unwrap();
+        let cancel = Cancellation::default();
+        let open = register_expected_media(
+            &mut store,
+            space,
+            &fixture.root,
+            name,
+            identity(&path),
+            None,
+            &cancel,
+        )
+        .unwrap();
+        let raw = capture_request();
+        let anchor = MediaAnchor::capture(raw.timeline, raw.selection, raw.tracks).unwrap();
+        let seek_only = MediaAnchor::capture(
+            raw.timeline,
+            MediaSelection::Point { at_ns: 150_123_456 },
+            raw.tracks,
+        )
+        .unwrap();
+        let witness = open.playback_version_key();
+        let request = |source_version, anchor| PlaybackRangeCapture {
+            request_id: raw.request_id,
+            source_version,
+            anchor,
+            comment: raw.comment,
+        };
+
+        assert!(matches!(
+            capture_playback_range(
+                &mut store,
+                space,
+                &open,
+                request([0; METADATA_BYTES], anchor),
+                &cancel
+            ),
+            Err(MediaWorkspaceError::VersionChanged)
+        ));
+        assert!(matches!(
+            capture_playback_range(
+                &mut store,
+                space,
+                &open,
+                request(witness, seek_only),
+                &cancel
+            ),
+            Err(MediaWorkspaceError::InvalidSelection)
+        ));
+        assert!(
+            capture_playback_range(&mut store, other, &open, request(witness, anchor), &cancel,)
+                .is_err()
+        );
+        assert!(
+            store
+                .media_excerpts(space, open.document_id())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .media_excerpts(other, open.document_id())
+                .unwrap()
+                .is_empty()
+        );
+
+        let saved =
+            capture_playback_range(&mut store, space, &open, request(witness, anchor), &cancel)
+                .unwrap();
+        assert_eq!(saved.anchor, anchor);
+        assert_eq!(
+            capture_playback_range(&mut store, space, &open, request(witness, anchor), &cancel)
+                .unwrap(),
+            saved,
+        );
+        let replacement = fixture.root.join("replacement.wav");
+        fs::write(&replacement, wav(18)).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(
+            capture_playback_range(&mut store, space, &open, request(witness, anchor), &cancel,)
+                .is_err()
+        );
+        assert_eq!(
+            store.media_excerpts(space, open.document_id()).unwrap(),
+            [saved],
+        );
     }
 
     #[test]
