@@ -28,7 +28,7 @@ desk = sibling("private_desk", "portal-chooser-native-wayland.py")
 upload = sibling("private_upload", "browser-upload-portal.py")
 fixture = desk.fixture
 
-def main(root, out, broker, chrome):
+def main(root, out, broker, chrome, *, seat_context=fixture.display_session):
     assert os.geteuid() != 0 and os.environ["GDK_BACKEND"] == "wayland"
     assert os.environ["DBUS_SESSION_BUS_ADDRESS"]
     assert not any(os.environ.get(k) for k in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","SWAYSOCK",
@@ -45,7 +45,7 @@ def main(root, out, broker, chrome):
     profile = root / "chrome-profile"
     (profile / "Default").mkdir(parents=True, mode=0o700)
     (profile / "Default/Preferences").write_text(json.dumps({"selectfile":{"last_directory":str(corpus)}}))
-    with fixture.display_session(root,"wayland") as seat, \
+    with seat_context(root,"wayland") as seat, \
          ThreadingHTTPServer(("127.0.0.1",0), upload.Page) as server:
         fixture.verify_owned_socket(seat.wayland,seat.owner)
         fixture.run("dbus-update-activation-environment","WAYLAND_DISPLAY","GDK_BACKEND",
@@ -106,6 +106,7 @@ def main(root, out, broker, chrome):
             def evaluate(expression):
                 return browser.call("Runtime.evaluate",expression=expression,
                                     returnByValue=True)["result"].get("value")
+            capture = getattr(seat,"screenshot",lambda output:fixture.run("grim",str(output)))
             for field in ("multi","multi_cancel"):
                 offset = trace.stat().st_size
                 browser.call("Page.bringToFront")
@@ -120,8 +121,9 @@ def main(root, out, broker, chrome):
                 def dialog():
                     return native(lambda n:n.get("pid")==gtk_pid and bool(n.get("name")))
                 view = desk.wait(dialog,"real GTK native Wayland chooser")
-                flags = seat.message(f'[con_id={view["id"]}] focus')
-                assert flags and all(flag.get("success") for flag in flags)
+                if not hasattr(seat,"key"):
+                    flags = seat.message(f'[con_id={view["id"]}] focus')
+                    assert flags and all(flag.get("success") for flag in flags)
                 desk.wait(lambda:(n:=dialog()) and n["id"]==view["id"] and n["focused"],"exact chooser focused")
                 def atspi_app():
                     return desk.one(n for n in pyatspi.Registry.getDesktop(0) if n.get_process_id()==gtk_pid)
@@ -161,7 +163,7 @@ def main(root, out, broker, chrome):
                     # AT-SPI can observe selection before a compositor frame
                     # reflects it. The screenshot is diagnostic, not the oracle.
                     time.sleep(0.2)
-                    fixture.run("grim",str(out/f"{field}-selected.png"))
+                    capture(out/f"{field}-selected.png")
                     button = desk.wait(lambda:control("Open" if field=="multi" else "Cancel",pyatspi.ROLE_PUSH_BUTTON),
                                        "exact GTK action")
                     assert button.getState().contains(pyatspi.STATE_SENSITIVE) and dialog()["focused"]
@@ -179,14 +181,28 @@ def main(root, out, broker, chrome):
                     assert event==expected,(event,expected)
                     assert evaluate(f'document.getElementById("{field}").files.length')==expected["count"]
                     assert pid(desk.DEST)==portal.pid
+                    focus_restored = None
+                    if hasattr(seat,"key"):
+                        desk.wait(lambda: (row:=native(lambda n:n.get("id")==browser_view["id"]))
+                                  and row.get("focused"),"JWM returned focus to the exact Chrome window")
+                        assert evaluate("(() => { window.portalFocusKey=null; "
+                                        "window.addEventListener('keydown', e => "
+                                        "{ window.portalFocusKey=[e.key,e.isTrusted]; }, "
+                                        "{capture:true,once:true}); return true; })()")
+                        seat.key("k")
+                        observed = desk.wait(lambda:evaluate("window.portalFocusKey"),"key reached Chrome after chooser")
+                        assert observed==["k",True], observed
+                        focus_restored = True
                     receipt = {"event":event,"chrome":version,"chrome_pid":proc.pid,"portal_sender_pid":caller,
                                "provider_pid":gtk_pid,"chooser_view":view["id"],"rows":rows,
-                               "wayland":True,"xwayland":False,"input":"trusted-cdp-and-atspi"}
+                               "wayland":True,"xwayland":False,"input":"trusted-cdp-and-atspi",
+                               "focus_restored_with_key":focus_restored,
+                               "focus_return_browser_view":browser_view["id"] if focus_restored else None}
                     with (out/"chrome-native-wayland.jsonl").open("a",encoding="utf-8") as result:
                         print(json.dumps(receipt,ensure_ascii=False),file=result)
                     print(json.dumps(receipt,ensure_ascii=False),flush=True)
                 except Exception:
-                    fixture.run("grim",str(out/f"{field}-failed.png"))
+                    capture(out/f"{field}-failed.png")
                     raise
             assert evaluate("events.length")==2
         finally:
