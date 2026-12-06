@@ -269,7 +269,12 @@ pub fn visit_watched_local_index(
     visit: impl FnMut(IndexEntry<'_>),
 ) -> Result<WalkSummary, ListError> {
     watched_walk(
-        root, identity, options, cancel, watch, visit,
+        root,
+        identity,
+        options,
+        cancel,
+        watch,
+        visit,
         #[cfg(any(test, feature = "watched-name-search"))]
         None,
     )
@@ -291,7 +296,15 @@ pub(crate) fn visit_watched_name_hints(
     regular_name: impl FnMut(&Path, FileIdentity),
 ) -> Result<WalkSummary, ListError> {
     let mut regular_name = regular_name;
-    watched_walk(root, identity, options, cancel, watch, visit, Some(&mut regular_name))
+    watched_walk(
+        root,
+        identity,
+        options,
+        cancel,
+        watch,
+        visit,
+        Some(&mut regular_name),
+    )
 }
 
 fn watched_walk(
@@ -301,14 +314,18 @@ fn watched_walk(
     cancel: &Cancellation,
     watch: &mut crate::IndexWatchSet,
     visit: impl FnMut(IndexEntry<'_>),
-    #[cfg(any(test, feature = "watched-name-search"))]
-    regular_name: Option<RegularNameSink<'_>>,
+    #[cfg(any(test, feature = "watched-name-search"))] regular_name: Option<RegularNameSink<'_>>,
 ) -> Result<WalkSummary, ListError> {
     if !watch.begin_index_walk() {
         return Err(invalid(root, "expected a fresh content watch set"));
     }
     let result = walk_from(
-        (root, identity), options, cancel, Start::Root(Some(&mut *watch)), open_entry, visit,
+        (root, identity),
+        options,
+        cancel,
+        Start::Root(Some(&mut *watch)),
+        open_entry,
+        visit,
         #[cfg(any(test, feature = "watched-name-search"))]
         regular_name,
     );
@@ -370,8 +387,9 @@ fn walk_from(
     mut start: Start<'_>,
     mut open: impl FnMut(BorrowedFd<'_>, &std::ffi::CStr) -> Result<OwnedFd, Errno>,
     mut visit: impl FnMut(IndexEntry<'_>),
-    #[cfg(any(test, feature = "watched-name-search"))]
-    mut regular_name: Option<RegularNameSink<'_>>,
+    #[cfg(any(test, feature = "watched-name-search"))] mut regular_name: Option<
+        RegularNameSink<'_>,
+    >,
 ) -> Result<WalkSummary, ListError> {
     use rustix::fd::AsFd;
     if !displayed_root.is_absolute()
@@ -628,23 +646,35 @@ mod tests {
         let mut hints = Vec::new();
         let mut found = Vec::new();
         let result = visit_watched_name_hints(
-            &root.0, root.id(), options(), &cancel, &mut watch,
+            &root.0,
+            root.id(),
+            options(),
+            &cancel,
+            &mut watch,
             |entry| found.push(entry.relative.to_owned()),
             |name, parent| {
                 assert_eq!(parent, root.id());
                 hints.push(name.to_owned());
                 let mut inner = Vec::new();
-                let summary = visit_local_index(
-                    &nested.0, nested.id(), options(), &cancel,
-                    |entry| inner.push((entry.relative.to_owned(), entry.kind)),
-                ).unwrap();
+                let summary =
+                    visit_local_index(&nested.0, nested.id(), options(), &cancel, |entry| {
+                        inner.push((entry.relative.to_owned(), entry.kind))
+                    })
+                    .unwrap();
                 assert!(!summary.incomplete);
-                assert_eq!(inner, [(PathBuf::from("fully-observed"), FileKind::Regular)]);
+                assert_eq!(
+                    inner,
+                    [(PathBuf::from("fully-observed"), FileKind::Regular)]
+                );
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert!(!result.incomplete && !watch.unavailable());
         assert_eq!(hints, [PathBuf::from("hinted")]);
-        assert!(found.is_empty(), "name hint misrepresented as an observed inode");
+        assert!(
+            found.is_empty(),
+            "name hint misrepresented as an observed inode"
+        );
     }
 
     #[test]

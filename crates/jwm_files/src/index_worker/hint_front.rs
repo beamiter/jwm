@@ -1,6 +1,9 @@
 //! Opt-in catalogue route; normal builds use the staged SQL worker.
 use super::{ExpansionGate, IndexScope, OPTIONS, Published, Request, SearchCursor, SearchPage};
-use jwm_file_core::{FileIdentity, FileKind, ListError, watched_name_catalogue::{WatchedNameCatalogue, WatchedNameError}};
+use jwm_file_core::{
+    FileIdentity, FileKind, ListError,
+    watched_name_catalogue::{WatchedNameCatalogue, WatchedNameError},
+};
 use jwm_file_index::{IndexError, SearchKind, SearchOrder};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, sync::Mutex};
 

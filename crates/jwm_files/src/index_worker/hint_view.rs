@@ -1,5 +1,8 @@
 //! Isolate the non-default experiment from the production SQL cursor format.
-use jwm_file_core::{FileKind, watched_name_catalogue::{WatchedNameCursor, WatchedNamePage}};
+use jwm_file_core::{
+    FileKind,
+    watched_name_catalogue::{WatchedNameCursor, WatchedNamePage},
+};
 use jwm_file_index::{self as sql, IndexError, IndexedItem};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

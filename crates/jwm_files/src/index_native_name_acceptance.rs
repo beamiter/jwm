@@ -1485,9 +1485,11 @@ fn native_stale_pagination_recovers_first_page_without_rebinding_selection() {
         first_page,
         "the first bounded page became ready with the chosen filters",
     );
-    #[cfg(feature="watched-name-search")]
-    assert_eq!(crate::index_search_ui::test_uses_hint_backend(&panel),
-        Some(std::env::var_os("JWM_FILES_WATCHED_SEARCH").is_some_and(|v|v=="1")));
+    #[cfg(feature = "watched-name-search")]
+    assert_eq!(
+        crate::index_search_ui::test_uses_hint_backend(&panel),
+        Some(std::env::var_os("JWM_FILES_WATCHED_SEARCH").is_some_and(|v| v == "1"))
+    );
 
     let choose = |name: &str| {
         let row = (0..50)
@@ -1535,8 +1537,11 @@ fn native_stale_pagination_recovers_first_page_without_rebinding_selection() {
         || first_page() && selected_text().as_deref() == Some("sub/page-005.txt"),
         "Enter recovered the first page and the unchanged exact selected inode",
     );
-    #[cfg(feature="watched-name-search")]
-    assert_eq!(crate::index_search_ui::test_uses_hint_backend(&panel),Some(false));
+    #[cfg(feature = "watched-name-search")]
+    assert_eq!(
+        crate::index_search_ui::test_uses_hint_backend(&panel),
+        Some(false)
+    );
 
     same_options();
     copy.emit_clicked();
