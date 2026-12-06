@@ -826,6 +826,15 @@ impl SearchPanel {
     }
 
     fn show_page(self: &Rc<Self>, direction: Direction, target: Bookmark, page: SearchPage) {
+        #[cfg(feature = "watched-name-search")]
+        if std::env::var_os("JWM_FILES_WATCHED_TRACE").is_some_and(|value| value == "1") {
+            let backend = match page.scope {
+                Some(IndexScope::Hint(_)) => "hint",
+                Some(IndexScope::Staged(_)) => "staged",
+                None => "none",
+            };
+            eprintln!("[watched-name-search] page backend={backend}");
+        }
         let previous_selected = self.selected();
         let mut pages = self.pages.borrow_mut();
         match direction {

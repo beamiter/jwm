@@ -1,0 +1,250 @@
+name: Same-host paced opt-in JWM and pinned Folio comparison
+on:
+  push:
+    branches: [ci/files-paced-folio-paired-dec6]
+permissions:
+  contents: read
+
+jobs:
+  folio:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        files: [100000]
+    env:
+      CORPUS_FILES: ${{ matrix.files }}
+      FOLIO_SOURCE: 155b807249958fdda04a0a4e924b8bc9cec195e2
+    steps:
+      - name: Prepare Git on disposable Arch runner
+        run: pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: omacom/folio
+          ref: 155b807249958fdda04a0a4e924b8bc9cec195e2
+          path: folio-source
+          persist-credentials: false
+      - name: Install current Arch Qt and private display dependencies
+        run: |
+          pacman -S --noconfirm --needed cmake ninja gcc make pkgconf glib2 fontconfig zlib \
+            qt6-base qt6-declarative qt6-imageformats qt6-multimedia qt6-svg qt6-wayland \
+            libarchive xdg-utils mesa xorg-server-xvfb xorg-xauth xdotool xclip dbus \
+            noto-fonts-cjk imagemagick python python-gobject gtk3 at-spi2-core desktop-file-utils \
+            tesseract tesseract-data-eng gtk4 glib2-devel libjpeg-turbo rust python-atspi python-pillow \
+            xorg-xprop
+          useradd -M folio-test
+      - name: Build frozen upstream Folio, not a distribution package
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          mkdir -p "$dir"
+          test "$(git -C folio-source rev-parse HEAD)" = "$FOLIO_SOURCE"
+          printf 'folio-source=%s\njwm-fixture-source=%s\n' "$FOLIO_SOURCE" "$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)" > "$dir/source.txt"
+          cat /etc/os-release >> "$dir/source.txt"
+          pacman -Q qt6-base qt6-declarative mesa >> "$dir/source.txt"
+          cmake -S folio-source -B "$RUNNER_TEMP/folio-build" -G Ninja \
+            -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release 2>&1 | tee "$dir/configure.log"
+          cmake --build "$RUNNER_TEMP/folio-build" --parallel 2 2>&1 | tee "$dir/build.log"
+          sha256sum "$RUNNER_TEMP/folio-build/folio" > "$dir/folio.sha256"
+      - name: Build JWM Files release in the same Arch runner
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          rustc --version --verbose >> "$dir/source.txt"
+          cat /proc/cpuinfo | sed -n '/^model name/{p;q;}' >> "$dir/source.txt"
+          test -x /usr/bin/python3
+          /usr/bin/python3 -c 'import gi,pyatspi'
+          export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$RUNNER_TEMP/jwm-target"
+          cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml --features watched-name-search
+          git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD 'HEAD^{tree}' | tee "$dir/jwm-revision.txt"
+          sha256sum "$CARGO_TARGET_DIR/release/jwm-files" > "$dir/jwm.sha256"
+      - name: Run the existing JWM correctness gate and freeze its warm corpus for Folio
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          bench="/tmp/j-p-$GITHUB_RUN_ID"
+          test ! -e "$bench"
+          install -d -m 0700 -o folio-test "$bench"
+          status=0
+          runuser -u folio-test -- /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
+            --output "$bench/j" --apps jwm-files --build-label release \
+            --jwm-binary "$RUNNER_TEMP/jwm-target/release/jwm-files" \
+            --files "$CORPUS_FILES" --surfaces fresh reused --samples 2 --max-attempts 2 \
+            --timeout-ms 30000 --post-validation-timeout-ms 30000 || status=$?
+          /usr/bin/python3 - "$bench/j" "$dir" "$status" <<'PY'
+          import json, shutil, sys
+          from pathlib import Path
+          run, out = map(Path, sys.argv[1:3])
+          output = out / "jwm-preflight"
+          output.mkdir()
+          for path in sorted(run.glob("*.json")):
+              shutil.copyfile(path, output / path.name)
+          for directory in sorted(run.glob("*-jwm-files-*")):
+              if not directory.is_dir():
+                  continue
+              target = output / directory.name
+              target.mkdir()
+              for path in directory.iterdir():
+                  if path.is_file() and (path.suffix in {".json", ".jsonl", ".log", ".png"}):
+                      shutil.copyfile(path, target / path.name)
+          index_path = run / "index.json"
+          index = json.loads(index_path.read_text()) if index_path.is_file() else {}
+          cohorts = [a for state in index.get("states", [])
+                     for a in (state.get("summary") or {}).get("cohorts", [])]
+          passed = (int(sys.argv[3]) in (0, 1) and not index.get("unfinished_states")
+                    and len(cohorts) == 2 and all(a["passed"] == 2 and a["all_trials_passed"]
+                                                 for a in cohorts))
+          (out / "jwm-gate.json").write_text(json.dumps({
+              "passed": passed, "runner_status": int(sys.argv[3]), "corpus_identity": "shared",
+              "scope": "correctness only; imbalanced preflight order; no timing comparison"
+          }) + "\n")
+          if not passed:
+              raise SystemExit("JWM did not complete the two-target native preflight on both surfaces")
+          PY
+      - name: Return to the same Folio window and open the other duplicate
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          chown folio-test "$dir"
+          viewer="$GITHUB_WORKSPACE/crates/jwm_files/tests/search_benchmark_viewer.py"
+          runuser -u folio-test -- bash -s -- "$RUNNER_TEMP/folio-build/folio" "$dir" "$viewer" "/tmp/j-p-$GITHUB_RUN_ID/j/corpora/$CORPUS_FILES" <<'PRIVATE'
+          set -euo pipefail
+          folio="$1"
+          dir="$2"
+          viewer="$3"
+          profile=$(mktemp -d)
+          trap 'rm -rf -- "$profile"' EXIT
+          corpus="$4"
+          test -d "$corpus/search-root"
+          cp "$corpus/manifest.json" "$dir/manifest.json"
+          sha256sum "$corpus/manifest.json" > "$dir/corpus.sha256"
+          export HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data"
+          export XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/run"
+          install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME/applications" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          cat > "$XDG_DATA_HOME/applications/org.jwm.SearchBenchmarkViewer.desktop" <<DESKTOP
+          [Desktop Entry]
+          Type=Application
+          Name=JWM search benchmark viewer
+          Exec=/usr/bin/python3 "$viewer" %f
+          MimeType=text/plain;
+          Terminal=false
+          NoDisplay=true
+          DESKTOP
+          cat > "$XDG_CONFIG_HOME/mimeapps.list" <<'MIME'
+          [Default Applications]
+          text/plain=org.jwm.SearchBenchmarkViewer.desktop;
+          [Added Associations]
+          text/plain=org.jwm.SearchBenchmarkViewer.desktop;
+          MIME
+          update-desktop-database "$XDG_DATA_HOME/applications"
+          export QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software LANG=C.UTF-8 GSETTINGS_BACKEND=memory
+          export QT_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+          export JWM_SEARCH_PROFILE_ROOT="$profile" JWM_SEARCH_OUTPUT_ROOT="$dir" JWM_SEARCH_CORPUS_PARENT="$corpus"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp -noreset' bash -s -- \
+            "$folio" "$corpus/search-root" "$dir" <<'SH'
+          set -euo pipefail
+          export JWM_SEARCH_PRIVATE_DISPLAY="$DISPLAY"
+          dbus-update-activation-environment DISPLAY XAUTHORITY
+          gio mime text/plain > "$3/default-handler.txt"
+          grep -Fq org.jwm.SearchBenchmarkViewer.desktop "$3/default-handler.txt"
+          app=
+          trap 'if [[ -n "$app" ]]; then kill "$app" 2>/dev/null || :; wait "$app" 2>/dev/null || :; fi' EXIT
+          # The launcher inherits this once, at Folio startup; both opens append.
+          export JWM_SEARCH_VIEWER_EVENTS="$3/ordered-opens.jsonl"
+          test ! -e "$JWM_SEARCH_VIEWER_EVENTS"
+          "$1" "$2" > "$3/folio.log" 2>&1 &
+          app=$!
+          window=$(timeout 20 xdotool search --sync --onlyvisible --pid "$app" | head -n 1)
+          xdotool windowsize "$window" 1540 940
+          xdotool windowfocus --sync "$window"
+          sleep .25
+          xdotool key --clearmodifiers slash
+          printf '%s' '机房交接' | xclip -selection clipboard -in
+          xdotool key --clearmodifiers ctrl+v
+          sleep 2
+          sequence=0
+          for candidate in alpha beta; do
+            sequence=$((sequence + 1))
+            test "$(xdotool getwindowpid "$window")" = "$app"
+            xdotool windowfocus --sync "$window"
+            if [[ "$candidate" == beta ]]; then
+              import -window "$window" "$3/returned-search-before-down.png"
+            fi
+            xdotool key --clearmodifiers Down
+            sleep .25
+            import -window "$window" "$3/$candidate-before-open.png"
+            python3 crates/jwm_files/tests/folio-atspi-preflight.py "$app" "$3/$candidate-atspi.json"
+            python3 crates/jwm_files/tests/folio-visual-preflight.py "$3/$candidate-before-open.png" \
+              "$candidate" "$3/$candidate-selection.json"
+            xdotool key --clearmodifiers Return
+            for attempt in $(seq 1 80); do
+              if [[ -s "$JWM_SEARCH_VIEWER_EVENTS" ]] && (( $(wc -l < "$JWM_SEARCH_VIEWER_EVENTS") >= sequence )); then break; fi
+              sleep .15
+            done
+            python3 - "$2" "$3" "$candidate" "$sequence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root, out = map(Path, sys.argv[1:3])
+          target, sequence = sys.argv[3], int(sys.argv[4])
+          candidate = f"projects/{target}/records/机房交接.txt"
+          expected = json.loads((out / "manifest.json").read_text())["target_paths"][candidate]
+          receipts = list(map(json.loads, (out / "ordered-opens.jsonl").read_text().splitlines()))
+          assert len(receipts) == sequence, receipts
+          receipt = receipts[-1]
+          if sequence == 2:
+              assert receipts[0]["after_paint_monotonic_ns"] < receipt["after_paint_monotonic_ns"]
+          assert receipt["event"] == "visible-open" and receipt["paint_boundary"] == "gdk-frame-clock-after-paint"
+          assert Path(receipt["opened_path"]) == root / candidate, receipt
+          assert receipt["opened_sha256"] == expected["sha256"] and receipt["opened_content"] == expected["content"]
+          print(f"Folio opened exact {candidate}: {receipt['opened_sha256']}")
+          PY
+            view=$(timeout 5 xdotool search --sync --onlyvisible --name '^JWM search benchmark viewer$' | head -n 1)
+            import -window "$view" "$3/$candidate-viewer.png"
+            xdotool windowfocus --sync "$view"
+            xdotool key --clearmodifiers ctrl+w
+            for attempt in $(seq 1 40); do
+              if ! xdotool getwindowname "$view" >/dev/null 2>&1; then break; fi
+              sleep .1
+            done
+            if xdotool getwindowname "$view" >/dev/null 2>&1; then exit 1; fi
+          done
+          test "$(wc -l < "$JWM_SEARCH_VIEWER_EVENTS")" = 2
+          printf 'Same window and initial search only. Two correctness observations; no timing or rank.\n' > "$3/limitations.txt"
+          SH
+          PRIVATE
+      - name: Measure 32 interleaved fresh-process opens per manager
+        timeout-minutes: 23
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          bench="/tmp/j-p-$GITHUB_RUN_ID"
+          set +e
+          runuser -u folio-test -- /usr/bin/python3 crates/jwm_files/tests/paired-folio-search-pilot.py \
+            --output "$bench/p" --manifest "$bench/j/corpora/$CORPUS_FILES/manifest.json" \
+            --jwm "$RUNNER_TEMP/jwm-target/release/jwm-files" \
+            --folio "$RUNNER_TEMP/folio-build/folio" --pairs 32
+          status=$?
+          set -e
+          install -d "$dir/common-clock-pilot"
+          if test -d "$bench/p"; then
+            find "$bench/p" -maxdepth 1 -type f -exec cp -t "$dir/common-clock-pilot" {} +
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-paced-pinned-folio-${{ matrix.files }}
+          path: ${{ runner.temp }}/folio-atspi
+          if-no-files-found: warn
+          retention-days: 7
