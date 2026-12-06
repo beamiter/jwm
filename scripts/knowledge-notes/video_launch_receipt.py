@@ -1,0 +1,66 @@
+"""Validate the canonical Video launch in an owned native round-trip fixture."""
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+
+
+@dataclass(frozen=True)
+class VideoLaunch:
+    pid: int
+    inode: int
+    device: int
+    size: int
+    start_ns: int
+    end_ns: int
+    audio_ordinal: int
+    subtitle_ordinal: int
+
+
+def inspect_launch(pid, binary, fixture, proc=Path("/proc")):
+    """Read only the already-discovered Video process from the private display."""
+    if not isinstance(pid, int) or pid <= 0:
+        raise ValueError("Video window has no process witness")
+    process = proc / str(pid)
+    try:
+        if (process / "exe").resolve(strict=True) != binary:
+            raise ValueError("citation opened a different executable")
+        argv = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        if (len(argv) != 7 or argv[1] != b"--knowledge-media" or argv[5] != b"--" or
+            argv[6] != os.fsencode(fixture["source"]) or not re.fullmatch(rb"[0-9a-f]{112}", argv[3]) or
+            not re.fullmatch(rb"[0-9]{1,10}", argv[2]) or int(argv[2]) < 3):
+            raise ValueError("citation did not use the positional verified-file protocol")
+        doc = json.loads(argv[4])
+        expected = {
+            "version": 1,
+            "timeline": {"duration_ns": 4_000_000_000, "audio_tracks": 2, "subtitle_tracks": 2},
+            "selection": {"range": {"start_ns": fixture["start_ns"], "end_ns": fixture["end_ns"]}},
+            "tracks": {"audio": fixture["audio_ordinal"], "subtitles": fixture["subtitle_ordinal"]},
+            "play_in_video": True,
+        }
+        if doc != expected:
+            raise ValueError("citation did not carry the exact saved interval and embedded ordinals")
+        fd = (process / "fd" / os.fsdecode(argv[2])).stat()
+    except FileNotFoundError as error:
+        raise ValueError("Video process or verified descriptor vanished") from error
+    if (fd.st_dev, fd.st_ino, fd.st_size) != (
+        fixture["source_device"], fixture["source_inode"], fixture["source_size"]
+    ):
+        raise ValueError("citation did not retain the exact source inode")
+    return VideoLaunch(pid, fd.st_ino, fd.st_dev, fd.st_size, fixture["start_ns"], fixture["end_ns"],
+                       fixture["audio_ordinal"], fixture["subtitle_ordinal"])
+
+
+def verify_player_state(launch, owner_pid, properties):
+    """MPRIS must attest this window's process, not a still-playing original."""
+    if owner_pid != launch.pid:
+        raise ValueError("MPRIS owner is not the newly mapped Video process")
+    if (properties.get("PlaybackStatus") != "Paused" or
+        properties.get("Position") != launch.start_ns // 1_000):
+        raise ValueError("Video has not prerolled paused at the exact saved A position")
+    return {
+        "position_us": properties["Position"],
+        "status": properties["PlaybackStatus"],
+        "mpris_owner_pid": owner_pid,
+    }

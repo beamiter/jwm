@@ -10,12 +10,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
 
 from editor_window_receipt import reader_receipt
 from notes_key_sequence import follow_citation, persist_before_follow, send_key, xdotool
+from video_launch_receipt import inspect_launch, verify_player_state
 
 
 class ReceiptNotReady(RuntimeError):
@@ -133,6 +135,7 @@ def main():
     p.add_argument("--bin-dir", required=True, type=Path)
     p.add_argument("--fixture", required=True, type=Path)
     p.add_argument("--evidence", required=True, type=Path)
+    p.add_argument("--video", action="store_true", help="exercise the seeded Video citation instead of a text quote")
     args = p.parse_args()
     fixture = json.loads(args.fixture.read_text())
     data = args.fixture.resolve().parent
@@ -172,8 +175,9 @@ def main():
 
     program = (args.bin_dir / "jwm-files").resolve(strict=True)
     notes_binary = (args.bin_dir / "jwm-notes").resolve(strict=True)
-    if program.parent != notes_binary.parent:
-        raise RuntimeError("real Notes and Files executables must be siblings")
+    video_binary = (args.bin_dir / "jwm-video").resolve(strict=True) if args.video else None
+    if program.parent != notes_binary.parent or (video_binary and video_binary.parent != program.parent):
+        raise RuntimeError("real application executables must be siblings")
     home = data.parent
     runtime = Path(os.environ["XDG_RUNTIME_DIR"]).resolve(strict=True)
     if runtime.parent != home or runtime.stat().st_mode & 0o077:
@@ -189,8 +193,87 @@ def main():
     for name in ("WAYLAND_SOCKET", "WAYLAND_DISPLAY", "AT_SPI_BUS_ADDRESS",
                  "NO_AT_BRIDGE", "GTK_MODULES"):
         env.pop(name, None)
+    if args.video:
+        # Isolated CI has no audio hardware. Keep real stream selection and
+        # decoding without routing fixture audio outside the private session.
+        env["GST_PLUGIN_FEATURE_RANK"] = (
+            "pulsesink:0,pipewiresink:0,alsasink:0,osssink:0,oss4sink:0,jackaudiosink:0,openalsink:0"
+        )
     initial = fixture["note_initial"].encode()
-    baseline_source = fixture["source_text"].encode()
+    baseline_source = source.read_bytes() if args.video else fixture["source_text"].encode()
+    if args.video:
+        original_stat = source.stat()
+        if (original_stat.st_dev, original_stat.st_ino, original_stat.st_size) != (
+            fixture["source_device"], fixture["source_inode"], fixture["source_size"]
+        ):
+            raise RuntimeError("generated video fixture no longer matches its original witness")
+
+    bus_name = "org.freedesktop.DBus"
+    bus_path = "/org/freedesktop/DBus"
+    mpris = "org.mpris.MediaPlayer2.jwm_video"
+    mpris_path = "/org/mpris/MediaPlayer2"
+    player_iface = "org.mpris.MediaPlayer2.Player"
+
+    def bus_call(method, name):
+        return conn.call_sync(
+            bus_name, bus_path, bus_name, method, GLib.Variant("(s)", (name,)),
+            None, Gio.DBusCallFlags.NONE, 3000, None,
+        ).unpack()[0]
+
+    def video_windows():
+        return xsearch("--name", "^JWM Video$")
+
+    def owned_video():
+        windows = video_windows()
+        if len(windows) != 1:
+            return None
+        window = next(iter(windows))
+        pid = pid_for_window(window)
+        if not pid:
+            return None
+        launch = inspect_launch(pid, video_binary, fixture)
+        owner = bus_call("GetNameOwner", mpris)
+        owner_pid = bus_call("GetConnectionUnixProcessID", owner)
+        properties = conn.call_sync(
+            owner, mpris_path, "org.freedesktop.DBus.Properties", "GetAll",
+            GLib.Variant("(s)", (player_iface,)), None, Gio.DBusCallFlags.NONE, 3000, None,
+        ).unpack()[0]
+        state = verify_player_state(launch, owner_pid, properties)
+        node = app(pid)
+        if node is None:
+            return None
+        controls = tuple(traverse(node))
+        repeat = "A 1.200 s · B 2.200 s"
+        if not any(c.get_name() == repeat and c.get_state_set().contains(Atspi.StateType.SHOWING) for c in controls):
+            return None
+
+        selected = []
+        for c in controls:
+            if c.get_role() != Atspi.Role.COMBO_BOX:
+                continue
+            query = c.get_selection_iface()
+            if query is not None and query.get_n_selected_children() == 1:
+                child = query.get_selected_child(0)
+                if child:
+                    selected.append(child.get_name().split(" · ", 1)[0])
+        if not {"Tone 880", "Saved evidence"}.issubset(selected):
+            raise ValueError(f"Video controls did not select both embedded track labels: {selected!r}")
+        return window, owner, launch, state | {"repeat": repeat, "selected": selected}
+
+    def close_video(video):
+        window, owner, launch, _ = video
+        if bus_call("GetConnectionUnixProcessID", owner) != launch.pid or pid_for_window(window) != launch.pid:
+            raise RuntimeError("the original Video window no longer has the expected owner")
+        conn.call_sync(
+            owner, mpris_path, "org.mpris.MediaPlayer2", "Quit", None,
+            None, Gio.DBusCallFlags.NONE, 3000, None,
+        )
+        until("the owned Video window closed and released MPRIS", lambda: (
+            not video_windows() and not bus_call("NameHasOwner", mpris)
+        ), (GLib.Error,))
+
+    if args.video and bus_call("NameHasOwner", mpris):
+        raise RuntimeError("the private session already has a Video MPRIS owner")
     if note.read_bytes() != initial or source.read_bytes() != baseline_source:
         raise RuntimeError("test fixture changed before launch")
     # Enter the owning knowledge space through the real public citation route.
@@ -204,6 +287,11 @@ def main():
         files_app = until("Files accessibility root", lambda: app(files.pid), transient)
 
         roles = Atspi.Role
+        if args.video:
+            # Opening Files by the public citation route also starts one
+            # player. Close its exact process before the Notes return leg.
+            initial_video = until("initial verified Video", owned_video, (*transient, ValueError))
+            close_video(initial_video)
 
         def control(label, accepted, *, require_action=False):
             return until(label, lambda: named(traverse(files_app), label, Atspi, accepted,
@@ -283,9 +371,51 @@ def main():
             except ValueError as error:
                 raise ReceiptNotReady(str(error)) from error
 
-        new_window, receipt = until(
-            "new Files window and exact second quote", routed, (*transient, ReceiptNotReady)
-        )
+        if args.video:
+            def new_files_window(prior):
+                windows = xsearch("--pid", str(files.pid))
+                return next(iter(windows - prior)) if prior <= windows and len(windows - prior) == 1 else None
+
+            new_window = until("new Files window from Notes", lambda: new_files_window(original_windows))
+            video = until("new, independently witnessed paused Video", owned_video, (*transient, ValueError))
+            video_window, _, launch, state = video
+            if launch.pid == initial_video[2].pid or video_window == initial_video[0]:
+                raise RuntimeError("observed the setup player instead of a new citation player")
+            receipt = {"window": video_window, "launch": asdict(launch), "state": state}
+            close_video(video)
+
+            # Same path and exact bytes must never authorize a replacement inode.
+            moved = home / "original-outside-notebook.mkv"
+            source.rename(moved)
+            shutil.copyfile(moved, source)
+            if source.stat().st_ino == fixture["source_inode"] or source.read_bytes() != baseline_source:
+                raise RuntimeError("same-name replacement control did not change only the inode/version")
+            negative_windows = xsearch("--pid", str(files.pid))
+            negative_accessibles = tuple(files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
+            xdotool("windowfocus", "--sync", wid)
+            follow_citation(wid)
+
+            def refused_replacement():
+                if video_windows() or bus_call("NameHasOwner", mpris):
+                    raise RuntimeError("same-name byte-identical replacement launched a Video player")
+                window = new_files_window(negative_windows)
+                if not window:
+                    return None
+                candidates = [files_app.get_child_at_index(i) for i in range(files_app.get_child_count())]
+                new = [node for node in candidates if node and node not in negative_accessibles]
+                if len(new) != 1:
+                    return None
+                refusal = {"来源已被替换。", "媒体版本已变化。请重新读取后保存新摘录。"}
+                return next((n.get_name() for n in traverse(new[0]) if n.get_name() in refusal), None)
+
+            receipt["replacement_refusal"] = until(
+                "same-name replacement visibly refused", refused_replacement, transient
+            )
+        else:
+            new_window, receipt = until(
+                "new Files window and exact second quote", routed, (*transient, ReceiptNotReady)
+            )
+            receipt = asdict(receipt)
         if wid not in xsearch("--pid", str(notes_pid)):
             raise RuntimeError("Notes closed instead of keeping the note open")
         if source.read_bytes() != baseline_source or note.read_bytes() != initial + suffix:
@@ -296,7 +426,8 @@ def main():
             "entry": "public Files citation route; selected the scoped Markdown document", "files_window": xwindow, "notes_window": wid,
             "routed_window": new_window, "excerpt_uri": fixture["excerpt_uri"],
             "save": asdict(save), "predates_autosave": save.predates_autosave,
-            "receipt": asdict(receipt), "citation_input": "typed fixture URI, not clipboard",
+            "receipt": receipt, "citation_input": "typed fixture URI, not clipboard",
+            "scope": "seeded Notes → Files → Video; not Video capture or audible/pixel evidence" if args.video else "Notes → Files exact text",
         }, ensure_ascii=False, indent=2) + "\n")
     finally:
         if files.poll() is None:

@@ -1,0 +1,90 @@
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from video_launch_receipt import inspect_launch, verify_player_state
+
+
+class VideoLaunchReceiptTest(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.proc = self.root / "proc"
+        self.pid = 17
+        self.process = self.proc / str(self.pid)
+        (self.process / "fd").mkdir(parents=True)
+        self.binary = self.root / "jwm-video"
+        self.binary.touch()
+        (self.process / "exe").symlink_to(self.binary)
+        self.original = self.root / "片段 [A-B].mkv"
+        self.original.write_bytes(b"fixture")
+        source = self.original.stat()
+        self.fd = self.process / "fd" / "7"
+        self.fd.symlink_to(self.original)
+        self.fixture = {
+            "source": str(self.original), "source_inode": source.st_ino, "source_device": source.st_dev,
+            "source_size": source.st_size, "start_ns": 1_200_000_000, "end_ns": 2_200_000_000,
+            "audio_ordinal": 1, "subtitle_ordinal": 1,
+        }
+        self.anchor = {
+            "version": 1,
+            "timeline": {"duration_ns": 4_000_000_000, "audio_tracks": 2, "subtitle_tracks": 2},
+            "selection": {"range": {"start_ns": 1_200_000_000, "end_ns": 2_200_000_000}},
+            "tracks": {"audio": 1, "subtitles": 1},
+            "play_in_video": True,
+        }
+
+    def command(self, opcode=b"--knowledge-media"):
+        (self.process / "cmdline").write_bytes(b"\0".join([
+            os.fsencode(self.binary), opcode, b"7", b"a1" * 56,
+            json.dumps(self.anchor).encode(), b"--", os.fsencode(self.original), b""
+        ]))
+
+    def check(self):
+        return inspect_launch(self.pid, self.binary, self.fixture, self.proc)
+
+    def test_accepts_verified_video_and_exact_embedded_tracks(self):
+        self.command()
+        self.assertEqual(self.check().subtitle_ordinal, 1)
+        self.assertEqual(self.check().start_ns, 1_200_000_000)
+
+    def test_identical_playback_status_from_original_process_is_not_evidence(self):
+        self.command()
+        launch = self.check()
+        status = {"Position": 1_200_000, "PlaybackStatus": "Paused"}
+        with self.assertRaisesRegex(ValueError, "not the newly mapped"):
+            verify_player_state(launch, self.pid + 1, status)
+        self.assertEqual(verify_player_state(launch, self.pid, status)["position_us"], 1_200_000)
+        for change in ({"Position": 1_199_999}, {"PlaybackStatus": "Playing"}):
+            with self.assertRaisesRegex(ValueError, "exact saved A"):
+                verify_player_state(launch, self.pid, status | change)
+
+    def test_rejects_unverified_argv_and_wrong_end_or_track(self):
+        self.command(opcode=b"--inspect-knowledge-media")
+        with self.assertRaisesRegex(ValueError, "protocol"):
+            self.check()
+        self.anchor["tracks"]["audio"] = 0
+        self.command()
+        with self.assertRaisesRegex(ValueError, "interval and embedded"):
+            self.check()
+
+    def test_rejects_same_name_byte_identical_clone_and_different_binary(self):
+        self.command()
+        claimed = self.root / "outside.mkv"
+        self.original.rename(claimed)
+        self.original.write_bytes(claimed.read_bytes())
+        with self.assertRaisesRegex(ValueError, "source inode"):
+            self.check()
+        fake = self.root / "jwm-player"
+        fake.touch()
+        (self.process / "exe").unlink()
+        (self.process / "exe").symlink_to(fake)
+        with self.assertRaisesRegex(ValueError, "different executable"):
+            self.check()
+
+
+if __name__ == "__main__":
+    unittest.main()
