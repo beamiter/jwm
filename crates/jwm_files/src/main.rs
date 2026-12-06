@@ -2051,6 +2051,7 @@ fn open_window_for_tabs(
     let listing_preview = Rc::new(listing_preview::ListingPreview::new(
         &list, &grid, &selection,
     ));
+    listing_preview.install_home_key(&window);
     let state = Rc::new(RefCell::new(Browser {
         worker,
         empty_folder,
@@ -3910,6 +3911,10 @@ fn open_window_for_tabs(
             browser.wake.signal();
             let path = browser.path().clone();
             let entries = browser.entries.clone();
+            let home_scope = browser.active_scan.map(|id| (id, browser.tabs.active_id()));
+            let pending_home = listing_preview.take_home(&window).filter(|home| {
+                home_scope.is_some_and(|scope| home.matches(scope, entries.first()))
+            });
             tabs.sync(&browser.tabs);
             browser_toolbar::sync_navigation(&window, &browser.tabs.active().navigation);
             drop(browser);
@@ -3960,6 +3965,18 @@ fn open_window_for_tabs(
                 }
             {
                 selection.set_selection(&rows, &rows);
+            }
+            if reveal_selection.is_none()
+                && pending_home.is_some()
+                && selection.selection().is_empty()
+                && listing_preview.list_is_focused(&window)
+                && {
+                    let state = state.borrow();
+                    state.pending.is_none()
+                        && state.active_scan.map(|id| (id, state.tabs.active_id())) == home_scope
+                }
+            {
+                selection.select_item(0, true);
             }
             if let Some((offsets, id)) = restore_scroll
                 && let Some(views) = weak_primary.upgrade()
@@ -4081,8 +4098,9 @@ fn open_window_for_tabs(
             // A prefix has no operation context. History, parent FD, selection,
             // reveal completion and the item count change only on a full reply.
             browser.wake.signal();
+            let scope = (prefix.id, browser.tabs.active_id());
             drop(browser);
-            listing_preview.show(prefix.entries);
+            listing_preview.show(prefix.entries, Some(scope));
             return glib::ControlFlow::Continue;
         }
         let mut worker_lost = false;
