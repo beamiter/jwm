@@ -1903,3 +1903,88 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
     window.close();
     browser.close();
 }
+
+#[test]
+#[ignore = "requires an isolated native GTK display and session bus"]
+fn native_search_replaces_visible_panel_after_its_directory_changes() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let alpha = fixture.0.join("scope-alpha");
+    let beta = fixture.0.join("scope-beta");
+    fs::create_dir_all(alpha.join("alpha")).unwrap();
+    fs::create_dir_all(beta.join("beta")).unwrap();
+    fs::write(alpha.join("alpha/continuation.txt"), b"alpha").unwrap();
+    fs::write(beta.join("beta/continuation.txt"), b"beta").unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SearchScopeAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &alpha,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let browser = app.active_window().unwrap();
+    let (_, _, model) = primary(&browser);
+    until(
+        || model.native_name_at(0).as_deref() == Some(OsStr::new("alpha")),
+        "the original scope is loaded",
+    );
+    let search = || {
+        action(&browser, "win.search-subdirectories");
+        until(
+            || panel(&app).is_some_and(|window| window.is_mapped()),
+            "search panel mapped",
+        );
+        panel(&app).unwrap()
+    };
+    let enter = |window: &gtk::Window| {
+        let query: gtk::Entry = named(window, "jwm-files-index-query");
+        query.set_text("continuation");
+        query.emit_activate();
+        named::<gtk::ListBox>(window, "jwm-files-index-results")
+    };
+
+    let old = search();
+    let results = enter(&old);
+    until(
+        || row_text(&results).as_deref() == Some("alpha/continuation.txt"),
+        "alpha result in the original panel",
+    );
+    assert_eq!(search(), old, "the same live scope must reuse its panel");
+
+    action(&browser, "win.location");
+    let address = descendants(browser.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    address.set_text(&crate::native_path::path_text(&beta).0);
+    address.emit_activate();
+    let beta_title = crate::browser_title(beta.as_os_str());
+    until(
+        || {
+            browser.title().as_deref() == Some(beta_title.as_str())
+                && model.native_name_at(0).as_deref() == Some(OsStr::new("beta"))
+        },
+        "the same browsing tab committed a different directory",
+    );
+    assert!(old.is_visible(), "fixture requires an already visible search panel");
+
+    let new = search();
+    assert_ne!(new, old, "SCOPE_GATE: visible stale search panel intercepted the action");
+    assert!(!old.is_visible(), "an invalidated search panel must close");
+    assert_eq!(search(), new, "the new live scope must reuse its panel");
+    let new_results = enter(&new);
+    until(
+        || row_text(&new_results).as_deref() == Some("beta/continuation.txt"),
+        "only the current directory's result is shown",
+    );
+    assert!(new_results.row_at_index(1).is_none());
+    new.close();
+    browser.close();
+    println!("SCOPE_GATE: stale visible panel was replaced and exact new scope opened");
+}

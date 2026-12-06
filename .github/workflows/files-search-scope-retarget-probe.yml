@@ -1,0 +1,104 @@
+name: Files recursive search scope retarget acceptance
+on:
+  push:
+    branches: [ci/files-search-scope-retarget-dec6]
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [baseline, candidate]
+        backend: [x11, wayland]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      TEST_MODE: ${{ matrix.mode }}
+      TEST_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+          components: rustfmt
+      - run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev dbus-x11 xvfb xauth weston
+      - name: Verify exact sources and select baseline or candidate
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD 'HEAD^{tree}'
+          cargo fmt --manifest-path crates/jwm_files/Cargo.toml --all --check
+          source=crates/jwm_files/src/index_search_ui.rs
+          if [[ $TEST_MODE == baseline ]]; then
+            git show dd4edb31c58f8ede1638a7e85896b836349812cb:"$source" > "$source"
+            cmp "$source" <(git show dd4edb31c58f8ede1638a7e85896b836349812cb:"$source")
+            git diff -- "$source"
+          else
+            git diff --exit-code
+          fi
+          sha256sum "$source" crates/jwm_files/src/index_native_name_acceptance.rs
+      - name: Build exact native Files regression test
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          test='index_native_name_acceptance::native_search_replaces_visible_panel_after_its_directory_changes'
+          cargo test --locked --no-run --message-format=json "$test" > "$RUNNER_TEMP/files-scope-build.jsonl"
+          python3 - "$RUNNER_TEMP/files-scope-build.jsonl" "$RUNNER_TEMP/files-scope-bin" <<'PY'
+          import json,sys
+          source,destination=sys.argv[1:]
+          bins={event["executable"] for raw in open(source)
+                if (event:=json.loads(raw)).get("target",{}).get("name")=="jwm-files"
+                and event.get("profile",{}).get("test")
+                and event.get("executable")}
+          binary,=bins
+          open(destination,"w").write(binary+"\n")
+          PY
+      - name: Reproduce or verify in a private native display
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          isolated=$(mktemp -d)
+          trap 'rm -rf "$isolated"' EXIT
+          untrusted_display_keys=( -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SWAYSOCK -u XAUTHORITY -u DBUS_SESSION_BUS_ADDRESS )
+          binary=$(cat "$RUNNER_TEMP/files-scope-bin")
+          test='index_native_name_acceptance::native_search_replaces_visible_panel_after_its_directory_changes'
+          mkdir -m 0700 "$isolated/runtime"
+          export HOME="$isolated" XDG_RUNTIME_DIR="$isolated/runtime" GTK_A11Y=test GSK_RENDERER=cairo
+          log="$RUNNER_TEMP/files-scope-test.log"
+          set +e
+          if [[ $TEST_BACKEND == x11 ]]; then
+            env "${untrusted_display_keys[@]}" GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a -- "$binary" "$test" --exact --ignored --nocapture 2>&1 | tee "$log"
+            result=${PIPESTATUS[0]}
+          else
+            env "${untrusted_display_keys[@]}" GDK_BACKEND=wayland dbus-run-session -- bash -euo pipefail -c '
+              weston --backend=headless-backend.so --socket=scope-probe --idle-time=0 --log="$3" &
+              server=$!
+              trap "kill $server 2>/dev/null || true" EXIT
+              for _ in {1..80}; do
+                [[ -S "$XDG_RUNTIME_DIR/scope-probe" ]] && break
+                kill -0 "$server"
+                sleep .1
+              done
+              test -S "$XDG_RUNTIME_DIR/scope-probe"
+              WAYLAND_DISPLAY=scope-probe "$1" "$2" --exact --ignored --nocapture
+            ' _ "$binary" "$test" "$RUNNER_TEMP/files-scope-weston.log" 2>&1 | tee "$log"
+            result=${PIPESTATUS[0]}
+          fi
+          set -e
+          if [[ $TEST_MODE == baseline ]]; then
+            [[ $result != 0 ]]
+            grep -F 'SCOPE_GATE: visible stale search panel intercepted the action' "$log"
+          else
+            [[ $result == 0 ]]
+            grep -F 'SCOPE_GATE: stale visible panel was replaced and exact new scope opened' "$log"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-scope-${{ matrix.mode }}-${{ matrix.backend }}
+          path: ${{ runner.temp }}/files-scope-*.log
+          retention-days: 7
