@@ -20,7 +20,7 @@ jobs:
           toolchain: '1.92.0'
       - name: Install native Wayland and private AT-SPI dependencies
         run: |
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev dbus-x11 at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-gi desktop-file-utils sway wtype
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev dbus-x11 at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-gi desktop-file-utils sway wtype grim
       - name: Build default Files only
         run: |
           set -euo pipefail
@@ -44,4 +44,5 @@ jobs:
             /tmp/fw-${{ github.run_id }}/viewer.jsonl
             /tmp/fw-${{ github.run_id }}/sway.log
             /tmp/fw-${{ github.run_id }}/files.log
+            /tmp/fw-${{ github.run_id }}/*.png
           retention-days: 7

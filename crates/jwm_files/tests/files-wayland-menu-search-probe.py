@@ -205,20 +205,44 @@ def main(binary, root):
                             return True
                 return False
 
-            def control_by_key(label,key,budget):
-                for _ in range(budget+1):
-                    if focused_control(label):
-                        emit("native-menu-focus", control=label)
-                        return
-                    if _ < budget:
+            def menu_state(stage, shot=False):
+                access=fixture.shared.application(Atspi,app.pid)
+                if access is None:
+                    return
+                observed=[]
+                for n in fixture.shared.descendants(access,budget=1600):
+                    state=n.get_state_set()
+                    if state.contains(Atspi.StateType.FOCUSED) or n.get_role() in (
+                            Atspi.Role.MENU, Atspi.Role.MENU_ITEM):
+                        observed.append({"role":n.get_role_name(), "name":n.get_name(),
+                                         "focused":state.contains(Atspi.StateType.FOCUSED),
+                                         "showing":state.contains(Atspi.StateType.SHOWING)})
+                emit("menu-observation", ordered_stage=stage, nodes=observed)
+                if shot:
+                    fixture.verify_owned_socket(seat.wayland,seat.owner)
+                    fixture.run("grim",str(root / f"{stage}.png"))
+
+            def control_by_key(label,steps):
+                if focused_control(label):
+                    emit("native-menu-focus", control=label)
+                    return
+                for key,budget in steps:
+                    for index in range(budget):
                         send(app.pid,main["id"],["-k",key])
+                        if index < 4 or index == budget-1:
+                            menu_state(f"{label}-{key}-{index}")
+                        if focused_control(label):
+                            emit("native-menu-focus", control=label)
+                            return
                 raise AssertionError(f"native keyboard did not focus menu control {label!r}")
 
-            control_by_key("操作","Tab",30)
+            control_by_key("操作",[("Tab",30)])
             send(app.pid,main["id"],["-k","space"])
-            control_by_key("查找与位置","Down",25)
+            menu_state("menu-open",shot=True)
+            control_by_key("查找与位置",[("Tab",20),("Down",20)])
             send(app.pid,main["id"],["-k","Return"])
-            control_by_key("查找子目录文件名","Down",15)
+            menu_state("find-open",shot=True)
+            control_by_key("查找子目录文件名",[("Tab",12),("Down",16)])
             send(app.pid,main["id"],["-k","Return"])
             panel=wait(lambda: surface(app.pid,SEARCH), "search panel maps through visible menu")
             emit("launcher", source="native-keyboard-menu")
@@ -290,6 +314,7 @@ def main(binary, root):
                      "original Wayland panel retained exact query, both rows and selected item")
         except Exception:
             try:
+                menu_state("failed-menu",shot=True)
                 access=fixture.shared.application(Atspi,app.pid)
                 if access is not None:
                     snapshot=[{"role": n.get_role_name(), "name": n.get_name(),
