@@ -8086,7 +8086,7 @@ mod wayland_acceptance {
             "same-name preview popup",
         );
         let popup = popup.unwrap();
-        let preview_at = |path: &Path, expected: &str| {
+        let preview_at = |popup: &gtk::Window, path: &Path, expected: &str| {
             let full = path.join("README.md");
             until(
                 || {
@@ -8109,18 +8109,23 @@ mod wayland_acceptance {
                 "current preview body and source path",
             );
         };
-        preview_at(&project_a, "project A preview");
+        preview_at(&popup, &project_a, "project A preview");
         action("win.next-tab");
         at(&companion_source, "companion.txt");
+        until(
+            || !popup.is_mapped() && popup_for().is_none(),
+            "switching tabs closes the old same-name preview",
+        );
         navigate(&project_b);
         at(&project_b, "README.md");
         grid_selection.set_selected(0);
         action("win.quick-preview");
-        assert_eq!(popup_for().as_ref(), Some(&popup));
-        preview_at(&project_b, "project B preview");
-        println!(
-            "GTK4 Wayland preview: an open preview followed the newly selected same-name file"
-        );
+        until(|| popup_for().is_some(), "new tab opened a separate preview");
+        let new_popup = popup_for().unwrap();
+        assert_ne!(new_popup, popup);
+        let popup = new_popup;
+        preview_at(&popup, &project_b, "project B preview");
+        println!("GTK4 Wayland preview: switching tabs retired the old same-name preview");
         let markdown_widgets = descendants(popup.upcast_ref());
         let buffer = markdown_widgets
             .iter()
@@ -8153,7 +8158,7 @@ mod wayland_acceptance {
             "# project B preview"
         );
         source_mode.set_active(false);
-        preview_at(&project_b, "project B preview");
+        preview_at(&popup, &project_b, "project B preview");
         println!("GTK4 Wayland Markdown: native heading style and exact source toggle verified");
 
         let images = root.join("png-fixture");
