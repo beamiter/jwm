@@ -5,6 +5,15 @@ use std::{io::Read, os::unix::ffi::OsStrExt, path::Path};
 // on the index thread, retaining ancestor mounts and every nested mount. Mounts
 // elsewhere cannot affect descriptor-constrained traversal of this root.
 pub(super) fn read(root: &Path) -> Option<Vec<u8>> {
+    read_topology(root).map(|scope| scope.rows)
+}
+
+#[cfg(feature = "watched-name-search")]
+pub(super) fn read_without_nested_mounts(root: &Path) -> Option<Vec<u8>> {
+    read_topology(root)?.into_watched()
+}
+
+fn read_topology(root: &Path) -> Option<Topology> {
     const LIMIT: u64 = 4 * 1024 * 1024;
     let mut table = Vec::new();
     let read = std::fs::File::open("/proc/self/mountinfo")
@@ -15,7 +24,7 @@ pub(super) fn read(root: &Path) -> Option<Vec<u8>> {
     if read == 0 || read as u64 > LIMIT {
         return None;
     }
-    relevant(&table, root)
+    topology(&table, root)
 }
 
 fn decimal(bytes: &[u8]) -> bool {
@@ -52,12 +61,34 @@ fn decode_path(encoded: &[u8]) -> Option<Vec<u8>> {
     absolute_path(&path).then_some(path)
 }
 
+struct Topology {
+    rows: Vec<u8>,
+    // The normal full-index caller intentionally doesn't use this bit.
+    #[cfg_attr(not(any(test, feature = "watched-name-search")), allow(dead_code))]
+    nested: bool,
+}
+
+impl Topology {
+    #[cfg(any(test, feature = "watched-name-search"))]
+    fn into_watched(self) -> Option<Vec<u8>> {
+        // Without metadata for every name, a pre-existing file mount cannot be
+        // counted reliably. Publish no catalogue at all for a nested mount.
+        (!self.nested).then_some(self.rows)
+    }
+}
+
+#[cfg(test)]
 fn relevant(table: &[u8], root: &Path) -> Option<Vec<u8>> {
+    topology(table, root).map(|scope| scope.rows)
+}
+
+fn topology(table: &[u8], root: &Path) -> Option<Topology> {
     if !absolute_path(root.as_os_str().as_bytes()) {
         return None;
     }
     let mut rows = Vec::new();
     let mut enclosing_mount = false;
+    let mut nested = false;
     for line in table.strip_suffix(b"\n")?.split(|byte| *byte == b'\n') {
         let fields: Vec<_> = line.split(|byte| *byte == b' ').collect();
         let separator = fields.iter().position(|field| *field == b"-")?;
@@ -80,7 +111,9 @@ fn relevant(table: &[u8], root: &Path) -> Option<Vec<u8>> {
         let mountpoint = Path::new(std::ffi::OsStr::from_bytes(&mountpoint));
         let ancestor = root.starts_with(mountpoint);
         enclosing_mount |= ancestor;
-        if ancestor || mountpoint.starts_with(root) {
+        let strict_descendant = !ancestor && mountpoint.starts_with(root);
+        nested |= strict_descendant;
+        if ancestor || strict_descendant {
             rows.push(line);
         }
     }
@@ -95,7 +128,10 @@ fn relevant(table: &[u8], root: &Path) -> Option<Vec<u8>> {
         snapshot.extend_from_slice(line);
         snapshot.push(b'\n');
     }
-    Some(snapshot)
+    Some(Topology {
+        rows: snapshot,
+        nested,
+    })
 }
 
 #[cfg(test)]
@@ -106,6 +142,32 @@ mod tests {
 
     fn snapshot(extra: &[u8], root: &Path) -> Vec<u8> {
         relevant(&[ROOT, extra].concat(), root).unwrap()
+    }
+
+    #[test]
+    fn watched_catalogue_declines_strict_nested_mounts_but_not_its_own_mount() {
+        let root = Path::new("/home/me/project");
+        let own = b"50 20 8:1 /source /home/me/project rw - ext4 /dev/root rw\n";
+        let sibling = b"51 20 8:1 /other /home/me/project-old/name rw - ext4 /dev/root rw\n";
+        let file_mount =
+            b"52 50 8:1 /elsewhere/plain /home/me/project/nested.txt rw - ext4 /dev/root rw\n";
+        let base = topology(&[ROOT, own].concat(), root)
+            .unwrap()
+            .into_watched()
+            .unwrap();
+        assert_eq!(
+            topology(&[ROOT, own, sibling].concat(), root)
+                .unwrap()
+                .into_watched(),
+            Some(base)
+        );
+        assert!(
+            topology(&[ROOT, own, file_mount].concat(), root)
+                .unwrap()
+                .into_watched()
+                .is_none()
+        );
+        assert!(relevant(&[ROOT, own, file_mount].concat(), root).is_some());
     }
 
     #[test]

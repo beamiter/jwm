@@ -414,3 +414,6 @@ pub use intact_move_hold::{
     IntactMoveHold, open_intact_regular_move_hold, open_intact_symlink_move_hold,
     open_intact_tree_move_hold,
 };
+
+#[cfg(all(target_os = "linux", feature = "watched-name-search"))]
+pub mod watched_name_catalogue;
