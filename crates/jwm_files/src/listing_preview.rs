@@ -1,14 +1,41 @@
 //! A sorted first page can paint while a scan is pending. Keep it separate
 //! from the selection model that file operations use and restore that model
 //! synchronously when navigation supersedes the preview or the scan finishes.
-use crate::row_model::FileRowModel;
 #[cfg(test)]
 use crate::selection::PrimarySelectionExt;
+use crate::{row_model::FileRowModel, tabs::TabId};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::glib;
-use jwm_file_core::FileEntry;
-use std::{cell::Cell, sync::Arc};
+use jwm_file_core::{FileEntry, ScanId};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub(crate) type PreviewScope = (ScanId, TabId);
+
+pub(crate) struct PendingHome {
+    scope: PreviewScope,
+    item: FileEntry,
+    queued: Instant,
+}
+
+impl PendingHome {
+    pub(crate) fn matches(&self, scope: PreviewScope, first: Option<&FileEntry>) -> bool {
+        self.scope == scope
+            && self.queued.elapsed() <= Duration::from_secs(2)
+            && first.is_some_and(|first| {
+                self.item.location == first.location
+                    && self.item.name == first.name
+                    && self.item.kind == first.kind
+                    && self.item.identity.is_some()
+                    && self.item.identity == first.identity
+            })
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct ScrollOffsets {
@@ -22,6 +49,8 @@ pub(crate) struct ListingPreview {
     committed: glib::WeakRef<gtk::MultiSelection>,
     active: Cell<bool>,
     committed_offsets: Cell<ScrollOffsets>,
+    first: RefCell<Option<(PreviewScope, FileEntry)>>,
+    pending_home: RefCell<Option<PendingHome>>,
 }
 
 impl ListingPreview {
@@ -36,10 +65,16 @@ impl ListingPreview {
             committed: committed.downgrade(),
             active: Cell::new(false),
             committed_offsets: Cell::new(ScrollOffsets::default()),
+            first: RefCell::default(),
+            pending_home: RefCell::default(),
         }
     }
 
-    pub(crate) fn show(&self, entries: Vec<FileEntry>) {
+    pub(crate) fn show(&self, entries: Vec<FileEntry>, scope: Option<PreviewScope>) {
+        self.cancel_home();
+        *self.first.borrow_mut() = scope
+            .zip(entries.first().cloned())
+            .filter(|(_, first)| first.identity.is_some());
         let rows = FileRowModel::new();
         rows.replace(Arc::new(entries));
         if !self.active.replace(true) {
@@ -97,11 +132,111 @@ impl ListingPreview {
     }
 
     pub(crate) fn restore(&self) {
+        self.cancel_home();
+        self.first.borrow_mut().take();
         if self.active.replace(false)
             && let Some(committed) = self.committed.upgrade()
         {
             self.set_model(&committed);
         }
+    }
+
+    pub(crate) fn list_is_focused(&self, window: &gtk::ApplicationWindow) -> bool {
+        window.is_active()
+            && self.list.upgrade().is_some_and(|list| {
+                list.is_mapped()
+                    && gtk::prelude::GtkWindowExt::focus(window).is_some_and(|focus| {
+                        let view = list.upcast_ref::<gtk::Widget>();
+                        &focus == view || focus.is_ancestor(view)
+                    })
+            })
+    }
+
+    fn cancel_home(&self) {
+        self.pending_home.borrow_mut().take();
+    }
+
+    pub(crate) fn take_home(&self, window: &gtk::ApplicationWindow) -> Option<PendingHome> {
+        self.pending_home
+            .borrow_mut()
+            .take()
+            .filter(|_| self.list_is_focused(window))
+    }
+
+    pub(crate) fn install_home_key(self: &Rc<Self>, window: &gtk::ApplicationWindow) {
+        let controller = gtk::EventControllerKey::new();
+        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak_window = window.downgrade();
+        let weak_preview = Rc::downgrade(self);
+        controller.connect_key_pressed(move |_, key, _, modifiers| {
+            let Some(p) = weak_preview.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if key == gtk::gdk::Key::Home
+                && !modifiers.intersects(
+                    gtk::gdk::ModifierType::SHIFT_MASK
+                        | gtk::gdk::ModifierType::CONTROL_MASK
+                        | gtk::gdk::ModifierType::ALT_MASK
+                        | gtk::gdk::ModifierType::SUPER_MASK
+                        | gtk::gdk::ModifierType::META_MASK
+                        | gtk::gdk::ModifierType::HYPER_MASK,
+                )
+                && weak_window.upgrade().is_some_and(|w| p.list_is_focused(&w))
+                && p.list
+                    .upgrade()
+                    .and_then(|list| list.model())
+                    .is_some_and(|model| model.is::<gtk::NoSelection>())
+                && let Some((scope, item)) = p.first.borrow().as_ref()
+            {
+                // Retain one selection-only intent. Do not replay an event,
+                // open a file, or act on the provisional model.
+                *p.pending_home.borrow_mut() = Some(PendingHome {
+                    scope: *scope,
+                    item: item.clone(),
+                    queued: Instant::now(),
+                });
+                return glib::Propagation::Stop;
+            }
+            p.cancel_home();
+            glib::Propagation::Proceed
+        });
+        window.add_controller(controller);
+
+        let pointing = gtk::EventControllerLegacy::new();
+        pointing.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak_preview = Rc::downgrade(self);
+        pointing.connect_event(move |_, event| {
+            if matches!(
+                event.event_type(),
+                gtk::gdk::EventType::ButtonPress
+                    | gtk::gdk::EventType::TouchBegin
+                    | gtk::gdk::EventType::Scroll
+            ) && let Some(p) = weak_preview.upgrade()
+            {
+                p.cancel_home();
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(pointing);
+
+        if let Some(list) = self.list.upgrade() {
+            let focus = gtk::EventControllerFocus::new();
+            let weak_preview = Rc::downgrade(self);
+            focus.connect_leave(move |_| {
+                if let Some(p) = weak_preview.upgrade() {
+                    p.cancel_home();
+                }
+            });
+            list.add_controller(focus);
+        }
+        let weak_preview = Rc::downgrade(self);
+        window.connect_is_active_notify(move |window| {
+            if !window.is_active()
+                && let Some(p) = weak_preview.upgrade()
+            {
+                p.cancel_home();
+            }
+        });
     }
 
     fn set_model(&self, model: &impl IsA<gtk::SelectionModel>) {
@@ -160,6 +295,54 @@ mod tests {
     }
 
     #[test]
+    fn home_matches_only_same_scan_tab_and_first_file_observation() {
+        use crate::tabs::Tabs;
+        use jwm_file_core::{FileIdentity, ListOptions, LocalProvider, ScanWorker};
+        use std::path::PathBuf;
+
+        // Generate real opaque scope identifiers, without exposing their constructors.
+        let path = PathBuf::from("/.jwm-files-test-unavailable-home-target");
+        let mut tabs = Tabs::new(path.clone());
+        let tab = tabs.active_id();
+        assert!(tabs.new_next_at(path.clone()));
+        let other_tab = tabs.active_id();
+        let worker = ScanWorker::start(LocalProvider).unwrap();
+        let scan = worker.submit(Location::Local(path.clone()), ListOptions::default());
+        let other_scan = worker.submit(Location::Local(path), ListOptions::default());
+
+        let mut first = entry("first.txt");
+        first.identity = Some(FileIdentity {
+            device: 1,
+            inode: 2,
+        });
+        let mut home = PendingHome {
+            scope: (scan, tab),
+            item: first.clone(),
+            queued: Instant::now(),
+        };
+        assert!(home.matches((scan, tab), Some(&first)));
+        assert!(!home.matches((other_scan, tab), Some(&first)));
+        assert!(!home.matches((scan, other_tab), Some(&first)));
+        assert!(!home.matches((scan, tab), None));
+
+        let mut replacement = first.clone();
+        replacement.identity = Some(FileIdentity {
+            device: 1,
+            inode: 3,
+        });
+        assert!(!home.matches((scan, tab), Some(&replacement)));
+        replacement = first.clone();
+        replacement.name = "alias.txt".into();
+        assert!(!home.matches((scan, tab), Some(&replacement)));
+        replacement = first.clone();
+        replacement.identity = None;
+        assert!(!home.matches((scan, tab), Some(&replacement)));
+
+        home.queued -= Duration::from_secs(3);
+        assert!(!home.matches((scan, tab), Some(&first)));
+    }
+
+    #[test]
     #[ignore = "requires a private GTK display"]
     fn preview_preserves_committed_models_and_selection() {
         gtk::init().unwrap();
@@ -172,7 +355,7 @@ mod tests {
         let grid = gtk::GridView::builder().model(&committed).build();
         let preview = std::rc::Rc::new(ListingPreview::new(&list, &grid, &committed));
 
-        preview.show(vec![entry("next-a")]);
+        preview.show(vec![entry("next-a")], None);
         let prefix = list
             .model()
             .unwrap()
@@ -202,13 +385,13 @@ mod tests {
                 }
             }
         });
-        preview.show(vec![entry("superseded")]);
+        preview.show(vec![entry("superseded")], None);
         assert_eq!(list.model().as_ref(), Some(committed.upcast_ref()));
         assert_eq!(grid.model(), list.model());
         list.disconnect(handler);
 
         // On success, install the complete snapshot before reattaching it.
-        preview.show(vec![entry("final-a")]);
+        preview.show(vec![entry("final-a")], None);
         rows.replace(Arc::new(vec![entry("final-a"), entry("final-b")]));
         preview.restore();
         assert_eq!(list.model().unwrap().n_items(), 2);
