@@ -192,13 +192,19 @@ def main(binary, root):
                 pid=fixture.run("gdbus","call","--session","--dest","org.freedesktop.DBus",
                                 "--object-path","/org/freedesktop/DBus","--method",
                                 "org.freedesktop.DBus.GetConnectionUnixProcessID",dest)
-                assert re.findall(r"\d+",pid)==[str(app.pid)], pid
+                owner=re.fullmatch(r"\(uint32 ([1-9][0-9]*),\)", pid)
+                assert owner is not None and int(owner[1]) == app.pid, (pid, app.pid)
                 prefixes=["/org/jwm/Files/window","/org/gtk/Application/window"]
-                candidates=[]
+                # There is exactly one main window in this fresh application.
+                # Add the initial ID candidate if introspection lists nodes
+                # by their relative names instead of absolute object paths.
+                candidates=[prefix+"/1" for prefix in prefixes]
                 for prefix in prefixes:
-                    lab=fixture.run("gdbus","introspect","--session","--dest",dest,
-                                    "--object-path",prefix,"--recurse")
-                    candidates.extend(re.findall(re.escape(prefix)+r"/\d+",lab))
+                    inspection=subprocess.run(["gdbus","introspect","--session","--dest",dest,
+                                    "--object-path",prefix,"--recurse"],
+                                    capture_output=True,text=True,timeout=5)
+                    if inspection.returncode==0:
+                        candidates.extend(re.findall(re.escape(prefix)+r"/\d+",inspection.stdout))
                 valid=[]
                 for candidate in dict.fromkeys(candidates):
                     call=["gdbus","call","--session","--dest",dest,"--object-path",candidate]
