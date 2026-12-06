@@ -50,6 +50,9 @@ def main():
     chosen.write_bytes(payload)
     decoy = corpus / "交接 % proof copy.txt"
     decoy.write_bytes(b"do not select this file\n")
+    second = corpus / "资料 β % final.txt"
+    second_payload = "second selected portal payload β\\n".encode()
+    second.write_bytes(second_payload)
     saved = corpus / "另存为 % proof.txt"
     cancelled = corpus / "取消另存为.txt"
     connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -126,13 +129,63 @@ def main():
         assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
         run("xdotool", "mousemove", str(cx), str(cy), "click", "1")
 
-    def one(case, method, expected=None, name=None, dismiss=None):
+    def click_exact_files(title, window, gtk_pid, files, bounds):
+        def hit(name):
+            def find():
+                root = pyatspi.Registry.getDesktop(0)
+                frontier = [(node, False) for node in root if node.get_process_id() == gtk_pid]
+                matches = []
+                for _ in range(2500):
+                    if not frontier:
+                        break
+                    node, in_dialog = frontier.pop()
+                    if node is None:
+                        continue
+                    in_dialog = in_dialog or node.name == title
+                    if in_dialog and node.name == name and node.getRole() in (
+                            pyatspi.ROLE_TABLE_CELL, pyatspi.ROLE_LIST_ITEM):
+                        state = node.getState()
+                        if state.contains(pyatspi.STATE_SHOWING):
+                            x, y, w, h = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                            if w > 0 and h > 0:
+                                matches.append((node, (x + w // 2, y + h // 2)))
+                    frontier.extend((child, in_dialog) for child in node)
+                assert not frontier, "multi-select accessibility tree exceeds fixture bound"
+                assert len(matches) <= 1, f"duplicate visible exact file cells: {name}"
+                return matches[0] if matches else None
+            return wait(find, "visible exact file cell " + name)
+
+        x, y, width, height = bounds
+        for index, path in enumerate(files):
+            _, (cx, cy) = hit(path.name)
+            assert x <= cx < x + width and y <= cy < y + height
+            assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
+            if index:
+                run("xdotool", "keydown", "Control_L")
+            try:
+                run("xdotool", "mousemove", str(cx), str(cy), "click", "1")
+            finally:
+                if index:
+                    run("xdotool", "keyup", "Control_L")
+        def selected(path):
+            node, _ = hit(path.name)
+            return True if any(item is not None and item.getState().contains(pyatspi.STATE_SELECTED)
+                               for item in (node, node.parent)) else None
+        for path in files:
+            wait(lambda: selected(path), "exact selected file " + path.name)
+        print("XTEST exact multi-selection " + json.dumps([p.name for p in files], ensure_ascii=False), flush=True)
+
+    def one(case, method, expected=None, name=None, dismiss=None, multiple=False):
         print("request", case, flush=True)
         title = "JWM test chooser " + case
         options = {
             "handle_token": GLib.Variant("s", "proof_" + case.replace("-", "_")),
             "current_folder": GLib.Variant("ay", os.fsencode(corpus) + b"\0"),
         }
+        if multiple:
+            assert method == "OpenFile" and isinstance(expected, tuple) and len(expected) == 2
+            options["multiple"] = GLib.Variant("b", True)
+            options["accept_label"] = GLib.Variant("s", "JWM test open both")
         if method == "SaveFile":
             options["accept_label"] = GLib.Variant("s", "JWM test save")
         if name is not None:
@@ -145,11 +198,16 @@ def main():
         # has no WM. GTK can initially place its decorated frame off screen.
         run("xdotool", "windowsize", window, "960", "680")
         run("xdotool", "windowmove", window, "56", "64")
-        assert wait(lambda: fully_visible(window), case + " unclipped window")
+        bounds = wait(lambda: fully_visible(window), case + " unclipped window")
         run("xdotool", "windowfocus", "--sync", window)
         run("import", "-window", window, str(out / (case + ".png")), stdout=subprocess.DEVNULL)
+        if multiple:
+            click_exact_files(title, window, gtk_pid, expected, bounds)
+            run("import", "-window", window, str(out / (case + "-selected.png")), stdout=subprocess.DEVNULL)
         if dismiss == "button":
             click_button(title, "Cancel", window, gtk_pid)
+        elif multiple:
+            click_button(title, "JWM test open both", window, gtk_pid)
         elif dismiss == "escape":
             xkey(window, "Escape")
         elif method == "OpenFile":
@@ -166,13 +224,26 @@ def main():
         assert actual == (code, result)
         uris = result.get("uris", [])
         receipt = {"case": case, "method": method, "status": code, "uris": uris, "gtk_pid": gtk_pid,
-                   "window": window, "broker_pid": broker_pid}
+                   "window": window, "broker_pid": broker_pid, "multiple": multiple}
         if dismiss is not None:
             receipt["dismissal"] = dismiss
             # The Cancel button denotes cancellation. GTK may deliver Esc as
             # either a cancellation or a window close; neither can grant a URI.
             expected_codes = (1,) if dismiss == "button" else (1, 2)
             assert code in expected_codes and not uris, receipt
+        elif multiple:
+            assert code == 0 and len(uris) == len(expected), receipt
+            mapped = {}
+            for raw in uris:
+                uri = urlsplit(raw)
+                assert uri.scheme == "file" and uri.netloc in ("", "localhost") and not uri.query and not uri.fragment
+                path = Path(unquote(uri.path, errors="strict"))
+                assert path.parent == corpus and path in expected and path not in mapped, receipt
+                data = path.read_bytes()
+                assert data == (payload if path == chosen else second_payload)
+                mapped[path] = hashlib.sha256(data).hexdigest()
+            assert set(mapped) == set(expected)
+            receipt["selected_sha256"] = {p.name: digest for p, digest in mapped.items()}
         else:
             assert code == 0 and len(uris) == 1, receipt
             uri = urlsplit(uris[0])
@@ -196,6 +267,8 @@ def main():
         one("open", "OpenFile", chosen)
         one("open-cancel", "OpenFile", dismiss="button")
         one("open-dismiss", "OpenFile", dismiss="escape")
+        one("open-multiple", "OpenFile", (chosen, second), multiple=True)
+        one("open-multiple-cancel", "OpenFile", (chosen, second), dismiss="button", multiple=True)
         one("save", "SaveFile", saved, saved.name)
         one("save-cancel", "SaveFile", name=cancelled.name, dismiss="button")
         assert not cancelled.exists() and decoy.read_bytes() == b"do not select this file\n"
