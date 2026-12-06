@@ -340,16 +340,36 @@ pub fn capture_selection(
     }
     let anchor = MediaAnchor::capture(capture.timeline, capture.selection, capture.tracks)
         .ok_or(MediaWorkspaceError::InvalidSelection)?;
+    capture_checked_anchor(
+        store,
+        space,
+        displayed,
+        anchor,
+        capture.request_id,
+        capture.comment,
+        cancel,
+    )
+}
+
+fn capture_checked_anchor(
+    store: &mut Store,
+    space: SpaceId,
+    displayed: &OpenMedia,
+    anchor: MediaAnchor,
+    request_id: &str,
+    comment: &str,
+    cancel: &Cancellation,
+) -> Result<MediaExcerpt> {
     displayed
         .bound
         .verify_membership(store, space, &displayed.document_id)?;
     let pinned = displayed.bound.pin(cancel)?;
     displayed.verify_pinned(store, &pinned, cancel)?;
     let excerpt = MediaExcerpt {
-        id: capture.request_id.to_owned(),
+        id: request_id.to_owned(),
         version: displayed.version,
         anchor,
-        comment: capture.comment.to_owned(),
+        comment: comment.to_owned(),
     };
     store.capture_media(space, &excerpt)?;
     Ok(excerpt)
@@ -374,17 +394,13 @@ pub fn capture_playback_range(
     if !capture.anchor.is_valid() || capture.anchor.selection().end_ns().is_none() {
         return Err(MediaWorkspaceError::InvalidSelection);
     }
-    capture_selection(
+    capture_checked_anchor(
         store,
         space,
         displayed,
-        MediaCapture {
-            request_id: capture.request_id,
-            timeline: capture.anchor.timeline(),
-            selection: capture.anchor.selection(),
-            tracks: capture.anchor.tracks(),
-            comment: capture.comment,
-        },
+        capture.anchor,
+        capture.request_id,
+        capture.comment,
         cancel,
     )
 }
