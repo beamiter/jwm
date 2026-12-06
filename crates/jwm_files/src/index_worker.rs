@@ -971,6 +971,134 @@ mod tests {
 
     #[cfg(feature = "files-hint-validation")]
     #[test]
+    #[ignore = "run in a separate process with JWM_FILES_HINT_VALIDATION=1"]
+    fn watched_workspace_keeps_content_churn_and_rejects_replaced_name() {
+        use jwm_file_core::DirectoryHandle;
+
+        assert!(std::env::var_os("JWM_FILES_HINT_VALIDATION").is_some_and(|value| value == "1"));
+        let _isolate = CACHE_TEST.lock().unwrap();
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "jwm-watched-content-churn-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        )));
+        let scope = fixture.0.join("project");
+        let outside = fixture.0.join("outside");
+        fs::create_dir_all(&scope).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let original = "机房交接.txt";
+        let new_name = "移交归档.txt";
+        let old_path = scope.join(original);
+        fs::write(&old_path, b"content 0").unwrap();
+        let id = DirectoryHandle::open(&scope).unwrap().identity();
+        let (a, ready) = IndexWorker::start(scope.clone(), id).unwrap();
+        receive(ready).unwrap();
+        let (b, ready) = IndexWorker::start(scope.clone(), id).unwrap();
+        receive(ready).unwrap();
+        let first = receive(a.query("机房交接".into(), None, SearchOrder::Path).unwrap()).unwrap();
+        let raw = first.paths[0].clone();
+        let saved = first.items[0];
+        let initial = first.scope.unwrap();
+        assert!(matches!(initial, IndexScope::Hint(_)));
+        assert_eq!(raw, original.as_bytes());
+        // Same-name content edits intentionally don't change filename indexing.
+        // The sibling is outside the selected root, even though it shares a parent.
+        for number in 1..=24 {
+            let payload = format!("confirmed rewritten content {number}");
+            fs::write(&old_path, payload.as_bytes()).unwrap();
+            let unrelated = outside.join(format!("sibling-{number:02}"));
+            fs::write(&unrelated, b"outside").unwrap();
+            fs::remove_file(unrelated).unwrap();
+            let repeated = receive(b.query("机房交接".into(), None, SearchOrder::Path).unwrap()).unwrap();
+            assert_eq!(repeated.scope, Some(initial));
+            assert_eq!(repeated.paths, [raw.clone()]);
+            assert_eq!(repeated.items, [saved]);
+            assert_eq!(receive(
+                b.reveal_checked(raw.clone(), initial, saved).unwrap()
+            ).unwrap(), Some(saved));
+            assert_eq!(fs::read(&old_path).unwrap(), payload.as_bytes());
+        }
+
+        // Keep the original inode alive via rename, then create a distinct
+        // file at the former name. No pre-change action may rebind to it.
+        fs::rename(&old_path, scope.join(new_name)).unwrap();
+        fs::write(&old_path, b"new file at old path").unwrap();
+        assert!(matches!(
+            receive(a.reveal_checked(raw.clone(), initial, saved).unwrap()),
+            Err(IndexError::StaleScope),
+        ));
+        let renamed = receive(b.query("移交归档".into(), None, SearchOrder::Path).unwrap()).unwrap();
+        assert!(matches!(renamed.scope, Some(IndexScope::Staged(_))));
+        assert_eq!(renamed.paths, [new_name.as_bytes()]);
+        assert_eq!(renamed.items[0].identity, saved.identity);
+        assert_eq!(fs::read(scope.join(new_name)).unwrap(), b"confirmed rewritten content 24");
+        let replacement = receive(a.query("机房交接".into(), None, SearchOrder::Path).unwrap()).unwrap();
+        assert_eq!(replacement.scope, renamed.scope);
+        assert_ne!(replacement.items[0].identity, saved.identity);
+        assert_eq!(fs::read(&old_path).unwrap(), b"new file at old path");
+        assert!(a.is_stale(initial));
+        println!("watched churn: 24 same-inode rewrites plus sibling changes, exact staged handoff after rename/replacement");
+    }
+
+    #[cfg(feature = "files-hint-validation")]
+    #[test]
+    #[ignore = "run in a separate process with JWM_FILES_HINT_VALIDATION=1"]
+    fn real_root_worker_admission_falls_back_and_reuses_a_released_slot() {
+        use jwm_file_core::DirectoryHandle;
+
+        assert!(std::env::var_os("JWM_FILES_HINT_VALIDATION").is_some_and(|value| value == "1"));
+        let _isolate = CACHE_TEST.lock().unwrap();
+        assert_eq!(hint_budget::LIVE_CATALOGUES.active_for_test(), 0);
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "jwm-watched-root-limit-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        )));
+        fs::create_dir(&fixture.0).unwrap();
+        let attach = |number| {
+            let scope = fixture.0.join(format!("root-{number}"));
+            fs::create_dir(&scope).unwrap();
+            fs::write(scope.join("same-marker.txt"), format!("content from root {number}")).unwrap();
+            let id = DirectoryHandle::open(&scope).unwrap().identity();
+            let (worker, ready) = IndexWorker::start(scope, id).unwrap();
+            receive(ready).unwrap();
+            let page = receive(worker.query("same-marker".into(), None, SearchOrder::Path).unwrap()).unwrap();
+            assert_eq!(page.paths, [b"same-marker.txt".as_slice()]);
+            (worker, page)
+        };
+        let (one, first) = attach(1);
+        let (two, second) = attach(2);
+        let (three, third) = attach(3);
+        assert!(matches!(first.scope, Some(IndexScope::Hint(_))));
+        assert!(matches!(second.scope, Some(IndexScope::Hint(_))));
+        assert!(matches!(third.scope, Some(IndexScope::Staged(_))));
+        assert_ne!(first.scope, second.scope);
+        assert_eq!(hint_budget::LIVE_CATALOGUES.active_for_test(), 2);
+        drop(one); // no longer the retained root; waits for actual worker release
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hint_budget::LIVE_CATALOGUES.active_for_test() == 2 {
+            assert!(Instant::now() < deadline, "retired watcher didn't release its permit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(hint_budget::LIVE_CATALOGUES.active_for_test(), 1);
+        let (four, fourth) = attach(4);
+        assert!(matches!(fourth.scope, Some(IndexScope::Hint(_))));
+        assert_ne!(fourth.scope, first.scope);
+        assert!(matches!(
+            receive(four.reveal_checked(first.paths[0].clone(), first.scope.unwrap(), first.items[0]).unwrap()),
+            Err(IndexError::StaleScope),
+        ));
+        assert!(matches!(
+            receive(two.query("same-marker".into(), None, SearchOrder::Path).unwrap()).unwrap().scope,
+            Some(IndexScope::Hint(_)),
+        ));
+        assert!(matches!(
+            receive(three.query("same-marker".into(), None, SearchOrder::Path).unwrap()).unwrap().scope,
+            Some(IndexScope::Staged(_)),
+        ));
+        println!("real root workers: two admitted, third staged, released permit reused by a new root only");
+    }
+
+    #[cfg(feature = "files-hint-validation")]
+    #[test]
     fn scoped_mount_decline_disables_old_catalogue_permanently() {
         use jwm_file_core::{DirectoryHandle, HintParityError, HintParityProbe};
         use std::sync::atomic::{AtomicBool, Ordering};

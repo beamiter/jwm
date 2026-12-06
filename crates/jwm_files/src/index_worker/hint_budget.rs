@@ -18,6 +18,11 @@ impl Budget {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn active_for_test(&self) -> usize {
+        self.live.load(Ordering::Acquire)
+    }
+
     pub(super) fn try_acquire(&self) -> Option<Permit<'_>> {
         self.live
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
