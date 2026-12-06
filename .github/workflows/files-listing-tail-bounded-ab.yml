@@ -1,0 +1,78 @@
+name: Files native paint A/B for ordered metadata hydration
+on:
+  push:
+    branches: [ci/files-listing-tail-bounded-ab]
+permissions:
+  contents: read
+jobs:
+  native-pairs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth sway dbus-x11 fonts-noto-cjk
+      - name: Build exact release test clients
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/listing-tail-bounded-ab"
+          mkdir -p "$out"
+          cargo test --locked --manifest-path crates/jwm_file_core/Cargo.toml --lib local::progressive::tests
+          file=crates/jwm_file_core/src/local/progressive.rs
+          manifest=crates/jwm_files/Cargo.toml
+          dir="$RUNNER_TEMP/listing-native-cargo"
+          cp "$file" "$out/candidate.rs"
+          git show "HEAD^:$file" > "$out/baseline.rs"
+          git rev-parse HEAD 'HEAD^' 'HEAD^{tree}' > "$out/checkout.txt"
+          rustc -Vv > "$out/rustc.txt"
+          nproc > "$out/cpus.txt"
+          getconf CLK_TCK > "$out/clock-ticks-per-second.txt"
+          trap 'cp "$out/candidate.rs" "$file"' EXIT
+          build_client() {
+            cargo test --locked --release --manifest-path "$manifest" --target-dir "$dir" \
+              --bin jwm-files --no-run --message-format=json |
+            python3 -c '
+          import json, sys
+          names=[]
+          for line in sys.stdin:
+              row=json.loads(line)
+              if row.get("reason")=="compiler-message" and row["message"].get("rendered"):
+                  sys.stderr.write(row["message"]["rendered"])
+              if row.get("reason")=="compiler-artifact" and row["target"]["name"]=="jwm-files" and row["profile"]["test"] and row.get("executable"):
+                  names.append(row["executable"])
+          assert len(names)==1,names
+          print(names[0])'
+          }
+          candidate=$(build_client)
+          cp "$candidate" "$out/candidate.bin"
+          cp "$out/baseline.rs" "$file"
+          baseline=$(build_client)
+          cp "$baseline" "$out/baseline.bin"
+          ! cmp -s "$out/baseline.bin" "$out/candidate.bin"
+          cp "$out/candidate.rs" "$file"
+          test -z "$(git status --porcelain)"
+          (cd "$out" && sha256sum candidate.rs baseline.rs candidate.bin baseline.bin > digests.sha256)
+      - name: Compare native 100,000-row first and committed paint
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/listing-tail-bounded-ab"
+          args=(--baseline "$out/baseline.bin" --baseline-revision "$(git rev-parse HEAD^)"
+                --candidate "$out/candidate.bin" --candidate-revision "$(git rev-parse HEAD)"
+                --entries 100000 --samples 30 --trace)
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            python3 benchmarks/jwm-files-gtk-ab "${args[@]}" --backend x11 --output "$out/x11"
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            bash benchmarks/run-files-bench-wayland.sh \
+            python3 benchmarks/jwm-files-gtk-ab "${args[@]}" --backend wayland --output "$out/wayland"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-listing-native-path-ab
+          path: |
+            ${{ runner.temp }}/listing-tail-bounded-ab
+            !${{ runner.temp }}/listing-tail-bounded-ab/*.bin
+          retention-days: 7

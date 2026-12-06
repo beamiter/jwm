@@ -706,6 +706,12 @@ fn fresh_window_child() {
     std::io::Write::flush(&mut std::io::stdout()).unwrap();
     let peak = process_peak_rss_kib().expect("Linux process peak RSS");
     println!("{FRESH_RSS_MARKER}{peak}");
+    // Test-only resource receipt, after the measured committed frame.
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let proc_fields = stat.rsplit_once(") ").unwrap().1.split_whitespace().collect::<Vec<_>>();
+    let user_ticks: u64 = proc_fields[11].parse().unwrap();
+    let system_ticks: u64 = proc_fields[12].parse().unwrap();
+    println!("JWM_FILES_FRESH_CPU_TICKS={user_ticks},{system_ticks}");
     if let Some((clock, handler, observed)) = first_paint {
         clock.disconnect(handler);
         let (first_rows, provisional) = observed
