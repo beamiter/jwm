@@ -172,7 +172,10 @@ def main(binary, root):
 
             main=wait(lambda: surface(app.pid), "main Files Wayland window maps")
             focus(app.pid,main["id"])
-            send(app.pid,main["id"],["-M","ctrl","-M","shift","-k","f","-m","shift","-m","ctrl"])
+            # wtype builds a one-level virtual keymap for the requested
+            # keysym. The lowercase-key trial delivered the chord on the
+            # Wayland socket but did not activate GTK's accelerator.
+            send(app.pid,main["id"],["-M","ctrl","-M","shift","-k","F","-m","shift","-m","ctrl"])
             panel=wait(lambda: surface(app.pid,SEARCH), "native search panel maps")
             focus(app.pid,panel["id"],SEARCH)
             fixture.run("wtype", QUERY)
