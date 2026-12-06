@@ -6381,7 +6381,10 @@ mod wayland_acceptance {
                 window.is_mapped() && window.title().as_deref() == Some("JWM Files · Preview")
             })
         };
-        until(|| current_preview().is_some(), "new tab can open its own preview");
+        until(
+            || current_preview().is_some(),
+            "new tab can open its own preview",
+        );
         let current = current_preview().unwrap();
         assert_ne!(current, popup);
         until(
