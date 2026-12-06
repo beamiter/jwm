@@ -103,17 +103,17 @@ def run(args, root, log):
         folder.mkdir(mode=0o700)
         env[var] = str(folder)
     env["XDG_CONFIG_DIRS"] = str(root / "empty")
-    env["XDG_DATA_DIRS"] = str(root / "empty")
+    env["XDG_DATA_DIRS"] = "/usr/share" if args.portal_probe else str(root / "empty")
     (root / "empty").mkdir()
     required = ["Xvfb", "xdotool", "dbus-daemon"]
-    if not args.drag_test:
+    if not (args.drag_test or args.portal_probe):
         required.extend(["xdg-terminal-exec", "foot"])
     for tool in required:
         assert shutil.which(tool, path=env["PATH"]), tool
     chosen = root / os.fsdecode(b"held-%20-\x80")
     chosen.mkdir()
     expected = identity(chosen)
-    if not args.drag_test:
+    if not (args.drag_test or args.portal_probe):
         prepare_terminal_fixture(root, chosen, env, shutil.which("foot", path=env["PATH"]))
     owned = []
 
@@ -152,7 +152,7 @@ def run(args, root, log):
             os.close(read)
             if write is not None:
                 os.close(write)
-        width, height = (1920, 1000) if args.drag_test else (1280, 800)
+        width, height = (1920, 1000) if args.drag_test or args.portal_probe else (1280, 800)
         read, write = os.pipe()
         try:
             spawn(["Xvfb", "-displayfd", write, "-screen", "0", f"{width}x{height}x24",
@@ -175,7 +175,7 @@ def run(args, root, log):
         text = replace_setting(text, "desktop_shell", "enabled", "false", required=False)
         cfg.write_text(text)
         command(args.jwm, "--backend", "wayland-winit", "--check-config")
-        spawn([args.jwm, "--backend", "wayland-winit"])
+        compositor = spawn([args.jwm, "--backend", "wayland-winit"])
         outer = bounded(lambda: command("xdotool", "search", "--name", "JWM ").strip(),
                         "outer JWM output").splitlines()[0]
         command("xdotool", "windowsize", outer, width, height)
@@ -187,6 +187,62 @@ def run(args, root, log):
         native = dict(env, WAYLAND_DISPLAY=socket, GDK_BACKEND="wayland",
                       GSK_RENDERER="cairo", GTK_A11Y="none")
         del native["DISPLAY"]
+        if args.portal_probe:
+            import importlib.util
+            from contextlib import contextmanager
+            native.pop("GTK_A11Y", None)
+            descriptors = root / "portal-descriptors"
+            descriptors.mkdir(mode=0o700)
+            native.update(XDG_DESKTOP_PORTAL_DIR=str(descriptors), XDG_CURRENT_DESKTOP="JWM",
+                          XDG_DATA_DIRS="/usr/share", NO_AT_BRIDGE="0")
+            config = Path(__file__).resolve().parents[1] / "portal/dist"
+            for source in (Path("/usr/share/xdg-desktop-portal/portals/gtk.portal"),
+                           config / "jwm.portal", config / "jwm-portals.conf"):
+                shutil.copyfile(source, descriptors / source.name)
+            desktop_config = Path(native["XDG_CONFIG_HOME"]) / "xdg-desktop-portal"
+            desktop_config.mkdir()
+            shutil.copyfile(config / "jwm-portals.conf", desktop_config / "jwm-portals.conf")
+            native.pop("WAYLAND_DISPLAY")
+
+            class Seat:
+                wayland = runtime / socket
+                owner = compositor
+
+                def message(self, *argv):
+                    assert argv == ("-t", "get_tree"), argv
+                    return {"nodes": [
+                        dict(row, app_id=row["class"], focused=row["is_focused"])
+                        for row in jwm_query("get_windows") if row.get("pid")
+                    ]}
+
+                def screenshot(self, output):
+                    command("import", "-window", outer, output)
+
+                # Inject into the outer window, not directly into Chrome or its client surface.
+                def key_after_browser_focus(self, key):
+                    assert command("xdotool", "getwindowfocus").strip() == outer
+                    command("xdotool", "key", "--clearmodifiers", key)
+
+            @contextmanager
+            def seat_context(_root, backend):
+                assert _root == root and backend == "wayland"
+                from unittest.mock import patch
+                with patch.dict(os.environ, dict(native, WAYLAND_DISPLAY=socket), clear=True):
+                    yield Seat()
+
+            spec = importlib.util.spec_from_file_location("nested_chrome_probe", args.portal_probe)
+            driver = importlib.util.module_from_spec(spec)
+            sys.path.insert(0, str(args.portal_probe.parent))
+            outer_env = dict(os.environ)
+            try:
+                os.environ.clear()
+                os.environ.update(native)
+                spec.loader.exec_module(driver)
+                driver.main(root, args.evidence, args.broker, args.chrome, seat_context=seat_context)
+            finally:
+                os.environ.clear()
+                os.environ.update(outer_env)
+            return
         if args.drag_test:
             native.update(
                 JWM_FILE_DND_FIXTURE=str(root),
@@ -332,10 +388,16 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--files", type=lambda p: Path(p).resolve())
     group.add_argument("--drag-test", type=lambda p: Path(p).resolve())
+    group.add_argument("--portal-probe", type=lambda p: Path(p).resolve(strict=True))
+    for option in ("broker", "chrome", "evidence"):
+        parser.add_argument("--" + option, type=lambda p: Path(p).resolve())
     args = parser.parse_args()
+    if args.portal_probe:
+        assert args.broker.is_file() and args.chrome.is_file() and args.evidence.is_dir()
     with tempfile.TemporaryDirectory(prefix="jwm-files-wayland-") as directory:
         root = Path(directory)
-        with (root / "session.log").open("w") as log:
+        log_path = args.evidence / "jwm-session.log" if args.portal_probe else root / "session.log"
+        with log_path.open("w") as log:
             run(args, root, log)
 
 
