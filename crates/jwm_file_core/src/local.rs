@@ -599,7 +599,7 @@ fn entry_from_stat(
         _ => FileKind::Other,
     };
     FileEntry {
-        location: Location::Local(path.join(&name)),
+        location: Location::Local(listing_path(path, &name)),
         name,
         kind,
         identity: Some(FileIdentity {
@@ -612,6 +612,32 @@ fn entry_from_stat(
             None
         },
         modified: timestamp(stat.st_mtime, stat.st_mtime_nsec),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn listing_path(path: &std::path::Path, name: &std::ffi::OsStr) -> std::path::PathBuf {
+    // Reserve the parent, separator and native leaf in one owned buffer.
+    let capacity = path.as_os_str().len().saturating_add(name.len()).saturating_add(1);
+    let mut result = std::path::PathBuf::with_capacity(capacity);
+    result.push(path);
+    result.push(name);
+    result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn preallocated_listing_path_preserves_exact_native_join_bytes() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+    for parent in [b"/".as_slice(), b"/tmp/dir/", b"/tmp/\x80dir", b"relative"] {
+        let parent = Path::new(OsStr::from_bytes(parent));
+        for leaf in [b"name".as_slice(), "资料 %".as_bytes(), b"bad-\xff", b""] {
+            let leaf = OsStr::from_bytes(leaf);
+            assert_eq!(
+                listing_path(parent, leaf).as_os_str().as_bytes(),
+                parent.join(leaf).as_os_str().as_bytes()
+            );
+        }
     }
 }
 
