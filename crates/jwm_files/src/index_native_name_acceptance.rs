@@ -1915,3 +1915,136 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
     window.close();
     browser.close();
 }
+
+#[cfg(feature = "watched-name-search")]
+#[test]
+#[ignore = "requires disposable X11 GTK4 and about 100k synthetic files; separate process per mode"]
+fn native_watched_session_route_survives_reopen_until_an_explicit_refresh() {
+    fn wait_for(seconds: u64, reason: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while !ready() {
+            assert!(Instant::now() < deadline, "session route timed out: {reason}");
+            for _ in 0..16 {
+                if !glib::MainContext::default().iteration(false) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn worker_ids() -> Vec<(String, String)> {
+        fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = fs::read_to_string(path.join("comm")).ok()?;
+                if name.trim_end() != "jwm-file-index" {
+                    return None;
+                }
+                let stat = fs::read_to_string(path.join("stat")).ok()?;
+                let (_, process_fields) = stat.rsplit_once(')')?;
+                let start = process_fields.split_whitespace().nth(19)?;
+                Some((entry.file_name().into_string().ok()?, start.to_owned()))
+            })
+            .collect()
+    }
+
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    let enabled = std::env::var_os("JWM_FILES_WATCHED_SEARCH").is_some_and(|value| value == "1");
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let root = fixture.0.join("session-scope");
+    for directory in 0..100 {
+        let sub = root.join(format!("background-{directory:03}"));
+        fs::create_dir_all(&sub).unwrap();
+        for file in 0..1000 {
+            fs::File::create(sub.join(format!("ordinary-item-{file:03}.txt"))).unwrap();
+        }
+    }
+    let examples = [
+        ("alpha", "机房交接-alpha.txt", "alpha exact preview"),
+        ("beta", "机房交接-beta.txt", "beta independent preview"),
+    ];
+    for (parent, leaf, payload) in examples {
+        fs::create_dir(root.join(parent)).unwrap();
+        fs::write(root.join(parent).join(leaf), payload).unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.WatchedSessionAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(&app, &root, &fixture.0, &[], &copy_ui::CopyBuffer::default());
+    let browser = app.active_window().unwrap();
+    let (_, _, model) = primary(&browser);
+    wait_for(25, "root listing committed", || model.native_name_at(0).is_some());
+    let open = || {
+        action(&browser, "win.search-subdirectories");
+        wait_for(5, "opened search panel", || panel(&app).is_some_and(|p| p.is_mapped()));
+        panel(&app).unwrap()
+    };
+    let close = |window: &gtk::Window| {
+        window.close();
+        wait_for(5, "closed search panel", || panel(&app).is_none());
+    };
+    let search_and_preview = |window: &gtk::Window, phase: &str, target: usize, hint: bool, submit: bool| {
+        let (parent, leaf, payload) = examples[target];
+        let entry: gtk::Entry = named(window, "jwm-files-index-query");
+        let status: gtk::Label = named(window, "jwm-files-index-status");
+        let results: gtk::ListBox = named(window, "jwm-files-index-results");
+        let preview: gtk::Button = named(window, "jwm-files-index-preview");
+        let preview_path: gtk::Label = named(window, "jwm-files-index-preview-path");
+        let preview_text: gtk::TextView = named(window, "jwm-files-index-preview-text");
+        if submit {
+            entry.set_text(leaf);
+            entry.emit_activate();
+        }
+        let expected = format!("{parent}/{leaf}");
+        wait_for(25, phase, || {
+            row_text(&results).as_deref() == Some(expected.as_str())
+                && results.row_at_index(1).is_none()
+                && status.text().starts_with("第 ")
+                && crate::index_search_ui::test_uses_hint_backend(window) == Some(hint)
+        });
+        results.select_row(results.row_at_index(0).as_ref());
+        wait_for(5, "exact row can preview", || preview.is_sensitive());
+        preview.emit_clicked();
+        let expected_path = root.join(parent).join(leaf);
+        wait_for(5, "exact preview path and body", || {
+            let buffer = preview_text.buffer();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true) == payload
+                && preview_path.text().as_str() == expected_path.to_str().unwrap()
+        });
+        println!("watched-session phase={phase} route={} path_and_body=true", if hint { "hint" } else { "staged" });
+    };
+    let first = open();
+    search_and_preview(&first, "first", 0, enabled, true);
+    search_and_preview(&first, "repeat", 1, enabled, true);
+    let worker = worker_ids();
+    assert_eq!(worker.len(), 1);
+    close(&first);
+    assert_eq!(worker_ids(), worker, "closing should keep the cached worker");
+    let second = open();
+    search_and_preview(&second, "healthy-reopen", 0, enabled, true);
+    assert_eq!(worker_ids(), worker);
+    let refresh: gtk::Button = named(&second, "jwm-files-index-refresh");
+    wait_for(5, "refresh is actionable", || refresh.is_sensitive());
+    refresh.emit_clicked();
+    search_and_preview(&second, "explicit-refresh", 0, false, false);
+    close(&second);
+    assert_eq!(worker_ids(), worker);
+    let third = open();
+    search_and_preview(&third, "immediate-reopen", 1, false, true);
+    assert_eq!(worker_ids(), worker);
+    close(&third);
+    wait_for(40, "old unowned worker actually exited", || worker_ids().is_empty());
+    println!("watched-session worker_exit_observed=true");
+    let fourth = open();
+    search_and_preview(&fourth, "reopen-after-exit", 0, enabled, true);
+    assert_eq!(worker_ids().len(), 1);
+    assert_ne!(worker_ids(), worker, "fresh panel must install a distinct worker");
+    close(&fourth);
+    browser.close();
+}
