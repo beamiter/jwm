@@ -468,7 +468,7 @@ const FRESH_RSS_MARKER: &str = "JWM_FILES_FRESH_PEAK_RSS_KIB=";
 const FRESH_SCROLL_MARKER: &str = "JWM_FILES_SCROLL_FRAME_US=";
 const FRESH_WINDOW_MARKER: &str = "JWM_FILES_FRESH_WINDOW_PAINTED";
 const FRESH_GRID_MARKER: &str = "JWM_FILES_FRESH_GRID_PAINT_MS=";
-const FRESH_FILE: &str = "00-fresh-window-probe";
+const FRESH_FILE: &str = "00-fresh-window-probe.txt";
 
 fn scroll_frame_count() -> usize {
     let frames = std::env::var("JWM_FILE_FRESH_WINDOW_SCROLL_FRAMES")
@@ -596,6 +596,7 @@ struct ListingKeyProbe {
     mode: String,
     attempted: Cell<Option<Instant>>,
     received: Cell<Option<(bool, u32, bool, u64)>>,
+    escaped_before_commit: Cell<bool>,
 }
 
 impl ListingKeyProbe {
@@ -606,7 +607,8 @@ impl ListingKeyProbe {
         assert!(list.grab_focus(), "prepare the list keyboard target");
         assert!(window.is_mapped());
         self.attempted.set(Some(Instant::now()));
-        thread::spawn(|| {
+        let cancel = self.mode == "cancel";
+        thread::spawn(move || {
             let out = std::process::Command::new("xdotool")
                 .args(["search", "--onlyvisible", "--pid", &std::process::id().to_string()])
                 .output().expect("search private native X11 window");
@@ -614,10 +616,11 @@ impl ListingKeyProbe {
             let ids = std::str::from_utf8(&out.stdout).unwrap();
             let ids = ids.lines().collect::<Vec<_>>();
             assert_eq!(ids.len(), 1, "exactly one visible window for test PID: {ids:?}");
-            let out = std::process::Command::new("timeout")
-                .args(["3s", "xdotool", "windowfocus", "--sync", ids[0],
-                       "key", "--clearmodifiers", "Home"])
-                .output().expect("send native Home");
+            let mut command = std::process::Command::new("timeout");
+            command.args(["3s", "xdotool", "windowfocus", "--sync", ids[0],
+                "key", "--clearmodifiers", "Home"]);
+            if cancel { command.args(["key", "--clearmodifiers", "Escape"]); }
+            let out = command.output().expect("send native Home");
             assert!(out.status.success(), "{:?}", out);
         });
     }
@@ -628,12 +631,13 @@ fn listing_key_probe(
     list: &gtk::ListView,
 ) -> Option<Rc<ListingKeyProbe>> {
     let mode = std::env::var("JWM_FILE_LISTING_KEY_PILOT").ok()?;
-    assert!(matches!(mode.as_str(), "first" | "committed" | "none"));
+    assert!(matches!(mode.as_str(), "first" | "committed" | "cancel" | "none"));
     assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
     let probe = Rc::new(ListingKeyProbe {
         mode,
         attempted: Cell::new(None),
         received: Cell::new(None),
+        escaped_before_commit: Cell::new(false),
     });
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -642,6 +646,11 @@ fn listing_key_probe(
     controller.connect_key_pressed({
         let probe = probe.clone();
         move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape && probe.mode == "cancel" {
+                let list = weak_list.upgrade().unwrap();
+                assert!(probe.received.get().is_some(), "Escape received before Home");
+                probe.escaped_before_commit.set(list.model().unwrap().is::<gtk::NoSelection>());
+            }
             if key == gtk::gdk::Key::Home {
                 let attempt = probe.attempted.get().expect("unexpected Home");
                 let list = weak_list.upgrade().unwrap();
@@ -664,7 +673,7 @@ fn listing_key_probe(
     Some(probe)
 }
 
-fn listing_key_result(list: &gtk::ListView, probe: &ListingKeyProbe) {
+fn listing_key_result(window: &gtk::Window, list: &gtk::ListView, probe: &ListingKeyProbe) {
     if probe.attempted.get().is_some() {
         until(|| probe.received.get().is_some());
     }
@@ -679,8 +688,27 @@ fn listing_key_result(list: &gtk::ListView, probe: &ListingKeyProbe) {
     let current = selection.selection();
     let selected = crate::selection::positions(&current)
         .map(|index| rows.native_name_at(index).unwrap()).collect::<Vec<_>>();
-    println!("JWM_LIST_ACTION mode={} delivered={:?} selected={selected:?}",
-        probe.mode, probe.received.get());
+    let app = window.application().unwrap();
+    let preview = || app.windows().into_iter()
+        .find(|w| w.title().as_deref() == Some("JWM Files · Preview") && w.is_mapped());
+    assert!(preview().is_none(), "Home or Escape must never launch a preview");
+    println!("JWM_LIST_ACTION mode={} delivered={:?} selected={selected:?} escaped_before_commit={}",
+        probe.mode, probe.received.get(), probe.escaped_before_commit.get());
+    if matches!(probe.mode.as_str(), "first" | "committed") {
+        assert_eq!(selected, [std::ffi::OsString::from(FRESH_FILE)]);
+        let out = std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers", "space"])
+            .output().expect("send separate native preview key");
+        assert!(out.status.success());
+        until(|| preview().is_some_and(|pane| visit(pane.upcast_ref(), &mut |widget| {
+            widget.downcast_ref::<gtk::TextView>().is_some_and(|view| {
+                let b = view.buffer();
+                view.is_mapped() && b.text(&b.start_iter(), &b.end_iter(), false).as_str()
+                    == "unique-first-entry\n"
+            })
+        })));
+        println!("JWM_LIST_PREVIEW exact_utf8=true");
+    }
 }
 
 #[test]
@@ -765,7 +793,7 @@ fn fresh_window_child() {
                         selection.n_items(),
                         selection.is::<gtk::NoSelection>(),
                     )));
-                    if let Some(probe) = key_probe.as_ref().filter(|p| p.mode == "first") {
+                    if let Some(probe) = key_probe.as_ref().filter(|p| matches!(p.mode.as_str(), "first" | "cancel")) {
                         probe.send(&weak_window.upgrade().unwrap(), &list);
                     }
                     println!("{FRESH_FIRST_ROW}");
@@ -848,7 +876,7 @@ fn fresh_window_child() {
         if probe.mode == "committed" {
             probe.send(&window, &list);
         }
-        listing_key_result(&list, &probe);
+        listing_key_result(&window, &list, &probe);
     }
     let grid = measure_grid.then(|| {
         let start = Instant::now();

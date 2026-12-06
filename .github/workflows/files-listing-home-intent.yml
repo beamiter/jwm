@@ -38,7 +38,7 @@ jobs:
           out=pathlib.Path(sys.argv[1])
           fixture=out/'fixture'
           fixture.mkdir(mode=0o700)
-          (fixture/'00-fresh-window-probe').write_bytes(b'unique-first-entry\n')
+          (fixture/'00-fresh-window-probe.txt').write_bytes(b'unique-first-entry\n')
           for i in range(1,100000):
               (fixture/f'entry-{i:06}').touch(exist_ok=False)
           executable=(out/'executable.txt').read_text().strip()
@@ -52,6 +52,7 @@ jobs:
           samples=[('warmup','none')]
           for n, order in enumerate(itertools.permutations(("none","first","committed")),1):
               samples.extend((f'{n:02d}-{mode}',mode) for mode in order)
+              samples.append((f'{n:02d}-cancel','cancel'))
           for label, mode in samples:
               result=subprocess.run([executable,'bench_ui::fresh_window_child','--exact',
                                      '--ignored','--nocapture','--test-threads=1'],
@@ -71,17 +72,21 @@ jobs:
           python3 - "$out" <<'PY'
           import pathlib, sys
           out=pathlib.Path(sys.argv[1])
-          for mode in ('first','committed','none'):
+          for mode in ('first','committed','none','cancel'):
               paths=sorted(out.glob(f'[0-9]*-{mode}.log'))
               assert len(paths)==6
               for p in paths:
                   s=p.read_text()
                   if mode=='none':
                       assert 'delivered=None selected=[]' in s,p
+                  elif mode=='cancel':
+                      assert 'delivered=Some((true, 64, true,' in s,p
+                      assert 'selected=[] escaped_before_commit=true' in s,p
                   else:
+                      assert s.count('JWM_LIST_PREVIEW exact_utf8=true') == 1,p
                       expect='(true, 64, true,' if mode=='first' else '(false, 100000, true,'
                       assert f'delivered=Some({expect}' in s,p
-                      assert 'selected=["00-fresh-window-probe"]' in s,p
+                      assert 'selected=["00-fresh-window-probe.txt"]' in s,p
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
