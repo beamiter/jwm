@@ -248,6 +248,8 @@ fn visit_local_index_with_open(
         Start::Root(None),
         open,
         visit,
+        #[cfg(any(test, feature = "files-hint-validation"))]
+        None,
     )
 }
 
@@ -266,16 +268,49 @@ pub fn visit_watched_local_index(
     watch: &mut crate::IndexWatchSet,
     visit: impl FnMut(IndexEntry<'_>),
 ) -> Result<WalkSummary, ListError> {
+    watched_walk(
+        root, identity, options, cancel, watch, visit,
+        #[cfg(any(test, feature = "files-hint-validation"))]
+        None,
+    )
+}
+
+#[cfg(any(test, feature = "files-hint-validation"))]
+type RegularNameSink<'a> = &'a mut dyn FnMut(&Path, FileIdentity);
+
+/// Observe regular d_type names as unresolved hints on a watched root only.
+/// No hint is an inode observation; it must never authorize an operation.
+#[cfg(any(test, feature = "files-hint-validation"))]
+pub(crate) fn visit_watched_name_hints(
+    root: &Path,
+    identity: FileIdentity,
+    options: WalkOptions,
+    cancel: &Cancellation,
+    watch: &mut crate::IndexWatchSet,
+    visit: impl FnMut(IndexEntry<'_>),
+    regular_name: impl FnMut(&Path, FileIdentity),
+) -> Result<WalkSummary, ListError> {
+    let mut regular_name = regular_name;
+    watched_walk(root, identity, options, cancel, watch, visit, Some(&mut regular_name))
+}
+
+fn watched_walk(
+    root: &Path,
+    identity: FileIdentity,
+    options: WalkOptions,
+    cancel: &Cancellation,
+    watch: &mut crate::IndexWatchSet,
+    visit: impl FnMut(IndexEntry<'_>),
+    #[cfg(any(test, feature = "files-hint-validation"))]
+    regular_name: Option<RegularNameSink<'_>>,
+) -> Result<WalkSummary, ListError> {
     if !watch.begin_index_walk() {
         return Err(invalid(root, "expected a fresh content watch set"));
     }
     let result = walk_from(
-        (root, identity),
-        options,
-        cancel,
-        Start::Root(Some(&mut *watch)),
-        open_entry,
-        visit,
+        (root, identity), options, cancel, Start::Root(Some(&mut *watch)), open_entry, visit,
+        #[cfg(any(test, feature = "files-hint-validation"))]
+        regular_name,
     );
     if !result.as_ref().is_ok_and(|summary| !summary.incomplete) {
         watch.invalidate_content();
@@ -307,6 +342,8 @@ pub fn visit_index_children(
         Start::Children(directory.0, directory.1),
         open_entry,
         visit,
+        #[cfg(any(test, feature = "files-hint-validation"))]
+        None,
     )
 }
 
@@ -333,6 +370,8 @@ fn walk_from(
     mut start: Start<'_>,
     mut open: impl FnMut(BorrowedFd<'_>, &std::ffi::CStr) -> Result<OwnedFd, Errno>,
     mut visit: impl FnMut(IndexEntry<'_>),
+    #[cfg(any(test, feature = "files-hint-validation"))]
+    mut regular_name: Option<RegularNameSink<'_>>,
 ) -> Result<WalkSummary, ListError> {
     use rustix::fd::AsFd;
     if !displayed_root.is_absolute()
@@ -425,12 +464,16 @@ fn walk_from(
                 summary.skipped += 1;
                 continue;
             }
-            // Opt-in synthetic diagnostic only. No ordinary walk, caller
-            // or published index can take this branch in a release build.
+            // Only the explicit watched-name walk supplies this sink.
             #[cfg(any(test, feature = "files-hint-validation"))]
-            if name_prefilter_diagnostic::capture_hint(entry.file_type(), &path, expected_dir)
-                || name_prefilter_diagnostic::skip(entry.file_type(), OsStr::from_bytes(raw))
+            if entry.file_type() == fs::FileType::RegularFile
+                && let Some(capture) = regular_name.as_mut()
             {
+                capture(&path, expected_dir);
+                continue;
+            }
+            #[cfg(test)]
+            if name_prefilter_diagnostic::skip(entry.file_type(), OsStr::from_bytes(raw)) {
                 continue;
             }
             let candidate = match open(fd.as_fd(), name) {
@@ -576,6 +619,36 @@ mod tests {
                 .identity(),
             name: name.to_owned(),
         }
+    }
+
+    #[test]
+    fn explicit_watched_name_sink_cannot_change_a_nested_ordinary_walk() {
+        let root = Fixture::new();
+        let nested = Fixture::new();
+        std::fs::write(root.0.join("hinted"), b"outer words").unwrap();
+        std::fs::write(nested.0.join("fully-observed"), b"inner words").unwrap();
+        let cancel = Cancellation::default();
+        let mut watch = IndexWatchSet::new().unwrap();
+        let mut hints = Vec::new();
+        let mut found = Vec::new();
+        let result = visit_watched_name_hints(
+            &root.0, root.id(), options(), &cancel, &mut watch,
+            |entry| found.push(entry.relative.to_owned()),
+            |name, parent| {
+                assert_eq!(parent, root.id());
+                hints.push(name.to_owned());
+                let mut inner = Vec::new();
+                let summary = visit_local_index(
+                    &nested.0, nested.id(), options(), &cancel,
+                    |entry| inner.push((entry.relative.to_owned(), entry.kind)),
+                ).unwrap();
+                assert!(!summary.incomplete);
+                assert_eq!(inner, [(PathBuf::from("fully-observed"), FileKind::Regular)]);
+            },
+        ).unwrap();
+        assert!(!result.incomplete && !watch.unavailable());
+        assert_eq!(hints, [PathBuf::from("hinted")]);
+        assert!(found.is_empty(), "name hint misrepresented as an observed inode");
     }
 
     #[test]

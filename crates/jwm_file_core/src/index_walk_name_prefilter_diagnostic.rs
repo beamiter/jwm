@@ -703,23 +703,6 @@ impl HintBuilder {
     }
 }
 
-thread_local! {
-    static HINTS: RefCell<Option<HintBuilder>> = const { RefCell::new(None) };
-}
-
-pub(super) fn capture_hint(hint: FileType, path: &Path, parent_identity: FileIdentity) -> bool {
-    if hint != FileType::RegularFile {
-        return false;
-    }
-    HINTS.with_borrow_mut(|slot| {
-        if let Some(builder) = slot {
-            builder.record(path, parent_identity, FileKind::Regular, None);
-            return true;
-        }
-        false
-    })
-}
-
 struct CatalogueMatch {
     owner: u64,
     query_epoch: u64,
@@ -777,29 +760,17 @@ impl WatchedHints {
         cancel.check().map_err(|_| Unservable::Cancelled)?;
         let before = mount().ok_or(Unservable::Fallback)?;
         let mut watch = crate::IndexWatchSet::new().map_err(|_| Unservable::Fallback)?;
-        HINTS.with_borrow_mut(|slot| {
-            assert!(slot.is_none());
-            *slot = Some(HintBuilder {
-                hints: Vec::new(),
-                bytes: 0,
-                max_bytes,
-                overflow: false,
-            });
+        let builder = RefCell::new(HintBuilder {
+            hints: Vec::new(), bytes: 0, max_bytes, overflow: false,
         });
-        let summary =
-            visit_watched_local_index(root, identity, options, cancel, &mut watch, |entry| {
-                // Securely observed directories, links, special files, and
-                // fallback entries retain their original kind and identity.
-                HINTS.with_borrow_mut(|slot| {
-                    slot.as_mut().unwrap().record(
-                        entry.relative,
-                        entry.parent_identity,
-                        entry.kind,
-                        Some(entry.identity),
-                    )
-                });
-            });
-        let mut builder = HINTS.with_borrow_mut(|slot| slot.take()).unwrap();
+        let summary = visit_watched_name_hints(
+            root, identity, options, cancel, &mut watch,
+            |entry| builder.borrow_mut().record(
+                entry.relative, entry.parent_identity, entry.kind, Some(entry.identity),
+            ),
+            |name, parent| builder.borrow_mut().record(name, parent, FileKind::Regular, None),
+        );
+        let mut builder = builder.into_inner();
         cancel.check().map_err(|_| Unservable::Cancelled)?;
         let summary = summary.map_err(|_| Unservable::Fallback)?;
         if builder.overflow
