@@ -37,6 +37,36 @@ thread_local! {
     static PREVIEWS: RefCell<Vec<Weak<PreviewState>>> = const { RefCell::new(Vec::new()) };
 }
 
+pub(super) fn active_tab_changed(owner: &gtk::ApplicationWindow, active: TabId) {
+    let retiring = PREVIEWS.with_borrow(|previews| {
+        previews
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|preview| preview.owner.upgrade().as_ref() == Some(owner))
+            .filter(|preview| {
+                preview
+                    .cursor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.tab != active)
+            })
+            .collect::<Vec<_>>()
+    });
+    for preview in retiring {
+        let popup = preview
+            .current
+            .borrow()
+            .as_ref()
+            .and_then(|view| view.window.upgrade());
+        // Invalidate immediately, before either worker callback can publish.
+        // GTK destruction can re-enter the browser while the tab strip syncs.
+        preview.reset();
+        if let Some(popup) = popup {
+            glib::idle_add_local_once(move || popup.close());
+        }
+    }
+}
+
 pub(crate) fn paths(window: &gtk::ApplicationWindow) -> Vec<PathBuf> {
     PREVIEWS.with_borrow_mut(|previews| {
         previews.retain(|preview| preview.strong_count() != 0);
@@ -2264,6 +2294,12 @@ mod tests {
             alpha_view.body.borrow().is_none(),
             "preview was not held at GTK boundary"
         );
+        action(
+            "win.toggle-pin-tab",
+            Some(&alpha_id.action_parameter().to_variant()),
+        );
+        assert_eq!(browser.borrow().tabs.active_id(), alpha_id);
+        assert!(popup.is_visible() && preview.generation.accepts(old));
         // No GTK main-context iteration between requesting alpha and switching
         // tabs: the worker may finish, but it cannot paint alpha until we pump.
         action("win.next-tab", None);
