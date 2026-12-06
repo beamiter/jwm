@@ -6368,18 +6368,49 @@ mod wayland_acceptance {
             },
             "a different tab committed the same directory",
         );
-        let saved = selection.selected();
-        focus_preview(&popup, &heading().unwrap());
-        key("ctrl+Page_Down");
-        pump_for(300);
-        at(a, "first neighbor\n");
-        assert_eq!(selection.selected(), saved);
-        println!(
-            "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab"
-        );
-        key("Escape");
         until(
             || !popup.is_mapped(),
+            "switching tabs closes the previous tab's preview",
+        );
+        println!(
+            "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry; switching tabs closed the old preview"
+        );
+        show_preview(c);
+        let current_preview = || {
+            app.windows().into_iter().find(|window| {
+                window.is_mapped() && window.title().as_deref() == Some("JWM Files · Preview")
+            })
+        };
+        until(
+            || current_preview().is_some(),
+            "new tab can open its own preview",
+        );
+        let current = current_preview().unwrap();
+        assert_ne!(current, popup);
+        until(
+            || {
+                descendants(current.upcast_ref()).into_iter().any(|widget| {
+                    widget
+                        .downcast_ref::<gtk::TextView>()
+                        .filter(|text| text.is_mapped())
+                        .is_some_and(|text| {
+                            let buffer = text.buffer();
+                            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
+                                == "new third neighbor\n"
+                        })
+                })
+            },
+            "new tab displays the correct current file content",
+        );
+        let current_heading = descendants(current.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .find(|label| label.label().ends_with(c))
+            .unwrap();
+        focus_preview(&current, &current_heading);
+        key("Escape");
+        until(
+            || !current.is_mapped(),
             "Escape closes the preview after navigation",
         );
         println!(
@@ -8055,7 +8086,7 @@ mod wayland_acceptance {
             "same-name preview popup",
         );
         let popup = popup.unwrap();
-        let preview_at = |path: &Path, expected: &str| {
+        let preview_at = |popup: &gtk::Window, path: &Path, expected: &str| {
             let full = path.join("README.md");
             until(
                 || {
@@ -8078,18 +8109,26 @@ mod wayland_acceptance {
                 "current preview body and source path",
             );
         };
-        preview_at(&project_a, "project A preview");
+        preview_at(&popup, &project_a, "project A preview");
         action("win.next-tab");
         at(&companion_source, "companion.txt");
+        until(
+            || !popup.is_mapped() && popup_for().is_none(),
+            "switching tabs closes the old same-name preview",
+        );
         navigate(&project_b);
         at(&project_b, "README.md");
         grid_selection.set_selected(0);
         action("win.quick-preview");
-        assert_eq!(popup_for().as_ref(), Some(&popup));
-        preview_at(&project_b, "project B preview");
-        println!(
-            "GTK4 Wayland preview: an open preview followed the newly selected same-name file"
+        until(
+            || popup_for().is_some(),
+            "new tab opened a separate preview",
         );
+        let new_popup = popup_for().unwrap();
+        assert_ne!(new_popup, popup);
+        let popup = new_popup;
+        preview_at(&popup, &project_b, "project B preview");
+        println!("GTK4 Wayland preview: switching tabs retired the old same-name preview");
         let markdown_widgets = descendants(popup.upcast_ref());
         let buffer = markdown_widgets
             .iter()
@@ -8122,7 +8161,7 @@ mod wayland_acceptance {
             "# project B preview"
         );
         source_mode.set_active(false);
-        preview_at(&project_b, "project B preview");
+        preview_at(&popup, &project_b, "project B preview");
         println!("GTK4 Wayland Markdown: native heading style and exact source toggle verified");
 
         let images = root.join("png-fixture");
@@ -8156,7 +8195,7 @@ mod wayland_acceptance {
         at(&project_b, "README.md");
         grid_selection.set_selected(0);
         action("win.quick-preview");
-        preview_at(&project_b, "project B preview");
+        preview_at(&popup, &project_b, "project B preview");
         assert!(!picture.is_visible());
         assert!(picture.paintable().is_none());
         assert!(source_mode.is_visible());

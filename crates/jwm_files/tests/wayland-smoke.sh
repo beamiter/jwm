@@ -138,7 +138,7 @@ grep -F 'GTK4 Wayland copy: delivered conflict status before a successful paste'
 grep -F 'GTK4 Wayland copy: keep-both preserved the original and dangling link' "$client_log"
 grep -F 'GTK4 Wayland tabs: separate history, cancelled scans and tab buttons verified' "$client_log"
 grep -F 'GTK4 Wayland tabs: matching folder names disambiguated and accessible selection changed' "$client_log"
-grep -F 'GTK4 Wayland preview: an open preview followed the newly selected same-name file' "$client_log"
+grep -Fx 'GTK4 Wayland preview: switching tabs retired the old same-name preview' "$client_log"
 grep -F 'GTK4 Wayland undo: directory-bound rename conflicts were non-destructive' "$client_log"
 grep -F 'GTK4 Wayland Markdown: native heading style and exact source toggle verified' "$client_log"
 grep -F 'GTK4 Wayland PNG: native texture appeared and cleared when returning to Markdown' "$client_log"

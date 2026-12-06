@@ -1939,9 +1939,9 @@ Space to activate it. **Ctrl+Page Up** and **Ctrl+Page Down** still work.
 All methods stay in the current directory, skip directories
 and symbolic links, stop at the ends, and scroll the active list or icon
 view to the selected file without taking focus from Quick Preview.
-If the previewed item was
-replaced or the browser left its tab or directory, open a new preview
-to start stepping again.
+Switching tabs closes the previous tab's Quick Preview, even when a read is
+still in flight. If the previewed item was replaced or the browser left its
+directory, open a new preview to start stepping again.
 
 Reading happens off the UI thread through the selected directory and
 file identities, without opening links or special files. Text previews show
