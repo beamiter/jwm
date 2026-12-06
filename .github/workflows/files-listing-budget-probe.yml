@@ -1,0 +1,85 @@
+name: Files native listing budget probe
+on:
+  push:
+    branches: [ci/files-listing-budget-dec6]
+permissions:
+  contents: read
+jobs:
+  native-listing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      JWM_FILE_FRESH_WINDOW_SAMPLES: '30'
+      JWM_FILE_LIST_TRACE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth weston dbus-x11 fonts-noto-cjk
+      - name: Run native first-correct and committed-paint arms
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/files-listing-budget"
+          mkdir -p "$out"
+          {
+            git rev-parse HEAD 'HEAD^{tree}'
+            rustc -Vv
+            uname -srmo
+            lscpu
+            stat -f -c '%T' /tmp
+            dpkg-query -W libgtk-4-1 weston xvfb
+          } > "$out/environment.txt"
+          cargo test --locked --bin jwm-files --no-run
+          for entries in 100 10000 100000; do
+            for backend in x11 wayland; do
+              export JWM_FILE_FRESH_WINDOW_ENTRIES="$entries"
+              unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+              if [[ "$backend" == wayland ]]; then
+                bash tests/wayland-smoke.sh --fresh-benchmark 2>&1 | tee "$out/$backend-$entries.log"
+              else
+                GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+                  dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+                  cargo test --locked --bin jwm-files bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture \
+                  2>&1 | tee "$out/$backend-$entries.log"
+              fi
+            done
+          done
+          python3 - "$out" <<'PY'
+          import json, math, re, sys
+          from pathlib import Path
+          out=Path(sys.argv[1])
+          arms=[]
+          for entries in (100,10000,100000):
+              for backend in ("x11","wayland"):
+                  path=out/f"{backend}-{entries}.log"
+                  rows={}
+                  pattern=r"^files-list-sample sample=(\d+) entries=(\d+) ([a-z_]+)=([\d.]+)$"
+                  for sample,size,kind,value in re.findall(pattern,path.read_text(),re.MULTILINE):
+                      assert int(size)==entries
+                      record=rows.setdefault(int(sample),{})
+                      assert kind not in record
+                      record[kind]=float(value)
+                  assert sorted(rows)==list(range(1,31)), (path.name,sorted(rows))
+                  keys=["first_correct_paint_ms","committed_paint_ms","process_peak_rss_kib"]
+                  assert all(set(r)==set(keys) and 0<r[keys[0]]<=r[keys[1]] and r[keys[2]]>0 for r in rows.values()),path.name
+                  summary={}
+                  for key in keys:
+                      v=sorted(r[key] for r in rows.values())
+                      summary[key]={"p50":v[math.ceil(len(v)*.50)-1],"p95":v[math.ceil(len(v)*.95)-1],"max":v[-1]}
+                  arms.append({"backend":backend,"entries":entries,"observations":rows,"summary":summary})
+          (out/"listing-budget.json").write_text(json.dumps({"scope":"fresh synthetic GTK test process, warm cache, traced, not physical presentation", "arms":arms},indent=2)+"\n")
+          for arm in arms:
+              print(arm["backend"],arm["entries"],arm["summary"])
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-listing-budget
+          path: ${{ runner.temp }}/files-listing-budget
+          retention-days: 7
