@@ -1972,10 +1972,16 @@ fn native_search_replaces_visible_panel_after_its_directory_changes() {
         },
         "the same browsing tab committed a different directory",
     );
-    assert!(old.is_visible(), "fixture requires an already visible search panel");
+    assert!(
+        old.is_visible(),
+        "fixture requires an already visible search panel"
+    );
 
     let new = search();
-    assert_ne!(new, old, "SCOPE_GATE: visible stale search panel intercepted the action");
+    assert_ne!(
+        new, old,
+        "SCOPE_GATE: visible stale search panel intercepted the action"
+    );
     assert!(!old.is_visible(), "an invalidated search panel must close");
     assert_eq!(search(), new, "the new live scope must reuse its panel");
     let new_results = enter(&new);
