@@ -449,31 +449,59 @@ impl Library {
     /// Complete scans commit atomically. Cancellation, inaccessible directories,
     /// identity changes and budget exhaustion leave the previous catalog intact.
     pub fn scan(&mut self, root: &Path, cancelled: &AtomicBool) -> Result<ScanSummary> {
+        self.scan_with_probe(
+            root,
+            cancelled,
+            || {
+                if !Command::new("ffprobe")
+                    .arg("-version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()?
+                    .success()
+                {
+                    return Err("ffprobe is unavailable".into());
+                }
+                Ok(())
+            },
+            probe,
+        )
+    }
+
+    fn scan_with_probe(
+        &mut self,
+        root: &Path,
+        cancelled: &AtomicBool,
+        preflight: impl FnOnce() -> Result<()>,
+        mut extract: impl FnMut(&Path, &std::fs::File, &AtomicBool) -> Result<Track>,
+    ) -> Result<ScanSummary> {
         let root = std::fs::canonicalize(root)?;
         let root_text = root.to_str().ok_or("Root must be UTF-8")?;
         let root_metadata = std::fs::metadata(&root)?;
-        let transaction = self
+        let root_id: i64 = self
             .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let root_id: i64 = transaction
             .query_row("SELECT id FROM roots WHERE path=?1", [root_text], |row| {
                 row.get(0)
             })
             .optional()?
             .ok_or("Music root has not been explicitly added")?;
-        transaction.execute_batch("CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY); DELETE FROM scan_seen;")?;
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
-        if !Command::new("ffprobe")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-            .success()
-        {
-            return Err("ffprobe is unavailable".into());
-        }
+        preflight()?;
+        // The temporary snapshot and staging tables are private to this
+        // connection. Walk and probe without keeping the main writer locked.
+        self.connection.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS scan_prior(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
+             CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,
+                 title TEXT, artist TEXT, album TEXT, duration REAL);
+             DELETE FROM scan_prior;
+             DELETE FROM scan_seen;",
+        )?;
+        self.connection.execute(
+            "INSERT INTO scan_prior SELECT path, identity FROM tracks WHERE root_id=?1",
+            [root_id],
+        )?;
         let directory = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -482,8 +510,8 @@ impl Library {
             return Err("Music root changed before scanning".into());
         }
         let mut scan = Scan {
-            transaction: &transaction,
-            root_id,
+            connection: &self.connection,
+            extract: &mut extract,
             device: root_metadata.dev(),
             cancelled,
             summary: ScanSummary::default(),
@@ -496,22 +524,64 @@ impl Library {
         if identity(&std::fs::metadata(&root)?) != identity(&root_metadata) {
             return Err("Music root changed during scan; retry".into());
         }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Music scan cancelled".into());
+        }
+        if identity(&std::fs::metadata(&root)?) != identity(&root_metadata) {
+            return Err("Music root changed before publication; retry".into());
+        }
+        let current_root = transaction
+            .query_row("SELECT id FROM roots WHERE path=?1", [root_text], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?;
+        if current_root != Some(root_id)
+            || transaction.query_row(
+                "SELECT EXISTS(
+                    SELECT path,identity FROM tracks WHERE root_id=?1
+                    EXCEPT SELECT path,identity FROM scan_prior
+                 ) OR EXISTS(
+                    SELECT path,identity FROM scan_prior
+                    EXCEPT SELECT path,identity FROM tracks WHERE root_id=?1
+                 )",
+                [root_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err("Music catalog changed during scan; retry".into());
+        }
+        transaction.execute(
+            "INSERT INTO tracks(root_id,path,identity,title,artist,album,duration)
+              SELECT ?1,path,identity,title,artist,album,duration
+              FROM scan_seen WHERE title IS NOT NULL
+              ON CONFLICT(path) DO UPDATE SET identity=excluded.identity,title=excluded.title,
+                  artist=excluded.artist,album=excluded.album,duration=excluded.duration",
+            [root_id],
+        )?;
         summary.removed = transaction.execute(
             "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
             [root_id],
         )?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Music scan cancelled".into());
+        }
         transaction.commit()?;
         Ok(summary)
     }
 }
-struct Scan<'a, 'b> {
-    transaction: &'a rusqlite::Transaction<'b>,
-    root_id: i64,
+type ExtractTrack<'a> = dyn FnMut(&Path, &std::fs::File, &AtomicBool) -> Result<Track> + 'a;
+
+struct Scan<'a> {
+    connection: &'a Connection,
+    extract: &'a mut ExtractTrack<'a>,
     device: u64,
     cancelled: &'a AtomicBool,
     summary: ScanSummary,
 }
-impl Scan<'_, '_> {
+impl Scan<'_> {
     fn visit(&mut self, directory: std::fs::File, display: &Path, depth: usize) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err("Music scan depth budget exceeded".into());
@@ -570,20 +640,22 @@ impl Scan<'_, '_> {
                 return Err("Audio pathname changed during scan; retry".into());
             }
             let prior: Option<String> = self
-                .transaction
+                .connection
                 .query_row(
-                    "SELECT identity FROM tracks WHERE root_id=?1 AND path=?2",
-                    params![self.root_id, path_text],
+                    "SELECT identity FROM scan_prior WHERE path=?1",
+                    [path_text],
                     |row| row.get(0),
                 )
                 .optional()?;
             if prior.as_deref() == Some(&observed) {
-                self.transaction
-                    .execute("INSERT INTO scan_seen VALUES(?1)", [path_text])?;
+                self.connection.execute(
+                    "INSERT INTO scan_seen(path,identity) VALUES(?1,?2)",
+                    params![path_text, observed],
+                )?;
                 self.summary.unchanged += 1;
                 continue;
             }
-            let track = probe(&path, &file, self.cancelled);
+            let track = (self.extract)(&path, &file, self.cancelled);
             if identity(&file.metadata()?) != observed
                 || identity(&std::fs::symlink_metadata(&path)?) != observed
             {
@@ -593,9 +665,18 @@ impl Scan<'_, '_> {
             }
             match track {
                 Ok(track) => {
-                    self.transaction.execute("INSERT INTO tracks(root_id,path,identity,title,artist,album,duration) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET identity=excluded.identity,title=excluded.title,artist=excluded.artist,album=excluded.album,duration=excluded.duration", params![self.root_id,path_text,observed,track.title,track.artist,track.album,track.duration_seconds])?;
-                    self.transaction
-                        .execute("INSERT INTO scan_seen VALUES(?1)", [path_text])?;
+                    self.connection.execute(
+                        "INSERT INTO scan_seen(path,identity,title,artist,album,duration)
+                         VALUES(?1,?2,?3,?4,?5,?6)",
+                        params![
+                            path_text,
+                            observed,
+                            track.title,
+                            track.artist,
+                            track.album,
+                            track.duration_seconds
+                        ],
+                    )?;
                     self.summary.indexed += 1;
                 }
                 Err(error) => {
@@ -817,6 +898,87 @@ mod tests {
                 .success()
         );
     }
+    #[test]
+    fn scan_probes_without_blocking_queue_writes_and_publishes_only_at_end() {
+        let fixture = std::env::temp_dir().join(format!("jwm-music-staged-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let music = fixture.join("music");
+        std::fs::create_dir(&music).unwrap();
+        let database = fixture.join("library.sqlite3");
+        let mut scanner = Library::open(&database).unwrap();
+        scanner.add_root(&music).unwrap();
+        let existing = music.join("existing.wav");
+        wave(&existing, "Before Scan");
+        let cancel = AtomicBool::new(false);
+        scanner.scan(&music, &cancel).unwrap();
+        let next = music.join("next.wav");
+        wave(&next, "After Publish");
+        let mut foreground = Library::open(&database).unwrap();
+        foreground.connection.busy_timeout(Duration::ZERO).unwrap();
+
+        let report = scanner
+            .scan_with_probe(
+                &music,
+                &cancel,
+                || Ok(()),
+                |path, file, cancelled| {
+                    assert_eq!(path, next);
+                    // Failure here is deterministic on the old implementation:
+                    // the scanner is synchronously holding the main writer lock.
+                    foreground
+                        .enqueue(&existing)
+                        .expect("queue write while probing");
+                    assert_eq!(foreground.search("", 10).unwrap().len(), 1);
+                    assert!(foreground.search("After Publish", 10).unwrap().is_empty());
+                    probe(path, file, cancelled)
+                },
+            )
+            .unwrap();
+        assert_eq!((report.unchanged, report.indexed), (1, 1));
+        assert_eq!(foreground.queue().unwrap().len(), 1);
+        assert_eq!(foreground.search("After Publish", 10).unwrap().len(), 1);
+
+        let candidate = music.join("candidate.wav");
+        wave(&candidate, "Competing Catalog");
+        let error = scanner
+            .scan_with_probe(
+                &music,
+                &cancel,
+                || Ok(()),
+                |path, file, cancelled| {
+                    let staged = probe(path, file, cancelled)?;
+                    assert_eq!(foreground.scan(&music, cancelled)?.indexed, 1);
+                    Ok(staged)
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("catalog changed"), "{error}");
+        assert_eq!(foreground.search("Competing Catalog", 10).unwrap().len(), 1);
+        assert_eq!(foreground.queue().unwrap().len(), 1);
+
+        let orphan = music.join("unpublished.wav");
+        wave(&orphan, "No Partial Result");
+        let error = scanner
+            .scan_with_probe(
+                &music,
+                &cancel,
+                || Ok(()),
+                |path, file, cancelled| {
+                    let staged = probe(path, file, cancelled)?;
+                    // Another catalog writer wins, not just an unrelated queue edit.
+                    foreground.remove_root(&music).unwrap();
+                    Ok(staged)
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("catalog changed"), "{error}");
+        assert!(foreground.search("", 10).unwrap().is_empty());
+        assert!(foreground.queue().unwrap().is_empty());
+        drop(foreground);
+        drop(scanner);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
     #[test]
     fn incremental_metadata_reopen_delete_scope_and_concurrent_read() {
         let root = std::env::temp_dir().join(format!("jwm-music-test-{}", std::process::id()));
