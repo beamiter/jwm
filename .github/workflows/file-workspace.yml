@@ -204,6 +204,9 @@ jobs:
             cargo test --locked native_breadcrumb_clicks_use_exact_visible_and_overflow_paths -- --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked native_preview_held_completions_cannot_paint_after_replace_or_reopen -- --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked preview_ui::tests::native_preview_cannot_publish_old_tab_after_switch -- --exact --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked remote_preview_ui::tests::native_remote_text_preview_can_wrap_without_changing_content -- --exact --ignored --nocapture
           for test in knowledge_ui::tests::native_web_links_save_in_current_space_and_open_only_on_request \

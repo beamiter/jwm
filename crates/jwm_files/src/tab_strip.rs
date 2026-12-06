@@ -515,6 +515,19 @@ impl TabStrip {
         }
         self.context.update(tabs);
         let active = tabs.active_id();
+        let active_changed = self
+            .shown
+            .borrow()
+            .as_ref()
+            .is_some_and(|(previous, ..)| *previous != active);
+        if active_changed
+            && let Some(owner) = self
+                .container
+                .root()
+                .and_downcast::<gtk::ApplicationWindow>()
+        {
+            crate::preview_ui::active_tab_changed(&owner, active);
+        }
         let paths = describe_tabs(tabs.iter().map(|(id, path)| {
             (
                 id,

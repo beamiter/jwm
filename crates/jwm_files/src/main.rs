@@ -6368,18 +6368,46 @@ mod wayland_acceptance {
             },
             "a different tab committed the same directory",
         );
-        let saved = selection.selected();
-        focus_preview(&popup, &heading().unwrap());
-        key("ctrl+Page_Down");
-        pump_for(300);
-        at(a, "first neighbor\n");
-        assert_eq!(selection.selected(), saved);
-        println!(
-            "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab"
-        );
-        key("Escape");
         until(
             || !popup.is_mapped(),
+            "switching tabs closes the previous tab's preview",
+        );
+        println!(
+            "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry; switching tabs closed the old preview"
+        );
+        show_preview(c);
+        let current_preview = || {
+            app.windows().into_iter().find(|window| {
+                window.is_mapped() && window.title().as_deref() == Some("JWM Files · Preview")
+            })
+        };
+        until(|| current_preview().is_some(), "new tab can open its own preview");
+        let current = current_preview().unwrap();
+        assert_ne!(current, popup);
+        until(
+            || {
+                descendants(current.upcast_ref()).into_iter().any(|widget| {
+                    widget
+                        .downcast_ref::<gtk::TextView>()
+                        .filter(|text| text.is_mapped())
+                        .is_some_and(|text| {
+                            let buffer = text.buffer();
+                            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
+                                == "new third neighbor\n"
+                        })
+                })
+            },
+            "new tab displays the correct current file content",
+        );
+        let current_heading = descendants(current.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .find(|label| label.label().ends_with(c))
+            .unwrap();
+        focus_preview(&current, &current_heading);
+        key("Escape");
+        until(
+            || !current.is_mapped(),
             "Escape closes the preview after navigation",
         );
         println!(
