@@ -1949,7 +1949,19 @@ fn native_search_replaces_visible_panel_after_its_directory_changes() {
         named::<gtk::ListBox>(window, "jwm-files-index-results")
     };
 
-    let old = search();
+    let toolbar_search: gtk::Button = named(&browser, "jwm-files-find-recursive");
+    assert_eq!(toolbar_search.label().as_deref(), Some("搜子目录"));
+    assert_eq!(
+        toolbar_search.action_name().as_deref(),
+        Some("win.search-subdirectories")
+    );
+    assert!(toolbar_search.is_visible() && toolbar_search.is_sensitive());
+    toolbar_search.emit_clicked();
+    until(
+        || panel(&app).is_some_and(|window| window.is_mapped()),
+        "recursive search toolbar action mapped the panel",
+    );
+    let old = panel(&app).unwrap();
     let results = enter(&old);
     until(
         || row_text(&results).as_deref() == Some("alpha/continuation.txt"),
