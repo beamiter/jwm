@@ -2008,9 +2008,11 @@ fn native_watched_session_route_survives_reopen_until_an_explicit_refresh() {
         let workers = worker_ids();
         let t0 = Instant::now();
         let before = proc_metrics(&workers);
+        let reads0 = crate::index_worker::resource_mount_read_count();
         let target = t0 + Duration::from_secs(seconds);
         wait_for(seconds + 3, "idle sampling window", || Instant::now() >= target);
         assert_eq!(worker_ids(), workers, "worker lifetime crossed a sample boundary");
+        let reads1 = crate::index_worker::resource_mount_read_count();
         let after = proc_metrics(&workers);
         let elapsed = t0.elapsed().as_secs_f64();
         let hz: f64 = std::env::var("JWM_ROUTE_CLK_TCK").unwrap().parse().unwrap();
@@ -2018,8 +2020,8 @@ fn native_watched_session_route_survives_reopen_until_an_explicit_refresh() {
         let process_cpu = 100.0 * (after.0 - before.0) as f64 / (hz * elapsed);
         let worker_cpu = 100.0 * (after.1 - before.1) as f64 / (hz * elapsed);
         println!(
-            "watched-resource phase={phase} seconds={elapsed:.3} process_cpu_pct={process_cpu:.3} worker_cpu_pct={worker_cpu:.3} rss_before_kib={} rss_after_kib={} pss_before_kib={} pss_after_kib={} fds_before={} fds_after={} watches_before={} watches_after={} worker_count={}",
-            before.2, after.2, before.3, after.3, before.4, after.4, before.5, after.5, workers.len(),
+            "watched-resource phase={phase} seconds={elapsed:.3} process_cpu_pct={process_cpu:.3} worker_cpu_pct={worker_cpu:.3} rss_before_kib={} rss_after_kib={} pss_before_kib={} pss_after_kib={} fds_before={} fds_after={} watches_before={} watches_after={} worker_count={} mount_observations={}",
+            before.2, after.2, before.3, after.3, before.4, after.4, before.5, after.5, workers.len(), reads1 - reads0,
         );
     }
 

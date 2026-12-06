@@ -1,6 +1,11 @@
 //! All filesystem and database work for a root happens on its owning thread.
 mod mount_table;
 
+#[cfg(all(test, feature = "watched-name-search"))]
+pub(super) fn resource_mount_read_count() -> u64 {
+    mount_table::resource_mount_read_count()
+}
+
 #[cfg(feature = "watched-name-search")]
 pub(super) fn hint_mount_snapshot(root: &std::path::Path) -> Option<Vec<u8>> {
     mount_table::read_without_nested_mounts(root)

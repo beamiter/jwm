@@ -13,7 +13,17 @@ pub(super) fn read_without_nested_mounts(root: &Path) -> Option<Vec<u8>> {
     read_topology(root)?.into_watched()
 }
 
+#[cfg(all(test, feature = "watched-name-search"))]
+static RESOURCE_MOUNT_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(test, feature = "watched-name-search"))]
+pub(super) fn resource_mount_read_count() -> u64 {
+    RESOURCE_MOUNT_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn read_topology(root: &Path) -> Option<Topology> {
+    #[cfg(all(test, feature = "watched-name-search"))]
+    RESOURCE_MOUNT_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     const LIMIT: u64 = 4 * 1024 * 1024;
     let mut table = Vec::new();
     let read = std::fs::File::open("/proc/self/mountinfo")

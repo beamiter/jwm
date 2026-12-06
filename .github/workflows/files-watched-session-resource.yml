@@ -7,7 +7,7 @@ permissions:
 jobs:
   observed-route:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 24
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_BUILD_JOBS: '2'
@@ -30,7 +30,10 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/watched-session-target"
           cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --features watched-name-search --no-run
           export JWM_ROUTE_CLK_TCK="$(getconf CLK_TCK)"
-          for mode in 0 1; do
+          trial=0
+          for mode in 0 1 1 0 0 1 1 0; do
+            trial=$((trial + 1))
+            printf '%s\t%s\n' "$trial" "$mode" | tee -a "$out/order.tsv"
             profile=$(mktemp -d)
             trap 'rm -rf "$profile"' EXIT
             mkdir -m 700 "$profile/config" "$profile/state" "$profile/runtime" "$profile/data"
@@ -40,13 +43,14 @@ jobs:
               dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
               cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files \
                 --features watched-name-search native_watched_session_route_survives_reopen_until_an_explicit_refresh \
-                -- --ignored --nocapture --test-threads=1 | tee "$out/mode-$mode.log"
-            grep -Fx 'watched-session worker_exit_observed=true' "$out/mode-$mode.log"
-            grep -F '1 passed; 0 failed' "$out/mode-$mode.log"
-            test "$(grep -c '^watched-resource phase=' "$out/mode-$mode.log")" -eq 4
+                -- --ignored --nocapture --test-threads=1 | tee "$out/trial-$trial-mode-$mode.log"
+            grep -Fx 'watched-session worker_exit_observed=true' "$out/trial-$trial-mode-$mode.log"
+            grep -F '1 passed; 0 failed' "$out/trial-$trial-mode-$mode.log"
+            test "$(grep -c '^watched-resource phase=' "$out/trial-$trial-mode-$mode.log")" -eq 4
             rm -rf "$profile"
             trap - EXIT
           done
+          test "$(wc -l < "$out/order.tsv")" -eq 8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

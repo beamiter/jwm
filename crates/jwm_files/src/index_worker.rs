@@ -2,6 +2,11 @@
 //! and all filesystem reads stay on its owner thread.
 mod cache;
 
+#[cfg(all(test, feature = "watched-name-search"))]
+pub(crate) fn resource_mount_read_count() -> u64 {
+    cache::resource_mount_read_count()
+}
+
 use futures_channel::oneshot;
 use jwm_file_core::{Cancellation, FileIdentity, WalkOptions, WalkSummary};
 use jwm_file_index::{IndexError, IndexedItem, SearchKind, SearchOrder};
