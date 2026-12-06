@@ -1,0 +1,216 @@
+{
+  "10000": {
+    "metrics": {
+      "fresh": {
+        "total_ms": {
+          "staged_p50_p95": [
+            441.86472449999997,
+            456.28395
+          ],
+          "hint_p50_p95": [
+            436.75345400000003,
+            447.939366
+          ],
+          "paired_median_staged_minus_hint": 6.046112999999991,
+          "hint_wins": 27
+        },
+        "submit_to_select_ms": {
+          "staged_p50_p95": [
+            50.838529,
+            53.248209
+          ],
+          "hint_p50_p95": [
+            50.640195000000006,
+            53.072446
+          ],
+          "paired_median_staged_minus_hint": 0.41578850000000145,
+          "hint_wins": 20
+        },
+        "select_to_paint_ms": {
+          "staged_p50_p95": [
+            293.3608335,
+            307.357792
+          ],
+          "hint_p50_p95": [
+            292.3492435,
+            301.870392
+          ],
+          "paired_median_staged_minus_hint": 1.9136790000000303,
+          "hint_wins": 23
+        },
+        "observer_ms": {
+          "staged_p50_p95": [
+            8.4831905,
+            8.995931
+          ],
+          "hint_p50_p95": [
+            8.533294999999999,
+            10.322377
+          ],
+          "paired_median_staged_minus_hint": -0.02464149999999954,
+          "hint_wins": 15
+        }
+      },
+      "repeat": {
+        "total_ms": {
+          "staged_p50_p95": [
+            403.060935,
+            421.29806
+          ],
+          "hint_p50_p95": [
+            403.85240550000003,
+            408.103701
+          ],
+          "paired_median_staged_minus_hint": 0.27723100000002887,
+          "hint_wins": 18
+        },
+        "submit_to_select_ms": {
+          "staged_p50_p95": [
+            51.617073500000004,
+            53.541267
+          ],
+          "hint_p50_p95": [
+            52.068099000000004,
+            53.670328
+          ],
+          "paired_median_staged_minus_hint": -0.007439000000001528,
+          "hint_wins": 16
+        },
+        "select_to_paint_ms": {
+          "staged_p50_p95": [
+            288.795206,
+            306.854369
+          ],
+          "hint_p50_p95": [
+            288.9323385,
+            293.992579
+          ],
+          "paired_median_staged_minus_hint": 0.5111144999999908,
+          "hint_wins": 18
+        },
+        "observer_ms": {
+          "staged_p50_p95": [
+            8.5023075,
+            9.104719
+          ],
+          "hint_p50_p95": [
+            8.5071575,
+            8.857158
+          ],
+          "paired_median_staged_minus_hint": -0.0005104999999998583,
+          "hint_wins": 16
+        }
+      }
+    },
+    "observations": 128,
+    "binary": "8d3c777b67208864b99a7eeac209f4e3413f9a860607ac5d0c8a4cb690b29c91",
+    "cpu": "model name\t: INTEL(R) XEON(R) PLATINUM 8573C"
+  },
+  "100000": {
+    "metrics": {
+      "fresh": {
+        "total_ms": {
+          "staged_p50_p95": [
+            896.241412,
+            917.449607
+          ],
+          "hint_p50_p95": [
+            428.8940665,
+            437.067895
+          ],
+          "paired_median_staged_minus_hint": 467.5061235,
+          "hint_wins": 32
+        },
+        "submit_to_select_ms": {
+          "staged_p50_p95": [
+            568.96035,
+            593.614183
+          ],
+          "hint_p50_p95": [
+            104.2171045,
+            106.355705
+          ],
+          "paired_median_staged_minus_hint": 465.33993599999997,
+          "hint_wins": 32
+        },
+        "select_to_paint_ms": {
+          "staged_p50_p95": [
+            245.729266,
+            248.049228
+          ],
+          "hint_p50_p95": [
+            244.34398199999998,
+            247.866584
+          ],
+          "paired_median_staged_minus_hint": 1.1557150000000007,
+          "hint_wins": 23
+        },
+        "observer_ms": {
+          "staged_p50_p95": [
+            18.449450499999998,
+            22.911181
+          ],
+          "hint_p50_p95": [
+            7.176715,
+            8.034137
+          ],
+          "paired_median_staged_minus_hint": 11.233519000000001,
+          "hint_wins": 32
+        }
+      },
+      "repeat": {
+        "total_ms": {
+          "staged_p50_p95": [
+            320.984852,
+            326.84156
+          ],
+          "hint_p50_p95": [
+            320.6739675,
+            329.509647
+          ],
+          "paired_median_staged_minus_hint": 0.9416905000000213,
+          "hint_wins": 21
+        },
+        "submit_to_select_ms": {
+          "staged_p50_p95": [
+            19.15406,
+            20.059025
+          ],
+          "hint_p50_p95": [
+            19.0900215,
+            19.722225
+          ],
+          "paired_median_staged_minus_hint": 0.08424100000000045,
+          "hint_wins": 18
+        },
+        "select_to_paint_ms": {
+          "staged_p50_p95": [
+            243.657759,
+            248.573954
+          ],
+          "hint_p50_p95": [
+            243.4088425,
+            251.701733
+          ],
+          "paired_median_staged_minus_hint": 1.1603695000000016,
+          "hint_wins": 19
+        },
+        "observer_ms": {
+          "staged_p50_p95": [
+            4.7966675,
+            5.315355
+          ],
+          "hint_p50_p95": [
+            4.7919725,
+            5.807268
+          ],
+          "paired_median_staged_minus_hint": -0.05967299999999964,
+          "hint_wins": 14
+        }
+      }
+    },
+    "observations": 128,
+    "binary": "8d3c777b67208864b99a7eeac209f4e3413f9a860607ac5d0c8a4cb690b29c91",
+    "cpu": "model name\t: Intel(R) Xeon(R) 6975P-C"
+  }
+}
