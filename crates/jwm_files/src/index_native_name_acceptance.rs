@@ -1951,6 +1951,78 @@ fn native_watched_session_route_survives_reopen_until_an_explicit_refresh() {
             .collect()
     }
 
+
+    fn proc_metrics(workers: &[(String, String)]) -> (u64, u64, u64, u64, usize, usize) {
+        fn cpu_ticks(path: &Path, expected_start: Option<&str>) -> u64 {
+            let text = fs::read_to_string(path).unwrap();
+            let fields: Vec<&str> = text.rsplit_once(')').unwrap().1.split_whitespace().collect();
+            if let Some(expected_start) = expected_start {
+                assert_eq!(fields[19], expected_start, "worker identity changed during sampling");
+            }
+            fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+        }
+        fn kib(path: &str, prefix: &str) -> u64 {
+            fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+
+        let mut fds = 0;
+        let mut watches = 0;
+        for fd in fs::read_dir("/proc/self/fd").unwrap().filter_map(Result::ok) {
+            let Ok(target) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            if target != Path::new("anon_inode:inotify") && target != Path::new("anon_inode:[inotify]") {
+                continue;
+            }
+            let info = fs::read_to_string(Path::new("/proc/self/fdinfo").join(fd.file_name())).unwrap();
+            fds += 1;
+            watches += info.lines().filter(|line| line.starts_with("inotify wd:")).count();
+        }
+        let worker_ticks = workers.iter().map(|(tid, start)| {
+            cpu_ticks(&Path::new("/proc/self/task").join(tid).join("stat"), Some(start))
+        }).sum();
+        (
+            cpu_ticks(Path::new("/proc/self/stat"), None),
+            worker_ticks,
+            kib("/proc/self/status", "VmRSS:"),
+            kib("/proc/self/smaps_rollup", "Pss:"),
+            fds,
+            watches,
+        )
+    }
+
+    fn sample_idle(phase: &str, seconds: u64) {
+        // Let animations, model publication and deferred index expansion settle
+        // before taking the first snapshot; no commands during the interval.
+        let settle = Instant::now() + Duration::from_secs(2);
+        wait_for(4, "settle before idle sample", || Instant::now() >= settle);
+        let workers = worker_ids();
+        let t0 = Instant::now();
+        let before = proc_metrics(&workers);
+        let target = t0 + Duration::from_secs(seconds);
+        wait_for(seconds + 3, "idle sampling window", || Instant::now() >= target);
+        assert_eq!(worker_ids(), workers, "worker lifetime crossed a sample boundary");
+        let after = proc_metrics(&workers);
+        let elapsed = t0.elapsed().as_secs_f64();
+        let hz: f64 = std::env::var("JWM_ROUTE_CLK_TCK").unwrap().parse().unwrap();
+        assert!(hz.is_finite() && hz > 0.0 && elapsed >= seconds as f64);
+        let process_cpu = 100.0 * (after.0 - before.0) as f64 / (hz * elapsed);
+        let worker_cpu = 100.0 * (after.1 - before.1) as f64 / (hz * elapsed);
+        println!(
+            "watched-resource phase={phase} seconds={elapsed:.3} process_cpu_pct={process_cpu:.3} worker_cpu_pct={worker_cpu:.3} rss_before_kib={} rss_after_kib={} pss_before_kib={} pss_after_kib={} fds_before={} fds_after={} watches_before={} watches_after={} worker_count={}",
+            before.2, after.2, before.3, after.3, before.4, after.4, before.5, after.5, workers.len(),
+        );
+    }
+
     assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
     let enabled = std::env::var_os("JWM_FILES_WATCHED_SEARCH").is_some_and(|value| value == "1");
     gtk::init().unwrap();
@@ -2023,6 +2095,7 @@ fn native_watched_session_route_survives_reopen_until_an_explicit_refresh() {
     let first = open();
     search_and_preview(&first, "first", 0, enabled, true);
     search_and_preview(&first, "repeat", 1, enabled, true);
+    sample_idle("initial-panel-active", 10);
     let worker = worker_ids();
     assert_eq!(worker.len(), 1);
     close(&first);
@@ -2034,14 +2107,17 @@ fn native_watched_session_route_survives_reopen_until_an_explicit_refresh() {
     wait_for(5, "refresh is actionable", || refresh.is_sensitive());
     refresh.emit_clicked();
     search_and_preview(&second, "explicit-refresh", 0, false, false);
+    sample_idle("after-refresh-active", 10);
     close(&second);
     assert_eq!(worker_ids(), worker);
     let third = open();
     search_and_preview(&third, "immediate-reopen", 1, false, true);
     assert_eq!(worker_ids(), worker);
     close(&third);
+    sample_idle("closed-cached", 10);
     wait_for(40, "old unowned worker actually exited", || worker_ids().is_empty());
     println!("watched-session worker_exit_observed=true");
+    sample_idle("closed-expired", 10);
     let fourth = open();
     search_and_preview(&fourth, "reopen-after-exit", 0, enabled, true);
     assert_eq!(worker_ids().len(), 1);

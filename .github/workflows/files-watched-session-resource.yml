@@ -1,7 +1,7 @@
-name: Files watched session route diagnosis
+name: Files watched session idle resource screen
 on:
   push:
-    branches: [ci/files-watched-session-route-dec6]
+    branches: [ci/files-watched-session-resource-dec6]
 permissions:
   contents: read
 jobs:
@@ -24,11 +24,12 @@ jobs:
       - name: Observe native preview identity and route across worker lifetime
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/watched-session-route"
+          out="$RUNNER_TEMP/watched-session-resource"
           mkdir -p "$out"
           git rev-parse HEAD 'HEAD^{tree}' | tee "$out/revision.txt"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/watched-session-target"
           cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --features watched-name-search --no-run
+          export JWM_ROUTE_CLK_TCK="$(getconf CLK_TCK)"
           for mode in 0 1; do
             profile=$(mktemp -d)
             trap 'rm -rf "$profile"' EXIT
@@ -42,13 +43,14 @@ jobs:
                 -- --ignored --nocapture --test-threads=1 | tee "$out/mode-$mode.log"
             grep -Fx 'watched-session worker_exit_observed=true' "$out/mode-$mode.log"
             grep -F '1 passed; 0 failed' "$out/mode-$mode.log"
+            test "$(grep -c '^watched-resource phase=' "$out/mode-$mode.log")" -eq 4
             rm -rf "$profile"
             trap - EXIT
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: watched-session-route
-          path: ${{ runner.temp }}/watched-session-route
+          name: watched-session-resource
+          path: ${{ runner.temp }}/watched-session-resource
           if-no-files-found: warn
           retention-days: 14
