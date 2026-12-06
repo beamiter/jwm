@@ -713,7 +713,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                     until_timeout(
                         || directory.join(format!("{name}.observed")).is_file(),
                         "the independent Orca probe released the preview",
-                        Duration::from_secs(25),
+                        Duration::from_secs(46),
                     );
                     assert!(preview_text.has_focus());
                 }

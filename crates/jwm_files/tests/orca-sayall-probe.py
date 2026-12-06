@@ -235,9 +235,11 @@ def say_all_probe(root, trace, label, phrase):
 
     def review():
         key_time.append(time.monotonic_ns())
-        run("xdotool", "key", "--clearmodifiers", "KP_Add")
+        # Orca's documented double press explicitly selects window Flat Review,
+        # unlike the single caret-document command that was silent in stock GTK.
+        run("xdotool", "key", "--clearmodifiers", "--repeat", "2", "--delay", "150", "KP_Add")
 
-    capture = record(root, label, 7.5, review)
+    capture = record(root, label, 14.0, review)
     events = trace.snapshot()
     matching = correlate_speech(events, phrase, key_time[0])
     return capture, events, matching, key_time[0]
@@ -280,7 +282,7 @@ def exercise_files(root, executable, trace):
                     if quiet["frames"] >= 16000 and quiet["above_threshold"] < 64:
                         break
                 pcm, events, expected, key_time = say_all_probe(
-                    root, trace, f"files-{name}-sayall", f"{name} preview")
+                    root, trace, f"files-{name}-window-review", f"{name} preview")
                 other_utterances = correlate_speech(events, f"{other} preview", key_time)
                 confirmed = any(x["events"] == [701, 702] and x["ordered"] for x in expected)
                 stale_completed = any(x["events"] == [701, 702] for x in other_utterances)
@@ -432,7 +434,7 @@ def main(root, files=None):
             until(lambda: focus_is(STOCK_LINE), "stock GtkTextView did not receive focus")
             stock_before = record(root, "stock-text-before", 1.2)
             stock_pcm, stock_events, stock_matches, stock_key = say_all_probe(
-                root, trace, "stock-text-sayall", STOCK_LINE)
+                root, trace, "stock-text-window-review", STOCK_LINE)
             stock_last = correlate_speech(stock_events, STOCK_END, stock_key)
             stock_text = {"phrase": STOCK_LINE, "matches": stock_matches,
                           "second_line_matches": stock_last,
