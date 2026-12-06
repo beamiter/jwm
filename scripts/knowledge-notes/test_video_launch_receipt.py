@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from video_launch_receipt import inspect_launch, verify_player_state
+from video_launch_receipt import inspect_launch, verify_player_state, verify_selected_tracks
 
 
 class VideoLaunchReceiptTest(unittest.TestCase):
@@ -61,6 +61,21 @@ class VideoLaunchReceiptTest(unittest.TestCase):
         for change in ({"Position": 1_199_999}, {"PlaybackStatus": "Playing"}):
             with self.assertRaisesRegex(ValueError, "exact saved A"):
                 verify_player_state(launch, self.pid, status | change)
+
+    def test_actual_track_state_is_required_separately_from_launch(self):
+        self.command()
+        launch = self.check()
+        rows = [("Audio track", "Track 2: Tone 880 · en"), ("Subtitle track", "Track 2: Saved evidence")]
+        self.assertEqual(verify_selected_tracks(rows, launch), dict(rows))
+        for alternatives in (
+            rows[:1],
+            rows + rows[:1],
+            [("Audio track", "Track 1: Tone 880"), rows[1]],
+            [rows[0], ("Subtitle track", "No active track")],
+            [("Audio track", "Track 2: Tone 440"), rows[1]],
+        ):
+            with self.assertRaisesRegex(ValueError, "Video did not select"):
+                verify_selected_tracks(alternatives, launch)
 
     def test_rejects_unverified_argv_and_wrong_end_or_track(self):
         self.command(opcode=b"--inspect-knowledge-media")

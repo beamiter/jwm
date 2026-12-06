@@ -734,7 +734,22 @@ fn open_window(
             let label = gtk::Label::new(Some(&text));
             label.set_selectable(true); label.set_wrap(true);
             label.set_margin_top(16); label.set_margin_bottom(16); label.set_margin_start(16); label.set_margin_end(16);
-            let scroll = gtk::ScrolledWindow::builder().child(&label).build();
+            let selected = |name: &str, ordinal: Option<i32>, labels: Vec<String>| {
+                let selected = ordinal
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| labels.get(index).map(|label| format!("Track {}: {label}", index + 1)))
+                    .unwrap_or_else(|| "No active track".into());
+                let label = gtk::Label::new(Some(&format!("{name}: {selected}")));
+                label.set_xalign(0.0);
+                label.set_wrap(true);
+                label.set_selectable(true);
+                label
+            };
+            let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            details.append(&selected("Audio track", Some(engine.selected_audio()), engine.audio_tracks()));
+            details.append(&selected("Subtitle track", engine.selected_subtitle(), engine.subtitle_tracks()));
+            details.append(&label);
+            let scroll = gtk::ScrolledWindow::builder().child(&details).build();
             gtk::Window::builder().title("Playback information").transient_for(&window)
                 .default_width(620).default_height(450).child(&scroll).build().present();
         });

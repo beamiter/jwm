@@ -64,3 +64,19 @@ def verify_player_state(launch, owner_pid, properties):
         "status": properties["PlaybackStatus"],
         "mpris_owner_pid": owner_pid,
     }
+
+
+
+def verify_selected_tracks(controls, launch):
+    """Require the engine-selected label at the requested ordinal for each track."""
+    selected = {}
+    for name, ordinal, title in (
+        ("Audio track", launch.audio_ordinal, "Tone 880"),
+        ("Subtitle track", launch.subtitle_ordinal, "Saved evidence"),
+    ):
+        observed = [description for label, description in controls if label == name]
+        expected = f"Track {ordinal + 1}: {title}"
+        if len(observed) != 1 or observed[0].partition(" · ")[0] != expected:
+            raise ValueError(f"Video did not select {name} {expected!r}: {observed!r}")
+        selected[name] = observed[0]
+    return selected

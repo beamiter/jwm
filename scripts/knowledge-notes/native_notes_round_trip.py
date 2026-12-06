@@ -17,7 +17,7 @@ import time
 
 from editor_window_receipt import reader_receipt
 from notes_key_sequence import follow_citation, persist_before_follow, send_key, xdotool
-from video_launch_receipt import inspect_launch, verify_player_state
+from video_launch_receipt import inspect_launch, verify_player_state, verify_selected_tracks
 
 
 class ReceiptNotReady(RuntimeError):
@@ -223,6 +223,8 @@ def main():
     def video_windows():
         return xsearch("--name", "^JWM Video$")
 
+    opened_details = set()
+
     def owned_video():
         windows = video_windows()
         if len(windows) != 1:
@@ -247,17 +249,32 @@ def main():
         if not any(c.get_name() == repeat and c.get_state_set().contains(Atspi.StateType.SHOWING) for c in controls):
             return None
 
-        selected = []
-        for c in controls:
-            if c.get_role() != Atspi.Role.COMBO_BOX:
-                continue
-            query = c.get_selection_iface()
-            if query is not None and query.get_n_selected_children() == 1:
-                child = query.get_selected_child(0)
-                if child:
-                    selected.append(child.get_name().split(" · ", 1)[0])
-        if not {"Tone 880", "Saved evidence"}.issubset(selected):
-            raise ValueError(f"Video controls did not select both embedded track labels: {selected!r}")
+        # GTK4's ComboBox AT-SPI Selection does not implement GetSelectedChild.
+        # Read the engine's measured selection from the same PID's real
+        # Playback information window, not the requested launch arguments.
+        details_name = "Playback information"
+        if pid not in opened_details:
+            button = named(controls, details_name, Atspi, {Atspi.Role.PUSH_BUTTON}, require_action=True)
+            if button is None:
+                return None
+            activate(button)
+            opened_details.add(pid)
+            return None
+        panels = [
+            c for c in controls if c.get_name() == details_name
+            and c.get_role() in {Atspi.Role.FRAME, Atspi.Role.DIALOG, Atspi.Role.WINDOW}
+            and c.get_state_set().contains(Atspi.StateType.SHOWING)
+        ]
+        if len(panels) != 1:
+            return None
+        track_rows = [
+            c.get_name().split(": ", 1)
+            for c in traverse(panels[0])
+            if c.get_role() == Atspi.Role.LABEL
+            and c.get_state_set().contains(Atspi.StateType.SHOWING)
+            and c.get_name().startswith(("Audio track: ", "Subtitle track: "))
+        ]
+        selected = verify_selected_tracks(track_rows, launch)
         return window, owner, launch, state | {"repeat": repeat, "selected": selected}
 
     def close_video(video):
