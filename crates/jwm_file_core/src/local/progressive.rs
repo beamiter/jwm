@@ -87,6 +87,13 @@ impl Names {
         let mut prefix_rows = 0;
         let mut entries = Vec::with_capacity(enumerated);
         let mut batch = Vec::new();
+        // Diagnostic alternative. Never change the prefix or unknown-dtype fallback.
+        let dual_tail = enumerated >= 32768
+            && self.fallback.is_empty()
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2);
+        if self.trace_start.is_some() {
+            eprintln!("files-list-tail-two-worker-probe active={dual_tail}");
+        }
         loop {
             cancel.check()?;
             // Pull only enough keys to fill the publishable prefix. After that
@@ -94,6 +101,8 @@ impl Names {
             let awaiting_prefix = prefix_rows == 0 && enumerated >= PREVIEW_THRESHOLD;
             let quota = if awaiting_prefix {
                 PREFIX_ROWS - entries.len()
+            } else if dual_tail {
+                4096
             } else {
                 256
             };
@@ -106,6 +115,19 @@ impl Names {
             if batch.is_empty() {
                 break;
             }
+            if !awaiting_prefix && dual_tail && batch.len() >= 512 {
+                let mut upper = batch.split_off(batch.len() / 2);
+                let ((mut a, missed_a), (mut b, missed_b)) = std::thread::scope(|scope| {
+                    let peer = scope.spawn(|| hydrate_tail(parent, path, cancel, &mut upper));
+                    let a = hydrate_tail(parent, path, cancel, &mut batch);
+                    let b = peer.join().expect("isolated hydration worker panicked");
+                    Ok::<_, ListError>((a?, b?))
+                })?;
+                // Preserve the merged order independently of scheduling.
+                entries.append(&mut a);
+                entries.append(&mut b);
+                *skipped += missed_a + missed_b;
+            } else {
             for (non_directory, name, observed) in batch.drain(..) {
                 cancel.check()?;
                 let entry = match observed {
@@ -122,6 +144,7 @@ impl Names {
                     continue;
                 };
                 entries.push(entry);
+            }
             }
             if let Some(merged) = merged {
                 if awaiting_prefix {
@@ -156,6 +179,28 @@ impl Names {
         }
         Ok(entries)
     }
+}
+
+fn hydrate_tail(
+    parent: &DirectoryHandle,
+    path: &Path,
+    cancel: &Cancellation,
+    keys: &mut Vec<SortKey>,
+) -> Result<(Vec<FileEntry>, usize), ListError> {
+    let mut out = Vec::with_capacity(keys.len());
+    let mut missed = 0usize;
+    for (non_directory, name, observed) in keys.drain(..) {
+        cancel.check()?;
+        debug_assert!(observed.is_none());
+        let observed = read_owned_entry(parent, path, name)
+            .filter(|e| (e.kind != FileKind::Directory) == non_directory);
+        if let Some(entry) = observed {
+            out.push(entry);
+        } else {
+            missed += 1;
+        }
+    }
+    Ok((out, missed))
 }
 
 // Listing is descriptor-relative, but opening a visible ordinary file may later
