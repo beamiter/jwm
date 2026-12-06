@@ -2195,10 +2195,21 @@ mod tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
-        crate::open_window(&app, &alpha, &root, &[], &crate::copy_ui::CopyBuffer::default());
-        let parent = app.active_window().unwrap().downcast::<gtk::ApplicationWindow>().unwrap();
+        crate::open_window(
+            &app,
+            &alpha,
+            &root,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let parent = app
+            .active_window()
+            .unwrap()
+            .downcast::<gtk::ApplicationWindow>()
+            .unwrap();
         let preview = PREVIEWS.with_borrow(|list| {
-            list.iter().filter_map(std::rc::Weak::upgrade)
+            list.iter()
+                .filter_map(std::rc::Weak::upgrade)
                 .find(|state| state.owner.upgrade().as_ref() == Some(&parent))
                 .unwrap()
         });
@@ -2216,9 +2227,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(4));
             }
         };
-        let at = |path: &PathBuf| {
+        let at = |path: &std::path::Path| {
             let state = browser.borrow();
-            state.path() == path && committed(&selection, &state) && state.entries.len() == 1
+            state.path() == path
+                && committed(&selection, &state)
+                && state.entries.len() == 1
                 && state.entries[0].name == "same.txt"
         };
         let action = |name: &str, value: Option<&glib::Variant>| {
@@ -2227,7 +2240,10 @@ mod tests {
 
         until("exact alpha listing", &|| at(&alpha));
         let alpha_id = browser.borrow().tabs.active_id();
-        action("win.open-path-in-tab", Some(&beta.as_os_str().as_encoded_bytes().to_vec().to_variant()));
+        action(
+            "win.open-path-in-tab",
+            Some(&beta.as_os_str().as_encoded_bytes().to_vec().to_variant()),
+        );
         until("exact beta listing", &|| at(&beta));
         let beta_id = browser.borrow().tabs.active_id();
         assert_ne!(alpha_id, beta_id);
@@ -2236,11 +2252,18 @@ mod tests {
         assert_eq!(browser.borrow().tabs.active_id(), alpha_id);
         assert!(selection.select_item(0, true));
         action("win.quick-preview", None);
-        let old = preview.generation.requested.get().expect("real Quick Preview action requested");
+        let old = preview
+            .generation
+            .requested
+            .get()
+            .expect("real Quick Preview action requested");
         let alpha_view = preview.current.borrow().clone().unwrap();
         let popup = alpha_view.window.upgrade().unwrap();
         assert!(popup.is_visible());
-        assert!(alpha_view.body.borrow().is_none(), "preview was not held at GTK boundary");
+        assert!(
+            alpha_view.body.borrow().is_none(),
+            "preview was not held at GTK boundary"
+        );
         // No GTK main-context iteration between requesting alpha and switching
         // tabs: the worker may finish, but it cannot paint alpha until we pump.
         action("win.next-tab", None);
@@ -2250,18 +2273,29 @@ mod tests {
         assert_eq!(browser.borrow().tabs.active_id(), beta_id);
         let stale_body = alpha_view.text.upgrade().map(|text| {
             let buffer = text.buffer();
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .to_string()
         });
         let alpha_visible = popup.is_visible();
         let alpha_accepted = preview.generation.accepts(old);
-        println!("preview-tab-receipt alpha_visible={alpha_visible} alpha_accepted={alpha_accepted} body={stale_body:?}");
-        assert!(!alpha_visible && !alpha_accepted, "inactive tab kept its Quick Preview");
+        println!(
+            "preview-tab-receipt alpha_visible={alpha_visible} alpha_accepted={alpha_accepted} body={stale_body:?}"
+        );
+        assert!(
+            !alpha_visible && !alpha_accepted,
+            "inactive tab kept its Quick Preview"
+        );
         assert!(stale_body.is_none_or(|body| !body.contains("ALPHA-ONLY")));
 
         assert!(selection.select_item(0, true));
         action("win.quick-preview", None);
         until("exact beta preview content", &|| {
-            preview.current.borrow().as_ref().and_then(|view| view.text.upgrade())
+            preview
+                .current
+                .borrow()
+                .as_ref()
+                .and_then(|view| view.text.upgrade())
                 .is_some_and(|text| {
                     let buffer = text.buffer();
                     buffer.text(&buffer.start_iter(), &buffer.end_iter(), true) == "BETA-ONLY"
