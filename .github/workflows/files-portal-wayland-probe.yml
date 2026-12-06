@@ -40,8 +40,11 @@ jobs:
           cp portal/dist/jwm-portals.conf "$XDG_DESKTOP_PORTAL_DIR/"
           cp portal/dist/jwm-portals.conf "$out/"
           unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
-          /usr/bin/python3 -m py_compile crates/jwm_files/tests/browser-upload-wayland-probe.py
-          timeout 90s dbus-run-session -- /usr/bin/python3 crates/jwm_files/tests/portal-chooser-wayland-probe.py "$root" "$out" "$broker" "$(command -v google-chrome)"
+          driver="crates/jwm_files/tests/browser-upload-wayland-probe.py"
+          chrome=$(command -v google-chrome)
+          test -f "$driver" && test -x "$chrome"
+          /usr/bin/python3 -m py_compile "$driver"
+          timeout 90s dbus-run-session -- /usr/bin/python3 "$driver" "$root" "$out" "$broker" "$chrome"
           grep -F "Using portal configuration file '$XDG_DESKTOP_PORTAL_DIR/jwm-portals.conf'" "$out/broker.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
