@@ -88,6 +88,7 @@ jobs:
           cargo clippy --locked --manifest-path crates/jwm_content_recent/Cargo.toml --all-targets -- -D warnings
           desktop-file-validate crates/jwm_music/dist/org.jwm.Music.desktop crates/jwm_video/dist/org.jwm.Video.desktop
       - name: Exercise library and actual GStreamer playback
+        id: media-build
         run: |
           mkdir -p artifacts/content-suite
           set -o pipefail
@@ -115,6 +116,9 @@ jobs:
             --test network_playback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-http-core.log
           cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
           cargo build --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video
+      - name: Exercise Music GTK controls
+        run: |
+          set -o pipefail
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py \
             2>&1 | tee artifacts/content-suite/music-gtk.log
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/lyrics-smoke.py \
@@ -123,18 +127,29 @@ jobs:
             2>&1 | tee artifacts/content-suite/music-effects.log
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/commands-smoke.py \
             2>&1 | tee artifacts/content-suite/music-commands.log
+      - name: Exercise Video GTK controls
+        if: ${{ !cancelled() && steps.media-build.outcome == 'success' }}
+        run: |
+          set -o pipefail
           /usr/bin/python3 crates/jwm_video/tests/gtk-mpris.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-mpris.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-queue.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-queue-gtk.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-palette.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-commands.log
-          /usr/bin/python3 crates/jwm_video/tests/gtk-subtitle-delay.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
-            2>&1 | tee artifacts/content-suite/video-subtitle-gtk.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-thumbnails.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-thumbnail-gtk.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-network.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-http-gtk.log
+      - name: Check Video subtitle pixels independently
+        if: ${{ !cancelled() && steps.media-build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          /usr/bin/python3 crates/jwm_video/tests/gtk-subtitle-delay.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
+            2>&1 | tee artifacts/content-suite/video-subtitle-gtk.log
+      - name: Verify media plugins and native installation
+        run: |
+          set -o pipefail
           python3 scripts/test-content-gstreamer.py --output-dir artifacts/content-suite/gstreamer
           /usr/bin/python3 scripts/test-native-content-install.py --target-dir "$GITHUB_WORKSPACE/target" \
             2>&1 | tee artifacts/content-suite/native-install.log
