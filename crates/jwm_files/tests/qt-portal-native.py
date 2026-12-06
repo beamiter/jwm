@@ -56,6 +56,12 @@ def main():
     second.write_bytes(second_payload)
     saved = corpus / "另存为 % proof.txt"
     cancelled = corpus / "取消另存为.txt"
+    multi_root = root / "multiple fixture"
+    multi_root.mkdir()
+    multi_files = (multi_root / chosen.name, multi_root / second.name)
+    multi_files[0].write_bytes(payload)
+    multi_files[1].write_bytes(second_payload)
+    (multi_root / "000 unrelated.txt").write_bytes(b"unselected decoy\n")
     connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
     def call(dest, obj, interface, name, params, result):
@@ -169,25 +175,21 @@ def main():
         def snapshot(stage):
             run("import", "-window", window, str(out / (title.replace(" ", "-") + "-" + stage + ".png")),
                 stdout=subprocess.DEVNULL)
-        for index, path in enumerate(files):
-            node, (_, cy) = hit(path.name)
-            cell_x, _, cell_w, _ = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-            cx = cell_x + min(24, cell_w // 2)
-            assert x <= cx < x + width and y <= cy < y + height
-            assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
-            if index and selected(path):
-                continue
-            run("xdotool", "mousemove", str(cx), str(cy), "sleep", "0.12")
-            if index:
-                try:
-                    run("xdotool", "keydown", "Control_L", "sleep", "0.12",
-                        "click", "1", "sleep", "0.12", "keyup", "Control_L")
-                finally:
-                    run("xdotool", "keyup", "Control_L")
-            else:
-                run("xdotool", "click", "1")
-            snapshot("after-click-" + str(index))
-            wait(lambda: selected(path), "exact selected file " + path.name)
+        node, (_, cy) = hit(files[0].name)
+        cell_x, _, cell_w, cell_h = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+        cx = cell_x + min(24, cell_w // 2)
+        assert x <= cx < x + width and y <= cy < y + height
+        assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
+        run("xdotool", "mousemove", str(cx), str(cy), "sleep", "0.12", "click", "1")
+        snapshot("after-single-click")
+        wait(lambda: selected(files[0]), "exact selected file " + files[0].name)
+        if len(files) == 2:
+            _, (_, other_y) = hit(files[1].name)
+            assert 0 < abs(other_y - cy) <= cell_h + 6, "fixture must have adjacent exact rows"
+            xkey(window, "shift+Down" if other_y > cy else "shift+Up")
+            snapshot("after-native-range")
+        else:
+            assert len(files) == 1
         for path in files:
             wait(lambda: selected(path), "all previously selected files remain selected " + path.name)
         print("XTEST exact multi-selection " + json.dumps([p.name for p in files], ensure_ascii=False), flush=True)
@@ -198,9 +200,10 @@ def main():
         nonlocal active
         assert active is None
         mode = "save" if method == "SaveFile" else ("multiple" if multiple else "open")
+        location = multi_root if multiple else corpus
         label = "JWM test save" if method == "SaveFile" else ("JWM test open both" if multiple else "JWM test open")
         before = monitor_path.stat().st_size
-        active = subprocess.Popen((str(client), mode, title, str(corpus), name or "", label),
+        active = subprocess.Popen((str(client), mode, title, str(location), name or "", label),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         window = wait(lambda: x11_title(title), case + " GTK portal dialog")
         actual_pid = run("xdotool", "getwindowpid", window, capture_output=True, text=True).stdout.strip()
@@ -233,7 +236,7 @@ def main():
             # GTK, prove exact visible row identities, then click accept.
             xkey(window, "ctrl+l")
             time.sleep(.15)
-            run("xclip", "-selection", "clipboard", "-in", input=os.fsencode(str(corpus) + "/"),
+            run("xclip", "-selection", "clipboard", "-in", input=os.fsencode(str(location) + "/"),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             xkey(window, "ctrl+v")
             time.sleep(.15)
@@ -275,9 +278,9 @@ def main():
                 uri = urlsplit(raw)
                 assert uri.scheme == "file" and uri.netloc in ("", "localhost") and not uri.query and not uri.fragment
                 path = Path(unquote(uri.path, errors="strict"))
-                assert path.parent == corpus and path in expected and path not in mapped, receipt
+                assert path.parent == location and path in expected and path not in mapped, receipt
                 data = path.read_bytes()
-                assert data == (payload if path == chosen else second_payload)
+                assert data == (payload if path == multi_files[0] else second_payload)
                 mapped[path] = hashlib.sha256(data).hexdigest()
             assert set(mapped) == set(expected)
             receipt["selected_sha256"] = {p.name: digest for p, digest in mapped.items()}
@@ -306,8 +309,8 @@ def main():
         one("open-dismiss", "OpenFile", dismiss="escape")
         one("save", "SaveFile", saved, saved.name)
         one("save-cancel", "SaveFile", name=cancelled.name, dismiss="button")
-        one("open-multiple", "OpenFile", (chosen, second), multiple=True)
-        one("open-multiple-cancel", "OpenFile", (chosen, second), dismiss="button", multiple=True)
+        one("open-multiple", "OpenFile", multi_files, multiple=True)
+        one("open-multiple-cancel", "OpenFile", multi_files, dismiss="button", multiple=True)
         assert not cancelled.exists() and decoy.read_bytes() == b"do not select this file\n"
     finally:
         if active is not None and active.poll() is None:
