@@ -1332,4 +1332,94 @@ mod tests {
             "real root workers: two admitted, third staged, released permit reused by a new root only"
         );
     }
+
+    #[cfg(feature = "watched-name-search")]
+    #[test]
+    #[ignore = "requires a disposable private mount namespace with passwordless sudo"]
+    fn real_mount_change_rejects_watched_page_and_shown_selection() {
+        use jwm_file_core::{
+            DirectoryHandle, FileKind,
+            watched_name_catalogue::{WatchedNameCatalogue, WatchedNameError},
+        };
+        use std::{path::Path, process::Command};
+
+        let outer = std::env::var_os("JWM_OUTER_MOUNT_NAMESPACE").unwrap();
+        let inner = fs::read_link("/proc/self/ns/mnt").unwrap();
+        assert_ne!(inner.as_os_str(), outer, "do not mount in the outer namespace");
+        assert!(
+            !Command::new("id").arg("-u").output().unwrap().stdout.starts_with(b"0\n"),
+            "the Files test binary must run as the unprivileged runner user",
+        );
+
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "jwm-real-watched-mount-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        )));
+        let root = fixture.0.join("root");
+        let nested = root.join("nested");
+        let source = fixture.0.join("shadow");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&source).unwrap();
+        fs::write(nested.join("chosen.txt"), b"original child").unwrap();
+        fs::write(source.join("chosen.txt"), b"shadow child").unwrap();
+        let root_id = DirectoryHandle::open(&root).unwrap().identity();
+        let cancel = Cancellation::default();
+        let make = || {
+            let path = root.clone();
+            WatchedNameCatalogue::build(
+                &root, root_id, OPTIONS, &cancel, move || cache::hint_mount_snapshot(&path),
+            )
+            .unwrap()
+        };
+        let mut query = make();
+        let mut selection = make();
+        query.maintain().unwrap();
+        selection.maintain().unwrap();
+        let listed = selection
+            .query_page("chosen", Some(FileKind::Regular), false, None, &cancel)
+            .unwrap();
+        let chosen = &listed.rows[0];
+        assert_eq!(chosen.raw_path, b"nested/chosen.txt");
+        let original = fs::metadata(nested.join("chosen.txt")).unwrap();
+
+        let command = |verb: &str, arguments: &[&Path]| {
+            Command::new("sudo").args(["-n", verb, "--"]).args(arguments)
+                .status().unwrap().success()
+        };
+        assert!(Command::new("sudo").args(["-n", "mount", "--bind", "--"])
+            .arg(&source).arg(&nested).status().unwrap().success());
+        struct Unmount<'a>(&'a Path);
+        impl Drop for Unmount<'_> {
+            fn drop(&mut self) {
+                let _ = Command::new("sudo").args(["-n", "umount", "--"]).arg(self.0).status();
+            }
+        }
+        let cleanup = Unmount(&nested);
+        assert!(cache::hint_mount_snapshot(&root).is_none(), "strict nested mount must be observed");
+        assert_ne!(fs::metadata(nested.join("chosen.txt")).unwrap().ino(), original.ino());
+        assert_eq!(fs::read(nested.join("chosen.txt")).unwrap(), b"shadow child");
+        // No background call between the mount and these foreground requests.
+        assert_eq!(
+            query.query_page("chosen", None, false, None, &cancel).unwrap_err(),
+            WatchedNameError::Invalidated,
+        );
+        assert_eq!(
+            selection.validate_member(
+                Path::new("nested/chosen.txt"), chosen.parent_identity, chosen.item_identity,
+                chosen.activation_kind.unwrap(), &cancel,
+            ),
+            Err(WatchedNameError::Invalidated),
+        );
+        assert!(command("umount", &[&nested]));
+        // Namespace teardown also releases the fixture on any assertion failure.
+        std::mem::forget(cleanup);
+        assert!(cache::hint_mount_snapshot(&root).is_some());
+        assert_eq!(fs::metadata(nested.join("chosen.txt")).unwrap().ino(), original.ino());
+        assert_eq!(fs::read(nested.join("chosen.txt")).unwrap(), b"original child");
+        assert_eq!(selection.check_live(), Err(WatchedNameError::Invalidated));
+        let fresh = make().query_page("chosen", None, false, None, &cancel).unwrap();
+        assert_eq!(fresh.rows[0].item_identity, chosen.item_identity);
+        println!("private-mount same_name_rejected=true exact_original_restored=true foreground_without_monitor=true");
+    }
 }
