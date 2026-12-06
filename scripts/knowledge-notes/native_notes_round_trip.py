@@ -18,6 +18,10 @@ from editor_window_receipt import reader_receipt
 from notes_key_sequence import follow_citation, persist_before_follow, send_key, xdotool
 
 
+class ReceiptNotReady(RuntimeError):
+    """The new window exists, but has not painted the expected excerpt yet."""
+
+
 def until(description, observe, transient=(), seconds=10):
     until_time = time.monotonic() + seconds
     last = None
@@ -189,9 +193,13 @@ def main():
     baseline_source = fixture["source_text"].encode()
     if note.read_bytes() != initial or source.read_bytes() != baseline_source:
         raise RuntimeError("test fixture changed before launch")
-    files = subprocess.Popen([str(program), str(expected_root)], env=env, start_new_session=True)
+    # Enter the owning knowledge space through the real public citation route.
+    # This is setup only; the proof below still needs new Notes → Files delivery.
+    initial_route = [str(program), "--open-anchor", fixture["excerpt_uri"]]
+    files = subprocess.Popen(initial_route, env=env, start_new_session=True)
     try:
         transient = (GLib.Error,)
+        print("Started Files through the public citation CLI", flush=True)
         xwindow = until("one initial Files window", lambda: next(iter(ws)) if len(ws := xsearch("--pid", str(files.pid))) == 1 else None)
         files_app = until("Files accessibility root", lambda: app(files.pid), transient)
 
@@ -202,17 +210,10 @@ def main():
                                               require_action=require_action), transient)
 
         xdotool("windowfocus", "--sync", xwindow)
-        # GtkMenuButton exposes both a push button and its internal toggle;
-        # only the toggle is the clickable control.
-        activate(control("视图", {roles.TOGGLE_BUTTON}, require_action=True))
-        activate(control("知识库", {roles.MENU_ITEM, roles.CHECK_MENU_ITEM},
-                         require_action=True))
-        combo = control("知识空间", {roles.COMBO_BOX})
-        click(combo, Atspi, xwindow)
-        activate(control(fixture["space"], {roles.MENU_ITEM, roles.RADIO_MENU_ITEM,
-                                            roles.CHECK_MENU_ITEM},
-                         require_action=True))
+        # Select the registered Markdown document, not the read-only excerpt.
+        # It exists only in the citation's owning knowledge space.
         click(control(str(note), {roles.LABEL}), Atspi, xwindow)
+        print("Selected the registered Markdown document", flush=True)
         activate(control("在 Notes 中编辑", {roles.PUSH_BUTTON}, require_action=True))
         print("Files accepted the scoped Notes handoff action", flush=True)
 
@@ -241,6 +242,7 @@ def main():
             return matches[0] if len(matches) == 1 else None
 
         wid, notes_pid = until("real sibling Notes window", observed_editor)
+        print("Observed real Notes sibling and exact notebook launch", flush=True)
         notes_app = until("Notes accessibility root", lambda: app(notes_pid), transient)
         xdotool("windowfocus", "--sync", wid)
         until("focused Notes editor", lambda: any(
@@ -278,17 +280,20 @@ def main():
                 return None
             try:
                 return next(iter(windows - original_windows)), reader_receipt(Atspi, traverse(new[0]), fixture)
-            except ValueError:
-                return None
+            except ValueError as error:
+                raise ReceiptNotReady(str(error)) from error
 
-        new_window, receipt = until("new Files window and exact second quote", routed, transient)
+        new_window, receipt = until(
+            "new Files window and exact second quote", routed, (*transient, ReceiptNotReady)
+        )
         if wid not in xsearch("--pid", str(notes_pid)):
             raise RuntimeError("Notes closed instead of keeping the note open")
         if source.read_bytes() != baseline_source or note.read_bytes() != initial + suffix:
             raise RuntimeError("source or saved note changed after citation follow")
         args.evidence.write_text(json.dumps({
             "schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
-            "backend": "private X11 with AT-SPI", "files_window": xwindow, "notes_window": wid,
+            "backend": "private X11 with AT-SPI",
+            "entry": "public Files citation route; selected the scoped Markdown document", "files_window": xwindow, "notes_window": wid,
             "routed_window": new_window, "excerpt_uri": fixture["excerpt_uri"],
             "save": asdict(save), "predates_autosave": save.predates_autosave,
             "receipt": asdict(receipt), "citation_input": "typed fixture URI, not clipboard",
