@@ -1,0 +1,80 @@
+name: Files first-visible versus action-ready keyboard pilot
+on:
+  push:
+    branches: [ci/files-listing-key-readiness-dec6]
+permissions:
+  contents: read
+jobs:
+  native-pairs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool dbus-x11 fonts-noto-cjk
+      - name: Build exact release test client
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/listing-key"
+          mkdir -p "$out"
+          git rev-parse HEAD 'HEAD^' 'HEAD^{tree}' > "$out/checkout.txt"
+          cp crates/jwm_files/src/bench_ui.rs "$out/probe.rs"
+          cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml \
+            --bin jwm-files --no-run --message-format=json |
+          jq -er 'select(.reason=="compiler-artifact" and .target.name=="jwm-files" and .profile.test and .executable!=null)|.executable' > "$out/executable.txt"
+          test "$(wc -l < "$out/executable.txt")" -eq 1
+          sha256sum "$out/probe.rs" "$(cat "$out/executable.txt")" > "$out/digests.sha256"
+      - name: Observe one native key on separate fresh X11 windows
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/listing-key"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+          python3 - "$out" <<'PY'
+          import itertools, os, pathlib, subprocess, sys
+          out=pathlib.Path(sys.argv[1])
+          fixture=out/'fixture'
+          fixture.mkdir(mode=0o700)
+          (fixture/'00-fresh-window-probe').write_bytes(b'unique-first-entry\n')
+          for i in range(1,100000):
+              (fixture/f'entry-{i:06}').touch(exist_ok=False)
+          executable=(out/'executable.txt').read_text().strip()
+          profile=out/'profile'
+          profile.mkdir(mode=0o700)
+          env=dict(os.environ, GDK_BACKEND='x11', GSK_RENDERER='cairo',
+                   XDG_CONFIG_HOME=str(profile/'config'), XDG_DATA_HOME=str(profile/'data'),
+                   XDG_CACHE_HOME=str(profile/'cache'), XDG_STATE_HOME=str(profile/'state'),
+                   JWM_FILE_FRESH_WINDOW_ROOT=str(fixture),
+                   JWM_FILE_FRESH_WINDOW_ENTRIES='100000', JWM_FILE_LIST_TRACE='1')
+          samples=[('warmup','none')]
+          for n, order in enumerate(itertools.permutations(("none","first","committed")),1):
+              samples.extend((f'{n:02d}-{mode}',mode) for mode in order)
+          for label, mode in samples:
+              result=subprocess.run([executable,'bench_ui::fresh_window_child','--exact',
+                                     '--ignored','--nocapture','--test-threads=1'],
+                                    env=dict(env,JWM_FILE_LISTING_KEY_PILOT=mode),
+                                    capture_output=True,timeout=25)
+              raw=result.stdout+result.stderr
+              (out/f'{label}.log').write_bytes(raw)
+              print(label, *[s for s in raw.decode(errors='replace').splitlines() if
+                   'JWM_LIST_ACTION' in s or 'first_painted_rows=' in s ], flush=True)
+              if result.returncode:
+                  sys.stderr.buffer.write(raw)
+                  result.check_returncode()
+              assert raw.count(b'JWM_LIST_ACTION') == 1
+              assert raw.count(b'JWM_FILES_FIRST_CORRECT_ROW_PAINTED') == 1
+              assert raw.count(b'JWM_FILES_FRESH_WINDOW_PAINTED') == 1
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-listing-native-key-readiness
+          path: |
+            ${{ runner.temp }}/listing-key/*.txt
+            ${{ runner.temp }}/listing-key/*.sha256
+            ${{ runner.temp }}/listing-key/*.rs
+            ${{ runner.temp }}/listing-key/*.log
+          retention-days: 7

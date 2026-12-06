@@ -590,6 +590,99 @@ fn measure_first_grid_paint(window: &gtk::Window, entries: u32) -> (Duration, gt
     (confirmed.duration_since(start), grid)
 }
 
+
+// X11-only pilot. The observer never handles or synthesizes a GTK event.
+struct ListingKeyProbe {
+    mode: String,
+    attempted: Cell<Option<Instant>>,
+    received: Cell<Option<(bool, u32, bool, u64)>>,
+}
+
+impl ListingKeyProbe {
+    fn send(&self, window: &gtk::Window, list: &gtk::ListView) {
+        if self.attempted.get().is_some() {
+            return;
+        }
+        assert!(list.grab_focus(), "prepare the list keyboard target");
+        assert!(window.is_mapped());
+        self.attempted.set(Some(Instant::now()));
+        thread::spawn(|| {
+            let out = std::process::Command::new("xdotool")
+                .args(["search", "--onlyvisible", "--pid", &std::process::id().to_string()])
+                .output().expect("search private native X11 window");
+            assert!(out.status.success());
+            let ids = std::str::from_utf8(&out.stdout).unwrap();
+            let ids = ids.lines().collect::<Vec<_>>();
+            assert_eq!(ids.len(), 1, "exactly one visible window for test PID: {ids:?}");
+            let out = std::process::Command::new("timeout")
+                .args(["3s", "xdotool", "windowfocus", "--sync", ids[0],
+                       "key", "--clearmodifiers", "Home"])
+                .output().expect("send native Home");
+            assert!(out.status.success(), "{:?}", out);
+        });
+    }
+}
+
+fn listing_key_probe(
+    window: &gtk::Window,
+    list: &gtk::ListView,
+) -> Option<Rc<ListingKeyProbe>> {
+    let mode = std::env::var("JWM_FILE_LISTING_KEY_PILOT").ok()?;
+    assert!(matches!(mode.as_str(), "first" | "committed" | "none"));
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    let probe = Rc::new(ListingKeyProbe {
+        mode,
+        attempted: Cell::new(None),
+        received: Cell::new(None),
+    });
+    let controller = gtk::EventControllerKey::new();
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak_window = window.downgrade();
+    let weak_list = list.downgrade();
+    controller.connect_key_pressed({
+        let probe = probe.clone();
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Home {
+                let attempt = probe.attempted.get().expect("unexpected Home");
+                let list = weak_list.upgrade().unwrap();
+                let model = list.model().unwrap();
+                let window = weak_window.upgrade().unwrap();
+                let focus = gtk::prelude::GtkWindowExt::focus(&window);
+                let focused = window.is_active() && focus.is_some_and(|w| {
+                    let view: &gtk::Widget = list.upcast_ref();
+                    &w == view || w.is_ancestor(view)
+                });
+                assert!(probe.received.replace(Some((
+                    model.is::<gtk::NoSelection>(), model.n_items(), focused,
+                    attempt.elapsed().as_micros().try_into().unwrap(),
+                ))).is_none(), "unexpected additional Home");
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(controller);
+    Some(probe)
+}
+
+fn listing_key_result(list: &gtk::ListView, probe: &ListingKeyProbe) {
+    if probe.attempted.get().is_some() {
+        until(|| probe.received.get().is_some());
+    }
+    let deadline = Instant::now() + Duration::from_millis(120);
+    while Instant::now() < deadline {
+        if !glib::MainContext::default().iteration(false) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let rows = committed_rows(list).unwrap();
+    let current = selection.selection();
+    let selected = crate::selection::positions(&current)
+        .map(|index| rows.native_name_at(index).unwrap()).collect::<Vec<_>>();
+    println!("JWM_LIST_ACTION mode={} delivered={:?} selected={selected:?}",
+        probe.mode, probe.received.get());
+}
+
 #[test]
 #[ignore = "internal child for the private fresh-process UI benchmark"]
 fn fresh_window_child() {
@@ -635,6 +728,8 @@ fn fresh_window_child() {
     let window = app.active_window().unwrap();
     let expected_title = crate::browser_title(fixture.as_os_str());
     let list = primary_list(&window);
+    let key_probe = listing_key_probe(&window, &list);
+    assert!(key_probe.is_none() || measure_first);
     let expected: u32 = std::env::var("JWM_FILE_FRESH_WINDOW_ENTRIES")
         .unwrap()
         .parse()
@@ -653,6 +748,8 @@ fn fresh_window_child() {
         let handler = clock.connect_after_paint({
             let observed = observed.clone();
             let list = list.clone();
+            let weak_window = window.downgrade();
+            let key_probe = key_probe.clone();
             move |_| {
                 if observed.get().is_none()
                     && visit(list.upcast_ref(), &mut |widget| {
@@ -668,6 +765,9 @@ fn fresh_window_child() {
                         selection.n_items(),
                         selection.is::<gtk::NoSelection>(),
                     )));
+                    if let Some(probe) = key_probe.as_ref().filter(|p| p.mode == "first") {
+                        probe.send(&weak_window.upgrade().unwrap(), &list);
+                    }
                     println!("{FRESH_FIRST_ROW}");
                     std::io::Write::flush(&mut std::io::stdout()).unwrap();
                 }
@@ -743,6 +843,12 @@ fn fresh_window_child() {
                 display_ms(confirmed - allocated)
             );
         }
+    }
+    if let Some(probe) = key_probe {
+        if probe.mode == "committed" {
+            probe.send(&window, &list);
+        }
+        listing_key_result(&list, &probe);
     }
     let grid = measure_grid.then(|| {
         let start = Instant::now();
