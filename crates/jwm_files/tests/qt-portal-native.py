@@ -161,23 +161,35 @@ def main():
             return wait(find, "visible exact file cell " + name)
 
         x, y, width, height = bounds
-        for index, path in enumerate(files):
-            _, (cx, cy) = hit(path.name)
-            assert x <= cx < x + width and y <= cy < y + height
-            assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
-            if index:
-                run("xdotool", "keydown", "Control_L")
-            try:
-                run("xdotool", "mousemove", str(cx), str(cy), "click", "1")
-            finally:
-                if index:
-                    run("xdotool", "keyup", "Control_L")
         def selected(path):
             node, _ = hit(path.name)
             return True if any(item is not None and item.getState().contains(pyatspi.STATE_SELECTED)
                                for item in (node, node.parent)) else None
-        for path in files:
+
+        def snapshot(stage):
+            run("import", "-window", window, str(out / (title.replace(" ", "-") + "-" + stage + ".png")),
+                stdout=subprocess.DEVNULL)
+        for index, path in enumerate(files):
+            node, (_, cy) = hit(path.name)
+            cell_x, _, cell_w, _ = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+            cx = cell_x + min(24, cell_w // 2)
+            assert x <= cx < x + width and y <= cy < y + height
+            assert run("xdotool", "getwindowfocus", capture_output=True, text=True).stdout.strip() == window
+            if index and selected(path):
+                continue
+            run("xdotool", "mousemove", str(cx), str(cy), "sleep", "0.12")
+            if index:
+                try:
+                    run("xdotool", "keydown", "Control_L", "sleep", "0.12",
+                        "click", "1", "sleep", "0.12", "keyup", "Control_L")
+                finally:
+                    run("xdotool", "keyup", "Control_L")
+            else:
+                run("xdotool", "click", "1")
+            snapshot("after-click-" + str(index))
             wait(lambda: selected(path), "exact selected file " + path.name)
+        for path in files:
+            wait(lambda: selected(path), "all previously selected files remain selected " + path.name)
         print("XTEST exact multi-selection " + json.dumps([p.name for p in files], ensure_ascii=False), flush=True)
 
     def one(case, method, expected=None, name=None, dismiss=None, multiple=False):
@@ -292,10 +304,10 @@ def main():
         one("open", "OpenFile", chosen)
         one("open-cancel", "OpenFile", dismiss="button")
         one("open-dismiss", "OpenFile", dismiss="escape")
-        one("open-multiple", "OpenFile", (chosen, second), multiple=True)
-        one("open-multiple-cancel", "OpenFile", (chosen, second), dismiss="button", multiple=True)
         one("save", "SaveFile", saved, saved.name)
         one("save-cancel", "SaveFile", name=cancelled.name, dismiss="button")
+        one("open-multiple", "OpenFile", (chosen, second), multiple=True)
+        one("open-multiple-cancel", "OpenFile", (chosen, second), dismiss="button", multiple=True)
         assert not cancelled.exists() and decoy.read_bytes() == b"do not select this file\n"
     finally:
         if active is not None and active.poll() is None:
