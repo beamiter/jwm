@@ -1048,9 +1048,20 @@ class Native:
         self.key("ctrl+w", "close the focused first external document")
         self.wait(lambda: not self.windows(TITLE), "first document window did not close")
         self.focus(panel)
-        tree = self.wait(lambda: (lambda t: t if self.retained_search(t, paths, first) else None)(self.snapshot()),
-                         "the exact original panel did not retain query and first selection")
-        rows = self.result_rows(tree)
+        def retained_geometry():
+            tree = self.snapshot()
+            if not self.retained_search(tree, paths, first):
+                return None
+            rows = self.result_rows(tree)
+            geometry = self.result_geometry(tree, rows)
+            if not all(item["ready"] for item in geometry):
+                return None
+            for row, item in zip(rows, geometry, strict=True):
+                row["geometry"] = item
+            return rows
+
+        rows = self.wait(retained_geometry,
+                         "the original panel did not retain identifiable allocated result rows")
         self.click_result(rows[paths.index(second)], rows)
         selected = self.wait(
             lambda: (lambda t: t if self.retained_search(t, paths, second) else None)(self.snapshot()),
