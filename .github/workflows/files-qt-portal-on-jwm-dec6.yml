@@ -50,7 +50,7 @@ jobs:
           sha256sum target/release/jwm target/release/jwm-tool "$RUNNER_TEMP/qt-wayland-focus-probe" > "$out/executables.sha256"
           broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
           /usr/bin/python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm \
-            --jwm-tool target/release/jwm-tool --portal-probe crates/jwm_files/tests/browser-upload-portal-wayland.py \
+            --jwm-tool target/release/jwm-tool --portal-probe crates/jwm_files/tests/qt-portal-jwm-focus.py \
             --broker "$broker" --chrome "$RUNNER_TEMP/qt-wayland-focus-probe" --evidence "$out"
           grep -F "Using portal configuration file" "$out/broker.log" | grep -F "/portal-descriptors/jwm-portals.conf"
           printf '%s\n' 'Private nested JWM Wayland, real Qt and GTK, staged shipped portal configuration. Key injected into outer private X11 host; no actual installed login or physical-device claim.' > "$out/limits.txt"
