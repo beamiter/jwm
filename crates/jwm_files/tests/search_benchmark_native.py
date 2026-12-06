@@ -1033,6 +1033,56 @@ class Native:
         self.event("native-search-retained-after-open", outside_task_clock=True,
                    validation_started_ns=started_ns, observed_tree=tree)
 
+    def verify_second_open(self, paths, first, first_receipt, trial):
+        """Exercise a real focus handoff without issuing another search."""
+        if len(paths) != 2 or first not in paths:
+            raise RuntimeError("continuation fixture requires exactly two distinguishable results")
+        panel = self.panel
+        second = next(path for path in paths if path != first)
+        started_ns = time.monotonic_ns()
+        self.deadline = started_ns / 1e9 + self.config["post_validation_timeout_ms"] / 1000
+        before_actions = self.actions
+        before = self.wait(lambda: next((w for w, _ in self.windows(TITLE)), None),
+                           "first external document window disappeared")
+        self.focus(before)
+        self.key("ctrl+w", "close the focused first external document")
+        self.wait(lambda: not self.windows(TITLE), "first document window did not close")
+        self.focus(panel)
+        tree = self.wait(lambda: (lambda t: t if self.retained_search(t, paths, first) else None)(self.snapshot()),
+                         "the exact original panel did not retain query and first selection")
+        rows = self.result_rows(tree)
+        self.click_result(rows[paths.index(second)], rows)
+        selected = self.wait(
+            lambda: (lambda t: t if self.retained_search(t, paths, second) else None)(self.snapshot()),
+            "the original panel did not select the second duplicate")
+        self.capture(trial + "-continuation-selected", selected)
+        offset = self.viewer_events.stat().st_size
+        self.key("Return", "open the second duplicate from the retained results")
+        receipt = self.wait(lambda: self.opened_receipt(offset), "second document did not draw")
+        truth = self.manifest["target_paths"][second]
+        if (self.relative(Path(receipt["opened_path"])) != second
+                or receipt["opened_content"] != truth["content"]
+                or receipt["opened_sha256"] != truth["sha256"]
+                or receipt["opened_sha256"] == first_receipt["opened_sha256"]
+                or receipt["paint_boundary"] != "gdk-frame-clock-after-paint"
+                or receipt["read_started_ns"] <= started_ns
+                or receipt["after_paint_monotonic_ns"] <= receipt["read_started_ns"]):
+            raise RuntimeError("second open did not draw the distinct intended file")
+        viewer = self.wait(lambda: next((w for w, _ in self.windows(TITLE)), None),
+                           "second external viewer window did not map")
+        viewed = self.wait(lambda: (lambda t: t if any(receipt["opened_content"].strip() == s.strip()
+                                                       for n in t["nodes"] if n.get("showing")
+                                                       for s in self.strings(n)) else None)(self.snapshot(viewer)),
+                           "second document content was not visibly accessible")
+        self.capture(trial + "-continuation-opened", viewed)
+        if self.panel != panel:
+            raise RuntimeError("search window identity changed")
+        self.event("native-same-panel-second-open", outside_task_clock=True, panel=panel,
+                   first_window=before, second_window=viewer, first_target=first,
+                   second_target=second, original_query=self.query,
+                   first_receipt=first_receipt, second_receipt=receipt,
+                   continuation_started_ns=started_ns, continuation_actions=self.actions - before_actions)
+
     def trial(self, number, target, warmup=False):
         trial = f"{self.app}-{self.config['surface']}-{'warmup-' if warmup else ''}{number:03d}"
         self.trace = {"schema": "jwm-search-native-trace-1", "trial": trial,
@@ -1130,7 +1180,7 @@ class Native:
             # visible open endpoint, with their own independent timeout.
             if self.app == "jwm-files":
                 row["post_validation_stage"] = "verify-retained-search"
-                self.verify_retained_search(paths, target)
+                self.verify_second_open(paths, target, opened, trial)
                 row["post_validation_stage"] = "completed"
             else:
                 self.post_validate_results(trial, paths, row)

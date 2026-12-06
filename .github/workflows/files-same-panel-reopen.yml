@@ -1,0 +1,84 @@
+name: Files native same-panel external document continuation
+on:
+  push:
+    branches: [ci/files-same-panel-reopen-dec6]
+permissions:
+  contents: read
+jobs:
+  x11:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 32
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install private X11 and default Files build dependencies
+        run: |
+          pacman -S --noconfirm --needed gcc pkgconf glib2 fontconfig zlib \
+            libarchive xdg-utils mesa xorg-server-xvfb xorg-xauth xdotool xclip dbus \
+            noto-fonts-cjk imagemagick python python-gobject gtk3 at-spi2-core desktop-file-utils \
+            gtk4 glib2-devel libjpeg-turbo rust python-atspi python-pillow xorg-xprop
+          useradd -M files-test
+      - name: Build default Files only
+        run: |
+          set -euo pipefail
+          dir="/tmp/fr-${GITHUB_RUN_ID}"
+          install -d -m 0700 -o files-test "$dir"
+          git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD 'HEAD^{tree}' > "$dir/checkout.txt"
+          export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$RUNNER_TEMP/jwm-target"
+          python -m py_compile crates/jwm_files/tests/search_benchmark_native.py
+          cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml
+          sha256sum "$CARGO_TARGET_DIR/release/jwm-files" > "$dir/binary.sha256"
+      - name: Open both exact duplicates through the same native search window
+        run: |
+          set -euo pipefail
+          dir="/tmp/fr-${GITHUB_RUN_ID}"
+          code=0
+          runuser -u files-test -- /usr/bin/python3 crates/jwm_files/tests/run-search-benchmark.py \
+            --output "$dir/b" --apps jwm-files --build-label release \
+            --jwm-binary "$RUNNER_TEMP/jwm-target/release/jwm-files" --files 10000 \
+            --surfaces fresh --samples 4 --max-attempts 4 \
+            --timeout-ms 30000 --post-validation-timeout-ms 30000 || code=$?
+          echo "benchmark subprocess status: $code"
+          python - "$dir/b" <<'PY'
+          import collections, hashlib, json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          trial_files = list(root.glob("*-jwm-files-*/trials.jsonl"))
+          assert len(trial_files) == 1
+          rows = [json.loads(line) for line in trial_files[0].read_text().splitlines()]
+          assert len(rows) == 4, rows
+          seq = collections.Counter()
+          for row in rows:
+              assert row["outcome"] == "observed", row
+              trace = trial_files[0].parent / row["receipt"]
+              assert hashlib.sha256(trace.read_bytes()).hexdigest() == row["receipt_sha256"]
+              event, = (value for value in json.loads(trace.read_text())["events"]
+                        if value["event"] == "native-same-panel-second-open")
+              assert event["first_target"] == row["expected_target"]
+              assert event["first_target"] != event["second_target"]
+              assert event["continuation_actions"] == 3  # Ctrl+W, exact row, Return
+              seq[event["first_target"]] += 1
+              print(json.dumps({k: event[k] for k in ("panel", "first_target", "second_target",
+                                                       "continuation_actions")}, ensure_ascii=False))
+          assert sorted(seq.values()) == [2, 2], seq
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-native-same-panel-x11
+          path: |
+            /tmp/fr-${{ github.run_id }}/checkout.txt
+            /tmp/fr-${{ github.run_id }}/binary.sha256
+            /tmp/fr-${{ github.run_id }}/b/index.json
+            /tmp/fr-${{ github.run_id }}/b/corpora/*/manifest.json
+            /tmp/fr-${{ github.run_id }}/b/*-jwm-files-*/*.log
+            /tmp/fr-${{ github.run_id }}/b/*-jwm-files-*/*.json
+            /tmp/fr-${{ github.run_id }}/b/*-jwm-files-*/*.jsonl
+            /tmp/fr-${{ github.run_id }}/b/*-jwm-files-*/*.png
+          retention-days: 7
