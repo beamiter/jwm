@@ -161,6 +161,14 @@ impl Toolbar {
             "在当前目录查找",
             "Ctrl+F",
         ));
+        let recursive_search = command(
+            "folder-saved-search-symbolic",
+            "win.search-subdirectories",
+            "查找子目录文件名",
+            "Ctrl+Shift+F",
+        );
+        recursive_search.set_widget_name("jwm-files-find-recursive");
+        tools.append(&recursive_search);
         tools.append(&command(
             "folder-new-symbolic",
             "win.new-folder",
