@@ -821,6 +821,15 @@ impl SearchPanel {
     }
 
     fn show_page(self: &Rc<Self>, direction: Direction, target: Bookmark, page: SearchPage) {
+        #[cfg(feature = "files-hint-validation")]
+        if std::env::var_os("JWM_FILES_HINT_TRACE").is_some_and(|enabled| enabled == "1") {
+            let backend = match page.scope {
+                Some(IndexScope::Hint(_)) => "hint",
+                Some(IndexScope::Staged(_)) => "staged",
+                None => "none",
+            };
+            eprintln!("[watched-hints] page backend={backend}");
+        }
         let previous_selected = self.selected();
         let mut pages = self.pages.borrow_mut();
         match direction {
