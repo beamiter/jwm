@@ -47,15 +47,48 @@ def traverse(root):
     raise RuntimeError("fixture accessibility tree exceeded its bound")
 
 
-def named(root, label, atspi):
-    hits = [
-        n for n in traverse(root)
-        if n.get_name() == label
-        and n.get_state_set().contains(atspi.StateType.SHOWING)
-    ]
-    if len(hits) > 1:
-        raise ValueError(f"ambiguous visible control {label!r}")
-    return hits[0] if hits else None
+def named(nodes, label, atspi, roles, *, require_action=False):
+    """Filter homonymous label children before insisting on one control."""
+    matches = []
+    observed = []
+    for node in nodes:
+        if node.get_name() != label:
+            continue
+        state = node.get_state_set()
+        if not state.contains(atspi.StateType.SHOWING):
+            continue
+        role = node.get_role()
+        observed.append(node.get_role_name())
+        if role not in roles or not state.contains(atspi.StateType.SENSITIVE):
+            continue
+        if require_action and action_index(node) is None:
+            continue
+        matches.append(node)
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous visible control {label!r}; roles={observed[:12]}")
+    return matches[0] if matches else None
+
+
+def action_index(node):
+    action = node.get_action_iface()
+    if action is None:
+        return None
+    count = action.get_n_actions()
+    if not 0 <= count <= 16:
+        raise RuntimeError("unexpected action count")
+    for name in ("click", "activate", "toggle", "press"):
+        matches = [i for i in range(count) if action.get_action_name(i).casefold() == name]
+        if len(matches) > 1:
+            raise RuntimeError(f"ambiguous accessible action {name!r}")
+        if matches:
+            return matches[0]
+    return None
+
+
+def activate(node):
+    index = action_index(node)
+    if index is None or not node.get_action_iface().do_action(index):
+        raise RuntimeError("target did not accept its accessible action")
 
 
 def xsearch(*criteria):
@@ -76,13 +109,18 @@ def pid_for_window(window):
     return int(match[1]) if match else None
 
 
-def click(node, atspi):
-    bounds = node.get_component_iface().get_extents(atspi.CoordType.SCREEN)
+def click(node, atspi, window):
+    component = node.get_component_iface()
+    if component is None:
+        raise RuntimeError("target has no accessible component")
+    # GTK 4.14 implements window-relative extents but returns (0, 0) for SCREEN.
+    bounds = component.get_extents(atspi.CoordType.WINDOW)
     if bounds.width <= 0 or bounds.height <= 0 or min(bounds.x, bounds.y) < 0:
-        raise RuntimeError("control has no visible screen bounds")
+        raise RuntimeError("control has no visible window bounds")
     xdotool(
-        "mousemove", str(bounds.x + bounds.width // 2), str(bounds.y + bounds.height // 2),
-        "click", "1"
+        "mousemove", "--window", window,
+        str(bounds.x + bounds.width // 2), str(bounds.y + bounds.height // 2),
+        "click", "1",
     )
 
 
@@ -157,16 +195,26 @@ def main():
         xwindow = until("one initial Files window", lambda: next(iter(ws)) if len(ws := xsearch("--pid", str(files.pid))) == 1 else None)
         files_app = until("Files accessibility root", lambda: app(files.pid), transient)
 
-        def control(label):
-            return until(label, lambda: named(files_app, label, Atspi), transient)
+        roles = Atspi.Role
+
+        def control(label, accepted, *, require_action=False):
+            return until(label, lambda: named(traverse(files_app), label, Atspi, accepted,
+                                              require_action=require_action), transient)
 
         xdotool("windowfocus", "--sync", xwindow)
-        click(control("视图"), Atspi)
-        click(control("知识库"), Atspi)
-        click(control("知识空间"), Atspi)
-        click(control(fixture["space"]), Atspi)
-        click(control(str(note)), Atspi)
-        click(control("在 Notes 中编辑"), Atspi)
+        # GtkMenuButton exposes both a push button and its internal toggle;
+        # only the toggle is the clickable control.
+        activate(control("视图", {roles.TOGGLE_BUTTON}, require_action=True))
+        activate(control("知识库", {roles.MENU_ITEM, roles.CHECK_MENU_ITEM},
+                         require_action=True))
+        combo = control("知识空间", {roles.COMBO_BOX})
+        click(combo, Atspi, xwindow)
+        activate(control(fixture["space"], {roles.MENU_ITEM, roles.RADIO_MENU_ITEM,
+                                            roles.CHECK_MENU_ITEM},
+                         require_action=True))
+        click(control(str(note), {roles.LABEL}), Atspi, xwindow)
+        activate(control("在 Notes 中编辑", {roles.PUSH_BUTTON}, require_action=True))
+        print("Files accepted the scoped Notes handoff action", flush=True)
 
         def observed_editor():
             # Winit puts Unicode in _NET_WM_NAME, not xdotool's legacy name.
@@ -210,6 +258,7 @@ def main():
             xdotool("type", "--clearmodifiers", "--delay", "3", citation)
 
         save = persist_before_follow(wid, note, initial, initial + suffix, edit)
+        print("Observed the exact saved bytes in the fixture note", flush=True)
         original_windows = xsearch("--pid", str(files.pid))
         original_accessibles = tuple(files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
         if xwindow not in original_windows:
