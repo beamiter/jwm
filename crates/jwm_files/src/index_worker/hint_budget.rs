@@ -24,12 +24,19 @@ impl Budget {
     }
 
     pub(super) fn try_acquire(&self) -> Option<Permit<'_>> {
-        self.live
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.limit).then_some(n + 1)
-            })
-            .ok()?;
-        Some(Permit(self))
+        let mut current = self.live.load(Ordering::Acquire);
+        while current < self.limit {
+            match self.live.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Permit(self)),
+                Err(observed) => current = observed,
+            }
+        }
+        None
     }
 }
 

@@ -222,9 +222,14 @@ impl WatchedNameCatalogue {
         });
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let owner = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| WatchedNameError::Fallback)?;
+        let mut current = NEXT.load(Ordering::Relaxed);
+        let owner = loop {
+            let next = current.checked_add(1).ok_or(WatchedNameError::Fallback)?;
+            match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(id) => break id,
+                Err(observed) => current = observed,
+            }
+        };
         Ok(Self {
             owner,
             root: root.to_owned(),
