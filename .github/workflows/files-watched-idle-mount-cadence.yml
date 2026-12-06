@@ -1,7 +1,7 @@
-name: Files watched session idle resource screen
+name: Files watched idle mount cadence diagnosis
 on:
   push:
-    branches: [ci/files-watched-session-resource-dec6]
+    branches: [ci/files-watched-idle-mount-cadence-dec6]
 permissions:
   contents: read
 jobs:
@@ -24,10 +24,12 @@ jobs:
       - name: Observe native preview identity and route across worker lifetime
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/watched-session-resource"
+          out="$RUNNER_TEMP/watched-idle-cadence"
           mkdir -p "$out"
           git rev-parse HEAD 'HEAD^{tree}' | tee "$out/revision.txt"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/watched-session-target"
+          cargo test --locked --manifest-path crates/jwm_file_core/Cargo.toml --features watched-name-search --lib watched_name_catalogue:: -- --nocapture | tee "$out/storage.log"
+          grep -F '2 passed; 0 failed' "$out/storage.log"
           cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --features watched-name-search --no-run
           export JWM_ROUTE_CLK_TCK="$(getconf CLK_TCK)"
           trial=0
@@ -54,7 +56,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: watched-session-resource
-          path: ${{ runner.temp }}/watched-session-resource
+          name: watched-idle-cadence
+          path: ${{ runner.temp }}/watched-idle-cadence
           if-no-files-found: warn
           retention-days: 14
