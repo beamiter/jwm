@@ -206,7 +206,7 @@ def run(args, root, log):
 
             class Seat:
                 wayland = runtime / socket
-                owner = compositor.pid
+                owner = compositor
 
                 def message(self, *argv):
                     assert argv == ("-t", "get_tree"), argv
