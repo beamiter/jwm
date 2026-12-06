@@ -140,24 +140,29 @@ def main(root, out, broker):
                                     "exact visible chooser cell "+name)
                     choices=list(expected)
                     try:
+                        # GTK can expose a filename inside a composite cell.
+                        # Identify rows in the actual Files table by name.
+                        table_node=wait(lambda:find_by_name("Files",(pyatspi.ROLE_TABLE,)),
+                                        "exact GTK Files table")
+                        table=table_node.queryTable()
+                        assert 0 < table.nRows <= 12 and 0 < table.nColumns <= 16
+                        def named_row(name):
+                            for i in range(table.nRows):
+                                for j in range(table.nColumns):
+                                    content=table.getAccessibleAt(i,j)
+                                    if any(node.name==name and node.getState().contains(pyatspi.STATE_SHOWING)
+                                           for node in accessible(content)):
+                                        yield i
+                                        break
+                        rows={name:one(named_row(name)) for name in [*choices,decoy.name]}
+                        assert None not in rows.values() and len(set(rows.values()))==len(rows), rows
                         for name in choices:
-                            n=cell(name)
-                            parent=n.parent
-                            # GTK3 labels its file list as a tree table on
-                            # this stack; role alone does not select the API.
-                            try:
-                                table=parent.queryTable()
-                            except NotImplementedError:
-                                table=None
-                            if table is not None:
-                                row=table.getRowAtIndex(n.getIndexInParent())
-                                receipt({"selected_via":"table-row","name":name,"row":row,
-                                         "table_role":parent.getRoleName()})
-                                assert row >= 0
-                                if not table.isRowSelected(row):
-                                    assert table.addRowSelection(row), (name,row)
-                            else:
-                                assert parent.querySelection().selectChild(n.getIndexInParent()), (name,parent.getRoleName())
+                            cell(name)
+                            row=rows[name]
+                            receipt({"selected_via":"named-table-row","name":name,"row":row})
+                            if not table.isRowSelected(row):
+                                assert table.addRowSelection(row), (name,row)
+                        assert not table.isRowSelected(rows[decoy.name])
                         for name in choices:
                             wait(lambda: cell(name).getState().contains(pyatspi.STATE_SELECTED) or
                                  cell(name).parent.getState().contains(pyatspi.STATE_SELECTED),
