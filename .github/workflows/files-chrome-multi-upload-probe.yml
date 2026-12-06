@@ -1,0 +1,104 @@
+name: Files Chrome portal multi-select probe
+on:
+  push:
+    branches: [ci/files-chrome-portal-multi-select-dec6]
+permissions:
+  contents: read
+jobs:
+  native-chooser:
+    strategy:
+      fail-fast: false
+      matrix:
+        caller: [chrome]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install private display and real portal providers
+        run: bash scripts/ci-install-deps.sh xvfb xauth dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk xdotool xclip imagemagick python3-gi python3-pyatspi python3-websocket at-spi2-core fonts-noto-cjk
+      - name: Verify the file chooser under the shipped configuration
+        timeout-minutes: 5
+        env:
+          CHOOSER_CALLER: ${{ matrix.caller }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/jwm-files-portal-chooser"
+          mkdir -p "$out"
+          git rev-parse HEAD 'HEAD^{tree}' > "$out/source.txt"
+          dpkg-query -W xdg-desktop-portal xdg-desktop-portal-gtk > "$out/versions.txt"
+          broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
+          gtk=$(dpkg -L xdg-desktop-portal-gtk | grep -E '/portals/gtk\.portal$')
+          test -x "$broker" && test -f "$gtk"
+          (
+            set -euo pipefail
+            mode=shipped
+            root=$(mktemp -d)
+            export HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data"
+            export XDG_CACHE_HOME="$root/cache" XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"
+            export XDG_DESKTOP_PORTAL_DIR="$root/descriptors" XDG_CURRENT_DESKTOP=JWM GDK_BACKEND=x11 LC_ALL=C.UTF-8 NO_AT_BRIDGE=0
+            install -d -m 0700 "$HOME" "$XDG_CONFIG_HOME/xdg-desktop-portal" "$XDG_DATA_HOME" \
+              "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_DESKTOP_PORTAL_DIR"
+            trap 'if mountpoint -q "$XDG_RUNTIME_DIR/doc"; then timeout 3s fusermount3 -uz "$XDG_RUNTIME_DIR/doc"; fi; rm -rf -- "$root"' EXIT
+            cp "$gtk" portal/dist/jwm.portal "$XDG_DESKTOP_PORTAL_DIR/"
+            conf="$XDG_CONFIG_HOME/xdg-desktop-portal/jwm-portals.conf"
+            cp portal/dist/jwm-portals.conf "$conf"
+            cp "$conf" "$out/$mode.conf"
+            # xdg-desktop-portal 1.18.4 also takes config from this override.
+            cp "$conf" "$XDG_DESKTOP_PORTAL_DIR/jwm-portals.conf"
+            args=()
+            case "$CHOOSER_CALLER" in
+              dbus) driver="$GITHUB_WORKSPACE/crates/jwm_files/tests/portal-chooser-native.py" ;;
+              chrome)
+                driver="$GITHUB_WORKSPACE/crates/jwm_files/tests/browser-multi-upload-portal-probe.py"
+                chrome=$(command -v google-chrome)
+                test -x "$chrome"
+                args+=("$chrome")
+                ;;
+              *) exit 2 ;;
+            esac
+            unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+            timeout 95s xvfb-run -a -s '-screen 0 1440x1050x24 -nolisten tcp -noreset' \
+              dbus-run-session -- bash -s -- "$broker" "$out" "$mode" "$root" "$driver" "${args[@]}" <<'SESSION'
+          set -euo pipefail
+          broker=$1 out=$2 mode=$3 root=$4 driver=$5
+          shift 5
+          export JWM_CHOOSER_PRIVATE_DISPLAY="$DISPLAY"
+          "$broker" --verbose > "$out/$mode.broker.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          owner() {
+            timeout 2s gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+              --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.portal.Desktop
+          }
+          deadline=$((SECONDS + 15))
+          until [[ "$(owner 2>/dev/null || true)" == "(uint32 $pid,)" ]]; do
+            (( SECONDS < deadline )) || exit 1
+            sleep .1
+          done
+          timeout 3s gdbus introspect --session --xml --dest org.freedesktop.portal.Desktop \
+            --object-path /org/freedesktop/portal/desktop > "$out/$mode.xml"
+          grep -F "Using portal configuration file '$XDG_DESKTOP_PORTAL_DIR/jwm-portals.conf'" "$out/$mode.broker.log"
+          grep -q 'org.freedesktop.portal.OpenURI' "$out/$mode.xml"
+          [[ "$(owner)" == "(uint32 $pid,)" ]]
+          if grep -q 'name="org.freedesktop.portal.FileChooser"' "$out/$mode.xml"; then
+            timeout 3s gdbus call --session --dest org.freedesktop.portal.Desktop \
+              --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
+              org.freedesktop.portal.FileChooser version > "$out/$mode.version"
+            printf '%s FileChooser exported: %s\n' "$mode" "$(cat "$out/$mode.version")"
+          else
+            printf '%s FileChooser not exported\n' "$mode"
+            exit 1
+          fi
+          /usr/bin/python3 "$driver" "$root" "$out" "$pid" "$@"
+          SESSION
+          )
+          printf 'Private X11 and real GTK portal. The dbus case uses a synthetic caller; the chrome case uses a loopback-only browser fixture. No Flatpak, Wayland or user-desktop proof.\n' > "$out/limits.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: jwm-files-chrome-portal-multi
+          path: ${{ runner.temp }}/jwm-files-portal-chooser
+          if-no-files-found: error
+          retention-days: 14
