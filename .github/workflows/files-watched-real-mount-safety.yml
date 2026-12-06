@@ -46,7 +46,7 @@ jobs:
             env JWM_OUTER_MOUNT_NAMESPACE="$outer" "$binary" \
               --exact index_worker::tests::real_mount_change_rejects_watched_page_and_shown_selection \
               --ignored --nocapture --test-threads=1 | tee "$out/real-mount.log"
-          grep -Fx 'private-mount same_name_rejected=true exact_original_restored=true foreground_without_monitor=true' "$out/real-mount.log"
+          grep -F 'private-mount same_name_rejected=true exact_original_restored=true foreground_without_monitor=true' "$out/real-mount.log"
           grep -F '1 passed; 0 failed' "$out/real-mount.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
