@@ -2011,11 +2011,12 @@ fn native_watched_session_route_survives_reopen_until_an_explicit_refresh() {
         results.select_row(results.row_at_index(0).as_ref());
         wait_for(5, "exact row can preview", || preview.is_sensitive());
         preview.emit_clicked();
-        let expected_path = root.join(parent).join(leaf);
         wait_for(5, "exact preview path and body", || {
             let buffer = preview_text.buffer();
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true) == payload
-                && preview_path.text().as_str() == expected_path.to_str().unwrap()
+                && preview_path.is_mapped()
+                && preview_path.text().as_str() == expected.as_str()
+                && preview_path.tooltip_text().as_deref() == Some(expected.as_str())
         });
         println!("watched-session phase={phase} route={} path_and_body=true", if hint { "hint" } else { "staged" });
     };
