@@ -8195,7 +8195,7 @@ mod wayland_acceptance {
         at(&project_b, "README.md");
         grid_selection.set_selected(0);
         action("win.quick-preview");
-        preview_at(&project_b, "project B preview");
+        preview_at(&popup, &project_b, "project B preview");
         assert!(!picture.is_visible());
         assert!(picture.paintable().is_none());
         assert!(source_mode.is_visible());
