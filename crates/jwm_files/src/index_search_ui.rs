@@ -1,5 +1,5 @@
 //! Explicit, read-only filename lookup below the currently loaded directory.
-use crate::index_worker::{Busy, IndexWorker, Ready};
+use crate::index_worker::{Busy, IndexScope, IndexWorker, Ready, SearchCursor, SearchPage};
 use crate::{IndexedReveal, RevealRequest, Shared, native_path, tabs::TabId, trash_ui};
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -8,9 +8,7 @@ use jwm_file_core::{
     Cancellation, DirectoryHandle, FileIdentity, FileKind, NameQuery, PreviewError, WalkSummary,
     open_indexed_preview, validate_indexed_regular,
 };
-use jwm_file_index::{
-    IndexError, IndexScope, IndexedItem, SearchCursor, SearchKind, SearchOrder, SearchPage,
-};
+use jwm_file_index::{IndexError, IndexedItem, SearchKind, SearchOrder};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -328,6 +326,12 @@ fn open_panels() -> Vec<Rc<SearchPanel>> {
             .filter(|panel| !panel.closed.get())
             .collect()
     })
+}
+
+#[cfg(all(test,feature="watched-name-search"))]
+pub(super) fn test_uses_hint_backend(window:&gtk::Window)->Option<bool> {
+    let p=open_panels().into_iter().find(|panel|panel.window.upgrade().as_ref()==Some(window))?;
+    p.pages.borrow().scope.map(|scope|matches!(scope,IndexScope::Hint(_)))
 }
 
 pub(super) fn device_paths() -> Vec<PathBuf> {
@@ -1355,7 +1359,7 @@ impl SearchPanel {
             .worker
             .borrow()
             .as_ref()
-            .and_then(|worker| worker.reveal(raw.clone(), scope).ok());
+            .and_then(|worker| worker.reveal_checked(raw.clone(), scope, saved).ok());
         let Some(answer) = answer else {
             self.info.set_text("定位暂不可用，请重试。");
             return;
