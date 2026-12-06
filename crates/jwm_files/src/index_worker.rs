@@ -969,6 +969,43 @@ mod tests {
 
     #[cfg(feature = "files-hint-validation")]
     #[test]
+    fn scoped_mount_decline_disables_old_catalogue_permanently() {
+        use jwm_file_core::{DirectoryHandle, HintParityError, HintParityProbe};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = Fixture(std::env::temp_dir().join(format!(
+            "jwm-scoped-mount-probe-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        )));
+        fs::create_dir(&root.0).unwrap();
+        fs::write(root.0.join("stable-name"), b"exact").unwrap();
+        let id = DirectoryHandle::open(&root.0).unwrap().identity();
+        let cancel = Cancellation::default();
+        // No mount operations: simulate the selected-root metadata policy
+        // refusing an unsupported topology while observing a real fixture.
+        let nested = Arc::new(AtomicBool::new(false));
+        let observe = {
+            let nested = nested.clone();
+            move || (!nested.load(Ordering::Acquire)).then(|| b"known root metadata".to_vec())
+        };
+        let mut hints = HintParityProbe::build_with_mounts(&root.0, id, OPTIONS, &cancel, observe).unwrap();
+        let page = hints.query_page("stable", None, false, None, &cancel).unwrap();
+        assert_eq!(page.rows.len(), 1);
+        let ((name, item, parent), kind) = &page.rows[0];
+        assert_eq!(name, b"stable-name");
+        hints.validate_member(std::path::Path::new("stable-name"), *parent, *item, kind.unwrap(), &cancel).unwrap();
+        nested.store(true, Ordering::Release);
+        assert_eq!(hints.query_page("missing", None, false, None, &cancel).unwrap_err(), HintParityError::Invalidated);
+        nested.store(false, Ordering::Release);
+        assert_eq!(hints.check_live(), Err(HintParityError::Invalidated));
+        assert!(matches!(
+            HintParityProbe::build_with_mounts(&root.0, id, OPTIONS, &cancel, || None),
+            Err(HintParityError::Fallback),
+        ));
+    }
+
+    #[cfg(feature = "files-hint-validation")]
+    #[test]
     #[ignore = "run in a separate process with JWM_FILES_HINT_VALIDATION=1"]
     fn experimental_backend_drives_shared_worker_and_hands_off_without_rebinding() {
         use jwm_file_core::DirectoryHandle;

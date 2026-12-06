@@ -67,7 +67,8 @@ impl Front {
                         let _ = reply.send(Err(IndexError::Walk(ListError::Cancelled)));
                         return None;
                     };
-                    let build = HintParityProbe::build(
+                    let held = root.to_owned();
+                    let build = HintParityProbe::build_with_mounts(
                         root,
                         id,
                         jwm_file_core::WalkOptions {
@@ -75,6 +76,7 @@ impl Front {
                             ..OPTIONS
                         },
                         &shared,
+                        move || super::cache::hint_mount_snapshot(&held),
                     );
                     activity.finish_hint_prepare();
                     match build {

@@ -944,6 +944,7 @@ impl WatchedHints {
         relevance: bool,
         after: Option<&HintPageMarker>,
         cancel: &Cancellation,
+        mut mounts: impl FnMut() -> Option<Vec<u8>>,
     ) -> Result<HintProbePage, Unservable> {
         cancel.check().map_err(|_| Unservable::Cancelled)?;
         if raw.is_empty() || raw.len() > 256 || raw.contains('\0') {
@@ -967,7 +968,7 @@ impl WatchedHints {
             .query_epoch
             .checked_add(1)
             .ok_or(Unservable::Fallback)?;
-        self.check_scope(&mut linux_mount_witness)?;
+        self.check_scope(&mut mounts)?;
         let term = crate::fold_display_query(raw);
         let mut ranks = std::collections::BinaryHeap::with_capacity(ONE_PAGE + 1);
         let start = if !relevance {
@@ -1063,7 +1064,7 @@ impl WatchedHints {
                 path: path.to_vec(),
             }
         });
-        self.check_scope(&mut linux_mount_witness)?;
+        self.check_scope(&mut mounts)?;
         cancel.check().map_err(|_| Unservable::Cancelled)?;
         Ok(HintProbePage { rows, next })
     }
@@ -1434,7 +1435,10 @@ pub struct HintProbePage {
 
 /// Opaque diagnostic handle; not a product query or a released API.
 #[cfg(feature = "files-hint-validation")]
-pub struct HintParityProbe(WatchedHints);
+pub struct HintParityProbe {
+    state: WatchedHints,
+    mounts: Box<dyn FnMut() -> Option<Vec<u8>> + Send>,
+}
 
 #[cfg(feature = "files-hint-validation")]
 #[derive(Debug, Eq, PartialEq)]
@@ -1463,20 +1467,24 @@ impl HintParityProbe {
         options: WalkOptions,
         cancel: &Cancellation,
     ) -> Result<Self, HintParityError> {
-        Ok(Self(WatchedHints::build(
-            root,
-            identity,
-            options,
-            32 * 1024 * 1024,
-            cancel,
-            linux_mount_witness,
-        )?))
+        Self::build_with_mounts(root, identity, options, cancel, linux_mount_witness)
     }
 
-    pub fn generation(&self) -> u64 { self.0.owner }
-    pub fn summary(&self) -> WalkSummary { self.0.summary }
+    pub fn build_with_mounts(
+        root: &Path,
+        identity: FileIdentity,
+        options: WalkOptions,
+        cancel: &Cancellation,
+        mut mounts: impl FnMut() -> Option<Vec<u8>> + Send + 'static,
+    ) -> Result<Self, HintParityError> {
+        let state = WatchedHints::build(root, identity, options, 32 * 1024 * 1024, cancel, &mut mounts)?;
+        Ok(Self { state, mounts: Box::new(mounts) })
+    }
+
+    pub fn generation(&self) -> u64 { self.state.owner }
+    pub fn summary(&self) -> WalkSummary { self.state.summary }
     pub fn check_live(&mut self) -> Result<(), HintParityError> {
-        Ok(self.0.check_scope(&mut linux_mount_witness)?)
+        Ok(self.state.check_scope(&mut *self.mounts)?)
     }
     pub fn validate_member(&mut self, relative: &Path, parent: FileIdentity, item: FileIdentity,
         kind: FileKind, cancel: &Cancellation) -> Result<(), HintParityError> {
@@ -1484,16 +1492,16 @@ impl HintParityProbe {
         self.check_live()?;
         if !matches!(kind,FileKind::Regular|FileKind::Directory) { return Err(HintParityError::Fallback); }
         let raw=relative.as_os_str().as_bytes();
-        let i=self.0.hints.binary_search_by(|h|h.relative.as_os_str().as_bytes().cmp(raw))
+        let i=self.state.hints.binary_search_by(|h|h.relative.as_os_str().as_bytes().cmp(raw))
             .map_err(|_|HintParityError::Invalidated)?;
-        let h=&self.0.hints[i];
+        let h=&self.state.hints[i];
         if h.kind!=kind || h.parent_identity!=parent || h.observed_identity.is_some_and(|id|id!=item) {
             return Err(HintParityError::Invalidated);
         }
-        match validate_indexed_entry(&self.0.root,self.0.identity,relative,parent,item,kind,cancel) {
+        match validate_indexed_entry(&self.state.root,self.state.identity,relative,parent,item,kind,cancel) {
             Ok(())=>self.check_live(),
             Err(ListError::Cancelled)=>Err(HintParityError::Cancelled),
-            Err(_)=>{self.0.invalidated=true; Err(HintParityError::Invalidated)}
+            Err(_)=>{self.state.invalidated=true; Err(HintParityError::Invalidated)}
         }
     }
 
@@ -1505,7 +1513,7 @@ impl HintParityProbe {
         after: Option<&HintPageMarker>,
         cancel: &Cancellation,
     ) -> Result<HintProbePage, HintParityError> {
-        Ok(self.0.query_page(literal, kind, relevance, after, cancel)?)
+        Ok(self.state.query_page(literal, kind, relevance, after, cancel, &mut *self.mounts)?)
     }
 
     pub fn query(
@@ -1527,17 +1535,17 @@ impl HintParityProbe {
             OrderChoice::Path
         };
         let rows = self
-            .0
-            .query_as(literal, kind, order, cancel, linux_mount_witness)?;
+            .state
+            .query_as(literal, kind, order, cancel, &mut *self.mounts)?;
         rows.iter()
             .map(|row| {
                 let kind = match row.kind {
                     kind @ (FileKind::Regular | FileKind::Directory) => {
-                        self.0.validate_selected(row, cancel, linux_mount_witness)?;
+                        self.state.validate_selected(row, cancel, &mut *self.mounts)?;
                         Some(kind)
                     }
                     _ => {
-                        match self.0.validate_selected(row, cancel, linux_mount_witness) {
+                        match self.state.validate_selected(row, cancel, &mut *self.mounts) {
                             Err(Unservable::Fallback) => {}
                             Err(e) => return Err(e.into()),
                             Ok(()) => panic!("non-activatable hint unexpectedly validated"),
