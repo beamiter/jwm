@@ -76,6 +76,113 @@ impl<T> std::ops::DerefMut for SendWrapper<T> {
     }
 }
 
+// Diagnostic only: no polling or rendering cadence change.
+mod wheel_phase_probe {
+    use smithay::utils::{Clock, Monotonic};
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Default)]
+    struct Frame {
+        dispatch_start: u64,
+        dispatch_end: u64,
+        sleep_start: u64,
+        wake: u64,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct State {
+        frame: Frame,
+        previous: Frame,
+        receipt_count: u16,
+    }
+
+    thread_local! {
+        static STATE: Cell<Option<State>> = const { Cell::new(None) };
+    }
+
+    fn monotonic_us() -> u64 {
+        Clock::<Monotonic>::new().now().as_micros()
+    }
+
+    pub fn configure() {
+        STATE.set(
+            (std::env::var_os("JWM_DIAGNOSTIC_WHEEL_PHASE").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(State::default),
+        );
+    }
+
+    fn record(f: impl FnOnce(&mut State)) {
+        STATE.with(|slot| {
+            if let Some(mut state) = slot.get() {
+                f(&mut state);
+                slot.set(Some(state));
+            }
+        });
+    }
+
+    pub fn dispatch_start() {
+        record(|state| {
+            state.previous = state.frame;
+            state.frame = Frame {
+                dispatch_start: monotonic_us(),
+                ..Frame::default()
+            };
+        });
+    }
+
+    pub fn dispatch_end() {
+        record(|state| state.frame.dispatch_end = monotonic_us());
+    }
+
+    pub fn sleep_start() {
+        record(|state| state.frame.sleep_start = monotonic_us());
+    }
+
+    pub fn wake() {
+        record(|state| state.frame.wake = monotonic_us());
+    }
+
+    pub struct AxisReceipt {
+        state: State,
+        wire_ms: u32,
+        callback_us: u64,
+    }
+
+    pub fn axis_arrived(wire_ms: u32) -> Option<AxisReceipt> {
+        STATE.with(|slot| {
+            let mut state = slot.get()?;
+            if state.receipt_count >= 1024 {
+                return None;
+            }
+            state.receipt_count += 1;
+            slot.set(Some(state));
+            Some(AxisReceipt {
+                state,
+                wire_ms,
+                callback_us: monotonic_us(),
+            })
+        })
+    }
+
+    impl AxisReceipt {
+        pub fn emit(self) {
+            let previous = self.state.previous;
+            eprintln!(
+                "jwm-nested-wheel-phase sequence={} wire_ms={} callback_us={} dispatch_us={} previous_dispatch_us={} previous_dispatch_end_us={} previous_sleep_us={} previous_wake_us={}",
+                self.state.receipt_count,
+                self.wire_ms,
+                self.callback_us,
+                self.state.frame.dispatch_start,
+                previous.dispatch_start,
+                previous.dispatch_end,
+                previous.sleep_start,
+                previous.wake,
+            );
+        }
+    }
+}
+
 struct SharedState {
     pointer_x: f64,
     pointer_y: f64,
@@ -2400,6 +2507,7 @@ fn process_input_event_windowed<B: InputBackend>(
         }
 
         InputEvent::PointerAxis { event, .. } => {
+            let phase_receipt = wheel_phase_probe::axis_arrived(event.time().millis());
             let (mode, x, y, output, mods) = {
                 let s = shared.lock_safe();
                 let mode = if state.session_locked {
@@ -2433,6 +2541,9 @@ fn process_input_event_windowed<B: InputBackend>(
                 x,
                 y,
             );
+            if let Some(receipt) = phase_receipt {
+                receipt.emit();
+            }
         }
 
         _ => {}
@@ -2752,14 +2863,17 @@ impl Backend for WaylandWinitBackend {
             .map(|refresh| Duration::from_secs_f64(1_000f64 / refresh as f64))
             .unwrap_or_else(|| Duration::from_millis(16));
 
+        wheel_phase_probe::configure();
         loop {
             let frame_start = std::time::Instant::now();
 
             // Ready input reaches policy before this tick's render and sleep,
             // rather than waiting through the remaining frame budget.
+            wheel_phase_probe::dispatch_start();
             self.event_loop
                 .dispatch(Some(Duration::ZERO), &mut *self.state)
                 .map_err(|e| BackendError::Other(Box::new(e)))?;
+            wheel_phase_probe::dispatch_end();
 
             loop {
                 let next = pop_pending_event(&self.pending_events);
@@ -2794,7 +2908,9 @@ impl Backend for WaylandWinitBackend {
             // Coalesced requests retain a wakeup; at most one extra flush occurs.
             let elapsed = frame_start.elapsed();
             if elapsed < frame_budget {
+                wheel_phase_probe::sleep_start();
                 std::thread::sleep(frame_budget - elapsed);
+                wheel_phase_probe::wake();
             }
         }
         Ok(())
