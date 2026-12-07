@@ -1,5 +1,36 @@
 use super::*;
 
+type Marks = Rc<RefCell<std::collections::BTreeMap<i64, [Option<Instant>; 4]>>>;
+
+fn trace_frame_clock(clock: &gtk::gdk::FrameClock) -> Marks {
+    type Hook = fn(&gtk::gdk::FrameClock, &Marks);
+    fn before(c: &gtk::gdk::FrameClock, m: &Marks) {
+        m.borrow_mut().entry(c.frame_counter()).or_default()[0].get_or_insert_with(Instant::now);
+    }
+    fn update(c: &gtk::gdk::FrameClock, m: &Marks) {
+        m.borrow_mut().entry(c.frame_counter()).or_default()[1].get_or_insert_with(Instant::now);
+    }
+    fn layout(c: &gtk::gdk::FrameClock, m: &Marks) {
+        m.borrow_mut().entry(c.frame_counter()).or_default()[2].get_or_insert_with(Instant::now);
+    }
+    fn paint(c: &gtk::gdk::FrameClock, m: &Marks) {
+        m.borrow_mut().entry(c.frame_counter()).or_default()[3].get_or_insert_with(Instant::now);
+    }
+    let marks: Marks = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
+    macro_rules! connect {
+        ($method:ident, $hook:expr) => {{
+            let marks = marks.clone();
+            let hook: Hook = $hook;
+            clock.$method(move |clock| hook(clock,&marks));
+        }};
+    }
+    connect!(connect_before_paint, before);
+    connect!(connect_update, update);
+    connect!(connect_layout, layout);
+    connect!(connect_paint, paint);
+    marks
+}
+
 #[derive(Clone, Copy)]
 struct KeyReceipt {
     at: Instant,
@@ -51,6 +82,7 @@ fn concurrent_native_keyboard() {
         frames.clock.disconnect(frames.handler);
     }
 
+    let frames = trace_frame_clock(&left.window.frame_clock().expect("mapped test window"));
     let focus = || {
         xdotool(&["windowfocus", "--sync", &left_id]);
         assert_eq!(xdotool(&["getwindowfocus"]).trim(), left_id);
@@ -180,6 +212,17 @@ fn concurrent_native_keyboard() {
         }
         if overlap {
             right_frame.wait();
+        }
+        for (name, frame, painted) in [
+            ("first", left_frame.first_frame.get(), left_frame.first.get().map(|x| x.0)),
+            ("final", left_frame.end_frame.get(), left_frame.end.get()),
+        ] {
+            if let (Some(number), Some(painted)) = (frame, painted) {
+                let times = frames.borrow().get(&number).copied().unwrap_or_default();
+                let ts = times.map(|v| v.map(|t| display_ms(t.duration_since(epoch))));
+                println!("files-two-window-frame sample={sample} mode={mode} kind={name} frame={number} before_ms={:?} update_ms={:?} layout_ms={:?} paint_ms={:?} receipt_ms={:.3}",
+                    ts[0], ts[1], ts[2], ts[3], display_ms(painted.duration_since(epoch)));
+            }
         }
         left_frame.clock.disconnect(left_frame.handler);
         right_frame.clock.disconnect(right_frame.handler);

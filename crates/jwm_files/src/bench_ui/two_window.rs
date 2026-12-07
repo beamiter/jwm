@@ -53,6 +53,8 @@ struct Receipt {
     handler: glib::SignalHandlerId,
     first: Rc<Cell<Option<FirstPaint>>>,
     end: Rc<Cell<Option<Instant>>>,
+    first_frame: Rc<Cell<Option<i64>>>,
+    end_frame: Rc<Cell<Option<i64>>>,
 }
 
 impl Receipt {
@@ -60,12 +62,15 @@ impl Receipt {
         let clock = pane.window.frame_clock().expect("mapped native window");
         let first = Rc::new(Cell::new(None));
         let end = Rc::new(Cell::new(None));
+        let first_frame = Rc::new(Cell::new(None));
+        let end_frame = Rc::new(Cell::new(None));
         let handler = clock.connect_after_paint({
             let (first, end) = (first.clone(), end.clone());
+            let (first_frame, end_frame) = (first_frame.clone(), end_frame.clone());
             let (window, list) = (pane.window.clone(), pane.list.clone());
             let title = crate::browser_title(target.path.as_os_str());
             let (marker, last, total) = (target.marker.clone(), target.last.clone(), target.total);
-            move |_| {
+            move |clock| {
                 if end.get().is_some()
                     || !window.is_mapped()
                     || !visit(list.upcast_ref(), &mut |widget| {
@@ -98,6 +103,7 @@ impl Receipt {
                 let now = Instant::now();
                 if first.get().is_none() {
                     first.set(Some((now, rows.n_items(), provisional)));
+                    first_frame.set(Some(clock.frame_counter()));
                 }
                 if !provisional
                     && rows.n_items() == total
@@ -107,6 +113,7 @@ impl Receipt {
                     && window.title().as_deref() == Some(title.as_str())
                 {
                     end.set(Some(now));
+                    end_frame.set(Some(clock.frame_counter()));
                 }
             }
         });
@@ -115,6 +122,8 @@ impl Receipt {
             handler,
             first,
             end,
+            first_frame,
+            end_frame,
         }
     }
 
