@@ -46,3 +46,26 @@ This is one full passing CI run, not a claim about Chromium Flatpak, another
 broker version, all Wayland compositors, or a physical login session.
 The existing [X11 chooser checks](../.github/workflows/files-portal-chooser.yml)
 with an unsandboxed D-Bus caller and host Chrome are separate coverage.
+
+## Separate check: official FreeCAD AppImage
+
+The [FreeCAD 26.3 run](https://github.com/beamiter/jwm/actions/runs/47719575198/job/146303824968)
+used the official x86_64 AppImage (SHA-256
+`e2028091b1e4168ce75f62f49e9a6694932f7865911a712efed1368ee96c39b2`)
+and [exact JWM diagnostic source](https://github.com/beamiter/jwm/commit/01976d0434fc24d27b75338c3247c7f66bf38742).
+This was a fresh, private profile on Ubuntu 24.04 with `FREECAD_QT_QPA_PLATFORM=wayland`.
+The Qt platform theme and FreeCAD's file dialog preferences were left at their
+defaults. The broker loaded the staged shipped JWM portal preferences.
+
+In both trials Ctrl+O from the real FreeCAD main window opened a separate
+GTK portal chooser. The broker sent each response to the requesting FreeCAD
+process on its exact request handle. Escape produced response 2 and the
+visible Cancel button produced response 1 on GTK portal 1.15.1-1build2.
+Neither returned a file URI. The chooser closed and the same original
+FreeCAD Wayland surface received keyboard focus again, without forced
+refocus. Screenshots, source and binary hashes, the D-Bus wire trace and
+two records are in the run's `freecad-native-dialog-route` artifact.
+
+This covers opening and dismissing the dialog, not opening a CAD document,
+Save As, geometry preservation or the FreeCAD Flatpak. The AppImage is
+not a Flatpak and this run does not test document-store permissions.
