@@ -328,6 +328,42 @@ pub fn open_media(
     })
 }
 
+/// Rebind a player snapshot to an explicitly selected and already registered
+/// document version. Neither a guessed display path nor the metadata witness
+/// by itself can select a workspace or register a new document or revision.
+pub fn bind_capture_source(
+    store: &Store,
+    space: SpaceId,
+    document_id: &str,
+    version: VersionId,
+    source_version: [u8; METADATA_BYTES],
+    cancel: &Cancellation,
+) -> Result<OpenMedia> {
+    let bound = BoundMedia::in_space(store, space, document_id)?;
+    let recorded = store
+        .version(version)?
+        .filter(|recorded| recorded.document_id == document_id)
+        .ok_or_else(unverified)?;
+    let witness = MediaVersion::parse(&recorded.fingerprint).ok_or_else(unverified)?;
+    if witness.0[VERSION_DOMAIN.len()..] != source_version {
+        return Err(MediaWorkspaceError::VersionChanged);
+    }
+    let pinned = bound.pin(cancel)?;
+    bound.verify_membership(store, space, document_id)?;
+    pinned.verify(cancel)?;
+    if MediaVersion::observe(pinned.version()) != witness {
+        return Err(MediaWorkspaceError::VersionChanged);
+    }
+    drop(pinned);
+    Ok(OpenMedia {
+        space,
+        document_id: document_id.to_owned(),
+        version,
+        bound,
+        witness,
+    })
+}
+
 pub fn capture_selection(
     store: &mut Store,
     space: SpaceId,
@@ -685,6 +721,61 @@ mod tests {
             },
             comment: "Signal onset and decay",
         }
+    }
+
+    #[test]
+    fn capture_binding_requires_the_selected_space_document_and_played_revision() {
+        let fixture = Fixture::new();
+        let (mut store, space) = fixture.store();
+        let other = store.create_space("Other").unwrap();
+        text_workspace::attach_root(&mut store, other, &fixture.root).unwrap();
+        let cancel = Cancellation::default();
+        let register = |store: &mut Store, name: &Path| {
+            let path = fixture.root.join(name);
+            fs::write(&path, wav(18)).unwrap();
+            register_expected_media(
+                store,
+                space,
+                &fixture.root,
+                name,
+                identity(&path),
+                None,
+                &cancel,
+            )
+            .unwrap()
+        };
+        let original = register(&mut store, Path::new("original.wav"));
+        let second = register(&mut store, Path::new("same-bytes.wav"));
+        let bind = |space, doc: &OpenMedia, version, witness| {
+            bind_capture_source(&store, space, doc.document_id(), version, witness, &cancel)
+        };
+        let witness = original.playback_version_key();
+        let opened = bind(space, &original, original.version(), witness).unwrap();
+        assert_eq!(opened.path(), original.path());
+        assert_eq!(opened.version(), original.version());
+        assert_eq!(opened.playback_version_key(), witness);
+        assert!(bind(other, &original, original.version(), witness).is_err());
+        assert!(bind(space, &second, original.version(), witness).is_err());
+        assert!(matches!(
+            bind(
+                space,
+                &original,
+                original.version(),
+                second.playback_version_key()
+            ),
+            Err(MediaWorkspaceError::VersionChanged)
+        ));
+
+        let original_bytes = fs::read(original.path()).unwrap();
+        fs::rename(original.path(), fixture.root.join("kept.wav")).unwrap();
+        fs::write(original.path(), original_bytes).unwrap();
+        assert!(bind(space, &original, original.version(), witness).is_err());
+        assert!(
+            store
+                .media_excerpts(space, original.document_id())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -345,6 +345,17 @@ fn knowledge_video_restores_nondefault_embedded_tracks_and_exact_ab_range() {
         }
     );
 
+    // Resolve the explicit registered revision again at the capture boundary.
+    // The player snapshot by itself does not name or authorize a space.
+    let rebound = media_workspace::bind_capture_source(
+        &store,
+        space,
+        open.document_id(),
+        open.version(),
+        source_version,
+        &cancel,
+    )
+    .unwrap();
     let request = || PlaybackRangeCapture {
         request_id: "0123456789abcdef0123456789abcdef",
         source_version,
@@ -352,10 +363,10 @@ fn knowledge_video_restores_nondefault_embedded_tracks_and_exact_ab_range() {
         comment: "Non-default audio and subtitles",
     };
     let excerpt =
-        media_workspace::capture_playback_range(&mut store, space, &open, request(), &cancel)
+        media_workspace::capture_playback_range(&mut store, space, &rebound, request(), &cancel)
             .unwrap();
     assert_eq!(
-        media_workspace::capture_playback_range(&mut store, space, &open, request(), &cancel)
+        media_workspace::capture_playback_range(&mut store, space, &rebound, request(), &cancel)
             .unwrap(),
         excerpt
     );
