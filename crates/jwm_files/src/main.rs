@@ -6455,6 +6455,26 @@ mod wayland_acceptance {
             "the two previewable files surround 160 skipped links",
         );
 
+        let wheel_clicked = "zzzz-scroll-032.txt";
+        let wheel_decoy = "zzzz-scroll-033.txt";
+        let wheel_exact = "Native wheel target: 资料 % β\n";
+        let wheel_other = "Adjacent row, never preview this body\n";
+        if wayland {
+            for index in 0..64 {
+                let name = format!("zzzz-scroll-{index:03}.txt");
+                let body = if name == wheel_clicked {
+                    wheel_exact
+                } else {
+                    wheel_other
+                };
+                fs::write(source.join(&name), body).unwrap();
+            }
+            until(
+                || rank("zzzz-scroll-063.txt").is_some(),
+                "wheel target and decoy committed before scroll setup",
+            );
+        }
+
         let source_views = descendants(from.upcast_ref());
         let primary = |widget: &gtk::Widget| {
             widget
@@ -6574,6 +6594,108 @@ mod wayland_acceptance {
                 || visible_item(far, true),
                 "the exact selected file is now visible in the parent viewport",
             );
+            if wayland && !icons {
+                assert!(
+                    !visible_item(wheel_clicked, false),
+                    "wheel target starts offscreen"
+                );
+                let selected = selection.selected();
+                assert_eq!(
+                    from_model.native_name_at(selected).as_deref(),
+                    Some(OsStr::new(far))
+                );
+                let list = view.downcast_ref::<gtk::ListView>().unwrap();
+                let adjustment = list.vadjustment().unwrap();
+                let far_label = descendants(view)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                    .find(|label| label.label() == far && hit_center(&from, label).is_some())
+                    .expect("hittable starting row");
+                let (x, y) = widget_center(&from, &far_label);
+                move_in("source", x, y);
+                until(|| from.is_active(), "wheel input targets the Files browser");
+                let mut detents = 0;
+                while !visible_item(wheel_clicked, false) && detents < 32 {
+                    let before = adjustment.value();
+                    xd(&["click", "--delay", "0", "5"]);
+                    until(
+                        || adjustment.value() > before,
+                        "physical host wheel moved the native GTK list",
+                    );
+                    detents += 1;
+                }
+                assert!(detents > 0 && visible_item(wheel_clicked, false));
+                assert_eq!(
+                    selection.selected(),
+                    selected,
+                    "wheel alone changed selection"
+                );
+                assert!(owned().is_none(), "wheel alone opened a preview");
+
+                let label = descendants(view)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                    .find(|label| {
+                        label.label() == wheel_clicked && hit_center(&from, label).is_some()
+                    })
+                    .expect("hittable exact file after scrolling");
+                let (x, y) = widget_center(&from, &label);
+                move_in("source", x, y);
+                xd(&["click", "1"]);
+                until(
+                    || {
+                        from_model.native_name_at(selection.selected()).as_deref()
+                            == Some(OsStr::new(wheel_clicked))
+                    },
+                    "physical click selected the live row rather than a recycled row",
+                );
+                key("space");
+                until(
+                    || {
+                        owned().is_some_and(|pane| {
+                            let widgets = descendants(pane.upcast_ref());
+                            widgets.iter().any(|widget| {
+                                widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
+                                    label.label().ends_with(wheel_clicked) && label.is_mapped()
+                                })
+                            }) && widgets.iter().any(|widget| {
+                                widget.downcast_ref::<gtk::TextView>().is_some_and(|view| {
+                                    let body = view.buffer();
+                                    view.is_mapped()
+                                        && body
+                                            .text(&body.start_iter(), &body.end_iter(), false)
+                                            .as_str()
+                                            == wheel_exact
+                                })
+                            })
+                        })
+                    },
+                    "native Space showed the clicked file's exact body",
+                );
+                let wheel_preview = owned().unwrap();
+                let heading = descendants(wheel_preview.upcast_ref())
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                    .find(|label| label.is_mapped() && label.label().ends_with(wheel_clicked))
+                    .expect("mapped heading for the exact file");
+                focus_preview(&wheel_preview, &heading);
+                key("Escape");
+                until(
+                    || !wheel_preview.is_mapped(),
+                    "Escape closes the wheel preview",
+                );
+                assert_eq!(
+                    fs::read(source.join(wheel_clicked)).unwrap(),
+                    wheel_exact.as_bytes()
+                );
+                assert_eq!(
+                    fs::read(source.join(wheel_decoy)).unwrap(),
+                    wheel_other.as_bytes()
+                );
+                println!(
+                    "GTK4 Wayland wheel preview: wheel alone kept selection, pointer and Space opened exact live row"
+                );
+            }
         }
         println!(
             "GTK4 {backend_label} preview reveal: selected offscreen row and icon came into view without stealing popup focus"

@@ -293,6 +293,7 @@ def run(args, root, log):
                 "GTK4 Wayland preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry; switching tabs closed the old preview",
                 "GTK4 Wayland preview controls: pointer Next and Tab/Space Previous selected exact files; Escape closed",
                 "GTK4 Wayland preview reveal: selected offscreen row and icon came into view without stealing popup focus",
+                "GTK4 Wayland wheel preview: wheel alone kept selection, pointer and Space opened exact live row",
                 "GTK4 Wayland cut as copy: explicit action copied across distinct devices, preserved source and conflict, and left no pending move",
             ):
                 assert output.count(marker) == 1, marker
