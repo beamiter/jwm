@@ -1,8 +1,105 @@
 //! Bounded XTEST wheel input, distinct from the adjustment-driven benchmark.
 use super::*;
-use std::process::Command;
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+struct PersistentXtest {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl PersistentXtest {
+    fn open(display: &str, path: &Path) -> Self {
+        assert!(path.is_absolute() && path.is_file());
+        let mut child = Command::new("timeout")
+            .args(["75s", "python3"])
+            .arg(path)
+            .arg("--wheel-xtest-helper")
+            .env("DISPLAY", display)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut host = Self {
+            child,
+            stdin,
+            stdout,
+        };
+        let mut ready = String::new();
+        host.stdout.read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim_end(), "ready");
+        host
+    }
+
+    fn inject(&mut self) {
+        self.stdin.write_all(b"wheel\n").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn receipt(&mut self, request_us: i64) -> [i64; 3] {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        let stamps: [i64; 3] = line
+            .split_ascii_whitespace()
+            .map(|token| token.parse::<i64>().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("ordered persistent XTEST receipt");
+        assert!(request_us <= stamps[0] && stamps[0] <= stamps[1] && stamps[1] <= stamps[2]);
+        stamps
+    }
+
+    fn finish(&mut self) {
+        self.stdin.write_all(b"quit\n").unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for PersistentXtest {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
 
 const WHEEL_STEPS: usize = 12;
+
+// The private nested Winit axis is stamped in CLOCK_MONOTONIC milliseconds,
+// projected to Wayland's u32 wire field. Unwrap against capture on the same host.
+// The wire time is quantized down, so it can precede dispatch by at most 999 us.
+fn unwrap_nested_axis_us(request_us: i64, capture_us: i64, wire_ms: u32) -> Option<i64> {
+    const WRAP_US: i64 = (u32::MAX as i64 + 1) * 1000;
+    if wire_ms == 0 || request_us > capture_us || capture_us - request_us > 3_000_000 {
+        return None;
+    }
+    let age = (capture_us - i64::from(wire_ms) * 1000).rem_euclid(WRAP_US);
+    let winit_us = capture_us - age;
+    (winit_us + 999 >= request_us).then_some(winit_us)
+}
+
+#[test]
+fn nested_axis_unwrap_checks_request_and_modulo_order() {
+    let wrap = (u32::MAX as i64 + 1) * 1000;
+    assert_eq!(unwrap_nested_axis_us(1999, 2020, 1), Some(1000));
+    assert_eq!(
+        unwrap_nested_axis_us(wrap - 1200, wrap + 500, u32::MAX),
+        Some(wrap - 1000)
+    );
+    assert_eq!(
+        unwrap_nested_axis_us(wrap + 999, wrap + 1500, 1),
+        Some(wrap + 1000)
+    );
+    assert_eq!(unwrap_nested_axis_us(2000, 2020, 1), None);
+    assert_eq!(unwrap_nested_axis_us(1000, 2020, 0), None);
+    assert_eq!(unwrap_nested_axis_us(1000, 2020, 3), None);
+}
 
 fn xdotool(display: &str, args: &[&str]) -> String {
     let result = Command::new("timeout")
@@ -136,7 +233,7 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
 
     let adjustment = list.vadjustment().unwrap();
     assert!(adjustment.upper() > adjustment.page_size() + adjustment.lower());
-    let event = Rc::new(Cell::new(None::<(Instant, f64)>));
+    let event = Rc::new(Cell::new(None::<(Instant, f64, Option<(i64, u32)>)>));
     let press_count = Rc::new(Cell::new(0_u32));
     let old_adjustment = Rc::new(Cell::new(0.0_f64));
     let painted = Rc::new(Cell::new(None::<(Instant, f64)>));
@@ -147,9 +244,11 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
     mouse.set_propagation_phase(gtk::PropagationPhase::Capture);
     mouse.connect_scroll({
         let (event, press_count) = (event.clone(), press_count.clone());
-        move |_, _, dy| {
+        move |controller, _, dy| {
+            let received = Instant::now();
+            let stamp = nested.then(|| (glib::monotonic_time(), controller.current_event_time()));
             press_count.set(press_count.get() + 1);
-            event.set(Some((Instant::now(), dy)));
+            event.set(Some((received, dy, stamp)));
             glib::Propagation::Proceed
         }
     });
@@ -184,6 +283,17 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         assert_eq!(adjustment.value().to_bits(), baseline.to_bits());
         println!("files-native-wheel-control quiet_without_input entries={entries}");
     }
+    let mut warm = std::env::var_os("JWM_FILE_WHEEL_XTEST_HELPER").map(|path| {
+        assert!(
+            nested,
+            "persistent XTEST control is scoped to the private host"
+        );
+        PersistentXtest::open(&display, Path::new(&path))
+    });
+    let block = std::env::var("JWM_FILE_WHEEL_XTEST_BLOCK")
+        .ok()
+        .map_or(0, |raw| raw.parse::<usize>().unwrap());
+    assert!(warm.is_none() || (1..=64).contains(&block));
     for step in 1..=WHEEL_STEPS {
         assert_eq!(xdotool(&display, &["getwindowfocus"]), xwin);
         assert!(window.is_active());
@@ -192,21 +302,55 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         event.set(None);
         press_count.set(0);
         painted.set(None);
+        let persistent = warm.is_some() && (step + (block - 1) / 2).is_multiple_of(2);
         let requested = Instant::now();
+        let request_mono_us = nested.then(glib::monotonic_time);
         // Do not block GTK while xdotool emits the wheel event. Its default
         // click delay blocked the original fixture and inflated request time.
-        let mut injector = Command::new("timeout")
-            .env("DISPLAY", &display)
-            .args(["3s", "xdotool", "click", "--delay", "0", "5"])
-            .spawn()
-            .unwrap();
+        let injector = if persistent {
+            warm.as_mut().unwrap().inject();
+            None
+        } else {
+            Some(
+                Command::new("timeout")
+                    .env("DISPLAY", &display)
+                    .args(["3s", "xdotool", "click", "--delay", "0", "5"])
+                    .spawn()
+                    .unwrap(),
+            )
+        };
         let spawned = Instant::now();
         wait_for(Duration::from_secs(3), || painted.get().is_some());
-        assert!(injector.wait().unwrap().success());
-        let (received, dy) = event.get().expect("native scroll event");
+        if let Some(mut injector) = injector {
+            assert!(injector.wait().unwrap().success());
+        }
+        if warm.is_some() {
+            if persistent {
+                let [before, flushed, synced] =
+                    warm.as_mut().unwrap().receipt(request_mono_us.unwrap());
+                println!(
+                    "files-native-wheel-xtest-arm block={block} step={step} entries={entries} arm=persistent before_us={before} flush_us={flushed} sync_us={synced}",
+                );
+            } else {
+                println!(
+                    "files-native-wheel-xtest-arm block={block} step={step} entries={entries} arm=spawn",
+                );
+            }
+        }
+        let (received, dy, stamp) = event.get().expect("native scroll event");
         let (receipt, moved) = painted.get().unwrap();
         assert_eq!(press_count.get(), 1);
         assert!(dy > 0.0 && requested <= received && received <= receipt);
+        if let Some((capture_us, wire_ms)) = stamp {
+            let request_us = request_mono_us.unwrap();
+            let winit_us = unwrap_nested_axis_us(request_us, capture_us, wire_ms)
+                .expect("native Wayland axis timestamp is inside the owned request interval");
+            println!(
+                "files-native-wheel-winit-hop step={step} entries={entries} request_to_winit_us={} winit_to_gtk_us={} request_mono_us={request_us} axis_wire_ms={wire_ms} gtk_capture_us={capture_us}",
+                winit_us - request_us,
+                capture_us - winit_us,
+            );
+        }
         println!(
             "files-native-wheel step={step} entries={entries} request_to_paint_ms={:.3} event_to_paint_ms={:.3} request_to_event_ms={:.3} helper_spawn_ms={:.3} adjustment_delta={:.3}",
             display_ms(receipt - requested),
@@ -215,6 +359,9 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
             display_ms(spawned - requested),
             moved - baseline
         );
+    }
+    if let Some(ref mut helper) = warm {
+        helper.finish();
     }
     clock.disconnect(connection);
     window.remove_controller(&mouse);

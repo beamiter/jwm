@@ -397,7 +397,49 @@ def drag_pointer(root, tool, outer, host_display, window_pid, role, x, y):
     command(["xdotool", "mousemove", "--window", outer, str(gx), str(gy)], host_env)
 
 
+def wheel_xtest_helper():
+    """Fixed Button5 injector, only on the private, already verified Xvfb host."""
+    import ctypes as c
+    assert os.environ.get("DISPLAY", "").startswith(":")
+    assert os.environ["DISPLAY"][1:].isdecimal()
+    assert Path(os.environ["XDG_RUNTIME_DIR"]).parent.name.startswith("jwm-files-wayland-")
+    assert os.environ["JWM_FILE_WHEEL_PARENT_WINDOW"].isdecimal()
+    assert os.environ["JWM_FILE_WHEEL_JWM_PID"].isdecimal()
+    x = c.CDLL("libX11.so.6")
+    t = c.CDLL("libXtst.so.6")
+    x.XOpenDisplay.argtypes = [c.c_char_p]
+    x.XOpenDisplay.restype = c.c_void_p
+    x.XFlush.argtypes = [c.c_void_p]
+    x.XSync.argtypes = [c.c_void_p, c.c_int]
+    x.XCloseDisplay.argtypes = [c.c_void_p]
+    t.XTestFakeButtonEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
+    display = x.XOpenDisplay(None)
+    assert display, "cannot open the owned private Xvfb"
+    def stamp():
+        return time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000
+
+    try:
+        x.XSync(display, 0)
+        print("ready", flush=True)
+        for line in sys.stdin:
+            if line == "quit\n":
+                return
+            assert line == "wheel\n"
+            before = stamp()
+            assert t.XTestFakeButtonEvent(display, 5, 1, 0)
+            assert t.XTestFakeButtonEvent(display, 5, 0, 0)
+            x.XFlush(display)
+            flushed = stamp()
+            x.XSync(display, 0)
+            print(before, flushed, stamp(), flush=True)
+    finally:
+        x.XCloseDisplay(display)
+
+
 def main():
+    if sys.argv[1:] == ["--wheel-xtest-helper"]:
+        wheel_xtest_helper()
+        return
     if len(sys.argv) == 5 and sys.argv[1] == "--fixture-pointer":
         drag_pointer(
             Path(os.environ["JWM_FILE_DND_FIXTURE"]),
@@ -462,6 +504,9 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
                        JWM_FILE_WHEEL_PARENT_WINDOW=outer,
                        JWM_FILE_WHEEL_JWM_PID=str(jwm_pid),
                        JWM_FILE_WHEEL_JWM_TOOL=str(args.jwm_tool))
+        if os.environ.get("JWM_FILES_WHEEL_XTEST_CONTROL") == "1":
+            run_env["JWM_FILE_WHEEL_XTEST_HELPER"] = str(Path(__file__).resolve())
+            run_env["JWM_FILE_WHEEL_XTEST_BLOCK"] = str(block)
         log.flush()
         start = Path(log.name).stat().st_size
         test = spawn([args.wheel_test, "--exact", "bench_ui::fresh_window_child",
@@ -481,6 +526,15 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
         for index, line in enumerate(steps, 1):
             assert line.startswith(f"files-native-wheel step={index} entries={entries} ")
             assert float(line.rsplit("adjustment_delta=", 1)[1]) == 93.0, line
+        arms = [line for line in lines if line.startswith("files-native-wheel-xtest-arm ")]
+        if os.environ.get("JWM_FILES_WHEEL_XTEST_CONTROL") == "1":
+            assert len(arms) == 12
+            for step, line in enumerate(arms, 1):
+                mode = "persistent" if (step + (block - 1) // 2) % 2 == 0 else "spawn"
+                assert line.split()[:5] == ["files-native-wheel-xtest-arm", f"block={block}",
+                    f"step={step}", f"entries={entries}", f"arm={mode}"]
+        else:
+            assert not arms
         for line in lines:
             if line.startswith(("files-native-wheel", "JWM_FILES_")):
                 print(line, flush=True)
