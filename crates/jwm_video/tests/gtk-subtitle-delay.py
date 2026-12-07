@@ -25,7 +25,8 @@ if not args.private_bus_child:
             "XDG_RUNTIME_DIR":str(runtime),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0",
             "GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11"}
         try:
-            command=["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
+            command=["xvfb-run", "-a", "-s", "-screen 0 1600x1100x24 -nolisten tcp",
+                "dbus-run-session", "--", sys.executable,
                 __file__, "--private-bus-child", "--binary", str(args.binary.resolve())]
             if args.evidence_dir is not None:
                 command.extend(["--evidence-dir",str(args.evidence_dir.resolve())])
@@ -99,6 +100,10 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         return count
     try:
         wait(lambda:value("PlaybackStatus").unpack()=="Playing");call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
+        # Give anti-aliased glyphs room before applying the same bright-pixel
+        # gate. The default 960x640 window left only a 507x283 video area.
+        main=wait(lambda:windows("^JWM Video$"))[0]
+        subprocess.run(["xdotool","windowsize","--sync",main,"1440","960"],check=True,timeout=5)
         click("Load subtitles…");file_dialog("^Load subtitles$",cue)
         delay=wait(lambda:next((n for n in nodes() if n.getRoleName()=="spin button" and n.queryValue().minimumValue==-60. and n.getState().contains(pyatspi.STATE_SENSITIVE)),None))
         wait(lambda:value("CanSeek").unpack() and value("PlaybackStatus").unpack()=="Paused")
