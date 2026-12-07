@@ -797,13 +797,33 @@ impl App {
                     cr.clip();
                     let keep_painted = n.painted_refresh();
                     if n.search_pending() && !keep_painted {
+                        let provisional = n.provisional_titles();
                         ui::text(
                             cr,
-                            "正在搜索…",
-                            Rect::new(20., body.y + 60., sidebar - 40., 40.),
+                            if provisional.is_empty() {
+                                "正在搜索…"
+                            } else {
+                                "预览 · 正在核对…"
+                            },
+                            Rect::new(20., body.y + 60., sidebar - 40., 32.),
                             13.,
                             ui::muted(),
                         );
+                        // These labels never become hit targets, keyboard or
+                        // accessibility result nodes. Only final rows may open.
+                        for (index, title) in provisional.iter().enumerate() {
+                            let y = body.y + 92. + index as f64 * 44.;
+                            if y >= body.y + body.h {
+                                break;
+                            }
+                            ui::text(
+                                cr,
+                                title,
+                                Rect::new(20., y, sidebar - 40., 40.),
+                                14.,
+                                ui::muted(),
+                            );
+                        }
                     }
                     let generation = n.current_rows();
                     let rows = if generation.is_some() || keep_painted {

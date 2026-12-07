@@ -12,6 +12,7 @@ const RESULTS: NodeId = NodeId(3);
 const MODAL: NodeId = NodeId(4);
 const REFRESH: NodeId = NodeId(5);
 const RELOAD: NodeId = NodeId(6);
+const SEARCH_PHASE: NodeId = NodeId(7);
 
 type PaletteControls = (u64, u64, Vec<(NodeId, Action)>);
 
@@ -83,7 +84,7 @@ impl Default for Semantics {
             row_generation: None,
             conflict_controls: None,
             palette_controls: None,
-            next_id: 7,
+            next_id: 8,
             previous: None,
         }
     }
@@ -295,6 +296,14 @@ impl Semantics {
                     result.set_bounds(bounds(hit.rect, scale));
                     result_ids.push(id);
                     nodes.push((id, result));
+                }
+                if !notes.provisional_titles().is_empty() {
+                    // Announce work without exposing an unverified path or
+                    // creating a focusable or actionable result.
+                    let mut phase = named(Role::Label, "预览 · 正在核对…");
+                    phase.set_live(accesskit::Live::Polite);
+                    result_ids.push(SEARCH_PHASE);
+                    nodes.push((SEARCH_PHASE, phase));
                 }
                 let mut results = named(Role::Group, "搜索结果");
                 results.set_children(result_ids);
