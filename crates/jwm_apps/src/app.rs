@@ -798,6 +798,9 @@ impl App {
                     let keep_painted = n.painted_refresh();
                     if n.search_pending() && !keep_painted {
                         let provisional = n.provisional_titles();
+                        if !provisional.is_empty() {
+                            n.trace_visible_search_preview();
+                        }
                         ui::text(
                             cr,
                             if provisional.is_empty() {

@@ -38,6 +38,9 @@ jobs:
           cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir "$RUNNER_TEMP/notes-target" --lib --no-default-features --features accessibility notes::tests::preview_never_unlocks_actions_or_replaces_a_newer_query -- --exact
           cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir "$RUNNER_TEMP/notes-target" --bin jwm-notes --no-default-features --features accessibility
       - name: Observe read-only search preview, then keyboard-open verified result
+        shell: bash
+        env:
+          JWM_NOTES_PREVIEW_TRACE: '1'
         run: |
           unset DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
           root=$(mktemp -d)
@@ -47,11 +50,14 @@ jobs:
           env JWM_ATSPI_ISOLATED=1 GSETTINGS_BACKEND=memory timeout --kill-after=5s 85s dbus-run-session -- \
             xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             /usr/bin/python3 scripts/notes-atspi/probe.py --notes "$RUNNER_TEMP/notes-target/debug/jwm-notes" --expect provisional \
+            2> >(tee "$RUNNER_TEMP/notes-search-preview-trace.log" >&2) \
             | tee "$RUNNER_TEMP/notes-search-preview.jsonl"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: notes-search-preview-x11-${{ github.sha }}
-          path: ${{ runner.temp }}/notes-search-preview.jsonl
+          path: |
+            ${{ runner.temp }}/notes-search-preview.jsonl
+            ${{ runner.temp }}/notes-search-preview-trace.log
           if-no-files-found: ignore
           retention-days: 7

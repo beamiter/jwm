@@ -451,6 +451,12 @@ pub fn create_note(directory: &Path) -> Result<PathBuf, String> {
 type NotesRows = Vec<(PathBuf, String)>;
 pub(crate) type SearchWake = Arc<dyn Fn() + Send + Sync>;
 
+fn trace_provisional_search(generation: u64, phase: &str) {
+    if std::env::var_os("JWM_NOTES_PREVIEW_TRACE").is_some() {
+        eprintln!("JWM_NOTES_PREVIEW generation={generation} phase={phase}");
+    }
+}
+
 enum SearchUpdate {
     Preview(search::ProvisionalRows),
     Final(Result<search::Snapshot, String>),
@@ -1609,6 +1615,10 @@ impl Notes {
         self.painted_refresh && self.query_text == self.search.text && self.search_pending()
     }
 
+    pub(crate) fn trace_visible_search_preview(&self) {
+        trace_provisional_search(self.query_generation, "draw");
+    }
+
     pub(crate) fn provisional_titles(&self) -> &[String] {
         if !self.painted_refresh() && self.query_text == self.search.text && self.search_pending() {
             &self.provisional_titles
@@ -1696,6 +1706,7 @@ impl Notes {
             .clone();
         let flag = Arc::new(AtomicBool::new(false));
         let worker_flag = flag.clone();
+        let generation = self.query_generation;
         let directory = self.directory.clone();
         let notebook = self.notebook.clone();
         let cache = self.search_cache_directory();
@@ -1710,20 +1721,27 @@ impl Notes {
                 // A preview is optional. Keep the existing single worker and
                 // cancellation discipline. The SQL budget bounds the extra work
                 // before reconciliation and no empty preview is ever displayed.
-                if new_query
-                    && let Ok(Some(preview)) = search::search_provisional(
+                if new_query {
+                    match search::search_provisional(
                         &directory,
                         notebook.as_ref(),
                         &cache,
                         &query,
                         &worker_flag,
                         std::time::Instant::now() + std::time::Duration::from_millis(16),
-                    )
-                    && !preview.rows.is_empty()
-                    && !worker_flag.load(Ordering::Relaxed)
-                    && tx.send(SearchUpdate::Preview(preview)).is_ok()
-                {
-                    wake();
+                    ) {
+                        Ok(Some(preview)) if !preview.rows.is_empty() => {
+                            if !worker_flag.load(Ordering::Relaxed)
+                                && tx.send(SearchUpdate::Preview(preview)).is_ok()
+                            {
+                                trace_provisional_search(generation, "queued");
+                                wake();
+                            }
+                        }
+                        Ok(Some(_)) => trace_provisional_search(generation, "empty"),
+                        Ok(None) => trace_provisional_search(generation, "unavailable"),
+                        Err(_) => trace_provisional_search(generation, "read-failed"),
+                    }
                 }
                 if worker_flag.load(Ordering::Relaxed) {
                     // Dropping the sender and waking lets the UI start its replacement.
@@ -1765,8 +1783,21 @@ impl Notes {
                     }
                     // A final update already queued wins in the same UI turn.
                 }
-                Ok(SearchUpdate::Final(rows)) => break Some(rows),
-                Err(TryRecvError::Empty) => return changed,
+                Ok(SearchUpdate::Final(rows)) => {
+                    if changed {
+                        trace_provisional_search(self.query_generation, "coalesced-with-final");
+                    }
+                    break Some(rows);
+                }
+                Err(TryRecvError::Empty) => {
+                    if changed {
+                        trace_provisional_search(
+                            self.query_generation,
+                            "provisional-state-published",
+                        );
+                    }
+                    return changed;
+                }
                 Err(TryRecvError::Disconnected) => break None,
             }
         };
