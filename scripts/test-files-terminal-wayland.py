@@ -432,7 +432,13 @@ def main():
 def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
     # The host X11 wheel goes through Winit, not zwlr_virtual_pointer axis.
     # GTK remains on the private Wayland socket and cannot use Xwayland.
-    for entries in (10000, 100000):
+    pairs = int(os.environ.get("JWM_FILES_NATIVE_WHEEL_PAIRS", "1"))
+    assert pairs in (1, 32), "native wheel runs are bounded to one or 32 pairs"
+    sizes = (10000, 100000) if pairs == 1 else (100000, 1000000)
+    filesystem = subprocess.check_output(["stat", "-f", "--format=%T", root],
+                                         text=True, timeout=5).strip()
+    print(f"files-native-wheel-fixture pairs={pairs} filesystem={filesystem}", flush=True)
+    for entries in sizes:
         directory = root / str(entries)
         directory.mkdir(mode=0o700)
         (directory / "00-fresh-window-probe").touch()
@@ -443,6 +449,11 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
                                  0o600, dir_fd=fd))
         finally:
             os.close(fd)
+    order = [(pair, entries) for pair in range(1, pairs + 1)
+             for entries in (sizes if pair % 2 else sizes[::-1])]
+    for block, (pair, entries) in enumerate(order, 1):
+        print(f"files-native-wheel-block block={block} pair={pair} entries={entries}", flush=True)
+        directory = root / str(entries)
         run_env = dict(native, JWM_FILE_FRESH_WINDOW_ROOT=str(directory),
                        JWM_FILE_FRESH_WINDOW_ENTRIES=str(entries),
                        JWM_FILE_MEASURE_FIRST_PAINT="1",
@@ -468,10 +479,11 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
         assert len(steps) == 12
         for index, line in enumerate(steps, 1):
             assert line.startswith(f"files-native-wheel step={index} entries={entries} ")
-            assert float(line.rsplit("adjustment_delta=", 1)[1]) > 0
+            assert float(line.rsplit("adjustment_delta=", 1)[1]) == 93.0, line
         for line in lines:
             if line.startswith(("files-native-wheel", "JWM_FILES_")):
                 print(line, flush=True)
+    print(f"files-native-wheel-complete pairs={pairs} blocks={len(order)} steps={12 * len(order)}", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-name: Files native JWM wheel ingress pilot
+name: Files native JWM wheel paired directory comparison
 
 on:
   push:
@@ -9,11 +9,12 @@ permissions:
 jobs:
   native-jwm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 28
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       LIBGL_ALWAYS_SOFTWARE: '1'
       LP_NUM_THREADS: '2'
+      JWM_FILES_NATIVE_WHEEL_PAIRS: '32'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -44,7 +45,8 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/files-native-jwm-wheel-pilot"
           mkdir -p "$out"
-          git rev-parse HEAD 'HEAD^{tree}' > "$out/checkout.txt"
+          git rev-parse HEAD 'HEAD^{tree}' | tee "$out/checkout.txt"
+          printf 'source=%s gtk=%s cpus=%s kernel=%s\n' "$(git rev-parse HEAD)" "$(pkg-config --modversion gtk4)" "$(nproc)" "$(uname -r)" | tee "$out/source.txt"
           python3 -m py_compile scripts/test-files-terminal-wayland.py
           cargo build --locked --release --no-default-features --features backend-wayland-nested --bin jwm --bin jwm-tool
           cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json-render-diagnostics > "$out/build.json"
@@ -52,14 +54,15 @@ jobs:
           printf '%s\n' "$bin" > "$out/executable.txt"
           sha256sum target/release/jwm target/release/jwm-tool "$bin" > "$out/executables.sha256"
       - name: Feed wheel through private Xvfb and nested JWM into native GTK Wayland
-        timeout-minutes: 6
+        timeout-minutes: 16
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/files-native-jwm-wheel-pilot"
           python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
             --wheel-test "$(cat "$out/executable.txt")" --evidence "$out" | tee "$out/receipts.txt"
-          test "$(grep -c '^files-native-wheel step=' "$out/receipts.txt")" -eq 24
-          test "$(grep -c '^files-native-wheel-ingress backend=jwm-wayland-winit focus=exact hover=list$' "$out/receipts.txt")" -eq 2
+          test "$(grep -c '^files-native-wheel step=' "$out/receipts.txt")" -eq 768
+          test "$(grep -c '^files-native-wheel-ingress backend=jwm-wayland-winit focus=exact hover=list$' "$out/receipts.txt")" -eq 64
+          grep -Fxq 'files-native-wheel-complete pairs=32 blocks=64 steps=768' "$out/receipts.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
