@@ -34,3 +34,36 @@ X11-hosted, native inner Wayland test, not a claim about Firefox packaged
 as Snap or Flatpak, Save As, an installed physical desktop or general
 Firefox portal compatibility. Compare the setup and scope with the
 [Flatpak chooser evidence](files-wayland-flatpak-chooser.md).
+
+## Separate SaveFile diagnostic
+
+This is not the OpenFile CI gate above. A second isolated Firefox 161.0
+test used the public SaveFile portal through the same native Wayland setup.
+[Run 47790846817](https://github.com/beamiter/jwm/actions/runs/47790846817/job/146532397361)
+checked out `35191d58fb11f9a1569b8083726e42329f815d37`.
+
+- **Cancel passed.** The matching portal request returned status 1 and no
+  URIs. Firefox removed its bounded pre-approval `.part` file, left no
+  published target, preserved the existing sentinel and accepted a
+  trusted key in the original window after the dialog closed.
+- **Literal percent was not preserved end to end.** Firefox proposed
+  `合同 _ 保存.txt` before opening the chooser. The test entered
+  `合同 % 保存.txt` in the GTK Name field; the matching successful portal
+  response encoded the literal percent once as `%25`, so the decoded
+  destination was the exact selected filename. The final directory
+  nevertheless contained `合同 _ 保存.txt`, not the percent variant.
+  Its 42 bytes matched the fixture's full SHA-256
+  `ec453d9840e2594769d3af818629865bf4cac568c28dbe4dc3eab2e53c8395d7`;
+  the sentinel was unchanged and no staging file remained. This places
+  the observed filename rewrite after the portal reply in this Firefox
+  flow; it does not establish an upstream regression or root cause.
+
+The [evidence ZIP](https://github.com/beamiter/jwm/actions/runs/47790846817/artifacts/16046893495)
+has independently verified SHA-256
+`c58d31d1a71f45abbde07d46ed82a7d40b0994d5209fb0ce0a934d942a2ca86d`.
+The exact source, cancel receipt, request tokens and encoded URI match
+the job log. The strict on-disk filename assertion correctly failed;
+this is not a general Save As pass. The later
+[ordinary Unicode control](https://github.com/beamiter/jwm/actions/runs/47792551603)
+did not get to the chooser because the page-key focus precondition failed.
+It provides no evidence either way about ordinary Unicode Save As.
