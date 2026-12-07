@@ -637,6 +637,10 @@ JWM/Nemo/Nautilus protocol.
 
 ### Orca preview speech pilot
 
+The [December 7 caret-reset follow-up](benchmarks/files-search/2026-12-07/orca-current-line.md)
+verified current-line speech in both duplicate orders and records the
+bare-key and full-lifecycle controls separately.
+
 [Run 47506432657](https://github.com/beamiter/jwm/actions/runs/47506432657)
 used Orca 50.3, GTK 4.22.4 and an isolated X11/Openbox session with a
 private speech sink. It tested JWM master `eb67520` plus a test-only
