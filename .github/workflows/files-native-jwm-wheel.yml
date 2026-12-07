@@ -1,4 +1,4 @@
-name: Files native JWM wheel paired directory comparison
+name: Files nested Winit midpoint ABBA diagnostic
 
 on:
   workflow_dispatch:
@@ -29,7 +29,8 @@ jobs:
       CARGO_TERM_COLOR: always
       LIBGL_ALWAYS_SOFTWARE: '1'
       LP_NUM_THREADS: '2'
-      JWM_FILES_NATIVE_WHEEL_PAIRS: '32'
+      JWM_FILES_NATIVE_WHEEL_PAIRS: '1'
+      JWM_FILES_WHEEL_XTEST_CONTROL: '1' # Diagnostic branch only; do not merge.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -68,23 +69,29 @@ jobs:
           bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$out/build.json")
           printf '%s\n' "$bin" > "$out/executable.txt"
           sha256sum target/release/jwm target/release/jwm-tool "$bin" > "$out/executables.sha256"
-      - name: Feed wheel through private Xvfb and nested JWM into native GTK Wayland
-        timeout-minutes: 16
+      - name: Run the midpoint experiment in ABBA order on one runner
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/files-native-jwm-wheel"
-          python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
-            --wheel-test "$(cat "$out/executable.txt")" --evidence "$out" | tee "$out/receipts.txt"
-          test "$(grep -c '^files-native-wheel step=' "$out/receipts.txt")" -eq 768
-          test "$(grep -c '^files-native-wheel-ingress backend=jwm-wayland-winit focus=exact hover=list$' "$out/receipts.txt")" -eq 64
-          grep -Fxq 'files-native-wheel-complete pairs=32 blocks=64 steps=768' "$out/receipts.txt"
+          index=0
+          for mode in control midpoint midpoint control; do
+            index=$((index+1))
+            session="$out/session-$index"
+            mkdir -p "$session"
+            JWM_FILES_WHEEL_PHASE_PROBE=1 JWM_FILES_WHEEL_PHASE_AB="$mode" \
+              python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
+              --wheel-test "$(cat "$out/executable.txt")" --evidence "$session" | tee "$session/receipts.txt"
+          done
+          python3 scripts/verify-jwm-wheel-midpoint-smoke.py \
+            "$out/session-1" "$out/session-2" "$out/session-3" "$out/session-4" | tee "$out/abba-smoke.json.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: files-native-jwm-wheel
           path: |
-            ${{ runner.temp }}/files-native-jwm-wheel/*.txt
+            ${{ runner.temp }}/files-native-jwm-wheel/**/*.txt
             ${{ runner.temp }}/files-native-jwm-wheel/*.sha256
-            ${{ runner.temp }}/files-native-jwm-wheel/*.log
+            ${{ runner.temp }}/files-native-jwm-wheel/**/*.log
           if-no-files-found: ignore
           retention-days: 14
