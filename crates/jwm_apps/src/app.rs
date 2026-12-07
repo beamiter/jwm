@@ -44,6 +44,7 @@ enum Action {
     Save,
     History,
     Attach,
+    CaptureVideo,
     HistoryPick(usize),
     HistoryRestore(usize),
     KeepConflictCopy,
@@ -122,6 +123,7 @@ enum PickerMode {
     Notes,
     Images,
     Attachment,
+    VideoCitation,
     Template,
     Save(bool),
     CropExport,
@@ -1066,6 +1068,7 @@ impl App {
                     PickerMode::Notes => "打开 UTF-8 文本文件",
                     PickerMode::Images => "打开图片",
                     PickerMode::Attachment => "插入笔记本附件",
+                    PickerMode::VideoCitation => "选择已收录的 Video 文件",
                     PickerMode::Template => "从只读模板新建笔记",
                     PickerMode::CropExport => "另存裁剪 PNG",
                     PickerMode::Save(_) => "导出 / 另存为文本文件",
@@ -1642,6 +1645,14 @@ impl App {
                     }
                 }
             }
+            PickerMode::VideoCitation => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.capture_video_citation(path) {
+                        Ok(()) => self.focus = Focus::Editor,
+                        Err(error) => self.show_save_error(error),
+                    }
+                }
+            }
             PickerMode::Notes => {
                 self.effects.push(Effect::OpenNote(path));
             }
@@ -1911,6 +1922,7 @@ impl App {
             }
             Action::CaptureField => (),
             Action::Attach => self.picker(PickerMode::Attachment),
+            Action::CaptureVideo => self.picker(PickerMode::VideoCitation),
             Action::History => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.history_view() {

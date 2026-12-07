@@ -44,11 +44,20 @@ fn main() -> gtk::glib::ExitCode {
             }
         };
     }
-    let verified = args
+    let capture = args
         .get(1)
-        .is_some_and(|arg| arg == knowledge_launch::OPTION);
+        .is_some_and(|arg| arg == knowledge_launch::CAPTURE_OPTION);
+    let verified = capture
+        || args
+            .get(1)
+            .is_some_and(|arg| arg == knowledge_launch::OPTION);
     let launch = if verified {
-        match knowledge_launch::Launch::parse(&args[2..]) {
+        let parsed = if capture {
+            knowledge_launch::Launch::parse_capture(&args[2..])
+        } else {
+            knowledge_launch::Launch::parse(&args[2..])
+        };
+        match parsed {
             Ok(launch) => Some(launch),
             Err(error) => {
                 eprintln!("{error}");
@@ -918,7 +927,41 @@ fn open_window(
                     launch.expected_version,
                     launch.anchor,
                 )
-                .map(|_| ()),
+                .map(|generation| {
+                    if let Some(reply) = launch.reply {
+                        let send = gtk::Button::with_label("Send A–B to Notes");
+                        let engine = engine.clone();
+                        let status = status.clone();
+                        let weak_window = window.downgrade();
+                        let pending = RefCell::new(Some(reply));
+                        send.connect_clicked(move |button| {
+                            let mut pending = pending.borrow_mut();
+                            let Some(reply) = pending.as_ref() else {
+                                return;
+                            };
+                            let result = engine.capture_media_range(generation).and_then(
+                                |(anchor, witness)| {
+                                    if witness != launch.expected_version {
+                                        return Err("The requesting Notes draft expects another media version".into());
+                                    }
+                                    reply.send(anchor, witness)
+                                }
+                            );
+                            match result {
+                                Ok(()) => {
+                                    pending.take();
+                                    button.set_sensitive(false);
+                                    status.set_text("Range sent. Return to Notes to check insertion.");
+                                    if let Some(window) = weak_window.upgrade() {
+                                        window.close();
+                                    }
+                                }
+                                Err(error) => status.set_text(&error),
+                            }
+                        });
+                        playback.append(&send);
+                    }
+                }),
         };
         if let Err(error) = result {
             status.set_text(&error);

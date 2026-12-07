@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run only on a development/CI host that permits creating a private X display.
 set -euo pipefail
-if [[ $# != 2 && ( $# != 3 || ${3-} != --video ) ]]; then
-    printf 'usage: %s CHECKOUT NEW_EVIDENCE_FILE [--video]\n' "$0" >&2
+if [[ $# != 2 && ( $# != 3 || ( ${3-} != --video && ${3-} != --capture-video ) ) ]]; then
+    printf 'usage: %s CHECKOUT NEW_EVIDENCE_FILE [--video|--capture-video]\n' "$0" >&2
     exit 2
 fi
 driver=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -21,8 +21,11 @@ export TMPDIR=/tmp
 export CARGO_PROFILE_DEV_DEBUG=0
 export JWM_EDITOR_PRIVATE_X11=1
 tools=(cargo dbus-run-session xvfb-run xdotool xprop)
-if [[ ${3-} == --video ]]; then
+if [[ ${3-} == --video || ${3-} == --capture-video ]]; then
     tools+=(ffmpeg ffprobe)
+fi
+if [[ ${3-} == --capture-video ]]; then
+    tools+=(xclip)
 fi
 for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 2; }
@@ -33,8 +36,8 @@ cargo build --locked --manifest-path crates/jwm_files/Cargo.toml \
 cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml \
     --target-dir "$work/build" --bin jwm-notes --no-default-features --features accessibility
 mode=()
-if [[ ${3-} == --video ]]; then
-    mode=(--video)
+if [[ ${3-} == --video || ${3-} == --capture-video ]]; then
+    mode=("$3")
     cargo build --locked --manifest-path crates/jwm_video/Cargo.toml \
         --target-dir "$work/build" --bin jwm-video
     export JWM_VIDEO_TEST_FIXTURE="$work/fixture.mkv"
