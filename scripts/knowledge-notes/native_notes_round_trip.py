@@ -472,79 +472,52 @@ def main():
                 return until(label, lambda: named(traverse(draft_player), label, Atspi,
                                                   {roles.PUSH_BUTTON}, require_action=True), transient)
 
-            def combos():
-                candidates = [node for node in traverse(draft_player)
-                              if node.get_role() == roles.COMBO_BOX and
-                              node.get_state_set().contains(Atspi.StateType.SHOWING)
-                              and node.get_state_set().contains(Atspi.StateType.SENSITIVE)]
-                if len(candidates) != 2:
-                    return None
-                return sorted(candidates, key=lambda node: node.get_component_iface()
-                              .get_extents(Atspi.CoordType.WINDOW).x)
+            activate(controls("Choose citation tracks…"))
 
-            def shows_track(node, title):
-                return node.get_name().partition(" · ")[0] == title
-
-            def track_snapshot():
-                def observe(node):
-                    state = node.get_state_set()
-                    showing = state.contains(Atspi.StateType.SHOWING)
-                    enabled = state.contains(Atspi.StateType.SENSITIVE)
-                    role = node.get_role()
-                    title = node.get_name().partition(" · ")[0]
-                    candidate = role in {roles.MENU_ITEM, roles.CHECK_MENU_ITEM,
-                                         roles.RADIO_MENU_ITEM, roles.PUSH_BUTTON}
-                    action = showing and enabled and candidate and action_index(node) is not None
-                    return role, title, showing, action
-
+            def track_dialog():
                 root = app(opened_capture["pid"])
-                return list(stable_observations(root, observe, transient)) if root is not None else []
+                if root is None:
+                    return None
+                views = [node for _, node, match in stable_observations(
+                    root, lambda n: n.get_name() == "Citation tracks"
+                    and n.get_role() in {roles.DIALOG, roles.FRAME, roles.WINDOW}
+                    and n.get_state_set().contains(Atspi.StateType.SHOWING), transient,
+                ) if match]
+                if len(views) > 1:
+                    raise RuntimeError("more than one owned track dialog was visible")
+                return views[0] if views else None
 
-            def option(title):
-                # Restrict selection to the named visible action and its
-                # descendants, not the current value or a guessed key position.
-                nodes = track_snapshot()
-                labels = [path for path, _, (role, name, showing, _) in nodes
-                          if role == roles.LABEL and showing and name == title]
-                matches = [node for path, node, (_, name, _, action) in nodes
-                           if action and (name == title or any(
-                               path == label[:len(path)] for label in labels
-                           ))]
-                if len(matches) > 1:
-                    raise RuntimeError(f"ambiguous visible track choice: {title}")
-                return matches[0] if matches else None
+            def dialog_control(prefix):
+                dialog = track_dialog()
+                if dialog is None:
+                    return None
+                buttons = [node for _, node, match in stable_observations(
+                    dialog, lambda n: n.get_name().partition(" · ")[0] == prefix
+                    and n.get_role() == roles.PUSH_BUTTON
+                    and n.get_state_set().contains(Atspi.StateType.SHOWING)
+                    and n.get_state_set().contains(Atspi.StateType.SENSITIVE)
+                    and action_index(n) is not None, transient,
+                ) if match]
+                if len(buttons) > 1:
+                    raise RuntimeError("ambiguous named citation track control")
+                return buttons[0] if buttons else None
 
-            track_titles = ("Tone 880", "Saved evidence")
-            for index, title in enumerate(track_titles):
-                xdotool("windowfocus", "--sync", capture_window)
-                click(until("audio and subtitle controls", combos, transient)[index], Atspi, capture_window)
-                try:
-                    activate(until(f"visible GTK track choice: {title}", lambda: option(title), transient))
-                except RuntimeError:
-                    try:
-                        # Track only known synthetic labels and visible roles.
-                        report = [(role.value_nick, name if name in (
-                            *track_titles, "Tone 440", "Default decoy", "Off"
-                        ) else None, action)
-                                  for _, _, (role, name, showing, action) in track_snapshot() if showing]
-                        print(f"Visible Video track controls: {json.dumps(report[:96])}", flush=True)
-                    except (*transient, RuntimeError):
-                        print("Video track controls unavailable after selection failure", flush=True)
-                    raise
-
-            # Track selection is verified again from the engine after a fresh
-            # reopen. This intermediate observation identifies input failures
-            # before a send can accidentally exercise a default track.
-            def controls_show_selected():
-                current = combos()
-                return current and all(
-                    any(shows_track(node, title)
+            for control, selected in (
+                ("Audio 2: Tone 880", "Audio: track 2 selected"),
+                ("Subtitle 2: Saved evidence", "Subtitle: track 2 selected"),
+            ):
+                activate(until(control, lambda: dialog_control(control), transient))
+                def selection_visible():
+                    dialog = track_dialog()
+                    return dialog is not None and any(
+                        node.get_name() == selected and node.get_role() == roles.LABEL
                         and node.get_state_set().contains(Atspi.StateType.SHOWING)
-                        for node in traverse(combo))
-                    for combo, title in zip(current, track_titles, strict=True)
-                )
-
-            until("both non-default track names on the GTK controls", controls_show_selected, transient)
+                        for node in traverse(dialog)
+                    )
+                until(selected, selection_visible, transient)
+            done = "Done selecting citation tracks"
+            activate(until(done, lambda: dialog_control(done), transient))
+            until("the citation track dialog closes", lambda: track_dialog() is None, transient)
 
             expected_reopen.update(start_ns=1_400_000_000, end_ns=2_600_000_000)
             for key, label, display in (
