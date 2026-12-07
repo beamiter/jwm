@@ -48,6 +48,12 @@ for (const type of ['keydown','keyup','click']) {
 }
 for (const field of fields) {
   field.addEventListener('focus', () => send({kind:'focus',id:field.id}));
+  field.addEventListener('keyup', event => {
+    if (event.code !== 'KeyA' || event.ctrlKey || event.altKey ||
+        event.metaKey || event.shiftKey || !event.isTrusted ||
+        !document.hasFocus() || document.activeElement !== field) return;
+    send({kind:'native-ready', id:field.id, trusted:true, active:field.id});
+  });
   field.addEventListener('change', async e => {
     const row = {kind:'selection',id:field.id,type:'change',count:field.files.length,trusted:e.isTrusted};
     row.files = await Promise.all([...field.files].map(async file => {
@@ -97,7 +103,7 @@ class Page(BaseHTTPRequestHandler):
             if not 0 < size < 8192:
                 raise ValueError("invalid receipt size")
             row = json.loads(self.rfile.read(size))
-            if row.get("kind") not in ("selection", "focus", "key", "activation") or row.get("id") not in (
+            if row.get("kind") not in ("selection", "focus", "key", "activation", "native-ready") or row.get("id") not in (
                 "multi", "multi_cancel"
             ):
                 raise ValueError("wrong receipt")
@@ -203,6 +209,28 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
             capture = seat.screenshot
             for field in ("multi", "multi_cancel"):
                 desk.wait(lambda: observed("focus", field), "local page focused exact file input")
+                assert browser_focused()["id"] == browser_view["id"]
+                offset = trace.stat().st_size
+                event_offset = len(server.events)
+                for ready_attempt in range(1, 4):
+                    assert browser_focused()["id"] == browser_view["id"]
+                    # Harmless on an HTML file input; this proves the native key
+                    # route before the one activation key is sent.
+                    seat.key_after_browser_focus("a")
+                    def native_ready():
+                        return next((event for event in list(server.events)[event_offset:]
+                                     if event == {"kind": "native-ready", "id": field,
+                                                  "trusted": True, "active": field}), None)
+                    try:
+                        desk.wait(native_ready, "trusted keyup on exact native file input", seconds=1.5)
+                    except AssertionError:
+                        if ready_attempt == 3:
+                            raise
+                    else:
+                        break
+                assert b"member=OpenFile" not in trace.read_bytes()[offset:], "readiness key opened chooser"
+                print(json.dumps({"firefox_native_input_ready": field, "attempt": ready_attempt}),
+                      flush=True)
                 assert browser_focused()["id"] == browser_view["id"]
                 offset = trace.stat().st_size
                 # Native Space opens the focused HTML file input.
