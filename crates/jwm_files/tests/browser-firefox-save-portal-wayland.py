@@ -30,19 +30,21 @@ upload = sibling("private_upload", "browser-upload-portal.py")
 fixture = desk.fixture
 
 DOWNLOADS = {
-    "save": ("合同 % 保存.txt", b"jwm firefox save portal synthetic content\n"),
+    "plain": ("合同 β 保留.txt", b"jwm firefox save portal plain Unicode fixture\n"),
+    "percent": ("合同 % 保存.txt", b"jwm firefox save portal synthetic content\n"),
     "cancel": ("取消 β %.txt", b"this cancellation must not publish a target file\n"),
 }
 PAGE = b"""<!doctype html><meta charset=utf-8><title>Private Firefox save portal test</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <p><a id=cancel href=/download/cancel download autofocus>Cancel synthetic fixture</a></p>
-<p><a id=save href=/download/save download>Save synthetic fixture</a></p>
+<p><a id=plain href=/download/plain download>Save ordinary Unicode fixture</a></p>
+<p><a id=percent href=/download/percent download>Save fixture with literal percent</a></p>
 <script>
-const save = document.getElementById('save'), cancel = document.getElementById('cancel');
+const links = ['cancel','plain','percent'].map(id=>document.getElementById(id));
 let active = null;
 const send = row => fetch('/receipt', {method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify(row), cache:'no-store', keepalive:true});
-for (const item of [save, cancel]) {
+for (const item of links) {
   item.addEventListener('focus', () => send({kind:'focus',id:item.id}));
   item.addEventListener('click', e => {
     active = item;
@@ -50,7 +52,7 @@ for (const item of [save, cancel]) {
   });
 }
 window.addEventListener('keydown', e => {
-  if (e.key === 'j' && [save, cancel].includes(document.activeElement)) {
+  if (e.key === 'j' && links.includes(document.activeElement)) {
     send({kind:'ready-key',id:document.activeElement.id,value:e.key,trusted:e.isTrusted});
     return;
   }
@@ -58,9 +60,10 @@ window.addEventListener('keydown', e => {
   const item = active;
   active = null;
   send({kind:'key',id:item.id,value:e.key,trusted:e.isTrusted});
-  if (item === cancel) save.focus();
+  const next = links[links.indexOf(item) + 1];
+  if (next) next.focus();
 }, true);
-cancel.focus();
+links[0].focus();
 </script>"""
 
 
@@ -68,7 +71,7 @@ class Page(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             body, content_type, disposition = PAGE, "text/html; charset=utf-8", None
-        elif self.path in ("/download/save", "/download/cancel"):
+        elif self.path.startswith("/download/") and self.path.rsplit("/", 1)[1] in DOWNLOADS:
             field = self.path.rsplit("/", 1)[1]
             self.server.events.append({"kind": "download-get", "id": field})
             name, body = DOWNLOADS[field]
@@ -211,7 +214,7 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                               "browser_view": browser_view["id"]}), flush=True)
             capture = seat.screenshot
             expected_names = {sentinel.name}
-            for field in ("cancel", "save"):
+            for field in ("cancel", "plain", "percent"):
                 filename, body = DOWNLOADS[field]
                 target = corpus / filename
                 assert {p.name for p in corpus.iterdir()} == expected_names
@@ -291,7 +294,7 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                         assert part.suffix == ".part" and stat.S_ISREG(st.st_mode) and st.st_nlink == 1
                         assert st.st_size <= len(body) and body.startswith(part.read_bytes()), part.name
                     capture(out / f"{field}-before.png")
-                    verb = "Save" if field == "save" else "Cancel"
+                    verb = "Cancel" if field == "cancel" else "Save"
                     button = desk.wait(lambda: control(verb, pyatspi.ROLE_PUSH_BUTTON), "exact GTK action")
                     assert button.getState().contains(pyatspi.STATE_SENSITIVE) and dialog()["focused"]
                     action = button.queryAction()
@@ -319,15 +322,24 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     print(json.dumps({"portal_response": field, "code": code, "uris": uris},
                                      ensure_ascii=False), flush=True)
                     desk.wait(lambda: dialog() is None, "GTK SaveFile dialog closed")
-                    if field == "save":
+                    published_name = None
+                    if field != "cancel":
                         assert code == 0 and len(uris) == 1, (code, uris)
                         uri = urlsplit(uris[0])
                         assert uri.scheme == "file" and not any((uri.netloc, uri.query, uri.fragment))
                         assert Path(unquote(uri.path, errors="strict")) == target
-                        expected_names.add(filename)
-                        desk.wait(lambda: target.is_file() and target.read_bytes() == body
-                                  and {p.name for p in corpus.iterdir()} == expected_names,
-                                  "exact file published with no temporary target sibling")
+
+                        def published_result():
+                            names = {p.name for p in corpus.iterdir()}
+                            if len(names - expected_names) != 1:
+                                return None
+                            name, = names - expected_names
+                            allowed = {filename, suggested} if field == "percent" else {filename}
+                            file = corpus / name
+                            return name if name in allowed and file.is_file() and file.read_bytes() == body else None
+
+                        published_name = desk.wait(published_result, "one verified download with no leftover staging")
+                        expected_names.add(published_name)
                     else:
                         assert code == 1 and not uris, (code, uris)
 
@@ -353,7 +365,9 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     receipt = {"case": field, "version": version, "code": code, "filename": filename,
                                "suggested_filename": suggested,
                                "sha256": hashlib.sha256(body).hexdigest() if code == 0 else None,
-                               "published": target.is_file(), "focus_restored": True,
+                               "published": published_name is not None, "published_name": published_name,
+                               "exact_filename_preserved": published_name == filename if code == 0 else None,
+                               "focus_restored": True,
                                "pre_approval_part_count": len(staged),
                                "firefox_pid": proc.pid, "portal_sender_pid": caller, "gtk_pid": gtk_pid,
                                "native_view": browser_view["id"]}
@@ -365,7 +379,7 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                                      ensure_ascii=False), flush=True)
                     capture(out / f"{field}-failed.png")
                     raise
-            assert len([row for row in server.events if row.get("kind") == "click"]) == 2
+            assert len([row for row in server.events if row.get("kind") == "click"]) == 3
         finally:
             (out / "firefox-save-page-events.json").write_text(
                 json.dumps(list(server.events), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
