@@ -12,7 +12,7 @@ publish = false
 jwm_content_core = { path = "../jwm_content_core" }
 libc = "0.2"
 roxmltree = "=0.21.2"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 png = "=0.18.1"
