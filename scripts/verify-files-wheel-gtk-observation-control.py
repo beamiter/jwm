@@ -74,6 +74,7 @@ def analyze(host, raw):
             assert abs(values[0] - values[1] - values[2]) <= 0.003
         for k, phase in enumerate(phases, 1):
             assert (int(phase["step"]), int(phase["entries"])) == (k, size)
+            assert phase["clock"] == "instant-from-request"
             t = [int(phase[key]) for key in ("input_us", "adjusted_us", "before_us", "paint_us", "after_us")]
             assert 0 < t[0] <= t[1] <= t[-1] and t[0] <= t[2] <= t[3] <= t[-1]
             assert int(phase["paint_frame"]) >= int(phase["input_frame"])

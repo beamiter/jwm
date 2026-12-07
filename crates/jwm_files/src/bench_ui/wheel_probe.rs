@@ -143,11 +143,11 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
     let clock = list.frame_clock().unwrap();
     // Test-only observation. None of these handlers request a GDK frame.
     let phase_probe = nested && std::env::var_os("JWM_FILE_WHEEL_FRAME_PROBE").is_some();
-    let input_phase = Rc::new(Cell::new(None::<(i64, i64)>));
-    let adjustment_phase = Rc::new(Cell::new(None::<i64>));
-    let before_paint = Rc::new(Cell::new((0_i64, 0_i64)));
-    let paint = Rc::new(Cell::new((0_i64, 0_i64)));
-    let recorded = Rc::new(Cell::new(None::<(i64, i64, i64, i64, i64)>));
+    let input_phase = Rc::new(Cell::new(None::<i64>));
+    let adjustment_phase = Rc::new(Cell::new(None::<Instant>));
+    let before_paint = Rc::new(Cell::new((0_i64, None::<Instant>)));
+    let paint = Rc::new(Cell::new((0_i64, None::<Instant>)));
+    let recorded = Rc::new(Cell::new(None::<(i64, Option<Instant>, Option<Instant>, i64)>));
     let phase_handlers = phase_probe.then(|| {
         let before = before_paint.clone();
         let at_paint = paint.clone();
@@ -156,17 +156,17 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         let origin = old_adjustment.clone();
         (
             clock.connect_before_paint(move |clock| {
-                before.set((clock.frame_counter(), glib::monotonic_time()));
+                before.set((clock.frame_counter(), Some(Instant::now())));
             }),
             clock.connect_paint(move |clock| {
-                at_paint.set((clock.frame_counter(), glib::monotonic_time()));
+                at_paint.set((clock.frame_counter(), Some(Instant::now())));
             }),
             adjustment.connect_value_changed(move |adjustment| {
                 if input.get().is_some()
                     && adjustment.value() > origin.get()
                     && changed.get().is_none()
                 {
-                    changed.set(Some(glib::monotonic_time()));
+                    changed.set(Some(Instant::now()));
                 }
             }),
         )
@@ -182,7 +182,7 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
             press_count.set(press_count.get() + 1);
             event.set(Some((Instant::now(), dy)));
             if phase_probe && phase.get().is_none() {
-                phase.set(Some((clock.frame_counter(), glib::monotonic_time())));
+                phase.set(Some(clock.frame_counter()));
             }
             glib::Propagation::Proceed
         }
@@ -204,13 +204,12 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
                 painted.set(Some((Instant::now(), updated)));
                 if phase_probe {
                     let frame = clock.frame_counter();
-                    let (before_frame, before_us) = before.get();
-                    let (paint_frame, paint_us) = paint.get();
+                    let (before_frame, before_at) = before.get();
+                    let (paint_frame, paint_at) = paint.get();
                     recorded.set(Some((
                         frame,
-                        if before_frame == frame { before_us } else { 0 },
-                        if paint_frame == frame { paint_us } else { 0 },
-                        glib::monotonic_time(),
+                        if before_frame == frame { before_at } else { None },
+                        if paint_frame == frame { paint_at } else { None },
                         clock.frame_time(),
                     )));
                 }
@@ -262,16 +261,23 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         assert_eq!(press_count.get(), 1);
         assert!(dy > 0.0 && requested <= received && received <= receipt);
         if phase_probe {
-            let (input_frame, input_us) = input_phase.get().expect("GTK input phase");
-            let (frame, before_us, paint_us, after_us, frame_time) =
+            let input_frame = input_phase.get().expect("GTK input phase");
+            let (frame, before_at, paint_at, frame_time) =
                 recorded.get().expect("GTK paint trace");
-            let adjusted_us = adjustment_phase.get().unwrap_or(0);
+            // Use the exact same captured input and after-paint endpoints as
+            // the original receipt. All host intervals share the request Instant.
+            let from_request_us = |at: Instant| at.duration_since(requested).as_micros();
+            let input_us = from_request_us(received);
+            let after_us = from_request_us(receipt);
+            let adjusted_us = adjustment_phase.get().map_or(0, from_request_us);
+            let before_us = before_at.map_or(0, from_request_us);
+            let paint_us = paint_at.map_or(0, from_request_us);
             assert!(frame >= input_frame && input_us <= after_us);
             let presentation_us = clock
                 .timings(frame)
                 .map_or(0, |timing| timing.presentation_time());
             println!(
-                "files-native-wheel-gtk-phase step={step} entries={entries} input_frame={input_frame} paint_frame={frame} input_us={input_us} adjusted_us={adjusted_us} before_us={before_us} paint_us={paint_us} after_us={after_us} frame_time_us={frame_time} presentation_us={presentation_us}"
+                "files-native-wheel-gtk-phase step={step} entries={entries} input_frame={input_frame} paint_frame={frame} clock=instant-from-request input_us={input_us} adjusted_us={adjusted_us} before_us={before_us} paint_us={paint_us} after_us={after_us} frame_time_us={frame_time} presentation_us={presentation_us}"
             );
         }
         println!(
