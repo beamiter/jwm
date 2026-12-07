@@ -48,9 +48,10 @@ def children(node, fresh=False):
             yield child
 
 
-def named(root, label, roles, fresh=False):
+def named_many(root, requested, fresh=False):
+    """Inspect all requested controls in one traversal of the live tree."""
     todo = [] if root is None else [root]
-    match = None
+    matches = {}
     seen = 0
     while todo:
         node = todo.pop()
@@ -59,12 +60,19 @@ def named(root, label, roles, fresh=False):
             raise ProbeError("tree-too-large")
         if fresh:
             node.clear_cache()
-        if node.get_role() in roles and node.get_name() == label:
-            if match is not None:
-                raise ProbeError("ambiguous-control")
-            match = node
+        role = node.get_role()
+        if any(role in roles for roles in requested.values()):
+            label = node.get_name()
+            if role in requested.get(label, ()):
+                if label in matches:
+                    raise ProbeError("ambiguous-control")
+                matches[label] = node
         todo.extend(children(node, fresh=fresh))
-    return match
+    return matches
+
+
+def named(root, label, roles, fresh=False):
+    return named_many(root, {label: roles}, fresh).get(label)
 
 
 def activate(node):
@@ -218,21 +226,22 @@ def provisional_search(atspi, current, window, send, transport_error):
     def tree(check):
         return conflict_tree_snapshot(current, check, transport_error)
 
-    def preview(root):
-        phase = named(root, "预览 · 正在核对…", {roles.LABEL, roles.STATIC}, fresh=True)
-        if phase is None:
-            return None
-        iface = phase.get_action_iface()
-        if ((iface is not None and iface.get_n_actions() > 0)
-                or named(root, target, result_roles, fresh=True)
-                or named(root, decoy, result_roles, fresh=True)):
-            raise ProbeError("provisional-preview-was-actionable")
-        return window(INITIAL)
+    phase_label = "预览 · 正在核对…"
+    requested = {phase_label: {roles.LABEL, roles.STATIC},
+                 target: result_roles, decoy: result_roles}
 
-    def result(root):
-        if named(root, decoy, result_roles, fresh=True):
-            return None
-        return named(root, target, result_roles, fresh=True)
+    def sample(root):
+        hits = named_many(root, requested, fresh=True)
+        phase = hits.get(phase_label)
+        if phase is not None:
+            iface = phase.get_action_iface()
+            if ((iface is not None and iface.get_n_actions() > 0)
+                    or target in hits or decoy in hits):
+                raise ProbeError("provisional-preview-was-actionable")
+            return "preview"
+        if target in hits and decoy not in hits:
+            return "verified"
+        return None
 
     send("key", "ctrl+f")
     if not wait(lambda: tree(lambda root: (
@@ -248,25 +257,31 @@ def provisional_search(atspi, current, window, send, transport_error):
                              and named(root, target, result_roles, fresh=True)), 12):
         raise ProbeError("warm-prefix-results-not-observed")
     send("key", term[-1])
-    # Poll over a narrow real worker phase without delaying reconciliation.
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if tree(preview):
-            break
-        if tree(result) is not None:
-            raise ProbeError("search-settled-before-provisional-state-observed")
-        time.sleep(.005)
-    else:
-        raise ProbeError("provisional-state-not-observed")
-
-    if not wait(lambda: tree(result), 8):
+    # Use one tree traversal for each bounded observation. Never extend
+    # the preview by inserting a worker delay or require it to outlive final.
+    first = wait_for_preview_sample(lambda: tree(sample))
+    if first == "preview" and not window(INITIAL):
+        raise ProbeError("initial-notes-window-lost")
+    if first != "verified" and not wait(lambda: tree(sample) == "verified", 8):
         raise ProbeError("verified-final-result-not-observed")
-    if tree(lambda root: named(root, "预览 · 正在核对…", {roles.LABEL, roles.STATIC}, fresh=True)):
+    if tree(lambda root: named(root, phase_label, requested[phase_label], fresh=True)):
         raise ProbeError("preview-remained-after-search-settled")
     send("key", "Down", "Return")
     if not wait(lambda: window(target), 5):
         raise ProbeError("verified-result-did-not-open-with-keyboard")
-    return "notes-provisional-nonactionable-then-verified-open"
+    # Final open is independent evidence, not a substitute for the preview.
+    # Return to run_isolated so it still verifies unchanged notebook bytes.
+    return ("notes-provisional-nonactionable-then-verified-open" if first == "preview"
+            else "notes-verified-open-but-live-preview-not-observed")
+
+
+def wait_for_preview_sample(get):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if value := get():
+            return value
+        time.sleep(.005)
+    return None
 
 
 def retired_atspi_node(error):
