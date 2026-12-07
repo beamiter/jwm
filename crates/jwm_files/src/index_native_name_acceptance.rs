@@ -660,10 +660,14 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
             "the button also closes the preview",
         );
         if std::env::var_os("JWM_FILE_SEARCH_PREVIEW_ATSPI").is_some() {
-            for (row, path, first_line) in [
+            let mut speech_order = [
                 (&alpha, "sub/alpha/same-preview.txt", "alpha compass"),
                 (&beta, "sub/beta/same-preview.txt", "beta lantern"),
-            ] {
+            ];
+            if std::env::var("JWM_FILE_SEARCH_ORCA_ORDER").as_deref() == Ok("beta-alpha") {
+                speech_order.reverse();
+            }
+            for (row, path, first_line) in speech_order {
                 results.select_row(Some(row));
                 assert!(row.grab_focus());
                 external_preview_accessibility("row_before", path, "");

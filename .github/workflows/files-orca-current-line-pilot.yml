@@ -63,6 +63,8 @@ jobs:
             bash tests/search-preview-atspi.sh --private "$DISPLAY"
           ' 2>&1 | tee "$GITHUB_WORKSPACE/artifacts/orca-stock/without-orca.log"
       - name: Exercise stock GTK and Files through Orca and the private sink
+        env:
+          JWM_FILE_SEARCH_ORCA_ORDER: beta-alpha
         run: |
           set -Eeuo pipefail
           profile=$(mktemp -d "$RUNNER_TEMP/jwm-orca.XXXXXXXXXX")

@@ -294,7 +294,11 @@ def exercise_files(root, executable, trace):
                          "--ignored", "--nocapture"], cwd="crates/jwm_files", stdout=output, stderr=sp.STDOUT)
     cases = []
     try:
-        for name, other in (("alpha", "beta"), ("beta", "alpha")):
+        order = [("alpha", "beta"), ("beta", "alpha")]
+        if os.environ.get("JWM_FILE_SEARCH_ORCA_ORDER") == "beta-alpha":
+            order.reverse()
+        print(json.dumps({"preview_order": [name for name, _ in order]}), flush=True)
+        for name, other in order:
             marker = handshake / f"{name}.ready"
 
             def ready():
