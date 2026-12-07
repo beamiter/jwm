@@ -106,14 +106,14 @@ def run(args, root, log):
     env["XDG_DATA_DIRS"] = "/usr/share" if args.portal_probe else str(root / "empty")
     (root / "empty").mkdir()
     required = ["Xvfb", "xdotool", "dbus-daemon"]
-    if not (args.drag_test or args.portal_probe):
+    if not (args.drag_test or args.portal_probe or args.wheel_test):
         required.extend(["xdg-terminal-exec", "foot"])
     for tool in required:
         assert shutil.which(tool, path=env["PATH"]), tool
     chosen = root / os.fsdecode(b"held-%20-\x80")
     chosen.mkdir()
     expected = identity(chosen)
-    if not (args.drag_test or args.portal_probe):
+    if not (args.drag_test or args.portal_probe or args.wheel_test):
         prepare_terminal_fixture(root, chosen, env, shutil.which("foot", path=env["PATH"]))
     owned = []
 
@@ -152,7 +152,7 @@ def run(args, root, log):
             os.close(read)
             if write is not None:
                 os.close(write)
-        width, height = (1920, 1000) if args.drag_test or args.portal_probe or args.keyboard_test else (1280, 800)
+        width, height = (1920, 1000) if args.drag_test or args.portal_probe or args.keyboard_test or args.wheel_test else (1280, 800)
         read, write = os.pipe()
         try:
             spawn(["Xvfb", "-displayfd", write, "-screen", "0", f"{width}x{height}x24",
@@ -187,6 +187,9 @@ def run(args, root, log):
         native = dict(env, WAYLAND_DISPLAY=socket, GDK_BACKEND="wayland",
                       GSK_RENDERER="cairo", GTK_A11Y="none")
         del native["DISPLAY"]
+        if args.wheel_test:
+            run_wheel(args, root, log, native, env["DISPLAY"], outer, compositor.pid, spawn)
+            return
         if args.keyboard_test:
             native.update(
                 JWM_FILES_KEY_FIXTURE_ROOT=str(root),
@@ -410,19 +413,64 @@ def main():
     group.add_argument("--files", type=lambda p: Path(p).resolve())
     group.add_argument("--drag-test", type=lambda p: Path(p).resolve())
     group.add_argument("--keyboard-test", type=lambda p: Path(p).resolve(strict=True))
+    group.add_argument("--wheel-test", type=lambda p: Path(p).resolve(strict=True))
     group.add_argument("--portal-probe", type=lambda p: Path(p).resolve(strict=True))
     for option in ("broker", "chrome", "evidence"):
         parser.add_argument("--" + option, type=lambda p: Path(p).resolve())
     args = parser.parse_args()
     if args.portal_probe:
         assert args.broker.is_file() and args.chrome.is_file() and args.evidence.is_dir()
-    if args.keyboard_test:
+    if args.keyboard_test or args.wheel_test:
         assert args.evidence.is_dir()
     with tempfile.TemporaryDirectory(prefix="jwm-files-wayland-") as directory:
         root = Path(directory)
-        log_path = args.evidence / "jwm-session.log" if args.portal_probe or args.keyboard_test else root / "session.log"
+        log_path = args.evidence / "jwm-session.log" if args.portal_probe or args.keyboard_test or args.wheel_test else root / "session.log"
         with log_path.open("w") as log:
             run(args, root, log)
+
+
+def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
+    # The host X11 wheel goes through Winit, not zwlr_virtual_pointer axis.
+    # GTK remains on the private Wayland socket and cannot use Xwayland.
+    for entries in (10000, 100000):
+        directory = root / str(entries)
+        directory.mkdir(mode=0o700)
+        (directory / "00-fresh-window-probe").touch()
+        fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            for i in range(1, entries):
+                os.close(os.open(f"entry-{i:06}", os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                                 0o600, dir_fd=fd))
+        finally:
+            os.close(fd)
+        run_env = dict(native, JWM_FILE_FRESH_WINDOW_ROOT=str(directory),
+                       JWM_FILE_FRESH_WINDOW_ENTRIES=str(entries),
+                       JWM_FILE_MEASURE_FIRST_PAINT="1",
+                       JWM_FILE_FRESH_NATIVE_WHEEL_DISPLAY=host_display,
+                       JWM_FILE_WHEEL_PARENT_WINDOW=outer,
+                       JWM_FILE_WHEEL_JWM_PID=str(jwm_pid),
+                       JWM_FILE_WHEEL_JWM_TOOL=str(args.jwm_tool))
+        log.flush()
+        start = Path(log.name).stat().st_size
+        test = spawn([args.wheel_test, "--exact", "bench_ui::fresh_window_child",
+                      "--ignored", "--nocapture"], run_env)
+        assert test.wait(timeout=90) == 0, f"nested native wheel failed at {entries} entries"
+        log.flush()
+        with Path(log.name).open("rb") as output:
+            output.seek(start)
+            lines = output.read().decode(errors="replace").splitlines()
+        for marker in ("JWM_FILES_FIRST_CORRECT_ROW_PAINTED", "JWM_FILES_FRESH_WINDOW_PAINTED",
+                       "files-native-wheel-ingress backend=jwm-wayland-winit focus=exact hover=list",
+                       f"files-native-wheel-result entries={entries} steps=12"):
+            assert lines.count(marker) == 1, marker
+        steps = [line for line in lines if line.startswith("files-native-wheel step=")]
+        assert len(steps) == 12
+        for index, line in enumerate(steps, 1):
+            assert line.startswith(f"files-native-wheel step={index} entries={entries} ")
+            assert float(line.rsplit("adjustment_delta=", 1)[1]) > 0
+        for line in lines:
+            if line.startswith(("files-native-wheel", "JWM_FILES_")):
+                print(line, flush=True)
 
 
 if __name__ == "__main__":

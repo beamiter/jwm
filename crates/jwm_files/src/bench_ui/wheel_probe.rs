@@ -4,8 +4,9 @@ use std::process::Command;
 
 const WHEEL_STEPS: usize = 12;
 
-fn xdotool(args: &[&str]) -> String {
+fn xdotool(display: &str, args: &[&str]) -> String {
     let result = Command::new("timeout")
+        .env("DISPLAY", display)
         .args(["4s", "xdotool"])
         .args(args)
         .output()
@@ -18,29 +19,82 @@ fn xdotool(args: &[&str]) -> String {
     String::from_utf8(result.stdout).unwrap().trim().to_owned()
 }
 
-pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) {
-    let display = std::env::var("DISPLAY").expect("X11 display");
-    assert_eq!(
-        std::env::var("JWM_FILE_FRESH_NATIVE_WHEEL_DISPLAY").as_deref(),
-        Ok(display.as_str())
+fn native_target(window: &gtk::Window, display: &str, nested: bool) -> (String, i32, i32) {
+    let title = window.title().unwrap();
+    let pid = std::process::id().to_string();
+    if !nested {
+        let xwin = xdotool(display, &["search", "--onlyvisible", "--pid", &pid]);
+        assert!(
+            xwin.parse::<u64>().is_ok(),
+            "ambiguous owned window: {xwin}"
+        );
+        assert_eq!(xdotool(display, &["getwindowpid", &xwin]), pid);
+        assert_eq!(xdotool(display, &["getwindowname", &xwin]), title.as_str());
+        return (xwin, 0, 0);
+    }
+
+    let xwin = std::env::var("JWM_FILE_WHEEL_PARENT_WINDOW").unwrap();
+    let parent_pid = std::env::var("JWM_FILE_WHEEL_JWM_PID").unwrap();
+    assert!(xwin.parse::<u64>().is_ok());
+    assert_eq!(xdotool(display, &["getwindowpid", &xwin]), parent_pid);
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    let root = runtime.parent().unwrap();
+    assert_eq!(runtime, root.join("runtime"));
+    assert!(
+        root.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("jwm-files-wayland-"),)
     );
+    let tool = PathBuf::from(std::env::var_os("JWM_FILE_WHEEL_JWM_TOOL").unwrap());
+    assert!(tool.is_absolute() && tool.is_file());
+    let output = Command::new("timeout")
+        .arg("5s")
+        .arg(tool)
+        .args(["msg", "get_windows", "--raw"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["success"].as_bool(), Some(true));
+    let mut rows = receipt["data"].as_array().unwrap().iter().filter(|row| {
+        row["pid"].as_u64() == Some(u64::from(std::process::id()))
+            && row["name"].as_str() == Some(title.as_str())
+            && row["is_on_view"].as_bool() == Some(true)
+    });
+    let row = rows.next().expect("exact private Files surface");
+    assert!(rows.next().is_none());
+    let coord = |key: &str| i32::try_from(row[key].as_i64().unwrap()).unwrap();
+    assert!(coord("w") >= 250 && coord("h") >= 250);
+    (xwin, coord("x"), coord("y"))
+}
+
+pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) {
+    let display = std::env::var("JWM_FILE_FRESH_NATIVE_WHEEL_DISPLAY").unwrap();
+    let nested = std::env::var_os("JWM_FILE_WHEEL_PARENT_WINDOW").is_some();
+    if nested {
+        assert!(std::env::var_os("DISPLAY").is_none());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        assert!(
+            display
+                .strip_prefix(':')
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+        );
+    } else {
+        assert_eq!(std::env::var("DISPLAY").as_deref(), Ok(display.as_str()));
+    }
     assert!(std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some());
     assert_eq!(
         gtk::gdk::Display::default().unwrap().type_().name(),
-        "GdkX11Display"
+        if nested {
+            "GdkWaylandDisplay"
+        } else {
+            "GdkX11Display"
+        }
     );
-    let pid = std::process::id().to_string();
-    let xwin = xdotool(&["search", "--onlyvisible", "--pid", &pid]);
-    assert!(
-        xwin.parse::<u64>().is_ok(),
-        "ambiguous owned window: {xwin}"
-    );
-    assert_eq!(xdotool(&["getwindowpid", &xwin]), pid);
-    let title = window.title().unwrap();
-    assert_eq!(xdotool(&["getwindowname", &xwin]).as_str(), title.as_str());
-    xdotool(&["windowfocus", "--sync", &xwin]);
+    wait_for(Duration::from_secs(2), || window.is_active() || !nested);
+    let (xwin, left, top) = native_target(window, &display, nested);
+    xdotool(&display, &["windowfocus", "--sync", &xwin]);
     wait_for(Duration::from_secs(2), || window.is_active());
-
     let point = list
         .compute_point(
             window,
@@ -50,13 +104,31 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
     let x = point.x().round() as i32;
     let y = point.y().round() as i32;
     assert!((0..window.width()).contains(&x) && (0..window.height()).contains(&y));
-    xdotool(&[
-        "mousemove",
-        "--window",
-        &xwin,
-        &x.to_string(),
-        &y.to_string(),
-    ]);
+    let hover = gtk::EventControllerMotion::new();
+    if nested {
+        list.add_controller(hover.clone());
+        // Drive from a known position before requiring GTK delivery.
+        xdotool(&display, &["mousemove", "--window", &xwin, "1", "1"]);
+        let wait = Instant::now();
+        while wait.elapsed() < Duration::from_millis(100) {
+            while glib::MainContext::default().iteration(false) {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    xdotool(
+        &display,
+        &[
+            "mousemove",
+            "--window",
+            &xwin,
+            &(left + x).to_string(),
+            &(top + y).to_string(),
+        ],
+    );
+    if nested {
+        wait_for(Duration::from_secs(2), || hover.contains_pointer());
+        println!("files-native-wheel-ingress backend=jwm-wayland-winit focus=exact hover=list");
+    }
 
     let adjustment = list.vadjustment().unwrap();
     assert!(adjustment.upper() > adjustment.page_size() + adjustment.lower());
@@ -94,7 +166,7 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
     });
 
     for step in 1..=WHEEL_STEPS {
-        assert_eq!(xdotool(&["getwindowfocus"]), xwin);
+        assert_eq!(xdotool(&display, &["getwindowfocus"]), xwin);
         assert!(window.is_active());
         let baseline = adjustment.value();
         old_adjustment.set(baseline);
@@ -105,6 +177,7 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         // Do not block GTK while xdotool emits the wheel event. Its default
         // click delay blocked the original fixture and inflated request time.
         let mut injector = Command::new("timeout")
+            .env("DISPLAY", &display)
             .args(["3s", "xdotool", "click", "--delay", "0", "5"])
             .spawn()
             .unwrap();
@@ -126,5 +199,8 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
     }
     clock.disconnect(connection);
     window.remove_controller(&mouse);
+    if nested {
+        list.remove_controller(&hover);
+    }
     println!("files-native-wheel-result entries={entries} steps={WHEEL_STEPS}");
 }
