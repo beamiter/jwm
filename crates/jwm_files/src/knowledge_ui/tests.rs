@@ -358,6 +358,7 @@ fn native_markdown_reader_navigates_headings_and_finds_original_text() {
 #[ignore = "requires an isolated native display and XDG data directory"]
 fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
     use jwm_knowledge::{image_anchors::ImageSelection, markdown};
+    use std::os::unix::fs::MetadataExt;
 
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
     assert!(data.starts_with(std::env::temp_dir()));
@@ -366,7 +367,8 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
         .unwrap()
         .set_property("gtk-enable-animations", false);
 
-    let source = data.join(format!("jwm-image-acceptance-{}", std::process::id()));
+    let fixture = data.join(format!("jwm-image-acceptance-{}", std::process::id()));
+    let source = fixture.join("source");
     fs::create_dir_all(&source).unwrap();
     let image = source.join("Microscope.jpg");
     fs::write(
@@ -542,21 +544,25 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
     assert!(citation.contains("Microscope.jpg"));
     assert!(citation.contains(&markdown::excerpt_reference(&excerpt.id).unwrap()));
 
-    let existing = app.windows();
-    crate::open_window_for_anchor(&app, &source, &[], &copy_buffer, excerpt.id.clone());
-    let linked = app
-        .windows()
-        .into_iter()
-        .find(|window| !existing.contains(window))
+    let open_citation = || {
+        let existing = app.windows();
+        crate::open_window_for_anchor(&app, &source, &[], &copy_buffer, excerpt.id.clone());
+        let linked = app
+            .windows()
+            .into_iter()
+            .find(|window| !existing.contains(window))
+            .unwrap();
+        let picture = find(linked.upcast_ref(), &|picture: &gtk::Picture| {
+            picture.widget_name() == "jwm-knowledge-image-picture"
+        })
         .unwrap();
-    let reopened = find(linked.upcast_ref(), &|picture: &gtk::Picture| {
-        picture.widget_name() == "jwm-knowledge-image-picture"
-    })
-    .unwrap();
-    let status = find(linked.upcast_ref(), &|label: &gtk::Label| {
-        label.widget_name() == "jwm-knowledge-status"
-    })
-    .unwrap();
+        let status = find(linked.upcast_ref(), &|label: &gtk::Label| {
+            label.widget_name() == "jwm-knowledge-status"
+        })
+        .unwrap();
+        (linked, picture, status)
+    };
+    let (linked, reopened, status) = open_citation();
     until(
         || {
             reopened.is_mapped()
@@ -565,10 +571,138 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
         },
         "the citation reopens the verified image",
     );
-    for window in app.windows() {
-        window.destroy();
-    }
-    fs::remove_dir_all(&source).unwrap();
+    linked.destroy();
+    window.destroy();
+
+    // Use Files' actual Rename action so the written knowledge location is
+    // part of the test, not a synthetic database rewrite.
+    let original = fs::metadata(&image).unwrap();
+    let captured = store.version(excerpt.version).unwrap().unwrap();
+    crate::open_window(&app, &source, &source, &[], &copy_buffer);
+    let rename_window = app.active_window().unwrap();
+    let selection = find(rename_window.upcast_ref(), &|list: &gtk::ListView| {
+        list.model()
+            .and_downcast::<gtk::MultiSelection>()
+            .is_some_and(|selection| {
+                selection
+                    .model()
+                    .and_downcast::<crate::row_model::FileRowModel>()
+                    .is_some()
+            })
+    })
+    .unwrap()
+    .model()
+    .and_downcast::<gtk::MultiSelection>()
+    .unwrap();
+    let rows = selection
+        .model()
+        .and_downcast::<crate::row_model::FileRowModel>()
+        .unwrap();
+    let image_row = || {
+        (0..rows.n_items()).find(|&row| {
+            rows.native_name_at(row).as_deref() == Some(std::ffi::OsStr::new("Microscope.jpg"))
+        })
+    };
+    let directory_status = find(rename_window.upcast_ref(), &|label: &gtk::Label| {
+        label.widget_name() == "jwm-files-directory-status"
+    })
+    .unwrap();
+    until(
+        || image_row().is_some() && directory_status.text() != "正在读取目录…",
+        "the original picture row loaded",
+    );
+    assert!(selection.select_item(image_row().unwrap(), true));
+    gtk::prelude::WidgetExt::activate_action(&rename_window, "win.rename", None).unwrap();
+    let rename_dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+            .find(|dialog| {
+                dialog.is_mapped() && dialog.title().as_deref() == Some("JWM Files · Rename")
+            })
+    };
+    until(
+        || rename_dialog().is_some(),
+        "the picture Rename dialog mapped",
+    );
+    let dialog = rename_dialog().unwrap();
+    find(dialog.upcast_ref(), &|_: &gtk::Entry| true)
+        .unwrap()
+        .set_text("Renamed microscope.jpg");
+    dialog.response(gtk::ResponseType::Accept);
+    let renamed = source.join("Renamed microscope.jpg");
+    until(
+        || {
+            store
+                .locate_excerpt(&excerpt.id)
+                .unwrap()
+                .is_some_and(|entry| entry.path == renamed)
+        },
+        "Files committed the renamed picture location",
+    );
+    let renamed_meta = fs::metadata(&renamed).unwrap();
+    assert!(!image.exists());
+    assert_eq!(
+        (renamed_meta.dev(), renamed_meta.ino()),
+        (original.dev(), original.ino())
+    );
+    assert_eq!(store.version(excerpt.version).unwrap().unwrap(), captured);
+    rename_window.destroy();
+
+    let (linked, reopened, status) = open_citation();
+    until(
+        || {
+            reopened.is_mapped()
+                && reopened.paintable().is_some()
+                && status.text() == "已定位图片摘录原文。"
+        },
+        "the original citation reopens the renamed picture",
+    );
+    let texture = reopened
+        .paintable()
+        .unwrap()
+        .downcast::<gtk::gdk::Texture>()
+        .unwrap();
+    assert_eq!((texture.width(), texture.height()), (32, 64));
+    let again = find(linked.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-capture"
+    })
+    .unwrap();
+    // Capturing without a new drag must persist exactly the restored region,
+    // rather than merely reporting that the new picture is present.
+    until(
+        || again.is_sensitive(),
+        "the exact reopened selection is active",
+    );
+    again.emit_clicked();
+    until(
+        || {
+            status.text() == "图片摘录已保存。"
+                && store.image_excerpts(space, document).unwrap().len() == 2
+        },
+        "the restored selection was captured",
+    );
+    let restored = store.image_excerpts(space, document).unwrap();
+    let restored = restored.iter().find(|row| row.id != excerpt.id).unwrap();
+    assert_eq!(restored.anchor, excerpt.anchor);
+    assert_eq!(restored.version, excerpt.version);
+    linked.destroy();
+
+    let withdrawn = fixture.join("original-outside-root.jpg");
+    fs::rename(&renamed, &withdrawn).unwrap();
+    fs::copy(&withdrawn, &renamed).unwrap();
+    assert_ne!(fs::metadata(&renamed).unwrap().ino(), original.ino());
+    assert_eq!(fs::read(&withdrawn).unwrap(), fs::read(&renamed).unwrap());
+    let (linked, reopened, status) = open_citation();
+    until(
+        || status.text() == "来源已被替换。",
+        "the original citation refuses an identical file with a different inode",
+    );
+    assert!(reopened.paintable().is_none(), "replacement must not paint");
+    assert_eq!(store.version(excerpt.version).unwrap().unwrap(), captured);
+    assert_eq!(store.image_excerpts(space, document).unwrap().len(), 2);
+    linked.destroy();
+    fs::remove_dir_all(&fixture).unwrap();
 }
 
 #[test]
