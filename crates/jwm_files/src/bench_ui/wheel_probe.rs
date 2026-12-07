@@ -102,16 +102,25 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         press_count.set(0);
         painted.set(None);
         let requested = Instant::now();
-        xdotool(&["click", "5"]);
+        // Do not block GTK while xdotool emits the wheel event. Its default
+        // click delay blocked the original fixture and inflated request time.
+        let mut injector = Command::new("timeout")
+            .args(["3s", "xdotool", "click", "--delay", "0", "5"])
+            .spawn()
+            .unwrap();
+        let spawned = Instant::now();
         wait_for(Duration::from_secs(3), || painted.get().is_some());
+        assert!(injector.wait().unwrap().success());
         let (received, dy) = event.get().expect("native scroll event");
         let (receipt, moved) = painted.get().unwrap();
         assert_eq!(press_count.get(), 1);
         assert!(dy > 0.0 && requested <= received && received <= receipt);
         println!(
-            "files-native-wheel step={step} entries={entries} request_to_paint_ms={:.3} event_to_paint_ms={:.3} adjustment_delta={:.3}",
+            "files-native-wheel step={step} entries={entries} request_to_paint_ms={:.3} event_to_paint_ms={:.3} request_to_event_ms={:.3} helper_spawn_ms={:.3} adjustment_delta={:.3}",
             display_ms(receipt - requested),
             display_ms(receipt - received),
+            display_ms(received - requested),
+            display_ms(spawned - requested),
             moved - baseline
         );
     }
