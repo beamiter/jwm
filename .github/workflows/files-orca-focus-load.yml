@@ -1,0 +1,115 @@
+name: Files Orca preview focus-load timing diagnostic
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  stock-speech:
+    if: github.event.pull_request.head.ref == 'diagnostic/files-orca-focus-load-dec7'
+    name: Verify Orca review for both loading outcomes
+    strategy:
+      fail-fast: false
+      matrix:
+        pending: [alpha, beta]
+        order: [alpha-beta, beta-alpha]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.92.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install private accessibility and audio dependencies
+        run: |
+          bash scripts/ci-install-deps.sh orca speech-dispatcher speech-dispatcher-espeak-ng \
+            pulseaudio pulseaudio-utils libgtk-4-dev libjpeg-dev gir1.2-gtk-4.0 python3-gi xvfb xauth xdotool dbus-x11 at-spi2-core openbox x11-utils
+      - name: Record GTK and accessibility versions
+        run: |
+          mkdir -p artifacts/orca-stock
+          git rev-parse HEAD 'HEAD^{tree}' > artifacts/orca-stock/source.log
+          dpkg-query -W libgtk-4-1 at-spi2-core orca speech-dispatcher | tee artifacts/orca-stock/packages.log
+      - name: Build native Files acceptance fixture
+        working-directory: crates/jwm_files
+        run: |
+          cargo test --locked --no-run --message-format=json >"$RUNNER_TEMP/files-test-build.jsonl"
+          python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1])]; candidates=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("executable") and r["profile"]["test"] and r["target"]["name"]=="jwm-files"]; assert len(candidates)==1,candidates; print("JWM_ORCA_TEST_BINARY="+candidates[0])' "$RUNNER_TEMP/files-test-build.jsonl" >>"$GITHUB_ENV"
+      - name: Exact Files lifecycle without Orca (AT-SPI remains enabled)
+        id: atspi_control
+        continue-on-error: true
+        working-directory: crates/jwm_files
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          profile=$(mktemp -d "$RUNNER_TEMP/jwm-orca-control.XXXXXXXXXX")
+          trap 'rm -rf -- "$profile"' EXIT
+          mkdir -m 0700 "$profile"/{home,config,cache,data,state,run}
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS \
+            GTK_MODULES NO_AT_BRIDGE PULSE_SERVER PULSE_SINK PULSE_SOURCE SPEECHD_ADDRESS
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache"
+          export XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/run"
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=atspi LC_ALL=C.UTF-8 LANGUAGE=en_US:en
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -noreset' bash -ec '
+            openbox --sm-disable >/dev/null 2>&1 & wm=$!
+            trap "kill $wm 2>/dev/null || true; wait $wm 2>/dev/null || true" EXIT
+            for (( n = 0; n < 50; ++n )); do
+              if xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id #"; then break; fi
+              sleep .1
+            done
+            kill -0 "$wm"
+            xprop -root _NET_SUPPORTING_WM_CHECK | grep "window id #"
+            bash tests/search-preview-atspi.sh --private "$DISPLAY"
+          ' 2>&1 | tee "$GITHUB_WORKSPACE/artifacts/orca-stock/without-orca.log"
+      - name: Exercise stock GTK and Files through Orca and the private sink
+        env:
+          JWM_FILE_SEARCH_ORCA_ORDER: ${{ matrix.order }}
+          JWM_FILE_SEARCH_ORCA_PENDING_FILE: ${{ matrix.pending }}
+        run: |
+          set -Eeuo pipefail
+          profile=$(mktemp -d "$RUNNER_TEMP/jwm-orca.XXXXXXXXXX")
+          trap 'rm -rf -- "$profile"' EXIT
+          mkdir -m 0700 "$profile"/{home,config,cache,data,state,run}
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS \
+            GTK_MODULES NO_AT_BRIDGE PULSE_SERVER PULSE_SINK PULSE_SOURCE SPEECHD_ADDRESS
+          export HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache"
+          export XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/run"
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=atspi LC_ALL=C.UTF-8 LANGUAGE=en_US:en
+          /usr/bin/python3 -m py_compile crates/jwm_files/tests/orca-current-line-diagnostic.py
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -noreset' \
+            bash -s -- crates/jwm_files/tests/orca-current-line-diagnostic.py "$PWD/artifacts/orca-stock" "$JWM_ORCA_TEST_BINARY" <<'SESSION'
+          set -Eeuo pipefail
+          export JWM_ORCA_X11="$DISPLAY"
+          # Use the same private desktop manager as the historical speech control.
+          openbox --sm-disable > "$2/window-manager.log" 2>&1 & wm=$!
+          trap 'kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true' EXIT
+          for (( n = 0; n < 50; ++n )); do
+            if xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id #'; then break; fi
+            sleep .1
+          done
+          kill -0 "$wm"
+          xprop -root _NET_SUPPORTING_WM_CHECK | grep 'window id #' >> "$2/window-manager.log"
+          /usr/bin/python3 "$@"
+          SESSION
+      - name: Require the no-Orca lifecycle control as well
+        if: always()
+        env:
+          CONTROL_OUTCOME: ${{ steps.atspi_control.outcome }}
+        run: test "$CONTROL_OUTCOME" = success
+      - name: Retain synthetic speech logs and captured audio
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: orca-focus-load-${{ matrix.pending }}-${{ matrix.order }}
+          path: |
+            artifacts/orca-stock/*.json
+            artifacts/orca-stock/*.log
+            artifacts/orca-stock/*.wav
+          retention-days: 7
