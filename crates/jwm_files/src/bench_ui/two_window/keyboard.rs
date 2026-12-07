@@ -213,6 +213,10 @@ fn concurrent_native_keyboard() {
         if overlap {
             right_frame.wait();
         }
+        let marks_in_request: Vec<_> = frames.borrow().iter()
+            .filter_map(|(frame, v)| v[0].filter(|t| *t >= start).map(|t| (*frame, display_ms(t.duration_since(epoch)))))
+            .collect();
+        println!("files-two-window-frame-series sample={sample} mode={mode} before={marks_in_request:?}");
         for (name, frame, painted) in [
             ("first", left_frame.first_frame.get(), left_frame.first.get().map(|x| x.0)),
             ("final", left_frame.end_frame.get(), left_frame.end.get()),
