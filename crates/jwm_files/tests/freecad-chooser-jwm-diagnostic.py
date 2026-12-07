@@ -114,7 +114,9 @@ def main(root, out, broker, appimage, *, seat_context):
 
                 def current():
                     assert proc.poll() is None, f"FreeCAD exited: {proc.returncode}"
-                    return list(nodes(seat.message("-t", "get_tree")))
+                    # The IPC tree includes an ID-less container root, not a window.
+                    return [n for n in nodes(seat.message("-t", "get_tree"))
+                            if n.get("id") is not None and n.get("pid")]
 
                 main_title = "FreeCAD 26.3.0"
 
