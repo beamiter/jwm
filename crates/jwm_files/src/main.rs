@@ -4452,10 +4452,21 @@ fn open_window_for_tabs(
         transfer_queue::start_next(&state, &copy_status);
         glib::ControlFlow::Continue
     };
+    #[cfg(test)]
+    let diagnostic_idle_turn =
+        std::env::var_os("JWM_FILES_PUMP_IDLE_TURN").as_deref() == Some(std::ffi::OsStr::new("1"));
     let pump = glib::MainContext::default().spawn_local(async move {
         while notifications.recv().await.is_ok() {
             if process() == glib::ControlFlow::Break {
                 break;
+            }
+            #[cfg(test)]
+            if diagnostic_idle_turn {
+                glib::timeout_future_with_priority(
+                    glib::Priority::DEFAULT_IDLE,
+                    Duration::ZERO,
+                )
+                .await;
             }
         }
     });
