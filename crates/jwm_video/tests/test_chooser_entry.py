@@ -11,7 +11,13 @@ class ChooserPasteTest(unittest.TestCase):
     def exercise(self, actual, clipboard_matches=True):
         target = "/fixture/中文 clip.srt"
         events = []
-        entry = SimpleNamespace(getText=lambda *_: actual if "paste" in events else "")
+        editable = SimpleNamespace(getText=lambda *_: actual if "paste" in events else "")
+        entry = SimpleNamespace(
+            queryText=lambda: editable,
+            queryComponent=lambda: SimpleNamespace(getExtents=lambda coords: (
+                self.assertEqual(coords, 1) or SimpleNamespace(x=20, y=30, width=200, height=30)
+            )),
+        )
         owner = SimpleNamespace(poll=lambda: None)
 
         @contextmanager
@@ -30,6 +36,10 @@ class ChooserPasteTest(unittest.TestCase):
             if argv[1] == "getwindowfocus":
                 self.assertEqual(argv[-1], "-f")
                 return SimpleNamespace(stdout="123")
+            if argv[1] == "mousemove":
+                self.assertEqual(argv, ["xdotool", "mousemove", "--window", "123", "120", "45", "click", "1"])
+                events.append("click")
+                return
             self.assertEqual(argv, ["xdotool", "key", "--clearmodifiers", "ctrl+a", "ctrl+v"])
             events.append("paste")
 
@@ -41,23 +51,28 @@ class ChooserPasteTest(unittest.TestCase):
 
         with patch.object(chooser_entry, "clipboard", clipboard), patch.object(
             chooser_entry.subprocess, "run", run
-        ):
+        ), patch.object(chooser_entry.subprocess, "check_output", return_value="WIDTH=400\nHEIGHT=200\n"):
             if clipboard_matches and actual == target:
-                chooser_entry.paste_exact_fixture(wait, lambda: entry, target, "123")
+                chooser_entry.paste_exact_fixture(wait, lambda: entry, target, "123", 1)
             else:
                 stage = "paste" if clipboard_matches else "clipboard"
                 with self.assertRaisesRegex(AssertionError, f"stage={stage}, dialog=123"):
-                    chooser_entry.paste_exact_fixture(wait, lambda: entry, target, "123")
+                    chooser_entry.paste_exact_fixture(wait, lambda: entry, target, "123", 1)
         return events
 
     def test_paste_after_readback_keeps_owner_until_exact_value(self):
-        self.assertEqual(self.exercise("/fixture/中文 clip.srt"), ["owned", "readback", "paste", "released"])
+        self.assertEqual(self.exercise("/fixture/中文 clip.srt"), ["click", "owned", "readback", "paste", "released"])
 
     def test_wrong_value_is_rejected_after_one_paste(self):
-        self.assertEqual(self.exercise("/fixture/wrong.srt"), ["owned", "readback", "paste", "released"])
+        self.assertEqual(self.exercise("/fixture/wrong.srt"), ["click", "owned", "readback", "paste", "released"])
+
+    def test_offscreen_missing_or_empty_geometry_is_not_clicked(self):
+        for rect in [(-2, 15, 32, 16), (120, 80, 0, 10), (380, 10, 30, 20), (1, 195, 10, 20)]:
+            with self.subTest(rect=rect), self.assertRaises(AssertionError):
+                chooser_entry.entry_click_point(rect, (400, 200))
 
     def test_stale_clipboard_never_pastes(self):
-        self.assertEqual(self.exercise("", clipboard_matches=False), ["owned", "readback", "released"])
+        self.assertEqual(self.exercise("", clipboard_matches=False), ["click", "owned", "readback", "released"])
 
 
 if __name__ == "__main__":

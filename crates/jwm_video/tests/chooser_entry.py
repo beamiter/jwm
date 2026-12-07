@@ -25,7 +25,33 @@ def clipboard(payload):
                     owner.wait(timeout=3)
 
 
-def paste_exact_fixture(wait, location, target, dialog):
+def entry_click_point(bounds, size):
+    """GTK window-relative coordinates must be inside the exact mapped dialog."""
+    x, y, width, height = bounds
+    window_width, window_height = size
+    if not (x >= 0 and y >= 0 and width > 0 and height > 0
+            and x + width <= window_width and y + height <= window_height):
+        raise AssertionError(f"Editable bounds {bounds} outside dialog {size}")
+    return x + width // 2, y + height // 2
+
+
+def click_entry(entry, dialog, window_coords):
+    geometry = subprocess.check_output(
+        ["xdotool", "getwindowgeometry", "--shell", dialog], text=True, timeout=3,
+    )
+    values = dict(line.split("=", 1) for line in geometry.splitlines() if "=" in line)
+    rect = entry.queryComponent().getExtents(window_coords)
+    x, y = entry_click_point(
+        (rect.x, rect.y, rect.width, rect.height),
+        (int(values["WIDTH"]), int(values["HEIGHT"])),
+    )
+    subprocess.run(
+        ["xdotool", "mousemove", "--window", dialog, str(x), str(y), "click", "1"],
+        check=True, timeout=5,
+    )
+
+
+def paste_exact_fixture(wait, location, target, dialog, window_coords):
     """Require clipboard ownership and exact focused-entry text; never submit."""
     payload = target.encode("utf-8")
     stage = "focus"
@@ -35,13 +61,15 @@ def paste_exact_fixture(wait, location, target, dialog):
         nonlocal last_length
         entry = location()
         if entry is not None:
-            actual = entry.getText(0, -1)
+            actual = entry.queryText().getText(0, -1)
             last_length = len(actual)
             return actual == target
         return False
 
     try:
-        wait(location)
+        entry = wait(location)
+        stage = "click-entry"
+        click_entry(entry, dialog, window_coords)
         stage = "clipboard"
         with clipboard(payload) as owner:
             def selection_ready():
