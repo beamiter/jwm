@@ -39,7 +39,7 @@ def control():
     GLib.MainLoop().run()
 
 
-def focused(pid, name):
+def focused(pid, name, caret=None):
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi
@@ -56,10 +56,11 @@ def focused(pid, name):
                 break
             item = stack.pop()
             if item.get_state_set().contains(Atspi.StateType.FOCUSED):
-                if name == STOCK_LINE:
+                if name == STOCK_LINE or caret is not None:
                     iface = item.get_text_iface()
                     matched = (iface is not None and
-                               Atspi.Text.get_text(iface, 0, -1) == STOCK_LINE)
+                               Atspi.Text.get_text(iface, 0, -1) == name and
+                               (caret is None or Atspi.Text.get_caret_offset(iface) == caret))
                 else:
                     matched = item.get_name() == name and item.get_role() == Atspi.Role.PUSH_BUTTON
                 if matched:
@@ -227,6 +228,40 @@ def correlate_speech(events, phrase, start_ns):
 
 
 
+def confirm_text_caret(pid, phrase, caret):
+    probe = sp.run([sys.executable, str(Path(__file__).resolve()), "--caret",
+                    str(pid), phrase, str(caret)], capture_output=True, text=True, timeout=4)
+    return probe.returncode == 0 and probe.stdout.strip() == phrase
+
+
+def reset_to_verified_caret(root, label, pid, phrase):
+    """A real widget caret move, not a Flat Review or Find action."""
+    original = run("xdotool", "getwindowfocus")
+    assert original.isdecimal() and run("xdotool", "getwindowpid", original) == str(pid)
+    proof = []
+    for key, offset in (("Home", 0), ("End", len(phrase)), ("Home", 0)):
+        assert run("xdotool", "getwindowfocus") == original
+        run("xdotool", "key", "--clearmodifiers", key)
+        until(lambda: confirm_text_caret(pid, phrase, offset),
+              f"{label}: native {key} never produced exact focused caret {offset}")
+        proof.append({"key": key, "caret": offset})
+    passed = 0
+    quiet_trials = []
+    for attempt in range(1, 13):
+        quiet = record(root, f"{label}-reset-quiet-{attempt}", 1.2)
+        quiet_trials.append(quiet)
+        passed = passed + 1 if quiet["frames"] >= 16000 and quiet["above_threshold"] < 64 else 0
+        # Enforce a minimum observed settle time as well as two quiet windows.
+        if passed >= 2 and attempt >= 3:
+            break
+    else:
+        raise RuntimeError(f"{label}: post-caret speech did not settle; KP_Up was not sent")
+    assert run("xdotool", "getwindowfocus") == original and confirm_text_caret(pid, phrase, 0)
+    print(json.dumps({"caret_reset": label, "pid": pid, "window": original,
+                      "sequence": proof, "quiet_trials": quiet_trials}), flush=True)
+    return quiet, quiet_trials
+
+
 def review_current_line(root, trace, label, phrase):
     key_time = []
 
@@ -273,15 +308,8 @@ def exercise_files(root, executable, trace):
                 assert pid.isdecimal() and int(pid) == proc.pid
                 window = run("xdotool", "getwindowfocus")
                 assert window.isdecimal() and run("xdotool", "getwindowpid", window) == pid
-                # The native fixture independently asserts the focused accessible
-                # name and text before signaling. Allow Orca to settle without
-                # treating its debug log wording as an API.
-                quiet_trials = []
-                for attempt in range(1, 5):
-                    quiet = record(root, f"files-{name}-before-{attempt}", 1.2)
-                    quiet_trials.append(quiet)
-                    if quiet["frames"] >= 16000 and quiet["above_threshold"] < 64:
-                        break
+                quiet, quiet_trials = reset_to_verified_caret(
+                    root, f"files-{name}", proc.pid, BODY[name])
                 pcm, events, expected, key_time = review_current_line(
                     root, trace, f"files-{name}-flat", BODY[name])
                 other_utterances = correlate_speech(events, BODY[other], key_time)
@@ -433,7 +461,7 @@ def main(root, files=None):
         if files is not None:
             run("xdotool", "key", "--clearmodifiers", "Tab")
             until(lambda: focus_is(STOCK_LINE), "stock GtkTextView did not receive focus")
-            stock_before = record(root, "stock-text-before", 1.2)
+            stock_before, _ = reset_to_verified_caret(root, "stock-text", proc.pid, STOCK_LINE)
             stock_pcm, _, stock_matches, _ = review_current_line(root, trace, "stock-text-flat", STOCK_LINE)
             stock_text = {"phrase": STOCK_LINE, "matches": stock_matches,
                           "quiet": stock_before, "capture": stock_pcm}
@@ -467,5 +495,7 @@ if __name__ == "__main__":
         control()
     elif sys.argv[1] == "--focus":
         focused(int(sys.argv[2]), sys.argv[3])
+    elif sys.argv[1] == "--caret":
+        focused(int(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
     else:
         main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None)
