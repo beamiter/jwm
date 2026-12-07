@@ -69,3 +69,27 @@ two records are in the run's `freecad-native-dialog-route` artifact.
 This covers opening and dismissing the dialog, not opening a CAD document,
 Save As, geometry preservation or the FreeCAD Flatpak. The AppImage is
 not a Flatpak and this run does not test document-store permissions.
+
+## Optional FreeCAD file round trip
+
+The [round-trip run](https://github.com/beamiter/jwm/actions/runs/47724049447/job/146318076733)
+used the same official 26.3 AppImage and a fresh, private JWM Wayland session.
+Unlike the dismissal check, it opened a synthetic CAD model, saved it under
+a different Unicode name, closed it and reopened the new file through the
+real GTK chooser. The D-Bus monitor recorded the exact directed OpenFile,
+SaveFile and OpenFile responses. The new file did not exist before confirmation,
+and the original and differently sized decoy were unchanged.
+
+FreeCAD read back exactly one valid `Part::Box` measuring **17 × 23 × 31 mm**
+with volume **12,121 mm³** after reopening. The saved FCStd passed ZIP integrity
+checks and its SHA-256 was unchanged after reopening:
+`ecf6cf779cd34672e966c957d058ef1654e1770a614899707193e76a844b842a`.
+The private Wayland session restored keyboard focus to the original FreeCAD
+window. The run's artifact SHA-256 is
+`a9f9b0a5a5a09c60dec3cc35c2b1daa80a658c0ffcf0cdeca6f363ecac57ac91`.
+
+[Run this test on demand](../.github/workflows/files-freecad-fcstd-roundtrip.yml). It downloads the pinned official
+AppImage (about 767 MB), verifies it before execution, and keeps all files
+and settings in an isolated runner. It does not run on routine master pushes.
+It does not validate a physical desktop session, production CAD files,
+large assemblies or FreeCAD Flatpak.
