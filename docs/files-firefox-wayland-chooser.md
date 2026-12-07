@@ -67,3 +67,38 @@ this is not a general Save As pass. The later
 [ordinary Unicode control](https://github.com/beamiter/jwm/actions/runs/47792551603)
 did not get to the chooser because the page-key focus precondition failed.
 It provides no evidence either way about ordinary Unicode Save As.
+
+### Follow-up: ordinary Unicode, literal percent, and cancel
+
+[Run 47826025541](https://github.com/beamiter/jwm/actions/runs/47826025541/job/146652457558)
+used isolated Firefox 161.0 at test checkout
+`951c868a2170c326489781ef9143c570a7c49878`. A trusted native key had to
+reach the exact fixture link before the test could activate it. It
+recorded these three separate outcomes:
+
+| Case | Public portal response | Final directory result |
+| --- | --- | --- |
+| Cancel | Status 1, no URI | No published file or retained staging file |
+| Ordinary Unicode | Status 0, exact decoded `合同 β 保留.txt` | Same filename, 46 bytes, full content SHA-256 matched |
+| Literal percent | Status 0, `%25` exactly once in the URI; exact decoded `合同 % 保存.txt` | Firefox stored `合同 _ 保存.txt`, 42 bytes, full content SHA-256 matched |
+
+The ordinary payload SHA-256 was
+`01fdb8380e07193b0ceed3d612c2db39ebb51bde29b5fd8d9c2d0a83caf5a8ff`.
+The percent payload SHA-256 was
+`ec453d9840e2594769d3af818629865bf4cac568c28dbe4dc3eab2e53c8395d7`.
+No case changed the existing sentinel. An [earlier run](https://github.com/beamiter/jwm/actions/runs/47824608769) captured Firefox's own Downloads panel open after a successful save when the page key did not arrive. The follow-up sent one native Escape after each successful save and then verified a trusted key on the original page. Cancel accepted the page key directly, without Escape. This does not establish immediate page focus after a successful save while the browser panel remains open.
+
+The exact Firefox 161.0 release code
+[revalidates the chooser's returned leaf name](https://github.com/mozilla-firefox/firefox/blob/FIREFOX_161_0_RELEASE/toolkit/mozapps/downloads/HelperAppDlg.sys.mjs#L405-L432),
+[passes it to the MIME sanitizer](https://github.com/mozilla-firefox/firefox/blob/FIREFOX_161_0_RELEASE/toolkit/components/downloads/DownloadPaths.sys.mjs#L24-L43),
+and [includes percent in the characters replaced by underscore](https://github.com/mozilla-firefox/firefox/blob/FIREFOX_161_0_RELEASE/uriloader/exthandler/nsExternalHelperAppService.cpp#L3371-L3386).
+That matches the observed after-portal rename; it is not a change made by
+JWM and does not imply the same behavior for every Firefox save path.
+
+The [follow-up ZIP](https://github.com/beamiter/jwm/actions/runs/47826025541/artifacts/16062229493)
+has SHA-256
+`3c5c4e6f72517e4d87324e4d302709cc34d441ff9253e8781a5421735967827f`.
+The three receipts were checked against the job log, request tokens and
+D-Bus responses, trusted page events, and exact checkout. This is a
+software-rendered nested Wayland lab result, not an installed browser or
+physical desktop result.
