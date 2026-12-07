@@ -1,0 +1,90 @@
+name: Files native JWM wheel paired directory comparison
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/files-native-jwm-wheel.yml'
+      - 'crates/jwm_files/src/bench_ui.rs'
+      - 'crates/jwm_files/src/bench_ui/wheel_probe.rs'
+      - 'scripts/test-files-terminal-wayland.py'
+      - 'crates/jwm_files/Cargo.lock'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/files-native-jwm-wheel.yml'
+      - 'crates/jwm_files/src/bench_ui.rs'
+      - 'crates/jwm_files/src/bench_ui/wheel_probe.rs'
+      - 'scripts/test-files-terminal-wayland.py'
+      - 'crates/jwm_files/Cargo.lock'
+
+permissions:
+  contents: read
+jobs:
+  native-jwm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      LP_NUM_THREADS: '2'
+      JWM_FILES_NATIVE_WHEEL_PAIRS: '32'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install bounded native build and private display dependencies
+        timeout-minutes: 10
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcb1-dev libxcb-composite0-dev \
+            libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
+            qt6-base-dev qt6-wayland qt6-xdgdesktopportal-platformtheme xvfb xwayland xauth xdotool x11-utils dbus-daemon python3-pil libgtk-4-dev libopengl0 libglx0 libxkbcommon0 libxcb-cursor0 foot fonts-dejavu-core xdg-terminal-exec xdg-desktop-portal xdg-desktop-portal-gtk python3-gi python3-pyatspi python3-websocket at-spi2-core fonts-noto-cjk imagemagick dbus-x11
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: native-wayland-terminal-diagnostic
+          workspaces: |
+            . -> target
+            crates/jwm_shell -> target
+            crates/jwm_files -> target
+
+      - name: Build exact nested compositor and Files release tests
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/files-native-jwm-wheel"
+          mkdir -p "$out"
+          git rev-parse HEAD 'HEAD^{tree}' | tee "$out/checkout.txt"
+          printf 'source=%s gtk=%s cpus=%s kernel=%s\n' "$(git rev-parse HEAD)" "$(pkg-config --modversion gtk4)" "$(nproc)" "$(uname -r)" | tee "$out/source.txt"
+          python3 -m py_compile scripts/test-files-terminal-wayland.py
+          cargo build --locked --release --no-default-features --features backend-wayland-nested --bin jwm --bin jwm-tool
+          cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json-render-diagnostics > "$out/build.json"
+          bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$out/build.json")
+          printf '%s\n' "$bin" > "$out/executable.txt"
+          sha256sum target/release/jwm target/release/jwm-tool "$bin" > "$out/executables.sha256"
+      - name: Feed wheel through private Xvfb and nested JWM into native GTK Wayland
+        timeout-minutes: 16
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/files-native-jwm-wheel"
+          python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
+            --wheel-test "$(cat "$out/executable.txt")" --evidence "$out" | tee "$out/receipts.txt"
+          test "$(grep -c '^files-native-wheel step=' "$out/receipts.txt")" -eq 768
+          test "$(grep -c '^files-native-wheel-ingress backend=jwm-wayland-winit focus=exact hover=list$' "$out/receipts.txt")" -eq 64
+          grep -Fxq 'files-native-wheel-complete pairs=32 blocks=64 steps=768' "$out/receipts.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-native-jwm-wheel
+          path: |
+            ${{ runner.temp }}/files-native-jwm-wheel/*.txt
+            ${{ runner.temp }}/files-native-jwm-wheel/*.sha256
+            ${{ runner.temp }}/files-native-jwm-wheel/*.log
+          if-no-files-found: ignore
+          retention-days: 14
