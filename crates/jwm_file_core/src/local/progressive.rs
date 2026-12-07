@@ -85,6 +85,7 @@ impl Names {
         let mut prefix_time = Duration::ZERO;
         let mut tail_time = Duration::ZERO;
         let mut prefix_rows = 0;
+        let mut prefix_ready = None;
         let mut entries = Vec::with_capacity(enumerated);
         let mut batch = Vec::new();
         loop {
@@ -133,6 +134,9 @@ impl Names {
             if awaiting_prefix && entries.len() == PREFIX_ROWS {
                 prefix_rows = entries.len();
                 check_route(parent, path)?;
+                if self.trace_start.is_some() {
+                    prefix_ready = Some(Instant::now());
+                }
                 publish(entries.clone());
             }
         }
@@ -142,6 +146,18 @@ impl Names {
             (self.trace_start, enumeration_end, sort_end)
         {
             let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
+            if let Some(prefix) = prefix_ready
+                && let Some(role @ ("left-key-large" | "right-key-large")) =
+                    path.file_name().and_then(|name| name.to_str())
+            {
+                let epoch = crate::diagnostic_listing_epoch();
+                let since = |stamp: Instant| ms(epoch, stamp);
+                eprintln!(
+                    "files-two-window-phase role={role} scan_start_ms={:.3} enumerated_ms={:.3} sorted_ms={:.3} prefix_ready_ms={:.3} tail_done_ms={:.3}",
+                    since(start), since(enumerated_at), since(sorted_at), since(prefix),
+                    since(Instant::now())
+                );
+            }
             eprintln!(
                 "files-list-scan enumerated={enumerated} fallback_stats={} enumerate_ms={:.3} sort_ms={:.3} merge_ms={:.3} prefix_metadata_ms={:.3} tail_metadata_ms={:.3} prefix_rows={prefix_rows} complete_rows={} skipped={}",
                 self.fallback_stats,

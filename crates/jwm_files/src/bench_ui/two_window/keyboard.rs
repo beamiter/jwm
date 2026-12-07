@@ -22,6 +22,7 @@ fn concurrent_native_keyboard() {
         gtk::gdk::Display::default().unwrap().type_().name(),
         "GdkX11Display"
     );
+    let epoch = jwm_file_core::diagnostic_listing_epoch();
     let root = Fixture::new();
     let anchors = [
         fixture(&root.0, "left-key-anchor", 1),
@@ -124,6 +125,7 @@ fn concurrent_native_keyboard() {
 
         let left_frame = Receipt::observe(&left, &targets[0]);
         let right_frame = Receipt::observe(&right, &targets[1]);
+        println!("files-two-window-phase-start sample={sample} mode={mode}");
         let start = left.navigate(&targets[0].path);
         let overlap = mode != "provisional-solo";
         let right_start = overlap.then(|| right.navigate(&targets[1].path));
@@ -246,6 +248,10 @@ fn concurrent_native_keyboard() {
             2,
             "Home must not open another window or preview"
         );
+        println!("files-two-window-phase-client sample={sample} mode={mode} dispatch_ms={:.3} provisional_paint_ms={:.3} committed_ms={:?} selection_ms={:?}",
+            display_ms(start.duration_since(epoch)), display_ms(first.duration_since(epoch)),
+            left_frame.end.get().map(|t| display_ms(t.duration_since(epoch))),
+            selected.map(|t| display_ms(t.duration_since(epoch))));
         let ms = |time: Option<Instant>, origin| time.map(|t| display_ms(t.duration_since(origin)));
         println!(
             "files-two-window-key sample={sample} mode={mode} first_ms={:.3} key_provisional={:?} key_rows={:?} key_focused={:?} key_from_first_ms={:?} selected_from_key_ms={:?} final_from_request_ms={:?} right_final_from_request_ms={:?} replacement_paint_ms={:?} correct_selection={expected_selection}",
@@ -274,12 +280,7 @@ fn concurrent_native_keyboard() {
             trial(sample, mode);
         }
     }
-    for i in 0..4 {
-        for (j, mode) in ["committed", "no-key", "supersede"].into_iter().enumerate() {
-            trial(pairs + 3 * i + j, mode);
-        }
-    }
-    println!("files-two-window-key-result pairs={pairs} focused_controls=12");
+    println!("files-two-window-phase-result pairs={pairs}");
     left.window.close();
     right.window.close();
 }

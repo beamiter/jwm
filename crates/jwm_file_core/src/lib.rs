@@ -27,6 +27,12 @@ mod index_walk;
 #[cfg(target_os = "linux")]
 mod intact_move_hold;
 mod local;
+
+#[doc(hidden)]
+pub fn diagnostic_listing_epoch() -> std::time::Instant {
+    static TRACE_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *TRACE_EPOCH.get_or_init(std::time::Instant::now)
+}
 #[cfg(target_os = "linux")]
 mod mkdir;
 #[cfg(target_os = "linux")]
