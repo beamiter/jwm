@@ -139,7 +139,7 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
     let event = Rc::new(Cell::new(None::<(Instant, f64)>));
     let press_count = Rc::new(Cell::new(0_u32));
     let old_adjustment = Rc::new(Cell::new(0.0_f64));
-    let painted = Rc::new(Cell::new(None::<(Instant, f64)>));
+    let painted = Rc::new(Cell::new(None::<(Instant, f64, i64)>));
     let clock = list.frame_clock().unwrap();
     let mouse = gtk::EventControllerScroll::new(
         gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
@@ -161,10 +161,10 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
             painted.clone(),
             adjustment.clone(),
         );
-        move |_| {
+        move |clock| {
             let updated = adjustment.value();
             if event.get().is_some() && updated > old_adjustment.get() && painted.get().is_none() {
-                painted.set(Some((Instant::now(), updated)));
+                painted.set(Some((Instant::now(), updated, clock.frame_counter())));
             }
         }
     });
@@ -184,6 +184,12 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         assert_eq!(adjustment.value().to_bits(), baseline.to_bits());
         println!("files-native-wheel-control quiet_without_input entries={entries}");
     }
+    // This optional experiment changes injection cadence, never product behavior.
+    // Rotate three delays across process blocks and reverse every other pair.
+    let phase_block = std::env::var("JWM_FILE_WHEEL_PHASE_BLOCK")
+        .ok()
+        .map(|block| block.parse::<usize>().expect("phase block number"));
+    let mut previous_paint = None::<Instant>;
     for step in 1..=WHEEL_STEPS {
         assert_eq!(xdotool(&display, &["getwindowfocus"]), xwin);
         assert!(window.is_active());
@@ -192,6 +198,21 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         event.set(None);
         press_count.set(0);
         painted.set(None);
+        let phase_delay_ms = phase_block.map_or(0, |block| {
+            assert!(nested && (1..=64).contains(&block));
+            let cycle = (step - 1) % 3;
+            let order = if (block - 1) / 2 % 2 == 0 {
+                cycle
+            } else {
+                2 - cycle
+            };
+            [0_u64, 8, 16][(order + block - 1) % 3]
+        });
+        if phase_delay_ms > 0 {
+            let deadline = Instant::now() + Duration::from_millis(phase_delay_ms);
+            wait_for(Duration::from_secs(1), || Instant::now() >= deadline);
+        }
+        let sample_frame_before = clock.frame_counter();
         let requested = Instant::now();
         // Do not block GTK while xdotool emits the wheel event. Its default
         // click delay blocked the original fixture and inflated request time.
@@ -204,9 +225,18 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         wait_for(Duration::from_secs(3), || painted.get().is_some());
         assert!(injector.wait().unwrap().success());
         let (received, dy) = event.get().expect("native scroll event");
-        let (receipt, moved) = painted.get().unwrap();
+        let (receipt, moved, sample_frame_after) = painted.get().unwrap();
         assert_eq!(press_count.get(), 1);
         assert!(dy > 0.0 && requested <= received && received <= receipt);
+        if let Some(block) = phase_block {
+            let since_paint_us = previous_paint.map_or(-1, |p| {
+                i64::try_from(requested.duration_since(p).as_micros()).unwrap()
+            });
+            println!(
+                "files-native-wheel-phase block={block} step={step} entries={entries} delay_ms={phase_delay_ms} dispatch_since_paint_us={since_paint_us} frame_before={sample_frame_before} frame_after={sample_frame_after}",
+            );
+        }
+        previous_paint = Some(receipt);
         println!(
             "files-native-wheel step={step} entries={entries} request_to_paint_ms={:.3} event_to_paint_ms={:.3} request_to_event_ms={:.3} helper_spawn_ms={:.3} adjustment_delta={:.3}",
             display_ms(receipt - requested),

@@ -30,6 +30,7 @@ jobs:
       LIBGL_ALWAYS_SOFTWARE: '1'
       LP_NUM_THREADS: '2'
       JWM_FILES_NATIVE_WHEEL_PAIRS: '32'
+      JWM_FILES_WHEEL_PHASE_EVIDENCE: '1' # Diagnostic branch only; do not merge.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

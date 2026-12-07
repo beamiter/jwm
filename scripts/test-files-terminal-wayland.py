@@ -462,6 +462,8 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
                        JWM_FILE_WHEEL_PARENT_WINDOW=outer,
                        JWM_FILE_WHEEL_JWM_PID=str(jwm_pid),
                        JWM_FILE_WHEEL_JWM_TOOL=str(args.jwm_tool))
+        if os.environ.get("JWM_FILES_WHEEL_PHASE_EVIDENCE") == "1":
+            run_env["JWM_FILE_WHEEL_PHASE_BLOCK"] = str(block)
         log.flush()
         start = Path(log.name).stat().st_size
         test = spawn([args.wheel_test, "--exact", "bench_ui::fresh_window_child",
@@ -481,6 +483,13 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
         for index, line in enumerate(steps, 1):
             assert line.startswith(f"files-native-wheel step={index} entries={entries} ")
             assert float(line.rsplit("adjustment_delta=", 1)[1]) == 93.0, line
+        phase = [line for line in lines if line.startswith("files-native-wheel-phase ")]
+        if os.environ.get("JWM_FILES_WHEEL_PHASE_EVIDENCE") == "1":
+            assert len(phase) == 12, "missing per-detent phase evidence"
+            for step, line in enumerate(phase, 1):
+                assert line.startswith(f"files-native-wheel-phase block={block} step={step} entries={entries} ")
+        else:
+            assert not phase
         for line in lines:
             if line.startswith(("files-native-wheel", "JWM_FILES_")):
                 print(line, flush=True)
