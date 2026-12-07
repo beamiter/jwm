@@ -5,7 +5,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use gtk::prelude::*;
 use jwm_content_core::FileVersion;
-use jwm_knowledge::media_anchors::{MediaAnchor, MediaTimeline};
+use jwm_knowledge::media_anchors::{MediaAnchor, MediaSelection, MediaTimeline, MediaTracks};
 use std::{
     fs::File,
     os::fd::AsRawFd,
@@ -131,6 +131,59 @@ impl Engine {
             .ok_or_else(|| "The media duration is unavailable".into())
     }
 
+    /// Snapshot the current A/B interval for a citation. Call from the same
+    /// event loop that owns source/track controls. The version witness identifies
+    /// these bytes; it does not grant scope or authorize reopening a path.
+    pub fn capture_media_range(&self, generation: u64) -> Result<(MediaAnchor, [u8; 56]), String> {
+        if self.knowledge_media_pending()
+            || self.resuming()
+            || self.step_in_progress()
+            || self.subtitles_loading()
+            || self.inner.pipeline.pending_state() != gst::State::VoidPending
+        {
+            return Err("Wait for the video to finish seeking before capturing its range".into());
+        }
+        let version = self.verify_local_generation_version(generation)?;
+        let timeline = self.verified_media_timeline(generation)?;
+        let (a, b) = {
+            let state = self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?;
+            (
+                state.a.ok_or("Mark A and B first")?,
+                state.b.ok_or("Mark A and B first")?,
+            )
+        };
+        let audio = u32::try_from(self.selected_audio()).ok();
+        if timeline.audio_tracks() > 0 && audio.is_none() {
+            return Err("Select an embedded audio track before capturing the range".into());
+        }
+        let subtitles = self
+            .selected_subtitle()
+            .and_then(|index| u32::try_from(index).ok());
+        // V1 anchors use None for default, not explicitly disabled. Do not
+        // make a citation that promises to restore a state it cannot express.
+        if timeline.subtitle_tracks() > 0 && subtitles.is_none() {
+            return Err("Select an embedded subtitle track before capturing the range".into());
+        }
+        let anchor = MediaAnchor::capture(
+            timeline,
+            MediaSelection::Range {
+                start_ns: a.nseconds(),
+                end_ns: b.nseconds(),
+            },
+            MediaTracks { audio, subtitles },
+        )
+        .and_then(MediaAnchor::for_video)
+        .ok_or("The video range or its tracks are no longer available")?;
+        if self.verify_local_generation_version(generation)? != version {
+            return Err("The media file changed while capturing the range".into());
+        }
+        Ok((anchor, version.cache_key_bytes()))
+    }
+
     pub fn verified_media_position_ns(&self, source: u64) -> Result<u64, String> {
         self.verify_local_generation(source)?;
         self.inner
@@ -148,6 +201,10 @@ impl Engine {
     }
 
     fn verify_local_generation(&self, source: u64) -> Result<(), String> {
+        self.verify_local_generation_version(source).map(|_| ())
+    }
+
+    fn verify_local_generation_version(&self, source: u64) -> Result<FileVersion, String> {
         let current = self
             .inner
             .source
@@ -162,7 +219,7 @@ impl Engine {
         if !metadata.is_file() || FileVersion::from(&metadata) != local.version {
             return Err("The verified media file has changed".into());
         }
-        Ok(())
+        Ok(local.version)
     }
 
     pub(super) fn handle_knowledge_preroll(&self) -> Option<Result<(), String>> {
