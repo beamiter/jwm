@@ -1,5 +1,86 @@
 use super::*;
 
+
+struct NestedJwmInput {
+    tool: PathBuf,
+    host_display: String,
+    outer: String,
+}
+
+impl NestedJwmInput {
+    fn from_fixture() -> Option<Self> {
+        let tool = PathBuf::from(std::env::var_os("JWM_FILES_KEY_JWM_TOOL")?);
+        let outer = std::env::var("JWM_FILES_KEY_PARENT_WINDOW").unwrap();
+        let host_display = std::env::var("JWM_FILES_KEY_PARENT_DISPLAY").unwrap();
+        assert!(tool.is_absolute() && tool.is_file());
+        assert!(outer.parse::<u64>().is_ok());
+        assert!(host_display.strip_prefix(':').is_some_and(|n| n.parse::<u32>().is_ok()));
+        assert!(std::env::var_os("DISPLAY").is_none(), "GTK fixture must use native Wayland");
+        let root = PathBuf::from(std::env::var_os("JWM_FILES_KEY_FIXTURE_ROOT").unwrap());
+        assert!(root.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("jwm-files-wayland-")));
+        assert_eq!(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()), root.join("runtime"));
+        Some(Self { tool, host_display, outer })
+    }
+
+    fn msg(&self, name: &str, args: Option<&str>) -> serde_json::Value {
+        let mut cmd = std::process::Command::new("timeout");
+        cmd.args(["5s"]).arg(&self.tool).args(["msg", name, "--raw"]);
+        if let Some(args) = args { cmd.args(["--args", args]); }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "private jwm-tool {name}: {}", String::from_utf8_lossy(&output.stderr));
+        let r: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(r["success"].as_bool().unwrap_or(false), "private JWM operation failed: {r}");
+        r["data"].clone()
+    }
+
+    fn matching_window(&self, mut filter: impl FnMut(&serde_json::Value) -> bool) -> serde_json::Value {
+        let data = self.msg("get_windows", None);
+        let mut rows = data.as_array().unwrap().iter()
+            .filter(|row| row["pid"].as_u64() == Some(u64::from(std::process::id())) && filter(row));
+        let row = rows.next().expect("window from private JWM GTK test PID");
+        assert!(rows.next().is_none(), "ambiguous private JWM window");
+        assert_eq!(row["is_on_view"].as_bool(),Some(true));
+        row.clone()
+    }
+
+    fn placed(&self, subject: &Pane, peer: &Pane) -> u64 {
+        let find = |pane: &Pane| {
+            let title = pane.window.title().unwrap();
+            self.matching_window(|v| v["name"].as_str()==Some(title.as_str()))
+        };
+        let a = find(subject);
+        let b = find(peer);
+        let rect = |v: &serde_json::Value| ["x","y","w","h"].map(|k| v[k].as_i64().unwrap());
+        let (ar,br)=(rect(&a),rect(&b));
+        assert!(ar[2]>=250 && br[2]>=250 && ar[3]>=250 && br[3]>=250);
+        assert!(ar[0]+ar[2] <= br[0] || br[0]+br[2] <= ar[0] || ar[1]+ar[3] <= br[1] || br[1]+br[3] <= ar[1],
+            "expected two non-overlapping JWM client windows, got {ar:?} and {br:?}");
+        let (subject, peer) = (a["id"].as_u64().unwrap(), b["id"].as_u64().unwrap());
+        assert_ne!(subject,peer);
+        println!("files-two-window-native-jwm-placement subject={subject} peer={peer} subject_rect={ar:?} peer_rect={br:?}");
+        subject
+    }
+
+    fn focus(&self, id: u64) {
+        self.host(&["windowfocus","--sync",&self.outer]);
+        self.msg("focus_window", Some(&serde_json::json!({"id": id}).to_string()));
+        self.assert_focused(id);
+    }
+
+    fn assert_focused(&self, id: u64) {
+        let row = self.matching_window(|v|v["id"].as_u64()==Some(id));
+        assert_eq!(row["is_focused"].as_bool(),Some(true));
+        assert_eq!(self.host(&["getwindowfocus"]).trim(), self.outer);
+    }
+
+    fn host(&self, args: &[&str]) -> String {
+        let out=std::process::Command::new("timeout").args(["5s","xdotool"]).args(args)
+            .env("DISPLAY",&self.host_display).env_remove("WAYLAND_DISPLAY").output().unwrap();
+        assert!(out.status.success(),"private JWM X11 parent {args:?}: {}",String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
 struct SwayInput {
     socket: PathBuf,
 }
@@ -172,7 +253,10 @@ fn concurrent_native_keyboard() {
     let right = Pane::open(&app, &anchors[1].path, &root.0);
     confirm_native_listing(&left.window, &anchors[0].path, &anchors[0].marker);
     confirm_native_listing(&right.window, &anchors[1].path, &anchors[1].marker);
-    let sway = wayland.then(SwayInput::private);
+    let nested = NestedJwmInput::from_fixture();
+    assert!(nested.is_none() || wayland);
+    let jwm_subject = nested.as_ref().map(|jwm| jwm.placed(&left, &right));
+    let sway = (wayland && nested.is_none()).then(SwayInput::private);
     let sway_left = sway
         .as_ref()
         .map(|s| assert_sway_placement(s, &left, &right).0);
@@ -189,7 +273,9 @@ fn concurrent_native_keyboard() {
     }
 
     let focus = || {
-        if let Some(sway) = &sway {
+        if let Some(jwm) = &nested {
+            jwm.focus(jwm_subject.unwrap());
+        } else if let Some(sway) = &sway {
             sway.focus(sway_left.unwrap());
         } else {
             let id = left_id.as_deref().unwrap();
@@ -281,7 +367,10 @@ fn concurrent_native_keyboard() {
             left_frame.wait();
         }
         if mode != "no-key" {
-            if let Some(sway) = &sway {
+            if let Some(jwm) = &nested {
+                jwm.assert_focused(jwm_subject.unwrap());
+                jwm.host(&["key", "--clearmodifiers", "--delay", "0", "Home"]);
+            } else if let Some(sway) = &sway {
                 sway.assert_focused(sway_left.unwrap());
                 let output = std::process::Command::new("timeout")
                     .args(["5s", "wtype", "-k", "Home"])
@@ -422,7 +511,9 @@ fn concurrent_native_keyboard() {
 
     println!(
         "files-two-window-key-backend {}",
-        if wayland {
+        if nested.is_some() {
+            "native-jwm-nested-wayland"
+        } else if wayland {
             "native-sway-wayland"
         } else {
             "xvfb-x11"
