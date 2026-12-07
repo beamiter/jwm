@@ -11,7 +11,18 @@ class ChooserPasteTest(unittest.TestCase):
     def exercise(self, actual, clipboard_matches=True, retain_focus=True):
         target = "/fixture/中文 clip.srt"
         events = []
-        editable = SimpleNamespace(getText=lambda *_: actual if "paste" in events else "")
+        class Editable:
+            @property
+            def characterCount(self):
+                return len(actual) if "paste" in events else 0
+
+            def getText(self, start, end):
+                # Model the suspected unsupported sentinel independently of input.
+                if end == -1:
+                    return ""
+                return actual[start:end]
+
+        editable = Editable()
         entry = SimpleNamespace(
             queryText=lambda: editable,
             queryComponent=lambda: SimpleNamespace(getExtents=lambda coords: (
@@ -67,8 +78,11 @@ class ChooserPasteTest(unittest.TestCase):
     def test_paste_after_readback_keeps_owner_until_exact_value(self):
         self.assertEqual(self.exercise("/fixture/中文 clip.srt"), ["click", "owned", "readback", "paste", "released"])
 
-    def test_wrong_value_is_rejected_after_one_paste(self):
-        self.assertEqual(self.exercise("/fixture/wrong.srt"), ["click", "owned", "readback", "paste", "released"])
+    def test_same_length_wrong_value_is_rejected_after_one_paste(self):
+        self.assertEqual(self.exercise("/fixture/中文 drop.srt"), ["click", "owned", "readback", "paste", "released"])
+
+    def test_matching_prefix_with_extra_text_is_rejected(self):
+        self.assertEqual(self.exercise("/fixture/中文 clip.srt extra"), ["click", "owned", "readback", "paste", "released"])
 
     def test_observed_clipped_gtk_entry_has_safe_center(self):
         self.assertEqual(chooser_entry.entry_click_point((162, 13, 662, 34), (815, 326)), (493, 30))
