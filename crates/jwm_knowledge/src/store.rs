@@ -856,6 +856,24 @@ impl Store {
         )
     }
 
+    /// Commit against the root authorization observed before checking the
+    /// source, including an ABA detach and reattach of the same root.
+    #[cfg(feature = "media-reader")]
+    pub(crate) fn capture_media_authorized(
+        &mut self,
+        space: SpaceId,
+        excerpt: &MediaExcerpt,
+        root_revision: i64,
+    ) -> Result<()> {
+        self.capture_record(
+            space,
+            excerpt,
+            "media-time",
+            excerpt.anchor.is_valid(),
+            Some(root_revision),
+        )
+    }
+
     fn capture_record<A: Serialize + DeserializeOwned + PartialEq>(
         &mut self,
         space: SpaceId,

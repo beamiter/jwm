@@ -396,6 +396,10 @@ fn capture_checked_anchor(
     comment: &str,
     cancel: &Cancellation,
 ) -> Result<MediaExcerpt> {
+    let (root_revision, roots) = store.root_authorization(space)?;
+    if !roots.contains(&displayed.bound.root) {
+        return Err(unverified());
+    }
     displayed
         .bound
         .verify_membership(store, space, &displayed.document_id)?;
@@ -407,7 +411,7 @@ fn capture_checked_anchor(
         anchor,
         comment: comment.to_owned(),
     };
-    store.capture_media(space, &excerpt)?;
+    store.capture_media_authorized(space, &excerpt, root_revision)?;
     Ok(excerpt)
 }
 
@@ -775,6 +779,56 @@ mod tests {
                 .media_excerpts(space, original.document_id())
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn media_commit_refuses_a_root_revoked_and_reattached_after_capture_check() {
+        let fixture = Fixture::new();
+        let (mut store, space) = fixture.store();
+        let name = Path::new("recording.wav");
+        let path = fixture.root.join(name);
+        fs::write(&path, wav(18)).unwrap();
+        let cancel = Cancellation::default();
+        let opened = register_expected_media(
+            &mut store,
+            space,
+            &fixture.root,
+            name,
+            identity(&path),
+            None,
+            &cancel,
+        )
+        .unwrap();
+        let (before, roots) = store.root_authorization(space).unwrap();
+        let raw = capture_request();
+        let excerpt = MediaExcerpt {
+            id: raw.request_id.to_owned(),
+            version: opened.version(),
+            anchor: MediaAnchor::capture(raw.timeline, raw.selection, raw.tracks).unwrap(),
+            comment: raw.comment.to_owned(),
+        };
+        store.revoke_root(space, &fixture.root).unwrap();
+        text_workspace::attach_root(&mut store, space, &fixture.root).unwrap();
+        let (after, current_roots) = store.root_authorization(space).unwrap();
+        assert_eq!(roots, current_roots);
+        assert_ne!(before, after);
+        assert!(matches!(
+            store.capture_media_authorized(space, &excerpt, before),
+            Err(StoreError::RootNotAuthorized)
+        ));
+        assert!(
+            store
+                .media_excerpts(space, opened.document_id())
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .capture_media_authorized(space, &excerpt, after)
+            .unwrap();
+        assert_eq!(
+            store.media_excerpts(space, opened.document_id()).unwrap(),
+            [excerpt]
         );
     }
 
