@@ -300,7 +300,9 @@ impl Semantics {
                 if !notes.provisional_titles().is_empty() {
                     // Announce work without exposing an unverified path or
                     // creating a focusable or actionable result.
-                    let mut phase = named(Role::Label, "预览 · 正在核对…");
+                    // AccessKit takes a Label's accessible name from its value.
+                    let mut phase = Node::new(Role::Label);
+                    phase.set_value("预览 · 正在核对…");
                     phase.set_live(accesskit::Live::Polite);
                     result_ids.push(SEARCH_PHASE);
                     nodes.push((SEARCH_PHASE, phase));
