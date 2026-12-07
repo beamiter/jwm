@@ -6,6 +6,7 @@ use std::{
 };
 
 mod thumbnail_probe;
+mod two_window;
 
 const COUNTS: [usize; 4] = [100, 1_000, 10_000, 100_000];
 const MILLION_ENTRIES: usize = 1_000_000;
