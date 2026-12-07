@@ -249,7 +249,7 @@ fn concurrent_native_listing() {
         confirm_native_listing(&panes[i].window, &anchors[i].path, &anchors[i].marker);
     }
 
-    let run = |mode, sample, leading, target: &[Target; 2]| {
+    let run = |mode: &str, sample: usize, leading: usize, target: &[Target; 2]| {
         let receipt = [
             Receipt::observe(&panes[0], &target[0]),
             Receipt::observe(&panes[1], &target[1]),

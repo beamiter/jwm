@@ -36,12 +36,12 @@ jobs:
           export XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state"
           export TMPDIR="$profile/tmp"
           # Compile before replacing HOME so the installed rustup/toolchain stays discoverable.
-          cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json >"$profile/build.json"
+          cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json-render-diagnostics >"$profile/build.json"
           bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$profile/build.json")
           export HOME="$profile/home"
           dbus-run-session -- xvfb-run -a -s '-screen 0 1920x900x24 -nolisten tcp -noreset' \
             "$bin" --exact bench_ui::two_window::concurrent_native_listing --ignored --nocapture \
-            | tee "$RUNNER_TEMP/files-two-window.log"
+            2>&1 | tee "$RUNNER_TEMP/files-two-window.log"
           grep -Fq 'files-two-window-result entries=100000 pairs=8 stale_commits=0' "$RUNNER_TEMP/files-two-window.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
