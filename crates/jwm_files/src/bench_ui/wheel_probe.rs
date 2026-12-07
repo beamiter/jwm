@@ -111,7 +111,11 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         xdotool(&display, &["mousemove", "--window", &xwin, "1", "1"]);
         let wait = Instant::now();
         while wait.elapsed() < Duration::from_millis(100) {
-            while glib::MainContext::default().iteration(false) {}
+            for _ in 0..32 {
+                if !glib::MainContext::default().iteration(false) {
+                    break;
+                }
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -165,6 +169,21 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         }
     });
 
+    if nested {
+        let baseline = adjustment.value();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(120) {
+            for _ in 0..32 {
+                if !glib::MainContext::default().iteration(false) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(press_count.get(), 0, "wheel event before injection");
+        assert_eq!(adjustment.value().to_bits(), baseline.to_bits());
+        println!("files-native-wheel-control quiet_without_input entries={entries}");
+    }
     for step in 1..=WHEEL_STEPS {
         assert_eq!(xdotool(&display, &["getwindowfocus"]), xwin);
         assert!(window.is_active());

@@ -461,6 +461,7 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
             lines = output.read().decode(errors="replace").splitlines()
         for marker in ("JWM_FILES_FIRST_CORRECT_ROW_PAINTED", "JWM_FILES_FRESH_WINDOW_PAINTED",
                        "files-native-wheel-ingress backend=jwm-wayland-winit focus=exact hover=list",
+                       f"files-native-wheel-control quiet_without_input entries={entries}",
                        f"files-native-wheel-result entries={entries} steps=12"):
             assert lines.count(marker) == 1, marker
         steps = [line for line in lines if line.startswith("files-native-wheel step=")]
@@ -475,3 +476,4 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
 
 if __name__ == "__main__":
     main()
+
