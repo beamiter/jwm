@@ -1,6 +1,6 @@
 from types import SimpleNamespace as Obj
 from unittest import TestCase
-from native_notes_round_trip import action_index, capture_status, named
+from native_notes_round_trip import action_index, capture_status, named, stable_observations
 
 
 class ControlIdentityTests(TestCase):
@@ -40,3 +40,21 @@ class ControlIdentityTests(TestCase):
             "/private/path", "Mark A and B first", "Mark A and B first",
             "Select an embedded subtitle track before capturing the range",
         ]), ["markers-not-ready", "subtitles-not-selected"])
+
+
+    def test_track_snapshot_skips_defunct_node_and_continues_with_sibling(self):
+        def gone():
+            raise ValueError("Object does not exist at path /fixture")
+        stale = Obj(clear_cache=gone)
+        valid = Obj(clear_cache=lambda: None, get_child_count=lambda: 0)
+        parent = Obj(clear_cache=lambda: None, get_child_count=lambda: 3,
+                     get_child_at_index=lambda index: (stale, valid, None)[index])
+        result = list(stable_observations(parent, lambda _: "stable", (ValueError,)))
+        self.assertEqual([(path, marker) for path, _, marker in result],
+                         [((), "stable"), ((1,), "stable")])
+
+    def test_track_snapshot_does_not_hide_unrelated_observation_errors(self):
+        def unrelated():
+            raise ValueError("caller disconnected")
+        with self.assertRaisesRegex(ValueError, "caller disconnected"):
+            list(stable_observations(Obj(clear_cache=unrelated), lambda _: None, (ValueError,)))

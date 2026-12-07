@@ -55,6 +55,34 @@ def traverse(root):
     raise RuntimeError("fixture accessibility tree exceeded its bound")
 
 
+def stable_observations(root, observe, defunct):
+    """Observe one local snapshot; a stale child must not hide its siblings."""
+    pending = [(root, ())]
+    for _ in range(512):
+        if not pending:
+            return
+        node, path = pending.pop()
+        try:
+            node.clear_cache()
+            observation = observe(node)
+            count = max(0, min(128, node.get_child_count()))
+        except defunct as error:
+            if "Object does not exist at path" not in str(error):
+                raise
+            continue
+        yield path, node, observation
+        for index in range(count - 1, -1, -1):
+            try:
+                child = node.get_child_at_index(index)
+            except defunct as error:
+                if "Object does not exist at path" not in str(error):
+                    raise
+                continue
+            if child is not None:
+                pending.append((child, (*path, index)))
+    raise RuntimeError("track accessibility snapshot exceeded its bound")
+
+
 def named(nodes, label, atspi, roles, *, require_action=False):
     """Filter homonymous label children before insisting on one control."""
     matches = []
@@ -457,35 +485,52 @@ def main():
             def shows_track(node, title):
                 return node.get_name().partition(" · ")[0] == title
 
-            def option(title):
-                # GtkComboBox presents a separate popup; its active value is
-                # not a menu choice. Restrict selection to the named visible
-                # item, not the current value or a guessed final key position.
-                matches = []
-                for node in traverse(draft_player):
-                    if node.get_role() not in {roles.MENU_ITEM, roles.CHECK_MENU_ITEM,
-                                               roles.RADIO_MENU_ITEM, roles.PUSH_BUTTON}:
-                        continue
+            def track_snapshot():
+                def observe(node):
                     state = node.get_state_set()
-                    if not (state.contains(Atspi.StateType.SHOWING)
-                            and state.contains(Atspi.StateType.SENSITIVE)):
-                        continue
-                    if action_index(node) is None:
-                        continue
-                    if shows_track(node, title) or any(
-                        child.get_role() == roles.LABEL and shows_track(child, title)
-                        and child.get_state_set().contains(Atspi.StateType.SHOWING)
-                        for child in traverse(node)
-                    ):
-                        matches.append(node)
+                    showing = state.contains(Atspi.StateType.SHOWING)
+                    enabled = state.contains(Atspi.StateType.SENSITIVE)
+                    role = node.get_role()
+                    title = node.get_name().partition(" · ")[0]
+                    candidate = role in {roles.MENU_ITEM, roles.CHECK_MENU_ITEM,
+                                         roles.RADIO_MENU_ITEM, roles.PUSH_BUTTON}
+                    action = showing and enabled and candidate and action_index(node) is not None
+                    return role, title, showing, action
+
+                root = app(opened_capture["pid"])
+                return list(stable_observations(root, observe, transient)) if root is not None else []
+
+            def option(title):
+                # Restrict selection to the named visible action and its
+                # descendants, not the current value or a guessed key position.
+                nodes = track_snapshot()
+                labels = [path for path, _, (role, name, showing, _) in nodes
+                          if role == roles.LABEL and showing and name == title]
+                matches = [node for path, node, (_, name, _, action) in nodes
+                           if action and (name == title or any(
+                               path == label[:len(path)] for label in labels
+                           ))]
                 if len(matches) > 1:
                     raise RuntimeError(f"ambiguous visible track choice: {title}")
                 return matches[0] if matches else None
 
-            for index, title in enumerate(("Tone 880", "Saved evidence")):
+            track_titles = ("Tone 880", "Saved evidence")
+            for index, title in enumerate(track_titles):
                 xdotool("windowfocus", "--sync", capture_window)
                 click(until("audio and subtitle controls", combos, transient)[index], Atspi, capture_window)
-                activate(until(f"visible GTK track choice: {title}", lambda: option(title), transient))
+                try:
+                    activate(until(f"visible GTK track choice: {title}", lambda: option(title), transient))
+                except RuntimeError:
+                    try:
+                        # Track only known synthetic labels and visible roles.
+                        report = [(role.value_nick, name if name in (
+                            *track_titles, "Tone 440", "Default decoy", "Off"
+                        ) else None, action)
+                                  for _, _, (role, name, showing, action) in track_snapshot() if showing]
+                        print(f"Visible Video track controls: {json.dumps(report[:96])}", flush=True)
+                    except (*transient, RuntimeError):
+                        print("Video track controls unavailable after selection failure", flush=True)
+                    raise
 
             # Track selection is verified again from the engine after a fresh
             # reopen. This intermediate observation identifies input failures
@@ -496,7 +541,7 @@ def main():
                     any(shows_track(node, title)
                         and node.get_state_set().contains(Atspi.StateType.SHOWING)
                         for node in traverse(combo))
-                    for combo, title in zip(current, ("Tone 880", "Saved evidence"), strict=True)
+                    for combo, title in zip(current, track_titles, strict=True)
                 )
 
             until("both non-default track names on the GTK controls", controls_show_selected, transient)
