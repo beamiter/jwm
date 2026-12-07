@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import quote, unquote, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -248,7 +250,17 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     assert entry.queryEditableText().setTextContents(filename)
                     desk.wait(lambda: name_field(filename),
                               "GTK SaveFile keeps the explicit Unicode and percent filename")
-                    assert {p.name for p in corpus.iterdir()} == expected_names
+                    # Measure staging separately from a user-visible published file.
+                    staged = [p for p in corpus.iterdir() if p.name not in expected_names]
+                    print(json.dumps({"before_approval": field,
+                                      "destination_entries": sorted(p.name for p in corpus.iterdir())},
+                                     ensure_ascii=False), flush=True)
+                    assert not target.exists() and not (corpus / suggested).exists()
+                    assert len(staged) <= 1, [p.name for p in staged]
+                    for part in staged:
+                        st = part.lstat()
+                        assert part.suffix == ".part" and stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                        assert st.st_size <= len(body) and body.startswith(part.read_bytes()), part.name
                     capture(out / f"{field}-before.png")
                     verb = "Save" if field == "save" else "Cancel"
                     button = desk.wait(lambda: control(verb, pyatspi.ROLE_PUSH_BUTTON), "exact GTK action")
@@ -286,6 +298,18 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                                   "exact file published with no temporary target sibling")
                     else:
                         assert code == 1 and not uris, (code, uris)
+
+                        def cancelled_cleanly():
+                            names = {p.name for p in corpus.iterdir()}
+                            assert not (names - expected_names - {p.name for p in staged}), names
+                            assert not target.exists() and not (corpus / suggested).exists()
+                            return names == expected_names
+
+                        desk.wait(cancelled_cleanly, "cancel cleaned up Firefox staging")
+                        until = time.monotonic() + 1.2
+                        while time.monotonic() < until:
+                            assert cancelled_cleanly()
+                            time.sleep(0.08)
                     assert pid(desk.DEST) == portal.pid
                     desk.wait(lambda: (row := browser_focused()) and row["id"] == browser_view["id"],
                               "JWM returned focus to exact Firefox window")
@@ -298,6 +322,7 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                                "suggested_filename": suggested,
                                "sha256": hashlib.sha256(body).hexdigest() if code == 0 else None,
                                "published": target.is_file(), "focus_restored": True,
+                               "pre_approval_part_count": len(staged),
                                "firefox_pid": proc.pid, "portal_sender_pid": caller, "gtk_pid": gtk_pid,
                                "native_view": browser_view["id"]}
                     with (out / "firefox-save-native.jsonl").open("a", encoding="utf-8") as result:
@@ -308,8 +333,6 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     raise
             assert len([row for row in server.events if row.get("kind") == "click"]) == 2
         finally:
-            if sub is not None:
-                bus.signal_unsubscribe(sub)
             if proc is not None and proc.poll() is None:
                 try:
                     os.killpg(proc.pid,signal.SIGTERM)
