@@ -1,5 +1,126 @@
 use super::*;
 
+struct SwayInput {
+    socket: PathBuf,
+}
+
+impl SwayInput {
+    fn private() -> Self {
+        use std::os::unix::fs::FileTypeExt;
+        let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        assert!(
+            runtime
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("jwm-wayland."))
+        );
+        let mut sockets = fs::read_dir(runtime).unwrap().filter_map(|entry| {
+            let entry = entry.unwrap();
+            let filename = entry.file_name();
+            let name = filename.to_str()?;
+            (name.starts_with("sway-ipc.")
+                && name.ends_with(".sock")
+                && entry.file_type().unwrap().is_socket())
+            .then(|| entry.path())
+        });
+        let socket = sockets.next().expect("the private Sway IPC socket");
+        assert!(sockets.next().is_none());
+        Self { socket }
+    }
+
+    fn call(&self, args: &[&str]) -> serde_json::Value {
+        let output = std::process::Command::new("timeout")
+            .args(["5s", "swaymsg", "-r", "-s"])
+            .arg(&self.socket)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "private swaymsg {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("Sway JSON")
+    }
+
+    fn node(&self, mut matches: impl FnMut(&serde_json::Value) -> bool) -> serde_json::Value {
+        fn collect<'a>(
+            node: &'a serde_json::Value,
+            matches: &mut impl FnMut(&serde_json::Value) -> bool,
+            result: &mut Vec<&'a serde_json::Value>,
+        ) {
+            if matches(node) {
+                result.push(node);
+            }
+            for key in ["nodes", "floating_nodes"] {
+                if let Some(children) = node[key].as_array() {
+                    for child in children {
+                        collect(child, matches, result);
+                    }
+                }
+            }
+        }
+        let tree = self.call(&["-t", "get_tree"]);
+        let mut nodes = Vec::new();
+        collect(&tree, &mut matches, &mut nodes);
+        assert_eq!(nodes.len(), 1, "unique current native Sway node");
+        nodes[0].clone()
+    }
+
+    fn mapped(&self, pane: &Pane) -> serde_json::Value {
+        let title = pane.window.title().unwrap();
+        let node = self.node(|node| {
+            node["shell"].as_str() == Some("xdg_shell")
+                && node["name"].as_str() == Some(title.as_str())
+                && node["pid"].as_u64() == Some(u64::from(std::process::id()))
+        });
+        assert_eq!(node["visible"].as_bool(), Some(true));
+        node
+    }
+
+    fn focus(&self, id: u64) {
+        let command = format!("[con_id={id}] focus");
+        let result = self.call(&[&command]);
+        assert!(
+            result
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x["success"].as_bool() == Some(true))
+        );
+        self.assert_focused(id);
+    }
+
+    fn assert_focused(&self, id: u64) {
+        let node = self.node(|node| node["id"].as_u64() == Some(id));
+        assert_eq!(
+            node["focused"].as_bool(),
+            Some(true),
+            "target Sway surface lost focus"
+        );
+    }
+}
+
+fn assert_sway_placement(sway: &SwayInput, left: &Pane, right: &Pane) -> (u64, u64) {
+    let nodes = [sway.mapped(left), sway.mapped(right)];
+    let rect = |node: &serde_json::Value| {
+        ["x", "y", "width", "height"].map(|k| node["rect"][k].as_i64().expect("Sway rect"))
+    };
+    let (a, b) = (rect(&nodes[0]), rect(&nodes[1]));
+    assert!(a[2] > 0 && b[2] > 0 && a[3] > 0 && b[3] > 0);
+    assert!(
+        (a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0]) && a[1] < b[1] + b[3] && b[1] < a[1] + a[3],
+        "expected side-by-side Sway windows, got {a:?} and {b:?}"
+    );
+    let ids = nodes.map(|node| node["id"].as_u64().unwrap());
+    assert_ne!(ids[0], ids[1]);
+    println!(
+        "files-two-window-wayland-placement subject={} peer={} subject_rect={a:?} peer_rect={b:?} shell=xdg_shell",
+        ids[0], ids[1]
+    );
+    (ids[0], ids[1])
+}
+
 #[derive(Clone, Copy)]
 struct KeyReceipt {
     at: Instant,
@@ -9,9 +130,15 @@ struct KeyReceipt {
 }
 
 #[test]
-#[ignore = "opt-in native keyboard test: private Xvfb and session bus"]
+#[ignore = "opt-in native keyboard test: private X11 or nested Sway and session bus"]
 fn concurrent_native_keyboard() {
-    let display = std::env::var("DISPLAY").expect("private X11 display");
+    let wayland = std::env::var("GDK_BACKEND").as_deref() == Ok("wayland");
+    let display = std::env::var(if wayland {
+        "WAYLAND_DISPLAY"
+    } else {
+        "DISPLAY"
+    })
+    .expect("private display");
     assert_eq!(
         std::env::var("JWM_FILES_TWO_WINDOW_KEY_PRIVATE_DISPLAY").as_deref(),
         Ok(display.as_str())
@@ -20,7 +147,11 @@ fn concurrent_native_keyboard() {
     gtk::init().unwrap();
     assert_eq!(
         gtk::gdk::Display::default().unwrap().type_().name(),
-        "GdkX11Display"
+        if wayland {
+            "GdkWaylandDisplay"
+        } else {
+            "GdkX11Display"
+        }
     );
     let root = Fixture::new();
     let anchors = [
@@ -41,8 +172,15 @@ fn concurrent_native_keyboard() {
     let right = Pane::open(&app, &anchors[1].path, &root.0);
     confirm_native_listing(&left.window, &anchors[0].path, &anchors[0].marker);
     confirm_native_listing(&right.window, &anchors[1].path, &anchors[1].marker);
-    let left_id = place(&left.window, 15);
-    let _ = place(&right.window, 975);
+    let sway = wayland.then(SwayInput::private);
+    let sway_left = sway
+        .as_ref()
+        .map(|s| assert_sway_placement(s, &left, &right).0);
+    let left_id = (!wayland).then(|| {
+        let id = place(&left.window, 15);
+        let _ = place(&right.window, 975);
+        id
+    });
     for (pane, target) in [(&left, &targets[0]), (&right, &targets[1])] {
         let frames = Receipt::observe(pane, target);
         pane.navigate(&target.path);
@@ -51,8 +189,13 @@ fn concurrent_native_keyboard() {
     }
 
     let focus = || {
-        xdotool(&["windowfocus", "--sync", &left_id]);
-        assert_eq!(xdotool(&["getwindowfocus"]).trim(), left_id);
+        if let Some(sway) = &sway {
+            sway.focus(sway_left.unwrap());
+        } else {
+            let id = left_id.as_deref().unwrap();
+            xdotool(&["windowfocus", "--sync", id]);
+            assert_eq!(xdotool(&["getwindowfocus"]).trim(), id);
+        }
         until(|| left.window.is_active());
     };
     let reset = |pane: &Pane, anchor: &Target| {
@@ -138,8 +281,24 @@ fn concurrent_native_keyboard() {
             left_frame.wait();
         }
         if mode != "no-key" {
-            assert_eq!(xdotool(&["getwindowfocus"]).trim(), left_id);
-            xdotool(&["key", "--clearmodifiers", "--delay", "0", "Home"]);
+            if let Some(sway) = &sway {
+                sway.assert_focused(sway_left.unwrap());
+                let output = std::process::Command::new("timeout")
+                    .args(["5s", "wtype", "-k", "Home"])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "native Wayland Home: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            } else {
+                assert_eq!(
+                    xdotool(&["getwindowfocus"]).trim(),
+                    left_id.as_deref().unwrap()
+                );
+                xdotool(&["key", "--clearmodifiers", "--delay", "0", "Home"]);
+            }
             wait_for(Duration::from_secs(4), || received.get().is_some());
         }
 
@@ -261,6 +420,14 @@ fn concurrent_native_keyboard() {
         );
     };
 
+    println!(
+        "files-two-window-key-backend {}",
+        if wayland {
+            "native-sway-wayland"
+        } else {
+            "xvfb-x11"
+        }
+    );
     let pairs: usize = std::env::var("JWM_FILES_TWO_WINDOW_KEY_PAIRS")
         .map_or(8, |n| n.parse().expect("integer measured pair count"));
     assert!((8..=64).contains(&pairs));
