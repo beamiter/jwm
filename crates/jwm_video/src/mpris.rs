@@ -34,6 +34,11 @@ impl MediaControls {
     }
 }
 
+fn position_us(position: gstreamer::ClockTime) -> i64 {
+    // ClockTime is a u64 nanosecond count; its microsecond quotient fits i64.
+    position.useconds() as i64
+}
+
 impl Controls for MediaControls {
     fn can_go_next(&self) -> bool {
         self.active
@@ -93,7 +98,7 @@ impl Controls for MediaControls {
             uri,
             title,
             length_us: (duration > 0.).then_some((duration * 1_000_000.) as i64),
-            position_us: (engine.position() * 1_000_000.) as i64,
+            position_us: position_us(engine.clock_position()),
             volume: engine.inner.pipeline.property("volume"),
             can_play,
             can_seek,
@@ -175,6 +180,29 @@ impl Controls for MediaControls {
                 Ok(())
             }
             Command::Quit => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::position_us;
+    use gstreamer::ClockTime;
+
+    #[test]
+    fn mpris_position_uses_exact_integer_microseconds() {
+        for (nanoseconds, microseconds) in [
+            (0, 0),
+            (999, 0),
+            (1_200_000_000, 1_200_000),
+            (1_000_001_000, 1_000_001),
+            (1_000_001_999, 1_000_001),
+            (u64::MAX - 1, 18_446_744_073_709_551),
+        ] {
+            assert_eq!(
+                position_us(ClockTime::from_nseconds(nanoseconds)),
+                microseconds
+            );
         }
     }
 }

@@ -40,6 +40,11 @@ if [[ ${3-} == --video || ${3-} == --capture-video ]]; then
     mode=("$3")
     cargo build --locked --manifest-path crates/jwm_video/Cargo.toml \
         --target-dir "$work/build" --bin jwm-video
+    if [[ $3 == --video ]]; then
+        cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
+            --target-dir "$work/build" --lib -- \
+            mpris::tests::mpris_position_uses_exact_integer_microseconds --exact
+    fi
     export JWM_VIDEO_TEST_FIXTURE="$work/fixture.mkv"
     python3 crates/jwm_video/tests/make-knowledge-video.py "$JWM_VIDEO_TEST_FIXTURE"
     cargo test --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
