@@ -1,45 +1,8 @@
-name: Files Firefox chooser and focus on nested JWM
+name: Files Firefox native input diagnostic
 
 on:
-  workflow_dispatch:
-  pull_request:
-    branches: [master]
-    paths:
-      - '.github/workflows/files-jwm-firefox-focus.yml'
-      - 'scripts/test-files-terminal-wayland.py'
-      - 'crates/jwm_files/tests/browser-firefox-portal-wayland.py'
-      - 'crates/jwm_files/tests/browser-upload-portal.py'
-      - 'crates/jwm_files/tests/browser_download_filemanager1.py'
-      - 'crates/jwm_files/tests/portal-chooser-native-wayland.py'
-      - 'crates/jwm_files/tests/sftp-native-open.py'
-      - 'portal/dist/jwm-portals.conf'
-      - 'portal/dist/jwm.portal'
-      - 'src/backend/wayland/**'
-      - 'src/jwm/focus_manager.rs'
-      - 'src/jwm/focus_manager/**'
-      - 'scripts/ci-install-deps.sh'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
   push:
-    branches: [master]
-    paths:
-      - '.github/workflows/files-jwm-firefox-focus.yml'
-      - 'scripts/test-files-terminal-wayland.py'
-      - 'crates/jwm_files/tests/browser-firefox-portal-wayland.py'
-      - 'crates/jwm_files/tests/browser-upload-portal.py'
-      - 'crates/jwm_files/tests/browser_download_filemanager1.py'
-      - 'crates/jwm_files/tests/portal-chooser-native-wayland.py'
-      - 'crates/jwm_files/tests/sftp-native-open.py'
-      - 'portal/dist/jwm-portals.conf'
-      - 'portal/dist/jwm.portal'
-      - 'src/backend/wayland/**'
-      - 'src/jwm/focus_manager.rs'
-      - 'src/jwm/focus_manager/**'
-      - 'scripts/ci-install-deps.sh'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
+    branches: [automation/files-firefox-open-diagnostic-dec7]
 
 permissions:
   contents: read

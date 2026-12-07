@@ -36,6 +36,16 @@ const fields = [...document.querySelectorAll('input')];
 const send = row => fetch('/receipt', {method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify(row), cache:'no-store'});
 let after = null;
+for (const type of ['keydown','keyup','click']) {
+  document.addEventListener(type, event => {
+    const id = event.target?.id;
+    if (!fields.some(field => field.id === id)) return;
+    if (type !== 'click' && event.code !== 'Space') return;
+    send({kind:'activation',id,type,trusted:event.isTrusted,
+      code:event.code ?? null,focused:document.hasFocus(),
+      active:document.activeElement?.id ?? null});
+  }, true);
+}
 for (const field of fields) {
   field.addEventListener('focus', () => send({kind:'focus',id:field.id}));
   field.addEventListener('change', async e => {
@@ -87,7 +97,7 @@ class Page(BaseHTTPRequestHandler):
             if not 0 < size < 8192:
                 raise ValueError("invalid receipt size")
             row = json.loads(self.rfile.read(size))
-            if row.get("kind") not in ("selection", "focus", "key") or row.get("id") not in (
+            if row.get("kind") not in ("selection", "focus", "key", "activation") or row.get("id") not in (
                 "multi", "multi_cancel"
             ):
                 raise ValueError("wrong receipt")
@@ -201,7 +211,15 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     tail = trace.read_bytes()[offset:].decode(errors="replace")
                     match = re.search(r"sender=(:[\d.]+).*interface=org\.freedesktop\.portal\.FileChooser; member=OpenFile",tail)
                     return match if match and re.search(r'string "multiple"\s+variant\s+boolean true',tail) else None
-                caller = pid(desk.wait(request,"Firefox must request public OpenFile with multiple=true")[1])
+                try:
+                    opening = desk.wait(request, "Firefox must request public OpenFile with multiple=true")
+                finally:
+                    print(json.dumps({"firefox_activation_diagnostic": field,
+                                      "events": [e for e in list(server.events)
+                                                 if e.get("kind") in ("focus", "activation")],
+                                      "openfile_trace_added_bytes": trace.stat().st_size - offset}),
+                          flush=True)
+                caller = pid(opening[1])
                 assert caller and os.getpgid(caller)==proc.pid
                 gtk_pid = desk.wait(lambda:pid(desk.GTK),"GTK backend activated")
                 def dialog():
