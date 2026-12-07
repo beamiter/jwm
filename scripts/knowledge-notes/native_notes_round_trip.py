@@ -99,6 +99,25 @@ def activate(node):
         raise RuntimeError("target did not accept its accessible action")
 
 
+def capture_status(labels):
+    """Allow only fixed capture outcomes; never log arbitrary label text."""
+    outcomes = {
+        "Range sent. Return to Notes to check insertion.": "sent",
+        "Wait for the video to finish seeking before capturing its range": "seeking",
+        "Mark A and B first": "markers-not-ready",
+        "Select an embedded audio track before capturing the range": "audio-not-selected",
+        "Select an embedded subtitle track before capturing the range": "subtitles-not-selected",
+        "The video range or its tracks are no longer available": "range-or-tracks-unavailable",
+        "The media requires a seekable timeline with embedded tracks": "timeline-not-seekable",
+        "The requesting Notes draft expects another media version": "version-mismatch",
+        "Could not deliver the range to the requesting Notes draft": "reply-undelivered",
+        "The verified media file has changed": "source-changed",
+        "The media source is no longer active": "source-inactive",
+        "The media duration is unavailable": "duration-unavailable",
+    }
+    return sorted({outcomes[label] for label in labels if label in outcomes})
+
+
 def xsearch(*criteria):
     try:
         return set(xdotool("search", "--onlyvisible", *criteria).splitlines())
@@ -471,9 +490,40 @@ def main():
                 raise RuntimeError("a capture or draft mutation occurred before the explicit Video send")
             before_send = time.monotonic_ns()
             activate(controls("Send A–B to Notes"))
-            until("scoped Video closes after sending", lambda: (
-                not video_windows() and not bus_call("NameHasOwner", mpris)
-            ), transient)
+            try:
+                until("scoped Video closes after sending", lambda: (
+                    not video_windows() and not bus_call("NameHasOwner", mpris)
+                ), transient)
+            except RuntimeError:
+                # Read only after the original gate fails. This neither sends a
+                # second request nor changes the timing of the original action.
+                try:
+                    observations = {
+                        "visible_video_windows": len(video_windows()),
+                        "mpris_owned": bus_call("NameHasOwner", mpris),
+                        "draft_changed": note.read_bytes() != initial,
+                        "excerpt_count_changed": len(media_rows()) != len(rows_before),
+                    }
+                    print(f"Video send lifecycle: {json.dumps(observations, sort_keys=True)}", flush=True)
+                except (*transient, OSError, sqlite3.Error, subprocess.SubprocessError):
+                    print("Video send lifecycle unavailable after closure timeout", flush=True)
+                try:
+                    buttons = []
+                    labels = []
+                    for node in traverse(draft_player):
+                        state = node.get_state_set()
+                        if not state.contains(Atspi.StateType.SHOWING):
+                            continue
+                        label = node.get_name()
+                        labels.append(label)
+                        if label == "Send A–B to Notes" and node.get_role() == roles.PUSH_BUTTON:
+                            buttons.append(state.contains(Atspi.StateType.SENSITIVE))
+                    print("Video send controls: " + json.dumps({
+                        "send_enabled": buttons, "capture_status": capture_status(labels),
+                    }, sort_keys=True), flush=True)
+                except (*transient, RuntimeError):
+                    print("Video send controls unavailable after closure timeout", flush=True)
+                raise
             xdotool("windowfocus", "--sync", wid)
             # Auto-save is a normal product path. Ctrl+S is also accepted;
             # the receipt does not credit it when asynchronous insertion raced.

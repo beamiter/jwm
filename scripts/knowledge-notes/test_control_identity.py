@@ -1,6 +1,6 @@
 from types import SimpleNamespace as Obj
 from unittest import TestCase
-from native_notes_round_trip import action_index, named
+from native_notes_round_trip import action_index, capture_status, named
 
 
 class ControlIdentityTests(TestCase):
@@ -33,3 +33,10 @@ class ControlIdentityTests(TestCase):
         self.assertEqual(action_index(self.node("toggle", names=("activate", "click"))), 1)
         with self.assertRaisesRegex(RuntimeError, "ambiguous"):
             action_index(self.node("toggle", names=("click", "click")))
+
+
+    def test_capture_status_excludes_unknown_labels_and_deduplicates(self):
+        self.assertEqual(capture_status([
+            "/private/path", "Mark A and B first", "Mark A and B first",
+            "Select an embedded subtitle track before capturing the range",
+        ]), ["markers-not-ready", "subtitles-not-selected"])
