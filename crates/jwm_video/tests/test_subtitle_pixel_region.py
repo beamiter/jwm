@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from subtitle_pixel_region import HEIGHT, MARKERS, PATCH, WIDTH, fixture_filter, subtitle_pixels
+from subtitle_pixel_region import HEIGHT, MARKERS, PATCH, WIDTH, fixture_filter, screenshot_clock, subtitle_pixels
 
 
 class Screenshot:
@@ -79,17 +79,24 @@ class SubtitleOracle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fixture.mp4"
             subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
-                            fixture_filter(), "-frames:v", "1", "-threads", "1", "-c:v", "libx264",
+                            fixture_filter(), "-t", "3", "-threads", "1", "-c:v", "libx264",
                             "-pix_fmt", "yuv420p", str(path)], check=True, timeout=15)
-            decoded = subprocess.check_output(
-                ["ffmpeg", "-v", "error", "-filter_threads", "1", "-i", str(path), "-frames:v", "1",
-                 "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], timeout=15)
-        image = Screenshot(WIDTH, HEIGHT, 3)
-        self.assertEqual(len(decoded), WIDTH * HEIGHT * 3)
-        for row in range(HEIGHT):
-            src, dst = row * WIDTH * 3, row * image.stride
-            image.pixels[dst:dst + WIDTH * 3] = decoded[src:src + WIDTH * 3]
-        self.assertEqual(subtitle_pixels(image), (0, (2, 2, 318, 178)))
+            for timestamp, expected in ((.2, "outside-seek"), (1.4, "early"),
+                                        (2.0, "outside-seek"), (2.4, "in-cue"),
+                                        (2.8, "outside-seek")):
+                with self.subTest(timestamp=timestamp):
+                    decoded = subprocess.check_output(
+                        ["ffmpeg", "-v", "error", "-filter_threads", "1", "-i", str(path),
+                         "-ss", str(timestamp), "-frames:v", "1", "-threads", "1",
+                         "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], timeout=15)
+                    image = Screenshot(WIDTH, HEIGHT, 3)
+                    self.assertEqual(len(decoded), WIDTH * HEIGHT * 3)
+                    for row in range(HEIGHT):
+                        src, dst = row * WIDTH * 3, row * image.stride
+                        image.pixels[dst:dst + WIDTH * 3] = decoded[src:src + WIDTH * 3]
+                    count, box = subtitle_pixels(image)
+                    self.assertEqual((count, box), (0, (2, 2, 318, 178)))
+                    self.assertEqual(screenshot_clock(image, box), expected)
 
 
 if __name__ == "__main__":

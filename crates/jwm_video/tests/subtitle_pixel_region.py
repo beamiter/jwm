@@ -7,14 +7,30 @@ WIDTH, HEIGHT = 320, 180
 # and orientation. Keep all three away from the cue at the bottom.
 MARKERS = (("red", 32, 24), ("lime", 264, 48), ("blue", 56, 112))
 PATCH = 24
+CLOCK_X, CLOCK_Y = 156, 32
+# Independent of the three geometry markers; the window can have the right
+# geometry while still showing a frame from before the seek.
+CLOCK = (
+    ("cyan", "lt(t,1)", (False, True, True), "outside-seek"),
+    ("magenta", "gte(t,1)*lt(t,1.8)", (True, False, True), "early"),
+    ("cyan", "gte(t,1.8)*lt(t,2.2)", (False, True, True), "outside-seek"),
+    ("yellow", "gte(t,2.2)*lt(t,2.6)", (True, True, False), "in-cue"),
+    ("cyan", "gte(t,2.6)", (False, True, True), "outside-seek"),
+)
 
 
 def fixture_filter():
     source = f"color=c=black:size={WIDTH}x{HEIGHT}:rate=30"
-    return source + "".join(
+    geometry = "".join(
         f",drawbox=x={x - PATCH // 2}:y={y - PATCH // 2}:w={PATCH}:h={PATCH}:c={color}:t=fill"
         for color, x, y in MARKERS
     )
+    clock = "".join(
+        f",drawbox=x={CLOCK_X - PATCH // 2}:y={CLOCK_Y - PATCH // 2}:w={PATCH}:h={PATCH}"
+        f":c={color}:t=fill:enable='{enable}'"
+        for color, enable, _, _ in CLOCK
+    )
+    return source + geometry + clock
 
 
 def subtitle_pixels(image):
@@ -67,3 +83,22 @@ def subtitle_pixels(image):
             index = y * stride + x * channels
             count += all(value > 160 for value in samples[index:index + 3])
     return count, box
+
+
+def screenshot_clock(image, box):
+    left, top, right, bottom = box
+    x = round(left + (right - left) * CLOCK_X / WIDTH)
+    y = round(top + (bottom - top) * CLOCK_Y / HEIGHT)
+    stride, channels = image.get_rowstride(), image.get_n_channels()
+    samples = image.get_pixels()
+    bands = []
+    for dy in (-2, 0, 2):
+        for dx in (-2, 0, 2):
+            start = (y + dy) * stride + (x + dx) * channels
+            rgb = samples[start:start + 3]
+            if len(rgb) != 3 or any(65 <= value <= 185 for value in rgb):
+                bands.append(None)
+                continue
+            high = tuple(value > 185 for value in rgb)
+            bands.append(next((band for _, _, code, band in CLOCK if high == code), None))
+    return next((band for band in set(bands) if band and bands.count(band) >= 8), None)
