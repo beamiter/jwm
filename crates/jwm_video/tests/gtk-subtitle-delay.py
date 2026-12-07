@@ -9,6 +9,8 @@ import shutil
 import tempfile
 import time
 
+from subtitle_pixel_region import fixture_filter, subtitle_pixels
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
 parser.add_argument("--evidence-dir", type=Path)
@@ -45,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     env={**os.environ,"XDG_RUNTIME_DIR":str(runtime),"XDG_STATE_HOME":str(root/"state"),"XDG_CONFIG_HOME":str(root/"config"),"XDG_DATA_HOME":str(root/"data"),"XDG_CACHE_HOME":str(root/"cache"),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0","GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11","GST_PLUGIN_FEATURE_RANK":"nvh264sldec:NONE,nvh264dec:NONE"}
     for name in ("PULSE_SERVER","WAYLAND_DISPLAY","WAYLAND_SOCKET"):env.pop(name,None)
     video=root/"fixture.mp4";cue=root/"cue.srt";cue.write_text("1\n00:00:02,000 --> 00:00:03,000\nTIMING MARKER\n\n")
-    subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=black:size=320x180:rate=30","-t","8","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p",str(video)],check=True)
+    subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i",fixture_filter(),"-t","8","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p",str(video)],check=True)
     log=(root/"video.log").open("w+");process=subprocess.Popen([str(args.binary),"--",str(video)],env=env,stdout=log,stderr=log)
     bus=Gio.bus_get_sync(Gio.BusType.SESSION,None);destination="org.mpris.MediaPlayer2.jwm_video";path="/org/mpris/MediaPlayer2";interface="org.mpris.MediaPlayer2.Player"
     def call(iface,method,parameters=None):return bus.call_sync(destination,path,iface,method,parameters,None,Gio.DBusCallFlags.NONE,3000,None)
@@ -81,32 +83,19 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     def seek(seconds):
         track=value("Metadata").lookup_value("mpris:trackid",None).unpack();call(interface,"SetPosition",GLib.Variant("(ox)",(track,int(seconds*1_000_000))))
         wait(lambda:abs(value("Position").unpack()/1e6-seconds)<.06 and value("PlaybackStatus").unpack()=="Paused");time.sleep(.12)
-    def image_region():
-        # Keep the lookup and extents in the same attempt. GTK may destroy
-        # accessibility objects while updating the video widget.
-        best=None
-        for node in nodes():
-            try:
-                if node.getRoleName()!="image":continue
-                rect=node.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
-            except GLib.Error:
-                continue
-            if rect.width>300 and rect.height>100 and (
-                best is None or rect.width*rect.height>best.width*best.height
-            ):
-                best=rect
-        return best
     def capture(name):
         main=wait(lambda:windows("^JWM Video$"))[0]
-        region=wait(image_region)
         file=root/(name+".png")
-        subprocess.run(["import","-window",main,"-crop",f"{region.width}x{region.height}+{region.x}+{region.y}",str(file)],check=True)
-        image=GdkPixbuf.Pixbuf.new_from_file(str(file));pixels=image.get_pixels();count=0
-        for y in range(image.get_height()):
-            for x in range(image.get_width()):
-                i=y*image.get_rowstride()+x*image.get_n_channels();count+=all(v>160 for v in pixels[i:i+3])
-        print(f"NATIVE_SUBTITLE_PNG {name} xid={main} crop={region.x},{region.y} "
-              f"{image.get_width()}x{image.get_height()} white={count}",flush=True)
+        subprocess.run(["import","-window",main,str(file)],check=True,timeout=5)
+        image=GdkPixbuf.Pixbuf.new_from_file(str(file))
+        try:
+            count, box=subtitle_pixels(image)
+        except ValueError as error:
+            raise AssertionError(f"{name}: could not identify actual video pixels: {error}") from error
+        pos=value("Position").unpack()
+        print(f"NATIVE_SUBTITLE_PNG {name} xid={main} video={box} "
+              f"{image.get_width()}x{image.get_height()} white_video={count} "
+              f"position_us={pos}",flush=True)
         return count
     try:
         wait(lambda:value("PlaybackStatus").unpack()=="Playing");call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
