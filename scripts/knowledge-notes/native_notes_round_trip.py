@@ -11,12 +11,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 
 from editor_window_receipt import reader_receipt
-from notes_key_sequence import follow_citation, persist_before_follow, send_key, xdotool
+from notes_key_sequence import SaveObservation, follow_citation, persist_before_follow, send_key, xdotool
+from video_capture_receipt import captured_note_uri, inspect_capture_launch
 from video_launch_receipt import inspect_launch, verify_player_state, verify_selected_tracks
 
 
@@ -136,7 +138,11 @@ def main():
     p.add_argument("--fixture", required=True, type=Path)
     p.add_argument("--evidence", required=True, type=Path)
     p.add_argument("--video", action="store_true", help="exercise the seeded Video citation instead of a text quote")
+    p.add_argument("--capture-video", action="store_true", help="create a fresh citation through the live Video controls")
     args = p.parse_args()
+    if args.video and args.capture_video:
+        p.error("choose seeded or live Video, not both")
+    args.video |= args.capture_video
     fixture = json.loads(args.fixture.read_text())
     data = args.fixture.resolve().parent
     expected_root = Path(fixture["root"]).resolve(strict=True)
@@ -225,7 +231,7 @@ def main():
 
     opened_details = set()
 
-    def owned_video():
+    def owned_video(expected=fixture):
         windows = video_windows()
         if len(windows) != 1:
             return None
@@ -233,7 +239,7 @@ def main():
         pid = pid_for_window(window)
         if not pid:
             return None
-        launch = inspect_launch(pid, video_binary, fixture)
+        launch = inspect_launch(pid, video_binary, expected)
         owner = bus_call("GetNameOwner", mpris)
         owner_pid = bus_call("GetConnectionUnixProcessID", owner)
         properties = conn.call_sync(
@@ -245,7 +251,7 @@ def main():
         if node is None:
             return None
         controls = tuple(traverse(node))
-        repeat = "A 1.200 s · B 2.200 s"
+        repeat = f"A {launch.start_ns / 1e9:.3f} s · B {launch.end_ns / 1e9:.3f} s"
         if not any(c.get_name() == repeat and c.get_state_set().contains(Atspi.StateType.SHOWING) for c in controls):
             return None
 
@@ -355,16 +361,145 @@ def main():
             for n in traverse(notes_app)), transient)
         if note.read_bytes() != initial:
             raise RuntimeError("opening Notes unexpectedly changed the fixture")
-        citation = f"[Fixture source]({fixture['excerpt_uri']})"
-        suffix = b"\n" + citation.encode()
+        opened_capture = None
+        expected_reopen = fixture.copy()
+        if args.capture_video:
+            # The seeded URI was used only to enter the correct Files space.
+            # Capture must create a distinct URI at the live Notes caret.
+            send_key(wid, "ctrl+End", "ctrl+k")
+            until("visible Notes command search", lambda: any(
+                node.get_name() == "搜索命令" and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                for node in traverse(notes_app)), transient)
+            xdotool("type", "--clearmodifiers", "video")
+            command = "插入 Video A–B 片段"
+            option = until(command, lambda: named(
+                traverse(notes_app), command, Atspi,
+                {roles.PUSH_BUTTON, roles.LIST_ITEM}, require_action=True), transient)
+            activate(option)
+            until("visible scoped source picker", lambda: any(
+                node.get_name() == "选择已收录的 Video 文件" and
+                node.get_state_set().contains(Atspi.StateType.SHOWING) for node in traverse(notes_app)), transient)
+            subprocess.run(["xclip", "-selection", "clipboard", "-in"], input=os.fsencode(source),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
+            send_key(wid, "ctrl+v", "Return")
 
-        def edit():
-            send_key(wid, "ctrl+End", "Return")
-            if xdotool("getwindowfocus") != wid:
-                raise RuntimeError("owned Notes window lost focus before typing")
-            xdotool("type", "--clearmodifiers", "--delay", "3", citation)
+            def capture_player():
+                windows = video_windows()
+                if len(windows) != 1:
+                    return None
+                window = next(iter(windows))
+                pid = pid_for_window(window)
+                if not pid:
+                    return None
+                proof = inspect_capture_launch(pid, notes_pid, video_binary, fixture)
+                owner = bus_call("GetNameOwner", mpris)
+                if bus_call("GetConnectionUnixProcessID", owner) != pid:
+                    raise ValueError("MPRIS is not owned by the scoped capture player")
+                view = app(pid)
+                return (window, view, proof, owner) if view is not None else None
 
-        save = persist_before_follow(wid, note, initial, initial + suffix, edit)
+            capture_window, draft_player, opened_capture, capture_owner = until(
+                "Video launched by this Notes draft", capture_player, (*transient, ValueError))
+            if opened_capture["pid"] == initial_video[2].pid or capture_window == initial_video[0]:
+                raise RuntimeError("captured from setup player instead of the Notes child")
+
+            def player_call(method, params=None, interface=player_iface):
+                return conn.call_sync(capture_owner, mpris_path, interface, method, params,
+                                      None, Gio.DBusCallFlags.NONE, 3000, None)
+
+            def properties():
+                return player_call("GetAll", GLib.Variant("(s)", (player_iface,)),
+                                   "org.freedesktop.DBus.Properties").unpack()[0]
+
+            until("capture Video prerolls paused and seekable", lambda: (
+                (state := properties()).get("PlaybackStatus") == "Paused" and state.get("CanSeek")
+            ), transient)
+
+            def controls(label):
+                return until(label, lambda: named(traverse(draft_player), label, Atspi,
+                                                  {roles.PUSH_BUTTON}, require_action=True), transient)
+
+            def combos():
+                candidates = [node for node in traverse(draft_player)
+                              if node.get_role() == roles.COMBO_BOX and
+                              node.get_state_set().contains(Atspi.StateType.SHOWING)
+                              and node.get_state_set().contains(Atspi.StateType.SENSITIVE)]
+                if len(candidates) != 2:
+                    return None
+                return sorted(candidates, key=lambda node: node.get_component_iface()
+                              .get_extents(Atspi.CoordType.WINDOW).x)
+
+            # The fixture has exactly two embedded audio and subtitle tracks.
+            # Last option is the second track; the reopened engine selection is
+            # checked independently below rather than inferred from these keys.
+            for index in (0, 1):
+                xdotool("windowfocus", "--sync", capture_window)
+                click(until("audio and subtitle controls", combos, transient)[index], Atspi, capture_window)
+                xdotool("key", "--clearmodifiers", "End", "Return")
+
+            expected_reopen.update(start_ns=1_400_000_000, end_ns=2_600_000_000)
+            for key, label, display in (
+                ("start_ns", "Set A", "A 1.400 s · B —"),
+                ("end_ns", "Set B", "A 1.400 s · B 2.600 s"),
+            ):
+                target_us = expected_reopen[key] // 1_000
+                track_id = properties()["Metadata"]["mpris:trackid"]
+                player_call("SetPosition", GLib.Variant("(ox)", (track_id, target_us)))
+                until(f"exact seek before {label}", lambda: (
+                    (state := properties()).get("PlaybackStatus") == "Paused" and
+                    state.get("Position") == target_us
+                ), transient)
+                activate(controls(label))
+                until(display, lambda: any(node.get_name() == display and
+                                           node.get_state_set().contains(Atspi.StateType.SHOWING)
+                                           for node in traverse(draft_player)), transient)
+
+            def media_rows():
+                database = data / "jwm" / "knowledge" / "knowledge.sqlite"
+                with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+                    return dict(db.execute("SELECT id, version_id FROM excerpts WHERE anchor_kind='media-time'"))
+
+            seed_id = fixture["excerpt_uri"].rsplit("/", 1)[1]
+            rows_before = media_rows()
+            if set(rows_before) != {seed_id} or note.read_bytes() != initial:
+                raise RuntimeError("a capture or draft mutation occurred before the explicit Video send")
+            before_send = time.monotonic_ns()
+            activate(controls("Send A–B to Notes"))
+            until("scoped Video closes after sending", lambda: (
+                not video_windows() and not bus_call("NameHasOwner", mpris)
+            ), transient)
+            xdotool("windowfocus", "--sync", wid)
+            # Auto-save is a normal product path. Ctrl+S is also accepted;
+            # the receipt does not credit it when asynchronous insertion raced.
+            send_key(wid, "ctrl+s")
+            save_sent = time.monotonic_ns()
+
+            def observed_save():
+                saved = note.read_bytes()
+                if saved == initial:
+                    return None
+                uri = captured_note_uri(saved, initial, len(initial), fixture["excerpt_uri"])
+                return saved, uri
+
+            saved, uri = until("one fresh saved citation in the existing draft", observed_save)
+            suffix = saved[len(initial):]
+            save = SaveObservation(before_send, save_sent, time.monotonic_ns())
+            expected_reopen["excerpt_uri"] = uri
+            saved_id = uri.rsplit("/", 1)[1]
+            if media_rows() != (rows_before | {saved_id: rows_before[seed_id]}):
+                raise RuntimeError("expected exactly one new excerpt for the original registered media")
+            opened_capture["new_excerpt_id"] = saved_id
+        else:
+            citation = f"[Fixture source]({fixture['excerpt_uri']})"
+            suffix = b"\n" + citation.encode()
+
+            def edit():
+                send_key(wid, "ctrl+End", "Return")
+                if xdotool("getwindowfocus") != wid:
+                    raise RuntimeError("owned Notes window lost focus before typing")
+                xdotool("type", "--clearmodifiers", "--delay", "3", citation)
+
+            save = persist_before_follow(wid, note, initial, initial + suffix, edit)
         print("Observed the exact saved bytes in the fixture note", flush=True)
         original_windows = xsearch("--pid", str(files.pid))
         original_accessibles = tuple(files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
@@ -394,9 +529,10 @@ def main():
                 return next(iter(windows - prior)) if prior <= windows and len(windows - prior) == 1 else None
 
             new_window = until("new Files window from Notes", lambda: new_files_window(original_windows))
-            video = until("new, independently witnessed paused Video", owned_video, (*transient, ValueError))
+            video = until("new, independently witnessed paused Video", lambda: owned_video(expected_reopen), (*transient, ValueError))
             video_window, _, launch, state = video
-            if launch.pid == initial_video[2].pid or video_window == initial_video[0]:
+            if (launch.pid == initial_video[2].pid or video_window == initial_video[0]
+                or (opened_capture and launch.pid == opened_capture["pid"])):
                 raise RuntimeError("observed the setup player instead of a new citation player")
             receipt = {"window": video_window, "launch": asdict(launch), "state": state}
             close_video(video)
@@ -441,10 +577,12 @@ def main():
             "schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
             "backend": "private X11 with AT-SPI",
             "entry": "public Files citation route; selected the scoped Markdown document", "files_window": xwindow, "notes_window": wid,
-            "routed_window": new_window, "excerpt_uri": fixture["excerpt_uri"],
-            "save": asdict(save), "predates_autosave": save.predates_autosave,
-            "receipt": receipt, "citation_input": "typed fixture URI, not clipboard",
-            "scope": "seeded Notes → Files → Video; not Video capture or audible/pixel evidence" if args.video else "Notes → Files exact text",
+            "routed_window": new_window, "excerpt_uri": expected_reopen["excerpt_uri"],
+            "save": asdict(save), "predates_autosave": None if args.capture_video else save.predates_autosave,
+            "receipt": receipt, "capture": opened_capture,
+            "citation_input": "live Video send, not seeded or typed citation" if args.capture_video else "typed fixture URI, not clipboard",
+            "scope": ("live Video → Notes → Files → fresh Video; not audible/pixel evidence" if args.capture_video else
+                      "seeded Notes → Files → Video; not Video capture or audible/pixel evidence" if args.video else "Notes → Files exact text"),
         }, ensure_ascii=False, indent=2) + "\n")
     finally:
         if files.poll() is None:

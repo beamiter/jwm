@@ -792,6 +792,39 @@ impl Store {
             .optional()?)
     }
 
+    #[cfg(feature = "media-reader")]
+    pub(crate) fn unique_registered_path(&self, path: &Path) -> Result<Option<(SpaceId, String)>> {
+        let mut statement = self.0.prepare(
+            "SELECT sd.space_id, d.id FROM documents d JOIN space_documents sd ON sd.document_id=d.id
+             WHERE d.current_path=?1 LIMIT 2",
+        )?;
+        let mut rows = statement.query([absolute_path(path)?])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let first = (SpaceId(row.get(0)?), row.get(1)?);
+        if rows.next()?.is_some() {
+            return Err(StoreError::Invalid(
+                "Video belongs to multiple Knowledge spaces",
+            ));
+        }
+        Ok(Some(first))
+    }
+
+    #[cfg(feature = "media-reader")]
+    pub(crate) fn recorded_media_version(
+        &self,
+        document: &str,
+        path: &Path,
+        fingerprint: &[u8],
+    ) -> Result<Option<VersionId>> {
+        Ok(self.0.query_row(
+            "SELECT id FROM versions WHERE document_id=?1 AND captured_path=?2 AND fingerprint=?3",
+            params![document, absolute_path(path)?, fingerprint],
+            |row| row.get(0).map(VersionId),
+        ).optional()?)
+    }
+
     /// Return the registered path and source identity for a document in this space.
     pub fn document_binding(
         &self,

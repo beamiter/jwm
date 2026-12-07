@@ -40,7 +40,7 @@ arboard = { version = "3.6.1", default-features = false, features = ["wayland-da
 unicode-segmentation = "1.12"
 jwm_content_mermaid = { path = "../jwm_content_mermaid" }
 jwm_markdown = { path = "../jwm_markdown" }
-jwm_knowledge = { path = "../jwm_knowledge" }
+jwm_knowledge = { path = "../jwm_knowledge", features = ["media-reader"] }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "pnm"] }
 

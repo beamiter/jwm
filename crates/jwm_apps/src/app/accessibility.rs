@@ -198,6 +198,11 @@ impl Semantics {
                     }
                     nodes.push((*id, node));
                 }
+            } else if matches!(
+                &app.dialog,
+                Some(Dialog::Picker(picker)) if matches!(picker.mode, super::PickerMode::VideoCitation)
+            ) {
+                modal.set_label("选择已收录的 Video 文件");
             } else if let Some(Dialog::ImageMetadata(view)) = &app.dialog {
                 modal.set_label("图片信息");
                 modal.set_description(format!("{}\n{}", view.title, view.details));

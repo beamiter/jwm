@@ -159,6 +159,7 @@ pub struct OpenMedia {
     version: VersionId,
     bound: BoundMedia,
     witness: MediaVersion,
+    capture_root_revision: Option<i64>,
 }
 
 impl OpenMedia {
@@ -187,11 +188,21 @@ impl OpenMedia {
     /// Call on a worker immediately before handoff. The descriptor preserves
     /// the inode across renames; it cannot freeze later in-place writes.
     pub fn playback_input(&self, store: &Store, cancel: &Cancellation) -> Result<File> {
+        let verify_capture_grant = || {
+            if let Some(expected) = self.capture_root_revision
+                && store.root_authorization(self.space)?.0 != expected
+            {
+                return Err(MediaWorkspaceError::Store(StoreError::RootNotAuthorized));
+            }
+            Ok(())
+        };
+        verify_capture_grant()?;
         self.bound
             .verify_membership(store, self.space, &self.document_id)?;
         let pinned = self.bound.pin(cancel)?;
         let input = pinned.clone_input().map_err(LocalSourceError::from)?;
         self.verify_pinned(store, &pinned, cancel)?;
+        verify_capture_grant()?;
         Ok(input)
     }
 
@@ -297,6 +308,7 @@ pub fn register_expected_media(
         version,
         bound,
         witness,
+        capture_root_revision: None,
     })
 }
 
@@ -325,7 +337,44 @@ pub fn open_media(
         version,
         bound,
         witness,
+        capture_root_revision: None,
     })
+}
+
+/// Start an explicit capture using only an existing path, scope and version.
+pub fn prepare_registered_capture(
+    store: &Store,
+    path: &Path,
+    cancel: &Cancellation,
+) -> Result<(SpaceId, OpenMedia)> {
+    let (space, document_id) = store.unique_registered_path(path)?.ok_or_else(unverified)?;
+    let (revision, roots) = store.root_authorization(space)?;
+    let bound = BoundMedia::in_space(store, space, &document_id)?;
+    if bound.path != path || !roots.contains(&bound.root) {
+        return Err(unverified());
+    }
+    let pinned = bound.pin(cancel)?;
+    let witness = MediaVersion::observe(pinned.version());
+    let version = store
+        .recorded_media_version(&document_id, path, &witness.0)?
+        .ok_or(MediaWorkspaceError::VersionChanged)?;
+    pinned.verify(cancel)?;
+    drop(pinned);
+    bound.verify_membership(store, space, &document_id)?;
+    if store.root_authorization(space)?.0 != revision {
+        return Err(StoreError::RootNotAuthorized.into());
+    }
+    Ok((
+        space,
+        OpenMedia {
+            space,
+            document_id,
+            version,
+            bound,
+            witness,
+            capture_root_revision: Some(revision),
+        },
+    ))
 }
 
 /// Rebind a player snapshot to an explicitly selected and already registered
@@ -361,6 +410,7 @@ pub fn bind_capture_source(
         version,
         bound,
         witness,
+        capture_root_revision: None,
     })
 }
 
@@ -397,7 +447,11 @@ fn capture_checked_anchor(
     cancel: &Cancellation,
 ) -> Result<MediaExcerpt> {
     let (root_revision, roots) = store.root_authorization(space)?;
-    if !roots.contains(&displayed.bound.root) {
+    if displayed
+        .capture_root_revision
+        .is_some_and(|wanted| wanted != root_revision)
+        || !roots.contains(&displayed.bound.root)
+    {
         return Err(unverified());
     }
     displayed
@@ -507,6 +561,7 @@ fn reopen_exact(
             version: excerpt.version,
             bound,
             witness: captured,
+            capture_root_revision: None,
         }),
         anchor: excerpt.anchor,
     })
@@ -780,6 +835,62 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn notes_capture_requires_an_existing_revision_and_preserves_its_launch_authorization() {
+        let fixture = Fixture::new();
+        let (mut store, space) = fixture.store();
+        let name = Path::new("source.wav");
+        let path = fixture.root.join(name);
+        fs::write(&path, wav(18)).unwrap();
+        let cancel = Cancellation::default();
+        assert!(prepare_registered_capture(&store, &path, &cancel).is_err());
+        let opened = register_expected_media(
+            &mut store,
+            space,
+            &fixture.root,
+            name,
+            identity(&path),
+            None,
+            &cancel,
+        )
+        .unwrap();
+        let (claimed_space, prepared) = prepare_registered_capture(&store, &path, &cancel).unwrap();
+        assert_eq!(claimed_space, space);
+        assert_eq!(prepared.version(), opened.version());
+        assert!(prepared.playback_input(&store, &cancel).is_ok());
+        store.revoke_root(space, &fixture.root).unwrap();
+        text_workspace::attach_root(&mut store, space, &fixture.root).unwrap();
+        let raw = capture_request();
+        let anchor = MediaAnchor::capture(raw.timeline, raw.selection, raw.tracks).unwrap();
+        let result = capture_playback_range(
+            &mut store,
+            space,
+            &prepared,
+            PlaybackRangeCapture {
+                request_id: raw.request_id,
+                source_version: prepared.playback_version_key(),
+                anchor,
+                comment: "",
+            },
+            &cancel,
+        );
+        assert!(matches!(
+            result,
+            Err(MediaWorkspaceError::Unavailable(_))
+                | Err(MediaWorkspaceError::Store(StoreError::RootNotAuthorized))
+        ));
+        assert!(
+            store
+                .media_excerpts(space, opened.document_id())
+                .unwrap()
+                .is_empty()
+        );
+        let moved = fixture.root.join("old.wav");
+        fs::rename(&path, moved).unwrap();
+        fs::write(&path, wav(18)).unwrap();
+        assert!(prepare_registered_capture(&store, &path, &cancel).is_err());
     }
 
     #[test]
