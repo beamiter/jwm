@@ -1,4 +1,4 @@
-name: Files native wheel list-size pilot
+name: Files native wheel warmed directory comparison
 
 on:
   push:
@@ -54,19 +54,25 @@ jobs:
           export XDG_RUNTIME_DIR="$profile/runtime" XDG_CONFIG_HOME="$profile/config"
           export XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state"
           export HOME="$profile/home" TMPDIR="$profile/tmp" JWM_FILE_MEASURE_FIRST_PAINT=1
-          for entry in 1:100000 2:1000000 3:1000000 4:100000; do
-            block=${entry%%:*}
-            entries=${entry##*:}
-            printf 'files-native-wheel-block block=%s entries=%s\n' "$block" "$entries" | tee -a "$testfile"
+          # Each pair has one fresh process per size on the same fixtures.
+          # Alternate launch order, so runner time drift cannot assign a size.
+          block=0
+          for pair in $(seq 1 32); do
+            if (( pair % 2 == 1 )); then sizes=(100000 1000000); else sizes=(1000000 100000); fi
+            for entries in "${sizes[@]}"; do
+              block=$((block + 1))
+              printf 'files-native-wheel-block block=%s pair=%s entries=%s\n' "$block" "$pair" "$entries" | tee -a "$testfile"
             JWM_FILE_FRESH_WINDOW_ROOT="$profile/tmp/$entries" JWM_FILE_FRESH_WINDOW_ENTRIES="$entries" \
               dbus-run-session -- xvfb-run -a -s '-screen 0 1920x900x24 -nolisten tcp -noreset' \
                 sh -c 'export JWM_FILE_FRESH_NATIVE_WHEEL_DISPLAY="$DISPLAY"; exec "$@"' -- \
                 "$bin" --exact bench_ui::fresh_window_child --ignored --nocapture \
-                2>&1 | tee -a "$testfile"
+                  2>&1 | tee -a "$testfile"
+            done
           done
-          test "$(grep -c '^files-native-wheel step=' "$testfile")" -eq 48
-          test "$(grep -c '^JWM_FILES_FIRST_CORRECT_ROW_PAINTED$' "$testfile")" -eq 4
-          test "$(grep -c '^JWM_FILES_FRESH_WINDOW_PAINTED$' "$testfile")" -eq 4
+          test "$block" -eq 64
+          test "$(grep -c '^files-native-wheel step=' "$testfile")" -eq 768
+          test "$(grep -c '^JWM_FILES_FIRST_CORRECT_ROW_PAINTED$' "$testfile")" -eq 64
+          test "$(grep -c '^JWM_FILES_FRESH_WINDOW_PAINTED$' "$testfile")" -eq 64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
