@@ -378,6 +378,13 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     assert pid(desk.DEST) == portal.pid
                     desk.wait(lambda: (row := browser_focused()) and row["id"] == browser_view["id"],
                               "JWM returned focus to exact Firefox window")
+                    # Successful Firefox downloads can open the browser's
+                    # own Downloads panel. Dismiss it with a native Escape;
+                    # cancellation must still return directly to the page.
+                    if code == 0:
+                        capture(out / f"{field}-before-browser-escape.png")
+                        seat.key_after_browser_focus("Escape")
+                        assert browser_focused()["id"] == browser_view["id"]
                     seat.key_after_browser_focus("k")
                     key = desk.wait(lambda: observed("key", field), "trusted key reached Firefox after SaveFile")
                     assert key == {"kind":"key", "id":field, "value":"k", "trusted":True}, key
@@ -388,7 +395,7 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                                "sha256": hashlib.sha256(body).hexdigest() if code == 0 else None,
                                "published": published_name is not None, "published_name": published_name,
                                "exact_filename_preserved": published_name == filename if code == 0 else None,
-                               "focus_restored": True,
+                               "focus_restored": True, "sent_escape_before_page_key": code == 0,
                                "pre_approval_part_count": len(staged),
                                "firefox_pid": proc.pid, "portal_sender_pid": caller, "gtk_pid": gtk_pid,
                                "native_view": browser_view["id"]}
