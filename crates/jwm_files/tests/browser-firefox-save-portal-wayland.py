@@ -35,13 +35,13 @@ DOWNLOADS = {
 }
 PAGE = b"""<!doctype html><meta charset=utf-8><title>Private Firefox save portal test</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<p><a id=cancel href=/download/cancel download autofocus>Cancel synthetic fixture</a></p>
 <p><a id=save href=/download/save download>Save synthetic fixture</a></p>
-<p><a id=cancel href=/download/cancel download>Cancel synthetic fixture</a></p>
 <script>
 const save = document.getElementById('save'), cancel = document.getElementById('cancel');
 let active = null;
 const send = row => fetch('/receipt', {method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify(row), cache:'no-store'});
+    body:JSON.stringify(row), cache:'no-store', keepalive:true});
 for (const item of [save, cancel]) {
   item.addEventListener('focus', () => send({kind:'focus',id:item.id}));
   item.addEventListener('click', e => {
@@ -50,6 +50,10 @@ for (const item of [save, cancel]) {
   });
 }
 window.addEventListener('keydown', e => {
+  if (e.key === 'j' && [save, cancel].includes(document.activeElement)) {
+    send({kind:'ready-key',id:document.activeElement.id,value:e.key,trusted:e.isTrusted});
+    return;
+  }
   if (e.key !== 'k' || !active) return;
   const item = active;
   active = null;
@@ -65,7 +69,9 @@ class Page(BaseHTTPRequestHandler):
         if self.path == "/":
             body, content_type, disposition = PAGE, "text/html; charset=utf-8", None
         elif self.path in ("/download/save", "/download/cancel"):
-            name, body = DOWNLOADS[self.path.rsplit("/", 1)[1]]
+            field = self.path.rsplit("/", 1)[1]
+            self.server.events.append({"kind": "download-get", "id": field})
+            name, body = DOWNLOADS[field]
             content_type = "application/octet-stream"
             disposition = "attachment; filename*=UTF-8''" + quote(name, safe="")
         else:
@@ -89,7 +95,7 @@ class Page(BaseHTTPRequestHandler):
             if not 0 < size < 2048:
                 raise ValueError("invalid receipt size")
             row = json.loads(self.rfile.read(size))
-            if row.get("kind") not in ("focus", "key", "click") or row.get("id") not in DOWNLOADS:
+            if row.get("kind") not in ("focus", "key", "click", "ready-key") or row.get("id") not in DOWNLOADS:
                 raise ValueError("wrong receipt")
         except (ValueError, AttributeError):
             self.send_error(400)
@@ -211,6 +217,10 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                 assert {p.name for p in corpus.iterdir()} == expected_names
                 desk.wait(lambda: observed("focus", field), "local page focused exact file input")
                 assert browser_focused()["id"] == browser_view["id"]
+                seat.key_after_browser_focus("j")
+                ready_key = desk.wait(lambda: observed("ready-key", field),
+                                      "native key reached the exact page link before activation")
+                assert ready_key == {"kind": "ready-key", "id": field, "value": "j", "trusted": True}
                 offset = trace.stat().st_size
                 seat.key_after_browser_focus("Return")
                 click = desk.wait(lambda: observed("click", field), "trusted download link")
@@ -357,6 +367,8 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     raise
             assert len([row for row in server.events if row.get("kind") == "click"]) == 2
         finally:
+            (out / "firefox-save-page-events.json").write_text(
+                json.dumps(list(server.events), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             if proc is not None and proc.poll() is None:
                 try:
                     os.killpg(proc.pid,signal.SIGTERM)
