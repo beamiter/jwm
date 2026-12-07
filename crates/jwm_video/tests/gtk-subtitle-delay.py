@@ -95,11 +95,11 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
                     if (state.contains(pyatspi.STATE_FOCUSED)
                         and state.contains(pyatspi.STATE_EDITABLE)
                         and shows_under(node,"Load subtitles")):
-                        return node.queryText()
+                        return node
                 except (GLib.Error,NotImplementedError):
                     continue
             return None
-        paste_exact_fixture(wait, location, str(file.resolve(strict=True)), dialog)
+        paste_exact_fixture(wait, location, str(file.resolve(strict=True)), dialog, pyatspi.WINDOW_COORDS)
         print("NATIVE_SUBTITLE_CHOOSER exact_fixture_path=True",flush=True)
         # Do not send a second input while the chooser is resolving the path.
         subprocess.run(["xdotool","key","Return"],check=True,timeout=5)

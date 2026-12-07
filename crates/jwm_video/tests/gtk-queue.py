@@ -44,7 +44,7 @@ def focused_chooser_location(nodes):
                 if parent is None:
                     break
                 if parent.name == "Enqueue videos":
-                    return node.queryText()
+                    return node
                 parent = parent.parent
         except (GLib.Error, NotImplementedError):
             continue
@@ -151,7 +151,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
             target=str(clips[0].resolve(strict=True))
             subprocess.run(["xdotool","windowfocus","--sync",dialog[0]],check=True)
             subprocess.run(["xdotool","key","ctrl+l"],check=True)
-            paste_exact_fixture(wait, lambda:focused_chooser_location(nodes()), target, dialog[0])
+            paste_exact_fixture(wait, lambda:focused_chooser_location(nodes()), target, dialog[0], pyatspi.WINDOW_COORDS)
             # The GtkFileChooserDialog maps Return to its Accept response.
             # Do not also activate the button while GTK is resolving the path.
             subprocess.run(["xdotool","key","Return"],check=True)

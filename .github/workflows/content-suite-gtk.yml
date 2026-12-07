@@ -142,7 +142,8 @@ jobs:
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/commands-smoke.py \
             2>&1 | tee artifacts/content-suite/music-commands.log
       - name: Verify Video chooser and subtitle evidence driver contracts
-        run: python3 -m unittest discover -s crates/jwm_video/tests -p 'test_*.py' -v
+        if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
+        run: /usr/bin/python3 -m unittest discover -s crates/jwm_video/tests -p 'test_*.py' -v
       - name: Exercise Video GTK controls
         if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
         run: |
