@@ -450,10 +450,14 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
                                  0o600, dir_fd=fd))
         finally:
             os.close(fd)
-    order = [(pair, entries) for pair in range(1, pairs + 1)
-             for entries in (sizes if pair % 2 else sizes[::-1])]
-    for block, (pair, entries) in enumerate(order, 1):
-        print(f"files-native-wheel-block block={block} pair={pair} entries={entries}", flush=True)
+    assert pairs == 32, "matched mode requires 32 pairs per size"
+    order = [(pair, entries, phase)
+             for pair in range(1, pairs + 1)
+             for entries in (sizes if pair % 2 else sizes[::-1])
+             for phase in (("off", "on") if (pair + sizes.index(entries)) % 2
+                           else ("on", "off"))]
+    for block, (pair, entries, phase) in enumerate(order, 1):
+        print(f"files-native-wheel-block block={block} pair={pair} phase={phase} entries={entries}", flush=True)
         directory = root / str(entries)
         run_env = dict(native, JWM_FILE_FRESH_WINDOW_ROOT=str(directory),
                        JWM_FILE_FRESH_WINDOW_ENTRIES=str(entries),
@@ -462,6 +466,9 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
                        JWM_FILE_WHEEL_PARENT_WINDOW=outer,
                        JWM_FILE_WHEEL_JWM_PID=str(jwm_pid),
                        JWM_FILE_WHEEL_JWM_TOOL=str(args.jwm_tool))
+        run_env.pop("JWM_FILE_WHEEL_FRAME_PROBE", None)
+        if phase == "on":
+            run_env["JWM_FILE_WHEEL_FRAME_PROBE"] = "1"
         log.flush()
         start = Path(log.name).stat().st_size
         test = spawn([args.wheel_test, "--exact", "bench_ui::fresh_window_child",
@@ -481,6 +488,8 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
         for index, line in enumerate(steps, 1):
             assert line.startswith(f"files-native-wheel step={index} entries={entries} ")
             assert float(line.rsplit("adjustment_delta=", 1)[1]) == 93.0, line
+        phases = [line for line in lines if line.startswith("files-native-wheel-gtk-phase ")]
+        assert len(phases) == (12 if phase == "on" else 0), (block, phases)
         for line in lines:
             if line.startswith(("files-native-wheel", "JWM_FILES_")):
                 print(line, flush=True)

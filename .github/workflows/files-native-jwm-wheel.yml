@@ -1,4 +1,4 @@
-name: Files native JWM wheel paired directory comparison
+name: Files GTK wheel observation overhead - paired control
 
 on:
   workflow_dispatch:
@@ -75,9 +75,11 @@ jobs:
           out="$RUNNER_TEMP/files-native-jwm-wheel"
           python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
             --wheel-test "$(cat "$out/executable.txt")" --evidence "$out" | tee "$out/receipts.txt"
-          test "$(grep -c '^files-native-wheel step=' "$out/receipts.txt")" -eq 768
-          test "$(grep -c '^files-native-wheel-ingress backend=jwm-wayland-winit focus=exact hover=list$' "$out/receipts.txt")" -eq 64
-          grep -Fxq 'files-native-wheel-complete pairs=32 blocks=64 steps=768' "$out/receipts.txt"
+          test "$(grep -c '^files-native-wheel step=' "$out/receipts.txt")" -eq 1536
+          test "$(grep -c '^files-native-wheel-ingress backend=jwm-wayland-winit focus=exact hover=list$' "$out/receipts.txt")" -eq 128
+          grep -Fxq 'files-native-wheel-complete pairs=32 blocks=128 steps=1536' "$out/receipts.txt"
+          test "$(grep -c '^files-native-wheel-gtk-phase ' "$out/receipts.txt")" -eq 768
+          python3 scripts/verify-files-wheel-gtk-observation-control.py "$out/receipts.txt" "$out/jwm-session.log" | tee "$out/gtk-phase.json.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
