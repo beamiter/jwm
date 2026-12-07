@@ -29,10 +29,10 @@ def entry_click_point(bounds, size):
     """GTK window-relative coordinates must be inside the exact mapped dialog."""
     x, y, width, height = bounds
     window_width, window_height = size
-    if not (x >= 0 and y >= 0 and width > 0 and height > 0
-            and x + width <= window_width and y + height <= window_height):
-        raise AssertionError(f"Editable bounds {bounds} outside dialog {size}")
-    return x + width // 2, y + height // 2
+    cx, cy = x + width // 2, y + height // 2
+    if not (width > 0 and height > 0 and 0 <= cx < window_width and 0 <= cy < window_height):
+        raise AssertionError(f"Editable center ({cx}, {cy}) from {bounds} outside dialog {size}")
+    return cx, cy
 
 
 def click_entry(entry, dialog, window_coords):
@@ -49,17 +49,22 @@ def click_entry(entry, dialog, window_coords):
         ["xdotool", "mousemove", "--window", dialog, str(x), str(y), "click", "1"],
         check=True, timeout=5,
     )
+    return x, y
 
 
 def paste_exact_fixture(wait, location, target, dialog, window_coords):
     """Require clipboard ownership and exact focused-entry text; never submit."""
     payload = target.encode("utf-8")
     stage = "focus"
-    last_length = None
+    last_length = click_point = original = None
+
+    def same_entry():
+        current = location()
+        return current if current is not None and current == original else None
 
     def exact_text():
         nonlocal last_length
-        entry = location()
+        entry = same_entry()
         if entry is not None:
             actual = entry.queryText().getText(0, -1)
             last_length = len(actual)
@@ -67,9 +72,11 @@ def paste_exact_fixture(wait, location, target, dialog, window_coords):
         return False
 
     try:
-        entry = wait(location)
+        original = wait(location)
         stage = "click-entry"
-        click_entry(entry, dialog, window_coords)
+        click_point = click_entry(original, dialog, window_coords)
+        stage = "confirm-focus"
+        wait(same_entry)
         stage = "clipboard"
         with clipboard(payload) as owner:
             def selection_ready():
@@ -83,7 +90,7 @@ def paste_exact_fixture(wait, location, target, dialog, window_coords):
             wait(selection_ready)
             stage = "paste"
             # Send one native paste, on the current editable below this dialog.
-            wait(location)
+            wait(same_entry)
             subprocess.run(
                 ["xdotool", "key", "--clearmodifiers", "ctrl+a", "ctrl+v"],
                 check=True, timeout=5,
@@ -99,5 +106,5 @@ def paste_exact_fixture(wait, location, target, dialog, window_coords):
             raw_focus = "unavailable"
         raise AssertionError(
             f"Chooser path not confirmed: stage={stage}, dialog={dialog}, "
-            f"raw_focus={raw_focus!r}, observed_chars={last_length}, expected_chars={len(target)}"
+            f"raw_focus={raw_focus!r}, click_point={click_point}, observed_chars={last_length}, expected_chars={len(target)}"
         ) from error

@@ -94,6 +94,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
                     state=node.getState()
                     if (state.contains(pyatspi.STATE_FOCUSED)
                         and state.contains(pyatspi.STATE_EDITABLE)
+                        and state.contains(pyatspi.STATE_SHOWING)
                         and shows_under(node,"Load subtitles")):
                         return node
                 except (GLib.Error,NotImplementedError):

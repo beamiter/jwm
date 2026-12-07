@@ -8,7 +8,7 @@ import chooser_entry
 
 
 class ChooserPasteTest(unittest.TestCase):
-    def exercise(self, actual, clipboard_matches=True):
+    def exercise(self, actual, clipboard_matches=True, retain_focus=True):
         target = "/fixture/中文 clip.srt"
         events = []
         editable = SimpleNamespace(getText=lambda *_: actual if "paste" in events else "")
@@ -52,12 +52,16 @@ class ChooserPasteTest(unittest.TestCase):
         with patch.object(chooser_entry, "clipboard", clipboard), patch.object(
             chooser_entry.subprocess, "run", run
         ), patch.object(chooser_entry.subprocess, "check_output", return_value="WIDTH=400\nHEIGHT=200\n"):
-            if clipboard_matches and actual == target:
-                chooser_entry.paste_exact_fixture(wait, lambda: entry, target, "123", 1)
+            def location():
+                return entry if retain_focus or "click" not in events else SimpleNamespace()
+
+            if clipboard_matches and actual == target and retain_focus:
+                chooser_entry.paste_exact_fixture(wait, location, target, "123", 1)
             else:
-                stage = "paste" if clipboard_matches else "clipboard"
+                stage = ("confirm-focus" if not retain_focus else
+                         "paste" if clipboard_matches else "clipboard")
                 with self.assertRaisesRegex(AssertionError, f"stage={stage}, dialog=123"):
-                    chooser_entry.paste_exact_fixture(wait, lambda: entry, target, "123", 1)
+                    chooser_entry.paste_exact_fixture(wait, location, target, "123", 1)
         return events
 
     def test_paste_after_readback_keeps_owner_until_exact_value(self):
@@ -66,10 +70,16 @@ class ChooserPasteTest(unittest.TestCase):
     def test_wrong_value_is_rejected_after_one_paste(self):
         self.assertEqual(self.exercise("/fixture/wrong.srt"), ["click", "owned", "readback", "paste", "released"])
 
+    def test_observed_clipped_gtk_entry_has_safe_center(self):
+        self.assertEqual(chooser_entry.entry_click_point((162, 13, 662, 34), (815, 326)), (493, 30))
+
     def test_offscreen_missing_or_empty_geometry_is_not_clicked(self):
-        for rect in [(-2, 15, 32, 16), (120, 80, 0, 10), (380, 10, 30, 20), (1, 195, 10, 20)]:
+        for rect in [(-20, 15, 32, 16), (120, 80, 0, 10), (390, 10, 30, 20), (1, 195, 10, 20)]:
             with self.subTest(rect=rect), self.assertRaises(AssertionError):
                 chooser_entry.entry_click_point(rect, (400, 200))
+
+    def test_paste_is_refused_if_click_changes_editable(self):
+        self.assertEqual(self.exercise("", retain_focus=False), ["click"])
 
     def test_stale_clipboard_never_pastes(self):
         self.assertEqual(self.exercise("", clipboard_matches=False), ["click", "owned", "readback", "released"])
