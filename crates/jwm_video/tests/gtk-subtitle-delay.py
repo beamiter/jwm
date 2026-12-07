@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 
-from subtitle_pixel_region import fixture_filter, subtitle_pixels
+from subtitle_pixel_region import fixture_filter, screenshot_clock, subtitle_pixels
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     def seek(seconds):
         track=value("Metadata").lookup_value("mpris:trackid",None).unpack();call(interface,"SetPosition",GLib.Variant("(ox)",(track,int(seconds*1_000_000))))
         wait(lambda:abs(value("Position").unpack()/1e6-seconds)<.06 and value("PlaybackStatus").unpack()=="Paused");time.sleep(.12)
-    def capture(name):
+    def capture(name, expected_frame="in-cue"):
         main=wait(lambda:windows("^JWM Video$"))[0]
         file=root/(name+".png")
         subprocess.run(["import","-window",main,str(file)],check=True,timeout=5)
@@ -94,9 +94,11 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         except ValueError as error:
             raise AssertionError(f"{name}: could not identify actual video pixels: {error}") from error
         pos=value("Position").unpack()
+        frame=screenshot_clock(image,box)
         print(f"NATIVE_SUBTITLE_PNG {name} xid={main} video={box} "
               f"{image.get_width()}x{image.get_height()} white_video={count} "
-              f"position_us={pos}",flush=True)
+              f"position_us={pos} frame_band={frame}",flush=True)
+        assert frame == expected_frame, (name, "screenshot did not present requested frame band", frame, expected_frame)
         return count
     try:
         wait(lambda:value("PlaybackStatus").unpack()=="Playing");call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
@@ -135,8 +137,8 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
             return False
         wait(reset_result);subprocess.run(["xdotool","key","Return"],check=True)
         wait(lambda:delay.queryValue().currentValue==0);reset=capture("reset");assert abs(reset-baseline)<=10,(reset,baseline)
-        seek(1.4);before_earlier=capture("before-earlier")
-        delay.queryValue().currentValue=-.8;time.sleep(.15);earlier=capture("earlier");assert earlier-before_earlier>=20,(earlier,before_earlier)
+        seek(1.4);before_earlier=capture("before-earlier", "early")
+        delay.queryValue().currentValue=-.8;time.sleep(.15);earlier=capture("earlier", "early");assert earlier-before_earlier>=20,(earlier,before_earlier)
         call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(interface,"Rate",GLib.Variant("d",2.))))
         wait(lambda:value("Rate").unpack()==2. and value("PlaybackStatus").unpack()=="Paused");assert abs(delay.queryValue().currentValue+.8)<.001
         call("org.mpris.MediaPlayer2","Quit");code=process.wait(timeout=5);log.flush();log.seek(0);assert code==0,f"Video exit {code}\n"+log.read()
