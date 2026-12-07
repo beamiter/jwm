@@ -462,6 +462,9 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
                        JWM_FILE_WHEEL_PARENT_WINDOW=outer,
                        JWM_FILE_WHEEL_JWM_PID=str(jwm_pid),
                        JWM_FILE_WHEEL_JWM_TOOL=str(args.jwm_tool))
+        gtk_phase = os.environ.get("JWM_FILES_GTK_PHASE") == "1"
+        if gtk_phase:
+            run_env["JWM_FILE_WHEEL_FRAME_PROBE"] = "1"
         log.flush()
         start = Path(log.name).stat().st_size
         test = spawn([args.wheel_test, "--exact", "bench_ui::fresh_window_child",
@@ -481,6 +484,9 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
         for index, line in enumerate(steps, 1):
             assert line.startswith(f"files-native-wheel step={index} entries={entries} ")
             assert float(line.rsplit("adjustment_delta=", 1)[1]) == 93.0, line
+        if gtk_phase:
+            phases = [line for line in lines if line.startswith("files-native-wheel-gtk-phase ")]
+            assert len(phases) == 12, (block, phases)
         for line in lines:
             if line.startswith(("files-native-wheel", "JWM_FILES_")):
                 print(line, flush=True)

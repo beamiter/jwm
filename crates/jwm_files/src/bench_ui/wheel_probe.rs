@@ -141,15 +141,49 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
     let old_adjustment = Rc::new(Cell::new(0.0_f64));
     let painted = Rc::new(Cell::new(None::<(Instant, f64)>));
     let clock = list.frame_clock().unwrap();
+    // Test-only observation. None of these handlers request a GDK frame.
+    let phase_probe = nested && std::env::var_os("JWM_FILE_WHEEL_FRAME_PROBE").is_some();
+    let input_phase = Rc::new(Cell::new(None::<(i64, i64)>));
+    let adjustment_phase = Rc::new(Cell::new(None::<i64>));
+    let before_paint = Rc::new(Cell::new((0_i64, 0_i64)));
+    let paint = Rc::new(Cell::new((0_i64, 0_i64)));
+    let recorded = Rc::new(Cell::new(None::<(i64, i64, i64, i64, i64)>));
+    let phase_handlers = phase_probe.then(|| {
+        let before = before_paint.clone();
+        let at_paint = paint.clone();
+        let input = input_phase.clone();
+        let changed = adjustment_phase.clone();
+        let origin = old_adjustment.clone();
+        (
+            clock.connect_before_paint(move |clock| {
+                before.set((clock.frame_counter(), glib::monotonic_time()));
+            }),
+            clock.connect_paint(move |clock| {
+                at_paint.set((clock.frame_counter(), glib::monotonic_time()));
+            }),
+            adjustment.connect_value_changed(move |adjustment| {
+                if input.get().is_some()
+                    && adjustment.value() > origin.get()
+                    && changed.get().is_none()
+                {
+                    changed.set(Some(glib::monotonic_time()));
+                }
+            }),
+        )
+    });
     let mouse = gtk::EventControllerScroll::new(
         gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
     );
     mouse.set_propagation_phase(gtk::PropagationPhase::Capture);
     mouse.connect_scroll({
         let (event, press_count) = (event.clone(), press_count.clone());
+        let (clock, phase) = (clock.clone(), input_phase.clone());
         move |_, _, dy| {
             press_count.set(press_count.get() + 1);
             event.set(Some((Instant::now(), dy)));
+            if phase_probe && phase.get().is_none() {
+                phase.set(Some((clock.frame_counter(), glib::monotonic_time())));
+            }
             glib::Propagation::Proceed
         }
     });
@@ -161,10 +195,25 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
             painted.clone(),
             adjustment.clone(),
         );
-        move |_| {
+        let before = before_paint.clone();
+        let paint = paint.clone();
+        let recorded = recorded.clone();
+        move |clock| {
             let updated = adjustment.value();
             if event.get().is_some() && updated > old_adjustment.get() && painted.get().is_none() {
                 painted.set(Some((Instant::now(), updated)));
+                if phase_probe {
+                    let frame = clock.frame_counter();
+                    let (before_frame, before_us) = before.get();
+                    let (paint_frame, paint_us) = paint.get();
+                    recorded.set(Some((
+                        frame,
+                        if before_frame == frame { before_us } else { 0 },
+                        if paint_frame == frame { paint_us } else { 0 },
+                        glib::monotonic_time(),
+                        clock.frame_time(),
+                    )));
+                }
             }
         }
     });
@@ -192,6 +241,11 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         event.set(None);
         press_count.set(0);
         painted.set(None);
+        if phase_probe {
+            input_phase.set(None);
+            adjustment_phase.set(None);
+            recorded.set(None);
+        }
         let requested = Instant::now();
         // Do not block GTK while xdotool emits the wheel event. Its default
         // click delay blocked the original fixture and inflated request time.
@@ -207,6 +261,19 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         let (receipt, moved) = painted.get().unwrap();
         assert_eq!(press_count.get(), 1);
         assert!(dy > 0.0 && requested <= received && received <= receipt);
+        if phase_probe {
+            let (input_frame, input_us) = input_phase.get().expect("GTK input phase");
+            let (frame, before_us, paint_us, after_us, frame_time) =
+                recorded.get().expect("GTK paint trace");
+            let adjusted_us = adjustment_phase.get().unwrap_or(0);
+            assert!(frame >= input_frame && input_us <= after_us);
+            let presentation_us = clock
+                .timings(frame)
+                .map_or(0, |timing| timing.presentation_time());
+            println!(
+                "files-native-wheel-gtk-phase step={step} entries={entries} input_frame={input_frame} paint_frame={frame} input_us={input_us} adjusted_us={adjusted_us} before_us={before_us} paint_us={paint_us} after_us={after_us} frame_time_us={frame_time} presentation_us={presentation_us}"
+            );
+        }
         println!(
             "files-native-wheel step={step} entries={entries} request_to_paint_ms={:.3} event_to_paint_ms={:.3} request_to_event_ms={:.3} helper_spawn_ms={:.3} adjustment_delta={:.3}",
             display_ms(receipt - requested),
@@ -217,6 +284,11 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         );
     }
     clock.disconnect(connection);
+    if let Some((before, paint, changed)) = phase_handlers {
+        clock.disconnect(before);
+        clock.disconnect(paint);
+        adjustment.disconnect(changed);
+    }
     window.remove_controller(&mouse);
     if nested {
         list.remove_controller(&hover);
