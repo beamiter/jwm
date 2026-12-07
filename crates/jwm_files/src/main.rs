@@ -181,6 +181,22 @@ use wake::{SignalOnDrop, Wake};
 const APP_ID: &str = "org.jwm.Files";
 const WINDOW_LIMIT: usize = 8;
 
+#[cfg(test)]
+fn pilot_two_window_ui_phase(entries: &[FileEntry], step: &str) {
+    if std::env::var_os("JWM_FILE_LIST_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    if let Some(role @ ("00-left-key-large" | "00-right-key-large")) =
+        entries.first().and_then(|entry| entry.name.to_str())
+    {
+        eprintln!(
+            "files-two-window-phase-ui role={} step={step} at_ms={:.3}",
+            &role[3..],
+            jwm_file_core::diagnostic_listing_epoch().elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 fn browser_title(path: &std::ffi::OsStr) -> String {
     format!("JWM Files · {}", jwm_file_core::display_native_name(path))
 }
@@ -3428,6 +3444,8 @@ fn open_window_for_tabs(
             let output_feedback = requested.location_feedback();
             match reply.result {
                 Ok(snapshot) => {
+                    #[cfg(test)]
+                    pilot_two_window_ui_phase(&snapshot.entries, "reply-ingested");
                     let wrong_transfer_directory =
                         transfer_pending.borrow().as_ref().is_some_and(|transfer| {
                             !transfer.matches_directory(snapshot.local_parent.as_deref())
@@ -3940,8 +3958,12 @@ fn open_window_for_tabs(
             reveal_widget.position.set(position);
             reveal_widget.item.set(None);
             reveal_widget.grid_item.set(None);
+            #[cfg(test)]
+            pilot_two_window_ui_phase(&entries, "before-gtk-model");
             model.replace(entries);
             listing_preview.restore();
+            #[cfg(test)]
+            pilot_two_window_ui_phase(&state.borrow().entries, "after-gtk-model");
             finder.snapshot_changed();
             if retain_primary
                 && let Some(views) = weak_primary.upgrade()
@@ -4100,6 +4122,8 @@ fn open_window_for_tabs(
             browser.wake.signal();
             let scope = (prefix.id, browser.tabs.active_id());
             drop(browser);
+            #[cfg(test)]
+            pilot_two_window_ui_phase(&prefix.entries, "prefix-ingested");
             listing_preview.show(prefix.entries, Some(scope));
             return glib::ControlFlow::Continue;
         }
