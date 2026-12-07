@@ -21,7 +21,7 @@ fn trace_frame_clock(clock: &gtk::gdk::FrameClock) -> Marks {
         ($method:ident, $hook:expr) => {{
             let marks = marks.clone();
             let hook: Hook = $hook;
-            clock.$method(move |clock| hook(clock,&marks));
+            clock.$method(move |clock| hook(clock, &marks));
         }};
     }
     connect!(connect_before_paint, before);
@@ -157,6 +157,26 @@ fn concurrent_native_keyboard() {
 
         let left_frame = Receipt::observe(&left, &targets[0]);
         let right_frame = Receipt::observe(&right, &targets[1]);
+        let idle_probe_enabled = matches!(mode, "provisional-solo" | "provisional-overlap")
+            && std::env::var("JWM_FILES_FRAME_IDLE_PROBE").as_deref() == Ok("1");
+        let idle_posted = Rc::new(Cell::<Option<Instant>>::new(None));
+        let idle_ran = Rc::new(Cell::<Option<Instant>>::new(None));
+        let idle_handler = idle_probe_enabled.then(|| {
+            let (posted, ran) = (idle_posted.clone(), idle_ran.clone());
+            left.list
+                .connect_notify_local(Some("model"), move |list, _| {
+                    if posted.get().is_some() {
+                        return;
+                    }
+                    let Some(model) = list.model() else { return };
+                    if model.n_items() != 64 || !model.is::<gtk::NoSelection>() {
+                        return;
+                    }
+                    posted.set(Some(Instant::now()));
+                    let ran = ran.clone();
+                    glib::idle_add_local_once(move || ran.set(Some(Instant::now())));
+                })
+        });
         println!("files-two-window-phase-start sample={sample} mode={mode}");
         let start = left.navigate(&targets[0].path);
         let overlap = mode != "provisional-solo";
@@ -213,20 +233,49 @@ fn concurrent_native_keyboard() {
         if overlap {
             right_frame.wait();
         }
-        let marks_in_request: Vec<_> = frames.borrow().iter()
-            .filter_map(|(frame, v)| v[0].filter(|t| *t >= start).map(|t| (*frame, display_ms(t.duration_since(epoch)))))
+        let marks_in_request: Vec<_> = frames
+            .borrow()
+            .iter()
+            .filter_map(|(frame, v)| {
+                v[0].filter(|t| *t >= start)
+                    .map(|t| (*frame, display_ms(t.duration_since(epoch))))
+            })
             .collect();
-        println!("files-two-window-frame-series sample={sample} mode={mode} before={marks_in_request:?}");
+        println!(
+            "files-two-window-frame-series sample={sample} mode={mode} before={marks_in_request:?}"
+        );
         for (name, frame, painted) in [
-            ("first", left_frame.first_frame.get(), left_frame.first.get().map(|x| x.0)),
+            (
+                "first",
+                left_frame.first_frame.get(),
+                left_frame.first.get().map(|x| x.0),
+            ),
             ("final", left_frame.end_frame.get(), left_frame.end.get()),
         ] {
             if let (Some(number), Some(painted)) = (frame, painted) {
                 let times = frames.borrow().get(&number).copied().unwrap_or_default();
                 let ts = times.map(|v| v.map(|t| display_ms(t.duration_since(epoch))));
-                println!("files-two-window-frame sample={sample} mode={mode} kind={name} frame={number} before_ms={:?} update_ms={:?} layout_ms={:?} paint_ms={:?} receipt_ms={:.3}",
-                    ts[0], ts[1], ts[2], ts[3], display_ms(painted.duration_since(epoch)));
+                println!(
+                    "files-two-window-frame sample={sample} mode={mode} kind={name} frame={number} before_ms={:?} update_ms={:?} layout_ms={:?} paint_ms={:?} receipt_ms={:.3}",
+                    ts[0],
+                    ts[1],
+                    ts[2],
+                    ts[3],
+                    display_ms(painted.duration_since(epoch))
+                );
             }
+        }
+        if let Some(handler) = idle_handler {
+            left.list.disconnect(handler);
+            let posted = idle_posted.get().expect("provisional model notification");
+            assert!(posted <= first);
+            let ran_ms = idle_ran
+                .get()
+                .map(|at| display_ms(at.duration_since(epoch)));
+            println!(
+                "files-two-window-idle-probe sample={sample} mode={mode} posted_ms={:.6} ran_ms={ran_ms:?}",
+                display_ms(posted.duration_since(epoch)),
+            );
         }
         left_frame.clock.disconnect(left_frame.handler);
         right_frame.clock.disconnect(right_frame.handler);
@@ -295,10 +344,16 @@ fn concurrent_native_keyboard() {
             2,
             "Home must not open another window or preview"
         );
-        println!("files-two-window-phase-client sample={sample} mode={mode} dispatch_ms={:.3} provisional_paint_ms={:.3} committed_ms={:?} selection_ms={:?}",
-            display_ms(start.duration_since(epoch)), display_ms(first.duration_since(epoch)),
-            left_frame.end.get().map(|t| display_ms(t.duration_since(epoch))),
-            selected.map(|t| display_ms(t.duration_since(epoch))));
+        println!(
+            "files-two-window-phase-client sample={sample} mode={mode} dispatch_ms={:.3} provisional_paint_ms={:.3} committed_ms={:?} selection_ms={:?}",
+            display_ms(start.duration_since(epoch)),
+            display_ms(first.duration_since(epoch)),
+            left_frame
+                .end
+                .get()
+                .map(|t| display_ms(t.duration_since(epoch))),
+            selected.map(|t| display_ms(t.duration_since(epoch)))
+        );
         let ms = |time: Option<Instant>, origin| time.map(|t| display_ms(t.duration_since(origin)));
         println!(
             "files-two-window-key sample={sample} mode={mode} first_ms={:.3} key_provisional={:?} key_rows={:?} key_focused={:?} key_from_first_ms={:?} selected_from_key_ms={:?} final_from_request_ms={:?} right_final_from_request_ms={:?} replacement_paint_ms={:?} correct_selection={expected_selection}",

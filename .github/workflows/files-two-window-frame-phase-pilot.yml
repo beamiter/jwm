@@ -1,4 +1,4 @@
-name: Files two-window GTK frame phase pilot
+name: Files two-window GTK frame phase and main-context probe
 
 on:
   push:
@@ -32,7 +32,7 @@ jobs:
           mkdir -m 700 "$profile"/{home,config,data,cache,state,runtime,tmp}
           printf 'source=%s logical_cpus=%s kernel=%s\n' "$(git rev-parse HEAD)" "$(nproc)" "$(uname -r)"
           stat -f --format='fixture_filesystem=%T' "$profile/tmp"
-          export JWM_FILES_TWO_WINDOW_KEY_PAIRS=32 JWM_FILE_LIST_TRACE=1
+          export JWM_FILES_TWO_WINDOW_KEY_PAIRS=8 JWM_FILE_LIST_TRACE=1
           export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GSETTINGS_BACKEND=memory
           export XDG_RUNTIME_DIR="$profile/runtime" XDG_CONFIG_HOME="$profile/config"
           export XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state"
@@ -40,17 +40,30 @@ jobs:
           # Compile before replacing HOME so the installed rustup/toolchain stays discoverable.
           cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json-render-diagnostics >"$profile/build.json"
           bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$profile/build.json")
-          export HOME="$profile/home"
-          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x900x24 -nolisten tcp -noreset' \
-            sh -c 'export JWM_FILES_TWO_WINDOW_KEY_PRIVATE_DISPLAY="$DISPLAY"; exec "$@"' -- \
-            "$bin" --exact bench_ui::two_window::keyboard::concurrent_native_keyboard --ignored --nocapture \
-            2>&1 | tee "$RUNNER_TEMP/files-two-window-key.log"
-          grep -Fq 'files-two-window-phase-result pairs=32' "$RUNNER_TEMP/files-two-window-key.log"
-          test "$(grep -c '^files-two-window-frame-series ' "$RUNNER_TEMP/files-two-window-key.log")" -eq 64
+          echo "binary_sha256=$(sha256sum "$bin" | cut -d' ' -f1)"
+          # Same binary and runner. Restart GTK and Xvfb each block. ABBA balances time drift.
+          for entry in 0:0 1:1 2:1 3:0; do
+            block=${entry%%:*}
+            probe=${entry##*:}
+            base="$profile/block-$block"
+            mkdir -m 700 "$base" "$base"/{home,config,data,cache,state,runtime,tmp}
+            log="$RUNNER_TEMP/files-two-window-idle-${block}.log"
+            printf 'files-two-window-idle-block block=%s probe=%s\n' "$block" "$probe" | tee "$log"
+            HOME="$base/home" XDG_RUNTIME_DIR="$base/runtime" XDG_CONFIG_HOME="$base/config" \
+              XDG_DATA_HOME="$base/data" XDG_CACHE_HOME="$base/cache" XDG_STATE_HOME="$base/state" \
+              TMPDIR="$base/tmp" JWM_FILES_FRAME_IDLE_PROBE="$probe" \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1920x900x24 -nolisten tcp -noreset' \
+              sh -c 'export JWM_FILES_TWO_WINDOW_KEY_PRIVATE_DISPLAY="$DISPLAY"; exec "$@"' -- \
+              "$bin" --exact bench_ui::two_window::keyboard::concurrent_native_keyboard --ignored --nocapture \
+              2>&1 | tee -a "$log"
+            grep -Fq 'files-two-window-phase-result pairs=8' "$log"
+            test "$(grep -c '^files-two-window-frame-series ' "$log")" -eq 16
+            test "$(grep -c '^files-two-window-idle-probe ' "$log" || true)" -eq "$((16 * probe))"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: files-two-window-frame-phase-x11
-          path: ${{ runner.temp }}/files-two-window-key.log
+          name: files-two-window-idle-probe-x11
+          path: ${{ runner.temp }}/files-two-window-idle-*.log
           if-no-files-found: ignore
           retention-days: 14
