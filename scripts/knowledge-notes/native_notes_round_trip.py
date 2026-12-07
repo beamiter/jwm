@@ -375,7 +375,13 @@ def main():
             option = until(command, lambda: named(
                 traverse(notes_app), command, Atspi,
                 {roles.PUSH_BUTTON, roles.LIST_ITEM}, require_action=True), transient)
-            activate(option)
+            # Notes draws this menu itself. Its accessible row exposes the
+            # rendered bounds, but DoAction did not dispatch in the X11 runner.
+            # Use the actual pointer path, as with the canvas editor.
+            if xdotool("getwindowfocus") != wid or pid_for_window(wid) != notes_pid:
+                raise RuntimeError("owned Notes window lost focus before selecting Video capture")
+            click(option, Atspi, wid)
+            print("Clicked the exact Video capture command in the owned Notes window", flush=True)
             until("visible scoped source picker", lambda: any(
                 node.get_name() == "选择已收录的 Video 文件" and
                 node.get_state_set().contains(Atspi.StateType.SHOWING) for node in traverse(notes_app)), transient)
