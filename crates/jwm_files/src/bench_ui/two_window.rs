@@ -1,5 +1,7 @@
 use super::*;
 
+mod keyboard;
+
 struct Pane {
     window: gtk::Window,
     address: gtk::Entry,
@@ -171,7 +173,7 @@ fn xdotool(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn place(window: &gtk::Window, x: u32) {
+fn place(window: &gtk::Window, x: u32) -> String {
     let title = window.title().unwrap();
     let ids = xdotool(&[
         "search",
@@ -215,6 +217,7 @@ fn place(window: &gtk::Window, x: u32) {
         );
     }
     println!("files-two-window-placement id={id} x={x} y=15 width=900 height=760");
+    id.to_owned()
 }
 
 #[test]
@@ -251,7 +254,7 @@ fn concurrent_native_listing() {
     ];
     for i in 0..2 {
         confirm_native_listing(&panes[i].window, &anchors[i].path, &anchors[i].marker);
-        place(&panes[i].window, [15, 975][i]);
+        let _ = place(&panes[i].window, [15, 975][i]);
         panes[i].window.queue_draw();
         confirm_native_listing(&panes[i].window, &anchors[i].path, &anchors[i].marker);
     }
