@@ -454,13 +454,52 @@ def main():
                 return sorted(candidates, key=lambda node: node.get_component_iface()
                               .get_extents(Atspi.CoordType.WINDOW).x)
 
-            # The fixture has exactly two embedded audio and subtitle tracks.
-            # Last option is the second track; the reopened engine selection is
-            # checked independently below rather than inferred from these keys.
-            for index in (0, 1):
+            def shows_track(node, title):
+                return node.get_name().partition(" · ")[0] == title
+
+            def option(title):
+                # GtkComboBox presents a separate popup; its active value is
+                # not a menu choice. Restrict selection to the named visible
+                # item, not the current value or a guessed final key position.
+                matches = []
+                for node in traverse(draft_player):
+                    if node.get_role() not in {roles.MENU_ITEM, roles.CHECK_MENU_ITEM,
+                                               roles.RADIO_MENU_ITEM, roles.PUSH_BUTTON}:
+                        continue
+                    state = node.get_state_set()
+                    if not (state.contains(Atspi.StateType.SHOWING)
+                            and state.contains(Atspi.StateType.SENSITIVE)):
+                        continue
+                    if action_index(node) is None:
+                        continue
+                    if shows_track(node, title) or any(
+                        child.get_role() == roles.LABEL and shows_track(child, title)
+                        and child.get_state_set().contains(Atspi.StateType.SHOWING)
+                        for child in traverse(node)
+                    ):
+                        matches.append(node)
+                if len(matches) > 1:
+                    raise RuntimeError(f"ambiguous visible track choice: {title}")
+                return matches[0] if matches else None
+
+            for index, title in enumerate(("Tone 880", "Saved evidence")):
                 xdotool("windowfocus", "--sync", capture_window)
                 click(until("audio and subtitle controls", combos, transient)[index], Atspi, capture_window)
-                xdotool("key", "--clearmodifiers", "End", "Return")
+                activate(until(f"visible GTK track choice: {title}", lambda: option(title), transient))
+
+            # Track selection is verified again from the engine after a fresh
+            # reopen. This intermediate observation identifies input failures
+            # before a send can accidentally exercise a default track.
+            def controls_show_selected():
+                current = combos()
+                return current and all(
+                    any(shows_track(node, title)
+                        and node.get_state_set().contains(Atspi.StateType.SHOWING)
+                        for node in traverse(combo))
+                    for combo, title in zip(current, ("Tone 880", "Saved evidence"), strict=True)
+                )
+
+            until("both non-default track names on the GTK controls", controls_show_selected, transient)
 
             expected_reopen.update(start_ns=1_400_000_000, end_ns=2_600_000_000)
             for key, label, display in (
