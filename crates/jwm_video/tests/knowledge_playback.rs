@@ -317,9 +317,9 @@ fn knowledge_video_restores_nondefault_embedded_tracks_and_exact_ab_range() {
         check_events(&engine);
         if engine.decoded_frames() <= before_seek_frames
             || !engine.is_paused()
-            || !engine
+            || engine
                 .last_sink_frame()
-                .is_some_and(|frame| frame.stream_time_ns.abs_diff(1_200_000_000) < 40_000_000)
+                .is_none_or(|frame| frame.stream_time_ns.abs_diff(1_200_000_000) >= 40_000_000)
         {
             return false;
         }
@@ -361,7 +361,7 @@ fn knowledge_video_restores_nondefault_embedded_tracks_and_exact_ab_range() {
     );
     assert_eq!(
         store.media_excerpts(space, open.document_id()).unwrap(),
-        [excerpt.clone()]
+        std::slice::from_ref(&excerpt)
     );
     let ReopenedMediaExcerpt::Exact { source, anchor } =
         media_workspace::reopen_excerpt(&store, space, &excerpt, &cancel).unwrap()
