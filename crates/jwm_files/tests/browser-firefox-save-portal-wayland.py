@@ -206,6 +206,14 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     match = re.search(r"sender=(:[\d.]+).*interface=org\.freedesktop\.portal\.FileChooser; member=SaveFile",tail)
                     return match
                 sender = desk.wait(request, "Firefox must request public SaveFile")[1]
+                # This Firefox build normalizes percent in the server-proposed
+                # name before the portal sees it. Verify that boundary separately.
+                suggested = filename.replace("%", "_")
+                def requested_name():
+                    tail = trace.read_bytes()[offset:].decode(errors="replace")
+                    return re.search(r'string "current_name"\s+variant\s+string "([^"]+)"', tail)
+                proposal = desk.wait(requested_name, "Firefox SaveFile current_name")[1]
+                assert proposal == suggested, (proposal, suggested)
                 caller = pid(sender)
                 assert caller and os.getpgid(caller)==proc.pid
                 gtk_pid = desk.wait(lambda:pid(desk.GTK),"GTK backend activated")
@@ -226,16 +234,20 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                                       if n.name==view["name"] and n.getRole() in roles)
                     return desk.one(n for n in desk.accessible(window) if n.name==name and n.getRole()==role
                                     and n.getState().contains(pyatspi.STATE_SHOWING))
-                def name_field():
+                def name_field(expected):
                     app = atspi_app()
                     return desk.one(n for n in desk.accessible(app) if n.getRole() in (
                         pyatspi.ROLE_TEXT, pyatspi.ROLE_ENTRY
                     ) and n.getState().contains(pyatspi.STATE_EDITABLE)
                       and n.getState().contains(pyatspi.STATE_SHOWING)
-                      and n.queryText().getText(0, -1) == filename)
+                      and n.queryText().getText(0, -1) == expected)
 
                 try:
-                    desk.wait(name_field, "GTK picker shows exact Unicode filename from Firefox")
+                    entry = desk.wait(lambda: name_field(suggested),
+                                      "GTK picker shows the exact name proposed by Firefox")
+                    assert entry.queryEditableText().setTextContents(filename)
+                    desk.wait(lambda: name_field(filename),
+                              "GTK SaveFile keeps the explicit Unicode and percent filename")
                     assert {p.name for p in corpus.iterdir()} == expected_names
                     capture(out / f"{field}-before.png")
                     verb = "Save" if field == "save" else "Cancel"
@@ -268,8 +280,10 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                         uri = urlsplit(uris[0])
                         assert uri.scheme == "file" and not any((uri.netloc, uri.query, uri.fragment))
                         assert Path(unquote(uri.path, errors="strict")) == target
-                        desk.wait(lambda: target.is_file() and target.read_bytes() == body, "exact file saved")
                         expected_names.add(filename)
+                        desk.wait(lambda: target.is_file() and target.read_bytes() == body
+                                  and {p.name for p in corpus.iterdir()} == expected_names,
+                                  "exact file published with no temporary target sibling")
                     else:
                         assert code == 1 and not uris, (code, uris)
                     assert pid(desk.DEST) == portal.pid
@@ -281,6 +295,7 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     assert {p.name for p in corpus.iterdir()} == expected_names
                     assert sentinel.read_bytes() == b"leave me alone\n"
                     receipt = {"case": field, "version": version, "code": code, "filename": filename,
+                               "suggested_filename": suggested,
                                "sha256": hashlib.sha256(body).hexdigest() if code == 0 else None,
                                "published": target.is_file(), "focus_restored": True,
                                "firefox_pid": proc.pid, "portal_sender_pid": caller, "gtk_pid": gtk_pid,
