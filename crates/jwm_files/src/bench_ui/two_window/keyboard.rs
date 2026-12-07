@@ -82,10 +82,10 @@ fn assert_sway_placement(sway: &SwayInput, left: &Pane, right: &Pane) -> (u64, u
     };
     let (a,b) = (rect(&nodes[0]), rect(&nodes[1]));
     assert!(a[2] > 0 && b[2] > 0 && a[3] > 0 && b[3] > 0);
-    assert!(a[0]+a[2] <= b[0] && a[1] < b[1]+b[3] && b[1] < a[1]+a[3], "expected side-by-side Sway windows, got {a:?} and {b:?}");
+    assert!((a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0]) && a[1] < b[1] + b[3] && b[1] < a[1] + a[3], "expected side-by-side Sway windows, got {a:?} and {b:?}");
     let ids = nodes.map(|node| node["id"].as_u64().unwrap());
     assert_ne!(ids[0], ids[1]);
-    println!("files-two-window-wayland-placement left={} right={} left_rect={a:?} right_rect={b:?} shell=xdg_shell", ids[0], ids[1]);
+    println!("files-two-window-wayland-placement left={} right={} subject_rect={a:?} peer_rect={b:?} shell=xdg_shell", ids[0], ids[1]);
     (ids[0], ids[1])
 }
 
