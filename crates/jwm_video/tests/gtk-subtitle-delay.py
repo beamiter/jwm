@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 
+from chooser_entry import paste_exact_fixture
 from subtitle_pixel_region import fixture_filter, screenshot_clock, subtitle_pixels
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -98,19 +99,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
                 except (GLib.Error,NotImplementedError):
                     continue
             return None
-        wait(location)
-        subprocess.run(["xdotool","key","ctrl+a"],check=True,timeout=5)
-        expected=str(file.resolve(strict=True))
-        subprocess.run(["xdotool","type","--clearmodifiers","--",expected],check=True,timeout=5)
-        def exact_location():
-            entry=location()
-            return entry is not None and entry.getText(0,-1)==expected
-        try:
-            wait(exact_location)
-        except AssertionError as error:
-            focus=subprocess.run(["xdotool","getwindowfocus"],capture_output=True,text=True,timeout=3)
-            raise AssertionError(f"Subtitle chooser did not receive exact fixture path; "
-                                 f"dialog={dialog} focus={focus.stdout.strip()!r}") from error
+        paste_exact_fixture(wait, location, str(file.resolve(strict=True)), dialog)
         print("NATIVE_SUBTITLE_CHOOSER exact_fixture_path=True",flush=True)
         # Do not send a second input while the chooser is resolving the path.
         subprocess.run(["xdotool","key","Return"],check=True,timeout=5)

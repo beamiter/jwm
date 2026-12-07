@@ -9,6 +9,8 @@ import shutil
 import tempfile
 import time
 
+from chooser_entry import paste_exact_fixture
+
 def evidence(probe):
     """A disappearing optional probe must never hide the queue assertion."""
     try:
@@ -144,24 +146,12 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
         assert queued_paths()==expected_before
         click("Enqueue videos…")
         dialog=wait(chooser_windows)
-        location_observation={}
         submitted=False
         try:
             target=str(clips[0].resolve(strict=True))
             subprocess.run(["xdotool","windowfocus","--sync",dialog[0]],check=True)
             subprocess.run(["xdotool","key","ctrl+l"],check=True)
-            wait(lambda:focused_chooser_location(nodes()))
-            subprocess.run(["xdotool","key","ctrl+a"],check=True)
-            subprocess.run(["xdotool","type","--clearmodifiers","--",target],check=True)
-
-            def exact_location():
-                control=focused_chooser_location(nodes())
-                if control is None:
-                    return False
-                location_observation['text']=control.getText(0,-1)
-                return location_observation['text']==target
-
-            wait(exact_location)
+            paste_exact_fixture(wait, lambda:focused_chooser_location(nodes()), target, dialog[0])
             # The GtkFileChooserDialog maps Return to its Accept response.
             # Do not also activate the button while GTK is resolving the path.
             subprocess.run(["xdotool","key","Return"],check=True)
@@ -176,7 +166,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
             labels=evidence(lambda:status_labels(nodes()))
             raise AssertionError(
                 f"Enqueue target={clips[0].name!r}; "
-                f"entered={location_observation.get('text','')[:512]!r}; submitted={submitted!r}; "
+                f"submitted={submitted!r}; "
                 f"chooser_visible={visible!r}; "
                 f"before={expected_before!r}; expected={expected_after!r}; "
                 f"actual={actual!r}; labels={labels!r}"
