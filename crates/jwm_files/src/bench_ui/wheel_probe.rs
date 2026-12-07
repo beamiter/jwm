@@ -4,6 +4,36 @@ use std::process::Command;
 
 const WHEEL_STEPS: usize = 12;
 
+// The private nested Winit axis is stamped in CLOCK_MONOTONIC milliseconds,
+// projected to Wayland's u32 wire field. Unwrap against capture on the same host.
+// The wire time is quantized down, so it can precede dispatch by at most 999 us.
+fn unwrap_nested_axis_us(request_us: i64, capture_us: i64, wire_ms: u32) -> Option<i64> {
+    const WRAP_US: i64 = (u32::MAX as i64 + 1) * 1000;
+    if wire_ms == 0 || request_us > capture_us || capture_us - request_us > 3_000_000 {
+        return None;
+    }
+    let age = (capture_us - i64::from(wire_ms) * 1000).rem_euclid(WRAP_US);
+    let winit_us = capture_us - age;
+    (winit_us + 999 >= request_us).then_some(winit_us)
+}
+
+#[test]
+fn nested_axis_unwrap_checks_request_and_modulo_order() {
+    let wrap = (u32::MAX as i64 + 1) * 1000;
+    assert_eq!(unwrap_nested_axis_us(1999, 2020, 1), Some(1000));
+    assert_eq!(
+        unwrap_nested_axis_us(wrap - 1200, wrap + 500, u32::MAX),
+        Some(wrap - 1000)
+    );
+    assert_eq!(
+        unwrap_nested_axis_us(wrap + 999, wrap + 1500, 1),
+        Some(wrap + 1000)
+    );
+    assert_eq!(unwrap_nested_axis_us(2000, 2020, 1), None);
+    assert_eq!(unwrap_nested_axis_us(1000, 2020, 0), None);
+    assert_eq!(unwrap_nested_axis_us(1000, 2020, 3), None);
+}
+
 fn xdotool(display: &str, args: &[&str]) -> String {
     let result = Command::new("timeout")
         .env("DISPLAY", display)
@@ -136,7 +166,7 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
 
     let adjustment = list.vadjustment().unwrap();
     assert!(adjustment.upper() > adjustment.page_size() + adjustment.lower());
-    let event = Rc::new(Cell::new(None::<(Instant, f64)>));
+    let event = Rc::new(Cell::new(None::<(Instant, f64, Option<(i64, u32)>)>));
     let press_count = Rc::new(Cell::new(0_u32));
     let old_adjustment = Rc::new(Cell::new(0.0_f64));
     let painted = Rc::new(Cell::new(None::<(Instant, f64)>));
@@ -147,9 +177,11 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
     mouse.set_propagation_phase(gtk::PropagationPhase::Capture);
     mouse.connect_scroll({
         let (event, press_count) = (event.clone(), press_count.clone());
-        move |_, _, dy| {
+        move |controller, _, dy| {
+            let received = Instant::now();
+            let stamp = nested.then(|| (glib::monotonic_time(), controller.current_event_time()));
             press_count.set(press_count.get() + 1);
-            event.set(Some((Instant::now(), dy)));
+            event.set(Some((received, dy, stamp)));
             glib::Propagation::Proceed
         }
     });
@@ -193,6 +225,7 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         press_count.set(0);
         painted.set(None);
         let requested = Instant::now();
+        let request_mono_us = nested.then(glib::monotonic_time);
         // Do not block GTK while xdotool emits the wheel event. Its default
         // click delay blocked the original fixture and inflated request time.
         let mut injector = Command::new("timeout")
@@ -203,10 +236,20 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         let spawned = Instant::now();
         wait_for(Duration::from_secs(3), || painted.get().is_some());
         assert!(injector.wait().unwrap().success());
-        let (received, dy) = event.get().expect("native scroll event");
+        let (received, dy, stamp) = event.get().expect("native scroll event");
         let (receipt, moved) = painted.get().unwrap();
         assert_eq!(press_count.get(), 1);
         assert!(dy > 0.0 && requested <= received && received <= receipt);
+        if let Some((capture_us, wire_ms)) = stamp {
+            let request_us = request_mono_us.unwrap();
+            let winit_us = unwrap_nested_axis_us(request_us, capture_us, wire_ms)
+                .expect("native Wayland axis timestamp is inside the owned request interval");
+            println!(
+                "files-native-wheel-winit-hop step={step} entries={entries} request_to_winit_us={} winit_to_gtk_us={} request_mono_us={request_us} axis_wire_ms={wire_ms} gtk_capture_us={capture_us}",
+                winit_us - request_us,
+                capture_us - winit_us,
+            );
+        }
         println!(
             "files-native-wheel step={step} entries={entries} request_to_paint_ms={:.3} event_to_paint_ms={:.3} request_to_event_ms={:.3} helper_spawn_ms={:.3} adjustment_delta={:.3}",
             display_ms(receipt - requested),
