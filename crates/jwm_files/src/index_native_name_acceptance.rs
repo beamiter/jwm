@@ -1017,7 +1017,9 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     let renamed_name = OsStr::from_bytes(b"hit-\x81.txt");
     let renamed = sub.join(renamed_name);
     fs::rename(&raw, &renamed).unwrap();
+    eprintln!("files-atspi-lifecycle step=rename_finished");
     let second = open();
+    eprintln!("files-atspi-lifecycle step=reopened_for_rename");
     let query: gtk::Entry = named(&second, "jwm-files-index-query");
     let results: gtk::ListBox = named(&second, "jwm-files-index-results");
     let status: gtk::Label = named(&second, "jwm-files-index-status");
@@ -1028,6 +1030,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         "the reopened watched index removed the old native spelling",
     );
     assert!(results.row_at_index(0).is_none());
+    eprintln!("files-atspi-lifecycle step=old_query_removed");
     query.set_text(r"\x81");
     query.emit_activate();
     until(
@@ -1037,6 +1040,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         },
         "the reopened watched index found the renamed native bytes",
     );
+    eprintln!("files-atspi-lifecycle step=new_query_visible");
     results.select_row(results.row_at_index(0).as_ref());
     let reveal: gtk::Button = named(&second, "jwm-files-index-reveal");
     assert!(reveal.is_sensitive());

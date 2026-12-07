@@ -321,7 +321,10 @@ def exercise_files(root, executable, trace):
                               "stale_completed": stale_completed})
             finally:
                 (handshake / f"{name}.observed").touch()
-        assert proc.wait(timeout=20) == 0, "native Files focus or Escape acceptance failed"
+        returncode = proc.wait(timeout=20)
+        print(json.dumps({"native_files_exit": returncode, "signal": -returncode if returncode < 0 else None,
+                          "pid": proc.pid, "orca_active_during_full_fixture": True}), flush=True)
+        assert returncode == 0, f"full native Files lifecycle failed, returncode={returncode}"
     finally:
         terminate(proc)
         (root / "files-ssip-wire.log").write_text(
