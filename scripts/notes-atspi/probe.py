@@ -206,6 +206,69 @@ def keyboard_results(atspi, current, window, send):
     return "notes-keyboard-down-up-escape-reveal-and-enter-observed"
 
 
+def provisional_search(atspi, current, window, send, transport_error):
+    """Check an actual preview and final keyboard-open, not screen pixels."""
+    roles = atspi.Role
+    term = "quartzneedle"
+    target = "Verified quartz cup"
+    decoy = "Prefix only quartz decoy"
+    search_roles = {roles.TEXT, roles.ENTRY}
+    result_roles = {roles.PUSH_BUTTON, roles.LIST_ITEM}
+
+    def tree(check):
+        return conflict_tree_snapshot(current, check, transport_error)
+
+    def preview(root):
+        phase = named(root, "预览 · 正在核对…", {roles.LABEL, roles.STATIC}, fresh=True)
+        if phase is None:
+            return None
+        iface = phase.get_action_iface()
+        if ((iface is not None and iface.get_n_actions() > 0)
+                or named(root, target, result_roles, fresh=True)
+                or named(root, decoy, result_roles, fresh=True)):
+            raise ProbeError("provisional-preview-was-actionable")
+        return window(INITIAL)
+
+    def result(root):
+        if named(root, decoy, result_roles, fresh=True):
+            return None
+        return named(root, target, result_roles, fresh=True)
+
+    send("key", "ctrl+f")
+    if not wait(lambda: tree(lambda root: (
+        (search := named(root, SEARCH, search_roles, fresh=True)) is not None
+        and search.get_state_set().contains(atspi.StateType.FOCUSED)
+    )), 5):
+        raise ProbeError("provisional-search-field-not-focused")
+
+    # A first real search warms and commits the index. The decoy must
+    # exist for the prefix but disappear on the one-key exact transition.
+    send("type", "--", term[:-1])
+    if not wait(lambda: tree(lambda root: named(root, decoy, result_roles, fresh=True)
+                             and named(root, target, result_roles, fresh=True)), 12):
+        raise ProbeError("warm-prefix-results-not-observed")
+    send("key", term[-1])
+    # Poll over a narrow real worker phase without delaying reconciliation.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if tree(preview):
+            break
+        if tree(result) is not None:
+            raise ProbeError("search-settled-before-provisional-state-observed")
+        time.sleep(.005)
+    else:
+        raise ProbeError("provisional-state-not-observed")
+
+    if not wait(lambda: tree(result), 8):
+        raise ProbeError("verified-final-result-not-observed")
+    if tree(lambda root: named(root, "预览 · 正在核对…", {roles.LABEL, roles.STATIC}, fresh=True)):
+        raise ProbeError("preview-remained-after-search-settled")
+    send("key", "Down", "Return")
+    if not wait(lambda: window(target), 5):
+        raise ProbeError("verified-result-did-not-open-with-keyboard")
+    return "notes-provisional-nonactionable-then-verified-open"
+
+
 def retired_atspi_node(error):
     if getattr(error, "domain", None) != "atspi_error" or getattr(error, "code", None) != 1:
         return False
@@ -282,7 +345,8 @@ def conflict_controls(atspi, current, window, send, source):
     return "notes-conflict-actions-and-recovered-copy-observed"
 
 
-def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False):
+def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
+                 provisional_error=None):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -300,6 +364,15 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False):
                 path.write_text(f"JWM Keys target {index:02}\n", encoding="utf8")
                 timestamp = 1700009000 - 100 * index
                 os.utime(path, (timestamp, timestamp))
+        if provisional_error is not None:
+            (n / "target.txt").write_text("Verified quartz cup\nquartzneedle\n", encoding="utf8")
+            (n / "decoy.txt").write_text("Prefix only quartz decoy\nquartzneedl no match\n", encoding="utf8")
+            os.utime(n / "target.txt", (1700008000, 1700008000))
+            os.utime(n / "decoy.txt", (1700007000, 1700007000))
+            for index in range(12000):
+                path = n / f"bulk-{index:05}.txt"
+                path.write_text(f"Owned background note {index}\n", encoding="utf8")
+                os.utime(path, (1699000000, 1699000000))
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
         for name in ("home", "config", "cache", "state", "run"):
             (temp / name).mkdir(mode=0o700)
@@ -367,10 +440,12 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False):
                 check = lambda *a: keyboard_results(*a, send)
             elif conflict:
                 check = lambda *a: conflict_controls(*a, send, source)
+            elif provisional_error is not None:
+                check = lambda *a: provisional_search(*a, send, provisional_error)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
-            if keyboard and {path.name: path.read_bytes() for path in n.glob("*.txt")} != original:
+            if (keyboard or provisional_error is not None) and {path.name: path.read_bytes() for path in n.glob("*.txt")} != original:
                 raise ProbeError("keyboard-navigation-modified-notebook")
             return outcome
         finally:
@@ -413,7 +488,7 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--gtk", type=Path, help=argparse.SUPPRESS)
     args.add_argument("--notes", type=Path)
-    args.add_argument("--expect", choices=("baseline", "working", "keyboard", "conflict"))
+    args.add_argument("--expect", choices=("baseline", "working", "keyboard", "conflict", "provisional"))
     opt = args.parse_args()
     if (os.getenv("JWM_ATSPI_ISOLATED") != "1" or not os.getenv("DISPLAY")
             or not os.getenv("DBUS_SESSION_BUS_ADDRESS") or os.getenv("AT_SPI_BUS_ADDRESS")):
@@ -445,7 +520,8 @@ def main():
             raise ProbeError("atspi-init-failed")
         Atspi.set_timeout(1500, 3000)
         outcome = run_isolated(opt.notes.resolve(), Atspi, set_reader,
-                               keyboard=opt.expect == "keyboard", conflict=opt.expect == "conflict")
+                               keyboard=opt.expect == "keyboard", conflict=opt.expect == "conflict",
+                               provisional_error=GLib.Error if opt.expect == "provisional" else None)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -458,6 +534,7 @@ def main():
         "working": "notes-named-controls-action-and-focus-observed",
         "keyboard": "notes-keyboard-down-up-escape-reveal-and-enter-observed",
         "conflict": "notes-conflict-actions-and-recovered-copy-observed",
+        "provisional": "notes-provisional-nonactionable-then-verified-open",
     }[opt.expect]
     return 0 if outcome == expected else 1
 
