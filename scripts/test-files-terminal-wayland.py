@@ -152,7 +152,7 @@ def run(args, root, log):
             os.close(read)
             if write is not None:
                 os.close(write)
-        width, height = (1920, 1000) if args.drag_test or args.portal_probe else (1280, 800)
+        width, height = (1920, 1000) if args.drag_test or args.portal_probe or args.keyboard_test else (1280, 800)
         read, write = os.pipe()
         try:
             spawn(["Xvfb", "-displayfd", write, "-screen", "0", f"{width}x{height}x24",
@@ -187,6 +187,27 @@ def run(args, root, log):
         native = dict(env, WAYLAND_DISPLAY=socket, GDK_BACKEND="wayland",
                       GSK_RENDERER="cairo", GTK_A11Y="none")
         del native["DISPLAY"]
+        if args.keyboard_test:
+            native.update(
+                JWM_FILES_KEY_FIXTURE_ROOT=str(root),
+                JWM_FILES_KEY_JWM_TOOL=str(args.jwm_tool),
+                JWM_FILES_KEY_PARENT_WINDOW=outer,
+                JWM_FILES_KEY_PARENT_DISPLAY=env["DISPLAY"],
+                JWM_FILES_TWO_WINDOW_KEY_PRIVATE_DISPLAY=socket,
+                JWM_FILES_TWO_WINDOW_KEY_PAIRS=os.environ.get("JWM_FILES_TWO_WINDOW_KEY_PAIRS", "8"),
+            )
+            keyboard = spawn([args.keyboard_test, "bench_ui::two_window::keyboard::concurrent_native_keyboard",
+                              "--exact", "--ignored", "--nocapture"], native)
+            assert keyboard.wait(timeout=120) == 0, "nested JWM keyboard fixture failed"
+            log.flush()
+            output = Path(log.name).read_text(errors="replace").splitlines()
+            for marker in ("files-two-window-key-backend native-jwm-nested-wayland",
+                           f"files-two-window-key-result pairs={native['JWM_FILES_TWO_WINDOW_KEY_PAIRS']} focused_controls=12"):
+                assert output.count(marker) == 1, marker
+            for line in output:
+                if line.startswith("files-two-window-"):
+                    print(line)
+            return
         if args.portal_probe:
             import importlib.util
             from contextlib import contextmanager
@@ -388,15 +409,18 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--files", type=lambda p: Path(p).resolve())
     group.add_argument("--drag-test", type=lambda p: Path(p).resolve())
+    group.add_argument("--keyboard-test", type=lambda p: Path(p).resolve(strict=True))
     group.add_argument("--portal-probe", type=lambda p: Path(p).resolve(strict=True))
     for option in ("broker", "chrome", "evidence"):
         parser.add_argument("--" + option, type=lambda p: Path(p).resolve())
     args = parser.parse_args()
     if args.portal_probe:
         assert args.broker.is_file() and args.chrome.is_file() and args.evidence.is_dir()
+    if args.keyboard_test:
+        assert args.evidence.is_dir()
     with tempfile.TemporaryDirectory(prefix="jwm-files-wayland-") as directory:
         root = Path(directory)
-        log_path = args.evidence / "jwm-session.log" if args.portal_probe else root / "session.log"
+        log_path = args.evidence / "jwm-session.log" if args.portal_probe or args.keyboard_test else root / "session.log"
         with log_path.open("w") as log:
             run(args, root, log)
 
