@@ -61,8 +61,8 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
             try:pending.extend(node[i] for i in range(min(node.childCount,100)))
             except Exception:pass
         return [node for node in found if node.get_process_id()==process.pid]
-    def wait(predicate):
-        until=time.monotonic()+12
+    def wait(predicate, timeout=12):
+        until=time.monotonic()+timeout
         while time.monotonic()<until:
             assert process.poll() is None,"Video exited early"
             for _ in range(100):
@@ -77,10 +77,65 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         titles=[subprocess.run(["xdotool","getwindowname",i],capture_output=True,text=True).stdout.strip() for i in windows(".*")]
         raise AssertionError("Subtitle UI timeout "+repr(titles)+"\n"+log.read())
     def click(name):assert wait(lambda:next((n for n in nodes() if n.name==name and n.getRoleName()=="push button"),None)).queryAction().doAction(0)
+    def shows_under(node, title):
+        parent=node.parent
+        for _ in range(16):
+            if parent is None:return False
+            if parent.name==title:return True
+            parent=parent.parent
+        return False
     def file_dialog(title,file):
-        dialog=wait(lambda:windows(title))[0];subprocess.run(["xdotool","windowfocus","--sync",dialog,"key","ctrl+l","type","--clearmodifiers",str(file)],check=True);subprocess.run(["xdotool","key","Return"],check=True);time.sleep(.2)
-        if windows(title):subprocess.run(["xdotool","key","alt+l" if title=="^Load subtitles$" else "alt+s"],check=True)
+        dialog=wait(lambda:windows(title))[0]
+        subprocess.run(["xdotool","windowfocus","--sync",dialog,"key","ctrl+l"],check=True,timeout=5)
+        def location():
+            for node in nodes():
+                try:
+                    state=node.getState()
+                    if (state.contains(pyatspi.STATE_FOCUSED)
+                        and state.contains(pyatspi.STATE_EDITABLE)
+                        and shows_under(node,"Load subtitles")):
+                        return node.queryText()
+                except (GLib.Error,NotImplementedError):
+                    continue
+            return None
+        wait(location)
+        subprocess.run(["xdotool","key","ctrl+a"],check=True,timeout=5)
+        expected=str(file.resolve(strict=True))
+        subprocess.run(["xdotool","type","--clearmodifiers","--",expected],check=True,timeout=5)
+        def exact_location():
+            entry=location()
+            return entry is not None and entry.getText(0,-1)==expected
+        try:
+            wait(exact_location)
+        except AssertionError as error:
+            focus=subprocess.run(["xdotool","getwindowfocus"],capture_output=True,text=True,timeout=3)
+            raise AssertionError(f"Subtitle chooser did not receive exact fixture path; "
+                                 f"dialog={dialog} focus={focus.stdout.strip()!r}") from error
+        print("NATIVE_SUBTITLE_CHOOSER exact_fixture_path=True",flush=True)
+        # Do not send a second input while the chooser is resolving the path.
+        subprocess.run(["xdotool","key","Return"],check=True,timeout=5)
         wait(lambda:not windows(title))
+    def playback_failure_witness():
+        # Collect only after failure so this window cannot alter cue timing.
+        button=next((n for n in nodes() if n.name=="Playback information"
+                     and n.getRoleName()=="push button"),None)
+        if button is None or not button.queryAction().doAction(0):return
+        def details():
+            selected, output=None,None
+            for node in nodes():
+                try:
+                    if node.getRoleName()!="label" or not shows_under(node,"Playback information"):
+                        continue
+                    label=node.name
+                    if label.startswith("Subtitle track:"):
+                        selected=label[:200]
+                    elif label.startswith("Active video decoder") and "Negotiated video output\n" in label:
+                        output=label.split("Negotiated video output\n",1)[1].split("\n\n",1)[0][:1024]
+                except GLib.Error:
+                    continue
+            return (selected,output) if selected and output else None
+        selected,output=wait(details,timeout=3)
+        print(f"NATIVE_SUBTITLE_FAILURE {selected}; negotiated={output}",flush=True)
     def seek(seconds):
         track=value("Metadata").lookup_value("mpris:trackid",None).unpack();call(interface,"SetPosition",GLib.Variant("(ox)",(track,int(seconds*1_000_000))))
         wait(lambda:abs(value("Position").unpack()/1e6-seconds)<.06 and value("PlaybackStatus").unpack()=="Paused");time.sleep(.12)
@@ -144,6 +199,12 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         call("org.mpris.MediaPlayer2","Quit");code=process.wait(timeout=5);log.flush();log.seek(0);assert code==0,f"Video exit {code}\n"+log.read()
         assert cue.read_text()=="1\n00:00:02,000 --> 00:00:03,000\nTIMING MARKER\n\n"
         print("PASS native subtitle chooser, signed edit survives refresh, zero/later/earlier PNG cue pixels, palette reset, paused2x state, untouched original and Quit")
+    except AssertionError:
+        try:
+            playback_failure_witness()
+        except Exception as error:
+            print(f"NATIVE_SUBTITLE_FAILURE witness unavailable: {type(error).__name__}",flush=True)
+        raise
     finally:
         if args.evidence_dir is not None:
             args.evidence_dir.mkdir(parents=True,exist_ok=True)
