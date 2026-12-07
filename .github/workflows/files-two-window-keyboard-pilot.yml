@@ -32,6 +32,7 @@ jobs:
           mkdir -m 700 "$profile"/{home,config,data,cache,state,runtime,tmp}
           printf 'source=%s logical_cpus=%s kernel=%s\n' "$(git rev-parse HEAD)" "$(nproc)" "$(uname -r)"
           stat -f --format='fixture_filesystem=%T' "$profile/tmp"
+          export JWM_FILES_TWO_WINDOW_KEY_PAIRS=32
           export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GSETTINGS_BACKEND=memory
           export XDG_RUNTIME_DIR="$profile/runtime" XDG_CONFIG_HOME="$profile/config"
           export XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state"
@@ -44,7 +45,7 @@ jobs:
             sh -c 'export JWM_FILES_TWO_WINDOW_KEY_PRIVATE_DISPLAY="$DISPLAY"; exec "$@"' -- \
             "$bin" --exact bench_ui::two_window::concurrent_native_keyboard --ignored --nocapture \
             2>&1 | tee "$RUNNER_TEMP/files-two-window-key.log"
-          grep -Fq 'files-two-window-key-result pairs=8 focused_controls=3' "$RUNNER_TEMP/files-two-window-key.log"
+          grep -Fq 'files-two-window-key-result pairs=32 focused_controls=12' "$RUNNER_TEMP/files-two-window-key.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
