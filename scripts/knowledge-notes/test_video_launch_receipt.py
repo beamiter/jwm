@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from video_launch_receipt import inspect_launch, verify_player_state, verify_selected_tracks
+from video_launch_receipt import PrerollEvidence, inspect_launch, verify_player_state, verify_selected_tracks
 
 
 class VideoLaunchReceiptTest(unittest.TestCase):
@@ -61,6 +61,26 @@ class VideoLaunchReceiptTest(unittest.TestCase):
         for change in ({"Position": 1_199_999}, {"PlaybackStatus": "Playing"}):
             with self.assertRaisesRegex(ValueError, "exact saved A"):
                 verify_player_state(launch, self.pid, status | change)
+
+    def test_preroll_evidence_is_owned_redacted_and_bounded(self):
+        self.command()
+        launch = self.check()
+        record = PrerollEvidence()
+        record.observe(launch, self.pid + 1, {"Position": 123}, 0)
+        self.assertEqual(record.report()["observations"], 0)
+        record.observe(launch, self.pid, {"PlaybackStatus": "private string", "Position": True}, 1)
+        record.observe(launch, self.pid, {"PlaybackStatus": "private string", "Position": True}, 2)
+        for position in range(32):
+            record.observe(launch, self.pid, {"PlaybackStatus": "Paused", "Position": position}, 3)
+        report = record.report()
+        self.assertEqual(report["observations"], 34)
+        self.assertEqual(len(report["first_transitions"]), record.LIMIT)
+        self.assertEqual(report["omitted_transitions"], 33 - record.LIMIT)
+        self.assertEqual(report["last_transition"]["position_us"], 31)
+        self.assertEqual(report["last_transition"]["expected_position_us"], 1_200_000)
+        self.assertIsNone(report["first_transitions"][0]["status"])
+        self.assertIsNone(report["first_transitions"][0]["position_us"])
+        self.assertNotIn("private string", json.dumps(report))
 
     def test_actual_track_state_is_required_separately_from_launch(self):
         self.command()

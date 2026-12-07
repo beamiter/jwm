@@ -52,6 +52,48 @@ def inspect_launch(pid, binary, fixture, proc=Path("/proc")):
                        fixture["audio_ordinal"], fixture["subtitle_ordinal"])
 
 
+
+class PrerollEvidence:
+    """Bounded, in-memory samples from the already verified private player."""
+    LIMIT = 16
+
+    def __init__(self):
+        self.samples = []
+        self.observations = 0
+        self.omitted_transitions = 0
+        self.last = None
+
+    def observe(self, launch, owner_pid, properties, elapsed_ms):
+        if owner_pid != launch.pid:
+            return
+        status = properties.get("PlaybackStatus")
+        position = properties.get("Position")
+        state = (status if status in ("Stopped", "Paused", "Playing") else None,
+                 position if type(position) is int and -(1 << 63) <= position < 1 << 63 else None)
+        self.observations += 1
+        if self.last is not None and state == (
+            self.last["status"], self.last["position_us"]
+        ):
+            return
+        self.last = {
+            "elapsed_ms": elapsed_ms,
+            "status": state[0],
+            "position_us": state[1],
+            "expected_position_us": launch.start_ns // 1_000,
+        }
+        if len(self.samples) < self.LIMIT:
+            self.samples.append(self.last)
+        else:
+            self.omitted_transitions += 1
+
+    def report(self):
+        return {
+            "observations": self.observations,
+            "first_transitions": self.samples,
+            "omitted_transitions": self.omitted_transitions,
+            "last_transition": self.last,
+        }
+
 def verify_player_state(launch, owner_pid, properties):
     """MPRIS must attest this window's process, not a still-playing original."""
     if owner_pid != launch.pid:

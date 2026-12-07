@@ -19,7 +19,7 @@ import time
 from editor_window_receipt import reader_receipt
 from notes_key_sequence import SaveObservation, follow_citation, persist_before_follow, send_key, xdotool
 from video_capture_receipt import captured_note_uri, inspect_capture_launch
-from video_launch_receipt import inspect_launch, verify_player_state, verify_selected_tracks
+from video_launch_receipt import PrerollEvidence, inspect_launch, verify_player_state, verify_selected_tracks
 
 
 class ReceiptNotReady(RuntimeError):
@@ -282,7 +282,9 @@ def main():
 
     opened_details = set()
 
-    def owned_video(expected=fixture):
+    initial_preroll = PrerollEvidence()
+
+    def owned_video(expected=fixture, *, initial_started=None):
         windows = video_windows()
         if len(windows) != 1:
             return None
@@ -297,6 +299,9 @@ def main():
             owner, mpris_path, "org.freedesktop.DBus.Properties", "GetAll",
             GLib.Variant("(s)", (player_iface,)), None, Gio.DBusCallFlags.NONE, 3000, None,
         ).unpack()[0]
+        if initial_started is not None:
+            initial_preroll.observe(launch, owner_pid, properties,
+                                    (time.monotonic_ns() - initial_started) // 1_000_000)
         state = verify_player_state(launch, owner_pid, properties)
         node = app(pid)
         if node is None:
@@ -364,7 +369,24 @@ def main():
         if args.video:
             # Opening Files by the public citation route also starts one
             # player. Close its exact process before the Notes return leg.
-            initial_video = until("initial verified Video", owned_video, (*transient, ValueError))
+            initial_started = time.monotonic_ns()
+            try:
+                initial_video = until(
+                    "initial verified Video", lambda: owned_video(initial_started=initial_started),
+                    (*transient, ValueError),
+                )
+            except RuntimeError:
+                failure = {
+                    "schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
+                    "stage": "initial-files-to-video-preroll",
+                    "expected_status": "Paused",
+                    "expected_position_us": fixture["start_ns"] // 1_000,
+                    **initial_preroll.report(),
+                }
+                details = json.dumps(failure, indent=2) + "\n"
+                args.evidence.with_suffix(".failure.json").write_text(details)
+                print(details, flush=True)
+                raise
             close_video(initial_video)
 
         def control(label, accepted, *, require_action=False):

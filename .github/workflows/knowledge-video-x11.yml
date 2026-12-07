@@ -46,6 +46,13 @@ jobs:
           path: ${{ runner.temp }}/knowledge-video-receipt.json
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: knowledge-video-receipt-failure-${{ github.sha }}
+          path: ${{ runner.temp }}/knowledge-video-receipt.failure.json
+          if-no-files-found: ignore
+          retention-days: 7
 
   private-x11-live-capture:
     if: github.repository == 'beamiter/jwm'
@@ -75,4 +82,11 @@ jobs:
           name: knowledge-video-live-capture-x11-${{ github.sha }}
           path: ${{ runner.temp }}/knowledge-video-live-capture.json
           if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: knowledge-video-live-capture-failure-${{ github.sha }}
+          path: ${{ runner.temp }}/knowledge-video-live-capture.failure.json
+          if-no-files-found: ignore
           retention-days: 7
