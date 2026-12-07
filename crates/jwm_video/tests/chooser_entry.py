@@ -56,20 +56,28 @@ def paste_exact_fixture(wait, location, target, dialog, window_coords):
     """Require clipboard ownership and exact focused-entry text; never submit."""
     payload = target.encode("utf-8")
     stage = "focus"
-    last_length = click_point = original = None
+    last_length = last_read_length = click_point = original = None
 
     def same_entry():
         current = location()
         return current if current is not None and current == original else None
 
     def exact_text():
-        nonlocal last_length
+        nonlocal last_length, last_read_length
+        last_read_length = None
         entry = same_entry()
-        if entry is not None:
-            actual = entry.queryText().getText(0, -1)
-            last_length = len(actual)
-            return actual == target
-        return False
+        if entry is None:
+            return False
+        editable = entry.queryText()
+        # Use AT-SPI's actual character count as an explicit exclusive end.
+        # A valid range distinguishes an empty entry from an empty Text reply
+        # and avoids comparing a prefix when unexpected text is appended.
+        last_length = editable.characterCount
+        if last_length != len(target):
+            return False
+        actual = editable.getText(0, last_length)
+        last_read_length = len(actual)
+        return actual == target
 
     try:
         original = wait(location)
@@ -106,5 +114,6 @@ def paste_exact_fixture(wait, location, target, dialog, window_coords):
             raw_focus = "unavailable"
         raise AssertionError(
             f"Chooser path not confirmed: stage={stage}, dialog={dialog}, "
-            f"raw_focus={raw_focus!r}, click_point={click_point}, observed_chars={last_length}, expected_chars={len(target)}"
+            f"raw_focus={raw_focus!r}, click_point={click_point}, "
+            f"atspi_chars={last_length}, returned_chars={last_read_length}, expected_chars={len(target)}"
         ) from error
