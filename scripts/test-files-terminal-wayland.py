@@ -194,7 +194,7 @@ def run(args, root, log):
                 JWM_FILES_KEY_PARENT_WINDOW=outer,
                 JWM_FILES_KEY_PARENT_DISPLAY=env["DISPLAY"],
                 JWM_FILES_TWO_WINDOW_KEY_PRIVATE_DISPLAY=socket,
-                JWM_FILES_TWO_WINDOW_KEY_PAIRS="8",
+                JWM_FILES_TWO_WINDOW_KEY_PAIRS=os.environ.get("JWM_FILES_TWO_WINDOW_KEY_PAIRS", "8"),
             )
             keyboard = spawn([args.keyboard_test, "bench_ui::two_window::keyboard::concurrent_native_keyboard",
                               "--exact", "--ignored", "--nocapture"], native)
@@ -202,7 +202,7 @@ def run(args, root, log):
             log.flush()
             output = Path(log.name).read_text(errors="replace").splitlines()
             for marker in ("files-two-window-key-backend native-jwm-nested-wayland",
-                           "files-two-window-key-result pairs=8 focused_controls=12"):
+                           f"files-two-window-key-result pairs={native['JWM_FILES_TWO_WINDOW_KEY_PAIRS']} focused_controls=12"):
                 assert output.count(marker) == 1, marker
             for line in output:
                 if line.startswith("files-two-window-"):
