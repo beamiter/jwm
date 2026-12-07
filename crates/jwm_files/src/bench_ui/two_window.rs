@@ -158,7 +158,8 @@ fn fixture(root: &Path, name: &str, total: u32) -> Target {
 }
 
 fn xdotool(args: &[&str]) -> String {
-    let output = std::process::Command::new("xdotool")
+    let output = std::process::Command::new("timeout")
+        .args(["5s", "xdotool"])
         .args(args)
         .output()
         .unwrap();
@@ -174,13 +175,18 @@ fn place(window: &gtk::Window, x: u32) {
     let title = window.title().unwrap();
     let ids = xdotool(&[
         "search",
+        "--all",
         "--onlyvisible",
+        "--maxdepth",
+        "1",
         "--pid",
         &std::process::id().to_string(),
         "--name",
         &title,
     ]);
-    let mut ids = ids.lines();
+    let mut ids = ids.lines().filter(|id| {
+        xdotool(&["getwindowname", id]).trim_end() == title.as_str()
+    });
     let id = ids.next().expect("one native window with this title");
     assert!(ids.next().is_none(), "ambiguous native Files window");
     let left = x.to_string();
@@ -208,6 +214,7 @@ fn place(window: &gtk::Window, x: u32) {
             "window placement: {geometry}"
         );
     }
+    println!("files-two-window-placement id={id} x={x} y=15 width=900 height=760");
 }
 
 #[test]
