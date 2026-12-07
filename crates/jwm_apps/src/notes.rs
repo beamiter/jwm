@@ -3726,9 +3726,17 @@ mod tests {
         notes.update_query();
         assert!(!notes.painted_refresh());
         assert!(!notes.poll_search());
-        wait();
-        assert!(notes.poll_search());
-        assert!(!notes.painted_refresh() && notes.current_rows().is_some());
+        // A wake can now deliver a provisional update instead of final rows.
+        // Under that interleaving, the old filter must still stay unavailable.
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while notes.current_rows().is_none() {
+            ready
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the newest filter must publish verified rows");
+            notes.poll_search();
+            assert!(!notes.painted_refresh());
+        }
+        assert_eq!(notes.search.text, "new");
         assert_eq!(notes.rows, vec![(current, "new title".into())]);
         std::fs::remove_dir_all(dir).unwrap();
     }
