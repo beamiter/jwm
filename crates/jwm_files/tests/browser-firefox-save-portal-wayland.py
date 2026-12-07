@@ -54,9 +54,9 @@ window.addEventListener('keydown', e => {
   const item = active;
   active = null;
   send({kind:'key',id:item.id,value:e.key,trusted:e.isTrusted});
-  if (item === save) cancel.focus();
+  if (item === cancel) save.focus();
 }, true);
-save.focus();
+cancel.focus();
 </script>"""
 
 
@@ -113,6 +113,18 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
     corpus.mkdir(mode=0o700)
     sentinel = corpus / "existing.txt"
     sentinel.write_bytes(b"leave me alone\n")
+
+    def destination_inventory():
+        entries = []
+        for item in sorted(corpus.iterdir()):
+            st = item.lstat()
+            row = {"name": item.name, "bytes": st.st_size,
+                   "regular": stat.S_ISREG(st.st_mode), "links": st.st_nlink}
+            if row["regular"] and st.st_size <= 4096:
+                row["sha256"] = hashlib.sha256(item.read_bytes()).hexdigest()
+            entries.append(row)
+        return entries
+
     profile = root / "firefox-profile"
     profile.mkdir(mode=0o700)
     prefs = {
@@ -193,7 +205,7 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                               "browser_view": browser_view["id"]}), flush=True)
             capture = seat.screenshot
             expected_names = {sentinel.name}
-            for field in ("save", "cancel"):
+            for field in ("cancel", "save"):
                 filename, body = DOWNLOADS[field]
                 target = corpus / filename
                 assert {p.name for p in corpus.iterdir()} == expected_names
@@ -216,6 +228,13 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     return re.search(r'string "current_name"\s+variant\s+string "([^"]+)"', tail)
                 proposal = desk.wait(requested_name, "Firefox SaveFile current_name")[1]
                 assert proposal == suggested, (proposal, suggested)
+
+                def handle_token():
+                    tail = trace.read_bytes()[offset:].decode(errors="replace")
+                    return re.search(r'string "handle_token"\s+variant\s+string "([A-Za-z0-9_]+)"', tail)
+
+                token = desk.wait(handle_token, "Firefox SaveFile request token")[1]
+
                 caller = pid(sender)
                 assert caller and os.getpgid(caller)==proc.pid
                 gtk_pid = desk.wait(lambda:pid(desk.GTK),"GTK backend activated")
@@ -268,12 +287,13 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     action = button.queryAction()
                     index, = [i for i in range(action.nActions) if action.getName(i) in ("click", "press")]
                     assert action.doAction(index)
-                    prefix = "/org/freedesktop/portal/desktop/request/" + sender[1:].replace(".", "_") + "/"
+                    request_path = ("/org/freedesktop/portal/desktop/request/"
+                                    + sender[1:].replace(".", "_") + "/" + token)
                     def response():
                         tail = trace.read_bytes()[offset:].decode(errors="replace")
                         chunks = re.split(r"(?m)^(?=signal |method call )", tail)
                         for chunk in chunks:
-                            if not chunk.startswith("signal ") or "path=" + prefix not in chunk:
+                            if not chunk.startswith("signal ") or "path=" + request_path + ";" not in chunk:
                                 continue
                             if "; interface=org.freedesktop.portal.Request; member=Response" not in chunk:
                                 continue
@@ -286,6 +306,8 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                             return int(code[1]), uris
                         return None
                     code, uris = desk.wait(response, "matching broker SaveFile response")
+                    print(json.dumps({"portal_response": field, "code": code, "uris": uris},
+                                     ensure_ascii=False), flush=True)
                     desk.wait(lambda: dialog() is None, "GTK SaveFile dialog closed")
                     if field == "save":
                         assert code == 0 and len(uris) == 1, (code, uris)
@@ -329,7 +351,9 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                         print(json.dumps(receipt, ensure_ascii=False), file=result)
                     print(json.dumps(receipt, ensure_ascii=False), flush=True)
                 except Exception:
-                    capture(out/f"{field}-failed.png")
+                    print(json.dumps({"failure_case": field, "entries": destination_inventory()},
+                                     ensure_ascii=False), flush=True)
+                    capture(out / f"{field}-failed.png")
                     raise
             assert len([row for row in server.events if row.get("kind") == "click"]) == 2
         finally:
