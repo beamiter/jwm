@@ -217,6 +217,137 @@ pub fn open_image(
     })
 }
 
+/// A standalone capture request for an already registered, exact revision.
+/// This is not permission to register an image or select another path.
+pub struct PreparedImageCapture {
+    space: SpaceId,
+    document_id: String,
+    version: VersionId,
+    bound: BoundImage,
+    frame: ImageFrame,
+    fingerprint: [u8; FINGERPRINT_BYTES],
+    root_revision: i64,
+}
+
+impl PreparedImageCapture {
+    pub fn path(&self) -> &Path {
+        &self.bound.path
+    }
+
+    pub fn version(&self) -> VersionId {
+        self.version
+    }
+}
+
+pub struct DisplayedImageCapture<'a> {
+    /// FileVersion::cache_key_bytes() from the completed viewer decode.
+    pub source_version: [u8; METADATA_BYTES],
+    /// Full EXIF-oriented size, before viewer rotation or scaling.
+    pub frame: ImageFrame,
+    pub capture: ImageCapture<'a>,
+}
+
+/// Resolve the path selected by the user without adding a document or a
+/// version. Reject ambiguous spaces and sources not yet collected as images.
+pub fn prepare_registered_capture(
+    store: &Store,
+    path: &Path,
+    cancel: &Cancellation,
+) -> Result<PreparedImageCapture> {
+    let (space, document_id) = store.unique_registered_path(path)?.ok_or_else(unverified)?;
+    let (root_revision, roots) = store.root_authorization(space)?;
+    let bound = BoundImage::in_space(store, space, &document_id)?;
+    if bound.path != path || !roots.contains(&bound.root) {
+        return Err(unverified());
+    }
+    let image = bound.read(cancel)?;
+    let fingerprint = image.fingerprint;
+    let version = store
+        .recorded_capture_version(&document_id, path, &fingerprint)?
+        .ok_or_else(unverified)?;
+    // Use the same scoped decoder as citation reopen, so a viewer-only
+    // encoding cannot produce an unopenable reference.
+    let (frame, _) = image.decode(
+        PreviewSize::Fit {
+            width: 32,
+            height: 32,
+        },
+        cancel,
+    )?;
+    image.pinned.verify(cancel)?;
+    drop(image);
+    let prepared = PreparedImageCapture {
+        space,
+        document_id,
+        version,
+        bound,
+        frame,
+        fingerprint,
+        root_revision,
+    };
+    prepared.verify_registration(store)?;
+    Ok(prepared)
+}
+
+impl PreparedImageCapture {
+    fn verify_registration(&self, store: &Store) -> Result<()> {
+        let (revision, roots) = store.root_authorization(self.space)?;
+        if revision != self.root_revision || !roots.contains(&self.bound.root) {
+            return Err(unverified());
+        }
+        if !store
+            .document_binding(self.space, &self.document_id)?
+            .is_some_and(|(path, key)| path == self.bound.path && key == self.bound.source_key)
+            || !store.version(self.version)?.is_some_and(|saved| {
+                saved.document_id == self.document_id
+                    && saved.captured_path == self.bound.path
+                    && saved.fingerprint == self.fingerprint
+            })
+        {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+}
+
+fn unverified() -> ImageWorkspaceError {
+    ImageWorkspaceError::Unavailable(SourceUnavailable::Unverified)
+}
+
+/// Commit pixels from the completed standalone decode to the requested
+/// revision. The caller also checks that the viewer generation is current
+/// and that it still owns the requesting draft at insertion.
+pub fn capture_registered_selection(
+    store: &mut Store,
+    prepared: &PreparedImageCapture,
+    displayed: DisplayedImageCapture<'_>,
+    cancel: &Cancellation,
+) -> Result<ImageExcerpt> {
+    if displayed.source_version.as_slice() != &prepared.fingerprint[..METADATA_BYTES]
+        || displayed.frame != prepared.frame
+    {
+        return Err(unverified());
+    }
+    let request = displayed.capture;
+    let anchor = ImageAnchor::capture(prepared.frame, request.selection)
+        .ok_or(ImageWorkspaceError::InvalidSelection)?;
+    prepared.verify_registration(store)?;
+    let image = prepared.bound.read(cancel)?;
+    if image.fingerprint != prepared.fingerprint {
+        return Err(unverified());
+    }
+    image.pinned.verify(cancel)?;
+    prepared.verify_registration(store)?;
+    let excerpt = ImageExcerpt {
+        id: request.request_id.to_owned(),
+        version: prepared.version,
+        anchor,
+        comment: request.comment.to_owned(),
+    };
+    store.capture_image_authorized(prepared.space, &excerpt, prepared.root_revision)?;
+    Ok(excerpt)
+}
+
 /// Capture the selection against the already displayed revision.
 pub fn capture_selection(
     store: &mut Store,
@@ -272,7 +403,6 @@ fn reopen_exact(
     if !excerpt.anchor.is_valid() {
         return Ok(unavailable(ImageAnchorUnavailable::InvalidAnchor));
     }
-    let unverified = || ImageWorkspaceError::Unavailable(SourceUnavailable::Unverified);
     let located = store
         .locate_excerpt(&excerpt.id)?
         .filter(|located| {
@@ -352,7 +482,6 @@ struct BoundImage {
 
 impl BoundImage {
     fn in_space(store: &Store, space: SpaceId, document: &str) -> Result<Self> {
-        let unverified = || ImageWorkspaceError::Unavailable(SourceUnavailable::Unverified);
         let (path, source_key) = store
             .document_binding(space, document)?
             .ok_or_else(unverified)?;
@@ -370,7 +499,6 @@ impl BoundImage {
     }
 
     fn read(&self, cancel: &Cancellation) -> Result<VerifiedOriginal<'_>> {
-        let unverified = || ImageWorkspaceError::Unavailable(SourceUnavailable::Unverified);
         let relative = self
             .path
             .strip_prefix(&self.root.path)
@@ -518,6 +646,127 @@ mod tests {
 
     fn region() -> ImageSelection {
         ImageSelection::Region(ImageRegion::new(4, 8, 12, 16).unwrap())
+    }
+
+    #[test]
+    fn standalone_capture_pins_the_registered_frame_and_never_rebinds() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("source");
+        fs::create_dir(&root).unwrap();
+        let name = Path::new("study.jpg");
+        let path = root.join(name);
+        fs::write(&path, JPEG).unwrap();
+        let mut store = Store::at(&fixture.0.join("profile")).unwrap();
+        let space = store.create_space("Calibration").unwrap();
+        text_workspace::attach_root(&mut store, space, &root).unwrap();
+        let cancel = Cancellation::default();
+        assert!(prepare_registered_capture(&store, &path, &cancel).is_err());
+        assert!(store.documents(space, None).unwrap().is_empty());
+        let original = register_expected_image(
+            &mut store,
+            space,
+            &root,
+            name,
+            identity(&path),
+            CollectImage {
+                collection: None,
+                size: PreviewSize::Fit {
+                    width: 16,
+                    height: 16,
+                },
+            },
+            &cancel,
+        )
+        .unwrap();
+        let prepared = prepare_registered_capture(&store, &path, &cancel).unwrap();
+        assert_eq!(prepared.path(), path);
+        assert_eq!(prepared.version(), original.version());
+        let displayed_version = prepared
+            .bound
+            .read(&cancel)
+            .unwrap()
+            .pinned
+            .version()
+            .cache_key_bytes();
+        let frame = ImageFrame::new(32, 64).unwrap();
+        let request = |id| DisplayedImageCapture {
+            source_version: displayed_version,
+            frame,
+            capture: ImageCapture {
+                request_id: id,
+                selection: region(),
+                comment: "",
+            },
+        };
+
+        let mut wrong = request(REGION);
+        wrong.frame = ImageFrame::new(64, 32).unwrap();
+        assert!(capture_registered_selection(&mut store, &prepared, wrong, &cancel).is_err());
+        let mut wrong = request(REGION);
+        wrong.source_version[0] ^= 1;
+        assert!(capture_registered_selection(&mut store, &prepared, wrong, &cancel).is_err());
+        let mut wrong = request(REGION);
+        wrong.capture.selection = ImageSelection::Region(ImageRegion::new(4, 8, 33, 16).unwrap());
+        assert!(matches!(
+            capture_registered_selection(&mut store, &prepared, wrong, &cancel),
+            Err(ImageWorkspaceError::InvalidSelection)
+        ));
+        assert!(
+            store
+                .image_excerpts(space, original.document_id())
+                .unwrap()
+                .is_empty()
+        );
+
+        let record =
+            capture_registered_selection(&mut store, &prepared, request(REGION), &cancel).unwrap();
+        assert_eq!(record.version, original.version());
+        assert_eq!(
+            record.anchor,
+            ImageAnchor::capture(frame, region()).unwrap()
+        );
+        assert_eq!(
+            capture_registered_selection(&mut store, &prepared, request(REGION), &cancel).unwrap(),
+            record
+        );
+        assert_eq!(
+            store
+                .image_excerpts(space, original.document_id())
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&record)
+        );
+
+        store.revoke_root(space, &root).unwrap();
+        text_workspace::attach_root(&mut store, space, &root).unwrap();
+        assert!(
+            capture_registered_selection(&mut store, &prepared, request(WHOLE), &cancel).is_err()
+        );
+        let mut after_aba = record.clone();
+        after_aba.id = WHOLE.into();
+        assert!(matches!(
+            store.capture_image_authorized(space, &after_aba, prepared.root_revision),
+            Err(StoreError::RootNotAuthorized)
+        ));
+
+        let current = prepare_registered_capture(&store, &path, &cancel).unwrap();
+        let mut edited = JPEG.to_vec();
+        edited[0] ^= 1;
+        fs::write(&path, edited).unwrap();
+        assert!(
+            capture_registered_selection(&mut store, &current, request(WHOLE), &cancel).is_err()
+        );
+        assert!(prepare_registered_capture(&store, &path, &cancel).is_err());
+        fs::rename(&path, fixture.0.join("original.jpg")).unwrap();
+        fs::write(&path, JPEG).unwrap();
+        assert!(
+            capture_registered_selection(&mut store, &current, request(WHOLE), &cancel).is_err()
+        );
+        assert!(prepare_registered_capture(&store, &path, &cancel).is_err());
+        assert_eq!(
+            store.image_excerpts(space, original.document_id()).unwrap(),
+            [record]
+        );
     }
 
     #[test]

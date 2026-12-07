@@ -792,7 +792,7 @@ impl Store {
             .optional()?)
     }
 
-    #[cfg(feature = "media-reader")]
+    #[cfg(any(feature = "image-reader", feature = "media-reader"))]
     pub(crate) fn unique_registered_path(&self, path: &Path) -> Result<Option<(SpaceId, String)>> {
         let mut statement = self.0.prepare(
             "SELECT sd.space_id, d.id FROM documents d JOIN space_documents sd ON sd.document_id=d.id
@@ -805,14 +805,14 @@ impl Store {
         let first = (SpaceId(row.get(0)?), row.get(1)?);
         if rows.next()?.is_some() {
             return Err(StoreError::Invalid(
-                "Video belongs to multiple Knowledge spaces",
+                "Source belongs to multiple Knowledge spaces",
             ));
         }
         Ok(Some(first))
     }
 
-    #[cfg(feature = "media-reader")]
-    pub(crate) fn recorded_media_version(
+    #[cfg(any(feature = "image-reader", feature = "media-reader"))]
+    pub(crate) fn recorded_capture_version(
         &self,
         document: &str,
         path: &Path,
@@ -886,6 +886,22 @@ impl Store {
             "media-time",
             excerpt.anchor.is_valid(),
             None,
+        )
+    }
+
+    #[cfg(feature = "image-reader")]
+    pub(crate) fn capture_image_authorized(
+        &mut self,
+        space: SpaceId,
+        excerpt: &ImageExcerpt,
+        root_revision: i64,
+    ) -> Result<()> {
+        self.capture_record(
+            space,
+            excerpt,
+            "image-region",
+            excerpt.anchor.is_valid(),
+            Some(root_revision),
         )
     }
 

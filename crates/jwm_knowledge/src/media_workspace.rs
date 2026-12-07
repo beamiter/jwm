@@ -356,7 +356,7 @@ pub fn prepare_registered_capture(
     let pinned = bound.pin(cancel)?;
     let witness = MediaVersion::observe(pinned.version());
     let version = store
-        .recorded_media_version(&document_id, path, &witness.0)?
+        .recorded_capture_version(&document_id, path, &witness.0)?
         .ok_or(MediaWorkspaceError::VersionChanged)?;
     pinned.verify(cancel)?;
     drop(pinned);
