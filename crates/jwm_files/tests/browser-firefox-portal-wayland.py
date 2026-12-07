@@ -84,6 +84,8 @@ fields[0].focus();
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/":
+            self.server.page_requests.append(time.monotonic())
         if self.path != "/":
             self.send_error(404)
             return
@@ -157,6 +159,7 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
     with seat_context(root, "wayland") as seat, ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
         assert hasattr(seat, "key_after_browser_focus"), "owned native JWM seat required"
         server.events = []
+        server.page_requests = []
         fixture.verify_owned_socket(seat.wayland,seat.owner)
         fixture.run("dbus-update-activation-environment","WAYLAND_DISPLAY","GDK_BACKEND",
                     "XDG_CURRENT_DESKTOP","XDG_CONFIG_HOME","XDG_DATA_HOME",
@@ -182,7 +185,8 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                         stdout=log,stderr=log)
             desk.wait(lambda:trace.stat().st_size,"private D-Bus monitor")
             with (out / "browser.log").open("wb") as log:
-                env = dict(os.environ, MOZ_ENABLE_WAYLAND="1", XDG_SESSION_TYPE="wayland")
+                env = dict(os.environ, MOZ_ENABLE_WAYLAND="1", XDG_SESSION_TYPE="wayland",
+                           WAYLAND_DEBUG="client")
                 version = subprocess.check_output([str(firefox), "--version"], text=True,
                                                   timeout=10, env=env).strip()
                 assert re.search(r"^Mozilla Firefox \d+", version)
@@ -342,6 +346,24 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                     capture(out/f"{field}-failed.png")
                     raise
             assert len([row for row in server.events if row.get("kind") == "selection"]) == 2
+        except Exception:
+            browser_log = out / "browser.log"
+            keyboard = []
+            if browser_log.exists():
+                for line in browser_log.read_text(errors="replace").splitlines():
+                    if re.search(r"wl_keyboard@\d+\.(enter|leave|key|modifiers)\(", line):
+                        keyboard.append(line.strip())
+            print(json.dumps({"firefox_failure_diagnostic": {
+                              "fixture_requests": len(server.page_requests),
+                              "page_events": list(server.events),
+                              "browser_status": proc.poll() if proc is not None else None,
+                              "wayland_keyboard_event_count": len(keyboard),
+                              "last_wayland_keyboard_events": keyboard[-24:]}}), flush=True)
+            try:
+                seat.screenshot(out / "firefox-stage-failed.png")
+            except (OSError, subprocess.SubprocessError) as screenshot_error:
+                print(f"Firefox stage screenshot unavailable: {screenshot_error}", flush=True)
+            raise
         finally:
             if proc is not None and proc.poll() is None:
                 try:
