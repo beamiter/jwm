@@ -37,7 +37,8 @@ def focused_chooser_location(nodes):
         try:
             state = node.getState()
             if not (state.contains(pyatspi.STATE_FOCUSED) and
-                    state.contains(pyatspi.STATE_EDITABLE)):
+                    state.contains(pyatspi.STATE_EDITABLE) and
+                    state.contains(pyatspi.STATE_SHOWING)):
                 continue
             parent = node.parent
             for _ in range(16):
