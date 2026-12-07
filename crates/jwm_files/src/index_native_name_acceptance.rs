@@ -84,8 +84,12 @@ fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
     found
 }
 
-fn until(mut ready: impl FnMut() -> bool, reason: &str) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+fn until(ready: impl FnMut() -> bool, reason: &str) {
+    until_timeout(ready, reason, Duration::from_secs(8));
+}
+
+fn until_timeout(mut ready: impl FnMut() -> bool, reason: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     while !ready() {
         assert!(
             Instant::now() < deadline,

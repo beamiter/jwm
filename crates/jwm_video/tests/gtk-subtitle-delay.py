@@ -129,10 +129,12 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     def seek(seconds):
         track=value("Metadata").lookup_value("mpris:trackid",None).unpack();call(interface,"SetPosition",GLib.Variant("(ox)",(track,int(seconds*1_000_000))))
         wait(lambda:abs(value("Position").unpack()/1e6-seconds)<.06 and value("PlaybackStatus").unpack()=="Paused");time.sleep(.12)
-    def capture(name, expected_frame="in-cue"):
+    def capture(name, expected_frame="in-cue", *, since=None):
         main=wait(lambda:windows("^JWM Video$"))[0]
         file=root/(name+".png")
+        started=time.monotonic()
         subprocess.run(["import","-window",main,str(file)],check=True,timeout=5)
+        captured=time.monotonic()
         image=GdkPixbuf.Pixbuf.new_from_file(str(file))
         try:
             count, box=subtitle_pixels(image)
@@ -142,7 +144,9 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         frame=screenshot_clock(image,box)
         print(f"NATIVE_SUBTITLE_PNG {name} xid={main} video={box} "
               f"{image.get_width()}x{image.get_height()} white_video={count} "
-              f"position_us={pos} frame_band={frame}",flush=True)
+              f"position_us={pos} frame_band={frame} "
+              f"capture_ms={round((captured-started)*1000)} "
+              f"since_action_ms={None if since is None else round((captured-since)*1000)}",flush=True)
         assert frame == expected_frame, (name, "screenshot did not present requested frame band", frame, expected_frame)
         return count
     try:
@@ -180,8 +184,23 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
                     if parent.name=="Command palette":return True
                     parent=parent.parent
             return False
-        wait(reset_result);subprocess.run(["xdotool","key","Return"],check=True)
-        wait(lambda:delay.queryValue().currentValue==0);reset=capture("reset");assert abs(reset-baseline)<=10,(reset,baseline)
+        wait(reset_result)
+        reset_sent=time.monotonic()
+        subprocess.run(["xdotool","key","Return"],check=True)
+        wait(lambda:delay.queryValue().currentValue==0)
+        reset=capture("reset", since=reset_sent)
+        if abs(reset-baseline)>10:
+            # Keep the first-frame assertion. This second observation only
+            # distinguishes late presentation from persistent divergence;
+            # do not seek, change delay, or invoke reset a second time.
+            try:
+                after=capture("reset-followup", since=reset_sent)
+                print(f"NATIVE_SUBTITLE_RESET_FOLLOWUP first={reset} later={after} "
+                      f"baseline={baseline} status={value('PlaybackStatus').unpack()} "
+                      f"delay={delay.queryValue().currentValue}",flush=True)
+            except Exception as error:
+                print(f"NATIVE_SUBTITLE_RESET_FOLLOWUP unavailable: {type(error).__name__}",flush=True)
+        assert abs(reset-baseline)<=10,(reset,baseline)
         seek(1.4);before_earlier=capture("before-earlier", "early")
         delay.queryValue().currentValue=-.8;time.sleep(.15);earlier=capture("earlier", "early");assert earlier-before_earlier>=20,(earlier,before_earlier)
         call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(interface,"Rate",GLib.Variant("d",2.))))
@@ -198,7 +217,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     finally:
         if args.evidence_dir is not None:
             args.evidence_dir.mkdir(parents=True,exist_ok=True)
-            for stage in ("base","later","reset","before-earlier","earlier"):
+            for stage in ("base","later","reset","reset-followup","before-earlier","earlier"):
                 image=root/(stage+".png")
                 if image.is_file():
                     shutil.copyfile(image,args.evidence_dir/image.name)
