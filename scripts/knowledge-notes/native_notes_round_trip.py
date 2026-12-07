@@ -164,7 +164,7 @@ def pid_for_window(window):
     return int(match[1]) if match else None
 
 
-def click(node, atspi, window):
+def control_center(node, atspi):
     component = node.get_component_iface()
     if component is None:
         raise RuntimeError("target has no accessible component")
@@ -172,11 +172,15 @@ def click(node, atspi, window):
     bounds = component.get_extents(atspi.CoordType.WINDOW)
     if bounds.width <= 0 or bounds.height <= 0 or min(bounds.x, bounds.y) < 0:
         raise RuntimeError("control has no visible window bounds")
-    xdotool(
-        "mousemove", "--window", window,
-        str(bounds.x + bounds.width // 2), str(bounds.y + bounds.height // 2),
-        "click", "1",
-    )
+    return bounds.x + bounds.width // 2, bounds.y + bounds.height // 2
+
+
+def click_center(window, center):
+    xdotool("mousemove", "--window", window, *map(str, center), "click", "1")
+
+
+def click(node, atspi, window):
+    click_center(window, control_center(node, atspi))
 
 
 def main():
@@ -419,15 +423,21 @@ def main():
                 for node in traverse(notes_app)), transient)
             xdotool("type", "--clearmodifiers", "video")
             command = "插入 Video A–B 片段"
-            option = until(command, lambda: named(
-                traverse(notes_app), command, Atspi,
-                {roles.PUSH_BUTTON, roles.LIST_ITEM}, require_action=True), transient)
-            # Notes draws this menu itself. Its accessible row exposes the
-            # rendered bounds, but DoAction did not dispatch in the X11 runner.
-            # Use the actual pointer path, as with the canvas editor.
+            def visible_command_center():
+                root = app(notes_pid)
+                if root is None:
+                    return None
+                option = named(traverse(root), command, Atspi,
+                               {roles.PUSH_BUTTON, roles.LIST_ITEM}, require_action=True)
+                return control_center(option, Atspi) if option is not None else None
+
+            # Query edits may replace a palette row between reading its name
+            # and its bounds. Reacquire only the observation before emitting
+            # exactly one click; do not retry an already emitted input event.
+            center = until(command, visible_command_center, transient)
             if xdotool("getwindowfocus") != wid or pid_for_window(wid) != notes_pid:
                 raise RuntimeError("owned Notes window lost focus before selecting Video capture")
-            click(option, Atspi, wid)
+            click_center(wid, center)
             print("Clicked the exact Video capture command in the owned Notes window", flush=True)
             until("visible scoped source picker", lambda: any(
                 node.get_name() == "选择已收录的 Video 文件" and
