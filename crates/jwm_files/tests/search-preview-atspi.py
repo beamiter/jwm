@@ -4,6 +4,7 @@
 import argparse
 from collections import deque
 import json
+import os
 import time
 
 import gi
@@ -39,6 +40,32 @@ def descendants(root, budget=150):
                 queue.append(child)
 
 
+def text_geometry(atspi, glib, iface):
+    """Report a window-relative AT-SPI Text coordinate round trip."""
+    try:
+        coords = atspi.CoordType.WINDOW
+        char = atspi.Text.get_character_extents(iface, 0, coords)
+        span = atspi.Text.get_range_extents(iface, 0, 5, coords)
+
+        def as_box(rect):
+            if rect is None:
+                return None
+            return [rect.x, rect.y, rect.width, rect.height]
+
+        first, five = as_box(char), as_box(span)
+        if not (first and five and min(first[2:]) > 0 and min(five[2:]) > 0):
+            return {"state": "non_positive_extents", "char": first, "range": five}
+        x, y, w, h = first
+        offset = atspi.Text.get_offset_at_point(iface, x + min(1, (w - 1) // 2),
+                                                y + h // 2, coords)
+        return {
+            "state": "valid" if offset == 0 else "offset_mismatch",
+            "char": first, "range": five, "offset": offset, "coord_type": "window",
+        }
+    except glib.Error as exc:
+        return {"state": "geometry_call_error", "error": str(exc)}
+
+
 def inspect(atspi, pid, mode, path, line):
     desktop = atspi.get_desktop(0)
     if desktop is None:
@@ -68,7 +95,14 @@ def inspect(atspi, pid, mode, path, line):
                 continue
             description = item.get_description()
             if mode == "control" or (name == f"只读文本预览：{path}" and "Esc" in (description or "")):
-                return {"name": name, "description": description, "first_line": first}
+                receipt = {"name": name, "description": description, "first_line": first}
+                if mode in ("control", "preview") and os.getenv("JWM_FILES_ATSPI_GEOMETRY") == "1":
+                    from gi.repository import GLib
+
+                    if count < 5:
+                        raise ValueError("geometry fixture requires five visible characters")
+                    receipt["geometry"] = text_geometry(atspi, GLib, text)
+                return receipt
     return None
 
 
