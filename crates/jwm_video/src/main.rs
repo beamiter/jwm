@@ -1,3 +1,4 @@
+mod citation_tracks;
 mod knowledge_launch;
 mod palette;
 mod timeline;
@@ -929,6 +930,15 @@ fn open_window(
                 )
                 .map(|generation| {
                     if let Some(reply) = launch.reply {
+                        let choose_tracks = gtk::Button::with_label("Choose citation tracks…");
+                        let weak_parent = window.downgrade();
+                        let track_engine = engine.clone();
+                        choose_tracks.connect_clicked(move |_| {
+                            if let Some(parent) = weak_parent.upgrade() {
+                                citation_tracks::show(&parent, &track_engine, generation);
+                            }
+                        });
+                        tracks.append(&choose_tracks);
                         let send = gtk::Button::with_label("Send A–B to Notes");
                         let engine = engine.clone();
                         let status = status.clone();
