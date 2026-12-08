@@ -91,11 +91,21 @@ jobs:
             --binary target/native-apps/debug/jwm-image-viewer \
             --evidence artifacts/native-apps/regions
       - name: Verify independent large Picture windows in one Viewer process
+        id: picture-two-windows
         timeout-minutes: 3
         run: |
           /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
             --binary target/native-apps/debug/jwm-image-viewer \
             --evidence artifacts/native-apps/regions-two-windows --two-windows
+      - name: Upload Picture two-window evidence
+        if: ${{ !cancelled() && (steps.picture-two-windows.outcome == 'success' || steps.picture-two-windows.outcome == 'failure') }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: picture-two-windows-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/native-apps/regions-two-windows
+          if-no-files-found: error
+          retention-days: 7
       - name: Exercise native live theme inheritance on a private IPC endpoint
         run: /usr/bin/python3 scripts/test-native-app-theme.py --evidence-dir artifacts/native-app-theme
       - name: Exercise native Wayland input and software surfaces at 1x and 2x
