@@ -1,10 +1,14 @@
 //! Source-space tiles are chosen from the inverse current viewport, center first.
 use super::*;
+use jwm_content_image::region_credit::ByteBudget;
 use region::{Plan, Source};
 use std::{
     collections::VecDeque,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
+static TILE_CREDIT: LazyLock<ByteBudget> = LazyLock::new(|| ByteBudget::new(128 * 1024 * 1024));
+
 struct Cell {
     key: Plan,
     extent: Plan,
@@ -23,6 +27,7 @@ impl Drop for Job {
 }
 pub(super) struct Tiles {
     source: Source,
+    credit: ByteBudget,
     cells: VecDeque<Cell>,
     visible: Vec<Plan>,
     wanted: usize,
@@ -35,6 +40,7 @@ impl Tiles {
     pub fn new(source: Source) -> Self {
         Self {
             source,
+            credit: TILE_CREDIT.clone(),
             cells: VecDeque::new(),
             visible: Vec::new(),
             wanted: 0,
@@ -89,6 +95,29 @@ impl Tiles {
             height: (key.y + key.height + step).min(h) - y,
             step,
         };
+        let Some(costs) = worker::region_credit_cost(extent) else {
+            self.error = Some("分区解码计划无效。".into());
+            return;
+        };
+        if costs.into_iter().sum::<u64>() > self.credit.limit() {
+            self.error = Some("分区解码计划超出内存限额。".into());
+            return;
+        }
+        let credit = loop {
+            if let Some(credit) = self.credit.reserve(&costs) {
+                break credit;
+            }
+            // Leave valid visible tiles in place under temporary pressure.
+            // A later poll retries only the current viewport after release.
+            let Some(stale) = self
+                .cells
+                .iter()
+                .position(|cell| !self.visible.contains(&cell.key))
+            else {
+                return;
+            };
+            self.cells.remove(stale);
+        };
         let source = self.source.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
@@ -97,7 +126,9 @@ impl Tiles {
             .name("viewer-region".into())
             .spawn(move || {
                 let result = verify_image_source(&source.file, &source.path, source.version)
-                    .and_then(|()| worker::region(&source.file, extent, &flag))
+                    .and_then(|()| {
+                        worker::region_credited(&source.file, extent, &flag, Some(credit))
+                    })
                     .and_then(|image| {
                         verify_image_source(&source.file, &source.path, source.version)?;
                         Ok(image)
@@ -326,6 +357,80 @@ mod tests {
         let cancelled = job.cancel.clone();
         drop(tiles);
         assert!(cancelled.load(Ordering::Relaxed));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn credit_pressure_keeps_visible_cells_and_retries_only_latest_missing_tile() {
+        let path = std::env::temp_dir().join(format!(
+            "jwm-region-credit-pressure-{}.ppm",
+            std::process::id()
+        ));
+        let mut file_bytes = b"P6\n4 1\n255\n".to_vec();
+        file_bytes.extend_from_slice(&[11, 21, 31, 12, 22, 32, 13, 23, 33, 14, 24, 34]);
+        fs::write(&path, file_bytes).unwrap();
+        let (file, version) = open_image_file(&path).unwrap();
+        let header = region::Header::probe(&file).unwrap().unwrap();
+        let mut tiles = Tiles::new(Source {
+            file: Arc::new(file),
+            path: path.clone(),
+            version,
+            header,
+        });
+        tiles.credit = ByteBudget::new(8192);
+        let key = |x| Plan {
+            x,
+            y: 0,
+            width: 1,
+            height: 1,
+            step: 1,
+        };
+        for x in [0, 3] {
+            let plan = key(x);
+            let image = worker::region_credited(
+                &tiles.source.file,
+                plan,
+                &AtomicBool::new(false),
+                Some(
+                    tiles
+                        .credit
+                        .reserve(&worker::region_credit_cost(plan).unwrap())
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+            tiles.cells.push_back(Cell {
+                key: plan,
+                extent: plan,
+                image: surface(image).unwrap(),
+            });
+        }
+
+        let pinned = tiles.credit.reserve(&[4096]).unwrap();
+        tiles.visible = vec![key(0), key(1)];
+        assert!(!tiles.poll());
+        assert!(tiles.job.is_none() && tiles.error.is_none());
+        assert_eq!(tiles.cells.len(), 1);
+        assert_eq!(tiles.cells[0].key, key(0));
+        assert_eq!(tiles.credit.used(), 4096 + 16);
+
+        tiles.visible = vec![key(0), key(2)];
+        drop(pinned);
+        assert!(!tiles.poll());
+        assert_eq!(tiles.job.as_ref().unwrap().key, key(2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !tiles.poll() {
+            assert!(Instant::now() < deadline, "latest tile was not decoded");
+            std::thread::yield_now();
+        }
+        assert!(tiles.error.is_none() && tiles.job.is_none());
+        assert_eq!(tiles.cells.len(), 2);
+        assert_eq!(tiles.cells[0].key, key(0));
+        assert_eq!(tiles.cells[1].key, key(2));
+        let bytes = tiles.cells[1].image.data().unwrap();
+        assert_eq!(&bytes[4..8], &0xff0d_1721_u32.to_ne_bytes());
+        drop(bytes);
+        drop(tiles);
         fs::remove_file(path).unwrap();
     }
 
