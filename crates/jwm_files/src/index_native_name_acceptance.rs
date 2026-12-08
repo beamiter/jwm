@@ -2092,7 +2092,11 @@ fn native_search_preview_copies_only_selected_unicode_text() {
             let expected_body = body(which);
             let row = results.row_at_index(i32::try_from(which).unwrap()).unwrap();
             assert_eq!(
-                row.child().and_downcast::<gtk::Label>().unwrap().text().as_str(),
+                row.child()
+                    .and_downcast::<gtk::Label>()
+                    .unwrap()
+                    .text()
+                    .as_str(),
                 expected_path.as_str()
             );
             if results.selected_row().as_ref() != Some(&row) || !row.has_focus() {
@@ -2114,7 +2118,9 @@ fn native_search_preview_copies_only_selected_unicode_text() {
             until(
                 || {
                     path.text().as_str() == expected_path.as_str()
-                        && buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str()
+                        && buffer
+                            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                            .as_str()
                             == expected_body.as_str()
                 },
                 "preview loaded the exact three lines",
