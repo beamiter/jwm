@@ -695,6 +695,17 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 results.select_row(Some(row));
                 assert!(row.grab_focus());
                 external_preview_accessibility("row_before", path, "");
+                if let Some(directory) = &selection_gate {
+                    until_timeout(
+                        || {
+                            directory
+                                .join(format!("{name}.selection-handled"))
+                                .is_file()
+                        },
+                        "Orca handled selection before the Space preview shortcut",
+                        Duration::from_secs(18),
+                    );
+                }
                 let hold = std::env::var("JWM_FILE_SEARCH_ORCA_PENDING_FILE")
                     .map_or(name == "alpha", |pending| pending == name);
                 crate::index_search_ui::hold_test_preview_completion(hold);
@@ -708,13 +719,6 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                     until(
                         || read_preview().as_str() == first_line,
                         "the expected preview loaded before the external AT-SPI check",
-                    );
-                }
-                if let Some(directory) = &selection_gate {
-                    until_timeout(
-                        || directory.join(format!("{name}.selection-handled")).is_file(),
-                        "Orca handled selection of the exact result before Tab changes GTK focus",
-                        Duration::from_secs(18),
                     );
                 }
                 send_key("Tab");

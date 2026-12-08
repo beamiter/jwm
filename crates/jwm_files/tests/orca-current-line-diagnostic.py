@@ -338,8 +338,8 @@ def observe_second_selection(root, handshake, name, proc):
                 if receipt:
                     return receipt
 
-        witness = until(selection_dispatched, f"no selection callback for exact {name} before Tab")
-        (root / "selection-before-tab.json").write_text(
+        witness = until(selection_dispatched, f"no selection callback for exact {name} before Space")
+        (root / "selection-before-space.json").write_text(
             json.dumps({"result": name, **witness}) + "\n")
         gate.touch()
 
@@ -362,7 +362,7 @@ def exercise_files(root, executable, trace):
             order.reverse()
         print(json.dumps({"preview_order": [name for name, _ in order]}), flush=True)
         for visit, (name, other) in enumerate(order):
-            if visit == 1 and os.environ["JWM_FILE_SEARCH_ORCA_SELECTION_TIMING"] == "after-selection-callback":
+            if visit == 1 and os.environ["JWM_FILE_SEARCH_ORCA_SELECTION_TIMING"] == "after-selection-before-space":
                 observe_second_selection(root, handshake, name, proc)
             marker = handshake / f"{name}.ready"
 
