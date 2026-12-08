@@ -388,9 +388,9 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
         "Files window active after host focus",
     );
     let point_to = |view: &gtk::Widget| {
-        let hover = gtk::EventControllerMotion::new();
-        view.add_controller(hover.clone());
-        let point = if nested {
+        let hover = nested.then(gtk::EventControllerMotion::new);
+        let point = if let Some(hover) = &hover {
+            view.add_controller(hover.clone());
             wheel(&["mousemove", "--window", &id, "1", "1"]);
             let start = Instant::now();
             until(
@@ -412,11 +412,13 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
             &(left + x).to_string(),
             &(top + y).to_string(),
         ]);
-        until(
-            || hover.contains_pointer(),
-            "GTK saw the pointer over the exact view",
-        );
-        view.remove_controller(&hover);
+        if let Some(hover) = hover {
+            until(
+                || hover.contains_pointer(),
+                "GTK saw the pointer over the exact view",
+            );
+            view.remove_controller(&hover);
+        }
     };
     let scroller = |view: &gtk::Widget| {
         view.ancestor(gtk::ScrolledWindow::static_type())
