@@ -324,6 +324,7 @@ def observe_second_selection(root, handshake, name, proc):
         log.seek(0, os.SEEK_END)
         (handshake / f"{name}.observer-armed").touch()
         offset = log.tell()
+
         def selection_dispatched():
             nonlocal offset
             if proc.poll() is not None:
@@ -501,6 +502,15 @@ def main(root, files=None):
 
         until(lambda: focus_is("First button"), "independent AT-SPI did not observe initial focus")
         debug = root / "orca-debug.log"
+        # A buffered file can make a completed callback invisible to the live gate.
+        # Customize only the synthetic Orca profile allocated by this workflow.
+        marker = "JWM_ORCA_DIAGNOSTIC_LINE_BUFFERED"
+        customizations = Path(os.environ["XDG_DATA_HOME"]) / "orca" / "orca-customizations.py"
+        customizations.parent.mkdir(mode=0o700, exist_ok=True)
+        with customizations.open("x", encoding="utf-8") as config:
+            config.write("from orca import debug\n"
+                         "debug.debugFile.reconfigure(line_buffering=True)\n"
+                         f"debug.debugFile.write({(marker + chr(10))!r})\n")
         if speech_service.poll() is not None:
             raise RuntimeError(f"private Speech Dispatcher exited with status {speech_service.returncode}")
         with socket.socket(socket.AF_UNIX) as probe_socket:
@@ -512,7 +522,8 @@ def main(root, files=None):
         observer.start()
         os.environ["SPEECHD_ADDRESS"] = f"unix_socket:{observer_path}"
         orca_proc = start("orca", "orca", "--enable=speech", "--disable=braille", f"--debug-file={debug}")
-        until(debug.is_file, "Orca did not create its debug trace")
+        until(lambda: debug.is_file() and marker in debug.read_text(errors="replace"),
+              "Orca did not confirm line buffering in its synthetic profile")
         time.sleep(3)
         # Orca can still be reading the initial window even several seconds
         # after focus. Observe a complete quiet window before injecting Tab.
