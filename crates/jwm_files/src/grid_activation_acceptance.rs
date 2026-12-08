@@ -289,3 +289,182 @@ fn native_primary_grid_factory_is_deferred_and_activation_keeps_shared_state() {
         "GTK deferred primary grid: initial list factory absent; first toggle realized native rows; shared model/selection survived switches and watch scan; thumbnail action retained; one activation/Back history step"
     );
 }
+
+#[test]
+#[ignore = "requires private X11, XTEST and xdotool"]
+fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
+    assert_eq!(
+        std::env::var_os("JWM_FILES_GRID_WHEEL_PRIVATE_DISPLAY"),
+        std::env::var_os("DISPLAY").filter(|value| !value.is_empty())
+    );
+    assert!(std::env::var_os("JWM_FILES_GRID_WHEEL_PRIVATE_DISPLAY").is_some());
+    gtk::init().unwrap();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "jwm-grid-wheel-{}-{nonce}",
+        std::process::id()
+    )));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&fixture.0)
+        .unwrap();
+    let source = fixture.0.join("directory");
+    let state = fixture.0.join("state");
+    fs::create_dir(&source).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    for i in 0..180 {
+        fs::write(source.join(format!("row-{i:03}.txt")), b"sample").unwrap();
+    }
+    view_preferences::initialize_for_test(Some(fixture.0.clone()), Some(state));
+    until(view_preferences::is_idle, "private wheel preferences loaded");
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.GridWheelAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let window = app
+        .active_window()
+        .unwrap()
+        .downcast::<gtk::ApplicationWindow>()
+        .unwrap();
+    let find = |name: &str| {
+        descendants(window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == name)
+            .unwrap()
+    };
+    let grid = find("jwm-files-grid").downcast::<gtk::GridView>().unwrap();
+    let list = find("jwm-files-list").downcast::<gtk::ListView>().unwrap();
+    let zoom = find("jwm-files-zoom-reset")
+        .downcast::<gtk::Button>()
+        .unwrap();
+    let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let rows = selection.model().and_downcast::<FileRowModel>().unwrap();
+    let wheel = |args: &[&str]| {
+        let result = std::process::Command::new("timeout")
+            .args(["5s", "xdotool"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "xdotool {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let action =
+        |name: &str| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    until(
+        || at(&window, &source, &rows, 180) && list.is_mapped(),
+        "wheel fixture mapped",
+    );
+    let pid = std::process::id().to_string();
+    let ids = wheel(&[
+        "search",
+        "--all",
+        "--onlyvisible",
+        "--pid",
+        &pid,
+        "--name",
+        ".",
+    ]);
+    let mut ids = ids.lines();
+    let id = ids.next().expect("mapped test window");
+    assert!(ids.next().is_none());
+    wheel(&["windowfocus", "--sync", id]);
+    let point_to = |view: &gtk::Widget| {
+        let p = view
+            .compute_point(&window, &gtk::graphene::Point::new(35.0, 40.0))
+            .unwrap();
+        wheel(&[
+            "mousemove",
+            "--window",
+            id,
+            &(p.x() as i32).to_string(),
+            &(p.y() as i32).to_string(),
+        ]);
+    };
+    let scroller = |view: &gtk::Widget| {
+        view.ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap()
+    };
+    let has_tile_size = |pixels: i32| {
+        descendants(grid.upcast_ref()).into_iter().any(|widget| {
+            widget
+                .downcast::<gtk::Box>()
+                .ok()
+                .filter(|tile| tile.has_css_class("jwm-file-tile") && tile.is_mapped())
+                .and_then(|tile| tile.first_child().and_downcast::<gtk::Image>())
+                .is_some_and(|image| image.pixel_size() == pixels)
+        })
+    };
+    let ctrl = |button| {
+        wheel(&["keydown", "Control_L", "click", button, "keyup", "Control_L"]);
+    };
+    let settle = || {
+        let start = Instant::now();
+        until(
+            || start.elapsed() >= Duration::from_millis(350),
+            "native scroll settled",
+        );
+    };
+
+    selection.set_selected(named_row(&rows, "row-000.txt"));
+    action("win.show-grid");
+    let vertical = scroller(grid.upcast_ref()).vadjustment();
+    until(
+        || grid.is_mapped() && has_tile_size(40) && vertical.upper() > vertical.page_size(),
+        "the icon grid has its normal icon size and can scroll",
+    );
+    point_to(grid.upcast_ref());
+    ctrl("4");
+    until(
+        || zoom.label().as_deref() == Some("150%") && has_tile_size(56),
+        "Ctrl+wheel up enlarges the actual tile icon",
+    );
+    ctrl("4");
+    settle();
+    assert_eq!(zoom.label().as_deref(), Some("150%"));
+    ctrl("5");
+    until(|| has_tile_size(40), "Ctrl+wheel down returns to normal");
+    ctrl("5");
+    until(
+        || zoom.label().as_deref() == Some("75%") && has_tile_size(32),
+        "Ctrl+wheel down shrinks the actual tile icon",
+    );
+    vertical.set_value(0.0);
+    ctrl("5");
+    settle();
+    assert!(vertical.value().abs() < f64::EPSILON);
+    assert_eq!(zoom.label().as_deref(), Some("75%"));
+    wheel(&["click", "5"]);
+    until(|| vertical.value() > 0.0, "plain wheel still scrolls the grid");
+    assert_eq!(zoom.label().as_deref(), Some("75%"));
+    assert_eq!(
+        selected_name(&selection, &rows).as_deref(),
+        Some(OsStr::new("row-000.txt"))
+    );
+
+    action("win.show-list");
+    until(|| list.is_mapped(), "list mode mapped again");
+    point_to(list.upcast_ref());
+    ctrl("4");
+    settle();
+    assert_eq!(zoom.label().as_deref(), Some("75%"));
+    action("win.zoom-reset");
+    assert_eq!(zoom.label().as_deref(), Some("100%"));
+    window.close();
+    println!("Native X11 grid wheel: 75/100/150%, exact selection, bounds, normal scroll and list isolation verified");
+}

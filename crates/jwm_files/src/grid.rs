@@ -105,6 +105,44 @@ impl GridZoom {
         }
     }
 
+    fn install_wheel(&self) {
+        use gtk::gdk::ModifierType as Mod;
+
+        let wheel = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::BOTH_AXES
+                | gtk::EventControllerScrollFlags::DISCRETE,
+        );
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let view_weak = self.view.clone();
+        wheel.connect_scroll(move |controller, dx, dy| {
+            let state = controller.current_event_state();
+            if !state.contains(Mod::CONTROL_MASK)
+                || state.intersects(
+                    Mod::SHIFT_MASK | Mod::ALT_MASK | Mod::SUPER_MASK | Mod::META_MASK,
+                )
+                || !dy.is_finite()
+                || dy.abs() <= dx.abs()
+            {
+                return glib::Propagation::Proceed;
+            }
+            let action = if dy < 0.0 {
+                "win.zoom-in"
+            } else {
+                "win.zoom-out"
+            };
+            if let Some(view) = view_weak.upgrade()
+                && WidgetExt::activate_action(&view, action, None).is_ok()
+            {
+                // At the limits the modifier still means zoom, not scroll.
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        if let Some(view) = self.view.upgrade() {
+            view.add_controller(wheel);
+        }
+    }
+
     pub(crate) fn install_actions(
         &self,
         app: &gtk::Application,
@@ -139,6 +177,7 @@ impl GridZoom {
             window.add_action(&action);
             app.set_accels_for_action(&format!("win.{name}"), accels);
         }
+        self.install_wheel();
     }
 }
 
