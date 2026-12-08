@@ -415,6 +415,19 @@ jobs:
           cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked "$test_name" -- --exact --ignored --nocapture
+      - name: Verify native X11 copy of selected search preview text
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' bash -ec '
+              profile=$(mktemp -d)
+              trap "rm -rf -- \"$profile\"" EXIT
+              export XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache"
+              export XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state"
+              export JWM_FILE_SEARCH_PRIVATE_DISPLAY="$DISPLAY"
+              cargo test --locked index_native_name_acceptance::native_search_preview_copies_only_selected_unicode_text -- --exact --ignored --nocapture
+            '
       - name: Verify Ctrl-wheel resizes actual grid icons under private X11
         working-directory: crates/jwm_files
         timeout-minutes: 2

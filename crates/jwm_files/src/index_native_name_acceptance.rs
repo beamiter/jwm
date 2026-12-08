@@ -2006,3 +2006,182 @@ fn native_search_replaces_visible_panel_after_its_directory_changes() {
     browser.close();
     println!("SCOPE_GATE: stale visible panel was replaced and exact new scope opened");
 }
+
+#[test]
+#[ignore = "requires a private X11 display with XTEST and a session bus"]
+fn native_search_preview_copies_only_selected_unicode_text() {
+    let display = std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY").expect("private display");
+    assert_eq!(
+        std::env::var_os("DISPLAY").as_deref(),
+        Some(display.as_os_str())
+    );
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    assert!(std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some());
+    gtk::init().unwrap();
+
+    let fixture = Fixture::new();
+    let root = fixture.0.join("copy-preview-root");
+    let cases = [
+        ("alpha", "洞口 α / café %203"),
+        ("beta", "北京 β / cafe\u{0301} +4"),
+    ];
+    let body = |which: usize| {
+        let (folder, extract) = cases[which];
+        format!("{folder} first line\n{extract}\n{folder} last line")
+    };
+    for (which, (folder, _)) in cases.iter().enumerate() {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("same-preview.txt"), body(which)).unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SelectedPreviewCopyAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &root,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let browser = app.active_window().unwrap();
+    let (_, _, model) = primary(&browser);
+    until(|| model.n_items() == 2, "preview test root loaded");
+    action(&browser, "win.search-subdirectories");
+    until(
+        || panel(&app).is_some_and(|window| window.is_mapped()),
+        "search exists on the private display",
+    );
+    let pane = panel(&app).unwrap();
+    let query: gtk::Entry = named(&pane, "jwm-files-index-query");
+    let results: gtk::ListBox = named(&pane, "jwm-files-index-results");
+    let status: gtk::Label = named(&pane, "jwm-files-index-status");
+    let preview: gtk::TextView = named(&pane, "jwm-files-index-preview-text");
+    let path: gtk::Label = named(&pane, "jwm-files-index-preview-path");
+    until(
+        || status.text().starts_with("目录已读取"),
+        "recursive index ready",
+    );
+    query.set_text("same-preview.txt");
+    query.emit_activate();
+    until(
+        || results.row_at_index(1).is_some() && results.row_at_index(2).is_none(),
+        "both same-name matches present",
+    );
+
+    let target = gtk::Window::builder()
+        .application(&app)
+        .title("Private Files Preview Paste Target")
+        .build();
+    let paste = gtk::Entry::new();
+    target.set_child(Some(&paste));
+    let xdo = |args: &[&str]| private_xdotool(&display, args);
+    let clipboard = gtk::prelude::WidgetExt::display(&browser).clipboard();
+    let changed = Rc::new(std::cell::Cell::new(false));
+    let handler = clipboard.connect_changed({
+        let changed = changed.clone();
+        move |_| changed.set(true)
+    });
+
+    for order in [[0_usize, 1], [1, 0]] {
+        clipboard.set_text("private stale clipboard sentinel");
+        for which in order {
+            let (folder, extract) = cases[which];
+            let expected_path = format!("{folder}/same-preview.txt");
+            let expected_body = body(which);
+            let row = results.row_at_index(i32::try_from(which).unwrap()).unwrap();
+            assert_eq!(
+                row.child().and_downcast::<gtk::Label>().unwrap().text().as_str(),
+                expected_path.as_str()
+            );
+            if results.selected_row().as_ref() != Some(&row) || !row.has_focus() {
+                private_x11_search_key("alt+Down");
+                until(
+                    || results.selected_row().is_some_and(|row| row.has_focus()),
+                    "search focus moved to an exact result",
+                );
+                if results.selected_row().as_ref() != Some(&row) {
+                    private_x11_search_key(if which == 0 { "Up" } else { "Down" });
+                }
+            }
+            until(
+                || row.has_focus() && results.selected_row().as_ref() == Some(&row),
+                "native navigation selected the exact same-name result",
+            );
+            private_x11_search_key("space");
+            let buffer = preview.buffer();
+            until(
+                || {
+                    path.text().as_str() == expected_path.as_str()
+                        && buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str()
+                            == expected_body.as_str()
+                },
+                "preview loaded the exact three lines",
+            );
+            private_x11_search_key("Tab");
+            until(
+                || preview.has_focus(),
+                "native Tab focused the read-only body",
+            );
+            assert!(!preview.is_editable());
+            for key in ["ctrl+Home", "Down", "Home", "shift+End"] {
+                private_x11_search_key(key);
+            }
+            until(
+                || {
+                    buffer.selection_bounds().is_some_and(|(start, end)| {
+                        start.line() == 1 && buffer.text(&start, &end, true).as_str() == extract
+                    })
+                },
+                "native keys selected line two without its newline",
+            );
+            changed.set(false);
+            private_x11_search_key("ctrl+c");
+            until(|| changed.get(), "native copy published selected text");
+            assert_eq!(clipboard_text(&clipboard).as_bytes(), extract.as_bytes());
+            assert!(preview.has_focus());
+
+            paste.set_text("");
+            target.present();
+            until(|| target.is_mapped(), "private paste target mapped");
+            assert!(paste.grab_focus());
+            let pid = std::process::id().to_string();
+            let owned = xdo(&[
+                "search",
+                "--all",
+                "--onlyvisible",
+                "--pid",
+                &pid,
+                "--name",
+                "^Private Files Preview Paste Target$",
+            ]);
+            assert_eq!(xdo(&["getwindowpid", &owned]), pid);
+            xdo(&["windowfocus", "--sync", &owned]);
+            assert_eq!(xdo(&["getwindowfocus"]), owned);
+            xdo(&["key", "--clearmodifiers", "ctrl+v"]);
+            until(
+                || !paste.text().is_empty(),
+                "native paste reached the owned editor",
+            );
+            assert_eq!(paste.text().as_bytes(), extract.as_bytes());
+            target.set_visible(false);
+            private_x11_search_key("Escape");
+            until(
+                || !preview.is_mapped() && row.has_focus(),
+                "Escape returned to the exact result",
+            );
+            assert_eq!(
+                fs::read(root.join(folder).join("same-preview.txt")).unwrap(),
+                body(which).as_bytes()
+            );
+        }
+    }
+    clipboard.disconnect(handler);
+    target.close();
+    pane.close();
+    browser.close();
+    println!(
+        "Native X11 preview copy: four exact Unicode selections pasted; source bytes and result focus preserved"
+    );
+}
