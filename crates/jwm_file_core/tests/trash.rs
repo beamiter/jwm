@@ -2,12 +2,13 @@
 
 use jwm_file_core::{Cancellation, FileKind, list_home_trash};
 use std::{
-    fs,
+    fs::{self, DirBuilder},
     os::unix::{
         ffi::OsStrExt,
-        fs::{PermissionsExt, symlink},
+        fs::{DirBuilderExt, PermissionsExt, symlink},
     },
     path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -19,9 +20,18 @@ impl Fixture {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("jwm-trash-test-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path).unwrap();
+        Self::with_nonce(nonce)
+    }
+
+    fn with_nonce(nonce: u128) -> Self {
+        // Parallel tests can observe the same clock tick.
+        static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+        let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "jwm-trash-test-{}-{nonce}-{sequence}",
+            std::process::id()
+        ));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
 
@@ -37,6 +47,35 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn parallel_fixtures_with_the_same_clock_tick_get_distinct_private_roots() {
+    const COUNT: usize = 8;
+    let ready = std::sync::Barrier::new(COUNT);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..COUNT)
+            .map(|_| {
+                scope.spawn(|| {
+                    ready.wait();
+                    Fixture::with_nonce(0)
+                })
+            })
+            .collect();
+        // Keep earlier roots alive until every other fixture has created its root.
+        let fixtures: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        let roots: std::collections::HashSet<_> = fixtures.iter().map(|root| &root.0).collect();
+        assert_eq!(roots.len(), COUNT);
+        for root in roots {
+            assert_eq!(
+                fs::metadata(root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    });
 }
 
 #[test]
