@@ -291,14 +291,32 @@ fn native_primary_grid_factory_is_deferred_and_activation_keeps_shared_state() {
 }
 
 #[test]
-#[ignore = "requires private X11, XTEST and xdotool"]
+#[ignore = "requires controlled X11 or nested native Wayland input"]
 fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
-    assert_eq!(
-        std::env::var_os("JWM_FILES_GRID_WHEEL_PRIVATE_DISPLAY"),
-        std::env::var_os("DISPLAY").filter(|value| !value.is_empty())
+    use crate::bench_ui::wheel_probe::{native_target, xdotool};
+
+    let display = std::env::var("JWM_FILES_GRID_WHEEL_PRIVATE_DISPLAY").unwrap();
+    assert!(
+        display
+            .strip_prefix(':')
+            .is_some_and(|id| id.parse::<u32>().is_ok())
     );
-    assert!(std::env::var_os("JWM_FILES_GRID_WHEEL_PRIVATE_DISPLAY").is_some());
+    let nested = std::env::var_os("JWM_FILE_WHEEL_PARENT_WINDOW").is_some();
+    if nested {
+        assert!(std::env::var_os("DISPLAY").is_none());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+    } else {
+        assert_eq!(std::env::var("DISPLAY").as_deref(), Ok(display.as_str()));
+    }
     gtk::init().unwrap();
+    assert_eq!(
+        gtk::gdk::Display::default().unwrap().type_().name(),
+        if nested {
+            "GdkWaylandDisplay"
+        } else {
+            "GdkX11Display"
+        }
+    );
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -352,50 +370,53 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
         .unwrap();
     let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
     let rows = selection.model().and_downcast::<FileRowModel>().unwrap();
-    let wheel = |args: &[&str]| {
-        let result = std::process::Command::new("timeout")
-            .args(["5s", "xdotool"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "xdotool {args:?}: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        String::from_utf8(result.stdout).unwrap()
-    };
+    let wheel = |args: &[&str]| xdotool(&display, args);
     let action =
         |name: &str| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
     until(
         || at(&window, &source, &rows, 180) && list.is_mapped(),
         "wheel fixture mapped",
     );
-    let pid = std::process::id().to_string();
-    let ids = wheel(&[
-        "search",
-        "--all",
-        "--onlyvisible",
-        "--pid",
-        &pid,
-        "--name",
-        ".",
-    ]);
-    let mut ids = ids.lines();
-    let id = ids.next().expect("mapped test window");
-    assert!(ids.next().is_none());
-    wheel(&["windowfocus", "--sync", id]);
+    until(
+        || window.is_active() || !nested,
+        "owned native Wayland focus",
+    );
+    let (id, left, top) = native_target(window.upcast_ref(), &display, nested);
+    wheel(&["windowfocus", "--sync", &id]);
+    until(
+        || window.is_active(),
+        "Files window active after host focus",
+    );
     let point_to = |view: &gtk::Widget| {
-        let p = view
-            .compute_point(&window, &gtk::graphene::Point::new(35.0, 40.0))
-            .unwrap();
+        let hover = gtk::EventControllerMotion::new();
+        view.add_controller(hover.clone());
+        let point = if nested {
+            wheel(&["mousemove", "--window", &id, "1", "1"]);
+            let start = Instant::now();
+            until(
+                || start.elapsed() >= Duration::from_millis(100),
+                "host pointer moved to known position",
+            );
+            gtk::graphene::Point::new(view.width() as f32 * 0.65, 110.0)
+        } else {
+            gtk::graphene::Point::new(35.0, 40.0)
+        };
+        let p = view.compute_point(&window, &point).unwrap();
+        let x = p.x().round() as i32;
+        let y = p.y().round() as i32;
+        assert!((0..window.width()).contains(&x) && (0..window.height()).contains(&y));
         wheel(&[
             "mousemove",
             "--window",
-            id,
-            &(p.x() as i32).to_string(),
-            &(p.y() as i32).to_string(),
+            &id,
+            &(left + x).to_string(),
+            &(top + y).to_string(),
         ]);
+        until(
+            || hover.contains_pointer(),
+            "GTK saw the pointer over the exact view",
+        );
+        view.remove_controller(&hover);
     };
     let scroller = |view: &gtk::Widget| {
         view.ancestor(gtk::ScrolledWindow::static_type())
@@ -478,7 +499,8 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
     action("win.zoom-reset");
     assert_eq!(zoom.label().as_deref(), Some("100%"));
     window.close();
+    let backend = if nested { "JWM Wayland" } else { "X11" };
     println!(
-        "Native X11 grid wheel: 75/100/150%, exact selection, bounds, normal scroll and list isolation verified"
+        "Native {backend} grid wheel: 75/100/150%, exact selection, bounds, normal scroll and list isolation verified"
     );
 }

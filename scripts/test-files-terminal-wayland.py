@@ -106,14 +106,14 @@ def run(args, root, log):
     env["XDG_DATA_DIRS"] = "/usr/share" if args.portal_probe else str(root / "empty")
     (root / "empty").mkdir()
     required = ["Xvfb", "xdotool", "dbus-daemon"]
-    if not (args.drag_test or args.portal_probe or args.wheel_test):
+    if not (args.drag_test or args.portal_probe or args.wheel_test or args.grid_wheel_test):
         required.extend(["xdg-terminal-exec", "foot"])
     for tool in required:
         assert shutil.which(tool, path=env["PATH"]), tool
     chosen = root / os.fsdecode(b"held-%20-\x80")
     chosen.mkdir()
     expected = identity(chosen)
-    if not (args.drag_test or args.portal_probe or args.wheel_test):
+    if not (args.drag_test or args.portal_probe or args.wheel_test or args.grid_wheel_test):
         prepare_terminal_fixture(root, chosen, env, shutil.which("foot", path=env["PATH"]))
     owned = []
 
@@ -152,7 +152,7 @@ def run(args, root, log):
             os.close(read)
             if write is not None:
                 os.close(write)
-        width, height = (1920, 1000) if args.drag_test or args.portal_probe or args.keyboard_test or args.wheel_test else (1280, 800)
+        width, height = (1920, 1000) if args.drag_test or args.portal_probe or args.keyboard_test or args.wheel_test or args.grid_wheel_test else (1280, 800)
         read, write = os.pipe()
         try:
             spawn(["Xvfb", "-displayfd", write, "-screen", "0", f"{width}x{height}x24",
@@ -187,6 +187,16 @@ def run(args, root, log):
         native = dict(env, WAYLAND_DISPLAY=socket, GDK_BACKEND="wayland",
                       GSK_RENDERER="cairo", GTK_A11Y="none")
         del native["DISPLAY"]
+        if args.grid_wheel_test:
+            native.update(JWM_FILES_GRID_WHEEL_PRIVATE_DISPLAY=env["DISPLAY"],
+                          JWM_FILE_WHEEL_PARENT_WINDOW=outer,
+                          JWM_FILE_WHEEL_JWM_PID=str(compositor.pid),
+                          JWM_FILE_WHEEL_JWM_TOOL=str(args.jwm_tool))
+            test = spawn([args.grid_wheel_test, "--exact",
+                          "grid_activation_acceptance::native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll",
+                          "--ignored", "--nocapture"], native)
+            assert test.wait(timeout=90) == 0, "native Wayland grid wheel test failed"
+            return
         if args.wheel_test:
             run_wheel(args, root, log, native, env["DISPLAY"], outer, compositor.pid, spawn)
             return
@@ -415,17 +425,20 @@ def main():
     group.add_argument("--drag-test", type=lambda p: Path(p).resolve())
     group.add_argument("--keyboard-test", type=lambda p: Path(p).resolve(strict=True))
     group.add_argument("--wheel-test", type=lambda p: Path(p).resolve(strict=True))
+    group.add_argument("--grid-wheel-test", type=lambda p: Path(p).resolve(strict=True))
     group.add_argument("--portal-probe", type=lambda p: Path(p).resolve(strict=True))
     for option in ("broker", "chrome", "evidence"):
         parser.add_argument("--" + option, type=lambda p: Path(p).resolve())
     args = parser.parse_args()
     if args.portal_probe:
         assert args.broker.is_file() and args.chrome.is_file() and args.evidence.is_dir()
-    if args.keyboard_test or args.wheel_test:
+    if args.keyboard_test or args.wheel_test or args.grid_wheel_test:
         assert args.evidence.is_dir()
     with tempfile.TemporaryDirectory(prefix="jwm-files-wayland-") as directory:
         root = Path(directory)
-        log_path = args.evidence / "jwm-session.log" if args.portal_probe or args.keyboard_test or args.wheel_test else root / "session.log"
+        log_path = args.evidence / "jwm-session.log" if (
+            args.portal_probe or args.keyboard_test or args.wheel_test or args.grid_wheel_test
+        ) else root / "session.log"
         with log_path.open("w") as log:
             run(args, root, log)
 
