@@ -415,6 +415,15 @@ jobs:
           cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked "$test_name" -- --exact --ignored --nocapture
+      - name: Verify Ctrl-wheel resizes actual grid icons under private X11
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' bash -ec '
+              export JWM_FILES_GRID_WHEEL_PRIVATE_DISPLAY="$DISPLAY"
+              cargo test --locked grid_activation_acceptance::native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll -- --exact --ignored --nocapture
+            '
       - name: Verify bookmarks, devices, thumbnails and queued transfers under private X11
         working-directory: crates/jwm_files
         timeout-minutes: 3

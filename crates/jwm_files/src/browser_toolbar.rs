@@ -64,7 +64,7 @@ fn view_menu(
     zoom_reset.set_widget_name("jwm-files-zoom-reset");
     zoom_reset.add_css_class("jwm-numeric");
     zoom_reset.set_action_name(Some("win.zoom-reset"));
-    zoom_reset.set_tooltip_text(Some("重置图标大小（Ctrl+0）"));
+    zoom_reset.set_tooltip_text(Some("重置图标大小（Ctrl+0）；图标视图可用 Ctrl+滚轮缩放"));
     let zoom_in = command("zoom-in-symbolic", "win.zoom-in", "放大图标", "Ctrl+=");
     zoom_controls.append(&zoom_out);
     zoom_controls.append(&zoom_reset);
