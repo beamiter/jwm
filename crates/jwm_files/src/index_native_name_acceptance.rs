@@ -2100,7 +2100,8 @@ fn native_search_preview_copies_only_selected_unicode_text() {
     });
     target.add_controller(keys);
     let paste_buffer = paste.buffer();
-    let read_paste = || paste_buffer.text(&paste_buffer.start_iter(), &paste_buffer.end_iter(), true);
+    let read_paste =
+        || paste_buffer.text(&paste_buffer.start_iter(), &paste_buffer.end_iter(), true);
     let verify_paste = |expected: &str| {
         paste_buffer.set_text("");
         target.present();
