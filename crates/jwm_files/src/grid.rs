@@ -109,17 +109,15 @@ impl GridZoom {
         use gtk::gdk::ModifierType as Mod;
 
         let wheel = gtk::EventControllerScroll::new(
-            gtk::EventControllerScrollFlags::BOTH_AXES
-                | gtk::EventControllerScrollFlags::DISCRETE,
+            gtk::EventControllerScrollFlags::BOTH_AXES | gtk::EventControllerScrollFlags::DISCRETE,
         );
         wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
         let view_weak = self.view.clone();
         wheel.connect_scroll(move |controller, dx, dy| {
             let state = controller.current_event_state();
             if !state.contains(Mod::CONTROL_MASK)
-                || state.intersects(
-                    Mod::SHIFT_MASK | Mod::ALT_MASK | Mod::SUPER_MASK | Mod::META_MASK,
-                )
+                || state
+                    .intersects(Mod::SHIFT_MASK | Mod::ALT_MASK | Mod::SUPER_MASK | Mod::META_MASK)
                 || !dy.is_finite()
                 || dy.abs() <= dx.abs()
             {

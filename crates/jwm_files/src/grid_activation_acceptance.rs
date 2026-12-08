@@ -303,10 +303,9 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let fixture = Fixture(std::env::temp_dir().join(format!(
-        "jwm-grid-wheel-{}-{nonce}",
-        std::process::id()
-    )));
+    let fixture = Fixture(
+        std::env::temp_dir().join(format!("jwm-grid-wheel-{}-{nonce}", std::process::id())),
+    );
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&fixture.0)
@@ -319,7 +318,10 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
         fs::write(source.join(format!("row-{i:03}.txt")), b"sample").unwrap();
     }
     view_preferences::initialize_for_test(Some(fixture.0.clone()), Some(state));
-    until(view_preferences::is_idle, "private wheel preferences loaded");
+    until(
+        view_preferences::is_idle,
+        "private wheel preferences loaded",
+    );
     let app = gtk::Application::builder()
         .application_id("org.jwm.Files.GridWheelAcceptance")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -411,7 +413,14 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
         })
     };
     let ctrl = |button| {
-        wheel(&["keydown", "Control_L", "click", button, "keyup", "Control_L"]);
+        wheel(&[
+            "keydown",
+            "Control_L",
+            "click",
+            button,
+            "keyup",
+            "Control_L",
+        ]);
     };
     let settle = || {
         let start = Instant::now();
@@ -450,7 +459,10 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
     assert!(vertical.value().abs() < f64::EPSILON);
     assert_eq!(zoom.label().as_deref(), Some("75%"));
     wheel(&["click", "5"]);
-    until(|| vertical.value() > 0.0, "plain wheel still scrolls the grid");
+    until(
+        || vertical.value() > 0.0,
+        "plain wheel still scrolls the grid",
+    );
     assert_eq!(zoom.label().as_deref(), Some("75%"));
     assert_eq!(
         selected_name(&selection, &rows).as_deref(),
@@ -466,5 +478,7 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
     action("win.zoom-reset");
     assert_eq!(zoom.label().as_deref(), Some("100%"));
     window.close();
-    println!("Native X11 grid wheel: 75/100/150%, exact selection, bounds, normal scroll and list isolation verified");
+    println!(
+        "Native X11 grid wheel: 75/100/150%, exact selection, bounds, normal scroll and list isolation verified"
+    );
 }
