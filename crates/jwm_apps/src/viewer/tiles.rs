@@ -7,6 +7,7 @@ use std::{
     sync::LazyLock,
     time::{Duration, Instant},
 };
+const MAX_CELLS: usize = 48;
 static TILE_CREDIT: LazyLock<ByteBudget> = LazyLock::new(|| ByteBudget::new(128 * 1024 * 1024));
 
 struct Cell {
@@ -65,7 +66,7 @@ impl Tiles {
         format!(
             "分区像素 {ready}/{}{}",
             self.wanted,
-            if self.wanted > 48 {
+            if self.wanted > MAX_CELLS {
                 " · 中心优先，视口缓存受限"
             } else {
                 ""
@@ -200,8 +201,15 @@ impl Tiles {
                     extent: job.extent,
                     image,
                 });
-                while self.cells.len() > 48 {
-                    self.cells.pop_front();
+                while self.cells.len() > MAX_CELLS {
+                    // At most MAX_CELLS distinct keys are visible. Evict
+                    // the oldest offscreen cell, even if bytes are plentiful.
+                    let oldest_offscreen = self
+                        .cells
+                        .iter()
+                        .position(|cell| !self.visible.contains(&cell.key))
+                        .unwrap_or(0);
+                    self.cells.remove(oldest_offscreen);
                 }
             }
             Err(error) => {
@@ -277,7 +285,7 @@ impl Tiles {
             distance(a).total_cmp(&distance(b))
         });
         self.wanted = visible.len();
-        visible.truncate(48);
+        visible.truncate(MAX_CELLS);
         if self
             .job
             .as_ref()
@@ -430,6 +438,74 @@ mod tests {
         let bytes = tiles.cells[1].image.data().unwrap();
         assert_eq!(&bytes[4..8], &0xff0d_1721_u32.to_ne_bytes());
         drop(bytes);
+        drop(tiles);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn full_cache_keeps_the_oldest_cell_when_it_is_still_visible() {
+        let path =
+            std::env::temp_dir().join(format!("jwm-region-full-cache-{}.ppm", std::process::id()));
+        let mut bytes = b"P6\n50 1\n255\n".to_vec();
+        for x in 0..50 {
+            bytes.extend_from_slice(&[x, 21, 31]);
+        }
+        fs::write(&path, bytes).unwrap();
+        let (file, version) = open_image_file(&path).unwrap();
+        let header = region::Header::probe(&file).unwrap().unwrap();
+        let mut tiles = Tiles::new(Source {
+            file: Arc::new(file),
+            path: path.clone(),
+            version,
+            header,
+        });
+        tiles.credit = ByteBudget::new(1 << 20);
+        let key = |x| Plan {
+            x,
+            y: 0,
+            width: 1,
+            height: 1,
+            step: 1,
+        };
+        for x in 0..MAX_CELLS as u32 {
+            let plan = key(x);
+            let image = prepare_surface_pixels(
+                region::read(&tiles.source.file, plan, 1, &AtomicBool::new(false)).unwrap(),
+            );
+            tiles.cells.push_back(Cell {
+                key: plan,
+                extent: plan,
+                image: surface(image).unwrap(),
+            });
+        }
+        tiles.visible = vec![key(0), key(49)];
+        assert!(!tiles.poll());
+        assert_eq!(tiles.job.as_ref().unwrap().key, key(49));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !tiles.poll() {
+            assert!(
+                Instant::now() < deadline,
+                "new viewport tile was not decoded"
+            );
+            std::thread::yield_now();
+        }
+        assert!(tiles.error.is_none());
+        assert_eq!(tiles.cells.len(), MAX_CELLS);
+        assert_eq!(tiles.cells[0].key, key(0), "visible tile was evicted");
+        assert_eq!(
+            tiles.cells[1].key,
+            key(2),
+            "oldest stale tile must go first"
+        );
+        let last = tiles.cells.back_mut().unwrap();
+        assert_eq!(last.key, key(49));
+        let pixels = last.image.data().unwrap();
+        assert_eq!(&pixels[4..8], &0xff31_151f_u32.to_ne_bytes());
+        drop(pixels);
+        assert!(
+            tiles.job.is_none(),
+            "avoided an unnecessary visible re-decode"
+        );
         drop(tiles);
         fs::remove_file(path).unwrap();
     }
