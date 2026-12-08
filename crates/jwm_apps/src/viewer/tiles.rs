@@ -443,6 +443,81 @@ mod tests {
     }
 
     #[test]
+    fn independent_tile_consumers_share_credit_until_the_last_cairo_reference() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-region-two-consumers-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let key = Plan {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 1,
+            step: 1,
+        };
+        // The key above adds exactly one neighboring pixel on each side.
+        let cost = worker::region_credit_cost(Plan {
+            x: 0,
+            width: 3,
+            ..key
+        })
+        .unwrap();
+        let packet_bytes = cost[2];
+        let credit = ByteBudget::new(cost.into_iter().sum());
+        let consumer = |name: &str, red: u8| {
+            let path = root.join(name);
+            let mut bytes = b"P6\n3 1\n255\n".to_vec();
+            bytes.extend_from_slice(&[1, 2, 3, red, 20, 30, 4, 5, 6]);
+            fs::write(&path, bytes).unwrap();
+            let (file, version) = open_image_file(&path).unwrap();
+            let header = region::Header::probe(&file).unwrap().unwrap();
+            let mut tiles = Tiles::new(Source {
+                file: Arc::new(file),
+                path,
+                version,
+                header,
+            });
+            tiles.credit = credit.clone();
+            tiles.visible = vec![key];
+            tiles
+        };
+        let mut left = consumer("left.ppm", 10);
+        let mut right = consumer("right.ppm", 40);
+        let settle = |tiles: &mut Tiles| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !tiles.poll() {
+                assert!(Instant::now() < deadline, "consumer tile was not decoded");
+                std::thread::yield_now();
+            }
+            assert!(tiles.error.is_none() && tiles.job.is_none());
+            assert_eq!(tiles.cells.len(), 1);
+        };
+        left.start();
+        assert!(left.job.is_some());
+        settle(&mut left);
+        assert_eq!(credit.used(), packet_bytes);
+        assert!(!right.poll());
+        assert!(right.job.is_none() && right.error.is_none());
+
+        let mut last = left.cells.front().unwrap().image.clone();
+        drop(left);
+        assert_eq!(&last.data().unwrap()[4..8], &0xff0a_141e_u32.to_ne_bytes());
+        assert_eq!(credit.used(), packet_bytes);
+        assert!(!right.poll());
+        assert!(right.job.is_none() && right.error.is_none());
+
+        drop(last);
+        assert_eq!(credit.used(), 0);
+        right.start();
+        assert!(right.job.is_some());
+        settle(&mut right);
+        let image = &mut right.cells.front_mut().unwrap().image;
+        assert_eq!(&image.data().unwrap()[4..8], &0xff28_141e_u32.to_ne_bytes());
+        drop(right);
+        assert_eq!(credit.used(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn full_cache_keeps_the_oldest_cell_when_it_is_still_visible() {
         let path =
             std::env::temp_dir().join(format!("jwm-region-full-cache-{}.ppm", std::process::id()));
