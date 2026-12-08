@@ -2073,8 +2073,10 @@ fn native_search_preview_copies_only_selected_unicode_text() {
     let target = gtk::Window::builder()
         .application(&app)
         .title("Private Files Preview Paste Target")
+        .default_width(380)
+        .default_height(160)
         .build();
-    let paste = gtk::Entry::new();
+    let paste = gtk::TextView::new();
     target.set_child(Some(&paste));
     let xdo = |args: &[&str]| private_xdotool(&display, args);
     let clipboard = gtk::prelude::WidgetExt::display(&browser).clipboard();
@@ -2084,6 +2086,60 @@ fn native_search_preview_copies_only_selected_unicode_text() {
         move |_| changed.set(true)
     });
 
+    let paste_seen = Rc::new(std::cell::Cell::new(false));
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let paste_seen = paste_seen.clone();
+        move |_, key, _, state| {
+            if key == gtk::gdk::Key::v && state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                paste_seen.set(true);
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    target.add_controller(keys);
+    let paste_buffer = paste.buffer();
+    let read_paste = || paste_buffer.text(&paste_buffer.start_iter(), &paste_buffer.end_iter(), true);
+    let verify_paste = |expected: &str| {
+        paste_buffer.set_text("");
+        target.present();
+        until(|| target.is_mapped(), "private paste target mapped");
+        let pid = std::process::id().to_string();
+        let owned = xdo(&[
+            "search",
+            "--all",
+            "--onlyvisible",
+            "--pid",
+            &pid,
+            "--name",
+            "^Private Files Preview Paste Target$",
+        ]);
+        assert_eq!(xdo(&["getwindowpid", &owned]), pid);
+        xdo(&["windowfocus", "--sync", &owned]);
+        assert_eq!(xdo(&["getwindowfocus"]), owned);
+        assert!(paste.grab_focus());
+        until(
+            || target.is_active() && paste.has_focus(),
+            "GTK processed owned editor focus before paste",
+        );
+        paste_seen.set(false);
+        xdo(&["key", "--clearmodifiers", "ctrl+v"]);
+        until(
+            || paste_seen.get(),
+            "owned editor received the native paste keystroke",
+        );
+        until(
+            || !read_paste().is_empty(),
+            "native paste inserted text into the owned editor",
+        );
+        assert_eq!(read_paste().as_bytes(), expected.as_bytes());
+        target.set_visible(false);
+        until(|| !target.is_mapped(), "owned paste window hidden");
+    };
+
+    clipboard.set_text("private paste positive control");
+    verify_paste("private paste positive control");
     for order in [[0_usize, 1], [1, 0]] {
         clipboard.set_text("private stale clipboard sentinel");
         for which in order {
@@ -2148,30 +2204,7 @@ fn native_search_preview_copies_only_selected_unicode_text() {
             assert_eq!(clipboard_text(&clipboard).as_bytes(), extract.as_bytes());
             assert!(preview.has_focus());
 
-            paste.set_text("");
-            target.present();
-            until(|| target.is_mapped(), "private paste target mapped");
-            assert!(paste.grab_focus());
-            let pid = std::process::id().to_string();
-            let owned = xdo(&[
-                "search",
-                "--all",
-                "--onlyvisible",
-                "--pid",
-                &pid,
-                "--name",
-                "^Private Files Preview Paste Target$",
-            ]);
-            assert_eq!(xdo(&["getwindowpid", &owned]), pid);
-            xdo(&["windowfocus", "--sync", &owned]);
-            assert_eq!(xdo(&["getwindowfocus"]), owned);
-            xdo(&["key", "--clearmodifiers", "ctrl+v"]);
-            until(
-                || !paste.text().is_empty(),
-                "native paste reached the owned editor",
-            );
-            assert_eq!(paste.text().as_bytes(), extract.as_bytes());
-            target.set_visible(false);
+            verify_paste(extract);
             private_x11_search_key("Escape");
             until(
                 || !preview.is_mapped() && row.has_focus(),
