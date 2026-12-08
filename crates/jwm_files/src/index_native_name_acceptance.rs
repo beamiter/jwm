@@ -675,7 +675,7 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 };
                 let selection_gate = if visit == 1
                     && std::env::var("JWM_FILE_SEARCH_ORCA_SELECTION_TIMING").as_deref()
-                        == Ok("after-selection-callback")
+                        == Ok("after-selection-before-space")
                 {
                     assert_eq!(backend, "x11");
                     Some(PathBuf::from(
