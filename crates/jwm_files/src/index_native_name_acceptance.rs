@@ -2070,15 +2070,6 @@ fn native_search_preview_copies_only_selected_unicode_text() {
         "both same-name matches present",
     );
 
-    let target = gtk::Window::builder()
-        .application(&app)
-        .title("Private Files Preview Paste Target")
-        .default_width(380)
-        .default_height(160)
-        .build();
-    let paste = gtk::TextView::new();
-    target.set_child(Some(&paste));
-    let xdo = |args: &[&str]| private_xdotool(&display, args);
     let clipboard = gtk::prelude::WidgetExt::display(&browser).clipboard();
     let changed = Rc::new(std::cell::Cell::new(false));
     let handler = clipboard.connect_changed({
@@ -2086,61 +2077,37 @@ fn native_search_preview_copies_only_selected_unicode_text() {
         move |_| changed.set(true)
     });
 
-    let paste_seen = Rc::new(std::cell::Cell::new(false));
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
-        let paste_seen = paste_seen.clone();
-        move |_, key, _, state| {
-            if key == gtk::gdk::Key::v && state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-                paste_seen.set(true);
-            }
-            glib::Propagation::Proceed
-        }
-    });
-    target.add_controller(keys);
-    let paste_buffer = paste.buffer();
-    let read_paste =
-        || paste_buffer.text(&paste_buffer.start_iter(), &paste_buffer.end_iter(), true);
-    let verify_paste = |expected: &str| {
-        paste_buffer.set_text("");
-        target.present();
-        until(|| target.is_mapped(), "private paste target mapped");
-        let pid = std::process::id().to_string();
-        let owned = xdo(&[
-            "search",
-            "--all",
-            "--onlyvisible",
-            "--pid",
-            &pid,
-            "--name",
-            "^Private Files Preview Paste Target$",
-        ]);
-        assert_eq!(xdo(&["getwindowpid", &owned]), pid);
-        xdo(&["windowfocus", "--sync", &owned]);
-        assert_eq!(xdo(&["getwindowfocus"]), owned);
-        assert!(paste.grab_focus());
+    let read_external = || {
+        let mut consumer = std::process::Command::new("timeout")
+            .args([
+                "5s",
+                "xclip",
+                "-selection",
+                "clipboard",
+                "-t",
+                "UTF8_STRING",
+                "-out",
+            ])
+            .env("DISPLAY", &display)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         until(
-            || target.is_active() && paste.has_focus(),
-            "GTK processed owned editor focus before paste",
+            || consumer.try_wait().unwrap().is_some(),
+            "separate X11 clipboard client returned",
         );
-        paste_seen.set(false);
-        xdo(&["key", "--clearmodifiers", "ctrl+v"]);
-        until(
-            || paste_seen.get(),
-            "owned editor received the native paste keystroke",
+        let output = consumer.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "external clipboard read failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        until(
-            || !read_paste().is_empty(),
-            "native paste inserted text into the owned editor",
-        );
-        assert_eq!(read_paste().as_bytes(), expected.as_bytes());
-        target.set_visible(false);
-        until(|| !target.is_mapped(), "owned paste window hidden");
+        output.stdout
     };
 
-    clipboard.set_text("private paste positive control");
-    verify_paste("private paste positive control");
+    clipboard.set_text("private UTF-8 receiver control");
+    assert_eq!(read_external(), b"private UTF-8 receiver control");
     for order in [[0_usize, 1], [1, 0]] {
         clipboard.set_text("private stale clipboard sentinel");
         for which in order {
@@ -2205,7 +2172,7 @@ fn native_search_preview_copies_only_selected_unicode_text() {
             assert_eq!(clipboard_text(&clipboard).as_bytes(), extract.as_bytes());
             assert!(preview.has_focus());
 
-            verify_paste(extract);
+            assert_eq!(read_external(), extract.as_bytes());
             private_x11_search_key("Escape");
             until(
                 || !preview.is_mapped() && row.has_focus(),
@@ -2218,10 +2185,9 @@ fn native_search_preview_copies_only_selected_unicode_text() {
         }
     }
     clipboard.disconnect(handler);
-    target.close();
     pane.close();
     browser.close();
     println!(
-        "Native X11 preview copy: four exact Unicode selections pasted; source bytes and result focus preserved"
+        "Native X11 preview copy: four exact UTF-8 selections reached an independent clipboard client; source bytes and result focus preserved"
     );
 }
