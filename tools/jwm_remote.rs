@@ -15,7 +15,7 @@ use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
 use jwm::remote::resumable_control::ControlDuration;
 use jwm::remote::session_env;
-use jwm::remote::ssh::{SshOptions, run_ssh_with_jpeg_override};
+use jwm::remote::ssh::{SshOptions, run_ssh_with_gui_prompt, run_ssh_with_jpeg_override};
 use jwm::remote::usability::{
     default_key_path, key_metadata, normalize_address, normalize_listen_address,
 };
@@ -27,6 +27,8 @@ use jwm::remote::x11_viewer::DEFAULT_ESCAPE_KEY;
 use jwm::remote::{RemoteResult, messages::APPLICATION_VERSION, protocol::TRANSPORT_VERSION};
 use std::path::{Path, PathBuf};
 
+#[path = "jwm_remote_askpass.rs"]
+mod askpass;
 #[path = "jwm_remote_session.rs"]
 mod managed_session;
 #[path = "jwm_remote_picker.rs"]
@@ -753,6 +755,9 @@ enum ProfileAction {
 }
 
 fn main() -> std::process::ExitCode {
+    if let Some(result) = askpass::maybe_run() {
+        return result;
+    }
     let cli = Cli::parse();
     let command = diagnostic_command(&cli.command);
     let result = run(cli.command);
@@ -1066,10 +1071,6 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
 
 /// Reuse the real CLI parser on every load: ranges/conflicts cannot drift.
 fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
-    Ok(Cli::try_parse_from(profile_arguments(profile)?)?.command)
-}
-
-fn profile_arguments(profile: &Profile) -> RemoteResult<Vec<String>> {
     let mut args = vec!["jwm-remote".to_owned()];
     match &profile.connection {
         Connection::Connect { address, key_file } => {
@@ -1149,7 +1150,7 @@ fn profile_arguments(profile: &Profile) -> RemoteResult<Vec<String>> {
         "--clipboard-file-limit".to_owned(),
         viewer.clipboard_file_limit.to_string(),
     ]);
-    Ok(args)
+    Ok(Cli::try_parse_from(args)?.command)
 }
 
 fn validated_profile(profile: Profile) -> RemoteResult<Profile> {
@@ -1394,6 +1395,10 @@ fn validate_follow_source_cli(
 }
 
 fn run(command: Command) -> RemoteResult<()> {
+    run_with_ssh_prompt(command, None)
+}
+
+fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
     match command {
         Command::Pick(args) => picker::run_picker(args),
         Command::Session(args) => managed_session::run(args),
@@ -1622,34 +1627,33 @@ fn run(command: Command) -> RemoteResult<()> {
                 .map_or(CaptureArea::Root, CaptureArea::Monitor);
             let shared_sources = shares.areas(&initial)?;
             let history_target = format!("ssh:{destination}");
-            with_outbound_history(history_target, || {
-                run_ssh_with_jpeg_override(
-                    SshOptions {
-                        stats_json,
-                        destination,
-                        fps,
-                        jpeg_quality,
-                        max_width,
-                        ssh_options,
-                        remote_command,
-                        monitor,
-                        shared_sources,
-                        display,
-                        window_size,
-                        window_position,
-                        view_only,
-                        grab_input,
-                        seamless_input,
-                        clipboard,
-                        clipboard_mode,
-                        clipboard_direction,
-                        clipboard_file_limit,
-                        frame_limits: frame_limits.limits(),
-                        escape_key,
-                        scaling,
-                    },
-                    jpeg,
-                )
+            let options = SshOptions {
+                stats_json,
+                destination,
+                fps,
+                jpeg_quality,
+                max_width,
+                ssh_options,
+                remote_command,
+                monitor,
+                shared_sources,
+                display,
+                window_size,
+                window_position,
+                view_only,
+                grab_input,
+                seamless_input,
+                clipboard,
+                clipboard_mode,
+                clipboard_direction,
+                clipboard_file_limit,
+                frame_limits: frame_limits.limits(),
+                escape_key,
+                scaling,
+            };
+            with_outbound_history(history_target, || match askpass {
+                Some(helper) => run_ssh_with_gui_prompt(options, jpeg, helper),
+                None => run_ssh_with_jpeg_override(options, jpeg),
             })
         }
         command @ Command::Connect {

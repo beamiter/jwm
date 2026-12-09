@@ -167,6 +167,7 @@ fn status_bar_shell_is_mine(
             state.is_launcher() && !state.is_agent_session_picker()
         }
         Some(ShellHubRoute::AgentSessions) => state.is_agent_session_picker(),
+        Some(ShellHubRoute::RemoteControl) => false,
         Some(ShellHubRoute::Notifications) => state.is_notification_center(),
         Some(ShellHubRoute::Clipboard) => state.is_clipboard_picker(),
         Some(ShellHubRoute::Calendar) => state.is_calendar(),
@@ -1486,6 +1487,36 @@ impl Jwm {
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::jwm::features::ShellHubRoute;
 
+        if self.features.system_ui.is_locked() {
+            return Err("unlock the desktop before opening a shell page".into());
+        }
+        if route == ShellHubRoute::RemoteControl {
+            let environment = crate::child_environment::current_or_default();
+            let helper = crate::jwm::features::media_playback::find_program(
+                "jwm-remote",
+                true,
+                &environment,
+            )
+            .or_else(|| {
+                let path = std::path::PathBuf::from("/usr/local/lib/jwm/current/bin/jwm-remote");
+                use std::os::unix::fs::PermissionsExt;
+                path.metadata()
+                    .is_ok_and(|metadata| {
+                        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                    })
+                    .then_some(path)
+            })
+            .ok_or("jwm-remote is not installed; install JWM's remote desktop helper")?;
+            self.close_system_ui(backend);
+            return self.spawn(
+                backend,
+                &WMArgEnum::StringVec(vec![
+                    helper.to_string_lossy().into_owned(),
+                    "--notify".into(),
+                    "pick".into(),
+                ]),
+            );
+        }
         if route == ShellHubRoute::AgentSessions {
             return self
                 .open_agent_session_picker(backend)
@@ -1493,6 +1524,7 @@ impl Jwm {
         }
         let mut next = match route {
             ShellHubRoute::AgentSessions => unreachable!("handled session picker"),
+            ShellHubRoute::RemoteControl => unreachable!("handled remote hub"),
             ShellHubRoute::Applications => self.cached_launcher_state(),
             ShellHubRoute::Notifications => SystemUiState::notification_center(
                 &self.features.notifications,

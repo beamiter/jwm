@@ -4,7 +4,11 @@
 //! verify both observations again under held replica locks before publishing.
 
 #[cfg(all(target_os = "linux", feature = "local"))]
+mod manifest;
+#[cfg(all(target_os = "linux", feature = "local"))]
 mod replica_lock;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use manifest::{ManifestNote, read_manifest};
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use replica_lock::{ReplicaLock, ReplicaLockError};
 

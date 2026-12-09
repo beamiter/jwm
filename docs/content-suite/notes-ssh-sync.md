@@ -61,6 +61,20 @@ survivor. No automatic delete or rename propagation in v1.
   never overwrite on a disputed base. A crash after one note commits may leave
   a partially completed *batch*, but no partial note becomes visible.
 
+## Read-only inventory (development checkpoint)
+
+The local inventory runs under the notebook lock. It hashes exact bytes of
+visible Markdown/text notes with UTF-8 names, including those in nested
+directories, without retaining file contents. Hidden paths and unrelated
+extensions are outside this sync version. An unrecognized name, visible
+symbolic link, hard-linked note, changed file, interrupted scan, or exceeded
+limit fails the whole inventory rather than turning unverified entries into
+apparent deletions. Current limits are 16 levels, 16,384 entries, 8 MiB per
+note, and 64 MiB of note content per scan. Each entry is an observation,
+not a durable snapshot or a permission to overwrite; reopen and revalidate
+the offered note immediately before any future transfer. The inventory is
+not yet available over the SSH session.
+
 ## Lock-only helper (development checkpoint)
 
 Build `jwm-notes-sync-lock` with feature `local`. Its sole argument is an
