@@ -60,6 +60,8 @@ pub mod key;
 mod keyboard_keymap;
 pub mod messages;
 mod pacing;
+pub mod peer_history;
+pub mod peer_probe;
 mod pointer_repair_phase;
 mod pointer_repair_wire;
 pub mod profiles;
