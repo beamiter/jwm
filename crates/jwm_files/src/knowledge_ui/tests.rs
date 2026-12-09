@@ -2873,7 +2873,13 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     fs::create_dir_all(&source).unwrap();
     let payload = "Opening workspace evidence: cedarcheckpoint\n";
     fs::write(source.join("evidence.txt"), payload).unwrap();
-    assert!(Store::from_environment().unwrap().spaces().unwrap().is_empty());
+    assert!(
+        Store::from_environment()
+            .unwrap()
+            .spaces()
+            .unwrap()
+            .is_empty()
+    );
 
     let app = gtk::Application::builder()
         .application_id("org.jwm.Files.KnowledgeFirstUseAcceptance")
@@ -2889,7 +2895,9 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     );
     let window = app.active_window().unwrap();
     let widget = window.upcast_ref::<gtk::Widget>();
-    let named = |name| find(widget, &|child| child.widget_name() == name).unwrap();
+    let named = |name| {
+        find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap()
+    };
     let file_view: gtk::ListView = named("jwm-files-list").downcast().unwrap();
     until(
         || file_view.model().is_some_and(|model| model.n_items() == 1),
@@ -2900,7 +2908,9 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     let hint: gtk::Label = named("jwm-knowledge-setup-hint").downcast().unwrap();
     let name: gtk::Entry = named("jwm-knowledge-space-name").downcast().unwrap();
     let create: gtk::Button = named("jwm-knowledge-create-space").downcast().unwrap();
-    let pick: gtk::Button = named("jwm-knowledge-use-current-folder").downcast().unwrap();
+    let pick: gtk::Button = named("jwm-knowledge-use-current-folder")
+        .downcast()
+        .unwrap();
     let confirm: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
     let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
     let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
@@ -2932,7 +2942,13 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     );
     assert!(!rebuild.is_sensitive());
     let space = Store::from_environment().unwrap().spaces().unwrap()[0].0;
-    assert!(Store::from_environment().unwrap().roots(space).unwrap().is_empty());
+    assert!(
+        Store::from_environment()
+            .unwrap()
+            .roots(space)
+            .unwrap()
+            .is_empty()
+    );
 
     confirm.emit_clicked();
     until(
@@ -2944,7 +2960,10 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     assert_eq!(stored[0].path, source);
     assert!(!rebuild.is_sensitive());
     roots.set_active(Some(1));
-    until(|| rebuild.is_sensitive(), "explicit source is ready to index");
+    until(
+        || rebuild.is_sensitive(),
+        "explicit source is ready to index",
+    );
     rebuild.emit_clicked();
     let status: gtk::Label = named("jwm-knowledge-index-status").downcast().unwrap();
     until(
@@ -2959,9 +2978,17 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
         "newly indexed document appeared in Knowledge",
     );
     assert!(hits.row_at_index(1).is_none());
-    assert_eq!(fs::read_to_string(source.join("evidence.txt")).unwrap(), payload);
+    assert_eq!(
+        fs::read_to_string(source.join("evidence.txt")).unwrap(),
+        payload
+    );
     action("win.files-mode");
-    until(|| file_view.is_mapped(), "returned to the original file tab");
+    until(
+        || file_view.is_mapped(),
+        "returned to the original file tab",
+    );
     window.close();
-    println!("Native Knowledge first use: explicit folder confirmation, local index, exact hit and return verified");
+    println!(
+        "Native Knowledge first use: explicit folder confirmation, local index, exact hit and return verified"
+    );
 }

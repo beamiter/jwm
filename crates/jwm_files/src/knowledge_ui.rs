@@ -385,7 +385,8 @@ impl View {
             if view.pending.borrow().is_some() {
                 return;
             }
-            let Some(intake) = view.intake_from_files("knowledge-add-root", &selection, true) else {
+            let Some(intake) = view.intake_from_files("knowledge-add-root", &selection, true)
+            else {
                 view.status
                     .set_text("当前目录不可用。请返回文件视图，打开一个本地目录后重试。");
                 return;
