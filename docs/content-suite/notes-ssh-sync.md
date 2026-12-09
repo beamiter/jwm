@@ -1,7 +1,8 @@
 # Notes: paired SSH sync, staged implementation
 
 The transport-independent planner, lock ordering, and Linux-local directory
-lock are implemented. They do not connect to a host or modify a notebook.
+lock are implemented. A Linux lock-only helper also accepts a framed stdin
+session. No transport client or file transfer is implemented yet.
 
 ## First usable version
 
@@ -59,6 +60,21 @@ survivor. No automatic delete or rename propagation in v1.
   acknowledgement, compare receipts and actual contents before resuming;
   never overwrite on a disputed base. A crash after one note commits may leave
   a partially completed *batch*, but no partial note becomes visible.
+
+## Lock-only helper (development checkpoint)
+
+Build `jwm-notes-sync-lock` with feature `local`. Its sole argument is an
+absolute notebook directory configured by the host operator. It rejects
+symlink components; nothing received over stdin changes the root. This
+helper isn't wired into Notes or installed as an SSH subsystem by JWM.
+
+On a non-PTY stdin/stdout channel, send six bytes `JWMNS\x01` to receive
+`R`; at this point the notebook isn't locked. Send `L` to acquire it:
+`L` confirms held, and `B` reports contention and ends the process. `Q`
+or input EOF ends the session and releases any held lock. Invalid input
+fails closed. The session has a single 30-second absolute deadline, not
+extended by partial input. It does not expose notebook names, read notes,
+or provide synchronization by itself. Do not use it for write operations.
 
 ## Required acceptance before enabling writes
 

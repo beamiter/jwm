@@ -33,3 +33,7 @@ serde_json = { version = "1", optional = true }
 sha2 = { version = "=0.11.1", default-features = false, optional = true }
 ureq = { version = "=3.4.2", default-features = false, optional = true }
 url = { version = "=2.5.9", optional = true }
+
+[[bin]]
+name = "jwm-notes-sync-lock"
+required-features = ["local"]
