@@ -708,7 +708,7 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
 #[test]
 #[ignore = "requires Poppler, qpdf, an isolated native display and XDG data directory"]
 fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
     fn named<T: IsA<gtk::Widget> + Clone + 'static>(window: &gtk::Window, name: &str) -> T {
         find(window.upcast_ref(), &|widget: &T| {
@@ -744,9 +744,15 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
         "run with a private temporary XDG_DATA_HOME"
     );
     gtk::init().unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&isolated)
+        .unwrap();
     let fixture = isolated.join(format!("jwm-anchor-acceptance-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&fixture).unwrap();
     let source = fixture.join("source");
-    fs::create_dir_all(&source).unwrap();
+    fs::create_dir(&source).unwrap();
     let mut store = Store::from_environment().unwrap();
     store.create_space("A Default space").unwrap();
     let owner = store.create_space("B Anchor owner").unwrap();
@@ -1951,7 +1957,7 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
     );
     add.emit_clicked();
     until(
-        || status.text().as_str() == "已加入来源目录。" && !add.is_visible(),
+        || status.text().starts_with("已加入来源目录。") && !add.is_visible(),
         "attached source root",
     );
     let collection_name = "Evidence";
@@ -2183,9 +2189,10 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
         gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&entry))
     );
     assert!(
-        !rebuild.is_sensitive(),
-        "rebuilding requires an explicit source"
+        rebuild.is_sensitive(),
+        "all sources can explicitly be indexed"
     );
+    assert_eq!(rebuild.label().as_deref(), Some("更新全部来源索引"));
 
     collections.set_active(Some(1));
     until(
@@ -2866,6 +2873,16 @@ fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
 #[test]
 #[ignore = "requires an isolated native display and XDG data directory"]
 fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
+    first_use_from_view(false);
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_first_use_combines_confirmed_source_and_index() {
+    first_use_from_view(true);
+}
+
+fn first_use_from_view(index_on_attach: bool) {
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
     assert!(data.starts_with(std::env::temp_dir()));
     gtk::init().unwrap();
@@ -2910,6 +2927,7 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
         .downcast()
         .unwrap();
     let confirm: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let confirm_index: gtk::Button = named("jwm-knowledge-add-index").downcast().unwrap();
     let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
     let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
     let rebuild: gtk::Button = named("jwm-knowledge-index-rebuild").downcast().unwrap();
@@ -2922,6 +2940,7 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     );
     assert!(!pick.is_sensitive());
     assert!(!confirm.is_visible());
+    assert!(!confirm_index.is_visible());
 
     name.set_text("First library");
     create.emit_clicked();
@@ -2935,7 +2954,7 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     );
     pick.emit_clicked();
     until(
-        || confirm.is_visible() && confirm.is_sensitive(),
+        || confirm.is_visible() && confirm.is_sensitive() && confirm_index.is_visible(),
         "current directory is staged for explicit confirmation",
     );
     assert!(!rebuild.is_sensitive());
@@ -2948,26 +2967,37 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
             .is_empty()
     );
 
-    confirm.emit_clicked();
-    until(
-        || !hint.is_visible() && !confirm.is_visible() && roots.is_sensitive(),
-        "committed source appeared and first-use hint cleared",
-    );
-    let stored = Store::from_environment().unwrap().roots(space).unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].path, source);
-    assert!(!rebuild.is_sensitive());
-    roots.set_active(Some(1));
-    until(
-        || rebuild.is_sensitive(),
-        "explicit source is ready to index",
-    );
-    rebuild.emit_clicked();
     let status: gtk::Label = named("jwm-knowledge-index-status").downcast().unwrap();
+    if index_on_attach {
+        confirm_index.emit_clicked();
+        until(
+            || !confirm_index.is_visible() && roots.active() == Some(1) && rebuild.is_sensitive(),
+            "fresh source was explicitly attached and indexed",
+        );
+    } else {
+        confirm.emit_clicked();
+        until(
+            || hint.text().contains("尚未索引") && !confirm.is_visible() && roots.is_sensitive(),
+            "attached-only source retains actionable indexing guidance",
+        );
+        assert_eq!(roots.active(), Some(1));
+        assert!(rebuild.is_sensitive());
+        assert_eq!(rebuild.label().as_deref(), Some("更新所选来源索引"));
+        roots.set_active(Some(0));
+        until(
+            || rebuild.is_sensitive() && rebuild.label().as_deref() == Some("更新全部来源索引"),
+            "all sources can explicitly be indexed without a hidden selection step",
+        );
+        rebuild.emit_clicked();
+    }
     until(
         || status.text().contains("已索引 1 项"),
         "index published for the confirmed source",
     );
+    let stored = Store::from_environment().unwrap().roots(space).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].path, source);
+    assert!(hint.text().contains("搜索正文"));
     query.set_text("cedarcheckpoint");
     until(|| submit.is_sensitive(), "local lexical search enabled");
     submit.emit_clicked();

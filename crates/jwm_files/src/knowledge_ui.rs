@@ -78,6 +78,8 @@ struct Catalog {
     smart_collections: Vec<SmartCollection>,
     roots: Vec<Root>,
     documents: Vec<Document>,
+    unindexed_roots: Vec<PathBuf>,
+    unavailable_roots: Vec<PathBuf>,
 }
 
 enum Job {
@@ -120,6 +122,7 @@ pub(super) struct View {
     use_current_folder: gtk::Button,
     intake: gtk::Label,
     add: gtk::Button,
+    add_index: gtk::Button,
     draft: draft::Action,
     documents: gtk::ListBox,
     layout: Rc<layout::Layout>,
@@ -209,6 +212,12 @@ impl View {
         let add = gtk::Button::with_label("添加来源");
         add.set_widget_name("jwm-knowledge-add");
         navigation.append(&add);
+        let add_index = gtk::Button::with_label("加入空间并建立索引");
+        add_index.set_widget_name("jwm-knowledge-add-index");
+        add_index.set_tooltip_text(Some(
+            "将此目录加入空间并扫描其中支持的文件，建立可搜索的正文索引",
+        ));
+        navigation.append(&add_index);
         let draft = draft::Action::new(&navigation);
 
         let documents = gtk::ListBox::new();
@@ -298,6 +307,7 @@ impl View {
             use_current_folder,
             intake,
             add,
+            add_index,
             draft,
             documents,
             layout,
@@ -432,6 +442,12 @@ impl View {
                 }
             });
         }
+        let view = Rc::downgrade(self);
+        self.add_index.connect_clicked(move |_| {
+            if let Some(view) = view.upgrade() {
+                view.collect_source(true);
+            }
+        });
         let view = Rc::downgrade(self);
         self.documents.connect_row_selected(move |_, row| {
             if let Some(view) = view.upgrade().filter(|view| !view.rebuilding.get()) {
@@ -715,6 +731,8 @@ impl View {
         self.smart_collections.sync_controls(idle && space);
         self.web_links.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
+        self.add_index
+            .set_sensitive(idle && space && self.search.index_idle());
         self.draft.sync_controls(
             idle && space
                 && (self.roots.active().is_some_and(|index| index > 0)
@@ -751,7 +769,8 @@ impl View {
         self.capture.set_sensitive(idle && has_selection);
         self.search.sync_controls(
             idle && space,
-            self.roots.is_sensitive() && self.roots.active().is_some_and(|position| position > 0),
+            self.roots.is_sensitive() && !self.catalog.borrow().roots.is_empty(),
+            self.roots.active().is_some_and(|position| position > 0),
         );
     }
 
@@ -883,16 +902,8 @@ impl View {
                 self.documents.select_row(Some(&row));
             }
         }
-        let hint = if catalog.spaces.is_empty() {
-            "先输入名称并新建知识空间。之后可选择来源目录，更新索引，再搜索正文。"
-        } else if catalog.roots.is_empty() {
-            "此空间还没有来源。选择当前目录作为来源，确认后选中该目录并更新索引。"
-        } else {
-            ""
-        };
-        self.setup_hint.set_text(hint);
-        self.setup_hint.set_visible(!hint.is_empty());
         drop(catalog);
+        self.render_setup_hint();
         self.render_intake(state);
         self.collections.set_sensitive(state.space.is_some());
         self.roots.set_sensitive(state.space.is_some());
@@ -905,6 +916,25 @@ impl View {
         self.sync_controls();
     }
 
+    fn render_setup_hint(&self) {
+        let catalog = self.catalog.borrow();
+        let hint = if catalog.spaces.is_empty() {
+            "先输入名称并新建知识空间。之后可选择来源目录，更新索引，再搜索正文。"
+        } else if catalog.roots.is_empty() {
+            "此空间还没有来源。选择当前目录，确认加入空间并建立索引后即可搜索正文。"
+        } else if !catalog.unavailable_roots.is_empty() {
+            "部分来源或索引暂不可用。已收藏资料仍可阅读，可更新来源索引后重试搜索。"
+        } else if !catalog.unindexed_roots.is_empty() {
+            "此空间有尚未索引的来源。点击更新来源索引后，可搜索正文并收藏阅读。"
+        } else if catalog.documents.is_empty() {
+            "来源已就绪。搜索正文，选择结果后点击收藏并阅读。"
+        } else {
+            ""
+        };
+        self.setup_hint.set_text(hint);
+        self.setup_hint.set_visible(!hint.is_empty());
+    }
+
     fn render_intake(&self, state: &TabState) {
         let (label, action) = match &state.intake {
             Some(intake @ Intake::Root(_, _)) => (display_path(intake.path()), "加入空间"),
@@ -915,6 +945,8 @@ impl View {
         self.intake.set_visible(state.intake.is_some());
         self.add.set_label(action);
         self.add.set_visible(state.intake.is_some());
+        self.add_index
+            .set_visible(matches!(state.intake, Some(Intake::Root(_, _))));
     }
 
     fn filter(self: &Rc<Self>, field: u8, position: Option<usize>) {
@@ -1008,7 +1040,11 @@ impl View {
     }
 
     fn collect(self: &Rc<Self>) {
-        if self.pending.borrow().is_some() {
+        self.collect_source(false);
+    }
+
+    fn collect_source(self: &Rc<Self>, index_source: bool) {
+        if self.pending.borrow().is_some() || (index_source && !self.search.index_idle()) {
             return;
         }
         let Some(state) = self.current() else { return };
@@ -1019,6 +1055,10 @@ impl View {
             return;
         };
         let collection = state.collection;
+        let root_path = match &intake {
+            Intake::Root(path, _) => Some(path.clone()),
+            Intake::File(_, _) => None,
+        };
         self.run(
             Job::Write,
             Some(hold),
@@ -1026,6 +1066,17 @@ impl View {
                 Intake::Root(path, identity) => {
                     text_workspace::attach_expected_root(&mut store, space, &path, identity)
                         .map_err(error_text)?;
+                    if index_source {
+                        let root = store
+                            .roots(space)
+                            .map_err(error_text)?
+                            .into_iter()
+                            .find(|root| root.path == path)
+                            .ok_or("来源目录已离开此空间。")?;
+                        store
+                            .request_index_refresh(space, &root)
+                            .map_err(error_text)?;
+                    }
                     Ok(None)
                 }
                 Intake::File(path, identity) => {
@@ -1079,20 +1130,26 @@ impl View {
                     }
                 }
             },
-            |view, document| {
+            move |view, document| {
                 view.status.set_text(if document.is_some() {
                     "已收藏文件。"
+                } else if index_source {
+                    "已加入来源目录，正在建立索引。"
                 } else {
-                    "已加入来源目录。"
+                    "已加入来源目录。点击更新来源索引以搜索正文。"
                 });
                 if let Some(state) = view.update(|state| {
                     state.intake = None;
+                    if root_path.is_some() {
+                        state.root = root_path;
+                    }
                     if document.is_some() {
                         state.root = None;
                         state.document = document;
                         state.pdf_page = None;
                     }
                 }) {
+                    view.search.reset_index_attempt();
                     view.refresh(state);
                 }
             },
@@ -1516,6 +1573,30 @@ fn read_catalog(
     catalog.collections = store.collections(space).map_err(error_text)?;
     catalog.smart_collections = store.smart_collections(space).map_err(error_text)?;
     catalog.roots = store.roots(space).map_err(error_text)?;
+    if !catalog.roots.is_empty() {
+        match jwm_knowledge::text_index::TextIndex::from_environment() {
+            Ok(index) => {
+                for root in &catalog.roots {
+                    match index.index_revision(store, space, root) {
+                        Ok(None) => {
+                            if jwm_knowledge::local_source::root_identity(&root.path).is_ok_and(
+                                |identity| identity.key_bytes().as_slice() == root.identity,
+                            ) {
+                                catalog.unindexed_roots.push(root.path.clone());
+                            } else {
+                                catalog.unavailable_roots.push(root.path.clone());
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Err(_) => catalog.unavailable_roots.push(root.path.clone()),
+                    }
+                }
+            }
+            Err(_) => catalog
+                .unavailable_roots
+                .extend(catalog.roots.iter().map(|root| root.path.clone())),
+        }
+    }
     let collection =
         collection.filter(|collection| catalog.collections.iter().any(|(id, _)| id == collection));
     let root = root.filter(|path| catalog.roots.iter().any(|root| &root.path == path));

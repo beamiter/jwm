@@ -1193,15 +1193,19 @@ both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot
 
 Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
 returns to the tab's directory view and selection.
+The **知识库** action in the desktop launcher opens the workspace directly.
+From a terminal, use `jwm-files --knowledge [directory]`. Without a directory,
+it uses your home folder as the starting location.
 In a narrow window, the toolbar switches between reading and the source list.
 The selected source, text selection, and scroll positions stay available when
 you return. Widen the window to see all three panes.
 
 1. In a new workspace, enter a name and choose **新建空间**. To use the
-   directory already open in the file tab, choose **选择当前目录作为来源…**,
-   check the displayed path, and confirm with **加入空间**. You can also choose
-   **加入知识空间…** in a local directory's context menu. Neither path starts
-   indexing until you explicitly choose **更新所选来源索引**.
+   directory already open in the file tab, choose **选择当前目录作为来源…**
+   and check the displayed path. Choose **加入空间并建立索引** to make its
+   contents searchable, or **加入空间** to attach it and index it later. Files
+   selects the newly attached source. You can also choose **加入知识空间…**
+   in a local directory's context menu.
 2. Select a Markdown or plain-text file under an attached directory in Files.
    Choose **加入集合…**, select the destination space, and choose **收藏文件**.
    Select or create a collection before confirming to include the file there.
@@ -1232,11 +1236,11 @@ Spaces, source references, collections, and excerpts are stored in
 `$XDG_DATA_HOME/jwm/knowledge/knowledge.sqlite`, or in
 `~/.local/share/jwm/knowledge/knowledge.sqlite` when the data directory is unset.
 
-Select a source directory and choose **更新所选来源索引** to make its text
-searchable. Enter a query and choose **搜索** to search the indexed sources
-within the active space. The results show which sources are unindexed or
-unavailable. The index covers the first 64 KiB of Markdown and plain-text
-documents. PDF results report how many pages were checked and whether their
+Choose **更新所选来源索引** for an individual source, or select **全部来源**
+and choose **更新全部来源索引**. Enter a query and choose **搜索** to search
+the indexed sources within the active space. The results show which sources are
+unindexed or unavailable. The index covers the first 64 KiB of Markdown and
+plain-text documents. PDF results report how many pages were checked and whether their
 text was available. Each PDF is scanned up to 128 pages or 2 MiB of text,
 subject to an extraction time limit. A PDF appears once even when several
 pages match. Enclose a phrase in quotation marks to match it literally.
@@ -1530,6 +1534,9 @@ Use **在播放器中打开** to preview the file or the selected time. Choose
 citation starts a player at the saved point or range after verifying the file
 version and the media timeline. The saved citation stays available if the
 source changed or is offline.
+The graphical mpv player requires a build that supports `--drag-and-drop=no`.
+Citations that restore a specific audio or subtitle track use the native
+`jwm-video` executable from the content suite.
 
 ### Save and restore tabs (opt-in)
 

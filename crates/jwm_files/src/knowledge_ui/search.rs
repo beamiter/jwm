@@ -411,7 +411,7 @@ impl Pane {
         });
     }
 
-    pub(super) fn sync_controls(&self, space: bool, selected_root: bool) {
+    pub(super) fn sync_controls(&self, space: bool, has_roots: bool, selected_root: bool) {
         self.submit
             .set_sensitive(space && !self.entry.text().trim().is_empty());
         let selected = self.results.selected_row();
@@ -431,8 +431,13 @@ impl Pane {
         });
         self.pdf_matches.set_visible(pdf_has_text);
         self.pdf_matches.set_sensitive(space && pdf_has_text);
+        self.rebuild.set_label(if selected_root {
+            "更新所选来源索引"
+        } else {
+            "更新全部来源索引"
+        });
         self.rebuild
-            .set_sensitive(space && selected_root && self.index_refreshes.idle());
+            .set_sensitive(space && has_roots && self.index_refreshes.idle());
         let session = self.session.borrow();
         let available = session
             .as_ref()
@@ -458,6 +463,14 @@ impl Pane {
         );
         self.refresh
             .set_sensitive(space && session.as_ref().is_some_and(|session| session.expired));
+    }
+
+    pub(super) fn index_idle(&self) -> bool {
+        self.index_refreshes.idle()
+    }
+
+    pub(super) fn reset_index_attempt(&self) {
+        self.index_refreshes.reset_attempt();
     }
 
     pub(super) fn clear_index_status(&self) {

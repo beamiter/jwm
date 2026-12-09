@@ -1,4 +1,4 @@
-//! Display labels from qpdf's bounded JSON v2 page-label summary.
+//! Display labels from qpdf's bounded JSON v1 and v2 page-label summaries.
 
 use serde_json::Value;
 
@@ -25,7 +25,8 @@ enum Style {
 impl PageLabels {
     pub(crate) fn parse(bytes: &[u8], page_count: u32) -> Option<Self> {
         let value: Value = serde_json::from_slice(bytes).ok()?;
-        if value.get("version")?.as_u64()? != 2 {
+        let version = value.get("version")?.as_u64()?;
+        if !matches!(version, 1 | 2) {
             return None;
         }
         let mut ranges: Vec<LabelRange> = Vec::new();
@@ -57,7 +58,14 @@ impl PageLabels {
                 None => 1,
             };
             let prefix = match rule.get("/P") {
-                Some(value) => value.as_str()?.strip_prefix("u:")?,
+                Some(value) => {
+                    let text = value.as_str()?;
+                    if version == 2 {
+                        text.strip_prefix("u:")?
+                    } else {
+                        text
+                    }
+                }
                 None => "",
             };
             if prefix.len() > MAX_LABEL_BYTES || prefix.chars().any(char::is_control) {
@@ -140,6 +148,59 @@ fn roman(label: &mut String, mut number: u32, lower: bool) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_unicode_prefixes_in_both_qpdf_json_versions() {
+        for (version, prefix) in [(1, "附录-［"), (2, "u:附录-［")] {
+            let input = serde_json::json!({
+                "version": version,
+                "pagelabels": [
+                    {"index": 0, "label": {"/S": "/r"}},
+                    {"index": 2, "label": {"/P": prefix, "/S": "/D", "/St": 7}}
+                ]
+            });
+            let labels = PageLabels::parse(&serde_json::to_vec(&input).unwrap(), 3).unwrap();
+            assert_eq!(labels.label(0).as_deref(), Some("i"));
+            assert_eq!(labels.label(1).as_deref(), Some("ii"));
+            assert_eq!(labels.label(2).as_deref(), Some("附录-［7"));
+        }
+        let input = br#"{"version":1,"pagelabels":[{"index":0,"label":{"/P":"u:literal"}}]}"#;
+        assert_eq!(
+            PageLabels::parse(input, 1).unwrap().label(0).as_deref(),
+            Some("u:literal")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_versions_and_invalid_prefixes() {
+        for (version, prefix) in [
+            (0, "prefix"),
+            (3, "u:prefix"),
+            (2, "prefix"),
+            (2, "b:707265666978"),
+            (1, "line\nbreak"),
+            (2, "u:line\nbreak"),
+        ] {
+            let input = serde_json::json!({
+                "version": version,
+                "pagelabels": [{"index": 0, "label": {"/P": prefix}}]
+            });
+            assert!(PageLabels::parse(&serde_json::to_vec(&input).unwrap(), 1).is_none());
+        }
+        for version in [1, 2] {
+            let prefix = "x".repeat(MAX_LABEL_BYTES + 1);
+            let prefix = if version == 2 {
+                format!("u:{prefix}")
+            } else {
+                prefix
+            };
+            let input = serde_json::json!({
+                "version": version,
+                "pagelabels": [{"index": 0, "label": {"/P": prefix}}]
+            });
+            assert!(PageLabels::parse(&serde_json::to_vec(&input).unwrap(), 1).is_none());
+        }
+    }
 
     #[test]
     fn resolves_number_tree_ranges_and_bounds_label_formatting() {

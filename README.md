@@ -166,6 +166,12 @@ a changed JWM-specific file is backed up as `jwm-mimeapps.list.bak`. Both X11
 and Wayland session entries set `XDG_CURRENT_DESKTOP=jwm`; log out and select
 the updated JWM session after installing if your current session lacks it.
 
+The source installer also builds **JWM Files**, its index service
+`jwm-contentd`, and the native `jwm-video` executable used to reopen Knowledge
+citations with selected audio or subtitle tracks. These use the checked-out
+source and each crate's lockfile. The Debian/Ubuntu bootstrap installs the
+GStreamer development libraries and playback plugins, Poppler tools, and qpdf.
+
 JWM can initialize **JWM Files** as its local-folder default when a JWM session
 starts and Files is installed. The folder preference lives in `jwm-mimeapps.list`.
 Existing user directory choices take precedence. Turning automatic association

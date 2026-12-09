@@ -4465,6 +4465,13 @@ fn launch_directory(
     use browser_launch::LaunchLocation;
     let mut args = args.into_iter();
     let argument = args.next();
+    if argument.as_deref() == Some(std::ffi::OsStr::new("--knowledge")) {
+        let path = args.next();
+        if args.next().is_some() {
+            return Err("--knowledge accepts at most one local directory");
+        }
+        return Ok(LaunchLocation::Knowledge(path.map(|path| cwd.join(path))));
+    }
     if argument.as_deref() == Some(std::ffi::OsStr::new("--reveal")) {
         let path = cwd.join(args.next().ok_or("--reveal requires a local item path")?);
         if args.next().is_some() || path.file_name().is_none() {
@@ -4633,13 +4640,19 @@ fn main() -> glib::ExitCode {
         Ok(initial) => initial,
         Err(error) => {
             eprintln!(
-                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI | jwm-files --export-knowledge DEST [--include-originals] | jwm-files --export-notebook SOURCE DEST: {error}"
+                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --knowledge [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI | jwm-files --export-knowledge DEST [--include-originals] | jwm-files --export-notebook SOURCE DEST: {error}"
             );
             return glib::ExitCode::FAILURE;
         }
     };
-    if export_file_manager && matches!(initial, browser_launch::LaunchLocation::OpenAnchor(_)) {
-        eprintln!("Use --open-anchor without --file-manager-service");
+    if export_file_manager
+        && matches!(
+            initial,
+            browser_launch::LaunchLocation::Knowledge(_)
+                | browser_launch::LaunchLocation::OpenAnchor(_)
+        )
+    {
+        eprintln!("Use --knowledge and --open-anchor without --file-manager-service");
         return glib::ExitCode::FAILURE;
     }
     // Keep the launch directory for relative arguments without letting the
