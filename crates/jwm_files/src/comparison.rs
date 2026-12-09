@@ -220,6 +220,65 @@ fn browse_widgets(
     compare.set_tooltip_text(Some("只读比较两栏所选的普通文件，不修改文件"));
     compare.set_hexpand(true);
     actions.append(&compare);
+
+    let copy_to_main = gtk::Button::with_label("复制到主栏");
+    copy_to_main.set_widget_name("jwm-files-comparison-copy-to-main");
+    copy_to_main.set_tooltip_text(Some(
+        "将对照栏选中的普通文件复制到主栏当前目录；不覆盖同名文件",
+    ));
+    copy_to_main.set_sensitive(false);
+    copy_to_main.connect_clicked({
+        let (state, source, selection, buffer, copy_status) = (
+            state.clone(),
+            source.clone(),
+            selection.clone(),
+            buffer.clone(),
+            copy_status.clone(),
+        );
+        move |_| {
+            let selected_row = selection.selected();
+            if selected_row == gtk::INVALID_LIST_POSITION {
+                return;
+            }
+            let stashed = {
+                let st = state.borrow();
+                let Some(parent) = st.parent.clone().filter(|_| st.pending.is_none()) else {
+                    return;
+                };
+                let Some(entry) = st.entries.get(selected_row as usize) else {
+                    return;
+                };
+                if entry.kind != FileKind::Regular {
+                    notice(&copy_status, "请先在对照栏选中一个普通文件。");
+                    return;
+                }
+                let Some(identity) = entry.identity else {
+                    return;
+                };
+                crate::copy_ui::StashedCopy {
+                    parent,
+                    path: st.path.clone(),
+                    name: entry.name.clone(),
+                    identity,
+                }
+            };
+            let main_dest = {
+                let browser = source.borrow();
+                browser
+                    .parent
+                    .clone()
+                    .filter(|_| browser.pending.is_none())
+                    .map(|parent| (parent, browser.path().clone()))
+            };
+            let Some((main_parent, main_path)) = main_dest else {
+                notice(&copy_status, "请等待主栏目录加载完成。");
+                return;
+            };
+            buffer.replace(Some(crate::copy_ui::StoredCopy::Single(stashed)));
+            paste_into(&source, &buffer, &copy_status, main_parent, main_path);
+        }
+    });
+    actions.append(&copy_to_main);
     header.append(&actions);
 
     let result = gtk::Label::new(Some(content_check::HINT));
@@ -235,10 +294,23 @@ fn browse_widgets(
     check.attach(&result);
     let right_epoch = Rc::new(Cell::new(0u64));
     selection.connect_selected_notify({
-        let (epoch, check) = (right_epoch.clone(), check.clone());
-        move |_| {
+        let (epoch, check, state, copy_to_main) = (
+            right_epoch.clone(),
+            check.clone(),
+            state.clone(),
+            copy_to_main.clone(),
+        );
+        move |sel| {
             epoch.set(epoch.get().wrapping_add(1));
             check.invalidate();
+            let pos = sel.selected();
+            let can_copy = pos != gtk::INVALID_LIST_POSITION
+                && state
+                    .borrow()
+                    .entries
+                    .get(pos as usize)
+                    .is_some_and(|e| e.kind == FileKind::Regular && e.identity.is_some());
+            copy_to_main.set_sensitive(can_copy);
         }
     });
     compare.connect_clicked({
