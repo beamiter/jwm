@@ -471,10 +471,128 @@ fn wave_peaks(wave: &WavePreview) -> String {
         .collect()
 }
 
+fn parse_delimited_row(line: &str, delimiter: char) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' && current.is_empty() {
+            quoted = true;
+        } else if ch == delimiter {
+            cells.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    cells.push(current);
+    cells
+}
+
+fn format_delimited_table(text: &str, delimiter: char) -> Option<String> {
+    const MAX_ROWS: usize = 200;
+    const MAX_COLS: usize = 24;
+    const MAX_CELL_CHARS: usize = 32;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(MAX_ROWS + 1)
+        .collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let truncated_rows = lines.len() > MAX_ROWS;
+    let rows: Vec<Vec<String>> = lines
+        .iter()
+        .take(MAX_ROWS)
+        .map(|line| {
+            parse_delimited_row(line, delimiter)
+                .into_iter()
+                .take(MAX_COLS)
+                .map(|cell| {
+                    let trimmed = cell.trim();
+                    if trimmed.chars().count() > MAX_CELL_CHARS {
+                        let mut short: String = trimmed.chars().take(MAX_CELL_CHARS - 1).collect();
+                        short.push('…');
+                        short
+                    } else {
+                        trimmed.to_string()
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if col_count < 2 {
+        return None;
+    }
+    let mut widths = vec![1usize; col_count];
+    for row in &rows {
+        for (idx, cell) in row.iter().enumerate() {
+            widths[idx] = widths[idx].max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for (r_idx, row) in rows.iter().enumerate() {
+        for (c_idx, width) in widths.iter().enumerate() {
+            if c_idx > 0 {
+                out.push_str(" │ ");
+            }
+            let val = row.get(c_idx).map_or("", String::as_str);
+            out.push_str(val);
+            let pad = width.saturating_sub(val.chars().count());
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+        out.push('\n');
+        if r_idx == 0 {
+            for (c_idx, width) in widths.iter().enumerate() {
+                if c_idx > 0 {
+                    out.push_str("─┼─");
+                }
+                for _ in 0..*width {
+                    out.push('─');
+                }
+            }
+            out.push('\n');
+        }
+    }
+    if truncated_rows {
+        out.push_str(&format!(
+            "\n…（仅表格化展示前 {MAX_ROWS} 行，点击「查看源码」查看完整文本）\n"
+        ));
+    }
+    Some(out)
+}
+
+fn with_line_numbers(text: &str) -> String {
+    use std::fmt::Write;
+    let total = text.lines().count().max(1);
+    let width = total.to_string().len().max(3);
+    let mut out = String::with_capacity(text.len() + total * (width + 4));
+    for (idx, line) in text.lines().enumerate() {
+        let _ = writeln!(out, "{:>width$} │ {line}", idx + 1, width = width);
+    }
+    out
+}
+
 struct PreviewBody {
     source: TextPreview,
     rendered: Option<String>,
     pretty_json: Option<String>,
+    table_text: Option<String>,
     markdown: bool,
 }
 
@@ -498,16 +616,27 @@ impl PreviewBody {
                     .filter(|pretty| pretty != &source.text)
             })
             .flatten();
+        let delimiter = name.extension().and_then(|ext| {
+            if ext.eq_ignore_ascii_case("csv") {
+                Some(',')
+            } else if ext.eq_ignore_ascii_case("tsv") {
+                Some('\t')
+            } else {
+                None
+            }
+        });
+        let table_text = delimiter.and_then(|d| format_delimited_table(&source.text, d));
         Self {
             source,
             rendered,
             pretty_json,
+            table_text,
             markdown,
         }
     }
 
     fn has_formatted(&self) -> bool {
-        self.rendered.is_some() || self.pretty_json.is_some()
+        self.rendered.is_some() || self.pretty_json.is_some() || self.table_text.is_some()
     }
 
     fn label(&self, raw: bool) -> &'static str {
@@ -515,16 +644,19 @@ impl PreviewBody {
             self.markdown,
             self.rendered.is_some(),
             self.pretty_json.is_some(),
+            self.table_text.is_some(),
             raw,
             self.source.truncated,
         ) {
-            (_, _, _, _, true) => "大文件，仅显示开头（最多 128 KiB）。",
-            (true, true, _, false, false) => "Markdown 预览",
-            (true, true, _, true, false) => "Markdown 源码",
-            (true, false, _, _, false) => "无法渲染 Markdown，显示源码。",
-            (false, _, true, false, false) => "JSON 格式化预览",
-            (false, _, true, true, false) => "JSON 原始文本",
-            (false, _, false, _, false) => "纯文本预览",
+            (_, _, _, _, _, true) => "大文件，仅显示开头（最多 128 KiB）。",
+            (true, true, _, _, false, false) => "Markdown 预览",
+            (true, true, _, _, true, false) => "Markdown 源码",
+            (true, false, _, _, _, false) => "无法渲染 Markdown，显示源码。",
+            (false, _, true, _, false, false) => "JSON 格式化预览",
+            (false, _, true, _, true, false) => "JSON 原始文本",
+            (false, _, false, true, false, false) => "表格预览",
+            (false, _, false, true, true, false) => "表格原始文本",
+            (false, _, false, false, _, false) => "纯文本预览",
         }
     }
 }
@@ -677,6 +809,7 @@ struct View {
     extract: glib::WeakRef<gtk::Button>,
     copy_text: glib::WeakRef<gtk::Button>,
     wrap_toggle: glib::WeakRef<gtk::ToggleButton>,
+    line_numbers_toggle: glib::WeakRef<gtk::ToggleButton>,
     find_toggle: glib::WeakRef<gtk::Button>,
     find: PreviewFind,
     archive_filter_bar: glib::WeakRef<gtk::Box>,
@@ -872,11 +1005,23 @@ impl View {
         let buffer = text.buffer();
         text.set_monospace(markup.is_none());
         notice.set_text(body.label(show_source));
+        let show_lines = self
+            .line_numbers_toggle
+            .upgrade()
+            .is_some_and(|btn| btn.is_active());
         if let Some(markup) = markup {
             buffer.set_text("");
             buffer.insert_markup(&mut buffer.start_iter(), markup);
+        } else if let Some(table) = body.table_text.as_deref().filter(|_| !show_source) {
+            buffer.set_text(table);
         } else if let Some(pretty) = body.pretty_json.as_deref().filter(|_| !show_source) {
-            buffer.set_text(pretty);
+            if show_lines {
+                buffer.set_text(&with_line_numbers(pretty));
+            } else {
+                buffer.set_text(pretty);
+            }
+        } else if show_lines {
+            buffer.set_text(&with_line_numbers(&body.source.text));
         } else {
             buffer.set_text(&body.source.text);
         }
@@ -1100,6 +1245,9 @@ impl PreviewState {
         }
         if let Some(wrap_toggle) = view.wrap_toggle.upgrade() {
             wrap_toggle.set_visible(false);
+        }
+        if let Some(lines_toggle) = view.line_numbers_toggle.upgrade() {
+            lines_toggle.set_visible(false);
         }
         if let Some(find_toggle) = view.find_toggle.upgrade() {
             find_toggle.set_visible(false);
@@ -1456,6 +1604,9 @@ impl PreviewState {
                 if let Some(wrap_toggle) = view.wrap_toggle.upgrade() {
                     wrap_toggle.set_visible(true);
                 }
+                if let Some(lines_toggle) = view.line_numbers_toggle.upgrade() {
+                    lines_toggle.set_visible(true);
+                }
                 if let Some(find_toggle) = view.find_toggle.upgrade() {
                     find_toggle.set_visible(true);
                 }
@@ -1699,6 +1850,12 @@ impl PreviewState {
         wrap_toggle.set_tooltip_text(Some("切换文本自动换行"));
         wrap_toggle.set_visible(false);
         bar.append(&wrap_toggle);
+        let line_numbers_toggle = gtk::ToggleButton::with_label("行号");
+        line_numbers_toggle.set_widget_name("jwm-files-preview-lines");
+        line_numbers_toggle.set_active(false);
+        line_numbers_toggle.set_tooltip_text(Some("显示或隐藏代码/文本行号"));
+        line_numbers_toggle.set_visible(false);
+        bar.append(&line_numbers_toggle);
         let find_toggle = gtk::Button::from_icon_name("edit-find-symbolic");
         find_toggle.set_widget_name("jwm-files-preview-find-toggle");
         find_toggle.set_tooltip_text(Some("在预览中查找（Ctrl+F）"));
@@ -1917,6 +2074,7 @@ impl PreviewState {
         let choices = [
             source_toggle.upcast_ref::<gtk::Widget>().downgrade(),
             wrap_toggle.upcast_ref::<gtk::Widget>().downgrade(),
+            line_numbers_toggle.upcast_ref::<gtk::Widget>().downgrade(),
             find_toggle.upcast_ref::<gtk::Widget>().downgrade(),
             copy_text.upcast_ref::<gtk::Widget>().downgrade(),
             rotate_left.upcast_ref::<gtk::Widget>().downgrade(),
@@ -1937,6 +2095,7 @@ impl PreviewState {
             extract: extract.downgrade(),
             copy_text: copy_text.downgrade(),
             wrap_toggle: wrap_toggle.downgrade(),
+            line_numbers_toggle: line_numbers_toggle.downgrade(),
             find_toggle: find_toggle.downgrade(),
             find: PreviewFind {
                 revealer: find_revealer.downgrade(),
@@ -2173,6 +2332,14 @@ impl PreviewState {
         source_toggle.connect_toggled({
             let view = view.clone();
             move |button| view.paint_body(button.is_active())
+        });
+        line_numbers_toggle.connect_toggled({
+            let view = view.clone();
+            let source = source_toggle.downgrade();
+            move |_| {
+                let raw = source.upgrade().is_some_and(|b| b.is_active());
+                view.paint_body(raw);
+            }
         });
         self.current.replace(Some(view.clone()));
         (view, window)
