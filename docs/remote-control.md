@@ -895,6 +895,9 @@ Run a `jwm-remote host` and configure a viewer shortcut on each X11 machine.
 The example pairs `alice@192.0.2.10` with `bob@192.0.2.20`. Use your own LAN
 addresses, login names, home directories, and monitor names.
 
+For several targets or a peer whose address changes, use the
+[connection picker](#connection-picker-with-superr) for `Super+R`.
+
 On each machine, generate its own inbound key once.
 
 ```bash
@@ -2399,6 +2402,41 @@ Epoch changes reset that history; congestion thresholds and multiplicative
 quality reduction remain unchanged. These are controller/scheduling bounds,
 not measured two-machine LAN results. Actual latency, text clarity and bandwidth
 still require separate acceptance evidence.
+
+## Connection picker with Super+R
+
+Run `jwm-remote pick` to select a saved or recently seen destination. The
+picker uses Zenity when available and falls back to dmenu. Choose **Add
+connection…** to save a LAN endpoint or SSH destination. Use
+`jwm-remote profile remove NAME` to remove a saved profile. For SSH launched
+by the shortcut, OpenSSH prompts open in a terminal so you can verify the
+host key or enter your login credentials. For LAN, the selected host must
+already be listening and you need its shared key.
+
+To open this picker from `Super+R`, replace any existing `Mod4+r` entry in
+your X11 configuration and run `jwm-tool msg reload_config`:
+
+```toml
+[[keybindings.keys]]
+modifier = ["Mod4"]
+key = "r"
+function = "spawn"
+argument = ["/usr/local/bin/jwm-remote", "--notify", "pick"]
+```
+
+Opening the picker checks known TCP endpoints in parallel. **Refresh
+reachability** repeats the check, and `jwm-remote pick --list` prints the
+same results without a dialog. A reachable port still requires desktop or
+SSH authentication. SSH configurations that need a proxy or dynamic match
+are shown as unchecked. Selecting an entry starts the connection.
+
+Successful outgoing sessions move their target to the top after the viewer
+presents a frame. A running JWM host remembers the source IP of incoming
+authenticated sessions after their first frame acknowledgement. The picker
+offers LAN and SSH for those IPs, which can be addresses translated by the
+network. Loopback sessions and TCP probes do not add incoming candidates.
+History is private under `$XDG_STATE_HOME/jwm/remote-peers` (default
+`~/.local/state/jwm/remote-peers`). Existing saved profiles are also shown.
 
 ## Saved connection profiles
 

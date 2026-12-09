@@ -78,6 +78,24 @@ use std::time::{Duration, Instant};
 
 use super::messages::{ApplicationProfile, ViewerFrameFeedback};
 
+thread_local! {
+    static OUTBOUND_HISTORY_TARGET: std::cell::RefCell<Option<String>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Track the original CLI destination, including when the viewer opens an SSH tunnel.
+pub fn with_outbound_history<T>(target: String, session: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OUTBOUND_HISTORY_TARGET.set(self.0.take());
+        }
+    }
+    let _restore = Restore(OUTBOUND_HISTORY_TARGET.replace(Some(target)));
+    session()
+}
+
 #[cfg(feature = "remote-h264")]
 #[path = "client_native_video.rs"]
 mod native_video;
@@ -3738,6 +3756,11 @@ fn viewer_loop(
                 viewer.wayland_pointer_presented(sequence);
             }
             acknowledge_presentation(writer, sequence, pending_presentations, &state.telemetry)?;
+            if let Some(target) = OUTBOUND_HISTORY_TARGET.take()
+                && let Err(error) = super::peer_history::record_outbound(&target)
+            {
+                eprintln!("jwm-remote: could not record recent connection: {error}");
+            }
             // A repair is real display progress and returns video credit, but
             // cannot create, renew, or revive any native-input authority.
             // Existing keyboard lease/held releases continue through their
