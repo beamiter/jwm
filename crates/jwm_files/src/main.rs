@@ -111,6 +111,7 @@ mod reveal_windows;
 mod row_context;
 mod row_model;
 mod saved_session;
+mod select_pattern_ui;
 mod selection;
 mod selection_actions;
 #[cfg(all(test, target_os = "linux"))]
@@ -1798,6 +1799,18 @@ fn open_window_for_tabs(
             {
                 return glib::Propagation::Stop;
             }
+            if key == gtk::gdk::Key::BackSpace
+                && !modifiers.intersects(
+                    gtk::gdk::ModifierType::CONTROL_MASK
+                        | gtk::gdk::ModifierType::ALT_MASK
+                        | gtk::gdk::ModifierType::SUPER_MASK
+                        | gtk::gdk::ModifierType::SHIFT_MASK,
+                )
+                && let Some(view) = weak_view.upgrade()
+                && gtk::prelude::WidgetExt::activate_action(&view, "win.up", None).is_ok()
+            {
+                return glib::Propagation::Stop;
+            }
             if !matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
                 || modifiers.intersects(
                     gtk::gdk::ModifierType::CONTROL_MASK
@@ -2255,6 +2268,7 @@ fn open_window_for_tabs(
         grid.upcast_ref(),
     );
     selection_actions::install(&window, &state, &selection, &model, &views, &finder);
+    select_pattern_ui::install(app, &window, &state, &selection, &copy_status);
     let inspector = inspector_ui::Inspector::install(app, &window, &state, &selection);
     workspace_row.append(&inspector.container);
     file_tags::install_actions(&window, &state, &selection, &copy_status, {
@@ -3411,6 +3425,31 @@ fn open_window_for_tabs(
             move |_, pinned| open_tab("pin-current-tab", pinned)
         });
         window.add_action(&pin_current);
+        for digit in 1u8..=9 {
+            let action_name = format!("jump-tab-{digit}");
+            let action = gio::SimpleAction::new(&action_name, None);
+            let (state_ref, win_ref) = (state.clone(), window.downgrade());
+            action.connect_activate(move |_, _| {
+                let target_id = {
+                    let browser = state_ref.borrow();
+                    let ids: Vec<_> = browser.tabs.iter().map(|(id, _)| id).collect();
+                    if digit == 9 && ids.len() > 9 {
+                        ids.last().copied()
+                    } else {
+                        ids.get(usize::from(digit - 1)).copied()
+                    }
+                };
+                if let (Some(id), Some(win)) = (target_id, win_ref.upgrade()) {
+                    let _ = WidgetExt::activate_action(
+                        &win,
+                        "win.activate-tab",
+                        Some(&id.action_parameter().to_variant()),
+                    );
+                }
+            });
+            window.add_action(&action);
+            app.set_accels_for_action(&format!("win.{action_name}"), &[&format!("<Alt>{digit}")]);
+        }
         let detach = move |id: TabId| {
             open_tab(
                 "detach-tab-by-id",

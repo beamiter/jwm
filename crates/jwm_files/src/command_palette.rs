@@ -436,6 +436,14 @@ const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.home-trash",
     },
     StaticCommand {
+        title: "按通配符选择文件（*.png, *.rs）",
+        category: "选区",
+        icon: "edit-select-all-symbolic",
+        shortcut: Some("Ctrl+M"),
+        keywords: "select pattern glob wildcard 通配符 批量 选择",
+        action: "win.select-by-pattern",
+    },
+    StaticCommand {
         title: "全选当前目录项目",
         category: "选区",
         icon: "edit-select-all-symbolic",
@@ -579,6 +587,38 @@ fn build_catalog(state: &Shared, places: &[(&'static str, PathBuf)]) -> Vec<Comm
             shortcut: None,
             keywords: format!("goto place folder 前往 位置 {name} {display}"),
             target: CommandTarget::Navigate(path.clone()),
+        });
+    }
+
+    // Add recent visited directories from current tab's navigation history.
+    let history_paths: Vec<PathBuf> = {
+        let browser = state.borrow();
+        let current = browser.path().to_path_buf();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(current);
+        browser
+            .tabs
+            .active()
+            .navigation
+            .visits()
+            .filter(|(_, path, is_current)| !is_current && seen.insert(path.to_path_buf()))
+            .map(|(_, path, _)| path.to_path_buf())
+            .collect()
+    };
+    for path in history_paths.into_iter().rev().take(12) {
+        let display = jwm_file_core::display_native_name(path.as_os_str());
+        let name = path
+            .file_name()
+            .map(jwm_file_core::display_native_name)
+            .unwrap_or_else(|| display.clone());
+        entries.push(CommandEntry {
+            title: format!("最近访问：{name}"),
+            subtitle: Some(display.clone()),
+            category: "历史",
+            icon: "document-open-recent-symbolic",
+            shortcut: None,
+            keywords: format!("history recent back 历史 最近 访问 {name} {display}"),
+            target: CommandTarget::Navigate(path),
         });
     }
 

@@ -117,8 +117,15 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
         });
     }
     let pixels = glib::Bytes::from_owned(photo);
-    let pixbuf =
-        gtk::gdk_pixbuf::Pixbuf::from_bytes(&pixels, gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 240, 120, 720);
+    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_bytes(
+        &pixels,
+        gtk::gdk_pixbuf::Colorspace::Rgb,
+        false,
+        8,
+        240,
+        120,
+        720,
+    );
     pixbuf
         .savev(first.join("zoom-detail.png"), "png", &[])
         .unwrap();
@@ -218,9 +225,15 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
     };
     until(|| zoom_dimensions(56, 28), "normal photo resolution");
     action("win.zoom-in");
-    until(|| zoom_dimensions(84, 42), "150% redecodes an 84-pixel photo");
+    until(
+        || zoom_dimensions(84, 42),
+        "150% redecodes an 84-pixel photo",
+    );
     action("win.zoom-in");
-    until(|| zoom_dimensions(120, 60), "200% redecodes a 120-pixel photo");
+    until(
+        || zoom_dimensions(120, 60),
+        "200% redecodes a 120-pixel photo",
+    );
     after_paint(&window);
     let detailed = texture(&image_named(&grid, "zoom-detail.png").unwrap()).unwrap();
     let mut rgba = vec![0_u8; 120 * 60 * 4];
@@ -234,7 +247,10 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
     action("win.zoom-reset");
     action("win.zoom-in");
     action("win.zoom-reset");
-    until(|| zoom_dimensions(56, 28), "rapid zoom leaves the last requested resolution");
+    until(
+        || zoom_dimensions(56, 28),
+        "rapid zoom leaves the last requested resolution",
+    );
     assert_eq!(selection.selected(), raw_position);
     println!("Native Files photo zoom: 56/84/120 pixels, exact color and final zoom verified");
 

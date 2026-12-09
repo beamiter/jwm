@@ -521,11 +521,16 @@ impl Inspector {
                 "win.space-analyzer",
             ));
             row2.append(&action_button(
-                "终端",
+                "查找重复",
+                "edit-find-replace-symbolic",
+                "win.find-duplicates",
+            ));
+            self.actions_box.append(&row2);
+            self.actions_box.append(&action_button(
+                "在此处打开终端",
                 "utilities-terminal-symbolic",
                 "win.folder-terminal",
             ));
-            self.actions_box.append(&row2);
             return;
         }
 
