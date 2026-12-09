@@ -66,7 +66,9 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
         .and_downcast::<gtk::ScrolledWindow>()
         .unwrap()
         .vadjustment();
+    let toolbar = named("jwm-files-toolbar");
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    assert!(!toolbar.is_visible(), "Files toolbar can constrain the next resize");
 
     window.set_default_size(660, 680);
     until(
@@ -177,5 +179,10 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
     assert_eq!(list.selected_row().as_ref(), Some(&row));
     let (start, end) = buffer.selection_bounds().unwrap();
     assert_eq!((start.offset(), end.offset()), (1400, 1420));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.files-mode", None).unwrap();
+    until(
+        || toolbar.is_mapped() && !document_pane.is_mapped(),
+        "Files toolbar returns on leaving Knowledge",
+    );
     window.destroy();
 }

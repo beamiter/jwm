@@ -500,6 +500,14 @@ impl View {
         if self.requested.replace(shown) == shown {
             return;
         }
+        // Remove the Files-only width request before GTK can allocate the
+        // newly requested window size. Rendering the Knowledge tab stays
+        // deferred until the browser state is safe to read again.
+        if shown.is_some()
+            && let Some(header) = self.header.upgrade()
+        {
+            header.set_visible(false);
+        }
         self.backlinks.cancel();
         self.cancel_index_jobs();
         self.stop_live_index();
