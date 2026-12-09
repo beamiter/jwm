@@ -154,6 +154,7 @@ jobs:
             2>&1 | tee artifacts/content-suite/video-queue-gtk.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-palette.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-commands.log
+          JWM_VIDEO_THUMB_GUI_EVIDENCE="$GITHUB_WORKSPACE/artifacts/content-suite/video-thumbnail-pixels" \
           /usr/bin/python3 crates/jwm_video/tests/gtk-thumbnails.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-thumbnail-gtk.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-network.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
