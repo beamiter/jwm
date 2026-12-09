@@ -2203,3 +2203,95 @@ fn native_search_preview_copies_only_selected_unicode_text() {
         "Native X11 preview copy: four exact UTF-8 selections reached an independent clipboard client; source bytes and result focus preserved"
     );
 }
+
+#[test]
+#[ignore = "requires a private native browser and synthetic search corpus"]
+#[cfg(feature = "watched-name-search")]
+fn native_first_search_negative_and_deep() {
+    gtk::init().unwrap();
+    let root = PathBuf::from(std::env::var_os("JWM_DIAGNOSTIC_SEARCH_ROOT").unwrap());
+    let scenario = std::env::var("JWM_DIAGNOSTIC_SEARCH_SCENARIO").unwrap();
+    let hint = std::env::var_os("JWM_FILES_WATCHED_SEARCH").is_some_and(|value| value == "1");
+    assert!(root.starts_with(std::env::temp_dir()));
+    let expected_rows = if scenario == "deep" {
+        1
+    } else {
+        assert_eq!(scenario, "empty");
+        0
+    };
+    let query_text = if expected_rows == 1 {
+        "深层唯一标志.txt"
+    } else {
+        "正文中的唯一干扰词"
+    };
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.DeepSearchDiagnostic")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &root,
+        &root,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let browser = app.active_window().unwrap();
+    let (_, _, model) = primary(&browser);
+    until(|| model.n_items() >= 100, "the diagnostic root committed");
+    let started = Instant::now();
+    action(&browser, "win.search-subdirectories");
+    until(
+        || panel(&app).is_some_and(|window| window.is_mapped()),
+        "the native search panel mapped",
+    );
+    let pane = panel(&app).unwrap();
+    let query: gtk::Entry = named(&pane, "jwm-files-index-query");
+    let status: gtk::Label = named(&pane, "jwm-files-index-status");
+    let results: gtk::ListBox = named(&pane, "jwm-files-index-results");
+    let copy: gtk::Button = named(&pane, "jwm-files-index-copy-path");
+    let open: gtk::Button = named(&pane, "jwm-files-index-open");
+    let preview: gtk::Button = named(&pane, "jwm-files-index-preview");
+    query.set_text(query_text);
+    query.emit_activate();
+    until(
+        || {
+            if expected_rows == 1 {
+                status.text().starts_with("第 1–1 项") && results.row_at_index(0).is_some()
+            } else {
+                status.text().as_str() == "没有匹配的文件名。"
+            }
+        },
+        "the first search produced its expected result state",
+    );
+    let result_ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(crate::index_search_ui::test_uses_hint_backend(&pane), Some(hint));
+    assert!(results.row_at_index(expected_rows).is_none());
+    if expected_rows == 1 {
+        let row = results.row_at_index(0).unwrap();
+        let label = row.child().and_downcast::<gtk::Label>().unwrap();
+        let expected = (0..12).fold(PathBuf::new(), |parent, n| parent.join(format!("d{n:02}")));
+        let expected = expected.join(query_text);
+        assert_eq!(label.text().as_str(), expected.to_str().unwrap());
+        results.select_row(Some(&row));
+        assert!(preview.is_sensitive());
+        preview.emit_clicked();
+        let view: gtk::TextView = named(&pane, "jwm-files-index-preview-text");
+        until(
+            || {
+                let buffer = view.buffer();
+                buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str()
+                    == "deep-content-proof\n"
+            },
+            "the exact deep file contents were previewed",
+        );
+    } else {
+        assert!(results.selected_row().is_none());
+        assert!(!copy.is_sensitive() && !open.is_sensitive() && !preview.is_sensitive());
+    }
+    println!(
+        "files-first-scope-v1 scenario={scenario} hint={hint} rows={expected_rows} result_ms={result_ms:.3}"
+    );
+    pane.close();
+    browser.close();
+}
