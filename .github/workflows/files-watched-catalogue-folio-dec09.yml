@@ -15,7 +15,6 @@ jobs:
     timeout-minutes: 50
     env:
       CORPUS_FILES: '100000'
-      JWM_FILES_WATCHED_SEARCH: '1'
       FOLIO_SOURCE: 155b807249958fdda04a0a4e924b8bc9cec195e2
     steps:
       - name: Prepare Git on disposable Arch runner
@@ -69,6 +68,11 @@ jobs:
           export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$RUNNER_TEMP/jwm-target"
           cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml --features watched-name-search
           sha256sum "$CARGO_TARGET_DIR/release/jwm-files" > "$dir/jwm.sha256"
+          wrapper="$RUNNER_TEMP/jwm-opt-in"
+          printf '#!/bin/bash\nexport JWM_FILES_WATCHED_SEARCH=1\nexec "%s" "$@"\n' \
+            "$CARGO_TARGET_DIR/release/jwm-files" > "$wrapper"
+          chmod 0755 "$wrapper"
+          sha256sum "$wrapper" > "$dir/jwm-wrapper.sha256"
       - name: Run the existing JWM correctness gate and freeze its warm corpus for Folio
         timeout-minutes: 10
         run: |
@@ -80,7 +84,7 @@ jobs:
           status=0
           runuser -u folio-test -- /usr/bin/python3 frozen-protocol/crates/jwm_files/tests/run-search-benchmark.py \
             --output "$bench/j" --apps jwm-files --build-label release \
-            --jwm-binary "$RUNNER_TEMP/jwm-target/release/jwm-files" \
+            --jwm-binary "$RUNNER_TEMP/jwm-opt-in" \
             --files "$CORPUS_FILES" --surfaces fresh reused --samples 2 --max-attempts 2 \
             --timeout-ms 30000 --post-validation-timeout-ms 30000 || status=$?
           /usr/bin/python3 - "$bench/j" "$dir" "$status" <<'PY'
@@ -120,9 +124,9 @@ jobs:
           dir="$RUNNER_TEMP/folio-atspi"
           bench="/tmp/j-p-$GITHUB_RUN_ID"
           set +e
-          runuser -u folio-test -- env JWM_FILES_WATCHED_SEARCH=1 /usr/bin/python3 frozen-protocol/crates/jwm_files/tests/paired-folio-search-pilot.py \
+          runuser -u folio-test -- /usr/bin/python3 frozen-protocol/crates/jwm_files/tests/paired-folio-search-pilot.py \
             --output "$bench/p" --manifest "$bench/j/corpora/$CORPUS_FILES/manifest.json" \
-            --jwm "$RUNNER_TEMP/jwm-target/release/jwm-files" \
+            --jwm "$RUNNER_TEMP/jwm-opt-in" \
             --folio "$RUNNER_TEMP/folio-build/folio" --pairs 32
           status=$?
           set -e
