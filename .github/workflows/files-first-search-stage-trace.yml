@@ -1,0 +1,142 @@
+name: Files first-search stage attribution (100K diagnostic)
+on:
+  push:
+    branches: [ci/files-first-search-stage-trace-dec09]
+permissions:
+  contents: read
+
+jobs:
+  folio:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 50
+    env:
+      CORPUS_FILES: '100000'
+      FOLIO_SOURCE: 155b807249958fdda04a0a4e924b8bc9cec195e2
+    steps:
+      - name: Prepare Git on disposable Arch runner
+        run: pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: omacom/folio
+          ref: 155b807249958fdda04a0a4e924b8bc9cec195e2
+          path: folio-source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1687ef34d0187502ad59160ce648802ce1ede62b
+          path: frozen-protocol
+          persist-credentials: false
+      - name: Install current Arch Qt and private display dependencies
+        run: |
+          pacman -S --noconfirm --needed cmake ninja gcc make pkgconf glib2 fontconfig zlib \
+            qt6-base qt6-declarative qt6-imageformats qt6-multimedia qt6-svg qt6-wayland \
+            libarchive xdg-utils mesa xorg-server-xvfb xorg-xauth xdotool xclip dbus \
+            noto-fonts-cjk imagemagick python python-gobject gtk3 at-spi2-core desktop-file-utils \
+            tesseract tesseract-data-eng gtk4 glib2-devel libjpeg-turbo rust python-atspi python-pillow \
+            xorg-xprop
+          useradd -M folio-test
+      - name: Build frozen upstream Folio, not a distribution package
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          mkdir -p "$dir"
+          test "$(git -C folio-source rev-parse HEAD)" = "$FOLIO_SOURCE"
+          printf 'folio-source=%s\njwm-fixture-source=%s\n' "$FOLIO_SOURCE" "$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse HEAD)" > "$dir/source.txt"
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE/frozen-protocol" -C frozen-protocol rev-parse HEAD)" = "1687ef34d0187502ad59160ce648802ce1ede62b"
+          printf '%s\n' 'adapter-source=1687ef34d0187502ad59160ce648802ce1ede62b' 'scope=100000 names, warm corpus, fresh processes' >> "$dir/source.txt"
+          cat /etc/os-release >> "$dir/source.txt"
+          pacman -Q qt6-base qt6-declarative mesa >> "$dir/source.txt"
+          cmake -S folio-source -B "$RUNNER_TEMP/folio-build" -G Ninja \
+            -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release 2>&1 | tee "$dir/configure.log"
+          cmake --build "$RUNNER_TEMP/folio-build" --parallel 2 2>&1 | tee "$dir/build.log"
+          sha256sum "$RUNNER_TEMP/folio-build/folio" > "$dir/folio.sha256"
+      - name: Build JWM Files release in the same Arch runner
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          rustc --version --verbose >> "$dir/source.txt"
+          cat /proc/cpuinfo | sed -n '/^model name/{p;q;}' >> "$dir/source.txt"
+          test -x /usr/bin/python3
+          /usr/bin/python3 -c 'import gi,pyatspi'
+          export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$RUNNER_TEMP/jwm-target"
+          cargo build --locked --release --manifest-path crates/jwm_files/Cargo.toml
+          sha256sum "$CARGO_TARGET_DIR/release/jwm-files" > "$dir/jwm.sha256"
+      - name: Run the existing JWM correctness gate and freeze its warm corpus for Folio
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          bench="/tmp/j-p-$GITHUB_RUN_ID"
+          test ! -e "$bench"
+          install -d -m 0700 -o folio-test "$bench"
+          status=0
+          runuser -u folio-test -- /usr/bin/python3 frozen-protocol/crates/jwm_files/tests/run-search-benchmark.py \
+            --output "$bench/j" --apps jwm-files --build-label release \
+            --jwm-binary "$RUNNER_TEMP/jwm-target/release/jwm-files" \
+            --files "$CORPUS_FILES" --surfaces fresh reused --samples 2 --max-attempts 2 \
+            --timeout-ms 30000 --post-validation-timeout-ms 30000 || status=$?
+          /usr/bin/python3 - "$bench/j" "$dir" "$status" <<'PY'
+          import json, shutil, sys
+          from pathlib import Path
+          run, out = map(Path, sys.argv[1:3])
+          output = out / "jwm-preflight"
+          output.mkdir()
+          for path in sorted(run.glob("*.json")):
+              shutil.copyfile(path, output / path.name)
+          for directory in sorted(run.glob("*-jwm-files-*")):
+              if not directory.is_dir():
+                  continue
+              target = output / directory.name
+              target.mkdir()
+              for path in directory.iterdir():
+                  if path.is_file() and (path.suffix in {".json", ".jsonl", ".log", ".png"}):
+                      shutil.copyfile(path, target / path.name)
+          index_path = run / "index.json"
+          index = json.loads(index_path.read_text()) if index_path.is_file() else {}
+          cohorts = [a for state in index.get("states", [])
+                     for a in (state.get("summary") or {}).get("cohorts", [])]
+          passed = (int(sys.argv[3]) in (0, 1) and not index.get("unfinished_states")
+                    and len(cohorts) == 2 and all(a["passed"] == 2 and a["all_trials_passed"]
+                                                 for a in cohorts))
+          (out / "jwm-gate.json").write_text(json.dumps({
+              "passed": passed, "runner_status": int(sys.argv[3]), "corpus_identity": "shared",
+              "scope": "correctness only; imbalanced preflight order; no timing comparison"
+          }) + "\n")
+          if not passed:
+              raise SystemExit("JWM did not complete the two-target native preflight on both surfaces")
+          PY
+      - name: Trace four interleaved exact opens per manager
+        timeout-minutes: 23
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/folio-atspi"
+          bench="/tmp/j-p-$GITHUB_RUN_ID"
+          set +e
+          runuser -u folio-test -- /usr/bin/python3 frozen-protocol/crates/jwm_files/tests/paired-folio-search-pilot.py \
+            --output "$bench/p" --manifest "$bench/j/corpora/$CORPUS_FILES/manifest.json" \
+            --jwm "$RUNNER_TEMP/jwm-target/release/jwm-files" \
+            --folio "$RUNNER_TEMP/folio-build/folio" --pairs 4
+          status=$?
+          set -e
+          install -d "$dir/common-clock-pilot"
+          if test -d "$bench/p"; then
+            find "$bench/p" -maxdepth 1 -type f -exec cp -t "$dir/common-clock-pilot" {} +
+          fi
+          if test -f "$dir/common-clock-pilot/paired-gate.json"; then
+            cat "$dir/common-clock-pilot/paired-gate.json"
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-first-search-stage-trace-100k
+          path: ${{ runner.temp }}/folio-atspi
+          if-no-files-found: warn
+          retention-days: 7

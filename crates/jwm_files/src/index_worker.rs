@@ -17,6 +17,13 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(crate) fn first_search_phase(stage: &'static str) {
+    eprintln!(
+        "jwm-first-search-phase stage={stage} monotonic_us={}",
+        gtk4::glib::monotonic_time()
+    );
+}
+
 pub(crate) type SearchReply = Result<SearchPage, IndexError>;
 pub(crate) type Ready = oneshot::Receiver<Result<WalkSummary, IndexError>>;
 pub(crate) type RevealReply = Result<Option<IndexedItem>, IndexError>;
@@ -436,8 +443,12 @@ fn serve(
         };
         last_request = Instant::now();
         if index.is_none() {
+            first_search_phase("index-new-start");
             match cache::RootIndex::new(root.clone(), identity, show_hidden) {
-                Ok(new) => index = Some(new),
+                Ok(new) => {
+                    index = Some(new);
+                    first_search_phase("index-new-done");
+                }
                 Err(error) => {
                     match request {
                         Request::Prepare { reply, .. } => {
@@ -461,8 +472,10 @@ fn serve(
                 cancel,
                 reply,
             } => {
+                first_search_phase("prepare-start");
                 let result = index.sync(force, true, &cancel);
                 publish(index);
+                first_search_phase("prepare-reply");
                 let _ = reply.send(result);
             }
             Request::Query {
@@ -473,8 +486,10 @@ fn serve(
                 cancel,
                 reply,
             } => {
+                first_search_phase("query-start");
                 let result = index.query_filtered(&literal, after.as_ref(), order, kind, &cancel);
                 publish(index);
+                first_search_phase("query-reply");
                 let _ = reply.send(result);
             }
             Request::Reveal {

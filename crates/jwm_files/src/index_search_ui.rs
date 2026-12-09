@@ -1,5 +1,5 @@
 //! Explicit, read-only filename lookup below the currently loaded directory.
-use crate::index_worker::{Busy, IndexWorker, Ready};
+use crate::index_worker::{Busy, IndexWorker, Ready, first_search_phase};
 use crate::{IndexedReveal, RevealRequest, Shared, native_path, tabs::TabId, trash_ui};
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -610,6 +610,7 @@ impl SearchPanel {
         let generation = self.worker_generation.get();
         glib::spawn_future_local(async move {
             let response = answer.await;
+            first_search_phase("prepare-ui-received");
             let Some(ui) = weak
                 .upgrade()
                 .filter(|ui| !ui.closed.get() && ui.worker_generation.get() == generation)
@@ -659,6 +660,7 @@ impl SearchPanel {
     }
 
     fn submit(self: &Rc<Self>, direction: Direction) {
+        first_search_phase("ui-submit");
         if self.closed.get() {
             return;
         }
@@ -677,6 +679,7 @@ impl SearchPanel {
         if !self.idle() {
             if direction == Direction::First {
                 self.queued.set(true);
+                first_search_phase("ui-submit-queued");
                 self.info.set_text("已记住本次查找，准备好后会执行。");
             }
             return;
@@ -733,6 +736,7 @@ impl SearchPanel {
             .map(|worker| worker.query_filtered(literal, target.start.clone(), order, kind));
         let answer = match answer {
             Some(Ok(answer)) => {
+                first_search_phase("ui-query-sent");
                 #[cfg(test)]
                 TEST_SUBMITTED_QUERIES.set(TEST_SUBMITTED_QUERIES.get() + 1);
                 answer
@@ -770,6 +774,7 @@ impl SearchPanel {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let response = answer.await;
+            first_search_phase("ui-query-received");
             let Some(ui) = weak
                 .upgrade()
                 .filter(|ui| !ui.closed.get() && ui.worker_generation.get() == generation)
@@ -817,6 +822,7 @@ impl SearchPanel {
     }
 
     fn show_page(self: &Rc<Self>, direction: Direction, target: Bookmark, page: SearchPage) {
+        first_search_phase("ui-page-start");
         let previous_selected = self.selected();
         let mut pages = self.pages.borrow_mut();
         match direction {
@@ -910,6 +916,7 @@ impl SearchPanel {
             });
         }
         self.info.set_text(&self.page_status());
+        first_search_phase("ui-page-rows-ready");
     }
 
     fn page_status(&self) -> String {
