@@ -1,8 +1,8 @@
 use super::{
-    Cli, Command, command_from_profile, picker_ui, profile_directory, profile_error,
+    Cli, StreamQuality, command_from_profile, picker_ui, profile_directory, profile_error,
     profile_from_command, run, run_with_ssh_prompt, validated_profile,
 };
-use clap::{Args, Parser};
+use clap::{Args, Parser, ValueEnum};
 use jwm::remote::RemoteResult;
 use jwm::remote::peer_history::{self, InboundPeer, OutboundPeer};
 use jwm::remote::peer_probe::{ProbeResult, ProbeStatus, ProbeTarget, probe_all};
@@ -221,6 +221,7 @@ fn compare_recency(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 
 pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
     let directory = profile_directory(args.directory)?;
+    let mut recent_settings = std::collections::HashMap::new();
     loop {
         let mut entries = candidates(
             load_profiles(&directory)?,
@@ -254,8 +255,12 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             .map(|(candidate, probe)| candidate.row(probe, now))
             .collect();
         if args.list {
-            for row in rows {
-                println!("{row}");
+            for (row, (candidate, _)) in rows.iter().zip(&checked) {
+                if let Some((_, profile)) = &candidate.saved {
+                    println!("{row}  |  {}", quality_label(profile));
+                } else {
+                    println!("{row}");
+                }
             }
             return Ok(());
         }
@@ -264,18 +269,47 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             "Add connection…".to_owned(),
             "Refresh reachability".to_owned(),
         ]);
-        let Some(index) = picker_ui::choose("Remote Control", &rows)? else {
+        let edit_quality = rows.len();
+        if checked
+            .iter()
+            .any(|(candidate, _)| candidate.saved.is_some())
+        {
+            rows.push("Image quality…  |  Change a saved connection".to_owned());
+        }
+        let mut qualities: Vec<_> = checked
+            .iter()
+            .map(|(candidate, _)| {
+                candidate
+                    .saved
+                    .as_ref()
+                    .map(|(_, profile)| profile.viewer.quality)
+                    .or_else(|| recent_settings.get(&candidate.target).copied())
+                    .unwrap_or(StreamQuality::High)
+            })
+            .collect();
+        let Some(index) = picker_ui::choose_computer(&rows, &mut qualities, |index, quality| {
+            let candidate = &mut checked[index].0;
+            if let Some((name, profile)) = &mut candidate.saved {
+                *profile = save_quality(&directory, name, profile, quality)?;
+            } else {
+                recent_settings.insert(candidate.target.clone(), quality);
+            }
+            Ok(())
+        })?
+        else {
             return Ok(());
         };
         if index == add {
             add_connection(&directory)?;
+        } else if index == edit_quality {
+            edit_saved_quality(&directory)?;
         } else if index < add {
             let (candidate, _) = checked.swap_remove(index);
             if let Some((_, profile)) = candidate.saved {
                 return open(&profile);
             }
-            if let Some(command) = new_command(Some(candidate.target))? {
-                return open(&validated_profile(profile_from_command(command)?)?);
+            if let Some(profile) = new_profile(Some(candidate.target), Some(qualities[index]))? {
+                return open(&profile);
             }
         }
     }
@@ -291,7 +325,10 @@ fn open(profile: &Profile) -> RemoteResult<()> {
     }
 }
 
-fn new_command(target: Option<Target>) -> RemoteResult<Option<Command>> {
+fn new_profile(
+    target: Option<Target>,
+    quality: Option<StreamQuality>,
+) -> RemoteResult<Option<Profile>> {
     let (ssh, initial) = if let Some(target) = target {
         (
             matches!(target, Target::Ssh(_)),
@@ -335,14 +372,96 @@ fn new_command(target: Option<Target>) -> RemoteResult<Option<Command>> {
             argv.extend(["--key-file".to_owned(), path]);
         }
     }
-    Ok(Some(Cli::try_parse_from(argv)?.command))
+    let mut profile = profile_from_command(Cli::try_parse_from(argv)?.command)?;
+    profile.viewer.quality = match quality {
+        Some(quality) => quality,
+        None => match choose_quality(StreamQuality::High, &profile.connection)? {
+            Some(quality) => quality,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(validated_profile(profile)?))
+}
+
+fn quality_label(profile: &Profile) -> &'static str {
+    if profile.viewer.quality.is_auto()
+        && matches!(
+            profile.connection,
+            Connection::Ssh {
+                low_bandwidth: true,
+                ..
+            }
+        )
+    {
+        return "Auto · fit viewer · SSH low bandwidth";
+    }
+    profile.viewer.quality.label()
+}
+
+fn choose_quality(
+    current: StreamQuality,
+    connection: &Connection,
+) -> RemoteResult<Option<StreamQuality>> {
+    let modes = StreamQuality::value_variants();
+    let rows: Vec<_> = modes.iter().map(|mode| mode.label().to_owned()).collect();
+    let selected = modes.iter().position(|mode| *mode == current).unwrap_or(0);
+    let title = match connection {
+        Connection::Ssh { .. } => "SSH image quality",
+        Connection::Connect { .. } => "LAN image quality · host limits apply",
+    };
+    Ok(picker_ui::choose_at(title, &rows, selected)?.map(|index| modes[index]))
+}
+
+fn edit_saved_quality(directory: &Path) -> RemoteResult<()> {
+    let saved = load_profiles(directory)?;
+    let rows: Vec<_> = saved
+        .iter()
+        .map(|(name, profile)| {
+            let target = Target::from_profile(profile);
+            format!(
+                "{name} · {} {}  |  {}",
+                target.label(),
+                target.address().chars().take(240).collect::<String>(),
+                quality_label(profile)
+            )
+        })
+        .collect();
+    let Some(index) = picker_ui::choose("Image quality · choose a connection", &rows)? else {
+        return Ok(());
+    };
+    let (name, original) = &saved[index];
+    let Some(quality) = choose_quality(original.viewer.quality, &original.connection)? else {
+        return Ok(());
+    };
+    save_quality(directory, name, original, quality)?;
+    Ok(())
+}
+
+fn save_quality(
+    directory: &Path,
+    name: &str,
+    original: &Profile,
+    quality: StreamQuality,
+) -> RemoteResult<Profile> {
+    // The chooser can stay open while another process edits the profile.
+    // Apply just this field to the latest settings while holding the store lock.
+    let store = Store::open(directory)?;
+    let mut profile = store.load(name)?;
+    if Target::from_profile(&validated_profile(profile.clone())?) != Target::from_profile(original)
+    {
+        return Err(
+            profile_error("connection changed while choosing quality; reopen the picker").into(),
+        );
+    }
+    profile.viewer.quality = quality;
+    store.save(name, &profile, true)?;
+    Ok(profile)
 }
 
 fn add_connection(directory: &Path) -> RemoteResult<()> {
-    let Some(command) = new_command(None)? else {
+    let Some(profile) = new_profile(None, None)? else {
         return Ok(());
     };
-    let profile = validated_profile(profile_from_command(command)?)?;
     let target = Target::from_profile(&profile);
     let default_name: String = target
         .address()
@@ -360,6 +479,28 @@ fn add_connection(directory: &Path) -> RemoteResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_quality_roundtrips_for_both_transports_and_legacy_profiles() {
+        for transport in ["ssh", "connect"] {
+            for quality in StreamQuality::value_variants() {
+                let original =
+                    Cli::try_parse_from(["jwm-remote", transport, "localhost", "--view-only"])
+                        .unwrap()
+                        .command;
+                let old = profile_from_command(original).unwrap();
+                let legacy = serde_json::to_value(&old).unwrap();
+                assert!(legacy["viewer"].get("quality").is_none());
+                let mut selected: Profile = serde_json::from_value(legacy).unwrap();
+                selected.viewer.quality = *quality;
+                let roundtrip =
+                    profile_from_command(command_from_profile(&selected).unwrap()).unwrap();
+                assert_eq!(selected, roundtrip);
+                selected.viewer.quality = StreamQuality::Auto;
+                assert_eq!(selected, old);
+            }
+        }
+    }
 
     #[test]
     fn saved_and_observed_targets_are_kept_with_successful_outbound_first() {

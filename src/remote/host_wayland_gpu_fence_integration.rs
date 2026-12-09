@@ -184,6 +184,7 @@ fn fence_client_options(
             height: SIZE.1 as u16,
         }),
         window_position: None,
+        quality: Default::default(),
         x11_parent_window: None,
         frame_limits: Default::default(),
         address: address.clone(),

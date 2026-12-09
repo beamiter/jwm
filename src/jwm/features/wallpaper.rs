@@ -746,11 +746,13 @@ impl EntryKind {
 /// Whether a path looks like an image this compositor can draw.
 #[must_use]
 pub fn is_image(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-        })
+    crate::backend::compositor_common::dynamic_wallpaper::is_heif(path)
+        || path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+            })
 }
 
 /// Where to look for wallpapers.
@@ -1923,6 +1925,8 @@ mod tests {
         assert!(is_image(Path::new("a.JPG")));
         assert!(is_image(Path::new("a.jpeg")));
         assert!(is_image(Path::new("a.WebP")));
+        assert!(is_image(Path::new("a.HEIC")));
+        assert!(is_image(Path::new("a.heif")));
         assert!(!is_image(Path::new("a.txt")));
         assert!(!is_image(Path::new("a")));
     }

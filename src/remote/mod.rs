@@ -66,6 +66,7 @@ mod pointer_repair_phase;
 mod pointer_repair_wire;
 pub mod profiles;
 pub mod protocol;
+pub mod quality;
 pub mod replay_benchmark;
 pub mod scaling;
 mod sender;

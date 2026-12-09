@@ -198,6 +198,8 @@ Wayland physical-output acceptance is tracked separately from nested tests.
 The source installer also installs all 14 bundled static PNG wallpapers into
 `~/.config/jwm/wallpapers/` (or `$XDG_CONFIG_HOME/jwm/wallpapers/`). Open the
 wallpaper picker with **Alt+Ctrl+W** to choose them alongside your own images.
+Choose **Import 24-hour wallpaper folder…** to pack 24 images into a
+[time-based Dynamic Desktop HEIC](docs/wallpaper.md#24-hour-dynamic-desktop).
 To install or refresh only those pictures without compiling:
 
 ```bash
@@ -466,8 +468,9 @@ jwm-remote ssh user@desktop --grab-input --monitor DP-0
 Click the viewer to take control; press **Ctrl+Super+F12** (Super is the Win
 key) to release the local keyboard and pointer.
 
-Open **Remote Control** in JWM's Shell Hub to select saved and recently seen
-computers and check their TCP reachability. See [binding it to Super+R](docs/remote-control.md#remote-control-hub).
+Press **Alt+R** and open **Remote Control**. Set a computer’s **Image quality**
+with the row arrows, then press **Enter** to connect. The Shell Hub opens the same list of saved and recently seen
+computers with their TCP reachability. See [binding it to Super+R](docs/remote-control.md#remote-control-hub).
 
 Nothing is copied, kept or opened on the LAN, and closing the viewer stops the
 host. Both machines need the same `jwm-remote` version. For a standing host

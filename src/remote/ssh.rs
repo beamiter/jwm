@@ -53,6 +53,7 @@ const HEVC444_HELPER_READY: &str = "hardware HEVC 4:4:4 negotiation available";
 
 #[derive(Clone, Debug)]
 pub struct SshOptions {
+    pub quality: super::quality::StreamQuality,
     pub stats_json: bool,
     /// Explicit local client-area startup size; None preserves automatic sizing.
     pub window_size: Option<super::window_size::WindowSize>,
@@ -118,7 +119,7 @@ fn run_ssh_with_prompt(
     jpeg_only: bool,
     askpass: Option<&Path>,
 ) -> RemoteResult<()> {
-    let jpeg_only = jpeg_only || options.jpeg_quality.is_some();
+    let jpeg_only = jpeg_only || (options.quality.is_auto() && options.jpeg_quality.is_some());
     if jpeg_only || !cfg!(feature = "remote-h264") {
         return run_ssh_session(options, false, jpeg_only, askpass);
     }
@@ -276,6 +277,7 @@ fn run_ssh_session(
                     follow_source_size: false,
                     window_size: options.window_size,
                     window_position: options.window_position,
+                    quality: options.quality,
                     x11_parent_window: None,
                     address: format!("127.0.0.1:{local_port}"),
                     peer_label: label.clone(),
@@ -785,14 +787,22 @@ fn peer_label_with_jpeg_override(options: &SshOptions, jpeg_only: bool) -> Strin
         ""
     };
     // Automatic negotiation and its fallback keep the legacy session identity.
-    let codec = match (jpeg_only, options.low_bandwidth) {
+    let codec = match (
+        jpeg_only,
+        options.low_bandwidth && options.quality.is_auto(),
+    ) {
         (true, _) => ";codec=jpeg",
         (false, true) => ";video_bitrate=3800kbps",
         (false, false) => "",
     };
+    let quality = if options.quality.is_auto() {
+        String::new()
+    } else {
+        format!(";quality={:?}", options.quality)
+    };
     let digest = Sha256::digest(
         format!(
-            "session-v2;connection={:?};{:?};clipboard={content},{direction},{file_limit};view_only={};frames={:?};local_input={:?}{edge_release}{codec}",
+            "session-v2;connection={:?};{:?};clipboard={content},{direction},{file_limit};view_only={};frames={:?};local_input={:?}{edge_release}{codec}{quality}",
             (&options.destination, &options.ssh_options, &options.remote_command),
             options.shared_sources,
             options.view_only,
@@ -942,9 +952,17 @@ fn remote_host_script_with_hardware(
             }
         }
     }
+    let preset = options.quality.encoder_settings();
+    let jpeg_ceiling = preset
+        .map(|settings| settings.jpeg_ceiling)
+        .or(options.jpeg_quality);
     for (flag, value) in [
         ("--fps", options.fps.map(u64::from)),
-        ("--jpeg-quality", options.jpeg_quality.map(u64::from)),
+        ("--jpeg-quality", jpeg_ceiling.map(u64::from)),
+        (
+            "--jpeg-quality-floor",
+            preset.map(|settings| u64::from(settings.jpeg_floor)),
+        ),
         ("--max-width", options.max_width.map(u64::from)),
         (
             "--frame-max-width",
@@ -964,11 +982,11 @@ fn remote_host_script_with_hardware(
         host.push_str(&format!(" --scaling {}", options.scaling));
     }
     let hardware_branch = if hardware_video {
-        let bitrate = if options.low_bandwidth {
-            "JWM_REMOTE_NVENC_BITRATE_KBPS=3800 "
-        } else {
-            ""
-        };
+        let bitrate = preset
+            .map(|settings| settings.bitrate_kbps)
+            .or_else(|| options.low_bandwidth.then_some(3800))
+            .map(|kbps| format!("JWM_REMOTE_NVENC_BITRATE_KBPS={kbps} "))
+            .unwrap_or_default();
         format!(
             "if helper_help=$(\"$candidate\" host --help </dev/null 2>/dev/null) && \
              printf '%s\\n' \"$helper_help\" | grep -Eq -- '^[[:space:]]+--allow-h264([[:space:]]|$)'; then \
@@ -1025,6 +1043,7 @@ mod tests {
 
     fn options() -> SshOptions {
         SshOptions {
+            quality: Default::default(),
             stats_json: false,
             window_position: None,
             window_size: None,
@@ -1049,6 +1068,31 @@ mod tests {
             escape_key: "F12".into(),
             scaling: ScalingPolicy::Auto,
         }
+    }
+
+    #[test]
+    fn image_quality_overrides_saved_low_bandwidth_for_video_and_jpeg_fallback() {
+        use super::super::quality::StreamQuality;
+        let mut custom = options();
+        custom.low_bandwidth = true;
+        let mut native = custom.clone();
+        native.quality = StreamQuality::Native;
+        let hardware =
+            remote_host_script_with_hardware(&native, 50000, MANAGED_REMOTE_COMMAND, true);
+        assert_eq!(
+            hardware
+                .matches("JWM_REMOTE_NVENC_BITRATE_KBPS=20000 exec")
+                .count(),
+            2
+        );
+        assert!(!hardware.contains("BITRATE_KBPS=3800"));
+        for script in [hardware, remote_host_script(&native, 50000)] {
+            assert!(script.contains("--jpeg-quality 97 --jpeg-quality-floor 82"));
+        }
+        assert!(!same_session_policy(
+            &peer_label(&native),
+            &peer_label(&custom)
+        ));
     }
 
     #[test]

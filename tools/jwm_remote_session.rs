@@ -423,6 +423,7 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         display: args.display,
         window_size: args.window_size,
         window_position: None,
+        quality: Default::default(),
         x11_parent_window: args.x11_parent_window,
         resize_source: None,
         follow_source_size: false,

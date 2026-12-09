@@ -2410,11 +2410,35 @@ still require separate acceptance evidence.
 
 ## Remote Control Hub
 
-Open **Remote Control** from JWM's Shell Hub (`Alt+F10`, then `R`) or run
+Press **Alt+R**, type **Remote Control** and open the application. You can also
+open it from JWM's Shell Hub (`Alt+F10`, then `R`) or run
 `jwm-remote pick` in an X11 graphical session. Search or select a saved or recently
 seen destination. Choose **Add connection…** to save a LAN endpoint or SSH
 destination, and use `jwm-remote profile remove NAME` to remove a saved profile.
 For LAN, the selected host must already be listening and you need its shared key.
+
+On the **Remote Control** panel, click the arrows in a computer’s **Image
+quality** column or highlight the computer and press **Left/Right**. Each step
+updates the displayed preset. Saved connections remember it immediately.
+Recently seen computers use the displayed choice for this launch. Press
+**Enter** to connect. Reconnect an existing session to use a new setting.
+**Image quality…** also edits saved connections. New connections start on High,
+and existing profiles without a preset start on Auto.
+
+| Image quality | Requested stream size | SSH hardware video target | SSH adaptive JPEG quality |
+| --- | --- | --- | --- |
+| Auto | Fit the viewer window | Saved settings | Saved settings |
+| Economy | Up to 1280 × 720 | 3.8 Mbit/s | 40–72 |
+| Balanced | Up to 1920 × 1080 | 8 Mbit/s | 55–85 |
+| High | Up to 2560 × 1440 | 14 Mbit/s | 72–93 |
+| Native | Source resolution | 20 Mbit/s | 82–97 |
+
+Fixed presets keep their stream size when the viewer window changes. All
+sizes preserve the source aspect ratio and respect host width and frame
+limits. LAN hosts control their own encoder settings. For SSH, selecting a
+preset supersedes saved low-bandwidth and JPEG-quality settings for that
+session. Switching back to Auto restores them. The same presets are available
+with `--quality auto|economy|balanced|high|native` on `connect` and `ssh`.
 
 The Hub launches the viewer directly. If OpenSSH asks for a host key decision,
 password or key passphrase, JWM shows a temporary graphical prompt. Review the

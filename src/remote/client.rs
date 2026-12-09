@@ -217,6 +217,7 @@ const RECEIVER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub struct ClientOptions {
+    pub quality: super::quality::StreamQuality,
     pub stats_json: bool,
     /// Explicit immutable requested duration; never inferred from host permission.
     pub control_duration: super::resumable_control::ControlDuration,
@@ -1084,20 +1085,20 @@ fn validate_viewer_backend(options: &ClientOptions) -> RemoteResult<()> {
 /// a second asynchronous geometry writer with no revision proof on the wire.
 #[derive(Clone, Copy)]
 enum ViewportPolicy {
-    Fit,
+    Fit(super::quality::StreamQuality),
     NativeSizeFollow,
 }
 impl ViewportPolicy {
-    fn for_follow(follow: bool) -> Self {
+    fn new(follow: bool, quality: super::quality::StreamQuality) -> Self {
         if follow {
             Self::NativeSizeFollow
         } else {
-            Self::Fit
+            Self::Fit(quality)
         }
     }
     fn initial(self, size: (u16, u16)) -> Option<(u16, u16)> {
         match self {
-            Self::Fit => Some(size),
+            Self::Fit(quality) => Some(quality.viewport(size)),
             Self::NativeSizeFollow => None,
         }
     }
@@ -1107,11 +1108,19 @@ impl ViewportPolicy {
         previous: &mut Option<(u16, u16)>,
         size: (u16, u16),
     ) -> RemoteResult<bool> {
-        if matches!(self, Self::NativeSizeFollow) || *previous == Some(size) {
+        let Some(requested) = self.initial(size) else {
+            return Ok(false);
+        };
+        // Track the actual window for input geometry checks, even when a
+        // fixed stream preset leaves the encoded dimensions unchanged.
+        let old = previous.replace(size);
+        if old.and_then(|old| self.initial(old)) == Some(requested) {
             return Ok(false);
         }
-        writer.write_message(MessageKind::Viewport, &encode_viewport(size.0, size.1))?;
-        *previous = Some(size);
+        writer.write_message(
+            MessageKind::Viewport,
+            &encode_viewport(requested.0, requested.1),
+        )?;
         Ok(true)
     }
 }
@@ -1256,6 +1265,7 @@ fn run_client_session(
     } else {
         InputMode::X11Keycodes
     };
+    let viewport_policy = ViewportPolicy::new(options.follow_source_size, options.quality);
     let Some((mut reader, writer, hello, correlation_id, application_profile)) = run_recovery_io(
         recovery_window.as_deref_mut().and_then(Option::as_mut),
         stream,
@@ -1282,7 +1292,7 @@ fn run_client_session(
                 options.clipboard_mode,
                 options.clipboard_direction,
                 &keymap,
-                ViewportPolicy::for_follow(options.follow_source_size).initial(initial_viewport),
+                viewport_policy.initial(initial_viewport),
                 request_cursor_plane,
                 options.frame_limits,
                 requested_codec,
@@ -1818,6 +1828,7 @@ fn run_client_session(
         let pointer_enabled = hello.pointer_enabled && !options.view_only;
         let keyboard_enabled = hello.keyboard_enabled && !options.view_only;
         viewer_loop(
+            viewport_policy,
             &mut viewer,
             &mut writer,
             &state,
@@ -2685,6 +2696,7 @@ fn send_control_action(
 }
 
 fn viewer_loop(
+    viewport_policy: ViewportPolicy,
     viewer: &mut Viewer,
     writer: &mut Sender,
     state: &ReceiveState,
@@ -2710,9 +2722,6 @@ fn viewer_loop(
     // host encodes to a fixed width forever, so a small window receives detail
     // it immediately throws away.
     let mut reported_viewport = None;
-    // Follow state is retained even when terminal; never restore dynamic
-    // Viewport records after stop and race the final native request.
-    let viewport_policy = ViewportPolicy::for_follow(state.resize.lock().unwrap().follow.is_some());
     let mut source_epoch = 1;
     let mut presented_scope = (1, 1);
     let mut switching = false;
@@ -8988,6 +8997,7 @@ pub(super) mod tests {
             resize_source: None,
             follow_source_size: false,
             window_position: None,
+            quality: Default::default(),
             x11_parent_window: None,
             window_size: Some(super::super::window_size::WindowSize {
                 width: 0,
@@ -12497,6 +12507,7 @@ mod native_viewer_permission_tests {
             resize_source: None,
             follow_source_size: false,
             window_position: None,
+            quality: Default::default(),
             x11_parent_window: None,
             window_size: None,
             frame_limits: super::super::messages::FrameLimits::default(),
@@ -12844,7 +12855,7 @@ mod follow_viewport_policy_tests {
     #[test]
     fn follow_hello_and_entire_session_have_no_viewport_geometry_writer() {
         let mut follow = super::super::follow_source_size::FollowSourceSize::default();
-        let policy = ViewportPolicy::for_follow(true);
+        let policy = ViewportPolicy::new(true, Default::default());
         assert_eq!(policy.initial((400, 300)), None);
         let mut records = Records::default();
         let mut previous = None;
@@ -12861,9 +12872,47 @@ mod follow_viewport_policy_tests {
         assert_eq!(previous, None);
     }
     #[test]
+    fn fixed_image_quality_requests_stream_pixels_independently_of_window_resizes() {
+        use crate::remote::quality::StreamQuality;
+        for (quality, expected) in [
+            (StreamQuality::Economy, (1280, 720)),
+            (StreamQuality::Balanced, (1920, 1080)),
+            (StreamQuality::High, (2560, 1440)),
+            (StreamQuality::Native, (16384, 16384)),
+        ] {
+            let policy = ViewportPolicy::new(false, quality);
+            assert_eq!(policy.initial((640, 480)), Some(expected));
+            let mut records = Records::default();
+            let mut previous = None;
+            assert!(
+                policy
+                    .report(&mut records, &mut previous, (640, 480))
+                    .unwrap()
+            );
+            assert!(
+                !policy
+                    .report(&mut records, &mut previous, (1000, 600))
+                    .unwrap()
+            );
+            assert_eq!(previous, Some((1000, 600)));
+            assert_eq!(
+                records.0,
+                [(
+                    MessageKind::Viewport,
+                    encode_viewport(expected.0, expected.1).to_vec()
+                )]
+            );
+            assert_eq!(
+                ViewportPolicy::new(true, quality).initial((1000, 600)),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn ordinary_and_one_shot_sessions_keep_viewport_fit_updates() {
         // One-shot resize does not set the follow opt-in.
-        let policy = ViewportPolicy::for_follow(false);
+        let policy = ViewportPolicy::new(false, Default::default());
         assert_eq!(policy.initial((400, 300)), Some((400, 300)));
         let mut records = Records::default();
         let mut previous = None;

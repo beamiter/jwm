@@ -32,6 +32,7 @@ repo-file	jwm-xcb-debug.desktop	share/xsessions/jwm-xcb-debug.desktop	usr/share/
 repo-file	jwm-wayland.desktop	share/wayland-sessions/jwm-wayland.desktop	usr/share/wayland-sessions/jwm-wayland.desktop	0644
 repo-file	jwm-wayland-debug.desktop	share/wayland-sessions/jwm-wayland-debug.desktop	usr/share/wayland-sessions/jwm-wayland-debug.desktop	0644
 repo-file	bridge/dist/org.freedesktop.Notifications.service	share/dbus-1/services/org.freedesktop.Notifications.service	usr/share/dbus-1/services/org.freedesktop.Notifications.service	0644
+repo-file	packaging/jwm-remote.desktop	share/applications/jwm-remote.desktop	usr/local/share/applications/jwm-remote.desktop	0644
 repo-file	bridge/dist/jwm-player.desktop	share/applications/jwm-player.desktop	usr/local/share/applications/jwm-player.desktop	0644
 repo-file	bridge/dist/jwm-video.desktop	share/applications/jwm-video.desktop	usr/local/share/applications/jwm-video.desktop	0644
 repo-file	crates/jwm_apps/dist/org.jwm.Notes.desktop	share/applications/org.jwm.Notes.desktop	usr/local/share/applications/org.jwm.Notes.desktop	0644
