@@ -943,10 +943,16 @@ existing same-name entry or a destination inside the source. Files and
 directories keep modes and timestamps where the destination filesystem supports
 them. A destination without symlink support refuses a tree containing links.
 
-Use **Ctrl+C** and **Ctrl+V** on a selected directory. Use **操作 → 传输与记录 → 取消正在进行的文件传输**
-to cancel before publication. A process interruption can leave staging for
-inspection. A completed copy with a destination staging directory still counts
-as successful in a batch, with the staging path in its details.
+Use **Ctrl+C** and **Ctrl+V** to copy a selected directory. In list and icon
+views, right-click any item and choose **粘贴到当前目录** to paste into the open
+directory. Opening the menu preserves the current selection. For items cut in
+Files, the menu shows **移动到当前目录**. Item actions like Rename use the clicked
+item, or the current group when the clicked item is part of the selection.
+
+Use **操作 → 传输与记录 → 取消正在进行的文件传输** to cancel before
+publication. A process interruption can leave staging for inspection. A
+completed copy with a destination staging directory still counts as successful
+in a batch, with the staging path in its details.
 
 ### Move files and folders
 
