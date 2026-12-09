@@ -71,6 +71,35 @@ impl PreviewSource {
         self.input.try_clone()
     }
 
+    /// Hash this validated descriptor without reopening its display path.
+    pub fn sha256(mut self, cancel: &Cancellation) -> Result<crate::FileDigest, PreviewError> {
+        self.verify(cancel)?;
+        let expected = self.version.byte_len();
+        let mut digest = crate::checksum::Sha256::new();
+        let mut total = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        {
+            let mut bounded = Read::by_ref(&mut self.input).take(expected.saturating_add(1));
+            loop {
+                ensure_active(cancel)?;
+                let got = bounded.read(&mut buffer).map_err(PreviewError::Io)?;
+                if got == 0 {
+                    break;
+                }
+                total = total.saturating_add(got as u64);
+                digest.update(&buffer[..got]);
+            }
+        }
+        self.verify(cancel)?;
+        if total != expected {
+            return Err(PreviewError::Changed);
+        }
+        Ok(crate::FileDigest {
+            sha256: digest.finalize(),
+            bytes: total,
+        })
+    }
+
     pub fn read_text(self, cancel: &Cancellation) -> Result<TextPreview, PreviewError> {
         decode_preview_text(self.read(TEXT_PREVIEW_LIMIT, cancel)?)
     }
