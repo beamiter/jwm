@@ -972,11 +972,19 @@ void main() {
   moving=[]
   for seconds in (0,1/15,60,21600,86400,86400-0.001,86400+0.001,37152-0.001,37152+0.001,43200-0.001,43200+0.001):
    im,_=layout_image(1920,540,[(0,0,960,540),(960,0,960,540)],materials={(0,0):'earth',(960,0):'moon'},sky_minutes=1440,sky_seconds=seconds,sky_enabled=textured)
-   filename=f'{kind}-sky-motion-{textured}-{seconds:g}.png';im.save(ROOT/filename)
+   filename=f'{kind}-sky-motion-{textured}-{seconds:.6f}.png';im.save(ROOT/filename)
    motion_frames.append({'file':filename,'sky_seconds':seconds,'textured':textured})
    moving.append(im.convert('RGB'))
   assert ImageChops.difference(moving[0],moving[4]).getbbox() is None, 'sky period/restart did not repeat'
-  assert max(v[1] for v in ImageChops.difference(moving[5],moving[6]).getextrema())<=1, 'sky jumps across phase wrap'
+  wrap_delta=ImageChops.difference(moving[5],moving[6])
+  wrap_peaks=tuple(v[1] for v in wrap_delta.getextrema())
+  wrap_extents=wrap_delta.getbbox()
+  wrap_channels=wrap_delta.split()
+  wrap_over_limit=tuple(sum(channel.histogram()[2:]) for channel in wrap_channels)
+  print(json.dumps({'diagnostic':'sky-phase-wrap','api':kind,
+    'textured':textured,'sky_texture_loaded':sky_available,'peak_delta':wrap_peaks,
+    'bounds':wrap_extents,'r_g_b_pixels_over_one':wrap_over_limit}),flush=True)
+  assert max(wrap_peaks)<=1, 'sky jumps across phase wrap'
   for before,after in ((7,8),(9,10)):
    assert max(v[1] for v in ImageChops.difference(moving[before],moving[after]).getextrema())<=1, 'sky jumps across longitude seam/atan branch'
   assert ImageChops.difference(moving[0].crop((0,0,300,100)),moving[2].crop((0,0,300,100))).getbbox() is not None, 'sky did not move after one minute'
