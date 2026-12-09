@@ -466,8 +466,8 @@ jwm-remote ssh user@desktop --grab-input --monitor DP-0
 Click the viewer to take control; press **Ctrl+Super+F12** (Super is the Win
 key) to release the local keyboard and pointer.
 
-For several computers, `jwm-remote pick` shows saved and recently seen
-destinations with TCP reachability. See [binding the picker to Super+R](docs/remote-control.md#connection-picker-with-superr).
+Open **Remote Control** in JWM's Shell Hub to select saved and recently seen
+computers and check their TCP reachability. See [binding it to Super+R](docs/remote-control.md#remote-control-hub).
 
 Nothing is copied, kept or opened on the LAN, and closing the viewer stops the
 host. Both machines need the same `jwm-remote` version. For a standing host

@@ -1771,7 +1771,11 @@ impl SystemUiState {
                 enabled: false,
                 label: ShellHubRoute::Theme.row(None, ui_theme),
             });
-            for route in [ShellHubRoute::Music, ShellHubRoute::Video] {
+            for route in [
+                ShellHubRoute::RemoteControl,
+                ShellHubRoute::Music,
+                ShellHubRoute::Video,
+            ] {
                 entries.push(ControlEntry {
                     kind: ControlKind::Shell(route),
                     percent: 0,
@@ -9124,6 +9128,7 @@ mod tests {
                 .any(|row| row.contains("\u{2500}\u{2500} SHELL"))
         );
         assert!(parts.items.iter().any(|row| row.contains("3 waiting")));
+        assert!(parts.items.iter().any(|row| row.contains("Remote Control")));
         assert!(parts.items.iter().any(|row| row.contains("8 saved")));
         assert!(parts.items.iter().any(|row| row.contains("aurora.png")));
         assert!(parts.items.iter().any(|row| row.contains("tokyo-night")));
