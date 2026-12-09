@@ -10438,12 +10438,17 @@ mod wayland_acceptance {
             fs::read(shared_target.join("unchanged.txt")).unwrap(),
             b"leave this"
         );
+        at(&shared_target, "▸ 目录副本");
+        fs::write(shared_copy.join(raw_leaf), b"keep the group target").unwrap();
         action("win.paste-file");
         until(
             || copy_noticed("目标已有同名项目，未覆盖。"),
             "native folder copy did not overwrite a group-writable target",
         );
-        assert_eq!(fs::read(shared_copy.join(raw_leaf)).unwrap(), b"tree file");
+        assert_eq!(
+            fs::read(shared_copy.join(raw_leaf)).unwrap(),
+            b"keep the group target"
+        );
         assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 2);
 
         let unsafe_target = root.join("recursive-world-writable");
