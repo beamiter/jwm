@@ -3410,10 +3410,19 @@ enum PerfAction {
 
 fn wallpaper_pack(folder: Option<PathBuf>, output: Option<PathBuf>) -> io::Result<()> {
     use jwm::backend::compositor_common::dynamic_wallpaper::pack_hourly_folder;
+    use jwm::jwm::features::wallpaper::bundled_wallpaper_directory;
+
+    let default_directory = || {
+        let home = dirs::home_dir().ok_or_else(|| io::Error::other("no home directory"))?;
+        Ok(bundled_wallpaper_directory(
+            &home,
+            env::var_os("XDG_CONFIG_HOME").as_deref(),
+        ))
+    };
     if let Some(folder) = folder {
         println!(
             "{}",
-            pack_hourly_folder(&folder, output.as_deref())?.display()
+            pack_hourly_folder(&folder, output.as_deref(), default_directory)?.display()
         );
         return Ok(());
     }
@@ -3452,7 +3461,7 @@ fn wallpaper_pack(folder: Option<PathBuf>, output: Option<PathBuf>) -> io::Resul
         ])
         .stdin(Stdio::piped())
         .spawn()?;
-    let result = pack_hourly_folder(folder, output.as_deref());
+    let result = pack_hourly_folder(folder, output.as_deref(), default_directory);
     drop(progress.stdin.take());
     let _ = progress.wait();
     let (dialog, message) = match &result {
