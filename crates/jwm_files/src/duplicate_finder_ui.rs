@@ -62,11 +62,7 @@ fn fnv1a_update(mut hash: u64, data: &[u8]) -> u64 {
     hash
 }
 
-fn quick_fingerprint(
-    source: &PreviewSource,
-    size: u64,
-    cancel: &Cancellation,
-) -> Option<u64> {
+fn quick_fingerprint(source: &PreviewSource, size: u64, cancel: &Cancellation) -> Option<u64> {
     cancel.check().ok()?;
     let mut file = source.clone_input().ok()?;
     let mut buf = [0u8; SAMPLE_BYTES];
@@ -75,7 +71,8 @@ fn quick_fingerprint(
     let mut hash = fnv1a_update(0xcbf29ce484222325u64, &buf[..head]);
     if size > SAMPLE_BYTES as u64 {
         cancel.check().ok()?;
-        file.seek(SeekFrom::Start(size - SAMPLE_BYTES as u64)).ok()?;
+        file.seek(SeekFrom::Start(size - SAMPLE_BYTES as u64))
+            .ok()?;
         file.read_exact(&mut buf).ok()?;
         hash = fnv1a_update(hash, &buf);
     }
@@ -163,7 +160,10 @@ pub(crate) fn find_duplicates(
                         .map(|fingerprint| (fingerprint, source.version()))
                 });
             if let Some((fingerprint, version)) = sample {
-                by_sample.entry(fingerprint).or_default().push((item, version));
+                by_sample
+                    .entry(fingerprint)
+                    .or_default()
+                    .push((item, version));
             } else {
                 truncated = true;
             }
@@ -182,7 +182,12 @@ pub(crate) fn find_duplicates(
                     .and_then(|source| source.sha256(cancel).ok());
                 if let Some(digest) = digest.filter(|digest| digest.bytes == size)
                     && validate_indexed_regular(
-                        root, root_identity, &item.path, item.parent, item.item, cancel,
+                        root,
+                        root_identity,
+                        &item.path,
+                        item.parent,
+                        item.item,
+                        cancel,
                     )
                     .is_ok()
                 {
@@ -491,9 +496,9 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
     use jwm_file_core::{DirectoryHandle, file_sha256};
     use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{fs, os::unix::fs::symlink};
 
     #[test]
     fn finds_true_duplicates_and_ignores_hardlinks_symlinks_and_unique_content() {
@@ -503,15 +508,13 @@ mod tests {
             .as_nanos();
         let root = std::env::temp_dir().join(format!("jwm-dup-test-{nonce}"));
         fs::create_dir_all(root.join("sub")).unwrap();
-        let payload = b"identical-duplicate-content-1234567890";
-        fs::write(root.join("a.txt"), payload).unwrap();
-        fs::write(root.join("sub/b.txt"), payload).unwrap();
-        // Same size, different content -> not a duplicate.
-        fs::write(
-            root.join("c.txt"),
-            b"different-duplicate-content-1234567890",
-        )
-        .unwrap();
+        let payload = vec![b'a'; SAMPLE_BYTES * 3];
+        fs::write(root.join("a.txt"), &payload).unwrap();
+        fs::write(root.join("sub/b.txt"), &payload).unwrap();
+        // Equal size and head/tail samples do not establish a duplicate.
+        let mut different = payload.clone();
+        different[SAMPLE_BYTES + 1] = b'b';
+        fs::write(root.join("c.txt"), different).unwrap();
         // Hardlink to a.txt -> same inode, must not be counted as duplicate copy.
         fs::hard_link(root.join("a.txt"), root.join("a_hardlink.txt")).unwrap();
         // Symlink to a.txt -> ignored.
@@ -522,7 +525,10 @@ mod tests {
         let report = find_duplicates(&root, parent.identity(), &cancel).unwrap();
         let observed = fs::metadata(root.join("a.txt")).unwrap();
         use std::os::unix::fs::MetadataExt;
-        let identity = FileIdentity { device: observed.dev(), inode: observed.ino() };
+        let identity = FileIdentity {
+            device: observed.dev(),
+            inode: observed.ino(),
+        };
         let expected = file_sha256(&root.join("a.txt"), identity, &cancel).unwrap();
         assert_eq!(report.groups[0].sha256_hex, expected.hex());
         assert!(!report.truncated);
