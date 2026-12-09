@@ -46,6 +46,7 @@ pub struct IndexEntry<'a> {
     pub kind: FileKind,
     pub identity: FileIdentity,
     pub parent_identity: FileIdentity,
+    pub bytes: u64,
 }
 
 fn identity(stat: &fs::Stat) -> FileIdentity {
@@ -457,6 +458,7 @@ fn walk_from(
                 kind: file_kind,
                 identity: id,
                 parent_identity: expected_dir,
+                bytes: u64::try_from(stat.st_size).unwrap_or_default(),
             });
             if recursive && file_kind == FileKind::Directory {
                 if depth >= options.depth

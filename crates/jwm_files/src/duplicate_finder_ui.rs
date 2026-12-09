@@ -2,19 +2,20 @@
 use crate::{Shared, browser_chrome, transfer_progress::format_bytes};
 use futures_channel::oneshot;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-use jwm_file_core::{Cancellation, FileIdentity, display_native_name, file_sha256};
+use jwm_file_core::{
+    Cancellation, FileIdentity, FileKind, PreviewError, PreviewSource, WalkOptions,
+    display_native_name, open_indexed_preview, validate_indexed_regular, visit_local_index,
+};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     rc::Rc,
     thread,
 };
 
 const TITLE: &str = "JWM Files · 重复文件发现（只读）";
-const MAX_SCAN_FILES: usize = 100_000;
+const MAX_SCAN_ENTRIES: usize = 100_000;
 const SAMPLE_BYTES: usize = 4096;
 
 #[derive(Clone, Debug)]
@@ -61,100 +62,110 @@ fn fnv1a_update(mut hash: u64, data: &[u8]) -> u64 {
     hash
 }
 
-fn quick_fingerprint(path: &Path, size: u64) -> Option<u64> {
-    let mut file = File::open(path).ok()?;
+fn quick_fingerprint(
+    source: &PreviewSource,
+    size: u64,
+    cancel: &Cancellation,
+) -> Option<u64> {
+    cancel.check().ok()?;
+    let mut file = source.clone_input().ok()?;
     let mut buf = [0u8; SAMPLE_BYTES];
-    let mut hash = 0xcbf29ce484222325u64;
-    let head = file.read(&mut buf).ok()?;
-    hash = fnv1a_update(hash, &buf[..head]);
+    let head = usize::try_from(size.min(SAMPLE_BYTES as u64)).ok()?;
+    file.read_exact(&mut buf[..head]).ok()?;
+    let mut hash = fnv1a_update(0xcbf29ce484222325u64, &buf[..head]);
     if size > SAMPLE_BYTES as u64 {
-        let tail_offset = size.saturating_sub(SAMPLE_BYTES as u64);
-        if file.seek(SeekFrom::Start(tail_offset)).is_ok() {
-            let tail = file.read(&mut buf).ok()?;
-            hash = fnv1a_update(hash, &buf[..tail]);
-        }
+        cancel.check().ok()?;
+        file.seek(SeekFrom::Start(size - SAMPLE_BYTES as u64)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        hash = fnv1a_update(hash, &buf);
     }
+    source.verify(cancel).ok()?;
     Some(hash)
 }
 
-/// Pure read-only 3-stage duplicate discovery: exact size -> head/tail fingerprint -> verified SHA-256.
-/// Never follows symlinks, stays on the same mount, and deduplicates hardlinks by (dev, ino).
+struct Candidate {
+    path: PathBuf,
+    parent: FileIdentity,
+    item: FileIdentity,
+}
+
+impl Candidate {
+    fn open(
+        &self,
+        root: &Path,
+        scope: FileIdentity,
+        cancel: &Cancellation,
+    ) -> Result<PreviewSource, PreviewError> {
+        open_indexed_preview(root, scope, &self.path, self.parent, self.item, cancel)
+    }
+}
+
+/// The indexed walk and both reads stay inside the selected, observed root.
 pub(crate) fn find_duplicates(
     root: &Path,
+    root_identity: FileIdentity,
     cancel: &Cancellation,
 ) -> Result<DuplicateReport, String> {
-    let root_meta = fs::symlink_metadata(root).map_err(|e| format!("无法读取目录：{e}"))?;
-    if !root_meta.is_dir() {
-        return Err("目标不是目录。".into());
-    }
-    let root_dev = root_meta.dev();
-    let mut by_size: HashMap<u64, Vec<(PathBuf, FileIdentity)>> = HashMap::new();
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut stack = vec![root.to_path_buf()];
+    let cancelled = || "扫描已取消。".to_owned();
+    let active = || cancel.check().map_err(|_| cancelled());
+    active()?;
+    let mut by_size: HashMap<u64, Vec<Candidate>> = HashMap::new();
+    let mut seen = HashSet::new();
     let mut scanned_files = 0usize;
-    let mut truncated = false;
-
-    while let Some(dir) = stack.pop() {
+    let summary = visit_local_index(
+        root,
+        root_identity,
+        WalkOptions {
+            entries: MAX_SCAN_ENTRIES,
+            directories: 8_192,
+            depth: 48,
+            show_hidden: true,
+        },
+        cancel,
+        |entry| {
+            if entry.kind != FileKind::Regular {
+                return;
+            }
+            scanned_files += 1;
+            if entry.bytes == 0 || !seen.insert((entry.identity.device, entry.identity.inode)) {
+                return;
+            }
+            by_size.entry(entry.bytes).or_default().push(Candidate {
+                path: entry.relative.to_owned(),
+                parent: entry.parent_identity,
+                item: entry.identity,
+            });
+        },
+    )
+    .map_err(|err| {
         if cancel.check().is_err() {
-            return Err("扫描已取消。".into());
+            cancelled()
+        } else {
+            format!("无法读取目录：{err}")
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry_res in entries {
-            if cancel.check().is_err() {
-                return Err("扫描已取消。".into());
-            }
-            if scanned_files >= MAX_SCAN_FILES {
-                truncated = true;
-                break;
-            }
-            let Ok(entry) = entry_res else { continue };
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if meta.dev() == root_dev {
-                    stack.push(path);
-                }
-            } else if meta.is_file() {
-                scanned_files += 1;
-                let size = meta.len();
-                if size == 0 {
-                    continue;
-                }
-                let id = FileIdentity {
-                    device: meta.dev(),
-                    inode: meta.ino(),
-                };
-                if !seen_inodes.insert((id.device, id.inode)) {
-                    continue;
-                }
-                by_size.entry(size).or_default().push((path, id));
-            }
-        }
-        if truncated {
-            break;
-        }
-    }
-
-    // Stage 2 & 3: sample hash then full verified SHA-256 only on colliding buckets.
+    })?;
+    let mut truncated = summary.incomplete || summary.excluded_mounts != 0;
     let mut groups = Vec::new();
     for (size, candidates) in by_size {
+        active()?;
         if candidates.len() < 2 {
             continue;
         }
-        if cancel.check().is_err() {
-            return Err("扫描已取消。".into());
-        }
-        let mut by_sample: HashMap<u64, Vec<(PathBuf, FileIdentity)>> = HashMap::new();
-        for (path, id) in candidates {
-            if let Some(fp) = quick_fingerprint(&path, size) {
-                by_sample.entry(fp).or_default().push((path, id));
+        let mut by_sample: HashMap<_, Vec<_>> = HashMap::new();
+        for item in candidates {
+            active()?;
+            let sample = item
+                .open(root, root_identity, cancel)
+                .ok()
+                .filter(|source| source.version().byte_len() == size)
+                .and_then(|source| {
+                    quick_fingerprint(&source, size, cancel)
+                        .map(|fingerprint| (fingerprint, source.version()))
+                });
+            if let Some((fingerprint, version)) = sample {
+                by_sample.entry(fingerprint).or_default().push((item, version));
+            } else {
+                truncated = true;
             }
         }
         for (_, sample_bucket) in by_sample {
@@ -162,12 +173,25 @@ pub(crate) fn find_duplicates(
                 continue;
             }
             let mut by_sha: HashMap<String, Vec<PathBuf>> = HashMap::new();
-            for (path, id) in sample_bucket {
-                if cancel.check().is_err() {
-                    return Err("扫描已取消。".into());
-                }
-                if let Ok(digest) = file_sha256(&path, id, cancel) {
-                    by_sha.entry(digest.hex()).or_default().push(path);
+            for (item, version) in sample_bucket {
+                active()?;
+                let digest = item
+                    .open(root, root_identity, cancel)
+                    .ok()
+                    .filter(|source| source.version() == version)
+                    .and_then(|source| source.sha256(cancel).ok());
+                if let Some(digest) = digest.filter(|digest| digest.bytes == size)
+                    && validate_indexed_regular(
+                        root, root_identity, &item.path, item.parent, item.item, cancel,
+                    )
+                    .is_ok()
+                {
+                    by_sha
+                        .entry(digest.hex())
+                        .or_default()
+                        .push(root.join(item.path));
+                } else {
+                    truncated = true;
                 }
             }
             for (sha256_hex, mut paths) in by_sha {
@@ -182,6 +206,7 @@ pub(crate) fn find_duplicates(
             }
         }
     }
+    active()?;
 
     groups.sort_by(|a, b| {
         b.wasted_bytes()
@@ -216,6 +241,7 @@ fn kpi_card(title: &str, name: &str) -> (gtk::Box, gtk::Label) {
 fn show(
     parent: &gtk::ApplicationWindow,
     target_dir: PathBuf,
+    root_identity: FileIdentity,
     navigate: Rc<dyn Fn(PathBuf)>,
 ) -> gtk::Window {
     let dialog = gtk::Window::builder()
@@ -318,7 +344,7 @@ fn show(
     let _ = thread::Builder::new()
         .name("jwm-files-dup-finder".into())
         .spawn(move || {
-            let report = find_duplicates(&scan_path, &scan_cancel);
+            let report = find_duplicates(&scan_path, root_identity, &scan_cancel);
             let _ = send.send(report);
         });
 
@@ -335,7 +361,7 @@ fn show(
             Ok(report) => {
                 let mut note = format!("已扫描 {} 个文件", report.scanned_files);
                 if report.truncated {
-                    note.push_str("（已达 10 万项上限）");
+                    note.push_str("（部分项目因扫描边界、限制或文件变化未纳入）");
                 }
                 status_label.set_text(&note);
                 groups_val.set_text(&report.groups.len().to_string());
@@ -442,14 +468,20 @@ pub(super) fn install(
         let Some(window) = weak_window.upgrade() else {
             return;
         };
-        let dir = {
+        let (dir, identity) = {
             let browser = state.borrow();
-            if browser.in_knowledge() || browser.tabs.active().remote.is_some() {
+            if browser.in_knowledge()
+                || browser.tabs.active().remote.is_some()
+                || browser.pending.is_some()
+            {
                 return;
             }
-            browser.path().clone()
+            let Some(parent) = browser.parent.as_ref() else {
+                return;
+            };
+            (browser.path().clone(), parent.identity())
         };
-        let panel = show(&window, dir, navigate.clone());
+        let panel = show(&window, dir, identity, navigate.clone());
         active.set(Some(&panel));
     });
     window.add_action(&action);
@@ -459,7 +491,8 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{fs, os::unix::fs::symlink};
+    use jwm_file_core::{DirectoryHandle, file_sha256};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -484,7 +517,18 @@ mod tests {
         // Symlink to a.txt -> ignored.
         symlink(root.join("a.txt"), root.join("a_symlink.txt")).unwrap();
 
-        let report = find_duplicates(&root, &Cancellation::default()).unwrap();
+        let parent = DirectoryHandle::open(&root).unwrap();
+        let cancel = Cancellation::default();
+        let report = find_duplicates(&root, parent.identity(), &cancel).unwrap();
+        let observed = fs::metadata(root.join("a.txt")).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let identity = FileIdentity { device: observed.dev(), inode: observed.ino() };
+        let expected = file_sha256(&root.join("a.txt"), identity, &cancel).unwrap();
+        assert_eq!(report.groups[0].sha256_hex, expected.hex());
+        assert!(!report.truncated);
+        assert!(find_duplicates(&root, identity, &cancel).is_err());
+        cancel.cancel();
+        assert!(find_duplicates(&root, parent.identity(), &cancel).is_err());
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.groups[0].paths.len(), 2);
         assert_eq!(report.groups[0].bytes, payload.len() as u64);
