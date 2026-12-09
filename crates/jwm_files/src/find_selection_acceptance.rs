@@ -177,7 +177,10 @@ fn native_find_selects_all_exact_matches_and_rejects_stale_intent() {
     assert_eq!(selected(&selection, &model), visible);
     assert!(selection::positions(&selection.selection()).all(|row| row >= many as u32));
 
-    entry.set_text("needle ordinary");
+    assert_eq!(entry.text().as_str(), " needle ");
+    let mut insertion = 8;
+    entry.insert_text("ordinary", &mut insertion);
+    assert_eq!(entry.text().as_str(), " needle ordinary");
     entry.emit_by_name::<()>("search-changed", &[]);
     action(&window, "win.select-find-matches");
     until(
