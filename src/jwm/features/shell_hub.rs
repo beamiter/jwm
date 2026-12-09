@@ -19,12 +19,13 @@ pub enum ShellHubRoute {
     /// After Wallpaper: Theme lists the known `appearance.ui_theme` values.
     Theme,
     AgentSessions,
+    RemoteControl,
     Music,
     Video,
 }
 
 impl ShellHubRoute {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Applications,
         Self::Notifications,
         Self::Clipboard,
@@ -32,6 +33,7 @@ impl ShellHubRoute {
         Self::Wallpaper,
         Self::Theme,
         Self::AgentSessions,
+        Self::RemoteControl,
         Self::Music,
         Self::Video,
     ];
@@ -46,6 +48,7 @@ impl ShellHubRoute {
             Self::Wallpaper => "Wallpaper",
             Self::Theme => "Theme",
             Self::AgentSessions => "Agent sessions",
+            Self::RemoteControl => "Remote Control",
             Self::Music => "Music",
             Self::Video => "Video",
         }
@@ -60,6 +63,7 @@ impl ShellHubRoute {
             Self::Calendar => "\u{f073}",      // calendar
             Self::Wallpaper => "\u{f03e}",     // image
             Self::AgentSessions => "\u{f121}",
+            Self::RemoteControl => "\u{f108}",
             Self::Theme => "\u{f1fc}", // paint-brush (FA-4, <0xf600)
             Self::Music => "\u{f001}",
             Self::Video => "\u{f008}",
@@ -76,6 +80,7 @@ impl ShellHubRoute {
             Self::Wallpaper => 'w',
             Self::Theme => 't',
             Self::AgentSessions => 'g',
+            Self::RemoteControl => 'r',
             // M already mutes the Volume/Input rows in the control center.
             Self::Music => 'u',
             Self::Video => 'v',
@@ -92,6 +97,7 @@ impl ShellHubRoute {
             'w' => Some(Self::Wallpaper),
             't' => Some(Self::Theme),
             'g' => Some(Self::AgentSessions),
+            'r' => Some(Self::RemoteControl),
             'u' => Some(Self::Music),
             'v' => Some(Self::Video),
             _ => None,
@@ -104,6 +110,7 @@ impl ShellHubRoute {
         let status = match self {
             Self::Applications => "search & run".to_string(),
             Self::AgentSessions => "registered terminal sessions".to_string(),
+            Self::RemoteControl => "choose a computer".to_string(),
             Self::Notifications => match count.unwrap_or_default() {
                 0 => "all clear".to_string(),
                 n => format!("{n} waiting"),

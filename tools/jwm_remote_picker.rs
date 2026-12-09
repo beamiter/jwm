@@ -1,6 +1,6 @@
 use super::{
-    Cli, Command, command_from_profile, picker_ui, profile_arguments, profile_directory,
-    profile_error, profile_from_command, run, validated_profile,
+    Cli, Command, command_from_profile, picker_ui, profile_directory, profile_error,
+    profile_from_command, run, run_with_ssh_prompt, validated_profile,
 };
 use clap::{Args, Parser};
 use jwm::remote::RemoteResult;
@@ -10,7 +10,7 @@ use jwm::remote::profiles::{Connection, Profile, Store};
 use jwm::remote::ssh::validate_destination;
 use jwm::remote::usability::{DEFAULT_PORT, normalize_address};
 use std::cmp::Reverse;
-use std::io::{self, IsTerminal};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -264,7 +264,7 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             "Add connection…".to_owned(),
             "Refresh reachability".to_owned(),
         ]);
-        let Some(index) = picker_ui::choose("JWM Remote", &rows)? else {
+        let Some(index) = picker_ui::choose("Remote Control", &rows)? else {
             return Ok(());
         };
         if index == add {
@@ -282,35 +282,13 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
 }
 
 fn open(profile: &Profile) -> RemoteResult<()> {
-    if !matches!(profile.connection, Connection::Ssh { .. }) || io::stdin().is_terminal() {
-        return run(command_from_profile(profile)?);
+    let command = command_from_profile(profile)?;
+    if matches!(profile.connection, Connection::Ssh { .. }) {
+        let askpass = std::env::current_exe()?;
+        run_with_ssh_prompt(command, Some(&askpass))
+    } else {
+        run(command)
     }
-    // A keybinding has no terminal for OpenSSH's host-key and login prompts.
-    let viewer = std::env::current_exe()?;
-    let arguments = profile_arguments(profile)?;
-    for (terminal, flags) in [
-        ("gnome-terminal", &["--wait", "--"][..]),
-        ("x-terminal-emulator", &["-e"][..]),
-    ] {
-        match std::process::Command::new(terminal)
-            .args(flags)
-            .arg(&viewer)
-            .arg("--notify")
-            .args(&arguments[1..])
-            .status()
-        {
-            Ok(status) if status.success() => return Ok(()),
-            Ok(_) => {
-                return Err(io::Error::other(
-                    "SSH remote desktop ended with an error; see the terminal",
-                )
-                .into());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(io::Error::other("open jwm-remote pick in a terminal to answer SSH prompts").into())
 }
 
 fn new_command(target: Option<Target>) -> RemoteResult<Option<Command>> {

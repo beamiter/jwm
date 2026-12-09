@@ -896,7 +896,7 @@ The example pairs `alice@192.0.2.10` with `bob@192.0.2.20`. Use your own LAN
 addresses, login names, home directories, and monitor names.
 
 For several targets or a peer whose address changes, use the
-[connection picker](#connection-picker-with-superr) for `Super+R`.
+[Remote Control Hub](#remote-control-hub) for `Super+R`.
 
 On each machine, generate its own inbound key once.
 
@@ -2403,17 +2403,20 @@ quality reduction remain unchanged. These are controller/scheduling bounds,
 not measured two-machine LAN results. Actual latency, text clarity and bandwidth
 still require separate acceptance evidence.
 
-## Connection picker with Super+R
+## Remote Control Hub
 
-Run `jwm-remote pick` to select a saved or recently seen destination. The
-picker uses Zenity when available and falls back to dmenu. Choose **Add
-connection…** to save a LAN endpoint or SSH destination. Use
-`jwm-remote profile remove NAME` to remove a saved profile. For SSH launched
-by the shortcut, OpenSSH prompts open in a terminal so you can verify the
-host key or enter your login credentials. For LAN, the selected host must
-already be listening and you need its shared key.
+Open **Remote Control** from JWM's Shell Hub (`Alt+F10`, then `R`) or run
+`jwm-remote pick` in an X11 graphical session. Search or select a saved or recently
+seen destination. Choose **Add connection…** to save a LAN endpoint or SSH
+destination, and use `jwm-remote profile remove NAME` to remove a saved profile.
+For LAN, the selected host must already be listening and you need its shared key.
 
-To open this picker from `Super+R`, replace any existing `Mod4+r` entry in
+The Hub launches the viewer directly. If OpenSSH asks for a host key decision,
+password or key passphrase, JWM shows a temporary graphical prompt. Review the
+host fingerprint before accepting an unfamiliar key. OpenSSH applies its usual
+host key policy and uses your existing SSH configuration and agent.
+
+To open the Remote Control Hub from `Super+R`, replace any existing `Mod4+r` entry in
 your X11 configuration and run `jwm-tool msg reload_config`:
 
 ```toml

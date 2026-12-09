@@ -31,7 +31,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsFd, AsRawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, mpsc};
@@ -91,23 +91,53 @@ pub fn run_ssh(options: SshOptions) -> RemoteResult<()> {
 }
 
 pub fn run_ssh_with_jpeg_override(options: SshOptions, jpeg_only: bool) -> RemoteResult<()> {
+    run_ssh_with_prompt(options, jpeg_only, None)
+}
+
+/// Use JWM's native askpass helper for SSH confirmation and authentication.
+/// The helper is the current executable and receives prompts through OpenSSH.
+pub fn run_ssh_with_gui_prompt(
+    options: SshOptions,
+    jpeg_only: bool,
+    askpass: &Path,
+) -> RemoteResult<()> {
+    if !askpass.is_absolute() || !askpass.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH prompt helper must be an existing absolute executable path",
+        )
+        .into());
+    }
+    run_ssh_with_prompt(options, jpeg_only, Some(askpass))
+}
+
+fn run_ssh_with_prompt(
+    options: SshOptions,
+    jpeg_only: bool,
+    askpass: Option<&Path>,
+) -> RemoteResult<()> {
     let jpeg_only = jpeg_only || options.jpeg_quality.is_some();
     if jpeg_only || !cfg!(feature = "remote-h264") {
-        return run_ssh_session(options, false, jpeg_only);
+        return run_ssh_session(options, false, jpeg_only, askpass);
     }
-    let result = run_ssh_session(options.clone(), true, false);
+    let result = run_ssh_session(options.clone(), true, false, askpass);
     if result
         .as_ref()
         .err()
         .is_some_and(|error| super::client::hardware_decode_failure_clean(error.as_ref()))
     {
         eprintln!("jwm-remote: hardware decoding stopped; reopening the SSH session with JPEG");
-        return run_ssh_session(options, false, false);
+        return run_ssh_session(options, false, false, askpass);
     }
     result
 }
 
-fn run_ssh_session(options: SshOptions, offer_hardware: bool, jpeg_only: bool) -> RemoteResult<()> {
+fn run_ssh_session(
+    options: SshOptions,
+    offer_hardware: bool,
+    jpeg_only: bool,
+    askpass: Option<&Path>,
+) -> RemoteResult<()> {
     if options
         .shared_sources
         .iter()
@@ -150,7 +180,8 @@ fn run_ssh_session(options: SshOptions, offer_hardware: bool, jpeg_only: bool) -
         "jwm-remote: starting a host on {} over SSH",
         options.destination
     );
-    let mut child = Command::new("ssh")
+    let mut command = Command::new("ssh");
+    command
         .args(ssh_arguments(
             &options,
             local_port,
@@ -159,18 +190,20 @@ fn run_ssh_session(options: SshOptions, offer_hardware: bool, jpeg_only: bool) -
         ))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                io::Error::new(
-                    error.kind(),
-                    "the ssh command was not found; install an OpenSSH client",
-                )
-            } else {
-                error
-            }
-        })?;
+        .stderr(Stdio::piped());
+    if let Some(helper) = askpass {
+        configure_gui_prompt(&mut command, helper);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                error.kind(),
+                "the ssh command was not found; install an OpenSSH client",
+            )
+        } else {
+            error
+        }
+    })?;
     let mut stdin = child.stdin.take();
     let stderr = child
         .stderr
@@ -273,6 +306,30 @@ fn run_ssh_session(options: SshOptions, offer_hardware: bool, jpeg_only: bool) -
         let _ = relay.join();
     }
     result
+}
+
+fn configure_gui_prompt(command: &mut Command, helper: &Path) {
+    use std::os::unix::process::CommandExt;
+
+    command
+        .env("SSH_ASKPASS", helper)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env_remove("SSH_ASKPASS_PROMPT")
+        .env("JWM_REMOTE_ASKPASS", "1")
+        .process_group(0);
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: only async-signal-safe libc calls run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Hand the host its key, then wait until it listens or SSH gives up.
@@ -929,6 +986,31 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_prompt_configuration_is_scoped_to_the_ssh_child() {
+        let helper = Path::new("/private/jwm-remote");
+        let mut command = Command::new("ssh");
+        configure_gui_prompt(&mut command, helper);
+        let environment: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(std::ffi::OsStr::to_owned)))
+            .collect();
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new("SSH_ASKPASS")),
+            Some(&Some(helper.as_os_str().to_owned()))
+        );
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new("SSH_ASKPASS_REQUIRE")),
+            Some(&Some("force".into()))
+        );
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new("JWM_REMOTE_ASKPASS")),
+            Some(&Some("1".into()))
+        );
+        assert!(Command::new("ssh").get_envs().next().is_none());
+        assert!(command.get_args().next().is_none());
+    }
 
     fn options() -> SshOptions {
         SshOptions {
