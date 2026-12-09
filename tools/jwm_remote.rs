@@ -4,6 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use jwm::remote::capabilities;
 use jwm::remote::client::{
     ClientOptions, run_client_reconnecting_with_video_codec, run_client_toggling_with_video_codec,
+    with_outbound_history,
 };
 use jwm::remote::clipboard_files::{parse_size, staging_root};
 use jwm::remote::clipboard_policy::{ClipboardDirection, ClipboardMode};
@@ -28,6 +29,10 @@ use std::path::{Path, PathBuf};
 
 #[path = "jwm_remote_session.rs"]
 mod managed_session;
+#[path = "jwm_remote_picker.rs"]
+mod picker;
+#[path = "jwm_remote_picker_ui.rs"]
+mod picker_ui;
 
 const DEFAULT_JPEG_QUALITY_FLOOR: u8 = 40;
 /// Default `--clipboard-file-limit`; matches `clipboard_sync::DEFAULT_FILE_LIMIT`.
@@ -142,6 +147,8 @@ struct Cli {
 enum Command {
     /// Start a viewer controlled by versioned JSON lines on standard input and output.
     Session(managed_session::SessionArgs),
+    /// Choose a saved or recently seen desktop and check its TCP reachability.
+    Pick(picker::PickerArgs),
     /// Inspect or explicitly cap received-file staging on this machine only.
     #[command(
         after_help = "No cap is enabled by default. SIZE is a positive byte count or binary K/M/G/T size, such as 512M or 1.5G.\nThis is a logical archive-byte admission cap shared by cooperating processes using the same private cache root, not a disk quota.\nstatus never creates or deletes files; set-limit never evicts copies; disable preserves accounting and files.\nNo setting is forwarded over SSH or saved in a connection profile."
@@ -770,6 +777,7 @@ fn diagnostic_command(command: &Command) -> &'static str {
         Command::Host { .. } => "host",
         Command::Connect { .. } => "connect",
         Command::Session(_) => "session",
+        Command::Pick(_) => "pick",
         Command::Ssh { .. } => "ssh",
         Command::Keygen { .. } => "keygen",
         Command::Doctor { .. } => "doctor",
@@ -1058,6 +1066,10 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
 
 /// Reuse the real CLI parser on every load: ranges/conflicts cannot drift.
 fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
+    Ok(Cli::try_parse_from(profile_arguments(profile)?)?.command)
+}
+
+fn profile_arguments(profile: &Profile) -> RemoteResult<Vec<String>> {
     let mut args = vec!["jwm-remote".to_owned()];
     match &profile.connection {
         Connection::Connect { address, key_file } => {
@@ -1137,7 +1149,7 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
         "--clipboard-file-limit".to_owned(),
         viewer.clipboard_file_limit.to_string(),
     ]);
-    Ok(Cli::try_parse_from(args)?.command)
+    Ok(args)
 }
 
 fn validated_profile(profile: Profile) -> RemoteResult<Profile> {
@@ -1160,14 +1172,18 @@ fn validated_profile(profile: Profile) -> RemoteResult<Profile> {
     Ok(validated)
 }
 
-fn run_profile(directory: Option<PathBuf>, action: ProfileAction) -> RemoteResult<()> {
-    let directory = match directory {
+fn profile_directory(directory: Option<PathBuf>) -> RemoteResult<PathBuf> {
+    Ok(match directory {
         Some(path) => path,
         None => resolve_key_path(None)?
             .parent()
             .ok_or_else(|| profile_error("missing config directory"))?
             .join("remote-profiles"),
-    };
+    })
+}
+
+fn run_profile(directory: Option<PathBuf>, action: ProfileAction) -> RemoteResult<()> {
+    let directory = profile_directory(directory)?;
     if matches!(action, ProfileAction::Init) {
         Store::init(&directory)?;
         println!("Initialized private profile directory: {directory:?}");
@@ -1379,6 +1395,7 @@ fn validate_follow_source_cli(
 
 fn run(command: Command) -> RemoteResult<()> {
     match command {
+        Command::Pick(args) => picker::run_picker(args),
         Command::Session(args) => managed_session::run(args),
         Command::ClipboardStaging { action } => {
             run_clipboard_staging(action, &staging_root()?, &mut std::io::stdout().lock())?;
@@ -1604,33 +1621,36 @@ fn run(command: Command) -> RemoteResult<()> {
                 .clone()
                 .map_or(CaptureArea::Root, CaptureArea::Monitor);
             let shared_sources = shares.areas(&initial)?;
-            run_ssh_with_jpeg_override(
-                SshOptions {
-                    stats_json,
-                    destination,
-                    fps,
-                    jpeg_quality,
-                    max_width,
-                    ssh_options,
-                    remote_command,
-                    monitor,
-                    shared_sources,
-                    display,
-                    window_size,
-                    window_position,
-                    view_only,
-                    grab_input,
-                    seamless_input,
-                    clipboard,
-                    clipboard_mode,
-                    clipboard_direction,
-                    clipboard_file_limit,
-                    frame_limits: frame_limits.limits(),
-                    escape_key,
-                    scaling,
-                },
-                jpeg,
-            )
+            let history_target = format!("ssh:{destination}");
+            with_outbound_history(history_target, || {
+                run_ssh_with_jpeg_override(
+                    SshOptions {
+                        stats_json,
+                        destination,
+                        fps,
+                        jpeg_quality,
+                        max_width,
+                        ssh_options,
+                        remote_command,
+                        monitor,
+                        shared_sources,
+                        display,
+                        window_size,
+                        window_position,
+                        view_only,
+                        grab_input,
+                        seamless_input,
+                        clipboard,
+                        clipboard_mode,
+                        clipboard_direction,
+                        clipboard_file_limit,
+                        frame_limits: frame_limits.limits(),
+                        escape_key,
+                        scaling,
+                    },
+                    jpeg,
+                )
+            })
         }
         command @ Command::Connect {
             jpeg,
@@ -1639,21 +1659,24 @@ fn run(command: Command) -> RemoteResult<()> {
             ..
         } => {
             let (options, reconnect_attempts) = connect_options(command)?;
+            let history_target = format!("lan:{}", options.address);
             let preferred = if jpeg || !cfg!(feature = "remote-h264") {
                 FrameCodec::JpegTiles
             } else {
                 FrameCodec::Hevc444
             };
-            if toggle {
-                run_client_toggling_with_video_codec(
-                    options,
-                    reconnect_attempts,
-                    preferred,
-                    next_source,
-                )
-            } else {
-                run_client_reconnecting_with_video_codec(options, reconnect_attempts, preferred)
-            }
+            with_outbound_history(history_target, || {
+                if toggle {
+                    run_client_toggling_with_video_codec(
+                        options,
+                        reconnect_attempts,
+                        preferred,
+                        next_source,
+                    )
+                } else {
+                    run_client_reconnecting_with_video_codec(options, reconnect_attempts, preferred)
+                }
+            })
         }
     }
 }

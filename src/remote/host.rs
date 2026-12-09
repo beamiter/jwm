@@ -7319,6 +7319,7 @@ fn receive_input_scoped(
             .get_ref()
             .set_read_timeout(Some(initial_activity_timeout))?;
         let mut awaiting_first_activity = true;
+        let mut recorded_peer = false;
         while running.load(Ordering::Acquire) {
             // Complete authenticated activity renews the held-input lease.
             // Readability alone is insufficient: a stalled partial record
@@ -7826,6 +7827,15 @@ fn receive_input_scoped(
                             }
                         }
                         telemetry.record_ack(ack);
+                        if !recorded_peer {
+                            recorded_peer = true;
+                            if let Ok(address) = reader.get_ref().peer_addr()
+                                && let Err(error) =
+                                    super::peer_history::record_inbound(address.ip())
+                            {
+                                eprintln!("jwm-remote: could not save recent peer: {error}");
+                            }
+                        }
                     }
                 }
                 MessageKind::Hello
