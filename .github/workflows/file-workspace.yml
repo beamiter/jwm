@@ -324,6 +324,18 @@ jobs:
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked find_selection_acceptance::native_find_selects_all_exact_matches_and_rejects_stale_intent -- --exact --ignored --nocapture
+      - name: Measure genuine X11 directory search input and verify the exact row
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          set -o pipefail
+          receipt="$RUNNER_TEMP/folder-find-keyboard.txt"
+          JWM_FILES_FIND_KEY_PROBE=owned-xvfb GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked find_selection_acceptance::native_find_genuine_keyboard_timing -- --exact --ignored --nocapture | tee "$receipt"
+          for lane in paused burst return; do
+            test "$(grep -Ec "(^| \.\.\. )folder-find-keyboard lane=$lane sample=[0-7] dispatch_us=([0-9]+|none) usable_us=[0-9]+ exact=1$" "$receipt")" -eq 8
+          done
       - name: Verify selection count and observed file sizes
         working-directory: crates/jwm_files
         timeout-minutes: 2

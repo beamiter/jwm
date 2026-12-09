@@ -361,3 +361,165 @@ fn native_find_selects_all_exact_matches_and_rejects_stale_intent() {
         "GTK4 find selection: all 129 matches selected and an oversized transfer refused without truncating its selection"
     );
 }
+
+#[test]
+#[ignore = "requires a private X11 display and xdotool; run in its own process"]
+fn native_find_genuine_keyboard_timing() {
+    use std::{cell::Cell, rc::Rc};
+
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    assert_eq!(
+        std::env::var("JWM_FILES_FIND_KEY_PROBE").as_deref(),
+        Ok("owned-xvfb")
+    );
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    fs::create_dir(&source).unwrap();
+    for index in 0..10_000 {
+        fs::write(source.join(format!("plain-{index:05}.txt")), b"").unwrap();
+    }
+    for index in 0..9 {
+        fs::write(source.join(format!("jwmprobe-{index}.txt")), b"other").unwrap();
+    }
+    let target = "jwmprobeanchor";
+    let filename = "jwmprobeanchor.txt";
+    fs::write(source.join(filename), b"exact input timing target").unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.FindKeyboardProbe")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let (_, selection, model) = primary(&window);
+    until(
+        || model.n_items() == 10_010,
+        "committed 10,010-entry directory",
+    );
+
+    let xdo = |arguments: &[&str]| {
+        let output = std::process::Command::new("timeout")
+            .args(["5s", "xdotool"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let xid = xdo(&[
+        "search",
+        "--onlyvisible",
+        "--pid",
+        &std::process::id().to_string(),
+        "--name",
+        "^JWM Files",
+    ]);
+    assert_eq!(xid.lines().count(), 1, "{xid}");
+    xdo(&["windowfocus", "--sync", xid.trim()]);
+    xdo(&["key", "--clearmodifiers", "ctrl+f"]);
+    let entry: gtk::SearchEntry = named(&window, "jwm-files-folder-find-input");
+    let status: gtk::Label = named(&window, "jwm-files-folder-find-status");
+    let all: gtk::Button = named(&window, "jwm-files-folder-find-select-matches");
+    until(|| entry.is_mapped(), "real Ctrl+F mapped the native finder");
+
+    let committed = Rc::new(Cell::new(None));
+    let dispatched = Rc::new(Cell::new(None));
+    let ready = Rc::new(Cell::new(None));
+    entry.connect_changed({
+        let committed = Rc::clone(&committed);
+        move |widget| {
+            if widget.text().as_str() == target {
+                committed.set(Some(Instant::now()));
+            }
+        }
+    });
+    entry.connect_search_changed({
+        let dispatched = Rc::clone(&dispatched);
+        move |widget| {
+            if widget.text().as_str() == target && dispatched.get().is_none() {
+                dispatched.set(Some(Instant::now()));
+            }
+        }
+    });
+    all.connect_sensitive_notify({
+        let ready = Rc::clone(&ready);
+        let entry = entry.downgrade();
+        move |button| {
+            if button.is_sensitive()
+                && entry
+                    .upgrade()
+                    .is_some_and(|widget| widget.text().as_str() == target)
+                && ready.get().is_none()
+            {
+                ready.set(Some(Instant::now()));
+            }
+        }
+    });
+
+    let needle = OsString::from(filename);
+    let rank = (0..model.n_items())
+        .find(|row| model.native_name_at(*row).as_deref() == Some(OsStr::new("plain-00000.txt")))
+        .unwrap();
+    for sample in 0..8 {
+        for (lane, pause, explicit) in [
+            ("paused", true, false),
+            ("burst", false, false),
+            ("return", false, true),
+        ] {
+            xdo(&["key", "--clearmodifiers", "ctrl+a", "BackSpace"]);
+            until(
+                || entry.text().is_empty() && !all.is_sensitive(),
+                "bounded keyboard clear",
+            );
+            selection.select_item(rank, true);
+            committed.set(None);
+            dispatched.set(None);
+            ready.set(None);
+            let _ = find_in_folder::take_refinement_witness();
+            if pause {
+                xdo(&["type", "--delay", "0", "jwmprobe"]);
+                until(
+                    || status.text().as_str() == "10 个匹配项" && all.is_sensitive(),
+                    "the broad real keyboard query completed",
+                );
+                xdo(&["type", "--delay", "0", "anchor"]);
+            } else {
+                xdo(&["type", "--delay", "0", target]);
+            }
+            if explicit {
+                xdo(&["key", "--clearmodifiers", "Return"]);
+            }
+            until(
+                || ready.get().is_some(),
+                "usable narrow match from real keyboard input",
+            );
+            let start = committed.get().expect("a real text commitment");
+            let completion = ready.get().unwrap();
+            let shortlist = find_in_folder::take_refinement_witness();
+            assert_eq!(shortlist, pause.then_some(10), "{lane}");
+            let dispatch = dispatched
+                .get()
+                .map(|at| at.duration_since(start).as_micros().to_string())
+                .unwrap_or_else(|| "none".to_string());
+            let hit_cost = completion.duration_since(start).as_micros();
+            if !explicit {
+                xdo(&["key", "--clearmodifiers", "Return"]);
+            }
+            until(
+                || selected(&selection, &model).as_slice() == std::slice::from_ref(&needle),
+                "Return selected only the exact expected filename",
+            );
+            println!(
+                "folder-find-keyboard lane={lane} sample={sample} dispatch_us={dispatch} usable_us={hit_cost} exact=1"
+            );
+        }
+    }
+}
