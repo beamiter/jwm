@@ -8321,7 +8321,10 @@ mod wayland_acceptance {
             .into_iter()
             .find_map(|widget| {
                 let button = widget.downcast::<gtk::Button>().ok()?;
-                let label = button.child().and_downcast::<gtk::Label>()?;
+                let content = button.child()?;
+                let label = descendants(&content)
+                    .into_iter()
+                    .find_map(|child| child.downcast::<gtk::Label>().ok())?;
                 (button.is_mapped()
                     && button.action_name().as_deref() == Some("win.activate-tab")
                     && label.text().as_str() == "conflict")
@@ -8361,7 +8364,10 @@ mod wayland_acceptance {
                 .into_iter()
                 .find_map(|widget| {
                     let button = widget.downcast::<gtk::Button>().ok()?;
-                    let label = button.child().and_downcast::<gtk::Label>()?;
+                    let content = button.child()?;
+                    let label = descendants(&content)
+                        .into_iter()
+                        .find_map(|child| child.downcast::<gtk::Label>().ok())?;
                     (button.is_mapped()
                         && button.action_name().as_deref() == Some("win.activate-tab")
                         && label.text().as_str() == name)
