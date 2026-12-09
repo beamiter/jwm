@@ -97,6 +97,12 @@ pub struct MediaAnchor {
     timeline: MediaTimeline,
     selection: MediaSelection,
     tracks: MediaTracks,
+    #[serde(default, skip_serializing_if = "is_false")]
+    play_in_video: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl MediaAnchor {
@@ -110,8 +116,20 @@ impl MediaAnchor {
             timeline,
             selection,
             tracks,
+            play_in_video: false,
         };
         anchor.is_valid().then_some(anchor)
+    }
+
+    /// Preserve renderer/track-selection semantics for an A/B capture made by
+    /// JWM Video. Older Files excerpts keep their existing playback route.
+    pub fn for_video(mut self) -> Option<Self> {
+        self.play_in_video = true;
+        self.is_valid().then_some(self)
+    }
+
+    pub fn plays_in_video(self) -> bool {
+        self.play_in_video
     }
 
     pub fn timeline(self) -> MediaTimeline {
@@ -130,6 +148,7 @@ impl MediaAnchor {
         self.version == FORMAT_VERSION
             && self.timeline.is_valid()
             && self.selection.fits(self.timeline)
+            && (!self.play_in_video || self.selection.end_ns().is_some())
             && self.tracks.fit(self.timeline)
     }
 

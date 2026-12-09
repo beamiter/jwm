@@ -1,53 +1,141 @@
 .jwm-browser #jwm-files-toolbar {
     background-color: @theme_bg_color;
-    padding: 6px 8px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .13);
+    padding: 5px 8px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .12);
 }
-.jwm-browser #jwm-files-sidebar-toggle:checked {
-    background-color: alpha(@theme_selected_bg_color, .19);
+.jwm-browser #jwm-files-toolbar button,
+.jwm-browser #jwm-files-toolbar menubutton > button {
+    border-radius: 6px;
+    padding-left: 6px;
+    padding-right: 6px;
+    min-width: 24px;
+}
+.jwm-browser #jwm-files-sidebar-toggle:checked,
+.jwm-browser #jwm-files-inspector-toggle:checked,
+.jwm-browser #jwm-files-dual-pane-toggle:checked {
+    background-color: alpha(@theme_selected_bg_color, .18);
     background-image: none;
+    color: @theme_text_color;
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .35);
 }
 .jwm-browser #jwm-files-location-bar {
     background-color: @theme_base_color;
-    border-radius: 7px;
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .18);
+    border-radius: 8px;
+    padding: 1px 4px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .16);
+    transition: box-shadow 120ms ease-out;
+}
+.jwm-browser #jwm-files-location-bar:focus-within {
+    box-shadow: inset 0 0 0 1.5px alpha(@theme_selected_bg_color, .72);
+}
+.jwm-browser #jwm-files-location-bar .jwm-current-crumb {
+    color: @theme_text_color;
+    font-weight: 600;
 }
 .jwm-browser #jwm-files-tab-bar {
-    padding: 4px 0 3px;
+    background-color: mix(@theme_bg_color, @theme_base_color, .18);
+    padding: 4px 2px 4px;
     border-bottom: 1px solid alpha(@theme_fg_color, .1);
 }
-.jwm-browser .jwm-tab {
-    padding: 3px 9px;
-    border-radius: 6px;
+.jwm-browser .jwm-tab-item {
+    border-radius: 7px;
+    padding: 0 2px 0 0;
+    transition: background-color 120ms ease-out;
 }
-.jwm-browser .jwm-tab.jwm-tab-active {
+.jwm-browser .jwm-tab-item:hover {
+    background-color: alpha(@theme_fg_color, .06);
+}
+.jwm-browser .jwm-tab-item.jwm-tab-item-active {
     background-color: alpha(@theme_selected_bg_color, .15);
+    box-shadow: inset 0 -2px @theme_selected_bg_color,
+                inset 0 0 0 1px alpha(@theme_selected_bg_color, .22);
+}
+.jwm-browser .jwm-tab-item.jwm-tab-item-active:hover {
+    background-color: alpha(@theme_selected_bg_color, .21);
+}
+.jwm-browser .jwm-tab {
+    padding: 3px 8px;
+    border-radius: 6px;
+    background-color: transparent;
     background-image: none;
     border-color: transparent;
-    box-shadow: inset 0 -2px @theme_selected_bg_color;
+    box-shadow: none;
+}
+.jwm-browser .jwm-tab:hover {
+    background-color: transparent;
+}
+.jwm-browser .jwm-tab.jwm-tab-active {
+    background-color: transparent;
+    background-image: none;
+    border-color: transparent;
+    box-shadow: none;
     color: @theme_text_color;
     text-shadow: none;
-    font-weight: bold;
+    font-weight: 600;
 }
 .jwm-browser .jwm-tab.jwm-tab-active:hover {
-    background-color: alpha(@theme_selected_bg_color, .23);
+    background-color: transparent;
+}
+.jwm-browser .jwm-tab-pin-icon {
+    opacity: .72;
+}
+.jwm-browser .jwm-tab-close {
+    min-width: 20px;
+    min-height: 20px;
+    padding: 1px;
+    margin-right: 2px;
+    border-radius: 99px;
+    opacity: .62;
+}
+.jwm-browser .jwm-tab-close:hover {
+    opacity: 1.0;
+    background-color: alpha(@theme_fg_color, .14);
 }
 .jwm-browser .jwm-tab-control {
     border-radius: 6px;
 }
-.jwm-browser #jwm-files-location-bar .jwm-current-crumb {
-    color: @theme_text_color;
-    font-weight: bold;
-}
 .jwm-browser .jwm-folder-search {
-    background-color: mix(@theme_bg_color, @theme_base_color, .35);
-    padding: 5px 8px;
+    background-color: mix(@theme_bg_color, @theme_base_color, .38);
+    padding: 6px 10px;
     border-bottom: 1px solid alpha(@theme_fg_color, .11);
+}
+.jwm-browser .jwm-filter-chips {
+    padding-top: 2px;
+}
+.jwm-browser .jwm-filter-chip {
+    min-height: 22px;
+    padding: 2px 9px;
+    border-radius: 99px;
+    font-size: .88em;
+    background-color: alpha(@theme_fg_color, .06);
+    border: 1px solid transparent;
+    transition: background-color 110ms ease-out;
+}
+.jwm-browser .jwm-filter-chip:hover {
+    background-color: alpha(@theme_fg_color, .11);
+}
+.jwm-browser .jwm-filter-chip:checked {
+    background-color: alpha(@theme_selected_bg_color, .2);
+    border-color: alpha(@theme_selected_bg_color, .45);
+    color: @theme_text_color;
+    font-weight: 600;
+}
+.jwm-browser .jwm-filter-mode-toggle {
+    min-height: 24px;
+    padding: 2px 9px;
+    border-radius: 6px;
+    font-size: .9em;
+}
+.jwm-browser .jwm-filter-mode-toggle:checked {
+    background-color: alpha(@theme_selected_bg_color, .2);
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .42);
+    color: @theme_text_color;
+    font-weight: 600;
 }
 .jwm-browser .jwm-find-status {
     padding: 2px 8px;
     border-radius: 5px;
-    font-size: .92em;
+    font-size: .9em;
 }
 .jwm-browser .jwm-find-empty {
     background-color: alpha(#d05848, .16);
@@ -55,61 +143,74 @@
     font-weight: bold;
 }
 .jwm-browser .jwm-sidebar {
-    background-color: mix(@theme_bg_color, @theme_base_color, .22);
-    padding: 10px 8px 6px;
+    background-color: mix(@theme_bg_color, @theme_base_color, .26);
+    padding: 10px 8px 8px;
+    border-right: 1px solid alpha(@theme_fg_color, .09);
 }
 .jwm-browser .jwm-sidebar list,
 .jwm-browser .jwm-sidebar listview {
     background-color: transparent;
 }
 .jwm-browser .jwm-section-title {
-    font-size: .9em;
-    font-weight: bold;
-    margin: 4px 6px;
+    font-size: .84em;
+    font-weight: 700;
+    letter-spacing: .03em;
+    opacity: .72;
+    margin: 6px 8px 4px;
 }
 .jwm-browser .jwm-sidebar .navigation-sidebar {
     padding: 0;
 }
 .jwm-browser .jwm-sidebar .navigation-sidebar row {
-    min-height: 24px;
+    min-height: 26px;
     margin: 1px 0;
     padding: 5px 10px;
-    border-radius: 6px;
+    border-radius: 7px;
+    transition: background-color 110ms ease-out;
+}
+.jwm-browser .jwm-sidebar .navigation-sidebar row:hover {
+    background-color: alpha(@theme_fg_color, .06);
 }
 .jwm-browser .jwm-sidebar row.jwm-current-place {
     background-color: alpha(@theme_selected_bg_color, .17);
-    font-weight: bold;
+    font-weight: 600;
     box-shadow: inset 3px 0 @theme_selected_bg_color;
 }
 .jwm-browser .jwm-sidebar .jwm-sidebar-action {
-    min-height: 24px;
+    min-height: 26px;
     margin: 2px 0 0;
     padding: 5px 10px;
-    border-radius: 6px;
+    border-radius: 7px;
 }
 .jwm-browser .jwm-sidebar .jwm-sidebar-action:hover {
     background-color: alpha(@theme_fg_color, .07);
 }
 .jwm-browser .jwm-sidebar expander > title {
     padding: 5px 6px;
-    border-radius: 6px;
+    border-radius: 7px;
 }
 .jwm-browser .jwm-sidebar expander > title:hover {
     background-color: alpha(@theme_fg_color, .07);
 }
 .jwm-browser .jwm-sidebar separator {
-    margin: 6px 3px;
+    margin: 6px 4px;
 }
 .jwm-browser .jwm-list-headings {
-    background-color: alpha(@theme_fg_color, .04);
+    background-color: alpha(@theme_fg_color, .035);
     border-bottom: 1px solid alpha(@theme_fg_color, .1);
+    padding: 1px 0;
 }
 .jwm-browser #jwm-files-list > row,
 .jwm-browser #jwm-files-comparison-list > row {
-    box-shadow: inset 0 -1px alpha(@theme_fg_color, .07);
+    box-shadow: inset 0 -1px alpha(@theme_fg_color, .055);
+}
+.jwm-browser #jwm-files-grid {
+    padding: 6px;
 }
 .jwm-browser #jwm-files-grid > child {
-    border-radius: 8px;
+    border-radius: 10px;
+    padding: 2px;
+    transition: background-color 110ms ease-out;
 }
 .jwm-browser #jwm-files-list > row:hover,
 .jwm-browser #jwm-files-comparison-list > row:hover,
@@ -125,7 +226,8 @@
 .jwm-browser #jwm-files-list > row:selected:focus,
 .jwm-browser #jwm-files-comparison-list > row:selected:focus,
 .jwm-browser #jwm-files-grid > child:selected:focus {
-    background-color: alpha(@theme_selected_bg_color, .25);
+    background-color: alpha(@theme_selected_bg_color, .26);
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .38);
 }
 .jwm-browser .jwm-entry-hidden {
     opacity: .64;
@@ -141,16 +243,20 @@
 }
 .jwm-browser .jwm-footer {
     background-color: @theme_bg_color;
-    border-top: 1px solid alpha(@theme_fg_color, .14);
+    border-top: 1px solid alpha(@theme_fg_color, .12);
 }
 .jwm-browser .jwm-directory-status {
     padding: 5px 12px;
 }
 .jwm-browser .jwm-disk-space {
-    font-size: .92em;
-    padding: 2px 7px;
-    border-radius: 5px;
+    font-size: .9em;
+    padding: 2px 8px;
+    border-radius: 99px;
     background-color: alpha(@theme_fg_color, .06);
+    transition: background-color 110ms ease-out;
+}
+.jwm-browser .jwm-disk-space:hover {
+    background-color: alpha(@theme_selected_bg_color, .14);
 }
 .jwm-browser .jwm-disk-space-low {
     color: mix(@theme_fg_color, #c94034, .82);
@@ -164,16 +270,17 @@
     padding: 2px;
 }
 .jwm-browser #jwm-files-selection-summary {
-    border-radius: 5px;
-    padding: 2px 7px;
-    background-color: alpha(@theme_selected_bg_color, .13);
+    border-radius: 99px;
+    padding: 2px 9px;
+    background-color: alpha(@theme_selected_bg_color, .14);
+    font-size: .9em;
 }
 .jwm-browser .jwm-operation-banner {
     margin: 0 12px 6px;
-    padding: 4px 8px 4px 10px;
-    border-radius: 6px;
+    padding: 5px 8px 5px 12px;
+    border-radius: 7px;
     background-color: alpha(@theme_selected_bg_color, .1);
-    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .2);
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .22);
 }
 .jwm-browser .jwm-banner-dismiss {
     min-width: 22px;
@@ -182,10 +289,10 @@
     border-radius: 5px;
 }
 .jwm-browser .jwm-drop-handle {
-    padding: 4px 9px;
-    border: 1px dashed alpha(@theme_fg_color, .28);
-    border-radius: 5px;
-    font-size: .9em;
+    padding: 3px 9px;
+    border: 1px dashed alpha(@theme_fg_color, .26);
+    border-radius: 6px;
+    font-size: .88em;
 }
 .jwm-browser .jwm-drop-handle:drop(active) {
     background-color: alpha(@theme_selected_bg_color, .2);
@@ -204,21 +311,142 @@
 .jwm-browser .jwm-comparison-pane {
     border-left: 1px solid alpha(@theme_fg_color, .14);
 }
+.jwm-browser .jwm-comparison-pane:focus-within {
+    border-left: 2px solid @theme_selected_bg_color;
+}
 .jwm-browser .jwm-comparison-header {
-    background-color: mix(@theme_bg_color, @theme_base_color, .3);
+    background-color: mix(@theme_bg_color, @theme_base_color, .32);
     padding: 8px 10px;
     border-bottom: 1px solid alpha(@theme_fg_color, .12);
 }
 .jwm-browser .jwm-comparison-path {
-    font-weight: bold;
+    font-weight: 600;
     font-size: .94em;
+}
+.jwm-browser .jwm-comparison-path-entry {
+    min-height: 28px;
+    border-radius: 6px;
+    font-size: .92em;
 }
 .jwm-browser .jwm-comparison-result {
     font-size: .9em;
-    padding: 4px 8px;
-    border-radius: 5px;
+    padding: 5px 8px;
+    border-radius: 6px;
     background-color: alpha(@theme_fg_color, .05);
 }
+/* Docked Preview & Inspector Sidebar */
+.jwm-browser .jwm-inspector {
+    background-color: mix(@theme_bg_color, @theme_base_color, .3);
+    border-left: 1px solid alpha(@theme_fg_color, .12);
+}
+.jwm-browser .jwm-inspector-header {
+    padding: 8px 12px 6px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .09);
+}
+.jwm-browser .jwm-inspector-preview-box {
+    background-color: @theme_base_color;
+    border-radius: 10px;
+    padding: 12px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .1);
+    min-height: 150px;
+}
+.jwm-browser .jwm-inspector-snippet {
+    font-family: monospace;
+    font-size: .86em;
+    padding: 8px;
+    border-radius: 6px;
+    background-color: alpha(@theme_fg_color, .04);
+}
+.jwm-browser .jwm-inspector-card {
+    background-color: mix(@theme_bg_color, @theme_base_color, .55);
+    border-radius: 9px;
+    padding: 10px 12px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-inspector-title {
+    font-weight: 700;
+    font-size: 1.04em;
+}
+.jwm-browser .jwm-inspector-key {
+    font-size: .88em;
+    opacity: .68;
+}
+.jwm-browser .jwm-inspector-val {
+    font-size: .9em;
+}
+/* Command Palette */
+.jwm-command-palette {
+    background-color: @theme_bg_color;
+}
+.jwm-command-palette .jwm-palette-search {
+    min-height: 38px;
+    font-size: 1.05em;
+    border-radius: 9px;
+    padding: 4px 10px;
+}
+.jwm-command-palette .jwm-palette-list {
+    background-color: transparent;
+}
+.jwm-command-palette .jwm-palette-list > row {
+    border-radius: 7px;
+    padding: 6px 10px;
+    margin: 1px 0;
+}
+.jwm-command-palette .jwm-palette-list > row:selected {
+    background-color: alpha(@theme_selected_bg_color, .22);
+    color: @theme_text_color;
+}
+.jwm-command-palette .jwm-palette-badge {
+    font-size: .8em;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background-color: alpha(@theme_fg_color, .09);
+    opacity: .84;
+}
+.jwm-command-palette .jwm-keycap {
+    font-family: monospace;
+    font-size: .84em;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background-color: alpha(@theme_fg_color, .09);
+    box-shadow: inset 0 -1px 0 alpha(@theme_fg_color, .16);
+}
+/* Unified Task Center Popover */
+.jwm-task-center {
+    padding: 8px;
+    min-width: 310px;
+}
+.jwm-task-center .jwm-task-card {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background-color: mix(@theme_bg_color, @theme_base_color, .5);
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .11);
+}
+.jwm-task-center .jwm-task-row {
+    padding: 5px 6px;
+    border-radius: 6px;
+}
+.jwm-task-center .jwm-task-row:hover {
+    background-color: alpha(@theme_fg_color, .05);
+}
+.jwm-browser .jwm-task-badge-active {
+    background-color: alpha(@theme_selected_bg_color, .22);
+    color: @theme_text_color;
+}
+/* Batch Rename Status Badges */
+.jwm-rename-pill-ready {
+    color: mix(@theme_fg_color, #2f8a5b, .82);
+    font-weight: 600;
+}
+.jwm-rename-pill-warn {
+    color: mix(@theme_fg_color, #b8741e, .84);
+    font-weight: 600;
+}
+.jwm-rename-pill-error {
+    color: mix(@theme_fg_color, #c94034, .84);
+    font-weight: 600;
+}
+/* Preview, Properties & Shortcuts Windows */
 .jwm-preview-window .jwm-preview-header {
     background-color: @theme_bg_color;
     padding: 10px 14px 8px;
@@ -235,7 +463,7 @@
 }
 .jwm-properties-window .jwm-property-card {
     padding: 12px 14px;
-    border-radius: 8px;
+    border-radius: 9px;
     background-color: mix(@theme_bg_color, @theme_base_color, .45);
     box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .12);
 }
@@ -255,7 +483,7 @@
 }
 .jwm-shortcuts-window .jwm-shortcuts-card {
     padding: 12px 14px;
-    border-radius: 8px;
+    border-radius: 9px;
     background-color: mix(@theme_bg_color, @theme_base_color, .45);
     box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .12);
 }
@@ -283,3 +511,181 @@
 .jwm-browser .jwm-kind-audio { color: mix(@theme_fg_color, #9674b5, .72); }
 .jwm-browser row:selected .jwm-file-icon,
 .jwm-browser gridview child:selected .jwm-file-icon { color: inherit; }
+/* Persistent Color Tags & Grid Metadata */
+.jwm-browser .jwm-tile-meta {
+    font-size: .82em;
+}
+.jwm-tag-dot {
+    font-size: .78em;
+    line-height: 1;
+}
+.jwm-tag-red { color: #e05252; }
+.jwm-tag-orange { color: #e0863a; }
+.jwm-tag-yellow { color: #d4a928; }
+.jwm-tag-green { color: #3fa06c; }
+.jwm-tag-blue { color: #4488cc; }
+.jwm-tag-purple { color: #9065c4; }
+.jwm-tag-gray { color: #7e8691; }
+.jwm-browser .jwm-tag-pill {
+    min-height: 24px;
+    padding: 2px 7px;
+    border-radius: 99px;
+    font-size: .85em;
+    background-color: alpha(@theme_fg_color, .05);
+    border: 1px solid transparent;
+}
+.jwm-browser .jwm-tag-pill:hover {
+    background-color: alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-tag-pill:checked {
+    background-color: alpha(@theme_selected_bg_color, .18);
+    border-color: alpha(@theme_selected_bg_color, .45);
+    font-weight: 600;
+}
+/* Space Analyzer Window */
+.jwm-space-analyzer .jwm-space-stacked-bar {
+    border-radius: 7px;
+    background-color: alpha(@theme_fg_color, .06);
+    padding: 2px;
+}
+.jwm-space-analyzer .jwm-space-segment {
+    border-radius: 4px;
+    min-height: 10px;
+}
+.jwm-space-analyzer .jwm-space-cat-images { background-color: #9674b5; color: #9674b5; }
+.jwm-space-analyzer .jwm-space-cat-media { background-color: #d0587a; color: #d0587a; }
+.jwm-space-analyzer .jwm-space-cat-documents { background-color: #c4574c; color: #c4574c; }
+.jwm-space-analyzer .jwm-space-cat-code { background-color: #2f9499; color: #2f9499; }
+.jwm-space-analyzer .jwm-space-cat-archives { background-color: #b58332; color: #b58332; }
+.jwm-space-analyzer .jwm-space-cat-other { background-color: #5c7ec2; color: #5c7ec2; }
+.jwm-space-analyzer .jwm-tag-dot { background-color: transparent; }
+.jwm-space-analyzer .jwm-space-row {
+    padding: 6px 8px;
+    border-radius: 7px;
+    background-color: mix(@theme_bg_color, @theme_base_color, .42);
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .08);
+}
+.jwm-space-analyzer .jwm-space-bar trough {
+    min-height: 6px;
+    border-radius: 99px;
+}
+.jwm-space-analyzer .jwm-space-bar progress {
+    min-height: 6px;
+    border-radius: 99px;
+}
+/* Knowledge Workspace */
+.jwm-browser .jwm-knowledge {
+    background-color: @theme_bg_color;
+}
+.jwm-browser .jwm-knowledge-toolbar {
+    background-color: @theme_bg_color;
+    padding: 6px 10px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .12);
+}
+.jwm-browser .jwm-knowledge-toolbar button {
+    border-radius: 6px;
+}
+.jwm-browser .jwm-knowledge-title {
+    font-weight: 700;
+    font-size: 1.04em;
+    margin-left: 2px;
+    margin-right: 4px;
+}
+.jwm-browser .jwm-knowledge-nav {
+    background-color: mix(@theme_bg_color, @theme_base_color, .24);
+    padding: 10px 10px 14px;
+}
+.jwm-browser #jwm-knowledge-navigation {
+    border-right: 1px solid alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-knowledge-setup-hint {
+    background-color: alpha(@theme_selected_bg_color, .1);
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .24);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: .9em;
+}
+.jwm-browser .jwm-knowledge-intake-card {
+    background-color: mix(@theme_bg_color, @theme_base_color, .55);
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .35);
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+.jwm-browser .jwm-knowledge-doc-column {
+    padding: 10px 10px 8px;
+    border-right: 1px solid alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-knowledge-reader-column {
+    padding: 10px 12px 8px;
+}
+.jwm-browser .jwm-knowledge-reader-header {
+    padding-bottom: 6px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-knowledge-mode-bar togglebutton {
+    min-height: 26px;
+    padding: 2px 8px;
+    font-size: .92em;
+}
+.jwm-browser .jwm-knowledge-mode-bar togglebutton:checked {
+    background-color: alpha(@theme_selected_bg_color, .18);
+    color: @theme_text_color;
+    font-weight: 600;
+}
+.jwm-browser .jwm-knowledge-list {
+    background-color: @theme_base_color;
+    border-radius: 8px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-knowledge-list > row {
+    border-radius: 6px;
+    margin: 2px 4px;
+    transition: background-color 110ms ease-out;
+}
+.jwm-browser .jwm-knowledge-list > row:hover {
+    background-color: alpha(@theme_fg_color, .06);
+}
+.jwm-browser .jwm-knowledge-list > row:selected {
+    background-color: alpha(@theme_selected_bg_color, .18);
+    color: @theme_text_color;
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .32);
+}
+.jwm-browser .jwm-knowledge-row-title {
+    font-weight: 600;
+}
+.jwm-browser .jwm-knowledge-row-path {
+    font-size: .84em;
+}
+.jwm-browser .jwm-knowledge-badge {
+    font-size: .76em;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background-color: alpha(@theme_fg_color, .09);
+}
+.jwm-browser .jwm-knowledge-badge-collected {
+    font-size: .76em;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background-color: alpha(@theme_selected_bg_color, .18);
+    color: @theme_text_color;
+}
+.jwm-browser .jwm-knowledge-state-inbox {
+    background-color: alpha(#d48b28, .18);
+}
+.jwm-browser .jwm-knowledge-state-reading {
+    background-color: alpha(@theme_selected_bg_color, .18);
+}
+.jwm-browser .jwm-knowledge-state-organized {
+    background-color: alpha(#3fa06c, .18);
+}
+.jwm-browser .jwm-knowledge-empty {
+    padding: 20px 14px;
+}
+.jwm-browser .jwm-knowledge-status-bar {
+    padding: 4px 12px 6px;
+    font-size: .9em;
+    border-top: 1px solid alpha(@theme_fg_color, .09);
+    background-color: mix(@theme_bg_color, @theme_base_color, .22);
+}

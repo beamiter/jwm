@@ -7,6 +7,7 @@ pub mod image_anchors;
 pub mod markdown;
 pub mod media_anchors;
 pub mod notes_member;
+pub mod notes_sync;
 pub mod pdf_anchors;
 
 #[cfg(all(target_os = "linux", feature = "semantic-index"))]

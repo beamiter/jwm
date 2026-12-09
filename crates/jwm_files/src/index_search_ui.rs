@@ -154,7 +154,7 @@ pub(super) fn install(
         if let Some(ui) = panel_ref.borrow().upgrade().filter(|ui| !ui.closed.get())
             && let Some(panel) = ui.window.upgrade()
         {
-            if panel.is_visible() || current(&ui.browser) {
+            if current(&ui.browser) {
                 panel.present();
                 return;
             }

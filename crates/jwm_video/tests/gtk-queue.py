@@ -9,6 +9,49 @@ import shutil
 import tempfile
 import time
 
+from chooser_entry import paste_exact_fixture
+
+def evidence(probe):
+    """A disappearing optional probe must never hide the queue assertion."""
+    try:
+        return probe()
+    except Exception as error:
+        return f"unavailable ({type(error).__name__}): {str(error)[:240]}"
+
+
+def status_labels(nodes):
+    labels = []
+    for node in nodes:
+        label = evidence(lambda: (
+            node.name if node.getRoleName() in ("label", "alert", "status bar") else ""
+        ))
+        if label:
+            labels.append(label)
+        if len(labels) == 24:
+            break
+    return labels
+
+
+def focused_chooser_location(nodes):
+    for node in nodes:
+        try:
+            state = node.getState()
+            if not (state.contains(pyatspi.STATE_FOCUSED) and
+                    state.contains(pyatspi.STATE_EDITABLE) and
+                    state.contains(pyatspi.STATE_SHOWING)):
+                continue
+            parent = node.parent
+            for _ in range(16):
+                if parent is None:
+                    break
+                if parent.name == "Enqueue videos":
+                    return node
+                parent = parent.parent
+        except (GLib.Error, NotImplementedError):
+            continue
+    return None
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
 parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
@@ -86,17 +129,49 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
         held=uri();time.sleep(.25);assert uri()==held
         quit()
         process=subprocess.Popen([str(args.binary)],env=env,stdout=log,stderr=log)
+        def queued_paths():
+            with sqlite3.connect(root/"state/jwm-video/resume.sqlite3") as db:
+                return [os.fsdecode(path) for (path,) in db.execute(
+                    "SELECT path FROM video_queue ORDER BY slot"
+                )]
+
+        def chooser_windows():
+            return subprocess.run(
+                ["xdotool","search","--onlyvisible","--name","^Enqueue videos$"],
+                capture_output=True,text=True,timeout=3,
+            ).stdout.split()
+
         click("Restore queue");wait(lambda:value("CanGoNext"))
+        expected_before=list(map(str,clips[1:]))
+        expected_after=[*expected_before,str(clips[0])]
+        assert queued_paths()==expected_before
         click("Enqueue videos…")
-        dialog=wait(lambda:subprocess.run(["xdotool","search","--onlyvisible","--name","Enqueue videos"],capture_output=True,text=True).stdout.split())
-        subprocess.run(["xdotool","windowfocus","--sync",dialog[0]],check=True)
-        subprocess.run(["xdotool","key","ctrl+l"],check=True);subprocess.run(["xdotool","type","--clearmodifiers",str(clips[0])],check=True);subprocess.run(["xdotool","key","Return"],check=True)
-        time.sleep(.2)
-        accept=button("Enqueue")
-        if accept:assert accept.queryAction().doAction(0)
-        def queued_count():
-            with sqlite3.connect(root/"state/jwm-video/resume.sqlite3") as db:return db.execute("SELECT count(*) FROM video_queue").fetchone()[0]
-        wait(lambda:queued_count()==3)
+        dialog=wait(chooser_windows)
+        submitted=False
+        try:
+            target=str(clips[0].resolve(strict=True))
+            subprocess.run(["xdotool","windowfocus","--sync",dialog[0]],check=True)
+            subprocess.run(["xdotool","key","ctrl+l"],check=True)
+            paste_exact_fixture(wait, lambda:focused_chooser_location(nodes()), target, dialog[0], pyatspi.WINDOW_COORDS)
+            # The GtkFileChooserDialog maps Return to its Accept response.
+            # Do not also activate the button while GTK is resolving the path.
+            subprocess.run(["xdotool","key","Return"],check=True)
+            submitted=True
+            wait(lambda:not chooser_windows())
+            wait(lambda:queued_paths()==expected_after)
+        except AssertionError as error:
+            # Collect after the gate expires: querying AT-SPI during the chooser
+            # transition would change the timing of the behavior under test.
+            actual=evidence(queued_paths)
+            visible=evidence(lambda:bool(chooser_windows()))
+            labels=evidence(lambda:status_labels(nodes()))
+            raise AssertionError(
+                f"Enqueue target={clips[0].name!r}; "
+                f"submitted={submitted!r}; "
+                f"chooser_visible={visible!r}; "
+                f"before={expected_before!r}; expected={expected_after!r}; "
+                f"actual={actual!r}; labels={labels!r}"
+            ) from error
         click("Play next queued video");wait(lambda:uri()==clips[1].as_uri() and value("PlaybackStatus")=="Playing")
         replacement=root/"replacement.mp4";replacement.write_bytes(clips[0].read_bytes());os.replace(replacement,clips[2])
         wait(lambda:value("PlaybackStatus")=="Paused" and any("changed" in n.name for n in nodes()))

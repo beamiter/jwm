@@ -1915,3 +1915,291 @@ fn native_fcitx_pinyin_commit_does_not_submit_filename_search() {
     window.close();
     browser.close();
 }
+
+#[test]
+#[ignore = "requires an isolated native GTK display and session bus"]
+fn native_search_replaces_visible_panel_after_its_directory_changes() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let alpha = fixture.0.join("scope-alpha");
+    let beta = fixture.0.join("scope-beta");
+    fs::create_dir_all(alpha.join("alpha")).unwrap();
+    fs::create_dir_all(beta.join("beta")).unwrap();
+    fs::write(alpha.join("alpha/continuation.txt"), b"alpha").unwrap();
+    fs::write(beta.join("beta/continuation.txt"), b"beta").unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SearchScopeAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &alpha,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let browser = app.active_window().unwrap();
+    let (_, _, model) = primary(&browser);
+    until(
+        || model.native_name_at(0).as_deref() == Some(OsStr::new("alpha")),
+        "the original scope is loaded",
+    );
+    let search = || {
+        action(&browser, "win.search-subdirectories");
+        until(
+            || panel(&app).is_some_and(|window| window.is_mapped()),
+            "search panel mapped",
+        );
+        panel(&app).unwrap()
+    };
+    let enter = |window: &gtk::Window| {
+        let query: gtk::Entry = named(window, "jwm-files-index-query");
+        query.set_text("continuation");
+        query.emit_activate();
+        named::<gtk::ListBox>(window, "jwm-files-index-results")
+    };
+
+    let toolbar_search: gtk::Button = named(&browser, "jwm-files-find-recursive");
+    assert_eq!(toolbar_search.label().as_deref(), Some("搜子目录"));
+    assert_eq!(
+        toolbar_search.action_name().as_deref(),
+        Some("win.search-subdirectories")
+    );
+    assert!(toolbar_search.is_visible() && toolbar_search.is_sensitive());
+    toolbar_search.emit_clicked();
+    until(
+        || panel(&app).is_some_and(|window| window.is_mapped()),
+        "recursive search toolbar action mapped the panel",
+    );
+    let old = panel(&app).unwrap();
+    let results = enter(&old);
+    until(
+        || row_text(&results).as_deref() == Some("alpha/continuation.txt"),
+        "alpha result in the original panel",
+    );
+    assert_eq!(search(), old, "the same live scope must reuse its panel");
+
+    action(&browser, "win.location");
+    let address = descendants(browser.upcast_ref())
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+        .unwrap();
+    address.set_text(&crate::native_path::path_text(&beta).0);
+    address.emit_activate();
+    let beta_title = crate::browser_title(beta.as_os_str());
+    until(
+        || {
+            browser.title().as_deref() == Some(beta_title.as_str())
+                && model.native_name_at(0).as_deref() == Some(OsStr::new("beta"))
+        },
+        "the same browsing tab committed a different directory",
+    );
+    assert!(
+        old.is_visible(),
+        "fixture requires an already visible search panel"
+    );
+
+    let new = search();
+    assert_ne!(
+        new, old,
+        "SCOPE_GATE: visible stale search panel intercepted the action"
+    );
+    assert!(!old.is_visible(), "an invalidated search panel must close");
+    assert_eq!(search(), new, "the new live scope must reuse its panel");
+    let new_results = enter(&new);
+    until(
+        || row_text(&new_results).as_deref() == Some("beta/continuation.txt"),
+        "only the current directory's result is shown",
+    );
+    assert!(new_results.row_at_index(1).is_none());
+    new.close();
+    browser.close();
+    println!("SCOPE_GATE: stale visible panel was replaced and exact new scope opened");
+}
+
+#[test]
+#[ignore = "requires a private X11 display with XTEST and a session bus"]
+fn native_search_preview_copies_only_selected_unicode_text() {
+    let display = std::env::var_os("JWM_FILE_SEARCH_PRIVATE_DISPLAY").expect("private display");
+    assert_eq!(
+        std::env::var_os("DISPLAY").as_deref(),
+        Some(display.as_os_str())
+    );
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
+    assert!(std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some());
+    gtk::init().unwrap();
+
+    let fixture = Fixture::new();
+    let root = fixture.0.join("copy-preview-root");
+    let cases = [
+        ("alpha", "洞口 α / café %203"),
+        ("beta", "北京 β / cafe\u{0301} +4"),
+    ];
+    let body = |which: usize| {
+        let (folder, extract) = cases[which];
+        format!("{folder} first line\n{extract}\n{folder} last line")
+    };
+    for (which, (folder, _)) in cases.iter().enumerate() {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("same-preview.txt"), body(which)).unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.SelectedPreviewCopyAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &root,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let browser = app.active_window().unwrap();
+    let (_, _, model) = primary(&browser);
+    until(|| model.n_items() == 2, "preview test root loaded");
+    action(&browser, "win.search-subdirectories");
+    until(
+        || panel(&app).is_some_and(|window| window.is_mapped()),
+        "search exists on the private display",
+    );
+    let pane = panel(&app).unwrap();
+    let query: gtk::Entry = named(&pane, "jwm-files-index-query");
+    let results: gtk::ListBox = named(&pane, "jwm-files-index-results");
+    let status: gtk::Label = named(&pane, "jwm-files-index-status");
+    let preview: gtk::TextView = named(&pane, "jwm-files-index-preview-text");
+    let path: gtk::Label = named(&pane, "jwm-files-index-preview-path");
+    until(
+        || status.text().starts_with("目录已读取"),
+        "recursive index ready",
+    );
+    query.set_text("same-preview.txt");
+    query.emit_activate();
+    until(
+        || results.row_at_index(1).is_some() && results.row_at_index(2).is_none(),
+        "both same-name matches present",
+    );
+
+    let clipboard = gtk::prelude::WidgetExt::display(&browser).clipboard();
+    let changed = Rc::new(std::cell::Cell::new(false));
+    let handler = clipboard.connect_changed({
+        let changed = changed.clone();
+        move |_| changed.set(true)
+    });
+
+    let read_external = || {
+        let mut consumer = std::process::Command::new("timeout")
+            .args([
+                "5s",
+                "xclip",
+                "-selection",
+                "clipboard",
+                "-t",
+                "UTF8_STRING",
+                "-out",
+            ])
+            .env("DISPLAY", &display)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        until(
+            || consumer.try_wait().unwrap().is_some(),
+            "separate X11 clipboard client returned",
+        );
+        let output = consumer.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "external clipboard read failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+
+    clipboard.set_text("private UTF-8 receiver control");
+    assert_eq!(read_external(), b"private UTF-8 receiver control");
+    for order in [[0_usize, 1], [1, 0]] {
+        clipboard.set_text("private stale clipboard sentinel");
+        for which in order {
+            let (folder, extract) = cases[which];
+            let expected_path = format!("{folder}/same-preview.txt");
+            let expected_body = body(which);
+            let row = results.row_at_index(i32::try_from(which).unwrap()).unwrap();
+            assert_eq!(
+                row.child()
+                    .and_downcast::<gtk::Label>()
+                    .unwrap()
+                    .text()
+                    .as_str(),
+                expected_path.as_str()
+            );
+            if results.selected_row().as_ref() != Some(&row) || !row.has_focus() {
+                private_x11_search_key("alt+Down");
+                until(
+                    || results.selected_row().is_some_and(|row| row.has_focus()),
+                    "search focus moved to an exact result",
+                );
+                if results.selected_row().as_ref() != Some(&row) {
+                    private_x11_search_key(if which == 0 { "Up" } else { "Down" });
+                }
+            }
+            until(
+                || row.has_focus() && results.selected_row().as_ref() == Some(&row),
+                "native navigation selected the exact same-name result",
+            );
+            private_x11_search_key("space");
+            let buffer = preview.buffer();
+            until(
+                || {
+                    path.text().as_str() == expected_path.as_str()
+                        && buffer
+                            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                            .as_str()
+                            == expected_body.as_str()
+                },
+                "preview loaded the exact three lines",
+            );
+            private_x11_search_key("Tab");
+            until(
+                || preview.has_focus(),
+                "native Tab focused the read-only body",
+            );
+            assert!(!preview.is_editable());
+            for key in ["ctrl+Home", "Down", "Home", "shift+End"] {
+                private_x11_search_key(key);
+            }
+            until(
+                || {
+                    buffer.selection_bounds().is_some_and(|(start, end)| {
+                        start.line() == 1 && buffer.text(&start, &end, true).as_str() == extract
+                    })
+                },
+                "native keys selected line two without its newline",
+            );
+            changed.set(false);
+            private_x11_search_key("ctrl+c");
+            until(|| changed.get(), "native copy published selected text");
+            assert_eq!(clipboard_text(&clipboard).as_bytes(), extract.as_bytes());
+            assert!(preview.has_focus());
+
+            assert_eq!(read_external(), extract.as_bytes());
+            private_x11_search_key("Escape");
+            until(
+                || !preview.is_mapped() && row.has_focus(),
+                "Escape returned to the exact result",
+            );
+            assert_eq!(
+                fs::read(root.join(folder).join("same-preview.txt")).unwrap(),
+                body(which).as_bytes()
+            );
+        }
+    }
+    clipboard.disconnect(handler);
+    pane.close();
+    browser.close();
+    println!(
+        "Native X11 preview copy: four exact UTF-8 selections reached an independent clipboard client; source bytes and result focus preserved"
+    );
+}

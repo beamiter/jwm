@@ -16966,6 +16966,7 @@ impl Jwm {
             next = min_optional_duration(next, Some(FRAME_INTERVAL));
         }
         next = min_optional_duration(next, self.features.wallpaper_rotation.next_wakeup(now));
+        next = min_optional_duration(next, self.features.dynamic_wallpaper.next_wakeup(now));
         next = min_optional_duration(
             next,
             self.chord_armed_until

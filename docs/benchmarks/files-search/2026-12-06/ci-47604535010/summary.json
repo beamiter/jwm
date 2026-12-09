@@ -1,0 +1,541 @@
+{
+  "valid_by_app": {
+    "jwm-files": {
+      "n": 32,
+      "p50": 599.8425110000001,
+      "p95": 638.296455,
+      "min": 588.516656,
+      "max": 646.296124
+    },
+    "folio": {
+      "n": 32,
+      "p50": 668.3750115,
+      "p95": 676.671637,
+      "min": 661.654985,
+      "max": 695.641865
+    }
+  },
+  "paired_jwm_minus_folio": {
+    "n": 32,
+    "p50": -68.79597150000001,
+    "p95": -39.85983299999998,
+    "min": -82.49007099999994,
+    "max": -26.85759699999994
+  },
+  "jwm_faster_pairs": 32,
+  "failures": [],
+  "observations": [
+    {
+      "pair": 1,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 588.516656,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 1,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 671.006727,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 2,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 669.267055,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 2,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 595.554531,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 3,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 667.196568,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 3,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 599.192114,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 4,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 624.803583,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 4,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 664.663416,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 5,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 613.965438,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 5,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 661.654985,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 6,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 664.616642,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 6,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 594.40193,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 7,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 666.692762,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 7,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 597.866978,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 8,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 597.228473,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 8,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 672.208589,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 9,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 599.718195,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 9,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 669.520989,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 10,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 665.748726,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 10,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 601.029569,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 11,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 667.227652,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 11,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 601.061813,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 12,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 604.454648,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 12,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 676.671637,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 13,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 600.511888,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 13,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 667.474188,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 14,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 667.958899,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 14,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 593.856787,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 15,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 666.068768,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 15,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 610.097736,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 16,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 593.969079,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 16,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 663.300657,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 17,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 597.693225,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 17,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 665.38531,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 18,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 674.08052,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 18,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 595.425506,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 19,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 669.906948,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 19,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 599.966827,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 20,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 638.296455,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 20,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 665.154052,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 21,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 598.400174,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 21,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 670.873719,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 22,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 671.597812,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 22,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 597.801543,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 23,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 664.661811,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 23,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 597.73205,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 24,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 604.566369,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 24,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 667.492111,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 25,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 646.296124,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 25,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 695.641865,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 26,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 672.801396,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 26,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 600.197897,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 27,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 667.132339,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 27,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 594.446754,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 28,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 600.819845,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 28,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 668.791124,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 29,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 602.963409,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 29,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 670.153693,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 30,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 669.421168,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 30,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 599.628155,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 31,
+      "app": "folio",
+      "target": "alpha",
+      "actions": 4,
+      "open_ms": 676.204153,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 31,
+      "app": "jwm-files",
+      "target": "alpha",
+      "actions": 5,
+      "open_ms": 607.437994,
+      "opened_sha256": "10f766b967366ca648f0d68ff6a769b23caad71d242c1d01cff5df8680d2d760"
+    },
+    {
+      "pair": 32,
+      "app": "jwm-files",
+      "target": "beta",
+      "actions": 5,
+      "open_ms": 613.406264,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    },
+    {
+      "pair": 32,
+      "app": "folio",
+      "target": "beta",
+      "actions": 4,
+      "open_ms": 672.052968,
+      "opened_sha256": "801488909be327e8ff8aeb8a3dfb83a98fe5faada21c1b9fdf62052b41d112dc"
+    }
+  ]
+}

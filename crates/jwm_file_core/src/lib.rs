@@ -195,8 +195,9 @@ pub use rename::{RenameError, RenameReceipt};
 #[cfg(target_os = "linux")]
 pub use rename_batch::{
     RenameBatchEntry, RenameBatchExecutor, RenameBatchInputError, RenameBatchItem,
-    RenameBatchNumbering, RenameBatchPlan, RenameBatchPreview, RenameBatchRecordedItem,
-    RenameBatchRule, RenameBatchSource, plan_rename_batch,
+    RenameBatchNumbering, RenameBatchOptions, RenameBatchPlan, RenameBatchPreview,
+    RenameBatchRecordedItem, RenameBatchRule, RenameBatchSource, RenameCaseMode, plan_rename_batch,
+    plan_rename_batch_with_options,
 };
 #[cfg(target_os = "linux")]
 pub use scan_worker::WatchNotice;

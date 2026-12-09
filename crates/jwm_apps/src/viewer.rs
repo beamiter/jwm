@@ -1,6 +1,7 @@
 use crate::{neighbors_until_cancelled, ui::Rect};
 use cairo::{Format, ImageSurface, Matrix};
 use jwm_content_core::{ByteCache, FileVersion};
+use jwm_content_image::region_credit::ByteLease;
 use std::{
     fs::{self, File, OpenOptions},
     io::BufReader,
@@ -246,6 +247,7 @@ struct PreparedImage {
 enum PreparedPixels {
     Heap(Vec<u8>),
     Mapping(worker::MappedPixels),
+    Charged(Box<(PreparedPixels, ByteLease)>),
 }
 
 impl AsRef<[u8]> for PreparedPixels {
@@ -253,6 +255,7 @@ impl AsRef<[u8]> for PreparedPixels {
         match self {
             Self::Heap(bytes) => bytes,
             Self::Mapping(bytes) => bytes.as_ref(),
+            Self::Charged(owned) => owned.0.as_ref(),
         }
     }
 }
@@ -262,6 +265,7 @@ impl AsMut<[u8]> for PreparedPixels {
         match self {
             Self::Heap(bytes) => bytes,
             Self::Mapping(bytes) => bytes.as_mut(),
+            Self::Charged(owned) => owned.0.as_mut(),
         }
     }
 }

@@ -7,6 +7,7 @@ pub(super) struct Toolbar {
     pub(super) location_bar: gtk::Stack,
     pub(super) address: gtk::Entry,
     pub(super) history: gtk::MenuButton,
+    pub(super) task_center: gtk::MenuButton,
     pub(super) file_actions: gtk::MenuButton,
     pub(super) hidden: gtk::ToggleButton,
     pub(super) view_toggle: gtk::ToggleButton,
@@ -64,7 +65,7 @@ fn view_menu(
     zoom_reset.set_widget_name("jwm-files-zoom-reset");
     zoom_reset.add_css_class("jwm-numeric");
     zoom_reset.set_action_name(Some("win.zoom-reset"));
-    zoom_reset.set_tooltip_text(Some("重置图标大小（Ctrl+0）"));
+    zoom_reset.set_tooltip_text(Some("重置图标大小（Ctrl+0）；图标视图可用 Ctrl+滚轮缩放"));
     let zoom_in = command("zoom-in-symbolic", "win.zoom-in", "放大图标", "Ctrl+=");
     zoom_controls.append(&zoom_out);
     zoom_controls.append(&zoom_reset);
@@ -82,8 +83,14 @@ fn view_menu(
     preferences.append(Some("显示图片缩略图"), Some("win.grid-thumbnails"));
     menu.append_section(None, &preferences);
     let layout = gio::Menu::new();
-    layout.append(Some("知识库"), Some("win.knowledge"));
-    layout.append(Some("显示侧栏"), Some("win.show-sidebar"));
+    layout.append(Some("命令面板（Ctrl+K）"), Some("win.command-palette"));
+    layout.append(
+        Some("预览与详情侧栏（Alt+P）"),
+        Some("win.toggle-inspector"),
+    );
+    layout.append(Some("目录对照栏（F3）"), Some("win.comparison-pane"));
+    layout.append(Some("知识库（Alt+K）"), Some("win.knowledge"));
+    layout.append(Some("显示侧栏（F9）"), Some("win.show-sidebar"));
     menu.append_section(None, &layout);
 
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
@@ -108,7 +115,7 @@ fn view_menu(
 impl Toolbar {
     pub(super) fn new(show_hidden: bool, show_icons: bool) -> Self {
         let container = gtk::Box::builder()
-            .spacing(8)
+            .spacing(5)
             .accessible_role(gtk::AccessibleRole::Toolbar)
             .build();
         container.set_widget_name("jwm-files-toolbar");
@@ -140,7 +147,7 @@ impl Toolbar {
 
         let address = gtk::Entry::builder()
             .hexpand(true)
-            .width_chars(8)
+            .width_chars(4)
             .placeholder_text("输入目录路径或远程地址")
             .tooltip_text("输入目录路径或远程地址（Ctrl+L）")
             .build();
@@ -161,6 +168,16 @@ impl Toolbar {
             "在当前目录查找",
             "Ctrl+F",
         ));
+        let recursive_search = gtk::Button::with_label("搜子目录");
+        recursive_search.set_action_name(Some("win.search-subdirectories"));
+        recursive_search.set_tooltip_text(Some("查找子目录文件名（Ctrl+Shift+F）"));
+        crate::browser_chrome::accessible_text(
+            &recursive_search,
+            "搜子目录",
+            Some("查找子目录文件名（Ctrl+Shift+F）"),
+        );
+        recursive_search.set_widget_name("jwm-files-find-recursive");
+        tools.append(&recursive_search);
         tools.append(&command(
             "folder-new-symbolic",
             "win.new-folder",
@@ -174,6 +191,52 @@ impl Toolbar {
             "F5",
         ));
         container.append(&tools);
+
+        let workspace_tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        workspace_tools.add_css_class("linked");
+        let palette = command(
+            "system-run-symbolic",
+            "win.command-palette",
+            "命令面板",
+            "Ctrl+K",
+        );
+        palette.set_widget_name("jwm-files-command-palette-button");
+        workspace_tools.append(&palette);
+        let dual_pane = gtk::ToggleButton::new();
+        dual_pane.set_widget_name("jwm-files-dual-pane-toggle");
+        dual_pane.set_icon_name("view-dual-symbolic");
+        dual_pane.set_action_name(Some("win.comparison-pane"));
+        dual_pane.set_tooltip_text(Some("目录对照 / 双栏（F3）"));
+        crate::browser_chrome::accessible_text(&dual_pane, "目录对照栏", Some("F3"));
+        workspace_tools.append(&dual_pane);
+        let inspector = gtk::ToggleButton::new();
+        inspector.set_widget_name("jwm-files-inspector-toggle");
+        inspector.set_icon_name("document-properties-symbolic");
+        inspector.set_action_name(Some("win.toggle-inspector"));
+        inspector.set_tooltip_text(Some("预览与详情侧栏（Alt+P）"));
+        crate::browser_chrome::accessible_text(&inspector, "预览与详情侧栏", Some("Alt+P"));
+        workspace_tools.append(&inspector);
+        let knowledge = command(
+            "accessories-dictionary-symbolic",
+            "win.knowledge",
+            "知识库模式",
+            "Alt+K",
+        );
+        knowledge.set_widget_name("jwm-files-knowledge-button");
+        workspace_tools.append(&knowledge);
+        container.append(&workspace_tools);
+
+        let task_center = gtk::MenuButton::builder()
+            .icon_name("emblem-synchronizing-symbolic")
+            .tooltip_text("任务与操作中心（查看传输进度、撤销/重做与最近记录）")
+            .build();
+        task_center.set_widget_name("jwm-files-task-center");
+        crate::browser_chrome::accessible_text(
+            &task_center,
+            "任务与操作中心",
+            Some("查看传输进度、撤销/重做与最近记录"),
+        );
+        container.append(&task_center);
 
         let hidden = gtk::ToggleButton::with_label("隐藏项");
         hidden.set_tooltip_text(Some("显示隐藏文件和文件夹（Ctrl+H）"));
@@ -193,6 +256,7 @@ impl Toolbar {
             location_bar,
             address,
             history,
+            task_center,
             file_actions,
             hidden,
             view_toggle,

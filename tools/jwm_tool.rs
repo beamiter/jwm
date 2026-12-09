@@ -413,6 +413,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 把 24 张整点图片打包成动态 HEIC 壁纸。省略目录时打开图形选择器。
+    WallpaperPack {
+        folder: Option<PathBuf>,
+        /// 输出文件路径，默认保存到 JWM 壁纸库。
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// 启动守护进程（管理 JWM 进程的生命周期）
     Daemon {
         /// 自定义JWM可执行文件路径（默认 /usr/local/bin/jwm，可用 env JWM_BINARY 覆盖）
@@ -3401,10 +3408,86 @@ enum PerfAction {
     },
 }
 
+fn wallpaper_pack(folder: Option<PathBuf>, output: Option<PathBuf>) -> io::Result<()> {
+    use jwm::backend::compositor_common::dynamic_wallpaper::pack_hourly_folder;
+    use jwm::jwm::features::wallpaper::bundled_wallpaper_directory;
+
+    let default_directory = || {
+        let home = dirs::home_dir().ok_or_else(|| io::Error::other("no home directory"))?;
+        Ok(bundled_wallpaper_directory(
+            &home,
+            env::var_os("XDG_CONFIG_HOME").as_deref(),
+        ))
+    };
+    if let Some(folder) = folder {
+        println!(
+            "{}",
+            pack_hourly_folder(&folder, output.as_deref(), default_directory)?.display()
+        );
+        return Ok(());
+    }
+    let choice = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--directory",
+            "--title=Choose a folder of 24 hourly images",
+        ])
+        .output()
+        .map_err(|e| {
+            io::Error::other(format!(
+                "could not start Zenity: {e}. Supply a folder on the command line."
+            ))
+        })?;
+    if choice.status.code() == Some(1) {
+        return Ok(());
+    }
+    if !choice.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&choice.stderr).into_owned(),
+        ));
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let folder = Path::new(std::ffi::OsStr::from_bytes(
+        choice.stdout.strip_suffix(b"\n").unwrap_or(&choice.stdout),
+    ));
+    let mut progress = Command::new("zenity")
+        .args([
+            "--progress",
+            "--pulsate",
+            "--auto-close",
+            "--no-cancel",
+            "--title=Dynamic wallpaper",
+            "--text=Packing 24 hourly images…",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let result = pack_hourly_folder(folder, output.as_deref(), default_directory);
+    drop(progress.stdin.take());
+    let _ = progress.wait();
+    let (dialog, message) = match &result {
+        Ok(path) => (
+            "--info",
+            format!("Saved {}\nOpen Alt+Ctrl+W to select it.", path.display()),
+        ),
+        Err(error) => ("--error", error.to_string()),
+    };
+    Command::new("zenity")
+        .args([
+            dialog,
+            "--no-markup",
+            "--title=Dynamic wallpaper",
+            "--text",
+            &message,
+        ])
+        .status()?;
+    result.map(|_| ())
+}
+
 fn main() -> io::Result<()> {
     let cli = Cli::parse();
 
     match cli.cmd {
+        Commands::WallpaperPack { folder, output } => wallpaper_pack(folder, output)?,
         Commands::Daemon {
             jwm_binary,
             backend,

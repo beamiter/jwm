@@ -37,6 +37,36 @@ thread_local! {
     static PREVIEWS: RefCell<Vec<Weak<PreviewState>>> = const { RefCell::new(Vec::new()) };
 }
 
+pub(super) fn active_tab_changed(owner: &gtk::ApplicationWindow, active: TabId) {
+    let retiring = PREVIEWS.with_borrow(|previews| {
+        previews
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|preview| preview.owner.upgrade().as_ref() == Some(owner))
+            .filter(|preview| {
+                preview
+                    .cursor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.tab != active)
+            })
+            .collect::<Vec<_>>()
+    });
+    for preview in retiring {
+        let popup = preview
+            .current
+            .borrow()
+            .as_ref()
+            .and_then(|view| view.window.upgrade());
+        // Invalidate immediately, before either worker callback can publish.
+        // GTK destruction can re-enter the browser while the tab strip syncs.
+        preview.reset();
+        if let Some(popup) = popup {
+            glib::idle_add_local_once(move || popup.close());
+        }
+    }
+}
+
 pub(crate) fn paths(window: &gtk::ApplicationWindow) -> Vec<PathBuf> {
     PREVIEWS.with_borrow_mut(|previews| {
         previews.retain(|preview| preview.strong_count() != 0);
@@ -244,9 +274,43 @@ impl Shown {
 
 enum PreviewPayload {
     Text(PreviewBody),
+    Hex {
+        dump: String,
+        bytes: usize,
+        truncated: bool,
+    },
     Wave(WavePreview),
     Archive(ArchivePreview),
     Image(images::Loaded, PreviewFormat),
+}
+
+fn format_hex_dump(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 5);
+    for (row, chunk) in bytes.chunks(16).enumerate() {
+        let _ = write!(out, "{:08x}  ", row * 16);
+        for i in 0..16 {
+            if i == 8 {
+                out.push(' ');
+            }
+            if let Some(&b) = chunk.get(i) {
+                let _ = write!(out, "{b:02x} ");
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            let ch = if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            };
+            out.push(ch);
+        }
+        out.push_str("|\n");
+    }
+    out
 }
 
 fn format_target_meta(bytes: Option<u64>, modified: Option<SystemTime>) -> String {
@@ -407,9 +471,128 @@ fn wave_peaks(wave: &WavePreview) -> String {
         .collect()
 }
 
+fn parse_delimited_row(line: &str, delimiter: char) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' && current.is_empty() {
+            quoted = true;
+        } else if ch == delimiter {
+            cells.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    cells.push(current);
+    cells
+}
+
+fn format_delimited_table(text: &str, delimiter: char) -> Option<String> {
+    const MAX_ROWS: usize = 200;
+    const MAX_COLS: usize = 24;
+    const MAX_CELL_CHARS: usize = 32;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(MAX_ROWS + 1)
+        .collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let truncated_rows = lines.len() > MAX_ROWS;
+    let rows: Vec<Vec<String>> = lines
+        .iter()
+        .take(MAX_ROWS)
+        .map(|line| {
+            parse_delimited_row(line, delimiter)
+                .into_iter()
+                .take(MAX_COLS)
+                .map(|cell| {
+                    let trimmed = cell.trim();
+                    if trimmed.chars().count() > MAX_CELL_CHARS {
+                        let mut short: String = trimmed.chars().take(MAX_CELL_CHARS - 1).collect();
+                        short.push('…');
+                        short
+                    } else {
+                        trimmed.to_string()
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if col_count < 2 {
+        return None;
+    }
+    let mut widths = vec![1usize; col_count];
+    for row in &rows {
+        for (idx, cell) in row.iter().enumerate() {
+            widths[idx] = widths[idx].max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for (r_idx, row) in rows.iter().enumerate() {
+        for (c_idx, width) in widths.iter().enumerate() {
+            if c_idx > 0 {
+                out.push_str(" │ ");
+            }
+            let val = row.get(c_idx).map_or("", String::as_str);
+            out.push_str(val);
+            let pad = width.saturating_sub(val.chars().count());
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+        out.push('\n');
+        if r_idx == 0 {
+            for (c_idx, width) in widths.iter().enumerate() {
+                if c_idx > 0 {
+                    out.push_str("─┼─");
+                }
+                for _ in 0..*width {
+                    out.push('─');
+                }
+            }
+            out.push('\n');
+        }
+    }
+    if truncated_rows {
+        out.push_str(&format!(
+            "\n…（仅表格化展示前 {MAX_ROWS} 行，点击「查看源码」查看完整文本）\n"
+        ));
+    }
+    Some(out)
+}
+
+fn with_line_numbers(text: &str) -> String {
+    use std::fmt::Write;
+    let total = text.lines().count().max(1);
+    let width = total.to_string().len().max(3);
+    let mut out = String::with_capacity(text.len() + total * (width + 4));
+    for (idx, line) in text.lines().enumerate() {
+        let _ = writeln!(out, "{:>width$} │ {line}", idx + 1, width = width);
+    }
+    out
+}
+
 struct PreviewBody {
     source: TextPreview,
     rendered: Option<String>,
+    pretty_json: Option<String>,
+    table_text: Option<String>,
     markdown: bool,
 }
 
@@ -422,25 +605,58 @@ impl PreviewBody {
             .then(|| jwm_markdown::pango_markup(&source.text, jwm_file_core::TEXT_PREVIEW_LIMIT))
             .flatten()
             .filter(|markup| gtk::pango::parse_markup(markup, '\0').is_ok());
+        let is_json = name
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let pretty_json = (is_json && !source.truncated)
+            .then(|| {
+                serde_json::from_str::<serde_json::Value>(&source.text)
+                    .ok()
+                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                    .filter(|pretty| pretty != &source.text)
+            })
+            .flatten();
+        let delimiter = name.extension().and_then(|ext| {
+            if ext.eq_ignore_ascii_case("csv") {
+                Some(',')
+            } else if ext.eq_ignore_ascii_case("tsv") {
+                Some('\t')
+            } else {
+                None
+            }
+        });
+        let table_text = delimiter.and_then(|d| format_delimited_table(&source.text, d));
         Self {
             source,
             rendered,
+            pretty_json,
+            table_text,
             markdown,
         }
+    }
+
+    fn has_formatted(&self) -> bool {
+        self.rendered.is_some() || self.pretty_json.is_some() || self.table_text.is_some()
     }
 
     fn label(&self, raw: bool) -> &'static str {
         match (
             self.markdown,
             self.rendered.is_some(),
+            self.pretty_json.is_some(),
+            self.table_text.is_some(),
             raw,
             self.source.truncated,
         ) {
-            (_, _, _, true) => "大文件，仅显示开头（最多 128 KiB）。",
-            (true, true, false, false) => "Markdown 预览",
-            (true, true, true, false) => "Markdown 源码",
-            (true, false, _, false) => "无法渲染 Markdown，显示源码。",
-            (false, _, _, false) => "纯文本预览",
+            (_, _, _, _, _, true) => "大文件，仅显示开头（最多 128 KiB）。",
+            (true, true, _, _, false, false) => "Markdown 预览",
+            (true, true, _, _, true, false) => "Markdown 源码",
+            (true, false, _, _, _, false) => "无法渲染 Markdown，显示源码。",
+            (false, _, true, _, false, false) => "JSON 格式化预览",
+            (false, _, true, _, true, false) => "JSON 原始文本",
+            (false, _, false, true, false, false) => "表格预览",
+            (false, _, false, true, true, false) => "表格原始文本",
+            (false, _, false, false, _, false) => "纯文本预览",
         }
     }
 }
@@ -593,6 +809,7 @@ struct View {
     extract: glib::WeakRef<gtk::Button>,
     copy_text: glib::WeakRef<gtk::Button>,
     wrap_toggle: glib::WeakRef<gtk::ToggleButton>,
+    line_numbers_toggle: glib::WeakRef<gtk::ToggleButton>,
     find_toggle: glib::WeakRef<gtk::Button>,
     find: PreviewFind,
     archive_filter_bar: glib::WeakRef<gtk::Box>,
@@ -788,9 +1005,23 @@ impl View {
         let buffer = text.buffer();
         text.set_monospace(markup.is_none());
         notice.set_text(body.label(show_source));
+        let show_lines = self
+            .line_numbers_toggle
+            .upgrade()
+            .is_some_and(|btn| btn.is_active());
         if let Some(markup) = markup {
             buffer.set_text("");
             buffer.insert_markup(&mut buffer.start_iter(), markup);
+        } else if let Some(table) = body.table_text.as_deref().filter(|_| !show_source) {
+            buffer.set_text(table);
+        } else if let Some(pretty) = body.pretty_json.as_deref().filter(|_| !show_source) {
+            if show_lines {
+                buffer.set_text(&with_line_numbers(pretty));
+            } else {
+                buffer.set_text(pretty);
+            }
+        } else if show_lines {
+            buffer.set_text(&with_line_numbers(&body.source.text));
         } else {
             buffer.set_text(&body.source.text);
         }
@@ -1014,6 +1245,9 @@ impl PreviewState {
         }
         if let Some(wrap_toggle) = view.wrap_toggle.upgrade() {
             wrap_toggle.set_visible(false);
+        }
+        if let Some(lines_toggle) = view.line_numbers_toggle.upgrade() {
+            lines_toggle.set_visible(false);
         }
         if let Some(find_toggle) = view.find_toggle.upgrade() {
             find_toggle.set_visible(false);
@@ -1276,15 +1510,31 @@ impl PreviewState {
                         }
                     })
                 } else {
-                    target
-                        .parent
-                        .read_text_preview(
-                            &target.path,
-                            &target.name,
-                            target.identity,
-                            &worker_cancel,
-                        )
-                        .map(|source| PreviewPayload::Text(PreviewBody::from_text(source, path)))
+                    match target.parent.read_text_preview(
+                        &target.path,
+                        &target.name,
+                        target.identity,
+                        &worker_cancel,
+                    ) {
+                        Ok(source) => {
+                            Ok(PreviewPayload::Text(PreviewBody::from_text(source, path)))
+                        }
+                        Err(PreviewError::NotText) => target
+                            .parent
+                            .read_hex_preview(
+                                &target.path,
+                                &target.name,
+                                target.identity,
+                                4096,
+                                &worker_cancel,
+                            )
+                            .map(|(bytes, truncated)| PreviewPayload::Hex {
+                                dump: format_hex_dump(&bytes),
+                                bytes: bytes.len(),
+                                truncated,
+                            }),
+                        Err(err) => Err(err),
+                    }
                 };
                 let (status, code) = match &result {
                     Ok(_) => ("ok", 0),
@@ -1345,13 +1595,17 @@ impl PreviewState {
         match result {
             Ok(PreviewPayload::Text(result)) => {
                 if let Some(toggle) = view.source_toggle.upgrade() {
-                    toggle.set_visible(result.rendered.is_some());
+                    toggle.set_visible(result.has_formatted());
+                    toggle.set_active(false);
                 }
                 if let Some(copy_text) = view.copy_text.upgrade() {
                     copy_text.set_visible(true);
                 }
                 if let Some(wrap_toggle) = view.wrap_toggle.upgrade() {
                     wrap_toggle.set_visible(true);
+                }
+                if let Some(lines_toggle) = view.line_numbers_toggle.upgrade() {
+                    lines_toggle.set_visible(true);
                 }
                 if let Some(find_toggle) = view.find_toggle.upgrade() {
                     find_toggle.set_visible(true);
@@ -1369,6 +1623,28 @@ impl PreviewState {
                 }
                 view.body.replace(Some(result));
                 view.paint_body(false);
+            }
+            Ok(PreviewPayload::Hex {
+                dump,
+                bytes,
+                truncated,
+            }) => {
+                let suffix = if truncated {
+                    format!("（仅显示前 {bytes} 字节）")
+                } else {
+                    format!("（共 {bytes} 字节）")
+                };
+                notice.set_text(&format!("二进制十六进制预览{suffix}"));
+                if let Some(find_toggle) = view.find_toggle.upgrade() {
+                    find_toggle.set_visible(true);
+                }
+                if let Some(copy_text) = view.copy_text.upgrade() {
+                    copy_text.set_visible(true);
+                }
+                if let Some(text) = view.text.upgrade() {
+                    text.set_monospace(true);
+                    text.buffer().set_text(&dump);
+                }
             }
             Ok(PreviewPayload::Wave(wave)) => {
                 notice.set_text(&wave_summary(&wave));
@@ -1574,6 +1850,12 @@ impl PreviewState {
         wrap_toggle.set_tooltip_text(Some("切换文本自动换行"));
         wrap_toggle.set_visible(false);
         bar.append(&wrap_toggle);
+        let line_numbers_toggle = gtk::ToggleButton::with_label("行号");
+        line_numbers_toggle.set_widget_name("jwm-files-preview-lines");
+        line_numbers_toggle.set_active(false);
+        line_numbers_toggle.set_tooltip_text(Some("显示或隐藏代码/文本行号"));
+        line_numbers_toggle.set_visible(false);
+        bar.append(&line_numbers_toggle);
         let find_toggle = gtk::Button::from_icon_name("edit-find-symbolic");
         find_toggle.set_widget_name("jwm-files-preview-find-toggle");
         find_toggle.set_tooltip_text(Some("在预览中查找（Ctrl+F）"));
@@ -1792,6 +2074,7 @@ impl PreviewState {
         let choices = [
             source_toggle.upcast_ref::<gtk::Widget>().downgrade(),
             wrap_toggle.upcast_ref::<gtk::Widget>().downgrade(),
+            line_numbers_toggle.upcast_ref::<gtk::Widget>().downgrade(),
             find_toggle.upcast_ref::<gtk::Widget>().downgrade(),
             copy_text.upcast_ref::<gtk::Widget>().downgrade(),
             rotate_left.upcast_ref::<gtk::Widget>().downgrade(),
@@ -1812,6 +2095,7 @@ impl PreviewState {
             extract: extract.downgrade(),
             copy_text: copy_text.downgrade(),
             wrap_toggle: wrap_toggle.downgrade(),
+            line_numbers_toggle: line_numbers_toggle.downgrade(),
             find_toggle: find_toggle.downgrade(),
             find: PreviewFind {
                 revealer: find_revealer.downgrade(),
@@ -2049,6 +2333,14 @@ impl PreviewState {
             let view = view.clone();
             move |button| view.paint_body(button.is_active())
         });
+        line_numbers_toggle.connect_toggled({
+            let view = view.clone();
+            let source = source_toggle.downgrade();
+            move |_| {
+                let raw = source.upgrade().is_some_and(|b| b.is_active());
+                view.paint_body(raw);
+            }
+        });
         self.current.replace(Some(view.clone()));
         (view, window)
     }
@@ -2112,6 +2404,9 @@ pub(super) fn install(
         }
         let cursor = {
             let browser = state.borrow();
+            if browser.in_knowledge() {
+                return;
+            }
             let committed = committed(&selection, &browser);
             if !committed {
                 record(Event::Action, || {
@@ -2157,6 +2452,159 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private GTK display; run in its own process"]
+    fn native_preview_cannot_publish_old_tab_after_switch() {
+        use std::{
+            fs,
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        };
+
+        gtk::init().expect("private GTK display");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "jwm-files-preview-tab-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        for (path, body) in [(&alpha, "ALPHA-ONLY"), (&beta, "BETA-ONLY")] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("same.txt"), body).unwrap();
+        }
+
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.PreviewTabAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(
+            &app,
+            &alpha,
+            &root,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let parent = app
+            .active_window()
+            .unwrap()
+            .downcast::<gtk::ApplicationWindow>()
+            .unwrap();
+        let preview = PREVIEWS.with_borrow(|list| {
+            list.iter()
+                .filter_map(std::rc::Weak::upgrade)
+                .find(|state| state.owner.upgrade().as_ref() == Some(&parent))
+                .unwrap()
+        });
+        let browser = preview.browser.upgrade().unwrap();
+        let selection = preview.selection.upgrade().unwrap();
+        let until = |why, predicate: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "fixture never reached {why}");
+                for _ in 0..16 {
+                    if !glib::MainContext::default().iteration(false) {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        };
+        let at = |path: &std::path::Path| {
+            let state = browser.borrow();
+            state.path() == path
+                && committed(&selection, &state)
+                && state.entries.len() == 1
+                && state.entries[0].name == "same.txt"
+        };
+        let action = |name: &str, value: Option<&glib::Variant>| {
+            gtk::prelude::WidgetExt::activate_action(&parent, name, value).unwrap();
+        };
+
+        until("exact alpha listing", &|| at(&alpha));
+        let alpha_id = browser.borrow().tabs.active_id();
+        action(
+            "win.open-path-in-tab",
+            Some(&beta.as_os_str().as_encoded_bytes().to_vec().to_variant()),
+        );
+        until("exact beta listing", &|| at(&beta));
+        let beta_id = browser.borrow().tabs.active_id();
+        assert_ne!(alpha_id, beta_id);
+        action("win.previous-tab", None);
+        until("return to already-open alpha", &|| at(&alpha));
+        assert_eq!(browser.borrow().tabs.active_id(), alpha_id);
+        assert!(selection.select_item(0, true));
+        action("win.quick-preview", None);
+        let old = preview
+            .generation
+            .requested
+            .get()
+            .expect("real Quick Preview action requested");
+        let alpha_view = preview.current.borrow().clone().unwrap();
+        let popup = alpha_view.window.upgrade().unwrap();
+        assert!(popup.is_visible());
+        assert!(
+            alpha_view.body.borrow().is_none(),
+            "preview was not held at GTK boundary"
+        );
+        action(
+            "win.toggle-pin-tab",
+            Some(&alpha_id.action_parameter().to_variant()),
+        );
+        assert_eq!(browser.borrow().tabs.active_id(), alpha_id);
+        assert!(popup.is_visible() && preview.generation.accepts(old));
+        // No GTK main-context iteration between requesting alpha and switching
+        // tabs: the worker may finish, but it cannot paint alpha until we pump.
+        action("win.next-tab", None);
+        until("switch to exact beta and retire old worker", &|| {
+            at(&beta) && preview.running.borrow().is_none()
+        });
+        assert_eq!(browser.borrow().tabs.active_id(), beta_id);
+        let stale_body = alpha_view.text.upgrade().map(|text| {
+            let buffer = text.buffer();
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .to_string()
+        });
+        let alpha_visible = popup.is_visible();
+        let alpha_accepted = preview.generation.accepts(old);
+        println!(
+            "preview-tab-receipt alpha_visible={alpha_visible} alpha_accepted={alpha_accepted} body={stale_body:?}"
+        );
+        assert!(
+            !alpha_visible && !alpha_accepted,
+            "inactive tab kept its Quick Preview"
+        );
+        assert!(stale_body.is_none_or(|body| !body.contains("ALPHA-ONLY")));
+
+        assert!(selection.select_item(0, true));
+        action("win.quick-preview", None);
+        until("exact beta preview content", &|| {
+            preview
+                .current
+                .borrow()
+                .as_ref()
+                .and_then(|view| view.text.upgrade())
+                .is_some_and(|text| {
+                    let buffer = text.buffer();
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true) == "BETA-ONLY"
+                })
+        });
+        println!("preview-tab-receipt reopened=beta-only");
+        parent.close();
+    }
 
     #[test]
     fn completion_waiters_survive_registration_before_and_after_worker_exit() {

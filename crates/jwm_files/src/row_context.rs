@@ -53,15 +53,9 @@ fn selection(widget: &gtk::Widget) -> Option<(gtk::Widget, gtk::MultiSelection)>
     None
 }
 
-fn show(
-    primary: &gtk::Widget,
-    state: &crate::Shared,
-    model: &FileRowModel,
-    selection: &gtk::MultiSelection,
-    popup: &gtk::PopoverMenu,
-    anchor: gtk::gdk::Rectangle,
-) {
-    show_anchored(primary, state, model, selection, popup, anchor, None);
+struct MenuAnchor {
+    point: gtk::gdk::Rectangle,
+    position: Option<u32>,
 }
 
 struct PointerAnchor {
@@ -75,10 +69,16 @@ fn show_anchored(
     model: &FileRowModel,
     selection: &gtk::MultiSelection,
     popup: &gtk::PopoverMenu,
-    anchor: gtk::gdk::Rectangle,
+    anchor: MenuAnchor,
     pointer: Option<Rc<PointerAnchor>>,
 ) {
-    let selected = selection.selection().copy();
+    let previous = selection.selection().copy();
+    let replace_selection = anchor
+        .position
+        .filter(|position| !previous.contains(*position));
+    let selected = replace_selection
+        .map(|position| gtk::Bitset::new_range(position, 1))
+        .unwrap_or_else(|| previous.clone());
     let (scope, kind, knowledge_text, can_duplicate, can_open_tabs, archive_actions) = {
         let browser = state.borrow();
         let Some(scope) = Scope::observe(&browser, model) else {
@@ -122,6 +122,19 @@ fn show_anchored(
         "move-to-home-trash",
         "item-properties",
     ];
+    let clipboard = primary.clipboard();
+    let cut = crate::system_transfer::owned_cut(&clipboard);
+    if crate::system_transfer::has_files(&clipboard) {
+        let folder = gio::Menu::new();
+        let label = if cut == Some(true) {
+            "移动到当前目录"
+        } else {
+            "粘贴到当前目录"
+        };
+        names.push("paste-file");
+        folder.append(Some(label), Some("row.paste-file"));
+        sections.push(folder);
+    }
     let open = gio::Menu::new();
     if single {
         names.extend(["open-selection", "rename", "copy-item-path"]);
@@ -180,6 +193,7 @@ fn show_anchored(
         names.push("duplicate-file");
         item.append(Some("创建副本"), Some("row.duplicate-file"));
     }
+    crate::file_tags::append_tag_submenu(&item);
     item.append(Some("属性"), Some("row.item-properties"));
     sections.push(item);
 
@@ -192,8 +206,11 @@ fn show_anchored(
             model.downgrade(),
             selection.downgrade(),
         );
-        let (scope, selected, pointer) = (scope.clone(), selected.clone(), pointer.clone());
+        let (scope, previous, pointer) = (scope.clone(), previous.clone(), pointer.clone());
         action.connect_activate(move |action, _| {
+            let Some(popup) = popup.upgrade() else {
+                return;
+            };
             // Capture pointer authority before popdown retires its transient
             // anchor. A retained action cannot be used again after dismissal.
             let anchored = pointer
@@ -202,9 +219,7 @@ fn show_anchored(
             if !anchored {
                 return;
             }
-            if let Some(popup) = popup.upgrade() {
-                popup.popdown();
-            }
+            popup.popdown();
             let (Some(primary), Some(state), Some(model), Some(selection)) = (
                 primary.upgrade(),
                 state.upgrade(),
@@ -220,12 +235,21 @@ fn show_anchored(
             let current = {
                 let browser = state.borrow();
                 Scope::observe(&browser, &model).is_some_and(|current| scope.matches(&current))
-                    && selected.equals(&selection.selection())
+                    && previous.equals(&selection.selection())
                     && selection.model().as_ref() == Some(model.upcast_ref())
             };
-            if current && anchored && pointer.as_ref().is_none_or(|anchor| (anchor.check)()) {
-                let _ = primary.activate_action(&format!("win.{}", action.name()), None);
+            if !current || !pointer.as_ref().is_none_or(|anchor| (anchor.check)()) {
+                return;
             }
+            if name == "paste-file" {
+                // A menu opened for a copy must never consume a newer local cut.
+                if crate::system_transfer::owned_cut(&primary.clipboard()) != cut {
+                    return;
+                }
+            } else if let Some(position) = replace_selection {
+                selection.select_item(position, true);
+            }
+            let _ = primary.activate_action(&format!("win.{}", action.name()), None);
         });
         actions.add_action(&action);
     }
@@ -234,7 +258,7 @@ fn show_anchored(
     }
     popup.insert_action_group("row", Some(&actions));
     popup.set_menu_model(Some(&menu));
-    popup.set_pointing_to(Some(&anchor));
+    popup.set_pointing_to(Some(&anchor.point));
     popup.popup();
 }
 
@@ -309,7 +333,18 @@ pub(super) fn keyboard_opener(
             return;
         }
         let popup = popup_for(&view, &current);
-        show(&view, &state, &model, &selection, &popup, anchor);
+        show_anchored(
+            &view,
+            &state,
+            &model,
+            &selection,
+            &popup,
+            MenuAnchor {
+                point: anchor,
+                position: None,
+            },
+            None,
+        );
     }
 }
 
@@ -355,17 +390,18 @@ pub(crate) fn install(
             }
             gesture.set_state(gtk::EventSequenceState::Claimed);
             primary.grab_focus();
-            if !selection.is_selected(position) {
-                selection.select_item(position, true);
-            }
             let popup = popup_for(&child, &current);
-            show(
+            show_anchored(
                 &primary,
                 &state,
                 &model,
                 &selection,
                 &popup,
-                gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+                MenuAnchor {
+                    point: gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+                    position: Some(position),
+                },
+                None,
             );
         }
     });
@@ -559,9 +595,6 @@ pub(crate) fn install_grid(
             gesture.set_state(gtk::EventSequenceState::Claimed);
             retire_grid_menu(&current, &watch, true);
             view.grab_focus();
-            if !selection.is_selected(position) {
-                selection.select_item(position, true);
-            }
             if !(authority.check)() {
                 return;
             }
@@ -593,11 +626,8 @@ pub(crate) fn install_grid(
                                 .as_ref()
                                 .map(|anchor| anchor.authority.clone())
                         });
-                        // Retire authority synchronously, but leave GTK hierarchy
-                        // cleanup until the closed emission has fully unwound.
-                        if let Some(expected) = &expected {
-                            expected.live.set(false);
-                        }
+                        // GTK can close the menu just before activating its item.
+                        // Retire this anchor after that signal has unwound.
                         let popup = popup.downgrade();
                         let (current, watch) = (current.clone(), watch.clone());
                         glib::idle_add_local_once(move || {
@@ -660,7 +690,10 @@ pub(crate) fn install_grid(
                 &model,
                 &selection,
                 &popup,
-                gtk::gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1),
+                MenuAnchor {
+                    point: gtk::gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1),
+                    position: Some(position),
+                },
                 Some(authority),
             );
             if popup.menu_model().is_none() {
@@ -797,14 +830,69 @@ mod tests {
         until(|| mapped_menu(window).is_some());
     }
 
+    fn click_menu_item(window: &gtk::Window, menu: &gtk::PopoverMenu, text: &str) {
+        use glib::translate::ToGlibPtr;
+        unsafe extern "C" {
+            fn gdk_x11_surface_get_xid(surface: *mut gtk::gdk::ffi::GdkSurface) -> libc::c_ulong;
+        }
+        assert_eq!(
+            gtk::prelude::WidgetExt::display(window).type_().name(),
+            "GdkX11Display"
+        );
+        let mut point = None;
+        until(|| {
+            point = descendants(menu.upcast_ref())
+                .into_iter()
+                .find_map(|widget| {
+                    let label = widget.downcast::<gtk::Label>().ok()?;
+                    if !label.is_mapped() || label.text() != text {
+                        return None;
+                    }
+                    let bounds = label.compute_bounds(menu)?;
+                    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+                        return None;
+                    }
+                    let (tx, ty) = menu.surface_transform();
+                    Some((
+                        (f64::from(bounds.x() + bounds.width() / 2.0) - tx).round() as i32,
+                        (f64::from(bounds.y() + bounds.height() / 2.0) - ty).round() as i32,
+                    ))
+                });
+            point.is_some()
+        });
+        gtk::prelude::WidgetExt::display(window).sync();
+        let (x, y) = point.unwrap();
+        // A popover has its own native surface. Window-relative widget bounds
+        // can disagree with its final X11 position while the popup is presented.
+        let surface = menu.surface().unwrap();
+        // SAFETY: the display guard above ensures this live GDK surface uses X11.
+        let popup_id = unsafe { gdk_x11_surface_get_xid(surface.to_glib_none().0) }.to_string();
+        run(&[
+            "mousemove",
+            "--window",
+            &popup_id,
+            &x.to_string(),
+            &y.to_string(),
+        ]);
+        run(&["click", "1"]);
+        until(|| !menu.is_mapped());
+    }
+
     #[test]
     #[ignore = "requires private X11 display and xdotool"]
     fn archive_row_actions_refresh_list_and_round_trip_in_grid() {
+        use std::os::unix::fs::DirBuilderExt;
         gtk::init().unwrap();
+        // Native clicks use the allocated popup geometry after mapping.
+        gtk::Settings::default()
+            .unwrap()
+            .set_gtk_enable_animations(false);
         let fixture = std::env::temp_dir().join(format!("jwm-extract-menu-{}", std::process::id()));
-        fs::create_dir(&fixture).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&fixture).unwrap();
+        let state = fixture.join("state");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let source = fixture.join("browse");
-        fs::create_dir(&source).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&source).unwrap();
         fs::write(fixture.join("内容.txt"), b"archived contents").unwrap();
         let archive = source.join("样例.tar.gz");
         assert!(
@@ -825,7 +913,9 @@ mod tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
-        let buffer = crate::copy_ui::CopyBuffer::default();
+        let buffer = crate::copy_ui::ClipboardState::with_operations(
+            crate::copy_operations::Client::for_profile(&fixture, Some(state)),
+        );
         crate::open_window(&app, &source, &fixture, &[], &buffer);
         let window = app.active_window().unwrap();
         until(|| window.is_mapped());
@@ -880,7 +970,7 @@ mod tests {
                 extract_label,
                 extract
             ));
-            menu.activate_action(extract, None).unwrap();
+            click_menu_item(&window, &menu, extract_label);
             let directory_label = if icons {
                 output_name.to_owned()
             } else {
@@ -898,6 +988,34 @@ mod tests {
                 contents
             );
         }
+        // Exercise a ZIP which was selected before opening its pointer menu.
+        click(&window, id.trim(), "普通.txt");
+        let menu = mapped_menu(&window).unwrap();
+        click_menu_item(&window, &menu, "压缩为 .zip");
+        until(|| source.join("普通.txt.zip").is_file());
+        let view = descendants(window.upcast_ref())
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk::GridView>().ok())
+            .unwrap();
+        let selection = view.model().and_downcast::<gtk::MultiSelection>().unwrap();
+        let model = selection.model().and_downcast::<FileRowModel>().unwrap();
+        let mut zip = None;
+        until(|| {
+            zip = (0..model.n_items()).find(|position| {
+                model.native_name_at(*position).as_deref()
+                    == Some(std::ffi::OsStr::new("普通.txt.zip"))
+            });
+            zip.is_some()
+        });
+        selection.select_item(zip.unwrap(), true);
+        click(&window, id.trim(), "普通.txt.zip");
+        let menu = mapped_menu(&window).unwrap();
+        click_menu_item(&window, &menu, extract_label);
+        until(|| source.join("普通.txt (3)/普通.txt").is_file());
+        assert_eq!(
+            fs::read(source.join("普通.txt (3)/普通.txt")).unwrap(),
+            b"plain text"
+        );
         assert_eq!(fs::read(source.join("普通.txt")).unwrap(), b"plain text");
         window.close();
         fs::remove_dir_all(fixture).unwrap();
@@ -1083,9 +1201,9 @@ mod tests {
             buffer.take();
             until(|| menu.menu_model().is_none());
             assert!(menu.activate_action("row.copy-file", None).is_err());
+            let group = selection.selection().copy();
             click(&window, &id, "c.txt");
-            assert_eq!(selection.selection().size(), 1);
-            assert_eq!(selection.selection().minimum(), rank("c.txt"));
+            assert!(selection.selection().equals(&group));
             let menu = mapped_menu(&window).unwrap();
             assert!(menu_has(
                 &menu.menu_model().unwrap(),
@@ -1114,7 +1232,7 @@ mod tests {
             click(&window, &id, folder_label);
             let menu = mapped_menu(&window).unwrap();
             assert_eq!(selection.selection().size(), 1);
-            assert_eq!(selection.selection().minimum(), rank("chosen-folder"));
+            assert_eq!(selection.selection().minimum(), rank("a.txt"));
             assert!(menu_has(
                 &menu.menu_model().unwrap(),
                 "创建副本",
@@ -1127,7 +1245,7 @@ mod tests {
             ));
             menu.popdown();
             until(|| menu.menu_model().is_none());
-            selection.select_item(rank("a.txt"), false);
+            selection.select_item(rank("chosen-folder"), false);
             click(&window, &id, folder_label);
             let menu = mapped_menu(&window).unwrap();
             assert_eq!(selection.selection().size(), 2);

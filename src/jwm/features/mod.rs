@@ -219,6 +219,7 @@ pub struct FeatureStates {
     pub themed_wallpaper: String,
     /// Last observed local date and the enabled daily rotation check deadline.
     pub wallpaper_rotation: wallpaper_rotation::WallpaperRotationState,
+    pub(crate) dynamic_wallpaper: crate::backend::compositor_common::dynamic_wallpaper::Clock,
     /// The palette in use and the wallpaper it came from, published over IPC
     /// so the status bar can match it. The two travel together because a
     /// wallpaper with no colour to take leaves the previous palette in place,

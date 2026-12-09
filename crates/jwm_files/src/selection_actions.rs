@@ -71,6 +71,10 @@ pub(super) fn append_menu(menu: &gio::Menu) {
             Some(&format!("win.{}", change.action())),
         );
     }
+    selection.append(
+        Some("按通配符选择…（Ctrl+M）"),
+        Some("win.select-by-pattern"),
+    );
     menu.append_submenu(Some("选择"), &selection);
 }
 

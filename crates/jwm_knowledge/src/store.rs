@@ -792,6 +792,39 @@ impl Store {
             .optional()?)
     }
 
+    #[cfg(any(feature = "image-reader", feature = "media-reader"))]
+    pub(crate) fn unique_registered_path(&self, path: &Path) -> Result<Option<(SpaceId, String)>> {
+        let mut statement = self.0.prepare(
+            "SELECT sd.space_id, d.id FROM documents d JOIN space_documents sd ON sd.document_id=d.id
+             WHERE d.current_path=?1 LIMIT 2",
+        )?;
+        let mut rows = statement.query([absolute_path(path)?])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let first = (SpaceId(row.get(0)?), row.get(1)?);
+        if rows.next()?.is_some() {
+            return Err(StoreError::Invalid(
+                "Source belongs to multiple Knowledge spaces",
+            ));
+        }
+        Ok(Some(first))
+    }
+
+    #[cfg(any(feature = "image-reader", feature = "media-reader"))]
+    pub(crate) fn recorded_capture_version(
+        &self,
+        document: &str,
+        path: &Path,
+        fingerprint: &[u8],
+    ) -> Result<Option<VersionId>> {
+        Ok(self.0.query_row(
+            "SELECT id FROM versions WHERE document_id=?1 AND captured_path=?2 AND fingerprint=?3",
+            params![document, absolute_path(path)?, fingerprint],
+            |row| row.get(0).map(VersionId),
+        ).optional()?)
+    }
+
     /// Return the registered path and source identity for a document in this space.
     pub fn document_binding(
         &self,
@@ -853,6 +886,40 @@ impl Store {
             "media-time",
             excerpt.anchor.is_valid(),
             None,
+        )
+    }
+
+    #[cfg(feature = "image-reader")]
+    pub(crate) fn capture_image_authorized(
+        &mut self,
+        space: SpaceId,
+        excerpt: &ImageExcerpt,
+        root_revision: i64,
+    ) -> Result<()> {
+        self.capture_record(
+            space,
+            excerpt,
+            "image-region",
+            excerpt.anchor.is_valid(),
+            Some(root_revision),
+        )
+    }
+
+    /// Commit against the root authorization observed before checking the
+    /// source, including an ABA detach and reattach of the same root.
+    #[cfg(feature = "media-reader")]
+    pub(crate) fn capture_media_authorized(
+        &mut self,
+        space: SpaceId,
+        excerpt: &MediaExcerpt,
+        root_revision: i64,
+    ) -> Result<()> {
+        self.capture_record(
+            space,
+            excerpt,
+            "media-time",
+            excerpt.anchor.is_valid(),
+            Some(root_revision),
         )
     }
 

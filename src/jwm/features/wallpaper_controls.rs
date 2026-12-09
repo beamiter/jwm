@@ -4,6 +4,7 @@ use crate::config::BehaviorConfig;
 
 const PREFIX: &str = "jwm-wallpaper:image:";
 pub(crate) const REFRESH: &str = "jwm-wallpaper:image:refresh";
+pub(crate) const PACK_FOLDER: &str = "jwm-wallpaper:image:pack-folder";
 pub(crate) const ROTATE_GALLERY: &str = "jwm-wallpaper:image:rotate-gallery";
 
 pub(crate) fn is_choice(key: &str) -> bool {
@@ -12,6 +13,10 @@ pub(crate) fn is_choice(key: &str) -> bool {
 
 pub(crate) fn rows(behavior: &BehaviorConfig) -> Vec<(String, String)> {
     let mut rows = vec![(REFRESH.into(), "\u{f021} Refresh image library · F5".into())];
+    rows.push((
+        PACK_FOLDER.into(),
+        "Import 24-hour wallpaper folder…".into(),
+    ));
     for (mode, label) in [
         ("fill", "Fill · crop to screen"),
         ("fit", "Fit · show whole image"),

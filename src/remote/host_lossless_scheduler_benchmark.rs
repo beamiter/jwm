@@ -270,6 +270,7 @@ fn run_session_workload(arm: &str, report: &mut Value, continuous: bool, feedbac
             follow_source_size: false,
             window_size: None,
             window_position: None,
+            quality: Default::default(),
             x11_parent_window: None,
             frame_limits: Default::default(),
             address: address.to_string(),

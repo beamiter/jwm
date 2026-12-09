@@ -10,6 +10,7 @@ mod browser_chrome;
 mod browser_launch;
 mod browser_toolbar;
 mod checksum_ui;
+mod command_palette;
 mod comparison;
 mod content_search_ui;
 mod context_scope;
@@ -26,8 +27,10 @@ mod directory_usage_ui;
 mod drop_copy_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod duplicate_acceptance;
+mod duplicate_finder_ui;
 mod empty_folder;
 mod file_manager_bus;
+mod file_tags;
 mod find_in_folder;
 #[cfg(all(test, target_os = "linux"))]
 mod find_selection_acceptance;
@@ -49,6 +52,7 @@ mod gtk_bookmarks;
 mod index_native_name_acceptance;
 mod index_search_ui;
 mod index_worker;
+mod inspector_ui;
 mod knowledge_ui;
 mod listing_preview;
 mod move_intent_ui;
@@ -107,6 +111,7 @@ mod reveal_windows;
 mod row_context;
 mod row_model;
 mod saved_session;
+mod select_pattern_ui;
 mod selection;
 mod selection_actions;
 #[cfg(all(test, target_os = "linux"))]
@@ -118,6 +123,7 @@ mod session_ui;
 mod shortcuts_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod sortable_headings_acceptance;
+mod space_analyzer_ui;
 mod system_transfer;
 mod tab_context;
 #[cfg(all(test, target_os = "linux"))]
@@ -134,6 +140,7 @@ mod tab_transfer;
 mod tab_transfer_acceptance;
 mod tabs;
 mod tabs_batch_ui;
+mod task_center_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod thumbnail_acceptance;
 mod thumbnail_loader;
@@ -150,6 +157,8 @@ mod trash_undo_ui;
 mod tree;
 #[cfg(all(test, target_os = "linux"))]
 mod ui_evolution_acceptance;
+#[cfg(all(test, target_os = "linux"))]
+mod ui_upgrade_acceptance;
 mod view_preferences;
 #[cfg(all(test, target_os = "linux"))]
 mod view_preferences_acceptance;
@@ -199,6 +208,7 @@ struct Browser {
     order: DirectoryOrder,
     committed_order: DirectoryOrder,
     entries: Arc<Vec<FileEntry>>,
+    unfiltered_entries: Option<Arc<Vec<FileEntry>>>,
     parent: Option<Arc<DirectoryHandle>>,
     selection_summary: gtk::Label,
     disk_space: gtk::Label,
@@ -1674,8 +1684,8 @@ fn open_window_for_tabs(
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("JWM Files")
-        .default_width(900)
-        .default_height(620)
+        .default_width(1040)
+        .default_height(680)
         .build();
     browser_chrome::style(&window);
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1684,6 +1694,7 @@ fn open_window_for_tabs(
         location_bar,
         address,
         history,
+        task_center: task_center_button,
         file_actions,
         hidden,
         view_toggle,
@@ -1788,6 +1799,18 @@ fn open_window_for_tabs(
             {
                 return glib::Propagation::Stop;
             }
+            if key == gtk::gdk::Key::BackSpace
+                && !modifiers.intersects(
+                    gtk::gdk::ModifierType::CONTROL_MASK
+                        | gtk::gdk::ModifierType::ALT_MASK
+                        | gtk::gdk::ModifierType::SUPER_MASK
+                        | gtk::gdk::ModifierType::SHIFT_MASK,
+                )
+                && let Some(view) = weak_view.upgrade()
+                && gtk::prelude::WidgetExt::activate_action(&view, "win.up", None).is_ok()
+            {
+                return glib::Propagation::Stop;
+            }
             if !matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
                 || modifiers.intersects(
                     gtk::gdk::ModifierType::CONTROL_MASK
@@ -1814,7 +1837,7 @@ fn open_window_for_tabs(
         .vexpand(true)
         .build();
     let list_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let headings = primary_list::headings();
+    let headings = primary_list::local_headings();
     list_panel.append(&headings.widget);
     let list_scroller = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -1939,10 +1962,16 @@ fn open_window_for_tabs(
     let workspace_stack = gtk::Stack::builder()
         .hhomogeneous(false)
         .vhomogeneous(false)
+        .hexpand(true)
+        .vexpand(true)
         .build();
     workspace_stack.add_named(&comparison_split, Some("local"));
     workspace_stack.add_named(&remote_view.widget, Some("remote"));
-    panes.set_end_child(Some(&workspace_stack));
+    let workspace_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    workspace_row.set_hexpand(true);
+    workspace_row.set_vexpand(true);
+    workspace_row.append(&workspace_stack);
+    panes.set_end_child(Some(&workspace_row));
     panes.set_position(180);
     panes.set_resize_start_child(false);
     let modes = gtk::Stack::builder()
@@ -1955,8 +1984,19 @@ fn open_window_for_tabs(
 
     let show_sidebar = gio::SimpleAction::new_stateful("show-sidebar", None, &true.to_variant());
     show_sidebar.connect_change_state({
-        let (sidebar, window, views) = (sidebar.downgrade(), window.downgrade(), views.downgrade());
+        let (sidebar, window, views, modes) = (
+            sidebar.downgrade(),
+            window.downgrade(),
+            views.downgrade(),
+            modes.downgrade(),
+        );
         move |action, value| {
+            if modes
+                .upgrade()
+                .is_some_and(|modes| modes.visible_child_name().as_deref() == Some("knowledge"))
+            {
+                return;
+            }
             let (Some(visible), Some(sidebar)) = (
                 value.and_then(|value| value.get::<bool>()),
                 sidebar.upgrade(),
@@ -1988,7 +2028,18 @@ fn open_window_for_tabs(
     disk_space.add_css_class("dim-label");
     disk_space.add_css_class("jwm-disk-space");
     disk_space.add_css_class("jwm-numeric");
+    disk_space.set_tooltip_text(Some("可用空间 · 点击打开当前目录空间分析（Alt+U）"));
     disk_space.set_visible(false);
+    {
+        let click = gtk::GestureClick::new();
+        let win = window.downgrade();
+        click.connect_released(move |_, _, _, _| {
+            if let Some(win) = win.upgrade() {
+                let _ = WidgetExt::activate_action(&win, "win.space-analyzer", None);
+            }
+        });
+        disk_space.add_controller(click);
+    }
     let summary = selection_summary::new_label();
     let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     footer.add_css_class("jwm-footer");
@@ -1999,6 +2050,33 @@ fn open_window_for_tabs(
     directory_status.append(&summary);
     if drop_copy_ui::available() {
         directory_status.append(&drop_strip);
+    }
+    {
+        let quick_views = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        quick_views.set_widget_name("jwm-files-footer-view-switcher");
+        quick_views.add_css_class("linked");
+        let list_btn = gtk::ToggleButton::new();
+        list_btn.set_icon_name("view-list-symbolic");
+        list_btn.set_action_name(Some("win.show-list"));
+        list_btn.set_tooltip_text(Some("列表视图（Ctrl+1）"));
+        browser_chrome::accessible_text(&list_btn, "列表视图", Some("Ctrl+1"));
+        let grid_btn = gtk::ToggleButton::new();
+        grid_btn.set_icon_name("view-grid-symbolic");
+        grid_btn.set_action_name(Some("win.show-grid"));
+        grid_btn.set_tooltip_text(Some("图标视图（Ctrl+2）"));
+        browser_chrome::accessible_text(&grid_btn, "图标视图", Some("Ctrl+2"));
+        view_toggle
+            .bind_property("active", &grid_btn, "active")
+            .sync_create()
+            .build();
+        view_toggle
+            .bind_property("active", &list_btn, "active")
+            .invert_boolean()
+            .sync_create()
+            .build();
+        quick_views.append(&list_btn);
+        quick_views.append(&grid_btn);
+        directory_status.append(&quick_views);
     }
     footer.append(&directory_status);
     let operation_banner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -2051,6 +2129,7 @@ fn open_window_for_tabs(
     let listing_preview = Rc::new(listing_preview::ListingPreview::new(
         &list, &grid, &selection,
     ));
+    listing_preview.install_home_key(&window);
     let state = Rc::new(RefCell::new(Browser {
         worker,
         empty_folder,
@@ -2065,6 +2144,7 @@ fn open_window_for_tabs(
         order: initial_view.order,
         committed_order: initial_view.order,
         entries: Arc::default(),
+        unfiltered_entries: None,
         parent: None,
         selection_summary: summary.clone(),
         disk_space: disk_space.clone(),
@@ -2094,6 +2174,7 @@ fn open_window_for_tabs(
             selection: &selection,
         },
     ));
+    app.set_accels_for_action("win.toggle-knowledge", &["<Alt>k"]);
     selection_summary::install(&summary, &state, &selection, &model, &status);
     let open_report_destination: batch_copy_result::OpenDestination = {
         let (state, address, status) = (
@@ -2199,6 +2280,46 @@ fn open_window_for_tabs(
         grid.upcast_ref(),
     );
     selection_actions::install(&window, &state, &selection, &model, &views, &finder);
+    select_pattern_ui::install(app, &window, &state, &selection, &copy_status);
+    let inspector = inspector_ui::Inspector::install(app, &window, &state, &selection);
+    workspace_row.append(&inspector.container);
+    file_tags::install_actions(&window, &state, &selection, &copy_status, {
+        let inspector = Rc::downgrade(&inspector);
+        move || {
+            if let Some(inspector) = inspector.upgrade() {
+                inspector.refresh();
+            }
+        }
+    });
+    space_analyzer_ui::install(app, &window, &state, {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    });
+    duplicate_finder_ui::install(app, &window, &state, {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    });
+    let task_center = task_center_ui::TaskCenter::install(&task_center_button, &state);
+    command_palette::install(app, &window, &state, locations.clone(), {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    });
+    {
+        let nav_action = gio::SimpleAction::new(
+            "navigate-local-path",
+            Some(glib::VariantTy::new("ay").expect("path bytes")),
+        );
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        nav_action.connect_activate(move |_, param| {
+            let Some(bytes) = param.and_then(|v| v.get::<Vec<u8>>()) else {
+                return;
+            };
+            use std::os::unix::ffi::OsStringExt;
+            let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+            start_scan(&state, path, &address, &status);
+        });
+        window.add_action(&nav_action);
+    }
     let comparison = comparison::install(
         &window,
         &comparison_split,
@@ -2413,8 +2534,13 @@ fn open_window_for_tabs(
             move |location| remote.open(location)
         },
     );
-    // Keep devices, bookmarks, and the folder tree in sidebar order.
+    // Keep devices, bookmarks, tags, and the folder tree in sidebar order.
     sidebar.insert_child_after(&bookmarks, Some(&mounts));
+    let sidebar_tags = file_tags::sidebar_section(&window, {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    });
+    sidebar.insert_child_after(&sidebar_tags, Some(&bookmarks));
     #[cfg(target_os = "linux")]
     {
         let tree_hidden = Rc::new(Cell::new(hidden.is_active()));
@@ -2561,6 +2687,9 @@ fn open_window_for_tabs(
         hidden.connect_toggled(move |toggle| {
             let target = {
                 let mut browser = state.borrow_mut();
+                if browser.in_knowledge() {
+                    return;
+                }
                 let active = toggle.is_active();
                 if browser.show_hidden == active {
                     return;
@@ -3311,6 +3440,31 @@ fn open_window_for_tabs(
             move |_, pinned| open_tab("pin-current-tab", pinned)
         });
         window.add_action(&pin_current);
+        for digit in 1u8..=9 {
+            let action_name = format!("jump-tab-{digit}");
+            let action = gio::SimpleAction::new(&action_name, None);
+            let (state_ref, win_ref) = (state.clone(), window.downgrade());
+            action.connect_activate(move |_, _| {
+                let target_id = {
+                    let browser = state_ref.borrow();
+                    let ids: Vec<_> = browser.tabs.iter().map(|(id, _)| id).collect();
+                    if digit == 9 && ids.len() > 9 {
+                        ids.last().copied()
+                    } else {
+                        ids.get(usize::from(digit - 1)).copied()
+                    }
+                };
+                if let (Some(id), Some(win)) = (target_id, win_ref.upgrade()) {
+                    let _ = WidgetExt::activate_action(
+                        &win,
+                        "win.activate-tab",
+                        Some(&id.action_parameter().to_variant()),
+                    );
+                }
+            });
+            window.add_action(&action);
+            app.set_accels_for_action(&format!("win.{action_name}"), &[&format!("<Alt>{digit}")]);
+        }
         let detach = move |id: TabId| {
             open_tab(
                 "detach-tab-by-id",
@@ -3910,6 +4064,10 @@ fn open_window_for_tabs(
             browser.wake.signal();
             let path = browser.path().clone();
             let entries = browser.entries.clone();
+            let home_scope = browser.active_scan.map(|id| (id, browser.tabs.active_id()));
+            let pending_home = listing_preview.take_home(&window).filter(|home| {
+                home_scope.is_some_and(|scope| home.matches(scope, entries.first()))
+            });
             tabs.sync(&browser.tabs);
             browser_toolbar::sync_navigation(&window, &browser.tabs.active().navigation);
             drop(browser);
@@ -3938,6 +4096,7 @@ fn open_window_for_tabs(
             model.replace(entries);
             listing_preview.restore();
             finder.snapshot_changed();
+            inspector.refresh();
             if retain_primary
                 && let Some(views) = weak_primary.upgrade()
                 && !primary_has_focus(&window, &views)
@@ -3960,6 +4119,18 @@ fn open_window_for_tabs(
                 }
             {
                 selection.set_selection(&rows, &rows);
+            }
+            if reveal_selection.is_none()
+                && pending_home.is_some()
+                && selection.selection().is_empty()
+                && listing_preview.list_is_focused(&window)
+                && {
+                    let state = state.borrow();
+                    state.pending.is_none()
+                        && state.active_scan.map(|id| (id, state.tabs.active_id())) == home_scope
+                }
+            {
+                selection.select_item(0, true);
             }
             if let Some((offsets, id)) = restore_scroll
                 && let Some(views) = weak_primary.upgrade()
@@ -4081,8 +4252,9 @@ fn open_window_for_tabs(
             // A prefix has no operation context. History, parent FD, selection,
             // reveal completion and the item count change only on a full reply.
             browser.wake.signal();
+            let scope = (prefix.id, browser.tabs.active_id());
             drop(browser);
-            listing_preview.show(prefix.entries);
+            listing_preview.show(prefix.entries, Some(scope));
             return glib::ControlFlow::Continue;
         }
         let mut worker_lost = false;
@@ -4355,6 +4527,15 @@ fn open_window_for_tabs(
                 .as_ref()
                 .and_then(|work| work.copy.as_ref().map(|copy| (copy, work.operation))),
         );
+        let active_task = browser.mutation.as_ref().map(|work| {
+            let detail = work
+                .copy
+                .as_ref()
+                .map(|copy| copy.detail.as_str())
+                .unwrap_or("正在执行文件操作…");
+            (work.operation, detail)
+        });
+        task_center.sync_activity(active_task, browser.transfer_queue.queued_count());
         if browser.pending.is_none()
             && browser.mutation.is_none()
             && !browser.dialog_open
@@ -4447,6 +4628,13 @@ fn launch_directory(
     use browser_launch::LaunchLocation;
     let mut args = args.into_iter();
     let argument = args.next();
+    if argument.as_deref() == Some(std::ffi::OsStr::new("--knowledge")) {
+        let path = args.next();
+        if args.next().is_some() {
+            return Err("--knowledge accepts at most one local directory");
+        }
+        return Ok(LaunchLocation::Knowledge(path.map(|path| cwd.join(path))));
+    }
     if argument.as_deref() == Some(std::ffi::OsStr::new("--reveal")) {
         let path = cwd.join(args.next().ok_or("--reveal requires a local item path")?);
         if args.next().is_some() || path.file_name().is_none() {
@@ -4615,13 +4803,19 @@ fn main() -> glib::ExitCode {
         Ok(initial) => initial,
         Err(error) => {
             eprintln!(
-                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI | jwm-files --export-knowledge DEST [--include-originals] | jwm-files --export-notebook SOURCE DEST: {error}"
+                "Usage: jwm-files [--file-manager-service] [--] [directory] | jwm-files --knowledge [directory] | jwm-files --reveal PATH | jwm-files --open-anchor URI | jwm-files --export-knowledge DEST [--include-originals] | jwm-files --export-notebook SOURCE DEST: {error}"
             );
             return glib::ExitCode::FAILURE;
         }
     };
-    if export_file_manager && matches!(initial, browser_launch::LaunchLocation::OpenAnchor(_)) {
-        eprintln!("Use --open-anchor without --file-manager-service");
+    if export_file_manager
+        && matches!(
+            initial,
+            browser_launch::LaunchLocation::Knowledge(_)
+                | browser_launch::LaunchLocation::OpenAnchor(_)
+        )
+    {
+        eprintln!("Use --knowledge and --open-anchor without --file-manager-service");
         return glib::ExitCode::FAILURE;
     }
     // Keep the launch directory for relative arguments without letting the
@@ -6368,18 +6562,49 @@ mod wayland_acceptance {
             },
             "a different tab committed the same directory",
         );
-        let saved = selection.selected();
-        focus_preview(&popup, &heading().unwrap());
-        key("ctrl+Page_Down");
-        pump_for(300);
-        at(a, "first neighbor\n");
-        assert_eq!(selection.selected(), saved);
-        println!(
-            "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry and a different tab"
-        );
-        key("Escape");
         until(
             || !popup.is_mapped(),
+            "switching tabs closes the previous tab's preview",
+        );
+        println!(
+            "GTK4 {backend_label} preview siblings: real Ctrl+Page keys skipped a symlink, stayed at the boundary, and rejected a replaced entry; switching tabs closed the old preview"
+        );
+        show_preview(c);
+        let current_preview = || {
+            app.windows().into_iter().find(|window| {
+                window.is_mapped() && window.title().as_deref() == Some("JWM Files · Preview")
+            })
+        };
+        until(
+            || current_preview().is_some(),
+            "new tab can open its own preview",
+        );
+        let current = current_preview().unwrap();
+        assert_ne!(current, popup);
+        until(
+            || {
+                descendants(current.upcast_ref()).into_iter().any(|widget| {
+                    widget
+                        .downcast_ref::<gtk::TextView>()
+                        .filter(|text| text.is_mapped())
+                        .is_some_and(|text| {
+                            let buffer = text.buffer();
+                            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
+                                == "new third neighbor\n"
+                        })
+                })
+            },
+            "new tab displays the correct current file content",
+        );
+        let current_heading = descendants(current.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .find(|label| label.label().ends_with(c))
+            .unwrap();
+        focus_preview(&current, &current_heading);
+        key("Escape");
+        until(
+            || !current.is_mapped(),
             "Escape closes the preview after navigation",
         );
         println!(
@@ -6405,6 +6630,26 @@ mod wayland_acceptance {
             },
             "the two previewable files surround 160 skipped links",
         );
+
+        let wheel_clicked = "zzzz-scroll-032.txt";
+        let wheel_decoy = "zzzz-scroll-033.txt";
+        let wheel_exact = "Native wheel target: 资料 % β\n";
+        let wheel_other = "Adjacent row, never preview this body\n";
+        if wayland {
+            for index in 0..64 {
+                let name = format!("zzzz-scroll-{index:03}.txt");
+                let body = if name == wheel_clicked {
+                    wheel_exact
+                } else {
+                    wheel_other
+                };
+                fs::write(source.join(&name), body).unwrap();
+            }
+            until(
+                || rank("zzzz-scroll-063.txt").is_some(),
+                "wheel target and decoy committed before scroll setup",
+            );
+        }
 
         let source_views = descendants(from.upcast_ref());
         let primary = |widget: &gtk::Widget| {
@@ -6525,6 +6770,108 @@ mod wayland_acceptance {
                 || visible_item(far, true),
                 "the exact selected file is now visible in the parent viewport",
             );
+            if wayland && !icons {
+                assert!(
+                    !visible_item(wheel_clicked, false),
+                    "wheel target starts offscreen"
+                );
+                let selected = selection.selected();
+                assert_eq!(
+                    from_model.native_name_at(selected).as_deref(),
+                    Some(OsStr::new(far))
+                );
+                let list = view.downcast_ref::<gtk::ListView>().unwrap();
+                let adjustment = list.vadjustment().unwrap();
+                let far_label = descendants(view)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                    .find(|label| label.label() == far && hit_center(&from, label).is_some())
+                    .expect("hittable starting row");
+                let (x, y) = widget_center(&from, &far_label);
+                move_in("source", x, y);
+                until(|| from.is_active(), "wheel input targets the Files browser");
+                let mut detents = 0;
+                while !visible_item(wheel_clicked, false) && detents < 32 {
+                    let before = adjustment.value();
+                    xd(&["click", "--delay", "0", "5"]);
+                    until(
+                        || adjustment.value() > before,
+                        "physical host wheel moved the native GTK list",
+                    );
+                    detents += 1;
+                }
+                assert!(detents > 0 && visible_item(wheel_clicked, false));
+                assert_eq!(
+                    selection.selected(),
+                    selected,
+                    "wheel alone changed selection"
+                );
+                assert!(owned().is_none(), "wheel alone opened a preview");
+
+                let label = descendants(view)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                    .find(|label| {
+                        label.label() == wheel_clicked && hit_center(&from, label).is_some()
+                    })
+                    .expect("hittable exact file after scrolling");
+                let (x, y) = widget_center(&from, &label);
+                move_in("source", x, y);
+                xd(&["click", "1"]);
+                until(
+                    || {
+                        from_model.native_name_at(selection.selected()).as_deref()
+                            == Some(OsStr::new(wheel_clicked))
+                    },
+                    "physical click selected the live row rather than a recycled row",
+                );
+                key("space");
+                until(
+                    || {
+                        owned().is_some_and(|pane| {
+                            let widgets = descendants(pane.upcast_ref());
+                            widgets.iter().any(|widget| {
+                                widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
+                                    label.label().ends_with(wheel_clicked) && label.is_mapped()
+                                })
+                            }) && widgets.iter().any(|widget| {
+                                widget.downcast_ref::<gtk::TextView>().is_some_and(|view| {
+                                    let body = view.buffer();
+                                    view.is_mapped()
+                                        && body
+                                            .text(&body.start_iter(), &body.end_iter(), false)
+                                            .as_str()
+                                            == wheel_exact
+                                })
+                            })
+                        })
+                    },
+                    "native Space showed the clicked file's exact body",
+                );
+                let wheel_preview = owned().unwrap();
+                let heading = descendants(wheel_preview.upcast_ref())
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                    .find(|label| label.is_mapped() && label.label().ends_with(wheel_clicked))
+                    .expect("mapped heading for the exact file");
+                focus_preview(&wheel_preview, &heading);
+                key("Escape");
+                until(
+                    || !wheel_preview.is_mapped(),
+                    "Escape closes the wheel preview",
+                );
+                assert_eq!(
+                    fs::read(source.join(wheel_clicked)).unwrap(),
+                    wheel_exact.as_bytes()
+                );
+                assert_eq!(
+                    fs::read(source.join(wheel_decoy)).unwrap(),
+                    wheel_other.as_bytes()
+                );
+                println!(
+                    "GTK4 Wayland wheel preview: wheel alone kept selection, pointer and Space opened exact live row"
+                );
+            }
         }
         println!(
             "GTK4 {backend_label} preview reveal: selected offscreen row and icon came into view without stealing popup focus"
@@ -7974,7 +8321,10 @@ mod wayland_acceptance {
             .into_iter()
             .find_map(|widget| {
                 let button = widget.downcast::<gtk::Button>().ok()?;
-                let label = button.child().and_downcast::<gtk::Label>()?;
+                let content = button.child()?;
+                let label = descendants(&content)
+                    .into_iter()
+                    .find_map(|child| child.downcast::<gtk::Label>().ok())?;
                 (button.is_mapped()
                     && button.action_name().as_deref() == Some("win.activate-tab")
                     && label.text().as_str() == "conflict")
@@ -8014,7 +8364,10 @@ mod wayland_acceptance {
                 .into_iter()
                 .find_map(|widget| {
                     let button = widget.downcast::<gtk::Button>().ok()?;
-                    let label = button.child().and_downcast::<gtk::Label>()?;
+                    let content = button.child()?;
+                    let label = descendants(&content)
+                        .into_iter()
+                        .find_map(|child| child.downcast::<gtk::Label>().ok())?;
                     (button.is_mapped()
                         && button.action_name().as_deref() == Some("win.activate-tab")
                         && label.text().as_str() == name)
@@ -8055,7 +8408,7 @@ mod wayland_acceptance {
             "same-name preview popup",
         );
         let popup = popup.unwrap();
-        let preview_at = |path: &Path, expected: &str| {
+        let preview_at = |popup: &gtk::Window, path: &Path, expected: &str| {
             let full = path.join("README.md");
             until(
                 || {
@@ -8078,18 +8431,26 @@ mod wayland_acceptance {
                 "current preview body and source path",
             );
         };
-        preview_at(&project_a, "project A preview");
+        preview_at(&popup, &project_a, "project A preview");
         action("win.next-tab");
         at(&companion_source, "companion.txt");
+        until(
+            || !popup.is_mapped() && popup_for().is_none(),
+            "switching tabs closes the old same-name preview",
+        );
         navigate(&project_b);
         at(&project_b, "README.md");
         grid_selection.set_selected(0);
         action("win.quick-preview");
-        assert_eq!(popup_for().as_ref(), Some(&popup));
-        preview_at(&project_b, "project B preview");
-        println!(
-            "GTK4 Wayland preview: an open preview followed the newly selected same-name file"
+        until(
+            || popup_for().is_some(),
+            "new tab opened a separate preview",
         );
+        let new_popup = popup_for().unwrap();
+        assert_ne!(new_popup, popup);
+        let popup = new_popup;
+        preview_at(&popup, &project_b, "project B preview");
+        println!("GTK4 Wayland preview: switching tabs retired the old same-name preview");
         let markdown_widgets = descendants(popup.upcast_ref());
         let buffer = markdown_widgets
             .iter()
@@ -8122,7 +8483,7 @@ mod wayland_acceptance {
             "# project B preview"
         );
         source_mode.set_active(false);
-        preview_at(&project_b, "project B preview");
+        preview_at(&popup, &project_b, "project B preview");
         println!("GTK4 Wayland Markdown: native heading style and exact source toggle verified");
 
         let images = root.join("png-fixture");
@@ -8156,7 +8517,7 @@ mod wayland_acceptance {
         at(&project_b, "README.md");
         grid_selection.set_selected(0);
         action("win.quick-preview");
-        preview_at(&project_b, "project B preview");
+        preview_at(&popup, &project_b, "project B preview");
         assert!(!picture.is_visible());
         assert!(picture.paintable().is_none());
         assert!(source_mode.is_visible());
@@ -10231,14 +10592,56 @@ mod wayland_acceptance {
         navigate(&shared_target);
         at(&shared_target, "unchanged.txt");
         action("win.paste-file");
+        let shared_copy = shared_target.join("目录副本/sub");
         until(
-            || copy_noticed("已设置 sticky 位的共享目录"),
-            "native folder copy explained shared target policy",
+            || {
+                shared_copy.join("empty").is_dir()
+                    && copy_noticed("已复制文件夹：1 个文件，3 个目录。")
+            },
+            "native folder copy published in the owner-controlled group-writable target",
         );
-        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 1);
+        assert_eq!(fs::read(shared_copy.join(raw_leaf)).unwrap(), b"tree file");
+        assert_eq!(fs::read(nested.join(raw_leaf)).unwrap(), b"tree file");
+        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 2);
         assert_eq!(
             fs::read(shared_target.join("unchanged.txt")).unwrap(),
             b"leave this"
+        );
+        at(&shared_target, "▸ 目录副本");
+        fs::write(shared_copy.join(raw_leaf), b"keep the group target").unwrap();
+        action("win.paste-file");
+        until(
+            || copy_noticed("目标已有同名项目，未覆盖。"),
+            "native folder copy did not overwrite a group-writable target",
+        );
+        assert_eq!(
+            fs::read(shared_copy.join(raw_leaf)).unwrap(),
+            b"keep the group target"
+        );
+        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 2);
+
+        let unsafe_target = root.join("recursive-world-writable");
+        fs::create_dir(&unsafe_target).unwrap();
+        fs::set_permissions(
+            &unsafe_target,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o777),
+        )
+        .unwrap();
+        fs::write(unsafe_target.join("unchanged.txt"), b"do not touch").unwrap();
+        navigate(&unsafe_target);
+        at(&unsafe_target, "unchanged.txt");
+        action("win.paste-file");
+        until(
+            || copy_noticed("请选择可安全暂存的目标："),
+            "native folder copy explained the non-sticky world-writable target refusal",
+        );
+        assert_eq!(fs::read_dir(&unsafe_target).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(unsafe_target.join("unchanged.txt")).unwrap(),
+            b"do not touch"
+        );
+        println!(
+            "GTK4 Wayland folder copy: group-writable publish and no-overwrite, non-sticky world-writable refusal"
         );
         navigate(&tree_target);
         at(&tree_target, "keep.txt");

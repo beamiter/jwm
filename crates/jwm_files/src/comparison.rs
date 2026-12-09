@@ -115,6 +115,16 @@ fn browse_widgets(
     sync_main.set_tooltip_text(Some("同步到主栏当前目录"));
     crate::browser_chrome::accessible_text(&sync_main, "同步到主栏当前目录", None);
     toolbar.append(&sync_main);
+    let swap_panes = gtk::Button::from_icon_name("object-flip-horizontal-symbolic");
+    swap_panes.set_widget_name("jwm-files-comparison-swap");
+    swap_panes.set_tooltip_text(Some("互换主栏与对照栏目录"));
+    crate::browser_chrome::accessible_text(&swap_panes, "互换主栏与对照栏目录", None);
+    toolbar.append(&swap_panes);
+    let open_tab = gtk::Button::from_icon_name("tab-new-symbolic");
+    open_tab.set_widget_name("jwm-files-comparison-open-tab");
+    open_tab.set_tooltip_text(Some("在新标签页打开对照目录"));
+    crate::browser_chrome::accessible_text(&open_tab, "在新标签页打开对照目录", None);
+    toolbar.append(&open_tab);
     let hidden_toggle = gtk::ToggleButton::with_label("隐藏项");
     hidden_toggle.set_widget_name("jwm-files-comparison-hidden");
     hidden_toggle.set_tooltip_text(Some("在对照栏中显示或隐藏隐藏项"));
@@ -130,14 +140,36 @@ fn browse_widgets(
     toolbar.append(&close);
     header.append(&toolbar);
 
-    let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let path_stack = gtk::Stack::builder()
+        .hexpand(true)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .build();
     let path = gtk::Label::new(None);
     path.add_css_class("jwm-comparison-path");
     path.set_xalign(0.0);
     path.set_hexpand(true);
     path.set_selectable(true);
     path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    path_row.append(&path);
+    path_stack.add_named(&path, Some("label"));
+    let path_entry = gtk::Entry::builder()
+        .hexpand(true)
+        .placeholder_text("输入本地目录路径后按 Enter 跳转")
+        .build();
+    path_entry.set_widget_name("jwm-files-comparison-path-entry");
+    path_entry.add_css_class("jwm-comparison-path-entry");
+    path_stack.add_named(&path_entry, Some("entry"));
+    path_stack.set_visible_child_name("label");
+    path_row.append(&path_stack);
+
+    let edit_path = gtk::Button::from_icon_name("document-edit-symbolic");
+    edit_path.set_widget_name("jwm-files-comparison-edit-path");
+    edit_path.add_css_class("flat");
+    edit_path.set_tooltip_text(Some("编辑对照栏路径"));
+    crate::browser_chrome::accessible_text(&edit_path, "编辑对照栏路径", None);
+    path_row.append(&edit_path);
+
     let status = gtk::Label::new(Some("对照目录"));
     status.add_css_class("dim-label");
     status.set_xalign(1.0);
@@ -188,6 +220,65 @@ fn browse_widgets(
     compare.set_tooltip_text(Some("只读比较两栏所选的普通文件，不修改文件"));
     compare.set_hexpand(true);
     actions.append(&compare);
+
+    let copy_to_main = gtk::Button::with_label("复制到主栏");
+    copy_to_main.set_widget_name("jwm-files-comparison-copy-to-main");
+    copy_to_main.set_tooltip_text(Some(
+        "将对照栏选中的普通文件复制到主栏当前目录；不覆盖同名文件",
+    ));
+    copy_to_main.set_sensitive(false);
+    copy_to_main.connect_clicked({
+        let (state, source, selection, buffer, copy_status) = (
+            state.clone(),
+            source.clone(),
+            selection.clone(),
+            buffer.clone(),
+            copy_status.clone(),
+        );
+        move |_| {
+            let selected_row = selection.selected();
+            if selected_row == gtk::INVALID_LIST_POSITION {
+                return;
+            }
+            let stashed = {
+                let st = state.borrow();
+                let Some(parent) = st.parent.clone().filter(|_| st.pending.is_none()) else {
+                    return;
+                };
+                let Some(entry) = st.entries.get(selected_row as usize) else {
+                    return;
+                };
+                if entry.kind != FileKind::Regular {
+                    notice(&copy_status, "请先在对照栏选中一个普通文件。");
+                    return;
+                }
+                let Some(identity) = entry.identity else {
+                    return;
+                };
+                crate::copy_ui::StashedCopy {
+                    parent,
+                    path: st.path.clone(),
+                    name: entry.name.clone(),
+                    identity,
+                }
+            };
+            let main_dest = {
+                let browser = source.borrow();
+                browser
+                    .parent
+                    .clone()
+                    .filter(|_| browser.pending.is_none())
+                    .map(|parent| (parent, browser.path().clone()))
+            };
+            let Some((main_parent, main_path)) = main_dest else {
+                notice(&copy_status, "请等待主栏目录加载完成。");
+                return;
+            };
+            buffer.replace(Some(crate::copy_ui::StoredCopy::Single(stashed)));
+            paste_into(&source, &buffer, &copy_status, main_parent, main_path);
+        }
+    });
+    actions.append(&copy_to_main);
     header.append(&actions);
 
     let result = gtk::Label::new(Some(content_check::HINT));
@@ -203,10 +294,23 @@ fn browse_widgets(
     check.attach(&result);
     let right_epoch = Rc::new(Cell::new(0u64));
     selection.connect_selected_notify({
-        let (epoch, check) = (right_epoch.clone(), check.clone());
-        move |_| {
+        let (epoch, check, state, copy_to_main) = (
+            right_epoch.clone(),
+            check.clone(),
+            state.clone(),
+            copy_to_main.clone(),
+        );
+        move |sel| {
             epoch.set(epoch.get().wrapping_add(1));
             check.invalidate();
+            let pos = sel.selected();
+            let can_copy = pos != gtk::INVALID_LIST_POSITION
+                && state
+                    .borrow()
+                    .entries
+                    .get(pos as usize)
+                    .is_some_and(|e| e.kind == FileKind::Regular && e.identity.is_some());
+            copy_to_main.set_sensitive(can_copy);
         }
     });
     compare.connect_clicked({
@@ -333,6 +437,84 @@ fn browse_widgets(
             navigate(Destination::Visit(main_path), &state, &status, &paste);
         }
     });
+    swap_panes.connect_clicked({
+        let (source, state, status, paste) =
+            (source.clone(), state.clone(), status.clone(), paste.clone());
+        move |button| {
+            let main_path = source.borrow().path().clone();
+            let comp_path = state.borrow().path.clone();
+            if main_path == comp_path {
+                return;
+            }
+            navigate(Destination::Visit(main_path), &state, &status, &paste);
+            let bytes = comp_path.as_os_str().as_encoded_bytes().to_vec();
+            let _ = WidgetExt::activate_action(
+                button,
+                "win.navigate-local-path",
+                Some(&bytes.to_variant()),
+            );
+        }
+    });
+    open_tab.connect_clicked({
+        let state = state.clone();
+        move |button| {
+            let comp_path = state.borrow().path.clone();
+            let bytes = comp_path.as_os_str().as_encoded_bytes().to_vec();
+            let _ = WidgetExt::activate_action(
+                button,
+                "win.open-path-in-tab",
+                Some(&bytes.to_variant()),
+            );
+        }
+    });
+    edit_path.connect_clicked({
+        let (state, path_stack, path_entry) =
+            (state.clone(), path_stack.clone(), path_entry.clone());
+        move |_| {
+            if path_stack.visible_child_name().as_deref() == Some("entry") {
+                path_stack.set_visible_child_name("label");
+            } else {
+                let current = jwm_file_core::display_native_name(state.borrow().path.as_os_str());
+                path_entry.set_text(&current);
+                path_stack.set_visible_child_name("entry");
+                path_entry.grab_focus();
+                path_entry.select_region(0, -1);
+            }
+        }
+    });
+    path_entry.connect_activate({
+        let (state, status, paste, path_stack) = (
+            state.clone(),
+            status.clone(),
+            paste.clone(),
+            path_stack.clone(),
+        );
+        move |entry| {
+            let raw = entry.text();
+            let trimmed = raw.trim();
+            path_stack.set_visible_child_name("label");
+            if !trimmed.is_empty() {
+                navigate(
+                    Destination::Visit(PathBuf::from(trimmed)),
+                    &state,
+                    &status,
+                    &paste,
+                );
+            }
+        }
+    });
+    let entry_keys = gtk::EventControllerKey::new();
+    entry_keys.connect_key_pressed({
+        let path_stack = path_stack.clone();
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                path_stack.set_visible_child_name("label");
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    path_entry.add_controller(entry_keys);
     hidden_toggle.connect_toggled({
         let (state, status, paste) = (state.clone(), status.clone(), paste.clone());
         move |toggle| {
@@ -508,6 +690,7 @@ pub(super) struct Controller {
     pane: Rc<RefCell<Option<OpenPane>>>,
     split: glib::WeakRef<gtk::Paned>,
     check: Rc<content_check::Check>,
+    action: gio::SimpleAction,
 }
 
 impl Controller {
@@ -540,6 +723,7 @@ impl Controller {
         if let Some(split) = self.split.upgrade() {
             split.set_end_child(None::<&gtk::Widget>);
         }
+        self.action.set_state(&false.to_variant());
         Some(released)
     }
 
@@ -586,7 +770,7 @@ pub(super) fn install(
     copy_buffer: &CopyBuffer,
     copy_status: &gtk::Label,
 ) -> Controller {
-    let action = gio::SimpleAction::new("comparison-pane", None);
+    let action = gio::SimpleAction::new_stateful("comparison-pane", None, &false.to_variant());
     let check = Rc::new(content_check::Check::default());
     left_selection.connect_selected_notify({
         let check = check.clone();
@@ -597,13 +781,14 @@ pub(super) fn install(
         pane: Rc::new(RefCell::new(None)),
         split: split.downgrade(),
         check: check.clone(),
+        action: action.clone(),
     };
     let (split, status) = (split.downgrade(), status.downgrade());
     let source = source.clone();
     let (copy_buffer, copy_status) = (copy_buffer.clone(), copy_status.clone());
     let pane_controller = controller.clone();
     let active_check = check.clone();
-    action.connect_activate(move |_, _| {
+    action.connect_activate(move |action, _| {
         if source.borrow().in_knowledge() {
             return;
         }
@@ -629,6 +814,7 @@ pub(super) fn install(
                 split.set_end_child(Some(&pane));
                 split.set_position(midpoint);
                 pane_controller.pane.replace(Some(open));
+                action.set_state(&true.to_variant());
             }
             Err(error) => {
                 if let Some(status) = status.upgrade() {

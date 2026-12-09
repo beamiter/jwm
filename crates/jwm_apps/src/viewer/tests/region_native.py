@@ -19,6 +19,7 @@ p = argparse.ArgumentParser()
 p.add_argument("--binary", type=Path, required=True)
 p.add_argument("--evidence", type=Path, required=True)
 p.add_argument("--under-bus", action="store_true")
+p.add_argument("--two-windows", action="store_true", help="verify independent Views in one Viewer process")
 a = p.parse_args()
 if not a.under_bus:
     with tempfile.TemporaryDirectory(
@@ -60,8 +61,36 @@ if not a.under_bus:
 a.evidence.mkdir(parents=True, exist_ok=True)
 
 
-def color(x, y):
-    return (x % 251, y % 251, (x // 251 + y // 251) % 251)
+def color(x, y, phase=0):
+    return (x % 251, y % 251, (x // 251 + y // 251 + phase) % 251)
+
+
+def write_fixture(path, fmt, w, h, phase=0):
+    with path.open("wb") as stream:
+        if fmt == "ppm":
+            stream.write(f"P6\n{w} {h}\n255\n".encode())
+        else:
+            import struct
+
+            stream.write(
+                b"BM"
+                + struct.pack("<IHHI", 54 + w * h * 3, 0, 0, 54)
+                + struct.pack(
+                    "<IiiHHIIiiII", 40, w, h, 1, 24, 0, w * h * 3, 0, 0, 0, 0
+                )
+            )
+        red = bytes(x % 251 for x in range(w))
+        blue = {
+            block: bytes((x // 251 + block + phase) % 251 for x in range(w))
+            for block in range((h - 1) // 251 + 1)
+        }
+        for row in range(h):
+            y = row if fmt == "ppm" else h - 1 - row
+            rgb = bytearray(w * 3)
+            rgb[0::3] = red if fmt == "ppm" else blue[y // 251]
+            rgb[1::3] = bytes([y % 251]) * w
+            rgb[2::3] = blue[y // 251] if fmt == "ppm" else red
+            stream.write(rgb)
 
 
 with tempfile.TemporaryDirectory(
@@ -79,7 +108,7 @@ with tempfile.TemporaryDirectory(
             "-noreset",
             "-screen",
             "0",
-            "1280x900x24",
+            "2400x900x24" if a.two_windows else "1280x900x24",
             "-nolisten",
             "tcp",
         ],
@@ -139,7 +168,7 @@ with tempfile.TemporaryDirectory(
         cmd("xdotool", "key", "--clearmodifiers", *keys)
         time.sleep(0.1)
 
-    def exact(wid, cx, cy, rotation=0, mirror=False):
+    def exact(wid, cx, cy, rotation=0, mirror=False, phase=0):
         frame = shot(wid)
         x0, y0 = frame.width // 2, 108 + (frame.height - 108 - 32) // 2
         for dy in range(-24, 24):
@@ -150,7 +179,7 @@ with tempfile.TemporaryDirectory(
                     sx, sy = cx + dy, cy + dx
                 else:
                     sx, sy = cx + dy, cy - dx - 1
-                if frame.getpixel((x0 + dx, y0 + dy)) != color(sx, sy):
+                if frame.getpixel((x0 + dx, y0 + dy)) != color(sx, sy, phase):
                     return False
         return True
 
@@ -164,36 +193,101 @@ with tempfile.TemporaryDirectory(
         "fixture_storage": "owned tmpfs generated immediately before use; warm source; no cold claim",
         "cases": [],
     }
+    def dual_windows(children, w, h):
+        paths = [root / "reference.ppm", root / "candidate.bmp"]
+        phase = 17
+        write_fixture(paths[0], "ppm", w, h)
+        write_fixture(paths[1], "bmp", w, h, phase)
+        primary = subprocess.Popen(
+            [a.binary, "--", paths[0]], env=env, stdout=log, stderr=log
+        )
+        children.append(primary)
+
+        def visible():
+            try:
+                return set(cmd("xdotool", "search", "--onlyvisible", "--pid", primary.pid).splitlines())
+            except subprocess.CalledProcessError as error:
+                if error.returncode == 1:
+                    return set()
+                raise
+
+        def only_new(previous):
+            current = visible()
+            new = current - previous
+            return next(iter(new)) if previous <= current and len(new) == 1 else None
+
+        def focus(window):
+            cmd("xdotool", "windowfocus", "--sync", window)
+            assert cmd("xdotool", "getwindowfocus") == window
+
+        def overview(window):
+            r, g, b = shot(window).getpixel((480, 378))
+            return r > 100 and g > 100 and b < 120
+
+        reference = wait(lambda: only_new(set()), "one reference window")
+        cmd("xdotool", "windowmove", "--sync", reference, 30, 30)
+        wait(lambda: overview(reference), "reference overview")
+        focus(reference)
+        keys("1")
+        wait(lambda: exact(reference, 8000, 6000), "reference exact 1:1 patch")
+
+        forwarded = subprocess.Popen(
+            [a.binary, "--", paths[1]], env=env, stdout=log, stderr=log
+        )
+        children.append(forwarded)
+        assert forwarded.wait(timeout=15) == 0, "secondary did not forward cleanly"
+        candidate = wait(lambda: only_new({reference}), "two windows on primary PID")
+        assert primary.poll() is None and visible() == {reference, candidate}
+        cmd("xdotool", "windowmove", "--sync", candidate, 1220, 30)
+        def rectangle(window):
+            values = dict(line.split("=", 1) for line in
+                          cmd("xdotool", "getwindowgeometry", "--shell", window).splitlines()
+                          if "=" in line)
+            return tuple(int(values[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+        left, right = rectangle(reference), rectangle(candidate)
+        assert left[0] + left[2] <= right[0] and right[0] + right[2] <= 2400, (left, right)
+        wait(lambda: overview(candidate), "candidate overview")
+        focus(candidate)
+        keys("1")
+        wait(lambda: exact(candidate, 8000, 6000, phase=phase), "candidate exact distinct 1:1 patch")
+        assert exact(reference, 8000, 6000) and not exact(candidate, 8000, 6000)
+        shot(reference, "reference-before")
+        shot(candidate, "candidate-before")
+
+        cmd("xdotool", "mousemove", "--window", candidate, 800, 378, "mousedown", 1,
+            "mousemove", "--window", candidate, 200, 378, "mouseup", 1)
+        wait(lambda: exact(candidate, 8600, 6000, phase=phase), "panned candidate exact patch")
+        assert exact(reference, 8000, 6000), "candidate pan changed the reference"
+        shot(candidate, "candidate-pan")
+
+        focus(candidate)
+        keys("ctrl+w")
+        wait(lambda: visible() == {reference} and primary.poll() is None, "candidate-only close")
+        assert exact(reference, 8000, 6000), "candidate close changed the reference"
+        focus(reference)
+        keys("r")
+        wait(lambda: exact(reference, 8000, 6000, 1), "remaining reference still responds")
+        shot(reference, "reference-rotate")
+        keys("ctrl+w")
+        wait(lambda: primary.poll() == 0, "last window closed the primary")
+        report["two_windows"] = {
+            "primary_pid": primary.pid, "secondary_pid": forwarded.pid,
+            "native_xids": [reference, candidate],
+            "reference_geometry": left, "candidate_geometry": right,
+            "exact_pixels_per_patch": 48 * 48,
+            "candidate_only_pan_and_close": True,
+            "reference_still_responds": True,
+            "scope": "native X11, independent PPM/BMP windows; not linked zoom, TIFF or budget saturation",
+        }
+
     children = []
     try:
         w, h = 16000, 12000
-        for fmt in ["ppm", "bmp"]:
+        if a.two_windows:
+            dual_windows(children, w, h)
+        for fmt in ([] if a.two_windows else ["ppm", "bmp"]):
             path = root / ("owned-large." + fmt)
-            with path.open("wb") as stream:
-                if fmt == "ppm":
-                    stream.write(f"P6\n{w} {h}\n255\n".encode())
-                else:
-                    import struct
-
-                    stream.write(
-                        b"BM"
-                        + struct.pack("<IHHI", 54 + w * h * 3, 0, 0, 54)
-                        + struct.pack(
-                            "<IiiHHIIiiII", 40, w, h, 1, 24, 0, w * h * 3, 0, 0, 0, 0
-                        )
-                    )
-                red = bytes(x % 251 for x in range(w))
-                blue = {
-                    block: bytes((x // 251 + block) % 251 for x in range(w))
-                    for block in range((h - 1) // 251 + 1)
-                }
-                for row in range(h):
-                    y = row if fmt == "ppm" else h - 1 - row
-                    rgb = bytearray(w * 3)
-                    rgb[0::3] = red if fmt == "ppm" else blue[y // 251]
-                    rgb[1::3] = bytes([y % 251]) * w
-                    rgb[2::3] = blue[y // 251] if fmt == "ppm" else red
-                    stream.write(rgb)
+            write_fixture(path, fmt, w, h)
             digest = hashlib.sha256()
             with path.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):

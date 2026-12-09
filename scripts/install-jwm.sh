@@ -154,7 +154,9 @@ usage() {
   - 完整安装默认同时构建 Eva，沿用 --mode、--jobs 和 CARGO_TARGET_DIR，安装到登录用户的 ~/.local/bin。
     保留已有 eva.toml；图形用户会话可用时启用并重启，否则仅安装文件并提示后续启用命令。
   - 音乐和视频播放运行时需要 mpv；缺少它不影响 JWM 的构建与安装。
-  - 同时安装 GTK4 文件管理器 jwm-files、jwm-files-default 和按需启动的索引服务 jwm-contentd。会话启动尊重已有目录偏好和持久关闭选择。
+  - 同时构建并安装 jwm-files、索引服务 jwm-contentd 和知识库使用的原生播放器 jwm-video，以及 jwm-files-default。
+    原生 Video 需要 GTK4 和 GStreamer 开发库。scripts/bootstrap_deps.sh 可安装 Debian/Ubuntu 依赖。
+    会话启动尊重已有目录偏好和持久关闭选择。
     jwm-files-default disable 可撤销并关闭自动关联；重启、登录或升级不会重新接管，主动 enable 才重新启用。
   - 同时安装原生 jwm-notes 备忘录和 jwm-image-viewer 图片查看器（Cairo/Pango 自绘，支持 X11/Wayland）。
   - 通过用户配置目录中的 jwm-mimeapps.list 设置 JWM 会话的默认音视频、文本、图片应用；Ubuntu/GNOME 的默认设置不变。
@@ -412,7 +414,7 @@ remove_jwm_cargo_bins() {
     local binary
 
     # JWM 不再安装到 cargo bin；清理历史版本遗留的 JWM 二进制。
-    for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-notes jwm-image-viewer jwm-files jwm-contentd; do
+    for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-notes jwm-image-viewer jwm-files jwm-contentd jwm-video; do
         if [[ -e "$bin_dir/$binary" ]]; then
             info "清理旧的 cargo bin/$binary ..."
             rm -f -- "$bin_dir/$binary"
@@ -642,17 +644,26 @@ build_and_install_apps() {
     fi
 }
 
-# Files keeps its GTK4 dependency lock separate from the compositor workspace.
+# Files and the native player that restores its media citations have separate locks.
 build_and_install_files() {
     info "构建 JWM Files（$BUILD_MODE 模式）..."
     if ! pkg-config --exists gtk4 libjpeg; then
         err "JWM Files 需要 GTK4 和 JPEG 开发库（libgtk-4-dev libjpeg-dev）"
         return 1
     fi
+    if ! pkg-config --exists 'gstreamer-1.0 >= 1.20' gstreamer-app-1.0 gstreamer-video-1.0 \
+        gstreamer-gl-egl-1.0 gstreamer-gl-x11-1.0 gstreamer-gl-wayland-1.0 gtk4-x11 gtk4-wayland; then
+        err "JWM Video 需要 GTK4 和 GStreamer 1.20 或更新版本的开发库（libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev）"
+        return 1
+    fi
     cargo build --locked --manifest-path "$PROJECT_ROOT/crates/jwm_files/Cargo.toml" \
         --target-dir "$JWM_TARGET_DIR/files" "${CARGO_BUILD_MODE_ARGS[@]}" "${CARGO_JOBS_ARGS[@]}" --bins
+    info "构建知识库视频播放器 jwm-video（$BUILD_MODE 模式）..."
+    cargo build --locked --manifest-path "$PROJECT_ROOT/crates/jwm_video/Cargo.toml" \
+        --target-dir "$JWM_TARGET_DIR/content-media" "${CARGO_BUILD_MODE_ARGS[@]}" "${CARGO_JOBS_ARGS[@]}" --bin jwm-video
     local profile=release
     [[ "$BUILD_MODE" == release ]] || profile=debug
+    install_system_binary "$JWM_TARGET_DIR/content-media/$profile/jwm-video" /usr/local/bin
     install_system_binary "$JWM_TARGET_DIR/files/$profile/jwm-files" /usr/local/bin
     install_system_binary "$JWM_TARGET_DIR/files/$profile/jwm-contentd" /usr/local/bin
     install_system_binary "$PROJECT_ROOT/crates/jwm_files/scripts/jwm-files-default" /usr/local/bin
@@ -662,7 +673,7 @@ build_and_install_files() {
         sudo update-desktop-database /usr/local/share/applications || \
             warn "Files 已安装，桌面应用缓存更新失败；可稍后运行 update-desktop-database"
     fi
-    ok "JWM Files 已安装。JWM 会话启动时会自动将它设为本地目录的默认处理器"
+    ok "JWM Files、索引服务和原生 Video 已安装。已打开的 Files 窗口请关闭后重新打开"
 }
 
 # Build with the main installer's profile/cache, then delegate user files and
@@ -943,6 +954,8 @@ build_and_install_bridge() {
     fi
     if ! command -v mpv >/dev/null 2>&1; then
         warn "音乐/视频播放需要 mpv；Debian/Ubuntu: sudo apt-get install mpv（JWM 已正常安装）"
+    elif ! mpv --no-config --drag-and-drop=no --version >/dev/null 2>&1; then
+        warn "当前 PATH 中的 mpv 不支持 --drag-and-drop=no。知识库的图形播放需要支持该选项的 mpv"
     fi
 
     # D-Bus 按需激活：应用第一次调用 Notify 时总线才启动 bridge，
@@ -1000,6 +1013,7 @@ build_and_install_jwm() {
     install_system_binary "$target_dir/jwm-tool" /usr/local/bin
     install_system_binary "$target_dir/jwm-support" /usr/local/bin
     install_system_binary "$target_dir/jwm-remote" /usr/local/bin
+    sudo install -Dm644 "$PROJECT_ROOT/packaging/jwm-remote.desktop" /usr/local/share/applications/jwm-remote.desktop
     install_system_binary "$PROJECT_ROOT/scripts/jwm-toggle-sidebar-mode" /usr/local/bin
     install_system_binary "$PROJECT_ROOT/scripts/jwm-display-preview" /usr/local/bin
     sudo install -Dm644 "$PROJECT_ROOT/packaging/69-jwm-touchpad-gestures.rules" \

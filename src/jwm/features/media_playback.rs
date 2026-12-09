@@ -19,7 +19,7 @@ fn executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-fn find_program(
+pub(super) fn find_program(
     name: &str,
     sibling: bool,
     environment: &crate::child_environment::ChildEnvironment,

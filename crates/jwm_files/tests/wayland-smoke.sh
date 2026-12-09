@@ -138,7 +138,7 @@ grep -F 'GTK4 Wayland copy: delivered conflict status before a successful paste'
 grep -F 'GTK4 Wayland copy: keep-both preserved the original and dangling link' "$client_log"
 grep -F 'GTK4 Wayland tabs: separate history, cancelled scans and tab buttons verified' "$client_log"
 grep -F 'GTK4 Wayland tabs: matching folder names disambiguated and accessible selection changed' "$client_log"
-grep -F 'GTK4 Wayland preview: an open preview followed the newly selected same-name file' "$client_log"
+grep -Fx 'GTK4 Wayland preview: switching tabs retired the old same-name preview' "$client_log"
 grep -F 'GTK4 Wayland undo: directory-bound rename conflicts were non-destructive' "$client_log"
 grep -F 'GTK4 Wayland Markdown: native heading style and exact source toggle verified' "$client_log"
 grep -F 'GTK4 Wayland PNG: native texture appeared and cleared when returning to Markdown' "$client_log"
@@ -196,6 +196,12 @@ grep -Fx 'GTK4 wayland search preview: Space and Escape verified via native keyb
 grep -E '^files-search-preview-warm-(v1|summary-v1) backend=wayland ' "$client_log"
 grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 1, 1\)' "$client_log"
 grep -Eq 'wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, 57, 1\)' "$client_log"
+kill -0 "$weston_pid"
+
+# A previously visible panel must not hide a search scoped to the new directory.
+scope_search_test=index_native_name_acceptance::native_search_replaces_visible_panel_after_its_directory_changes
+timeout 45s cargo test --locked "$scope_search_test" -- --exact --ignored --nocapture >"$client_log" 2>&1
+grep -Fx 'SCOPE_GATE: stale visible panel was replaced and exact new scope opened' "$client_log"
 kill -0 "$weston_pid"
 
 # F5 must arrive as a native Wayland key, not as an X11 GTK fallback.

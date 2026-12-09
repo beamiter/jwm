@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Remote Control
+GenericName=JWM Remote Desktop
+Comment=Choose a computer and configure remote desktop image quality
+Exec=jwm-remote --notify pick
+TryExec=jwm-remote
+Terminal=false
+Icon=preferences-desktop-remote-desktop
+Categories=Network;RemoteAccess;
+Keywords=JWM;remote;desktop;SSH;LAN;远控;远程桌面;
+StartupNotify=false

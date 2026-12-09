@@ -20,13 +20,24 @@ PAGE = b"""<!doctype html><meta charset=utf-8><title>Private Chromium file porta
 <style>input {display:block;margin:8px 30px 30px} label {display:inline-block;padding:12px;background:#dedede}</style>
 <label for=choose>Open fixture</label><input type=file id=choose>
 <label for=cancel>Cancel fixture</label><input type=file id=cancel>
+<label for=multi>Open both fixtures</label><input type=file id=multi multiple>
+<label for=multi_cancel>Cancel both fixtures</label><input type=file id=multi_cancel multiple>
 <script>
 window.events=[];
 for (const field of document.querySelectorAll('input')) {
   field.addEventListener('change', async () => {
     const file=field.files[0];
+    const selected = field.multiple ? [...field.files] : null;
     const event={id:field.id,type:'change',count:field.files.length};
-    if (file) {
+    if (selected) {
+      event.files=await Promise.all(selected.map(async file => {
+        const bytes=await file.arrayBuffer();
+        const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+        return {name:file.name,size:bytes.byteLength,sha256:
+          Array.from(digest,x=>x.toString(16).padStart(2,'0')).join('')};
+      }));
+      event.files.sort((a,b)=>a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    } else if (file) {
       const bytes=await file.arrayBuffer();
       const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
       Object.assign(event,{name:file.name,size:bytes.byteLength,sha256:
@@ -70,7 +81,7 @@ def visible(pid):
     return set(found.stdout.splitlines())
 
 
-def select_when_ready(pid, window):
+def select_when_ready(pid, window, label="Select"):
     title = xdo("getwindowname", window, capture_output=True, text=True).stdout.strip()
     assert title
 
@@ -85,7 +96,7 @@ def select_when_ready(pid, window):
             if node is None:
                 continue
             in_dialog = in_dialog or node.name == title
-            if in_dialog and node.name == "Select" and node.getRole() == pyatspi.ROLE_PUSH_BUTTON:
+            if in_dialog and node.name == label and node.getRole() == pyatspi.ROLE_PUSH_BUTTON:
                 states = node.getState()
                 if all(states.contains(state) for state in
                        (pyatspi.STATE_SHOWING, pyatspi.STATE_ENABLED, pyatspi.STATE_SENSITIVE)):
@@ -108,6 +119,54 @@ def select_when_ready(pid, window):
     xdo("mousemove", str(x), str(y), "click", "1")
 
 
+def click_exact_files(title, window, gtk_pid, files, bounds):
+    def hit(name):
+        def find():
+            root = pyatspi.Registry.getDesktop(0)
+            frontier = [(node, False) for node in root if node.get_process_id() == gtk_pid]
+            matches = []
+            for _ in range(2500):
+                if not frontier:
+                    break
+                node, in_dialog = frontier.pop()
+                if node is None:
+                    continue
+                in_dialog = in_dialog or node.name == title
+                if in_dialog and node.name == name and node.getRole() in (
+                        pyatspi.ROLE_TABLE_CELL, pyatspi.ROLE_LIST_ITEM):
+                    state = node.getState()
+                    if state.contains(pyatspi.STATE_SHOWING):
+                        x, y, w, h = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                        if w > 0 and h > 0:
+                            matches.append((node, (x + w // 2, y + h // 2)))
+                frontier.extend((child, in_dialog) for child in node)
+            assert not frontier, "multi-select accessibility tree exceeds fixture bound"
+            assert len(matches) <= 1, f"duplicate visible exact file cells: {name}"
+            return matches[0] if matches else None
+        return wait_for(find, "visible exact file cell " + name)
+
+    x, y, width, height = bounds
+    for index, path in enumerate(files):
+        _, (cx, cy) = hit(path.name)
+        assert x <= cx < x + width and y <= cy < y + height
+        assert xdo("getwindowfocus", capture_output=True, text=True).stdout.strip() == window
+        if index:
+            xdo("keydown", "Control_L")
+        try:
+            xdo("mousemove", str(cx), str(cy), "click", "1")
+        finally:
+            if index:
+                xdo("keyup", "Control_L")
+    def selected(path):
+        node, _ = hit(path.name)
+        return True if any(item is not None and item.getState().contains(pyatspi.STATE_SELECTED)
+                           for item in (node, node.parent)) else None
+    for path in files:
+        wait_for(lambda: selected(path), "exact selected file " + path.name)
+    print("XTEST exact multi-selection " + json.dumps([p.name for p in files], ensure_ascii=False), flush=True)
+
+
+
 def main():
     root, out, pid, chrome = sys.argv[1:]
     root, out, pid = Path(root).resolve(), Path(out).resolve(), int(pid)
@@ -124,6 +183,9 @@ def main():
     desired = fixture / "交接 % 浏览器.txt"
     payload = b"selected native browser fixture\n"
     desired.write_bytes(payload)
+    second = fixture / "另一个 β % 文档.txt"
+    second_payload = "distinct browser file contents β\n".encode()
+    second.write_bytes(second_payload)
     (fixture / "交接 % 浏览器副本.txt").write_bytes(b"do not read the sibling\n")
     profile = root / "chrome-profile"
     profile.mkdir(mode=0o700)
@@ -172,7 +234,7 @@ def main():
                 return browser.call("Runtime.evaluate", expression=expression,
                                     returnByValue=True).get("result", {}).get("value")
 
-            for field in ("choose", "cancel"):
+            for field in ("choose", "cancel", "multi", "multi_cancel"):
                 before = visible(gtk_pid)
                 offset = trace.stat().st_size
                 browser.click(f'document.querySelector("label[for={field}]")', "native file input")
@@ -184,6 +246,11 @@ def main():
                 match = wait_for(sender, "Chrome did not send public FileChooser.OpenFile")
                 caller = owner_pid(bus, match.group(1))
                 assert os.getpgid(caller) == process.pid, (caller, process.pid)
+                if field.startswith("multi"):
+                    def multi_requested():
+                        log = trace.read_bytes()[offset:].decode(errors="replace")
+                        return re.search(r'string "multiple"\s+variant\s+boolean true', log)
+                    wait_for(multi_requested, "native Chrome did not request portal multiple=true")
 
                 def dialog():
                     windows = visible(gtk_pid) - before
@@ -214,6 +281,33 @@ def main():
                     select_when_ready(gtk_pid, window)
                     expected = {"id": field, "type": "change", "count": 1, "name": desired.name,
                                 "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+                elif field.startswith("multi"):
+                    # Chrome's accepted single-file control left this actual
+                    # portal in the intended temporary folder. The two exact
+                    # filename rows prove readiness before entering selection
+                    # and avoid changing to the alternate typed-location UI.
+                    rect = dict(line.split("=",1) for line in xdo(
+                        "getwindowgeometry", "--shell",window,capture_output=True,text=True).stdout.splitlines()
+                                if "=" in line)
+                    dims=tuple(int(rect[key]) for key in ("X","Y","WIDTH","HEIGHT"))
+                    title=xdo("getwindowname",window,capture_output=True,text=True).stdout.strip()
+                    try:
+                        click_exact_files(title,window,gtk_pid,(desired,second),dims)
+                    except Exception:
+                        subprocess.run(("import","-window",window,str(out/f"browser-{field}-selection-failed.png")),
+                                       check=False,timeout=5)
+                        raise
+                    subprocess.run(("import","-window",window,str(out/f"browser-{field}-selected.png")),
+                                   check=True,timeout=5)
+                    if field == "multi":
+                        select_when_ready(gtk_pid,window,label="Open")
+                        contents = [(desired,payload),(second,second_payload)]
+                        expected = {"id":field,"type":"change","count":2,"files":
+                            sorted([{"name":p.name,"size":len(data),"sha256":hashlib.sha256(data).hexdigest()}
+                                    for p,data in contents],key=lambda row: row["name"])}
+                    else:
+                        xdo("key", "--clearmodifiers", "Escape")
+                        expected = {"id":field,"type":"cancel","count":0}
                 else:
                     xdo("key", "--clearmodifiers", "Escape")
                     expected = {"id": field, "type": "cancel", "count": 0}
@@ -235,7 +329,7 @@ def main():
                 with (out / "browser-upload.jsonl").open("a", encoding="utf-8") as saved:
                     saved.write(json.dumps(receipt, ensure_ascii=False) + "\n")
                 print(json.dumps(receipt, ensure_ascii=False), flush=True)
-            assert evaluate("events.length") == 2
+            assert evaluate("events.length") == 4
     finally:
         if browser is not None:
             browser.socket.close()

@@ -248,3 +248,153 @@ mod tests {
         assert!(excerpt_id(&uri.replace("jwm-knowledge:", "JWM-knowledge:")).is_none());
     }
 }
+
+/// Proposed in-memory edit for a completed capture, not permission to save.
+/// A caller must still verify the pinned destination and editor revision.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ExcerptDraftEdit {
+    AlreadyPresent,
+    Insert { at: usize, text: String },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ExcerptDraftError {
+    InvalidId,
+    InvalidCursor,
+    ActiveSelection,
+    WouldChangeReferences,
+}
+
+/// Plan an insertion without deleting selected text or treating an example
+/// in a code block as a saved citation. The returned byte offset is usable
+/// only against the exact draft snapshot that was inspected.
+pub fn plan_excerpt_draft_edit(
+    draft: &str,
+    cursor: usize,
+    anchor: usize,
+    id: &str,
+) -> Result<ExcerptDraftEdit, ExcerptDraftError> {
+    let reference = excerpt_reference(id).ok_or(ExcerptDraftError::InvalidId)?;
+    if !draft.is_char_boundary(cursor) {
+        return Err(ExcerptDraftError::InvalidCursor);
+    }
+    let matches = |link: &Link<'_>| link.kind == Kind::Excerpt && link.id == id;
+    let previous = links(draft);
+    if previous.iter().any(matches) {
+        return Ok(ExcerptDraftEdit::AlreadyPresent);
+    }
+    if cursor != anchor {
+        return Err(ExcerptDraftError::ActiveSelection);
+    }
+    if previous
+        .iter()
+        .any(|link| link.range.start < cursor && cursor < link.range.end)
+    {
+        return Err(ExcerptDraftError::WouldChangeReferences);
+    }
+    let mut proposed = String::with_capacity(draft.len().saturating_add(reference.len()));
+    proposed.push_str(&draft[..cursor]);
+    proposed.push_str(&reference);
+    proposed.push_str(&draft[cursor..]);
+    let expected = cursor..cursor + reference.len();
+    let updated = links(&proposed);
+    let mut inherited = updated.iter().filter(|link| link.range != expected);
+    let preserved = previous.len() + 1 == updated.len()
+        && previous.iter().all(|old| {
+            let by = if old.range.start >= cursor {
+                reference.len()
+            } else {
+                0
+            };
+            inherited.next().is_some_and(|new| {
+                new.kind == old.kind
+                    && new.id == old.id
+                    && new.block_id == old.block_id
+                    && new.range == (old.range.start + by..old.range.end + by)
+            })
+        });
+    if !preserved
+        || !updated
+            .iter()
+            .any(|link| matches(link) && link.range == expected)
+    {
+        return Err(ExcerptDraftError::WouldChangeReferences);
+    }
+    Ok(ExcerptDraftEdit::Insert {
+        at: cursor,
+        text: reference,
+    })
+}
+
+#[cfg(test)]
+mod draft_edit_tests {
+    use super::*;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn unicode_cursor_inserts_without_changing_surrounding_bytes() {
+        let draft = "先看： 结论";
+        let at = "先看： ".len();
+        let ExcerptDraftEdit::Insert { at: actual, text } =
+            plan_excerpt_draft_edit(draft, at, at, ID).unwrap()
+        else {
+            panic!("missing edit");
+        };
+        assert_eq!(actual, at);
+        let saved = format!("{}{}{}", &draft[..at], text, &draft[at..]);
+        assert_eq!(links(&saved)[0].range, at..at + text.len());
+        assert_eq!(
+            plan_excerpt_draft_edit(&saved, saved.len(), saved.len(), ID),
+            Ok(ExcerptDraftEdit::AlreadyPresent)
+        );
+        assert_eq!(
+            plan_excerpt_draft_edit(draft, 1, 1, ID),
+            Err(ExcerptDraftError::InvalidCursor)
+        );
+    }
+
+    #[test]
+    fn inert_examples_are_not_duplicate_and_inert_insertions_fail() {
+        let example = excerpt_reference(ID).unwrap();
+        let draft = format!("\x60\x60\x60md\n{example}\n\x60\x60\x60\n\n正文 ");
+        assert!(matches!(
+            plan_excerpt_draft_edit(&draft, draft.len(), draft.len(), ID),
+            Ok(ExcerptDraftEdit::Insert { .. })
+        ));
+        assert_eq!(
+            plan_excerpt_draft_edit(&draft, 6, 6, ID),
+            Err(ExcerptDraftError::WouldChangeReferences)
+        );
+        assert_eq!(
+            plan_excerpt_draft_edit("> quote ", 8, 8, ID),
+            Err(ExcerptDraftError::WouldChangeReferences)
+        );
+    }
+
+    #[test]
+    fn leaves_selection_and_existing_links_unchanged() {
+        const OTHER: &str = "fedcba9876543210fedcba9876543210";
+        let draft = excerpt_reference(OTHER).unwrap();
+        assert_eq!(
+            plan_excerpt_draft_edit(&draft, draft.len(), 0, ID),
+            Err(ExcerptDraftError::ActiveSelection)
+        );
+        assert_eq!(
+            plan_excerpt_draft_edit(&draft, 1, 1, ID),
+            Err(ExcerptDraftError::WouldChangeReferences)
+        );
+        assert!(matches!(
+            plan_excerpt_draft_edit(&draft, 0, 0, ID),
+            Ok(ExcerptDraftEdit::Insert { .. })
+        ));
+    }
+
+    #[test]
+    fn refuses_noncanonical_request_id() {
+        assert_eq!(
+            plan_excerpt_draft_edit("", 0, 0, "../another"),
+            Err(ExcerptDraftError::InvalidId)
+        );
+    }
+}
