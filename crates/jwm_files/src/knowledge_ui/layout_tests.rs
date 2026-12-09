@@ -68,9 +68,23 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
         .vadjustment();
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
 
+    let toolbar = named("jwm-files-toolbar");
+    let measure = |widget: &gtk::Widget| widget.measure(gtk::Orientation::Horizontal, -1).0;
+    let last = std::cell::Cell::new((-1, -1, -1, false, false, false, false));
+    if std::env::var_os("JWM_DIAGNOSTIC_HIDE_FILES_TOOLBAR").is_some() {
+        toolbar.hide();
+    }
     window.set_default_size(660, 680);
     until(
         || {
+            let current = (
+                window.width(), measure(window.upcast_ref()), measure(&toolbar),
+                navigation.is_mapped(), document_pane.is_mapped(),
+                reader_pane.is_mapped(), switch.is_visible(),
+            );
+            if last.replace(current) != current {
+                eprintln!("jwm-knowledge-width width window-min toolbar-min nav list reader switch: {current:?}");
+            }
             window.width() < 800
                 && document_pane.is_mapped()
                 && navigation.is_mapped()
