@@ -36,6 +36,14 @@ struct StaticCommand {
 
 const STATIC_COMMANDS: &[StaticCommand] = &[
     StaticCommand {
+        title: "目录空间分析（按大小与类型统计）",
+        category: "工具",
+        icon: "drive-harddisk-symbolic",
+        shortcut: Some("Alt+U"),
+        keywords: "space disk usage analyzer size treemap 空间 分析 占用 大小",
+        action: "win.space-analyzer",
+    },
+    StaticCommand {
         title: "预览与详情侧栏",
         category: "视图",
         icon: "document-properties-symbolic",
@@ -566,6 +574,66 @@ fn build_catalog(state: &Shared, places: &[(&'static str, PathBuf)]) -> Vec<Comm
         });
     }
 
+    // Add quick color tag commands
+    for color in crate::file_tags::TagColor::ALL {
+        entries.push(CommandEntry {
+            title: format!("颜色标签：标记 / 取消「{}」", color.label()),
+            subtitle: Some("对当前选中项目切换颜色标签".into()),
+            category: "标签",
+            icon: "starred-symbolic",
+            shortcut: None,
+            keywords: format!(
+                "tag color label 颜色 标签 {} {}",
+                color.key(),
+                color.label()
+            ),
+            target: CommandTarget::Action {
+                name: "win.toggle-tag",
+                parameter: Some(color.key().to_variant()),
+            },
+        });
+    }
+
+    // Add GTK bookmarks for instant navigation
+    let bookmark_file = glib::user_config_dir().join("gtk-3.0").join("bookmarks");
+    if let Ok(raw) = std::fs::read_to_string(bookmark_file) {
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (uri, custom_label) = match line.split_once(' ') {
+                Some((u, l)) => (u, Some(l.trim())),
+                None => (line, None),
+            };
+            if !uri.starts_with("file://") {
+                continue;
+            }
+            let file = gio::File::for_uri(uri);
+            let Some(path) = file.path() else {
+                continue;
+            };
+            if places.iter().any(|(_, p)| p == &path) {
+                continue;
+            }
+            let display = jwm_file_core::display_native_name(path.as_os_str());
+            let title_name = custom_label
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .or_else(|| path.file_name().map(jwm_file_core::display_native_name))
+                .unwrap_or_else(|| display.clone());
+            entries.push(CommandEntry {
+                title: format!("书签：{title_name}"),
+                subtitle: Some(display.clone()),
+                category: "书签",
+                icon: "user-bookmarks-symbolic",
+                shortcut: None,
+                keywords: format!("bookmark goto 书签 前往 {title_name} {display}"),
+                target: CommandTarget::Navigate(path),
+            });
+        }
+    }
+
     entries
 }
 
@@ -741,7 +809,7 @@ fn show(
 
     refresh("");
 
-    search.connect_search_changed({
+    search.connect_changed({
         let refresh = refresh.clone();
         move |entry| {
             refresh(entry.text().as_str());

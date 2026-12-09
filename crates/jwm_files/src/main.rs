@@ -29,6 +29,7 @@ mod drop_copy_ui;
 mod duplicate_acceptance;
 mod empty_folder;
 mod file_manager_bus;
+mod file_tags;
 mod find_in_folder;
 #[cfg(all(test, target_os = "linux"))]
 mod find_selection_acceptance;
@@ -120,6 +121,7 @@ mod session_ui;
 mod shortcuts_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod sortable_headings_acceptance;
+mod space_analyzer_ui;
 mod system_transfer;
 mod tab_context;
 #[cfg(all(test, target_os = "linux"))]
@@ -1821,7 +1823,7 @@ fn open_window_for_tabs(
         .vexpand(true)
         .build();
     let list_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let headings = primary_list::headings();
+    let headings = primary_list::local_headings();
     list_panel.append(&headings.widget);
     let list_scroller = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -2001,7 +2003,18 @@ fn open_window_for_tabs(
     disk_space.add_css_class("dim-label");
     disk_space.add_css_class("jwm-disk-space");
     disk_space.add_css_class("jwm-numeric");
+    disk_space.set_tooltip_text(Some("可用空间 · 点击打开当前目录空间分析（Alt+U）"));
     disk_space.set_visible(false);
+    {
+        let click = gtk::GestureClick::new();
+        let win = window.downgrade();
+        click.connect_released(move |_, _, _, _| {
+            if let Some(win) = win.upgrade() {
+                let _ = WidgetExt::activate_action(&win, "win.space-analyzer", None);
+            }
+        });
+        disk_space.add_controller(click);
+    }
     let summary = selection_summary::new_label();
     let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     footer.add_css_class("jwm-footer");
@@ -2216,6 +2229,18 @@ fn open_window_for_tabs(
     selection_actions::install(&window, &state, &selection, &model, &views, &finder);
     let inspector = inspector_ui::Inspector::install(app, &window, &state, &selection);
     workspace_row.append(&inspector.container);
+    file_tags::install_actions(&window, &state, &selection, &copy_status, {
+        let inspector = Rc::downgrade(&inspector);
+        move || {
+            if let Some(inspector) = inspector.upgrade() {
+                inspector.refresh();
+            }
+        }
+    });
+    space_analyzer_ui::install(app, &window, &state, {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    });
     let task_center = task_center_ui::TaskCenter::install(&task_center_button, &state);
     command_palette::install(app, &window, &state, locations.clone(), {
         let (state, address, status) = (state.clone(), address.clone(), status.clone());

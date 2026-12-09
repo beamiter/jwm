@@ -68,7 +68,10 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
         .vadjustment();
     let toolbar = named("jwm-files-toolbar");
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
-    assert!(!toolbar.is_visible(), "Files toolbar can constrain the next resize");
+    assert!(
+        !toolbar.is_visible(),
+        "Files toolbar can constrain the next resize"
+    );
 
     window.set_default_size(660, 680);
     until(

@@ -18,6 +18,7 @@ use std::{
 pub(crate) enum KindFilter {
     #[default]
     All,
+    Tagged,
     Folders,
     Images,
     Documents,
@@ -27,8 +28,9 @@ pub(crate) enum KindFilter {
 }
 
 impl KindFilter {
-    const ALL: [(Self, &'static str, &'static str); 7] = [
+    const ALL: [(Self, &'static str, &'static str); 8] = [
         (Self::All, "全部", "jwm-files-filter-kind-all"),
+        (Self::Tagged, "已加标签", "jwm-files-filter-kind-tagged"),
         (Self::Folders, "文件夹", "jwm-files-filter-kind-folders"),
         (Self::Images, "图片", "jwm-files-filter-kind-images"),
         (Self::Documents, "文档", "jwm-files-filter-kind-documents"),
@@ -40,6 +42,10 @@ impl KindFilter {
     pub(crate) fn matches(self, entry: &FileEntry) -> bool {
         match self {
             Self::All => true,
+            Self::Tagged => {
+                let jwm_file_core::Location::Local(path) = &entry.location;
+                crate::file_tags::has_any_tag(path)
+            }
             Self::Folders => entry.kind == FileKind::Directory,
             Self::Images | Self::Documents | Self::Code | Self::Archives | Self::Media => {
                 if entry.kind != FileKind::Regular {
@@ -148,7 +154,7 @@ impl KindFilter {
                             | "m4v"
                             | "mpeg"
                     ),
-                    Self::All | Self::Folders => unreachable!(),
+                    Self::All | Self::Tagged | Self::Folders => unreachable!(),
                 }
             }
         }
@@ -286,6 +292,9 @@ impl Finder {
         self.kind_filter.set(KindFilter::All);
         self.all_chip.set_active(true);
         self.bar.set_reveal_child(false);
+        if !self.entry.text().is_empty() {
+            self.entry.set_text("");
+        }
         self.focus_primary();
     }
 

@@ -2942,6 +2942,7 @@ pub(super) fn install(
     tools.append(Some("最近打开的内容…"), Some("win.recent-content"));
     crate::content_search_ui::install(window, state);
     tools.append(Some("搜索内容…"), Some("win.content-search"));
+    tools.append(Some("空间分析…（Alt+U）"), Some("win.space-analyzer"));
     crate::default_handler_ui::install(window);
     tools.append(Some("默认文件管理器…"), Some("win.folder-default"));
     tools.append(Some("快捷键一览（F1）"), Some("win.show-shortcuts"));

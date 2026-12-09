@@ -193,6 +193,7 @@ fn show_anchored(
         names.push("duplicate-file");
         item.append(Some("创建副本"), Some("row.duplicate-file"));
     }
+    crate::file_tags::append_tag_submenu(&item);
     item.append(Some("属性"), Some("row.item-properties"));
     sections.push(item);
 

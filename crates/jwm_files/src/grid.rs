@@ -66,8 +66,21 @@ fn spec(level: u8) -> ZoomLevel {
 }
 
 fn tile_label(tile: &gtk::Box) -> Option<gtk::Label> {
-    // A row menu can be parented to the tile after the label.
+    // A row menu can be parented to the tile after the metadata row.
     tile.first_child()?.next_sibling().and_downcast()
+}
+
+fn tile_meta_parts(tile: &gtk::Box) -> Option<(gtk::Box, gtk::Label)> {
+    let meta_row = tile_label(tile)?
+        .next_sibling()?
+        .downcast::<gtk::Box>()
+        .ok()?;
+    if !meta_row.has_css_class("jwm-tile-meta-row") {
+        return None;
+    }
+    let tags = meta_row.first_child()?.downcast::<gtk::Box>().ok()?;
+    let meta = tags.next_sibling()?.downcast::<gtk::Label>().ok()?;
+    Some((tags, meta))
 }
 
 fn apply_tile_zoom(tile: &gtk::Box, level: u8) {
@@ -84,6 +97,9 @@ fn apply_tile_zoom(tile: &gtk::Box, level: u8) {
     if let Some(label) = tile_label(tile) {
         label.set_width_chars(z.label_width);
         label.set_max_width_chars(z.label_width + 2);
+    }
+    if let Some((_, meta)) = tile_meta_parts(tile) {
+        meta.set_visible(level >= 2);
     }
     tile.set_size_request(-1, z.tile_height);
 }
@@ -326,6 +342,20 @@ fn row_factory(
             label.set_justify(gtk::Justification::Center);
             label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             tile.append(&label);
+            let meta_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            meta_row.add_css_class("jwm-tile-meta-row");
+            meta_row.set_halign(gtk::Align::Center);
+            let tags = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+            tags.add_css_class("jwm-tag-dots");
+            tags.set_visible(false);
+            let meta = gtk::Label::new(None);
+            meta.add_css_class("dim-label");
+            meta.add_css_class("jwm-tile-meta");
+            meta.add_css_class("jwm-numeric");
+            meta.set_visible(zoom_level.get() >= 2);
+            meta_row.append(&tags);
+            meta_row.append(&meta);
+            tile.append(&meta_row);
             apply_tile_zoom(&tile, zoom_level.get());
             rows.setup(item, &tile);
             item.set_child(Some(&tile));
@@ -337,6 +367,11 @@ fn row_factory(
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
                 if let Some(child) = item.child() {
                     crate::row_model::unbind_cut_visual(&child);
+                    if let Some(tile) = child.downcast_ref::<gtk::Box>()
+                        && let Some((tags, _)) = tile_meta_parts(tile)
+                    {
+                        crate::file_tags::unbind_dots(&tags);
+                    }
                 }
                 thumbnails.unbind(item);
                 rows.unbind(item);
@@ -348,6 +383,11 @@ fn row_factory(
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
                 if let Some(child) = item.child() {
                     crate::row_model::unbind_cut_visual(&child);
+                    if let Some(tile) = child.downcast_ref::<gtk::Box>()
+                        && let Some((tags, _)) = tile_meta_parts(tile)
+                    {
+                        crate::file_tags::unbind_dots(&tags);
+                    }
                 }
                 rows.teardown(item);
             }
@@ -391,6 +431,19 @@ fn row_factory(
             }
             if let Some(text) = tile_label(&tile) {
                 text.set_text(&shown.name);
+            }
+            if let Some((tags, meta)) = tile_meta_parts(&tile) {
+                crate::file_tags::bind_dots(&tags, &shown.path);
+                let subtitle = match (shown.kind, shown.bytes) {
+                    (FileKind::Regular, Some(b)) => {
+                        glib::format_size_full(b, glib::FormatSizeFlags::IEC_UNITS).to_string()
+                    }
+                    (FileKind::Directory, _) => "文件夹".into(),
+                    (FileKind::Symlink, _) => "链接".into(),
+                    _ => String::new(),
+                };
+                meta.set_text(&subtitle);
+                meta.set_visible(zoom_level.get() >= 2 && !subtitle.is_empty());
             }
             if reveal.position.get() == Some(item.position()) {
                 reveal.grid_item.set(Some(item));
