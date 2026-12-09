@@ -362,6 +362,24 @@ jobs:
       - name: Check all targets
         run: cargo check --manifest-path "${{ matrix.manifest }}" --all-targets
 
+      - name: Install GPUI smoke dependencies
+        if: ${{ matrix.name == 'gpui' || matrix.name == 'gpui-component' }}
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth xdotool weston mesa-vulkan-drivers fonts-dejavu-core
+
+      - name: Run native GPUI tests and smoke
+        if: ${{ matrix.name == 'gpui' || matrix.name == 'gpui-component' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="${{ matrix.manifest }}"
+          binary="$(basename "$(dirname "$manifest")")"
+          cargo test --manifest-path "$manifest" --all-targets
+          cargo build --manifest-path "$manifest" --bin "$binary"
+          target="$(cargo metadata --manifest-path "$manifest" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bash bars/test-gpui-startup.sh "$target/debug/$binary"
+
       # Execute the pure regression tests already type-checked above. These
       # tests do not launch toolkit windows or require a display server.
       - name: Run adaptive toolkit regression tests
