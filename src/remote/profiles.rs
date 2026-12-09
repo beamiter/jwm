@@ -36,6 +36,8 @@ pub enum Connection {
         fps: Option<u16>,
         jpeg_quality: Option<u8>,
         max_width: Option<u16>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        low_bandwidth: bool,
     },
 }
 
@@ -316,6 +318,7 @@ mod tests {
                 fps: Some(30),
                 jpeg_quality: Some(85),
                 max_width: Some(0),
+                low_bandwidth: false,
             },
             viewer: Viewer {
                 window_position: None,

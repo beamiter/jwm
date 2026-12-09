@@ -149,6 +149,11 @@ thin lines. Its NVENC target is 10 Mbit/s, with a larger rate-control buffer
 to preserve more detail on static desktop keyframes. The viewer prefers
 NVIDIA hardware decoding. H.264 4:2:0 uses a 6 Mbit/s target and tries VA-API
 first. Negotiation falls back from HEVC to H.264 and then to JPEG as needed.
+For a lower video rate, use `jwm-remote ssh user@desktop --low-bandwidth`.
+This sets a 3.8 Mbit/s target for either negotiated hardware codec, retaining
+the HEVC 4:4:4 preference. A peer without hardware video can still fall back
+to JPEG. The option can be saved in an SSH profile for the Remote Control Hub.
+Install updated, hardware-enabled helpers on both sides for the bitrate target.
 Native Wayland control and presentation-proof modes use JPEG. A fixed native
 Wayland source can instead opt into H.264 for view-only use when both endpoints
 support it and the compositor allows compatible DMA-BUF capture. See the
@@ -896,7 +901,7 @@ The example pairs `alice@192.0.2.10` with `bob@192.0.2.20`. Use your own LAN
 addresses, login names, home directories, and monitor names.
 
 For several targets or a peer whose address changes, use the
-[connection picker](#connection-picker-with-superr) for `Super+R`.
+[Remote Control Hub](#remote-control-hub) for `Super+R`.
 
 On each machine, generate its own inbound key once.
 
@@ -2403,17 +2408,20 @@ quality reduction remain unchanged. These are controller/scheduling bounds,
 not measured two-machine LAN results. Actual latency, text clarity and bandwidth
 still require separate acceptance evidence.
 
-## Connection picker with Super+R
+## Remote Control Hub
 
-Run `jwm-remote pick` to select a saved or recently seen destination. The
-picker uses Zenity when available and falls back to dmenu. Choose **Add
-connection…** to save a LAN endpoint or SSH destination. Use
-`jwm-remote profile remove NAME` to remove a saved profile. For SSH launched
-by the shortcut, OpenSSH prompts open in a terminal so you can verify the
-host key or enter your login credentials. For LAN, the selected host must
-already be listening and you need its shared key.
+Open **Remote Control** from JWM's Shell Hub (`Alt+F10`, then `R`) or run
+`jwm-remote pick` in an X11 graphical session. Search or select a saved or recently
+seen destination. Choose **Add connection…** to save a LAN endpoint or SSH
+destination, and use `jwm-remote profile remove NAME` to remove a saved profile.
+For LAN, the selected host must already be listening and you need its shared key.
 
-To open this picker from `Super+R`, replace any existing `Mod4+r` entry in
+The Hub launches the viewer directly. If OpenSSH asks for a host key decision,
+password or key passphrase, JWM shows a temporary graphical prompt. Review the
+host fingerprint before accepting an unfamiliar key. OpenSSH applies its usual
+host key policy and uses your existing SSH configuration and agent.
+
+To open the Remote Control Hub from `Super+R`, replace any existing `Mod4+r` entry in
 your X11 configuration and run `jwm-tool msg reload_config`:
 
 ```toml
@@ -2462,7 +2470,8 @@ before `run`. The saved `connect`/`ssh` defaults match those commands: input is
 permitted unless `--view-only` is present; clipboard is off unless `--clipboard`
 was explicitly saved. Use `--view-only` when saving a viewing-only profile.
 
-Saved direct X11 and SSH profiles use automatic codec selection. The `--jpeg`
+Saved direct X11 and SSH profiles use automatic codec selection. An SSH profile
+can opt into `--low-bandwidth`. The `--jpeg`
 override is for a single `connect` or `ssh` command. Saving a profile with
 `--jpeg` is rejected.
 

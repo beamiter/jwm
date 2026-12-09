@@ -116,6 +116,8 @@ pub(super) struct View {
     create_space: gtk::Button,
     collection_name: gtk::Entry,
     create_collection: gtk::Button,
+    setup_hint: gtk::Label,
+    use_current_folder: gtk::Button,
     intake: gtk::Label,
     add: gtk::Button,
     draft: draft::Action,
@@ -181,6 +183,16 @@ impl View {
         navigation.append(&heading("空间"));
         navigation.append(&spaces);
         let (space_name, create_space) = name_field(&navigation, "新空间名称", "新建空间");
+        space_name.set_widget_name("jwm-knowledge-space-name");
+        create_space.set_widget_name("jwm-knowledge-create-space");
+        let setup_hint = gtk::Label::builder()
+            .wrap(true)
+            .max_width_chars(32)
+            .xalign(0.0)
+            .build();
+        setup_hint.set_widget_name("jwm-knowledge-setup-hint");
+        setup_hint.add_css_class("dim-label");
+        navigation.append(&setup_hint);
         let collections = combo("jwm-knowledge-collections", "集合");
         navigation.append(&heading("集合"));
         navigation.append(&collections);
@@ -189,6 +201,9 @@ impl View {
         let roots = combo("jwm-knowledge-roots", "来源目录");
         navigation.append(&heading("来源目录"));
         navigation.append(&roots);
+        let use_current_folder = gtk::Button::with_label("选择当前目录作为来源…");
+        use_current_folder.set_widget_name("jwm-knowledge-use-current-folder");
+        navigation.append(&use_current_folder);
         let intake = gtk::Label::builder().wrap(true).xalign(0.0).build();
         navigation.append(&intake);
         let add = gtk::Button::with_label("添加来源");
@@ -279,6 +294,8 @@ impl View {
             create_space,
             collection_name,
             create_collection,
+            setup_hint,
+            use_current_folder,
             intake,
             add,
             draft,
@@ -353,13 +370,34 @@ impl View {
             let (view, selection) = (Rc::downgrade(self), selection.downgrade());
             action.connect_activate(move |_, _| {
                 if let (Some(view), Some(selection)) = (view.upgrade(), selection.upgrade())
-                    && let Some(source) = view.intake_from_files(name, &selection)
+                    && let Some(source) = view.intake_from_files(name, &selection, false)
                 {
                     view.show(true, Some(source));
                 }
             });
             window.add_action(&action);
         }
+        let (weak, selection) = (Rc::downgrade(self), selection.downgrade());
+        self.use_current_folder.connect_clicked(move |_| {
+            let (Some(view), Some(selection)) = (weak.upgrade(), selection.upgrade()) else {
+                return;
+            };
+            if view.pending.borrow().is_some() {
+                return;
+            }
+            let Some(intake) = view.intake_from_files("knowledge-add-root", &selection, true)
+            else {
+                view.status
+                    .set_text("当前目录不可用。请返回文件视图，打开一个本地目录后重试。");
+                return;
+            };
+            if let Some(state) = view.update(|state| state.intake = Some(intake)) {
+                view.status.set_text("");
+                view.render_intake(&state);
+                view.sync_controls();
+                view.add.grab_focus();
+            }
+        });
         let refresh = gio::SimpleAction::new("knowledge-refresh", None);
         let weak = Rc::downgrade(self);
         refresh.connect_activate(move |_, _| {
@@ -551,12 +589,18 @@ impl View {
         self.sync(&browser.borrow().tabs);
     }
 
-    fn intake_from_files(&self, action: &str, selection: &gtk::MultiSelection) -> Option<Intake> {
+    fn intake_from_files(
+        &self,
+        action: &str,
+        selection: &gtk::MultiSelection,
+        from_knowledge: bool,
+    ) -> Option<Intake> {
         let browser = self.browser.upgrade()?;
         let browser = browser.borrow();
         let parent = browser.parent.as_ref()?;
         if browser.tabs.active().remote.is_some()
-            || browser.tabs.active().knowledge.active
+            || browser.tabs.active().knowledge.active != from_knowledge
+            || (from_knowledge && action != "knowledge-add-root")
             || browser.pending.is_some()
             || browser.dialog_open
             || device_release::is_preparing(browser.path())
@@ -666,6 +710,7 @@ impl View {
         let idle = self.pending.borrow().is_none();
         let space = self.spaces.active().is_some();
         self.create_space.set_sensitive(idle);
+        self.use_current_folder.set_sensitive(idle && space);
         self.create_collection.set_sensitive(idle && space);
         self.smart_collections.sync_controls(idle && space);
         self.web_links.set_sensitive(idle && space);
@@ -838,16 +883,17 @@ impl View {
                 self.documents.select_row(Some(&row));
             }
         }
-        drop(catalog);
-        let (label, action) = match &state.intake {
-            Some(intake @ Intake::Root(_, _)) => (display_path(intake.path()), "加入空间"),
-            Some(intake @ Intake::File(_, _)) => (display_path(intake.path()), "收藏文件"),
-            None => (String::new(), "添加来源"),
+        let hint = if catalog.spaces.is_empty() {
+            "先输入名称并新建知识空间。之后可选择来源目录，更新索引，再搜索正文。"
+        } else if catalog.roots.is_empty() {
+            "此空间还没有来源。选择当前目录作为来源，确认后选中该目录并更新索引。"
+        } else {
+            ""
         };
-        self.intake.set_text(&label);
-        self.intake.set_visible(state.intake.is_some());
-        self.add.set_label(action);
-        self.add.set_visible(state.intake.is_some());
+        self.setup_hint.set_text(hint);
+        self.setup_hint.set_visible(!hint.is_empty());
+        drop(catalog);
+        self.render_intake(state);
         self.collections.set_sensitive(state.space.is_some());
         self.roots.set_sensitive(state.space.is_some());
         self.documents.set_sensitive(state.space.is_some());
@@ -857,6 +903,18 @@ impl View {
         self.sync_live_index(state);
         self.search.sync_semantic_scope(&state.query, state.space);
         self.sync_controls();
+    }
+
+    fn render_intake(&self, state: &TabState) {
+        let (label, action) = match &state.intake {
+            Some(intake @ Intake::Root(_, _)) => (display_path(intake.path()), "加入空间"),
+            Some(intake @ Intake::File(_, _)) => (display_path(intake.path()), "收藏文件"),
+            None => (String::new(), "添加来源"),
+        };
+        self.intake.set_text(&label);
+        self.intake.set_visible(state.intake.is_some());
+        self.add.set_label(action);
+        self.add.set_visible(state.intake.is_some());
     }
 
     fn filter(self: &Rc<Self>, field: u8, position: Option<usize>) {
