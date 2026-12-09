@@ -3,6 +3,11 @@
 //! A plan is advisory, never a permission to overwrite. The transport must
 //! verify both observations again under held replica locks before publishing.
 
+#[cfg(all(target_os = "linux", feature = "local"))]
+mod replica_lock;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use replica_lock::{ReplicaLock, ReplicaLockError};
+
 /// SHA-256 of the exact note bytes (including BOM and line endings).
 pub type NoteDigest = [u8; 32];
 /// Persistent ID of a notebook replica, independent of host aliases and paths.

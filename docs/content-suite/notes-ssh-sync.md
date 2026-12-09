@@ -1,7 +1,7 @@
 # Notes: paired SSH sync, staged implementation
 
-Only the transport-independent planner and lock ordering are implemented by
-this slice. It does not connect to a host or modify a notebook.
+The transport-independent planner, lock ordering, and Linux-local directory
+lock are implemented. They do not connect to a host or modify a notebook.
 
 ## First usable version
 
@@ -30,12 +30,14 @@ survivor. No automatic delete or rename propagation in v1.
   A second operation reports Busy; failed partial acquisition releases its
   first guard. Local saves that participate in applying imported revisions use
   the same underlying lock; ordinary editing can continue in memory.
-- Use a stable private lock inode on each host's local filesystem. Open relative
-  to the verified control directory without following symlinks, verify file
-  identity and permissions; never unlink/recreate the lock to clear Busy.
-  The remote helper owns the kernel lock for its live serving process and the
-  local guard owns the local one. Release on explicit cancel, EOF, or bounded
-  remote inactivity after operations are stopped; no expiry-based lock stealing.
+- The Linux-local lock uses the verified notebook root directory inode.
+  It independently opens that directory before taking a nonblocking kernel
+  flock, so aliases cannot create a second lock and closing an unrelated
+  editor descriptor cannot unlock it. Do not support network-mounted roots
+  until their lock semantics are explicitly verified. Reauthorize the named
+  route and compare it with the held inode before publication. The remote
+  helper must hold its local guard for the entire serving session; on cancel,
+  EOF, or timeout stop work before releasing it. No expiry-based lock stealing.
   Staged data cannot commit from a different connection with stale authority.
 - Compare exact SHA-256 of both notes with their last *commonly confirmed*
   digest; timestamps are for display only. Both edited differently or
