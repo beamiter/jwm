@@ -85,6 +85,16 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     fs::write(ws.join("main.rs"), b"fn main() { println!(\"ok\"); }\n").unwrap();
     fs::write(ws.join("photo.png"), b"not-a-real-png").unwrap();
     fs::write(other.join("target.txt"), b"other side").unwrap();
+    fs::write(
+        other.join("dup_a.bin"),
+        b"\x7fELF\x00\x01\x02\x03same-binary-payload",
+    )
+    .unwrap();
+    fs::write(
+        other.join("dup_b.bin"),
+        b"\x7fELF\x00\x01\x02\x03same-binary-payload",
+    )
+    .unwrap();
 
     let app = gtk::Application::builder()
         .application_id("org.jwm.Files.UiUpgradeAcceptance")
@@ -239,17 +249,13 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     path_entry.set_text(&other.to_string_lossy());
     path_entry.emit_by_name::<()>("activate", &[]);
     until(
-        || {
-            comp_model.n_items() == 1
-                && comp_model.native_name_at(0).as_deref()
-                    == Some(std::ffi::OsStr::new("target.txt"))
-        },
+        || comp_model.n_items() == 3,
         "comparison editable path jumped to other_dir",
     );
     let swap_btn: gtk::Button = named(window.upcast_ref(), "jwm-files-comparison-swap");
     swap_btn.emit_clicked();
     until(
-        || model.n_items() == 1 && comp_model.n_items() == 4,
+        || model.n_items() == 3 && comp_model.n_items() == 4,
         "swap panes exchanged main and comparison directories",
     );
     gtk::prelude::WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
@@ -267,7 +273,10 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     // 7. Persistent color tags via Inspector & Tagged filter chip + Detailed Type heading.
     let target_file = other.join("target.txt");
     crate::file_tags::clear_tags(&target_file);
-    selection.select_item(0, true);
+    let target_pos = (0..model.n_items())
+        .find(|&i| model.native_name_at(i).as_deref() == Some(std::ffi::OsStr::new("target.txt")))
+        .unwrap();
+    selection.select_item(target_pos, true);
     gtk::prelude::WidgetExt::activate_action(&window, "win.toggle-inspector", None).unwrap();
     until(|| inspector.is_visible(), "inspector reopened for tagging");
     let red_pill: gtk::ToggleButton = named(inspector.upcast_ref(), "jwm-files-inspector-tag-red");
@@ -315,14 +324,59 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     let analyzer = analyzer_win().unwrap();
     let space_files: gtk::Label = named(analyzer.upcast_ref(), "jwm-files-space-files");
     until(
-        || space_files.text() == "1",
-        "space analyzer counted 1 file in other_dir",
+        || space_files.text() == "3",
+        "space analyzer counted 3 files in other_dir",
     );
     analyzer.close();
     until(|| analyzer_win().is_none(), "space analyzer closed");
 
+    // 9. Duplicate File Finder (Alt+D) finds the 1 duplicate pair (dup_a.bin + dup_b.bin).
+    gtk::prelude::WidgetExt::activate_action(&window, "win.find-duplicates", None).unwrap();
+    let dup_win = || {
+        app.windows()
+            .into_iter()
+            .find(|w| w.is_mapped() && w.widget_name() == "jwm-files-duplicate-finder")
+    };
+    until(|| dup_win().is_some(), "duplicate finder mapped");
+    let dup_dialog = dup_win().unwrap();
+    let dup_groups: gtk::Label = named(dup_dialog.upcast_ref(), "jwm-files-dup-groups");
+    until(
+        || dup_groups.text() == "1",
+        "duplicate finder detected 1 duplicate group",
+    );
+    dup_dialog.close();
+    until(|| dup_win().is_none(), "duplicate finder closed");
+
+    // 10. Binary Hex preview via Space Quick Look + breadcrumb copy + sidebar tags + footer switcher.
+    let bin_pos = (0..model.n_items())
+        .find(|&i| model.native_name_at(i).as_deref() == Some(std::ffi::OsStr::new("dup_a.bin")))
+        .unwrap();
+    selection.select_item(bin_pos, true);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.quick-preview", None).unwrap();
+    let preview_win = || {
+        app.windows()
+            .into_iter()
+            .find(|w| w.is_mapped() && w.has_css_class("jwm-preview-window"))
+    };
+    until(|| preview_win().is_some(), "binary preview window mapped");
+    let pwin = preview_win().unwrap();
+    until(
+        || {
+            descendants(pwin.upcast_ref())
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .any(|l| l.text().contains("二进制十六进制预览"))
+        },
+        "binary file rendered as hex dump preview",
+    );
+    pwin.close();
+    let copy_crumb: gtk::Button = named(window.upcast_ref(), "jwm-files-breadcrumb-copy");
+    let sidebar_tags: gtk::Expander = named(window.upcast_ref(), "jwm-files-sidebar-tags");
+    let footer_switcher: gtk::Box = named(window.upcast_ref(), "jwm-files-footer-view-switcher");
+    assert!(copy_crumb.is_mapped() && sidebar_tags.is_mapped() && footer_switcher.is_mapped());
+
     window.close();
     println!(
-        "GTK4 UI upgrade acceptance passed: palette, inspector, live filter + kind/tagged chips, color tags, Type column, 200% zoom, dual-pane edit+swap, space analyzer, and task center"
+        "GTK4 UI upgrade acceptance passed: palette, inspector, live filter + kind/tagged chips, color tags + sidebar tags, Type column, 200% zoom, dual-pane edit+swap, space analyzer, duplicate finder, hex preview, breadcrumb copy, footer switcher, and task center"
     );
 }

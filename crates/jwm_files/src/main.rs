@@ -27,6 +27,7 @@ mod directory_usage_ui;
 mod drop_copy_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod duplicate_acceptance;
+mod duplicate_finder_ui;
 mod empty_folder;
 mod file_manager_bus;
 mod file_tags;
@@ -2026,6 +2027,33 @@ fn open_window_for_tabs(
     if drop_copy_ui::available() {
         directory_status.append(&drop_strip);
     }
+    {
+        let quick_views = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        quick_views.set_widget_name("jwm-files-footer-view-switcher");
+        quick_views.add_css_class("linked");
+        let list_btn = gtk::ToggleButton::new();
+        list_btn.set_icon_name("view-list-symbolic");
+        list_btn.set_action_name(Some("win.show-list"));
+        list_btn.set_tooltip_text(Some("列表视图（Ctrl+1）"));
+        browser_chrome::accessible_text(&list_btn, "列表视图", Some("Ctrl+1"));
+        let grid_btn = gtk::ToggleButton::new();
+        grid_btn.set_icon_name("view-grid-symbolic");
+        grid_btn.set_action_name(Some("win.show-grid"));
+        grid_btn.set_tooltip_text(Some("图标视图（Ctrl+2）"));
+        browser_chrome::accessible_text(&grid_btn, "图标视图", Some("Ctrl+2"));
+        view_toggle
+            .bind_property("active", &grid_btn, "active")
+            .sync_create()
+            .build();
+        view_toggle
+            .bind_property("active", &list_btn, "active")
+            .invert_boolean()
+            .sync_create()
+            .build();
+        quick_views.append(&list_btn);
+        quick_views.append(&grid_btn);
+        directory_status.append(&quick_views);
+    }
     footer.append(&directory_status);
     let operation_banner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     operation_banner.add_css_class("jwm-operation-banner");
@@ -2238,6 +2266,10 @@ fn open_window_for_tabs(
         }
     });
     space_analyzer_ui::install(app, &window, &state, {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    });
+    duplicate_finder_ui::install(app, &window, &state, {
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         move |path| start_scan(&state, path, &address, &status)
     });
@@ -2476,8 +2508,13 @@ fn open_window_for_tabs(
             move |location| remote.open(location)
         },
     );
-    // Keep devices, bookmarks, and the folder tree in sidebar order.
+    // Keep devices, bookmarks, tags, and the folder tree in sidebar order.
     sidebar.insert_child_after(&bookmarks, Some(&mounts));
+    let sidebar_tags = file_tags::sidebar_section(&window, {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    });
+    sidebar.insert_child_after(&sidebar_tags, Some(&bookmarks));
     #[cfg(target_os = "linux")]
     {
         let tree_hidden = Rc::new(Cell::new(hidden.is_active()));

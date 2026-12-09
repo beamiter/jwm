@@ -274,9 +274,43 @@ impl Shown {
 
 enum PreviewPayload {
     Text(PreviewBody),
+    Hex {
+        dump: String,
+        bytes: usize,
+        truncated: bool,
+    },
     Wave(WavePreview),
     Archive(ArchivePreview),
     Image(images::Loaded, PreviewFormat),
+}
+
+fn format_hex_dump(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 5);
+    for (row, chunk) in bytes.chunks(16).enumerate() {
+        let _ = write!(out, "{:08x}  ", row * 16);
+        for i in 0..16 {
+            if i == 8 {
+                out.push(' ');
+            }
+            if let Some(&b) = chunk.get(i) {
+                let _ = write!(out, "{b:02x} ");
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            let ch = if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            };
+            out.push(ch);
+        }
+        out.push_str("|\n");
+    }
+    out
 }
 
 fn format_target_meta(bytes: Option<u64>, modified: Option<SystemTime>) -> String {
@@ -440,6 +474,7 @@ fn wave_peaks(wave: &WavePreview) -> String {
 struct PreviewBody {
     source: TextPreview,
     rendered: Option<String>,
+    pretty_json: Option<String>,
     markdown: bool,
 }
 
@@ -452,25 +487,44 @@ impl PreviewBody {
             .then(|| jwm_markdown::pango_markup(&source.text, jwm_file_core::TEXT_PREVIEW_LIMIT))
             .flatten()
             .filter(|markup| gtk::pango::parse_markup(markup, '\0').is_ok());
+        let is_json = name
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let pretty_json = (is_json && !source.truncated)
+            .then(|| {
+                serde_json::from_str::<serde_json::Value>(&source.text)
+                    .ok()
+                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                    .filter(|pretty| pretty != &source.text)
+            })
+            .flatten();
         Self {
             source,
             rendered,
+            pretty_json,
             markdown,
         }
+    }
+
+    fn has_formatted(&self) -> bool {
+        self.rendered.is_some() || self.pretty_json.is_some()
     }
 
     fn label(&self, raw: bool) -> &'static str {
         match (
             self.markdown,
             self.rendered.is_some(),
+            self.pretty_json.is_some(),
             raw,
             self.source.truncated,
         ) {
-            (_, _, _, true) => "大文件，仅显示开头（最多 128 KiB）。",
-            (true, true, false, false) => "Markdown 预览",
-            (true, true, true, false) => "Markdown 源码",
-            (true, false, _, false) => "无法渲染 Markdown，显示源码。",
-            (false, _, _, false) => "纯文本预览",
+            (_, _, _, _, true) => "大文件，仅显示开头（最多 128 KiB）。",
+            (true, true, _, false, false) => "Markdown 预览",
+            (true, true, _, true, false) => "Markdown 源码",
+            (true, false, _, _, false) => "无法渲染 Markdown，显示源码。",
+            (false, _, true, false, false) => "JSON 格式化预览",
+            (false, _, true, true, false) => "JSON 原始文本",
+            (false, _, false, _, false) => "纯文本预览",
         }
     }
 }
@@ -821,6 +875,8 @@ impl View {
         if let Some(markup) = markup {
             buffer.set_text("");
             buffer.insert_markup(&mut buffer.start_iter(), markup);
+        } else if let Some(pretty) = body.pretty_json.as_deref().filter(|_| !show_source) {
+            buffer.set_text(pretty);
         } else {
             buffer.set_text(&body.source.text);
         }
@@ -1306,15 +1362,31 @@ impl PreviewState {
                         }
                     })
                 } else {
-                    target
-                        .parent
-                        .read_text_preview(
-                            &target.path,
-                            &target.name,
-                            target.identity,
-                            &worker_cancel,
-                        )
-                        .map(|source| PreviewPayload::Text(PreviewBody::from_text(source, path)))
+                    match target.parent.read_text_preview(
+                        &target.path,
+                        &target.name,
+                        target.identity,
+                        &worker_cancel,
+                    ) {
+                        Ok(source) => {
+                            Ok(PreviewPayload::Text(PreviewBody::from_text(source, path)))
+                        }
+                        Err(PreviewError::NotText) => target
+                            .parent
+                            .read_hex_preview(
+                                &target.path,
+                                &target.name,
+                                target.identity,
+                                4096,
+                                &worker_cancel,
+                            )
+                            .map(|(bytes, truncated)| PreviewPayload::Hex {
+                                dump: format_hex_dump(&bytes),
+                                bytes: bytes.len(),
+                                truncated,
+                            }),
+                        Err(err) => Err(err),
+                    }
                 };
                 let (status, code) = match &result {
                     Ok(_) => ("ok", 0),
@@ -1375,7 +1447,8 @@ impl PreviewState {
         match result {
             Ok(PreviewPayload::Text(result)) => {
                 if let Some(toggle) = view.source_toggle.upgrade() {
-                    toggle.set_visible(result.rendered.is_some());
+                    toggle.set_visible(result.has_formatted());
+                    toggle.set_active(false);
                 }
                 if let Some(copy_text) = view.copy_text.upgrade() {
                     copy_text.set_visible(true);
@@ -1399,6 +1472,28 @@ impl PreviewState {
                 }
                 view.body.replace(Some(result));
                 view.paint_body(false);
+            }
+            Ok(PreviewPayload::Hex {
+                dump,
+                bytes,
+                truncated,
+            }) => {
+                let suffix = if truncated {
+                    format!("（仅显示前 {bytes} 字节）")
+                } else {
+                    format!("（共 {bytes} 字节）")
+                };
+                notice.set_text(&format!("二进制十六进制预览{suffix}"));
+                if let Some(find_toggle) = view.find_toggle.upgrade() {
+                    find_toggle.set_visible(true);
+                }
+                if let Some(copy_text) = view.copy_text.upgrade() {
+                    copy_text.set_visible(true);
+                }
+                if let Some(text) = view.text.upgrade() {
+                    text.set_monospace(true);
+                    text.buffer().set_text(&dump);
+                }
             }
             Ok(PreviewPayload::Wave(wave)) => {
                 notice.set_text(&wave_summary(&wave));
