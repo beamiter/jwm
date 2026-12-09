@@ -264,8 +264,65 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     let tc_status: gtk::Label = named(tc_popover.upcast_ref(), "jwm-files-task-center-status");
     assert_eq!(tc_status.text(), "空闲");
 
+    // 7. Persistent color tags via Inspector & Tagged filter chip + Detailed Type heading.
+    let target_file = other.join("target.txt");
+    crate::file_tags::clear_tags(&target_file);
+    selection.select_item(0, true);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.toggle-inspector", None).unwrap();
+    until(|| inspector.is_visible(), "inspector reopened for tagging");
+    let red_pill: gtk::ToggleButton = named(inspector.upcast_ref(), "jwm-files-inspector-tag-red");
+    red_pill.set_active(true);
+    assert!(crate::file_tags::has_any_tag(&target_file));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.find-in-folder", None).unwrap();
+    let tagged_chip: gtk::ToggleButton = named(window.upcast_ref(), "jwm-files-filter-kind-tagged");
+    tagged_chip.set_active(true);
+    until(
+        || {
+            model.n_items() == 1
+                && model.native_name_at(0).as_deref() == Some(std::ffi::OsStr::new("target.txt"))
+        },
+        "tagged chip shows tagged target.txt",
+    );
+    find_input.emit_by_name::<()>("stop-search", &[]);
+    crate::file_tags::clear_tags(&target_file);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.toggle-inspector", None).unwrap();
+
+    // Detailed list view exposes the Type column heading.
+    let details_action = window
+        .downcast_ref::<gtk::ApplicationWindow>()
+        .unwrap()
+        .lookup_action("listing-details")
+        .unwrap()
+        .downcast::<gio::SimpleAction>()
+        .unwrap();
+    if details_action.state().and_then(|v| v.get::<bool>()) != Some(true) {
+        details_action.activate(None);
+    }
+    let kind_heading: gtk::Label = named(window.upcast_ref(), "jwm-files-heading-kind");
+    until(
+        || kind_heading.is_mapped(),
+        "detailed list Type heading mapped",
+    );
+
+    // 8. Interactive Space Analyzer (Alt+U) scans directory and displays totals & items.
+    gtk::prelude::WidgetExt::activate_action(&window, "win.space-analyzer", None).unwrap();
+    let analyzer_win = || {
+        app.windows()
+            .into_iter()
+            .find(|w| w.is_mapped() && w.widget_name() == "jwm-files-space-analyzer")
+    };
+    until(|| analyzer_win().is_some(), "space analyzer window mapped");
+    let analyzer = analyzer_win().unwrap();
+    let space_files: gtk::Label = named(analyzer.upcast_ref(), "jwm-files-space-files");
+    until(
+        || space_files.text() == "1",
+        "space analyzer counted 1 file in other_dir",
+    );
+    analyzer.close();
+    until(|| analyzer_win().is_none(), "space analyzer closed");
+
     window.close();
     println!(
-        "GTK4 UI upgrade acceptance passed: palette, inspector, live filter + kind chips, 200% zoom, dual-pane edit+swap, and task center"
+        "GTK4 UI upgrade acceptance passed: palette, inspector, live filter + kind/tagged chips, color tags, Type column, 200% zoom, dual-pane edit+swap, space analyzer, and task center"
     );
 }

@@ -514,11 +514,18 @@ impl Inspector {
                 "win.new-file",
             ));
             self.actions_box.append(&row1);
-            self.actions_box.append(&action_button(
-                "在此处打开终端",
+            let row2 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row2.append(&action_button(
+                "空间分析",
+                "drive-harddisk-symbolic",
+                "win.space-analyzer",
+            ));
+            row2.append(&action_button(
+                "终端",
                 "utilities-terminal-symbolic",
                 "win.folder-terminal",
             ));
+            self.actions_box.append(&row2);
             return;
         }
 
@@ -640,6 +647,40 @@ impl Inspector {
             "win.copy-item-path",
         ));
         self.actions_box.append(&row2);
+
+        // Interactive color tag toggle pills
+        let tag_box = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .row_spacing(4)
+            .column_spacing(4)
+            .max_children_per_line(4)
+            .build();
+        let current_tags = crate::file_tags::tags_for(&path);
+        for color in crate::file_tags::TagColor::ALL {
+            let pill_inner = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let dot = gtk::Label::new(Some("●"));
+            dot.add_css_class("jwm-tag-dot");
+            dot.add_css_class(color.css_class());
+            pill_inner.append(&dot);
+            pill_inner.append(&gtk::Label::new(Some(color.label())));
+            let toggle = gtk::ToggleButton::builder()
+                .child(&pill_inner)
+                .active(current_tags.contains(&color))
+                .build();
+            toggle.set_widget_name(&format!("jwm-files-inspector-tag-{}", color.key()));
+            toggle.add_css_class("flat");
+            toggle.add_css_class("jwm-tag-pill");
+            let tag_path = path.clone();
+            toggle.connect_toggled(move |btn| {
+                let want = btn.is_active();
+                let has = crate::file_tags::tags_for(&tag_path).contains(&color);
+                if want != has {
+                    crate::file_tags::toggle_tag(&tag_path, color);
+                }
+            });
+            tag_box.insert(&toggle, -1);
+        }
+        self.actions_box.append(&tag_box);
 
         add_meta_row(&self.meta_rows, "类型", &kind_text, false);
         if let Some(bytes) = entry.bytes
