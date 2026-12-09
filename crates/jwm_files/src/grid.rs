@@ -22,7 +22,7 @@ struct ZoomLevel {
 }
 
 const DEFAULT_ZOOM: u8 = 1;
-const ZOOM_LEVELS: [ZoomLevel; 3] = [
+const ZOOM_LEVELS: [ZoomLevel; 4] = [
     ZoomLevel {
         edge: 40,
         icon_px: 32,
@@ -44,15 +44,25 @@ const ZOOM_LEVELS: [ZoomLevel; 3] = [
         label_width: 16,
         label: "150%",
     },
+    ZoomLevel {
+        edge: 120,
+        icon_px: 72,
+        tile_height: 142,
+        label_width: 18,
+        label: "200%",
+    },
 ];
 const _: () = assert!(
     ZOOM_LEVELS[0].tile_height != ZOOM_LEVELS[1].tile_height
         && ZOOM_LEVELS[0].tile_height != ZOOM_LEVELS[2].tile_height
+        && ZOOM_LEVELS[0].tile_height != ZOOM_LEVELS[3].tile_height
         && ZOOM_LEVELS[1].tile_height != ZOOM_LEVELS[2].tile_height
+        && ZOOM_LEVELS[1].tile_height != ZOOM_LEVELS[3].tile_height
+        && ZOOM_LEVELS[2].tile_height != ZOOM_LEVELS[3].tile_height
 );
 
 fn spec(level: u8) -> ZoomLevel {
-    ZOOM_LEVELS[usize::from(level.min(2))]
+    ZOOM_LEVELS[usize::from(level.min((ZOOM_LEVELS.len() - 1) as u8))]
 }
 
 fn tile_label(tile: &gtk::Box) -> Option<gtk::Label> {

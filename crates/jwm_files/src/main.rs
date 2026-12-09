@@ -10,6 +10,7 @@ mod browser_chrome;
 mod browser_launch;
 mod browser_toolbar;
 mod checksum_ui;
+mod command_palette;
 mod comparison;
 mod content_search_ui;
 mod context_scope;
@@ -49,6 +50,7 @@ mod gtk_bookmarks;
 mod index_native_name_acceptance;
 mod index_search_ui;
 mod index_worker;
+mod inspector_ui;
 mod knowledge_ui;
 mod listing_preview;
 mod move_intent_ui;
@@ -134,6 +136,7 @@ mod tab_transfer;
 mod tab_transfer_acceptance;
 mod tabs;
 mod tabs_batch_ui;
+mod task_center_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod thumbnail_acceptance;
 mod thumbnail_loader;
@@ -150,6 +153,8 @@ mod trash_undo_ui;
 mod tree;
 #[cfg(all(test, target_os = "linux"))]
 mod ui_evolution_acceptance;
+#[cfg(all(test, target_os = "linux"))]
+mod ui_upgrade_acceptance;
 mod view_preferences;
 #[cfg(all(test, target_os = "linux"))]
 mod view_preferences_acceptance;
@@ -199,6 +204,7 @@ struct Browser {
     order: DirectoryOrder,
     committed_order: DirectoryOrder,
     entries: Arc<Vec<FileEntry>>,
+    unfiltered_entries: Option<Arc<Vec<FileEntry>>>,
     parent: Option<Arc<DirectoryHandle>>,
     selection_summary: gtk::Label,
     disk_space: gtk::Label,
@@ -1674,8 +1680,8 @@ fn open_window_for_tabs(
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("JWM Files")
-        .default_width(900)
-        .default_height(620)
+        .default_width(1040)
+        .default_height(680)
         .build();
     browser_chrome::style(&window);
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1684,6 +1690,7 @@ fn open_window_for_tabs(
         location_bar,
         address,
         history,
+        task_center: task_center_button,
         file_actions,
         hidden,
         view_toggle,
@@ -1939,10 +1946,16 @@ fn open_window_for_tabs(
     let workspace_stack = gtk::Stack::builder()
         .hhomogeneous(false)
         .vhomogeneous(false)
+        .hexpand(true)
+        .vexpand(true)
         .build();
     workspace_stack.add_named(&comparison_split, Some("local"));
     workspace_stack.add_named(&remote_view.widget, Some("remote"));
-    panes.set_end_child(Some(&workspace_stack));
+    let workspace_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    workspace_row.set_hexpand(true);
+    workspace_row.set_vexpand(true);
+    workspace_row.append(&workspace_stack);
+    panes.set_end_child(Some(&workspace_row));
     panes.set_position(180);
     panes.set_resize_start_child(false);
     let modes = gtk::Stack::builder()
@@ -2066,6 +2079,7 @@ fn open_window_for_tabs(
         order: initial_view.order,
         committed_order: initial_view.order,
         entries: Arc::default(),
+        unfiltered_entries: None,
         parent: None,
         selection_summary: summary.clone(),
         disk_space: disk_space.clone(),
@@ -2200,6 +2214,29 @@ fn open_window_for_tabs(
         grid.upcast_ref(),
     );
     selection_actions::install(&window, &state, &selection, &model, &views, &finder);
+    let inspector = inspector_ui::Inspector::install(app, &window, &state, &selection);
+    workspace_row.append(&inspector.container);
+    let task_center = task_center_ui::TaskCenter::install(&task_center_button, &state);
+    command_palette::install(app, &window, &state, locations.clone(), {
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        move |path| start_scan(&state, path, &address, &status)
+    });
+    {
+        let nav_action = gio::SimpleAction::new(
+            "navigate-local-path",
+            Some(glib::VariantTy::new("ay").expect("path bytes")),
+        );
+        let (state, address, status) = (state.clone(), address.clone(), status.clone());
+        nav_action.connect_activate(move |_, param| {
+            let Some(bytes) = param.and_then(|v| v.get::<Vec<u8>>()) else {
+                return;
+            };
+            use std::os::unix::ffi::OsStringExt;
+            let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+            start_scan(&state, path, &address, &status);
+        });
+        window.add_action(&nav_action);
+    }
     let comparison = comparison::install(
         &window,
         &comparison_split,
@@ -3943,6 +3980,7 @@ fn open_window_for_tabs(
             model.replace(entries);
             listing_preview.restore();
             finder.snapshot_changed();
+            inspector.refresh();
             if retain_primary
                 && let Some(views) = weak_primary.upgrade()
                 && !primary_has_focus(&window, &views)
@@ -4373,6 +4411,15 @@ fn open_window_for_tabs(
                 .as_ref()
                 .and_then(|work| work.copy.as_ref().map(|copy| (copy, work.operation))),
         );
+        let active_task = browser.mutation.as_ref().map(|work| {
+            let detail = work
+                .copy
+                .as_ref()
+                .map(|copy| copy.detail.as_str())
+                .unwrap_or("正在执行文件操作…");
+            (work.operation, detail)
+        });
+        task_center.sync_activity(active_task, browser.transfer_queue.queued_count());
         if browser.pending.is_none()
             && browser.mutation.is_none()
             && !browser.dialog_open
