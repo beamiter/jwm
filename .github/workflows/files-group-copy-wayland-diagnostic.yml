@@ -26,4 +26,5 @@ jobs:
         run: |
           git rev-parse HEAD 'HEAD^{tree}'
           cargo fmt -- --check
+          cargo test --locked --no-run
           bash tests/wayland-smoke.sh
