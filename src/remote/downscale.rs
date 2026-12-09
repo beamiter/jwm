@@ -98,7 +98,18 @@ impl CpuScaler {
         image: &RgbImage,
         width: u32,
         height: u32,
+        output: Vec<u8>,
+    ) -> RgbImage {
+        self.scale_with_policy(image, width, height, output, true)
+    }
+
+    fn scale_with_policy(
+        &mut self,
+        image: &RgbImage,
+        width: u32,
+        height: u32,
         mut output: Vec<u8>,
+        allow_half_fast: bool,
     ) -> RgbImage {
         let dimensions = (image.width(), image.height(), width, height);
         let (source_width, source_height) = (image.width() as usize, image.height() as usize);
@@ -129,6 +140,27 @@ impl CpuScaler {
             .pool
             .as_ref()
             .map_or(1, rayon::ThreadPool::current_num_threads);
+        let pool = self.pool.as_ref().filter(|_| parallel);
+        if allow_half_fast && source_width == width * 2 && source_height == height * 2 {
+            let stride = width * 3;
+            output.resize(height * stride, 0);
+            if let Some(pool) = pool {
+                let rows_per_chunk = height.div_ceil(workers);
+                pool.install(|| {
+                    output
+                        .par_chunks_mut(rows_per_chunk * stride)
+                        .enumerate()
+                        .for_each(|(chunk, target)| {
+                            let start = chunk * rows_per_chunk * stride * 4;
+                            shrink_half(&image.as_raw()[start..], target, stride);
+                        });
+                });
+            } else {
+                shrink_half(image.as_raw(), &mut output, stride);
+            }
+            return RgbImage::from_raw(width as u32, height as u32, output)
+                .expect("output buffer matches its dimensions");
+        }
         if self.dimensions != Some(dimensions) {
             self.spans = Some((
                 Spans::new(source_width, width),
@@ -140,7 +172,7 @@ impl CpuScaler {
         }
         let (columns, rows) = self.spans.as_ref().expect("scaler geometry initialized");
         output.resize(height * width * 3, 0);
-        if let Some(pool) = self.pool.as_ref().filter(|_| parallel) {
+        if let Some(pool) = pool {
             let narrow = &mut self.narrow;
             let accumulator = &mut self.accumulator;
             pool.install(|| {
@@ -186,6 +218,33 @@ impl CpuScaler {
         }
         RgbImage::from_raw(width as u32, height as u32, output)
             .expect("output buffer matches its dimensions")
+    }
+}
+
+// Keep the original horizontal and vertical rounding. A single 4-pixel
+// average gives different bytes on odd sums, even with the same weights.
+#[inline]
+fn rounded_mean(left: u8, right: u8) -> u8 {
+    (u16::from(left) + u16::from(right)).div_ceil(2) as u8
+}
+
+fn shrink_half(source: &[u8], output: &mut [u8], stride: usize) {
+    for (rows, destination) in source
+        .chunks_exact(stride * 4)
+        .zip(output.chunks_exact_mut(stride))
+    {
+        let (top, bottom) = rows.split_at(stride * 2);
+        for ((pixel, top), bottom) in destination
+            .chunks_exact_mut(3)
+            .zip(top.chunks_exact(6))
+            .zip(bottom.chunks_exact(6))
+        {
+            for channel in 0..3 {
+                let first = rounded_mean(top[channel], top[channel + 3]);
+                let second = rounded_mean(bottom[channel], bottom[channel + 3]);
+                pixel[channel] = rounded_mean(first, second);
+            }
+        }
     }
 }
 
@@ -328,6 +387,82 @@ mod tests {
             &Rgb([4, 5, 6])
         );
         assert!(fallback.pool.is_none());
+    }
+
+    fn half_test_source(width: u32, height: u32) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, y| {
+            Rgb([
+                (x.wrapping_mul(31) ^ y) as u8,
+                (y.wrapping_mul(13) ^ x) as u8,
+                (x + y) as u8,
+            ])
+        })
+    }
+
+    #[test]
+    fn exact_half_fast_path_matches_two_pass_pixels_and_geometry_changes() {
+        let mut baseline = CpuScaler::default();
+        let mut candidate = CpuScaler::default();
+        for (w, h, out_w, out_h) in [
+            (2, 2, 1, 1),
+            (18, 14, 9, 7),
+            (62, 40, 31, 20),
+            (130, 130, 65, 64),
+            (1920, 1080, 960, 540),
+            (38, 14, 19, 7),
+            (130, 130, 65, 64),
+        ] {
+            let source = half_test_source(w, h);
+            assert_eq!(
+                candidate.scale_into(&source, out_w, out_h, Vec::new()),
+                baseline.scale_with_policy(&source, out_w, out_h, Vec::new(), false)
+            );
+        }
+        let rounds_twice =
+            RgbImage::from_raw(2, 2, vec![0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(
+            candidate
+                .scale_into(&rounds_twice, 1, 1, Vec::new())
+                .as_raw(),
+            &[1, 1, 1]
+        );
+    }
+
+    #[test]
+    #[ignore = "release CPU stage benchmark; exact pixel comparison on paired samples"]
+    fn benchmark_half_scaler_same_input_pairs() {
+        use std::{hint::black_box, time::Instant};
+
+        for (w, h, label) in [(640, 360, "small"), (3840, 2160, "uhd")] {
+            let source = half_test_source(w, h);
+            let mut scalers = [CpuScaler::default(), CpuScaler::default()];
+            let mut output = [Vec::new(), Vec::new()];
+            for iteration in 0..36 {
+                let mut ns = [0; 2];
+                for index in [iteration % 2, (iteration + 1) % 2] {
+                    let buffer = std::mem::take(&mut output[index]);
+                    let start = Instant::now();
+                    let next = scalers[index].scale_with_policy(
+                        black_box(&source),
+                        w / 2,
+                        h / 2,
+                        buffer,
+                        index == 1,
+                    );
+                    ns[index] = start.elapsed().as_nanos();
+                    output[index] = black_box(next).into_raw();
+                }
+                assert_eq!(output[0], output[1]);
+                if iteration >= 4 {
+                    println!(
+                        "remote-half-scaling case={label} source={w}x{h} pair={} baseline_ns={} candidate_ns={}",
+                        iteration - 4,
+                        ns[0],
+                        ns[1]
+                    );
+                }
+            }
+        }
     }
 
     /// Deterministic CPU-only microbenchmark, not X11/network performance.
