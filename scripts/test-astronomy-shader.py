@@ -383,9 +383,12 @@ for es in (False,True):
  enable=gl('glEnable',None,[U]); disable=gl('glDisable',None,[U])
  scissor=gl('glScissor',None,[I,I,I,I]); clear=gl('glClear',None,[U])
  clear_color=gl('glClearColor',None,[F,F,F,F]); read=gl('glReadPixels',None,[I,I,I,I,U,U,P])
- def layout_image(width,height,outputs,repair=None,materials=None,instant=BASE+120,clouds_enabled=True,earth_minutes=1440,moon_minutes=39343,offset_seconds=0,sky_enabled=None,earth_rotating=False,earth_latitude=DEFAULT_LATITUDE,earth_longitude=DEFAULT_LONGITUDE,frozen_sun=None,legacy_earth=False,sky_minutes=0,sky_seconds=None,earth_roll=0,earth_axis=(0,1,0),moon_latitude=math.degrees(0.18),moon_longitude=0,moon_roll=0,moon_axis=(0,1,0),moon_rotating=True,body_frames=None,panorama=None,body_zoom=1.0,detail=None):
+ def layout_image(width,height,outputs,repair=None,materials=None,instant=BASE+120,clouds_enabled=True,earth_minutes=1440,moon_minutes=39343,offset_seconds=0,sky_enabled=None,earth_rotating=False,earth_latitude=DEFAULT_LATITUDE,earth_longitude=DEFAULT_LONGITUDE,frozen_sun=None,legacy_earth=False,sky_minutes=0,sky_seconds=None,earth_roll=0,earth_axis=(0,1,0),moon_latitude=math.degrees(0.18),moon_longitude=0,moon_roll=0,moon_axis=(0,1,0),moon_rotating=True,body_frames=None,panorama=None,body_zoom=1.0,detail=None,dither_override=None):
   target=surface(d,cfg,attrs(0x3057,width,0x3056,height,0x3038));assert target
   assert current(d,target,target,ctx)
+  old_dither=bool(gl('glIsEnabled',U,[U])(0x0BD0))
+  if dither_override is not None:
+   (enable if dither_override else disable)(0x0BD0)
   gl('glViewport',None,[I,I,I,I])(0,0,width,height)
   unif1i(loc(prog,b'clouds_enabled'),int(clouds_enabled))
   unif1i(loc(prog,b'panorama_enabled'),int(panorama is not None))
@@ -431,6 +434,8 @@ for es in (False,True):
   assert gl('glGetError',U,[])()==0
   output=Image.frombytes('RGBA',(width,height),bytes(pixels)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
   assert output.getchannel('A').getextrema()==(255,255)
+  if dither_override is not None:
+   (enable if old_dither else disable)(0x0BD0)
   current(d,None,None,None);egl('eglDestroySurface',U,[P,P])(d,target)
   return output,plan
  # High-frequency maps expose minification shimmer. Compare the actual surface
@@ -999,6 +1004,22 @@ void main() {
     'repeated_center':phase_compare(moving[4],around_zero[3]),
     'around_zero':[phase_compare(im,around_zero[3]) for im in around_zero],
     'interior_control':[phase_compare(moving[i],moving[i+1]) for i in (7,9)]}),flush=True)
+  if max(wrap_peaks)>1 and not textured:
+   def counterfactual_frame(t,dual,force_dither):
+    outputs=[(0,0,960,540),(960,0,960,540)] if dual else [(0,0,960,540)]
+    choose_materials={(0,0):'earth',(960,0):'moon'} if dual else {(0,0):'earth'}
+    return layout_image(1920 if dual else 960,540,outputs,materials=choose_materials,
+      sky_minutes=1440,sky_seconds=t,sky_enabled=False,
+      dither_override=force_dither)[0].convert('RGB')
+   controls=[]
+   for dual in (False,True):
+    for forced in (False,True):
+     before=counterfactual_frame(-0.001,dual,forced)
+     after=counterfactual_frame(0.001,dual,forced)
+     controls.append({'dual':dual,'dither':forced,'diff':phase_compare(before,after),
+       'witness':[before.getpixel((108,32)),after.getpixel((108,32))]})
+   print(json.dumps({'diagnostic':'sky-framebuffer-controls','api':kind,'renderer':renderer,
+     'version':version,'samples':controls}),flush=True)
   assert max(wrap_peaks)<=1, 'sky jumps across phase wrap'
   for before,after in ((7,8),(9,10)):
    assert max(v[1] for v in ImageChops.difference(moving[before],moving[after]).getextrema())<=1, 'sky jumps across longitude seam/atan branch'

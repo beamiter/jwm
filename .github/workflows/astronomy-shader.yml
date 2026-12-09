@@ -65,11 +65,7 @@ concurrency:
 jobs:
   mesa:
     name: Real-time astronomy on desktop GL and GLES
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       EGL_PLATFORM: surfaceless
@@ -146,7 +142,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: astronomy-shader-${{ github.event_name }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.runner }}
+          name: astronomy-shader-${{ github.event_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.ASTRONOMY_TEST_OUTPUT }}/*.png
             ${{ env.ASTRONOMY_TEST_OUTPUT }}/deep-sky/
