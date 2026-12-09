@@ -1197,8 +1197,11 @@ In a narrow window, the toolbar switches between reading and the source list.
 The selected source, text selection, and scroll positions stay available when
 you return. Widen the window to see all three panes.
 
-1. Choose **加入知识空间…** in a local directory's context menu. Select a
-   space or enter a name and choose **新建空间**, then confirm with **加入空间**.
+1. In a new workspace, enter a name and choose **新建空间**. To use the
+   directory already open in the file tab, choose **选择当前目录作为来源…**,
+   check the displayed path, and confirm with **加入空间**. You can also choose
+   **加入知识空间…** in a local directory's context menu. Neither path starts
+   indexing until you explicitly choose **更新所选来源索引**.
 2. Select a Markdown or plain-text file under an attached directory in Files.
    Choose **加入集合…**, select the destination space, and choose **收藏文件**.
    Select or create a collection before confirming to include the file there.
