@@ -86,6 +86,7 @@ struct TagStore {
     storage_path: Option<PathBuf>,
     entries: BTreeMap<String, Vec<TagColor>>,
     bound: HashMap<usize, (glib::WeakRef<gtk::Box>, String)>,
+    count_labels: Vec<(TagColor, glib::WeakRef<gtk::Label>)>,
 }
 
 impl TagStore {
@@ -151,6 +152,35 @@ impl TagStore {
             };
             if bound_key == key {
                 Self::sync_widget(&widget, &tags);
+            }
+            true
+        });
+        self.sync_counts();
+    }
+
+    fn count_for(&self, color: TagColor) -> usize {
+        self.entries
+            .values()
+            .filter(|tags| tags.contains(&color))
+            .count()
+    }
+
+    fn sync_counts(&mut self) {
+        let counts: HashMap<TagColor, usize> = TagColor::ALL
+            .into_iter()
+            .map(|c| (c, self.count_for(c)))
+            .collect();
+        self.count_labels.retain(|(color, weak)| {
+            let Some(label) = weak.upgrade() else {
+                return false;
+            };
+            let n = counts.get(color).copied().unwrap_or(0);
+            if n == 0 {
+                label.set_text("");
+                label.set_visible(false);
+            } else {
+                label.set_text(&n.to_string());
+                label.set_visible(true);
             }
             true
         });
@@ -237,6 +267,211 @@ pub(crate) fn unbind_dots(container: &gtk::Box) {
         container.remove(&child);
     }
     container.set_visible(false);
+}
+
+pub(crate) fn paths_with_tag(color: TagColor) -> Vec<PathBuf> {
+    STORE.with_borrow_mut(|store| {
+        store.ensure_loaded();
+        store
+            .entries
+            .iter()
+            .filter(|(_, tags)| tags.contains(&color))
+            .map(|(path, _)| PathBuf::from(path))
+            .collect()
+    })
+}
+
+fn open_tag_browser(
+    parent: &gtk::ApplicationWindow,
+    color: TagColor,
+    navigate: std::rc::Rc<dyn Fn(PathBuf)>,
+) {
+    let dialog = gtk::Window::builder()
+        .title(format!("JWM Files · 标签「{}」", color.label()))
+        .transient_for(parent)
+        .destroy_with_parent(true)
+        .default_width(560)
+        .default_height(400)
+        .build();
+    dialog.set_application(parent.application().as_ref());
+    crate::browser_chrome::style(&dialog);
+    dialog.set_widget_name("jwm-files-tagged-browser");
+
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    root.set_margin_start(14);
+    root.set_margin_end(14);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let dot = gtk::Label::new(Some("●"));
+    dot.add_css_class("jwm-tag-dot");
+    dot.add_css_class(color.css_class());
+    let heading = gtk::Label::new(Some(&format!("颜色标签：{}", color.label())));
+    heading.add_css_class("heading");
+    heading.set_xalign(0.0);
+    heading.set_hexpand(true);
+    header.append(&dot);
+    header.append(&heading);
+    root.append(&header);
+
+    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    list_box.set_widget_name("jwm-files-tagged-browser-list");
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&list_box)
+        .build();
+    root.append(&scroll);
+
+    let paths = paths_with_tag(color);
+    if paths.is_empty() {
+        let empty = gtk::Label::new(Some("暂无标记此颜色标签的文件或文件夹。"));
+        empty.add_css_class("dim-label");
+        empty.set_margin_top(20);
+        list_box.append(&empty);
+    } else {
+        for path in paths {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.add_css_class("jwm-inspector-card");
+            let is_dir = path.is_dir();
+            let icon = gtk::Image::from_icon_name(if is_dir {
+                "folder-symbolic"
+            } else {
+                "text-x-generic-symbolic"
+            });
+            icon.set_pixel_size(16);
+            row.append(&icon);
+
+            let info = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            info.set_hexpand(true);
+            let name = path
+                .file_name()
+                .map(jwm_file_core::display_native_name)
+                .unwrap_or_else(|| jwm_file_core::display_native_name(path.as_os_str()));
+            let title = gtk::Label::new(Some(&name));
+            title.set_xalign(0.0);
+            title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            let full = gtk::Label::new(Some(&jwm_file_core::display_native_name(path.as_os_str())));
+            full.add_css_class("dim-label");
+            full.set_xalign(0.0);
+            full.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            info.append(&title);
+            info.append(&full);
+            row.append(&info);
+
+            let open_target = if is_dir {
+                Some(path.clone())
+            } else {
+                path.parent().map(Path::to_path_buf)
+            };
+            if let Some(dest) = open_target {
+                let go = gtk::Button::with_label(if is_dir { "打开" } else { "所在目录" });
+                go.add_css_class("flat");
+                go.set_valign(gtk::Align::Center);
+                let nav = navigate.clone();
+                let dlg = dialog.downgrade();
+                go.connect_clicked(move |_| {
+                    nav(dest.clone());
+                    if let Some(d) = dlg.upgrade() {
+                        d.close();
+                    }
+                });
+                row.append(&go);
+            }
+
+            let remove_btn = gtk::Button::from_icon_name("window-close-symbolic");
+            remove_btn.add_css_class("flat");
+            remove_btn.set_valign(gtk::Align::Center);
+            remove_btn.set_tooltip_text(Some("取消此标签"));
+            let row_weak = row.downgrade();
+            let list_weak = list_box.downgrade();
+            let p_clone = path.clone();
+            remove_btn.connect_clicked(move |_| {
+                toggle_tag(&p_clone, color);
+                if let (Some(list), Some(row)) = (list_weak.upgrade(), row_weak.upgrade()) {
+                    list.remove(&row);
+                }
+            });
+            row.append(&remove_btn);
+            list_box.append(&row);
+        }
+    }
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let dlg = dialog.downgrade();
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape
+                && let Some(d) = dlg.upgrade()
+            {
+                d.close();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(keys);
+    dialog.set_child(Some(&root));
+    dialog.present();
+}
+
+pub(super) fn sidebar_section(
+    window: &gtk::ApplicationWindow,
+    navigate: impl Fn(PathBuf) + 'static,
+) -> gtk::Expander {
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let nav: std::rc::Rc<dyn Fn(PathBuf)> = std::rc::Rc::new(navigate);
+    for color in TagColor::ALL {
+        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let dot = gtk::Label::new(Some("●"));
+        dot.add_css_class("jwm-tag-dot");
+        dot.add_css_class(color.css_class());
+        let label = gtk::Label::new(Some(color.label()));
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        let count = gtk::Label::new(None);
+        count.add_css_class("dim-label");
+        count.add_css_class("jwm-numeric");
+        count.set_visible(false);
+        STORE.with_borrow_mut(|store| {
+            store.ensure_loaded();
+            let n = store.count_for(color);
+            if n > 0 {
+                count.set_text(&n.to_string());
+                count.set_visible(true);
+            }
+            store.count_labels.push((color, count.downgrade()));
+        });
+        row_box.append(&dot);
+        row_box.append(&label);
+        row_box.append(&count);
+
+        let btn = gtk::Button::builder()
+            .child(&row_box)
+            .has_frame(false)
+            .build();
+        btn.set_widget_name(&format!("jwm-files-sidebar-tag-{}", color.key()));
+        btn.add_css_class("jwm-sidebar-action");
+        btn.set_tooltip_text(Some(&format!("查看所有「{}」标签项目", color.label())));
+        let win = window.downgrade();
+        let nav = nav.clone();
+        btn.connect_clicked(move |_| {
+            if let Some(win) = win.upgrade() {
+                open_tag_browser(&win, color, nav.clone());
+            }
+        });
+        list.append(&btn);
+    }
+    let expander = gtk::Expander::builder()
+        .label("颜色标签")
+        .expanded(false)
+        .child(&list)
+        .build();
+    expander.set_widget_name("jwm-files-sidebar-tags");
+    expander
 }
 
 pub(crate) fn append_tag_submenu(menu: &gio::Menu) {

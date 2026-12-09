@@ -2943,6 +2943,7 @@ pub(super) fn install(
     crate::content_search_ui::install(window, state);
     tools.append(Some("搜索内容…"), Some("win.content-search"));
     tools.append(Some("空间分析…（Alt+U）"), Some("win.space-analyzer"));
+    tools.append(Some("查找重复文件…（Alt+D）"), Some("win.find-duplicates"));
     crate::default_handler_ui::install(window);
     tools.append(Some("默认文件管理器…"), Some("win.folder-default"));
     tools.append(Some("快捷键一览（F1）"), Some("win.show-shortcuts"));
