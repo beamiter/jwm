@@ -149,6 +149,11 @@ thin lines. Its NVENC target is 10 Mbit/s, with a larger rate-control buffer
 to preserve more detail on static desktop keyframes. The viewer prefers
 NVIDIA hardware decoding. H.264 4:2:0 uses a 6 Mbit/s target and tries VA-API
 first. Negotiation falls back from HEVC to H.264 and then to JPEG as needed.
+For a lower video rate, use `jwm-remote ssh user@desktop --low-bandwidth`.
+This sets a 3.8 Mbit/s target for either negotiated hardware codec, retaining
+the HEVC 4:4:4 preference. A peer without hardware video can still fall back
+to JPEG. The option can be saved in an SSH profile for the Remote Control Hub.
+Install updated, hardware-enabled helpers on both sides for the bitrate target.
 Native Wayland control and presentation-proof modes use JPEG. A fixed native
 Wayland source can instead opt into H.264 for view-only use when both endpoints
 support it and the compositor allows compatible DMA-BUF capture. See the
@@ -2465,7 +2470,8 @@ before `run`. The saved `connect`/`ssh` defaults match those commands: input is
 permitted unless `--view-only` is present; clipboard is off unless `--clipboard`
 was explicitly saved. Use `--view-only` when saving a viewing-only profile.
 
-Saved direct X11 and SSH profiles use automatic codec selection. The `--jpeg`
+Saved direct X11 and SSH profiles use automatic codec selection. An SSH profile
+can opt into `--low-bandwidth`. The `--jpeg`
 override is for a single `connect` or `ssh` command. Saving a profile with
 `--jpeg` is rejected.
 

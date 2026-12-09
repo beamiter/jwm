@@ -80,6 +80,21 @@ impl Format {
     fn accepts_transfer(&self, transfer: Pixel) -> bool {
         transfer == self.pixels || (self.pixels == Pixel::YUV420P && transfer == Pixel::NV12)
     }
+
+    fn cbr_parameters(&self, percent: u16, override_kbps: Option<&str>) -> (usize, i32) {
+        // Keep the codec's buffer duration when changing its session bitrate.
+        // The bounded override keeps the resulting VBV within FFmpeg's i32 field.
+        let bitrate = override_kbps
+            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|kbps| (1_000..=20_000).contains(kbps))
+            .map_or(self.bitrate, |kbps| kbps * 1_000);
+        let vbv = self.rate_control_buffer_bits as u64 * bitrate as u64 / self.bitrate as u64;
+        (
+            bitrate * usize::from(percent) / 100,
+            (vbv * u64::from(percent) / 100) as i32,
+        )
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -568,12 +583,11 @@ impl Encoder {
             .filter(|fps| (1..=120).contains(fps))
             .ok_or_else(|| invalid("unsupported hardware video frame rate"))?;
         let (bitrate, vbv, tune, rc) = match rate_control {
-            NvencRateControl::Cbr(percent) if (1..=100).contains(&percent) => (
-                format.bitrate * usize::from(percent) / 100,
-                format.rate_control_buffer_bits * i32::from(percent) / 100,
-                "ull",
-                "cbr",
-            ),
+            NvencRateControl::Cbr(percent) if (1..=100).contains(&percent) => {
+                let override_kbps = std::env::var("JWM_REMOTE_NVENC_BITRATE_KBPS").ok();
+                let (bitrate, vbv) = format.cbr_parameters(percent, override_kbps.as_deref());
+                (bitrate, vbv, "ull", "cbr")
+            }
             NvencRateControl::Cbr(_) => {
                 return Err(invalid("hardware video bitrate percentage is out of range"));
             }
@@ -1504,6 +1518,29 @@ const HEVC444_PROBE: &[u8] = b"\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvenc_bitrate_override_preserves_buffer_duration_and_governor_percentage() {
+        assert_eq!(H264.cbr_parameters(100, None), (6_000_000, 400_000));
+        assert_eq!(HEVC444.cbr_parameters(85, None), (8_500_000, 1_133_333));
+        for value in [
+            "",
+            "3800kbps",
+            "+3800",
+            " 3800",
+            "999",
+            "20001",
+            "99999999999999999999",
+        ] {
+            assert_eq!(H264.cbr_parameters(85, Some(value)), (5_100_000, 340_000));
+        }
+        assert_eq!(H264.cbr_parameters(100, Some("3800")), (3_800_000, 253_333));
+        assert_eq!(H264.cbr_parameters(85, Some("3800")), (3_230_000, 215_333));
+        assert_eq!(
+            HEVC444.cbr_parameters(100, Some("3800")),
+            (3_800_000, 506_666)
+        );
+    }
 
     #[test]
     fn hardware_codec_rejects_odd_or_excessive_frames_and_unframed_bytes() {
