@@ -45,8 +45,8 @@ jobs:
           cargo test "${args[@]}" remote::downscale::tests:: -- --test-threads=1 | tee -a "$out"
           cargo test "${args[@]}" remote::downscale::tests::benchmark_half_scaler_same_input_pairs \
             -- --exact --ignored --nocapture --test-threads=1 | tee -a "$out"
-          test "$(grep -c '^remote-half-scaling case=small ' "$out")" -eq 32
-          test "$(grep -c '^remote-half-scaling case=uhd ' "$out")" -eq 32
+          test "$(grep -Ec '(^| \.\.\. )remote-half-scaling case=small ' "$out")" -eq 32
+          test "$(grep -Ec '(^| \.\.\. )remote-half-scaling case=uhd ' "$out")" -eq 32
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
