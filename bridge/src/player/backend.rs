@@ -481,11 +481,16 @@ impl Mpv {
             command.args([
                 "--pause=yes",
                 "--idle=no",
-                "--drag-and-drop=no",
                 "--autoload-files=no",
                 "--sub-auto=no",
                 "--audio-file-auto=no",
             ]);
+            // Metadata inspection has no window or drop target. Older mpv
+            // releases lack this option, while graphical playback requires it
+            // to keep external drops from replacing the verified source.
+            if !headless {
+                command.arg("--drag-and-drop=no");
+            }
             command.arg(format!("--force-media-title={}", invocation.title));
         }
         let child = spawn_decoder(command, child_socket, knowledge.map(|value| &value.input))

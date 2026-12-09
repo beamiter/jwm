@@ -122,9 +122,16 @@ APT_EVA=(
 APT_BAR=(
     libglib2.0-dev libcairo2-dev libpango1.0-dev
     libgdk-pixbuf-2.0-dev libharfbuzz-dev libgtk-3-dev
-    # Only selectable GTK bar frontends need GTK4; the shared sidebars and
-    # native notes/image viewer use Cairo/Pango directly (no GTK4 minimum).
+    # GTK4 serves Files, native Video, and compatible bar frontends.
     libgtk-4-dev
+)
+
+# Files PDF tools and the native Video build and playback dependencies.
+APT_CONTENT=(
+    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+    gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl
+    poppler-utils qpdf
 )
 
 # Runtime helpers useful for nested testing / running a session.
@@ -177,6 +184,7 @@ if [[ "$DO_APT" == true ]]; then
         warn "  wayland:   libwayland libdrm libgbm libEGL libGLES libinput libseat libudev pixman"
         warn "  misc:      libasound2 libdbus-1 fontconfig freetype openssl"
         warn "  eva:       libpulse PipeWire/SPA development headers meson"
+        warn "  content:   GTK4 GStreamer 1.20+ development libraries and playback plugins, Poppler utils, qpdf"
         warn "  runtime:   brightnessctl (+ device permission rules) ffmpeg mpv xwayland"
         if [[ "$WITH_TAURI" == "1" ]]; then
             warn "  tauri:     WebKitGTK 4.1 libxdo Ayatana AppIndicator librsvg"
@@ -194,6 +202,7 @@ if [[ "$DO_APT" == true ]]; then
         "${APT_MISC[@]}"
         "${APT_EVA[@]}"
         "${APT_BAR[@]}"
+        "${APT_CONTENT[@]}"
         "${APT_RUNTIME[@]}"
     )
     if [[ "$WITH_PORTAL" == "1" ]]; then

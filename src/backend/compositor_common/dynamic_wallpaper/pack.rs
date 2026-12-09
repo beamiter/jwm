@@ -1,7 +1,7 @@
-use super::{heif, is_heif};
+use super::{heif, is_heif, is_still_image};
 use base64::prelude::*;
 use std::{
-    env, fs, io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -22,7 +22,7 @@ fn hourly_frames(folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut untimed = Vec::new();
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
-        if !crate::jwm::features::wallpaper::is_image(&path) || is_heif(&path) || !path.is_file() {
+        if !is_still_image(&path) || !path.is_file() {
             continue;
         }
         if let Some(hour) = hour(&path) {
@@ -60,9 +60,13 @@ fn hourly_xmp() -> io::Result<String> {
     ))
 }
 
-/// Create a portable h24 HEIC and publish the completed file into the picker
-/// library (or the requested destination) without replacing an existing file.
-pub fn pack_hourly_folder(folder: &Path, output: Option<&Path>) -> io::Result<PathBuf> {
+/// Create a portable h24 HEIC without replacing an existing file.
+/// The caller supplies the default directory when no explicit output is given.
+pub fn pack_hourly_folder(
+    folder: &Path,
+    output: Option<&Path>,
+    default_directory: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
     let folder = folder.canonicalize()?;
     let paths = hourly_frames(&folder)?;
     let output = if let Some(output) = output {
@@ -73,11 +77,7 @@ pub fn pack_hourly_folder(folder: &Path, output: Option<&Path>) -> io::Result<Pa
             .ok_or_else(|| io::Error::other("missing folder name"))?
             .to_owned();
         name.push(".heic");
-        crate::jwm::features::wallpaper::bundled_wallpaper_directory(
-            &dirs::home_dir().ok_or_else(|| io::Error::other("no home directory"))?,
-            env::var_os("XDG_CONFIG_HOME").as_deref(),
-        )
-        .join(name)
+        default_directory()?.join(name)
     };
     if !is_heif(&output) {
         return Err(io::Error::other("output must end in .heic or .heif"));
@@ -158,7 +158,8 @@ mod tests {
                 .unwrap();
         }
         let output = folder.path().join("day.heic");
-        pack_hourly_folder(folder.path(), Some(&output)).unwrap();
+        let explicit_only = || panic!("explicit output must not resolve the default directory");
+        pack_hourly_folder(folder.path(), Some(&output), explicit_only).unwrap();
         let bytes = fs::read(&output).unwrap();
         for h in 0..24 {
             let picture =
@@ -166,7 +167,7 @@ mod tests {
             let pixel = picture.into_rgb8().get_pixel(16, 16)[0];
             assert!(pixel.abs_diff(h as u8 * 10) < 6, "hour {h}, red {pixel}");
         }
-        assert!(pack_hourly_folder(folder.path(), Some(&output)).is_err());
+        assert!(pack_hourly_folder(folder.path(), Some(&output), explicit_only).is_err());
         assert_eq!(fs::read(output).unwrap(), bytes);
     }
 }

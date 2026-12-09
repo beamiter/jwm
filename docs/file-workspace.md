@@ -934,16 +934,25 @@ trees and exceeded directory-walk limits.
 
 The local Linux provider validates the planned source and selected destination,
 stages the whole tree privately, and publishes it with one no-replace rename.
-The destination directory must be owned by the effective user and unwritable
-by other users or groups. It refuses an existing same-name entry or a
-destination inside the source. Files and directories keep modes and timestamps
-where the destination filesystem supports them. A destination without symlink
-support refuses a tree containing links.
+Files can stage inside an owner-writable private destination or a sticky
+directory owned by you or the system administrator. For a group-writable
+destination you own, Files can stage under a protected ancestor on the same
+mount. This path records publication in History. If interrupted during staging,
+start a fresh copy after checking the reported operation. Files refuses an
+existing same-name entry or a destination inside the source. Files and
+directories keep modes and timestamps where the destination filesystem supports
+them. A destination without symlink support refuses a tree containing links.
 
-Use **Ctrl+C** and **Ctrl+V** on a selected directory. Use **操作 → 传输与记录 → 取消正在进行的文件传输**
-to cancel before publication. A process interruption can leave staging for
-inspection. A completed copy with a destination staging directory still counts
-as successful in a batch, with the staging path in its details.
+Use **Ctrl+C** and **Ctrl+V** to copy a selected directory. In list and icon
+views, right-click any item and choose **粘贴到当前目录** to paste into the open
+directory. Opening the menu preserves the current selection. For items cut in
+Files, the menu shows **移动到当前目录**. Item actions like Rename use the clicked
+item, or the current group when the clicked item is part of the selection.
+
+Use **操作 → 传输与记录 → 取消正在进行的文件传输** to cancel before
+publication. A process interruption can leave staging for inspection. A
+completed copy with a destination staging directory still counts as successful
+in a batch, with the staging path in its details.
 
 ### Move files and folders
 
@@ -954,11 +963,12 @@ retain the observed source identities for validation. A dispatched local cut
 is consumed once. Use **Ctrl+Shift+V** to keep the original and copy a single
 cut regular file under a new sibling name.
 
-The provider uses a no-replace rename on the same mount. Across mounts it
-publishes the destination, verifies the published object's identity and
-contents, and syncs the destination before retiring the source. The source
-and destination parents must be owned by the effective user and unwritable
-by other users or groups.
+The provider uses a no-replace rename on the same mount. The source parent
+must be owned by the effective user and writable only by its owner. The
+destination parent must be owned by the effective user and can allow group
+writes. Across mounts the provider checks destination protection, publishes
+the destination, verifies its identity and contents, and syncs it before
+retiring the source.
 
 Across mounts, Files also syncs the private source hold and original parent
 before deleting the held item, then syncs both directories again before
@@ -975,7 +985,8 @@ Paths use the same native-byte escapes as the file list. A recovery folder may
 contain a partial tree. Copy, verification, and retirement are separate
 filesystem steps. If the destination-side staging directory could not be
 removed, the status or batch details show its path. A completed move counts
-as successful and the batch can continue. Move undo is unavailable.
+as successful and the batch can continue. Undo requires a verified same-mount
+move into a destination parent writable only by its owner.
 
 The local provider's read-only content check can compare exact regular-file selections
 without changing either name. It rejects changed selections and file
@@ -1046,11 +1057,11 @@ native Wayland Files processes and verified the URI and resulting bytes.
 ### Move an ordinary directory
 
 On the same mount, the provider moves an observed directory with one
-no-replace rename. Both parents and the moved directory must be owned by
-the effective user and unwritable by other users or groups. A bounded
-metadata walk rejects nested mounts, special entries, incomplete trees and a
-target inside the source. Across mounts, contents are copied, verified and
-synced before guarded source retirement begins.
+no-replace rename. The same parent rules apply as for files, and the moved
+directory must be owned by the effective user and writable only by its owner.
+A bounded metadata walk rejects nested mounts, special entries, incomplete
+trees and a target inside the source. Across mounts, contents are copied,
+verified and synced before guarded source retirement begins.
 
 For a linked Git worktree, use Git's own
 [`git worktree move`](https://git-scm.com/docs/git-worktree) when supported,
@@ -1193,15 +1204,19 @@ both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot
 
 Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
 returns to the tab's directory view and selection.
+The **知识库** action in the desktop launcher opens the workspace directly.
+From a terminal, use `jwm-files --knowledge [directory]`. Without a directory,
+it uses your home folder as the starting location.
 In a narrow window, the toolbar switches between reading and the source list.
 The selected source, text selection, and scroll positions stay available when
 you return. Widen the window to see all three panes.
 
 1. In a new workspace, enter a name and choose **新建空间**. To use the
-   directory already open in the file tab, choose **选择当前目录作为来源…**,
-   check the displayed path, and confirm with **加入空间**. You can also choose
-   **加入知识空间…** in a local directory's context menu. Neither path starts
-   indexing until you explicitly choose **更新所选来源索引**.
+   directory already open in the file tab, choose **选择当前目录作为来源…**
+   and check the displayed path. Choose **加入空间并建立索引** to make its
+   contents searchable, or **加入空间** to attach it and index it later. Files
+   selects the newly attached source. You can also choose **加入知识空间…**
+   in a local directory's context menu.
 2. Select a Markdown or plain-text file under an attached directory in Files.
    Choose **加入集合…**, select the destination space, and choose **收藏文件**.
    Select or create a collection before confirming to include the file there.
@@ -1232,11 +1247,11 @@ Spaces, source references, collections, and excerpts are stored in
 `$XDG_DATA_HOME/jwm/knowledge/knowledge.sqlite`, or in
 `~/.local/share/jwm/knowledge/knowledge.sqlite` when the data directory is unset.
 
-Select a source directory and choose **更新所选来源索引** to make its text
-searchable. Enter a query and choose **搜索** to search the indexed sources
-within the active space. The results show which sources are unindexed or
-unavailable. The index covers the first 64 KiB of Markdown and plain-text
-documents. PDF results report how many pages were checked and whether their
+Choose **更新所选来源索引** for an individual source, or select **全部来源**
+and choose **更新全部来源索引**. Enter a query and choose **搜索** to search
+the indexed sources within the active space. The results show which sources are
+unindexed or unavailable. The index covers the first 64 KiB of Markdown and
+plain-text documents. PDF results report how many pages were checked and whether their
 text was available. Each PDF is scanned up to 128 pages or 2 MiB of text,
 subject to an extraction time limit. A PDF appears once even when several
 pages match. Enclose a phrase in quotation marks to match it literally.
@@ -1530,6 +1545,9 @@ Use **在播放器中打开** to preview the file or the selected time. Choose
 citation starts a player at the saved point or range after verifying the file
 version and the media timeline. The saved citation stays available if the
 source changed or is offline.
+The graphical mpv player requires a build that supports `--drag-and-drop=no`.
+Citations that restore a specific audio or subtitle track use the native
+`jwm-video` executable from the content suite.
 
 ### Save and restore tabs (opt-in)
 
