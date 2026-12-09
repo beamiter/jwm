@@ -213,6 +213,25 @@ pub(super) fn delete_selected_excerpt(view: &Rc<View>) {
     );
 }
 
+pub(super) fn confirm_remove_root(
+    parent: &gtk::Window,
+    space_name: &str,
+    root_display: &str,
+    accept: impl FnOnce() + 'static,
+) {
+    let detail = format!(
+        "从知识空间“{space_name}”移除来源目录“{root_display}”？\n\n原文件和已有收藏资料会保留，仅停止将该目录作为此空间的授权来源与索引范围。"
+    );
+    confirm(
+        parent,
+        "jwm-knowledge-confirm-root-removal",
+        "移除来源目录",
+        &detail,
+        "移除来源",
+        accept,
+    );
+}
+
 fn confirm(
     parent: &gtk::Window,
     name: &str,

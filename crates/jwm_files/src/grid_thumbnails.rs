@@ -33,6 +33,7 @@ pub(super) struct Thumbnails {
     model: glib::WeakRef<FileRowModel>,
     browser: RowDragView,
     enabled: Cell<bool>,
+    edge: Cell<u32>,
     scheduled: Cell<bool>,
     next: Cell<u64>,
     tiles: RefCell<HashMap<usize, Tile>>,
@@ -127,6 +128,7 @@ impl Thumbnails {
             model: model.downgrade(),
             browser,
             enabled: Cell::new(true),
+            edge: Cell::new(EDGE as u32),
             scheduled: Cell::new(false),
             next: Cell::new(0),
             tiles: RefCell::default(),
@@ -213,6 +215,24 @@ impl Thumbnails {
         } else {
             self.reset();
         }
+    }
+
+    pub(super) fn set_edge(self: &Rc<Self>, edge: u32) {
+        if self.edge.replace(edge) == edge {
+            return;
+        }
+        // Keep the existing picture during a size-only transition, but
+        // retire all replies queued for the old request generation.
+        for tile in self.tiles.borrow_mut().values_mut() {
+            let token = self.next.get() + 1;
+            self.next.set(token);
+            tile.token = token;
+            tile.done = false;
+        }
+        if let Some(loader) = self.loader.borrow().as_ref() {
+            loader.clear();
+        }
+        self.schedule();
     }
 
     pub(super) fn bind(
@@ -349,7 +369,7 @@ impl Thumbnails {
                                     name: entry.name.clone(),
                                     identity: entry.identity?,
                                     format: tile.format,
-                                    size: EDGE as u32,
+                                    size: self.edge.get(),
                                 },
                             ))
                         })
@@ -416,11 +436,15 @@ impl Thumbnails {
                     let tile = tiles.values_mut().find(|tile| tile.token == reply.token)?;
                     let (_, image) = tile.bound(&model, &browser.entries)?;
                     tile.done = true;
-                    Some((image, reply.result.ok()?))
+                    Some((image, tile.fallback_icon, reply.result))
                 })
                 .collect::<Vec<_>>()
         };
-        for (image, raster) in accepted {
+        for (image, icon, raster) in accepted {
+            let Ok(raster) = raster else {
+                image.set_icon_name(Some(icon));
+                continue;
+            };
             let bytes = glib::Bytes::from_owned(raster.rgba);
             let texture = gdk::MemoryTexture::new(
                 raster.width as i32,

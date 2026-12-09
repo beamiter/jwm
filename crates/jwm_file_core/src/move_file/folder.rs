@@ -1,5 +1,8 @@
 //! One bounded same-mount directory rename, without a copy/delete fallback.
-use super::{RegularMoveError, check, identity, rename_regular, verify_parent};
+use super::{
+    ParentAccess, RegularMoveError, check, identity, rename_regular, verify_parent,
+    verify_parent_access, verify_rename_destination,
+};
 use crate::{
     Cancellation, DirectoryHandle, FileIdentity, TreeCopyPlanError, TreeCopyTargetError,
     check_tree_copy_target, plan_tree_copy,
@@ -62,11 +65,10 @@ fn verify_mounted_parent(
     held: &DirectoryHandle,
     path: &Path,
     expected_mount: u64,
+    access: ParentAccess,
 ) -> Result<(), FolderMoveError> {
-    verify_parent(held, path)?;
-    let current = DirectoryHandle::open_without_symlinks(path)
-        .map_err(|_| RegularMoveError::ParentChanged)?;
-    if current.identity() != held.identity() || mount(&current.fd)? != expected_mount {
+    let current = verify_parent_access(held, path, access)?;
+    if mount(&current.fd)? != expected_mount {
         return Err(RegularMoveError::ParentChanged.into());
     }
     Ok(())
@@ -109,7 +111,8 @@ fn observed_folder(
 }
 
 /// Move one observed ordinary directory to the same leaf name under a
-/// different observed private parent. Call off the UI thread. Only complete,
+/// different observed parent. Both parents must be owned by the effective
+/// user, and only the destination can allow group writes. Call off the UI thread. Only complete,
 /// bounded trees are accepted, with links retained without following. Special
 /// entries and mounted descendants are refused. This checks metadata, not bytes, and never opens file payloads.
 /// A checked tree is not a snapshot or a barrier against other writers.
@@ -159,7 +162,7 @@ pub(super) fn move_folder_observed(
     }
     check(cancel)?;
     verify_parent(source.parent, source.displayed_parent)?;
-    verify_parent(destination, displayed_destination)?;
+    verify_rename_destination(destination, displayed_destination)?;
     if source.parent.identity() == destination.identity() {
         return Err(RegularMoveError::SameDirectory.into());
     }
@@ -174,8 +177,18 @@ pub(super) fn move_folder_observed(
     let plan = plan_tree_copy(&root, source.identity, cancel).map_err(FolderMoveError::Plan)?;
     check_tree_copy_target(&plan, destination, displayed_destination, cancel)
         .map_err(FolderMoveError::Target)?;
-    verify_mounted_parent(source.parent, source.displayed_parent, mount_id)?;
-    verify_mounted_parent(destination, displayed_destination, mount_id)?;
+    verify_mounted_parent(
+        source.parent,
+        source.displayed_parent,
+        mount_id,
+        ParentAccess::Private,
+    )?;
+    verify_mounted_parent(
+        destination,
+        displayed_destination,
+        mount_id,
+        ParentAccess::RenameDestination,
+    )?;
     let latest = observed_folder(source.parent, source.name, source.identity, mount_id)?;
     check(cancel)?;
     rename(source.parent, source.name, destination).map_err(|error| match error {
@@ -195,8 +208,20 @@ pub(super) fn move_folder_observed(
         };
     let mut verified = at_destination
         && old_name_does_not_hold_original
-        && verify_mounted_parent(source.parent, source.displayed_parent, mount_id).is_ok()
-        && verify_mounted_parent(destination, displayed_destination, mount_id).is_ok();
+        && verify_mounted_parent(
+            source.parent,
+            source.displayed_parent,
+            mount_id,
+            ParentAccess::Private,
+        )
+        .is_ok()
+        && verify_mounted_parent(
+            destination,
+            displayed_destination,
+            mount_id,
+            ParentAccess::RenameDestination,
+        )
+        .is_ok();
     if verified && let Some(observe) = observe {
         verified = observe(&pin).is_ok();
     }

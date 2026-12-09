@@ -273,6 +273,9 @@ jobs:
             cargo test --locked folder_context_acceptance::native_blank_folder_menu_preserves_selection_and_dispatches_exact_actions -- --exact --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked folder_context_acceptance::native_filled_folder_row_paste_keeps_selection_and_targets_current_directory -- --exact --ignored --nocapture
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
             cargo test --locked folder_context_acceptance::native_empty_folder_reveals_hidden_items_and_creates_a_folder -- --exact --ignored --nocapture
           GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
