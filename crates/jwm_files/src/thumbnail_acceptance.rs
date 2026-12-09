@@ -108,14 +108,15 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
         include_bytes!("../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"),
     )
     .unwrap();
-    let mut photo = vec![0_u8; 240 * 120 * 3];
-    for (i, pixel) in photo.chunks_exact_mut(3).enumerate() {
-        pixel.copy_from_slice(if i % 240 < 120 {
-            &[255, 0, 0]
-        } else {
-            &[0, 0, 255]
-        });
-    }
+    let photo: Vec<u8> = (0..240 * 120)
+        .flat_map(|i| {
+            if i % 240 < 120 {
+                [255, 0, 0]
+            } else {
+                [0, 0, 255]
+            }
+        })
+        .collect();
     let pixels = glib::Bytes::from_owned(photo);
     let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_bytes(
         &pixels,
