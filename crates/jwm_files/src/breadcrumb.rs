@@ -54,7 +54,7 @@ impl Breadcrumb {
             .hexpand(true)
             .hscrollbar_policy(gtk::PolicyType::External)
             .vscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_width(80)
+            .min_content_width(40)
             .propagate_natural_height(true)
             .child(&children)
             .build();

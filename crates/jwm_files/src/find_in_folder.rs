@@ -244,6 +244,7 @@ pub(super) struct Finder {
     prev: gtk::Button,
     select_matches: gtk::Button,
     filter_mode: gtk::ToggleButton,
+    clear_filter: gtk::Button,
     kind_filter: Cell<KindFilter>,
     all_chip: gtk::ToggleButton,
     selection: gtk::MultiSelection,
@@ -291,11 +292,17 @@ impl Finder {
         self.filter_mode.set_active(false);
         self.kind_filter.set(KindFilter::All);
         self.all_chip.set_active(true);
+        self.clear_filter.set_visible(false);
         self.bar.set_reveal_child(false);
         if !self.entry.text().is_empty() {
             self.entry.set_text("");
         }
         self.focus_primary();
+    }
+
+    fn sync_clear_button(&self) {
+        self.clear_filter
+            .set_visible(self.filtering_active() || !self.entry.text().is_empty());
     }
 
     fn filtering_active(&self) -> bool {
@@ -787,6 +794,13 @@ pub(super) fn install(
         chip_buttons.push((kind, chip));
     }
     let all_chip = group_leader.expect("All chip always created");
+    let clear_filter = gtk::Button::with_label("清除筛选");
+    clear_filter.set_widget_name("jwm-files-filter-clear");
+    clear_filter.add_css_class("flat");
+    clear_filter.add_css_class("jwm-filter-chip");
+    clear_filter.set_tooltip_text(Some("重置搜索文字、实时过滤开关与类型筛选"));
+    clear_filter.set_visible(false);
+    chips_row.append(&clear_filter);
     wrapper.append(&chips_row);
 
     bar.set_child(Some(&wrapper));
@@ -800,6 +814,7 @@ pub(super) fn install(
         prev,
         select_matches,
         filter_mode,
+        clear_filter,
         kind_filter: Cell::new(KindFilter::All),
         all_chip,
         selection: selection.clone(),
@@ -807,10 +822,27 @@ pub(super) fn install(
         grid: grid.downgrade(),
     });
     finder.reset();
+    finder.clear_filter.connect_clicked({
+        let weak = Rc::downgrade(&finder);
+        move |_| {
+            if let Some(finder) = weak.upgrade() {
+                finder.filter_mode.set_active(false);
+                finder.kind_filter.set(KindFilter::All);
+                finder.all_chip.set_active(true);
+                finder.entry.set_text("");
+                finder.restore_unfiltered();
+                finder.reset();
+                finder.info.set_text("输入文件名中的文字。");
+                finder.sync_clear_button();
+                finder.entry.grab_focus();
+            }
+        }
+    });
     finder.filter_mode.connect_toggled({
         let weak = Rc::downgrade(&finder);
         move |_| {
             if let Some(finder) = weak.upgrade() {
+                finder.sync_clear_button();
                 if finder.filtering_active() {
                     finder.reset();
                     finder.apply_live_filter();
@@ -829,6 +861,7 @@ pub(super) fn install(
             }
             if let Some(finder) = weak.upgrade() {
                 finder.kind_filter.set(kind);
+                finder.sync_clear_button();
                 if finder.filtering_active() {
                     finder.reset();
                     finder.apply_live_filter();
@@ -884,6 +917,7 @@ pub(super) fn install(
         let weak = Rc::downgrade(&finder);
         move |_| {
             if let Some(finder) = weak.upgrade() {
+                finder.sync_clear_button();
                 finder.reset_requests(true);
                 finder.info.set_text("输入文件名中的文字。");
             }

@@ -407,7 +407,14 @@ impl Inspector {
         let toggle = gio::SimpleAction::new_stateful("toggle-inspector", None, &false.to_variant());
         toggle.connect_activate({
             let inspector = Rc::downgrade(&inspector);
+            let state = Rc::downgrade(state);
             move |action, _| {
+                if state
+                    .upgrade()
+                    .is_some_and(|state| state.borrow().in_knowledge())
+                {
+                    return;
+                }
                 let Some(inspector) = inspector.upgrade() else {
                     return;
                 };
@@ -521,11 +528,16 @@ impl Inspector {
                 "win.space-analyzer",
             ));
             row2.append(&action_button(
-                "终端",
+                "查找重复",
+                "edit-find-replace-symbolic",
+                "win.find-duplicates",
+            ));
+            self.actions_box.append(&row2);
+            self.actions_box.append(&action_button(
+                "在此处打开终端",
                 "utilities-terminal-symbolic",
                 "win.folder-terminal",
             ));
-            self.actions_box.append(&row2);
             return;
         }
 

@@ -467,8 +467,19 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
         "Ctrl+wheel up enlarges the actual tile icon",
     );
     ctrl("4");
+    until(
+        || zoom.label().as_deref() == Some("200%") && has_tile_size(72),
+        "Ctrl+wheel up reaches the fourth zoom level",
+    );
+    ctrl("4");
     settle();
-    assert_eq!(zoom.label().as_deref(), Some("150%"));
+    assert_eq!(zoom.label().as_deref(), Some("200%"));
+    assert!(has_tile_size(72));
+    ctrl("5");
+    until(
+        || zoom.label().as_deref() == Some("150%") && has_tile_size(56),
+        "Ctrl+wheel down returns to the third zoom level",
+    );
     ctrl("5");
     until(|| has_tile_size(40), "Ctrl+wheel down returns to normal");
     ctrl("5");
@@ -503,6 +514,6 @@ fn native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll() {
     window.close();
     let backend = if nested { "JWM Wayland" } else { "X11" };
     println!(
-        "Native {backend} grid wheel: 75/100/150%, exact selection, bounds, normal scroll and list isolation verified"
+        "Native {backend} grid wheel: 75/100/150/200%, exact selection, bounds, normal scroll and list isolation verified"
     );
 }
