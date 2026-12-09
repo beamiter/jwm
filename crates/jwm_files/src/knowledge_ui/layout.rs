@@ -7,9 +7,13 @@ use std::{
 };
 
 const COMPACT_WIDTH: f64 = 800.0;
+const WIDE_NAV_WIDTH: i32 = 250;
+const WIDE_DOC_WIDTH: i32 = 290;
+const COMPACT_NAV_WIDTH: i32 = 225;
 
 pub(super) struct Layout {
     viewport: gtk::ScrolledWindow,
+    split: gtk::Paned,
     navigation: gtk::ScrolledWindow,
     documents: gtk::Box,
     reader: gtk::Box,
@@ -29,6 +33,7 @@ impl Layout {
         reader: gtk::Box,
     ) -> Rc<Self> {
         navigation.set_widget_name("jwm-knowledge-navigation");
+        navigation.set_hscrollbar_policy(gtk::PolicyType::Never);
         documents.set_widget_name("jwm-knowledge-document-pane");
         reader.set_widget_name("jwm-knowledge-reader-pane");
         let content = gtk::Paned::builder()
@@ -37,14 +42,15 @@ impl Layout {
             .end_child(&reader)
             .shrink_start_child(false)
             .shrink_end_child(false)
-            .position(200)
+            .position(WIDE_DOC_WIDTH)
             .build();
         let split = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .start_child(&navigation)
             .end_child(&content)
             .resize_start_child(false)
-            .position(180)
+            .shrink_start_child(true)
+            .position(WIDE_NAV_WIDTH)
             .build();
         // As with the Files breadcrumb, observe the allocated viewport instead
         // of deriving a breakpoint from its children's natural widths.
@@ -61,6 +67,7 @@ impl Layout {
 
         let layout = Rc::new(Self {
             viewport,
+            split,
             navigation,
             documents,
             reader,
@@ -128,6 +135,9 @@ impl Layout {
     fn render(self: &Rc<Self>) {
         let compact = self.compact.get();
         let reading = self.reading.get() && self.has_document.get();
+        if compact && !reading && self.split.position() > COMPACT_NAV_WIDTH {
+            self.split.set_position(COMPACT_NAV_WIDTH);
+        }
         self.navigation.set_visible(!compact || !reading);
         self.documents.set_visible(!compact || !reading);
         let show_reader = !compact || reading;

@@ -708,7 +708,7 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
 #[test]
 #[ignore = "requires Poppler, qpdf, an isolated native display and XDG data directory"]
 fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
     fn named<T: IsA<gtk::Widget> + Clone + 'static>(window: &gtk::Window, name: &str) -> T {
         find(window.upcast_ref(), &|widget: &T| {
@@ -744,9 +744,15 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
         "run with a private temporary XDG_DATA_HOME"
     );
     gtk::init().unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&isolated)
+        .unwrap();
     let fixture = isolated.join(format!("jwm-anchor-acceptance-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&fixture).unwrap();
     let source = fixture.join("source");
-    fs::create_dir_all(&source).unwrap();
+    fs::create_dir(&source).unwrap();
     let mut store = Store::from_environment().unwrap();
     store.create_space("A Default space").unwrap();
     let owner = store.create_space("B Anchor owner").unwrap();
@@ -1951,7 +1957,7 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
     );
     add.emit_clicked();
     until(
-        || status.text().as_str() == "已加入来源目录。" && !add.is_visible(),
+        || status.text().starts_with("已加入来源目录。") && !add.is_visible(),
         "attached source root",
     );
     let collection_name = "Evidence";
@@ -2183,9 +2189,10 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
         gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&entry))
     );
     assert!(
-        !rebuild.is_sensitive(),
-        "rebuilding requires an explicit source"
+        rebuild.is_sensitive(),
+        "all sources can explicitly be indexed"
     );
+    assert_eq!(rebuild.label().as_deref(), Some("更新全部来源索引"));
 
     collections.set_active(Some(1));
     until(
@@ -2866,6 +2873,16 @@ fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
 #[test]
 #[ignore = "requires an isolated native display and XDG data directory"]
 fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
+    first_use_from_view(false);
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_first_use_combines_confirmed_source_and_index() {
+    first_use_from_view(true);
+}
+
+fn first_use_from_view(index_on_attach: bool) {
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
     assert!(data.starts_with(std::env::temp_dir()));
     gtk::init().unwrap();
@@ -2910,6 +2927,7 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
         .downcast()
         .unwrap();
     let confirm: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let confirm_index: gtk::Button = named("jwm-knowledge-add-index").downcast().unwrap();
     let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
     let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
     let rebuild: gtk::Button = named("jwm-knowledge-index-rebuild").downcast().unwrap();
@@ -2922,6 +2940,7 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     );
     assert!(!pick.is_sensitive());
     assert!(!confirm.is_visible());
+    assert!(!confirm_index.is_visible());
 
     name.set_text("First library");
     create.emit_clicked();
@@ -2935,7 +2954,7 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     );
     pick.emit_clicked();
     until(
-        || confirm.is_visible() && confirm.is_sensitive(),
+        || confirm.is_visible() && confirm.is_sensitive() && confirm_index.is_visible(),
         "current directory is staged for explicit confirmation",
     );
     assert!(!rebuild.is_sensitive());
@@ -2948,26 +2967,37 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
             .is_empty()
     );
 
-    confirm.emit_clicked();
-    until(
-        || !hint.is_visible() && !confirm.is_visible() && roots.is_sensitive(),
-        "committed source appeared and first-use hint cleared",
-    );
-    let stored = Store::from_environment().unwrap().roots(space).unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].path, source);
-    assert!(!rebuild.is_sensitive());
-    roots.set_active(Some(1));
-    until(
-        || rebuild.is_sensitive(),
-        "explicit source is ready to index",
-    );
-    rebuild.emit_clicked();
     let status: gtk::Label = named("jwm-knowledge-index-status").downcast().unwrap();
+    if index_on_attach {
+        confirm_index.emit_clicked();
+        until(
+            || !confirm_index.is_visible() && roots.active() == Some(1) && rebuild.is_sensitive(),
+            "fresh source was explicitly attached and indexed",
+        );
+    } else {
+        confirm.emit_clicked();
+        until(
+            || hint.text().contains("尚未索引") && !confirm.is_visible() && roots.is_sensitive(),
+            "attached-only source retains actionable indexing guidance",
+        );
+        assert_eq!(roots.active(), Some(1));
+        assert!(rebuild.is_sensitive());
+        assert_eq!(rebuild.label().as_deref(), Some("更新所选来源索引"));
+        roots.set_active(Some(0));
+        until(
+            || rebuild.is_sensitive() && rebuild.label().as_deref() == Some("更新全部来源索引"),
+            "all sources can explicitly be indexed without a hidden selection step",
+        );
+        rebuild.emit_clicked();
+    }
     until(
         || status.text().contains("已索引 1 项"),
         "index published for the confirmed source",
     );
+    let stored = Store::from_environment().unwrap().roots(space).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].path, source);
+    assert!(hint.text().contains("搜索正文"));
     query.set_text("cedarcheckpoint");
     until(|| submit.is_sensitive(), "local lexical search enabled");
     submit.emit_clicked();
@@ -2989,4 +3019,154 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     println!(
         "Native Knowledge first use: explicit folder confirmation, local index, exact hit and return verified"
     );
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+
+    let source = data.join(format!("jwm-knowledge-browse-{}", std::process::id()));
+    let nested = source.join("guides");
+    let ignored = source.join("node_modules");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&ignored).unwrap();
+    let note_body = "# Architecture Guide\n\nKnowledge source browser opens this note directly.\n";
+    fs::write(nested.join("arch.md"), note_body).unwrap();
+    fs::write(source.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(ignored.join("skip.md"), "ignored dependency\n").unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeBrowseAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+
+    let panel = named("jwm-files-knowledge");
+    let kb_button: gtk::Button = named("jwm-files-knowledge-button").downcast().unwrap();
+    assert!(kb_button.is_visible());
+
+    // Toggle into Knowledge mode via win.toggle-knowledge (Alt+K).
+    action("win.toggle-knowledge");
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let space_name: gtk::Entry = named("jwm-knowledge-space-name").downcast().unwrap();
+    let collection_name: gtk::Entry = named("jwm-knowledge-collection-name").downcast().unwrap();
+    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
+    let pick: gtk::Button = named("jwm-knowledge-use-current-folder")
+        .downcast()
+        .unwrap();
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
+    let remove_root: gtk::Button = named("jwm-knowledge-remove-root").downcast().unwrap();
+    let browse_toggle: gtk::ToggleButton = named("jwm-knowledge-mode-browse").downcast().unwrap();
+    let source_filter: gtk::Entry = named("jwm-knowledge-source-filter").downcast().unwrap();
+    let source_files: gtk::ListBox = named("jwm-knowledge-source-files").downcast().unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+
+    let create_space: gtk::Button = named("jwm-knowledge-create-space").downcast().unwrap();
+    until(
+        || panel.is_mapped() && create_space.is_sensitive(),
+        "Knowledge workspace mapped and idle",
+    );
+    // Empty submit shows validation hint instead of failing silently.
+    space_name.emit_activate();
+    until(
+        || status.text().contains("请输入知识空间名称"),
+        "empty space name hint shown",
+    );
+
+    // Pressing Enter creates a space and a collection.
+    space_name.set_text("Workspace KB");
+    space_name.emit_activate();
+    until(
+        || spaces.active_text().as_deref() == Some("Workspace KB") && pick.is_sensitive(),
+        "space created via Enter key",
+    );
+    collection_name.set_text("Design");
+    collection_name.emit_activate();
+    until(
+        || collections.active_text().as_deref() == Some("Design"),
+        "collection created via Enter key",
+    );
+
+    // Attach current folder (works even if background file scan is still in progress).
+    pick.emit_clicked();
+    until(|| add.is_visible() && add.is_sensitive(), "folder staged");
+    add.emit_clicked();
+    until(
+        || roots.active() == Some(1) && remove_root.is_sensitive(),
+        "source root attached and removable",
+    );
+
+    // Browse source files directly without searching first.
+    browse_toggle.set_active(true);
+    until(
+        || source_files.row_at_index(1).is_some() && source_files.row_at_index(2).is_none(),
+        "source browser lists supported files and skips node_modules",
+    );
+    source_filter.set_text("arch");
+    until(
+        || source_files.row_at_index(0).is_some() && source_files.row_at_index(1).is_none(),
+        "source browser filters by filename",
+    );
+    let row = source_files.row_at_index(0).unwrap();
+    source_files.emit_by_name::<()>("row-activated", &[&row]);
+    let buffer = reader.buffer();
+    until(
+        || {
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == note_body
+                && documents.row_at_index(0).is_some()
+        },
+        "clicking source file collects and opens it in reader",
+    );
+
+    // Remove the selected source root and confirm original files remain untouched.
+    remove_root.emit_clicked();
+    let confirm_dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|win| win.downcast::<gtk::Dialog>().ok())
+            .find(|dialog| {
+                dialog.widget_name() == "jwm-knowledge-confirm-root-removal" && dialog.is_mapped()
+            })
+    };
+    until(
+        || confirm_dialog().is_some(),
+        "root removal confirmation dialog mapped",
+    );
+    confirm_dialog()
+        .unwrap()
+        .response(gtk::ResponseType::Accept);
+    until(
+        || {
+            roots.active() == Some(0)
+                && !remove_root.is_sensitive()
+                && status.text().contains("已从当前知识空间移除来源目录")
+        },
+        "source root revoked",
+    );
+    assert!(nested.join("arch.md").exists());
+
+    // Toggle back to Files mode via win.toggle-knowledge.
+    action("win.toggle-knowledge");
+    until(|| !panel.is_mapped(), "returned to Files mode via toggle");
+    window.close();
 }

@@ -1,4 +1,4 @@
-"""Exercise the Files citation CLI with two X displays on one session bus."""
+"""Exercise Knowledge and citation launches on two displays and private profiles."""
 
 import os
 import pathlib
@@ -119,9 +119,38 @@ with tempfile.TemporaryDirectory(prefix="jwm-anchor-routing-") as directory:
             print("actual windows", first_display, windows(first_display), second_display, windows(second_display), "process exit=", different_display.poll(), flush=True)
             raise
         assert windows(first_display) == sorted([primary.pid, primary.pid, different_profile.pid])
+        forwarded_knowledge = spawn(first_display, "first", "--knowledge", str(path))
+        assert forwarded_knowledge.wait(timeout=8) == 0
+        until(
+            lambda: windows(first_display) == sorted([
+                primary.pid, primary.pid, primary.pid, different_profile.pid,
+            ]),
+            "Knowledge on same display/profile did not reuse primary",
+        )
+        different_knowledge_profile = spawn(first_display, "second", "--knowledge")
+        until(
+            lambda: windows(first_display) == sorted([
+                primary.pid, primary.pid, primary.pid, different_profile.pid,
+                different_knowledge_profile.pid,
+            ]),
+            "Knowledge launch was not isolated to its own profile",
+        )
+        different_knowledge_display = spawn(second_display, "first", "--knowledge", str(path))
+        until(
+            lambda: windows(second_display) == sorted([
+                different_display.pid, different_knowledge_display.pid,
+            ]),
+            "Knowledge launch on a separate display did not stay there",
+        )
+        assert windows(first_display) == sorted([
+            primary.pid, primary.pid, primary.pid, different_profile.pid,
+            different_knowledge_profile.pid,
+        ])
         malformed = spawn(first_display, "first", "--open-anchor", "file:///tmp/source.txt")
         assert malformed.wait(timeout=8) != 0
-        print("anchor routing: reused exact display/profile; isolated mismatched profile and display; rejected a file URI")
+        malformed_knowledge = spawn(first_display, "first", "--knowledge", str(path), "extra")
+        assert malformed_knowledge.wait(timeout=8) != 0
+        print("Knowledge and anchor routing: reused exact display/profile; isolated mismatched profile and display; rejected malformed arguments")
     finally:
         for process in reversed(owned):
             if process.poll() is None:

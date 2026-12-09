@@ -12,6 +12,7 @@ use std::{
 
 const ORDER_ACTION: &str = "listing-order";
 const DETAILS_ACTION: &str = "listing-details";
+const KIND_CHARS: i32 = 12;
 const SIZE_CHARS: i32 = 12;
 const TIME_CHARS: i32 = 20;
 const ORDERS: [(DirectoryOrder, &str, &str); 6] = [
@@ -147,6 +148,27 @@ fn columns(name: &gtk::Widget, size: &gtk::Widget, time: &gtk::Widget) -> gtk::B
     columns
 }
 
+fn local_columns(
+    name: &gtk::Widget,
+    size: &gtk::Widget,
+    time: &gtk::Widget,
+    kind: &gtk::Widget,
+    tags: Option<&gtk::Widget>,
+) -> gtk::Box {
+    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    kind.set_margin_end(8);
+    name.set_hexpand(true);
+    columns.append(name);
+    columns.append(size);
+    columns.append(time);
+    columns.append(kind);
+    if let Some(tags) = tags {
+        tags.set_margin_end(6);
+        columns.append(tags);
+    }
+    columns
+}
+
 pub(super) fn detail_row(name: &gtk::Label) -> gtk::Box {
     let size = column(SIZE_CHARS, 1.0);
     let time = column(TIME_CHARS, 0.0);
@@ -155,6 +177,65 @@ pub(super) fn detail_row(name: &gtk::Label) -> gtk::Box {
     time.add_css_class("dim-label");
     time.add_css_class("jwm-numeric");
     columns(name.upcast_ref(), size.upcast_ref(), time.upcast_ref())
+}
+
+fn local_detail_row(name: &gtk::Label, tags: &gtk::Box) -> gtk::Box {
+    let size = column(SIZE_CHARS, 1.0);
+    let time = column(TIME_CHARS, 0.0);
+    let kind = column(KIND_CHARS, 0.0);
+    size.add_css_class("dim-label");
+    size.add_css_class("jwm-numeric");
+    time.add_css_class("dim-label");
+    time.add_css_class("jwm-numeric");
+    kind.add_css_class("dim-label");
+    local_columns(
+        name.upcast_ref(),
+        size.upcast_ref(),
+        time.upcast_ref(),
+        kind.upcast_ref(),
+        Some(tags.upcast_ref()),
+    )
+}
+
+pub(crate) fn file_kind_label(kind: FileKind, path: &std::path::Path) -> String {
+    match kind {
+        FileKind::Directory => "文件夹".into(),
+        FileKind::Symlink => "符号链接".into(),
+        FileKind::Other => "特殊文件".into(),
+        FileKind::Regular => {
+            let ext = path
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match ext.as_str() {
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "heic" | "svg" | "bmp" => {
+                    format!("{} 图片", ext.to_ascii_uppercase())
+                }
+                "mp4" | "mkv" | "mov" | "webm" | "avi" => {
+                    format!("{} 视频", ext.to_ascii_uppercase())
+                }
+                "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" => {
+                    format!("{} 音频", ext.to_ascii_uppercase())
+                }
+                "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "zst" => {
+                    format!("{} 归档", ext.to_ascii_uppercase())
+                }
+                "md" | "markdown" => "Markdown".into(),
+                "pdf" => "PDF 文档".into(),
+                "rs" => "Rust 源码".into(),
+                "py" => "Python".into(),
+                "js" | "jsx" => "JavaScript".into(),
+                "ts" | "tsx" => "TypeScript".into(),
+                "json" => "JSON".into(),
+                "toml" | "yaml" | "yml" => format!("{} 配置", ext.to_ascii_uppercase()),
+                "txt" | "log" => "文本文档".into(),
+                "" => "普通文件".into(),
+                other if other.len() <= 8 => format!("{} 文件", other.to_ascii_uppercase()),
+                _ => "普通文件".into(),
+            }
+        }
+    }
 }
 
 struct SortHeading {
@@ -289,6 +370,62 @@ impl Headings {
     }
 }
 
+pub(crate) fn local_headings() -> Headings {
+    use DirectoryOrder::*;
+    let name = SortHeading::new(
+        "名称",
+        "jwm-files-sort-name",
+        NameAscending,
+        NameDescending,
+        NameAscending,
+        gtk::Align::Start,
+    );
+    let kind_slot = gtk::Overlay::new();
+    let kind_measure = column(KIND_CHARS, 0.0);
+    kind_measure.set_can_target(false);
+    kind_slot.set_child(Some(&kind_measure));
+    let kind_heading = gtk::Label::new(Some("类型"));
+    kind_heading.set_xalign(0.0);
+    kind_heading.add_css_class("heading");
+    kind_heading.add_css_class("dim-label");
+    kind_heading.set_widget_name("jwm-files-heading-kind");
+    kind_slot.add_overlay(&kind_heading);
+    kind_slot.set_measure_overlay(&kind_heading, false);
+    kind_slot.set_clip_overlay(&kind_heading, true);
+    let size = SortHeading::new(
+        "大小",
+        "jwm-files-sort-size",
+        SizeAscending,
+        SizeDescending,
+        SizeDescending,
+        gtk::Align::End,
+    );
+    let time = SortHeading::new(
+        "修改时间",
+        "jwm-files-sort-modified",
+        ModifiedAscending,
+        ModifiedDescending,
+        ModifiedDescending,
+        gtk::Align::Start,
+    );
+    name.button.set_margin_start(8);
+    let widget = local_columns(
+        name.button.upcast_ref(),
+        size.slot(SIZE_CHARS).upcast_ref(),
+        time.slot(TIME_CHARS).upcast_ref(),
+        kind_slot.upcast_ref(),
+        None,
+    );
+    widget.add_css_class("jwm-list-headings");
+    widget.set_margin_top(5);
+    widget.set_margin_bottom(5);
+    widget.set_visible(false);
+    Headings {
+        widget,
+        columns: [name, size, time],
+    }
+}
+
 pub(crate) fn headings() -> Headings {
     use DirectoryOrder::*;
     let name = SortHeading::new(
@@ -382,11 +519,17 @@ pub(crate) fn factory(
             name.set_margin_top(5);
             name.set_margin_bottom(5);
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            let tags = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+            tags.add_css_class("jwm-tag-dots");
+            tags.set_valign(gtk::Align::Center);
+            tags.set_visible(false);
             let child = if details {
-                detail_row(&name)
+                local_detail_row(&name, &tags)
             } else {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
                 row.append(&name);
+                tags.set_margin_end(8);
+                row.append(&tags);
                 row
             };
             child.add_css_class("jwm-file-row");
@@ -411,6 +554,7 @@ pub(crate) fn factory(
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
                 if let Some(child) = item.child() {
                     crate::row_model::unbind_cut_visual(&child);
+                    unbind_row_tags(&child);
                 }
                 targets.unbind(item);
             }
@@ -422,6 +566,7 @@ pub(crate) fn factory(
             if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
                 if let Some(child) = item.child() {
                     crate::row_model::unbind_cut_visual(&child);
+                    unbind_row_tags(&child);
                 }
                 targets.teardown(item);
             }
@@ -444,6 +589,14 @@ pub(crate) fn factory(
         }
     });
     factory
+}
+
+fn unbind_row_tags(child: &gtk::Widget) {
+    if let Some(last) = child.last_child().and_downcast::<gtk::Box>()
+        && last.has_css_class("jwm-tag-dots")
+    {
+        crate::file_tags::unbind_dots(&last);
+    }
 }
 
 fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
@@ -472,6 +625,19 @@ fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
         row.bytes.filter(|_| row.kind == FileKind::Regular),
         row.modified,
     );
+    if let Some(size) = name.next_sibling().and_downcast::<gtk::Label>()
+        && let Some(time) = size.next_sibling().and_downcast::<gtk::Label>()
+        && let Some(kind_col) = time.next_sibling().and_downcast::<gtk::Label>()
+    {
+        let kind_text = file_kind_label(row.kind, &row.path);
+        kind_col.set_text(&kind_text);
+        kind_col.set_tooltip_text(Some(&kind_text));
+    }
+    if let Some(tags) = child.last_child().and_downcast::<gtk::Box>()
+        && tags.has_css_class("jwm-tag-dots")
+    {
+        crate::file_tags::bind_dots(&tags, &row.path);
+    }
 }
 
 pub(super) fn bind_details(
