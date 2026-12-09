@@ -13,8 +13,9 @@ use crate::{
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{
     Cancellation, CopyProgress, DirectoryHandle, RenameBatchEntry, RenameBatchExecutor,
-    RenameBatchItem, RenameBatchNumbering, RenameBatchPlan, RenameBatchPreview,
-    RenameBatchRecordedItem, RenameBatchRule, RenameBatchSource, RenameError, plan_rename_batch,
+    RenameBatchItem, RenameBatchNumbering, RenameBatchOptions, RenameBatchPlan, RenameBatchPreview,
+    RenameBatchRecordedItem, RenameBatchRule, RenameBatchSource, RenameCaseMode, RenameError,
+    plan_rename_batch_with_options,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -37,7 +38,12 @@ struct Preview {
     numbering: gtk::CheckButton,
     number_start: gtk::SpinButton,
     number_digits: gtk::SpinButton,
-    rule: RefCell<Option<RenameBatchRule>>,
+    use_regex: gtk::CheckButton,
+    preserve_ext: gtk::CheckButton,
+    case_mode: gtk::DropDown,
+    date_prefix: gtk::CheckButton,
+    date_format: gtk::DropDown,
+    rule: RefCell<Option<RenameBatchOptions>>,
     rows: gtk::StringList,
     summary: gtk::Label,
     confirm: gtk::Widget,
@@ -125,19 +131,43 @@ impl Preview {
             .fields
             .each_ref()
             .map(|field| OsString::from(field.text().as_str()));
-        let rule = RenameBatchRule {
-            prefix,
-            suffix,
-            find,
-            replace,
-            numbering,
+        let case_mode = match self.case_mode.selected() {
+            1 => RenameCaseMode::Lowercase,
+            2 => RenameCaseMode::Uppercase,
+            3 => RenameCaseMode::TitleCase,
+            _ => RenameCaseMode::Unchanged,
         };
-        if self.rule.borrow().as_ref() == Some(&rule) {
+        let date_prefix = if self.date_prefix.is_active() {
+            let now = glib::DateTime::now_local().ok();
+            let fmt = match self.date_format.selected() {
+                1 => "%Y%m%d_",
+                2 => "%Y-%m_",
+                _ => "%Y-%m-%d-",
+            };
+            now.and_then(|dt| dt.format(fmt).ok())
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+        let options = RenameBatchOptions {
+            base: RenameBatchRule {
+                prefix,
+                suffix,
+                find,
+                replace,
+                numbering,
+            },
+            use_regex: self.use_regex.is_active(),
+            case_mode,
+            date_prefix,
+            preserve_extension: self.preserve_ext.is_active(),
+        };
+        if self.rule.borrow().as_ref() == Some(&options) {
             return;
         }
-        self.rule.replace(Some(rule.clone()));
+        self.rule.replace(Some(options.clone()));
         let generation = self.invalidate();
-        let plan = match plan_rename_batch(&self.sources, &rule) {
+        let plan = match plan_rename_batch_with_options(&self.sources, &options) {
             Ok(plan) => Arc::new(plan),
             Err(error) => {
                 self.rows.splice(0, self.rows.n_items(), &[]);
@@ -388,6 +418,38 @@ pub(super) fn show(
     }
     fields.attach(&numbering, 0, 4, 1, 1);
     fields.attach(&numbers, 1, 4, 1, 1);
+
+    let use_regex = gtk::CheckButton::with_label("使用正则（支持 (分组) 与 $1）");
+    use_regex.set_widget_name("jwm-files-batch-rename-regex");
+    use_regex.set_tooltip_text(Some("支持 ^ $ . * + ? [a-z] \\d \\w \\s 与捕获组 $1..$9"));
+    let preserve_ext = gtk::CheckButton::with_label("仅改主文件名（保留扩展名）");
+    preserve_ext.set_widget_name("jwm-files-batch-rename-keep-ext");
+    preserve_ext.set_tooltip_text(Some("查找替换和大小写转换不影响文件扩展名"));
+    let match_opts = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    match_opts.append(&use_regex);
+    match_opts.append(&preserve_ext);
+    let match_label = gtk::Label::new(Some("匹配选项"));
+    match_label.set_xalign(0.0);
+    fields.attach(&match_label, 0, 5, 1, 1);
+    fields.attach(&match_opts, 1, 5, 1, 1);
+
+    let case_mode =
+        gtk::DropDown::from_strings(&["大小写不变", "全部小写", "全部大写", "词首大写"]);
+    case_mode.set_widget_name("jwm-files-batch-rename-case");
+    let date_prefix = gtk::CheckButton::with_label("日期前缀");
+    date_prefix.set_widget_name("jwm-files-batch-rename-date");
+    let date_format = gtk::DropDown::from_strings(&["YYYY-MM-DD-", "YYYYMMDD_", "YYYY-MM_"]);
+    date_format.set_widget_name("jwm-files-batch-rename-date-format");
+    date_format.set_sensitive(false);
+    let transform_opts = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    transform_opts.append(&case_mode);
+    transform_opts.append(&date_prefix);
+    transform_opts.append(&date_format);
+    let transform_label = gtk::Label::new(Some("格式变换"));
+    transform_label.set_xalign(0.0);
+    fields.attach(&transform_label, 0, 6, 1, 1);
+    fields.attach(&transform_opts, 1, 6, 1, 1);
+
     layout.append(&fields);
     let rows = gtk::StringList::new(&[]);
     let view = gtk::ListView::new(
@@ -398,7 +460,7 @@ pub(super) fn show(
     layout.append(
         &gtk::ScrolledWindow::builder()
             .vexpand(true)
-            .min_content_height(140)
+            .min_content_height(150)
             .child(&view)
             .build(),
     );
@@ -417,6 +479,11 @@ pub(super) fn show(
         numbering,
         number_start,
         number_digits,
+        use_regex,
+        preserve_ext,
+        case_mode,
+        date_prefix,
+        date_format,
         rule: RefCell::new(None),
         rows,
         summary,
@@ -445,6 +512,35 @@ pub(super) fn show(
             }
         }
     });
+    for toggle in [&preview.use_regex, &preview.preserve_ext] {
+        toggle.connect_toggled({
+            let preview = Rc::downgrade(&preview);
+            move |_| {
+                if let Some(preview) = preview.upgrade() {
+                    preview.update();
+                }
+            }
+        });
+    }
+    preview.date_prefix.connect_toggled({
+        let preview = Rc::downgrade(&preview);
+        move |toggle| {
+            if let Some(preview) = preview.upgrade() {
+                preview.date_format.set_sensitive(toggle.is_active());
+                preview.update();
+            }
+        }
+    });
+    for dropdown in [&preview.case_mode, &preview.date_format] {
+        dropdown.connect_selected_notify({
+            let preview = Rc::downgrade(&preview);
+            move |_| {
+                if let Some(preview) = preview.upgrade() {
+                    preview.update();
+                }
+            }
+        });
+    }
     for number in [&preview.number_start, &preview.number_digits] {
         number.connect_changed({
             let preview = Rc::downgrade(&preview);
@@ -513,7 +609,23 @@ fn row_factory() -> gtk::SignalListItemFactory {
                 item.child().and_downcast::<gtk::Label>(),
             )
         {
-            label.set_text(&row.string());
+            let text = row.string();
+            label.set_text(&text);
+            label.remove_css_class("jwm-rename-pill-ready");
+            label.remove_css_class("jwm-rename-pill-warn");
+            label.remove_css_class("jwm-rename-pill-error");
+            if text.contains("名称无效")
+                || text.contains("重复")
+                || text.contains("循环")
+                || text.contains("已存在")
+                || text.contains("保持占用")
+            {
+                label.add_css_class("jwm-rename-pill-error");
+            } else if text.contains("名称未变") {
+                label.add_css_class("jwm-rename-pill-warn");
+            } else {
+                label.add_css_class("jwm-rename-pill-ready");
+            }
         }
     });
     factory

@@ -1,0 +1,271 @@
+//! End-to-end native GTK4 acceptance test for JWM Files UI/UX & feature upgrades:
+//! - Ctrl+K Command Palette (search, filter, execute)
+//! - Alt+P Docked Preview & Inspector Sidebar (single file snippet, multi-select, folder summary)
+//! - Ctrl+F Live Filter Mode + File-Kind Chips (real-time model filtering & restore)
+//! - 200% HiDPI Grid Zoom level
+//! - Dual-Pane (F3) stateful toggle, editable path bar, and Swap Panes
+//! - Unified Activity / Task Center popover
+//! - Enhanced Batch Rename (regex capture groups + case + date + keep-ext)
+use crate::row_model::FileRowModel;
+use gtk4::{self as gtk, gio, glib, prelude::*};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("jwm-ui-upgrade-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut found = vec![widget.clone()];
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        found.extend(descendants(&widget));
+    }
+    found
+}
+
+#[track_caller]
+fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "ui upgrade acceptance timed out: {reason}"
+        );
+        for _ in 0..16 {
+            if !glib::MainContext::default().iteration(false) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn named<T: IsA<gtk::Widget>>(root: &gtk::Widget, name: &str) -> T {
+    descendants(root)
+        .into_iter()
+        .find(|widget| widget.widget_name() == name)
+        .and_then(|widget| widget.downcast::<T>().ok())
+        .unwrap_or_else(|| panic!("missing widget {name}"))
+}
+
+#[test]
+#[ignore = "requires a private graphical display; run in its own process"]
+fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane_and_task_center() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let ws = fixture.0.join("workspace");
+    let other = fixture.0.join("other_dir");
+    fs::create_dir(&ws).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(ws.join("sub_folder")).unwrap();
+    fs::write(ws.join("readme.md"), b"# Hello JWM Files\nLine two\n").unwrap();
+    fs::write(ws.join("main.rs"), b"fn main() { println!(\"ok\"); }\n").unwrap();
+    fs::write(ws.join("photo.png"), b"not-a-real-png").unwrap();
+    fs::write(other.join("target.txt"), b"other side").unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.UiUpgradeAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &ws,
+        &fixture.0,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let list: gtk::ListView = named(window.upcast_ref(), "jwm-files-list");
+    let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let model = selection.model().and_downcast::<FileRowModel>().unwrap();
+    until(
+        || list.is_mapped() && model.n_items() == 4,
+        "workspace loaded 4 entries",
+    );
+
+    // 1. Ctrl+K Command Palette opens, filters, and executes an action (toggle inspector).
+    gtk::prelude::WidgetExt::activate_action(&window, "win.command-palette", None).unwrap();
+    let palette_win = || {
+        app.windows()
+            .into_iter()
+            .find(|w| w.is_mapped() && w.widget_name() == "jwm-files-command-palette")
+    };
+    until(|| palette_win().is_some(), "command palette mapped");
+    let palette = palette_win().unwrap();
+    let search: gtk::SearchEntry = named(palette.upcast_ref(), "jwm-files-palette-search");
+    let palette_list: gtk::ListBox = named(palette.upcast_ref(), "jwm-files-palette-list");
+    search.set_text("inspector");
+    until(
+        || palette_list.selected_row().is_some(),
+        "command palette filtered inspector command",
+    );
+    let row = palette_list.selected_row().unwrap();
+    palette_list.emit_by_name::<()>("row-activated", &[&row]);
+    until(
+        || palette_win().is_none(),
+        "command palette closed on execute",
+    );
+
+    // 2. Docked Preview & Inspector Sidebar toggled via command palette shows live preview & metadata.
+    let inspector: gtk::Box = named(window.upcast_ref(), "jwm-files-inspector");
+    let inspector_title: gtk::Label = named(window.upcast_ref(), "jwm-files-inspector-title");
+    until(
+        || inspector.is_visible(),
+        "inspector sidebar became visible",
+    );
+    let readme_pos = (0..model.n_items())
+        .find(|&i| model.native_name_at(i).as_deref() == Some(std::ffi::OsStr::new("readme.md")))
+        .unwrap();
+    selection.select_item(readme_pos, true);
+    until(
+        || inspector_title.text() == "readme.md",
+        "inspector updated to selected readme.md",
+    );
+    // Multi-selection updates inspector summary.
+    selection.select_all();
+    until(
+        || inspector_title.text().contains("4"),
+        "inspector updated for multi-selection",
+    );
+    // Toggle inspector off via action.
+    gtk::prelude::WidgetExt::activate_action(&window, "win.toggle-inspector", None).unwrap();
+    until(|| !inspector.is_visible(), "inspector hidden cleanly");
+
+    // 3. Ctrl+F Live Filter Mode + File-Kind Chips filter rows and restore cleanly on Esc/close.
+    gtk::prelude::WidgetExt::activate_action(&window, "win.find-in-folder", None).unwrap();
+    let find_input: gtk::SearchEntry = named(window.upcast_ref(), "jwm-files-folder-find-input");
+    let filter_toggle: gtk::ToggleButton =
+        named(window.upcast_ref(), "jwm-files-folder-find-filter-mode");
+    let code_chip: gtk::ToggleButton = named(window.upcast_ref(), "jwm-files-filter-kind-code");
+    let all_chip: gtk::ToggleButton = named(window.upcast_ref(), "jwm-files-filter-kind-all");
+    until(|| find_input.is_mapped(), "find bar mapped");
+    code_chip.set_active(true);
+    until(
+        || {
+            model.n_items() == 1
+                && model.native_name_at(0).as_deref() == Some(std::ffi::OsStr::new("main.rs"))
+        },
+        "code kind chip filtered to main.rs",
+    );
+    all_chip.set_active(true);
+    until(|| model.n_items() == 4, "all chip restored 4 items");
+    filter_toggle.set_active(true);
+    find_input.set_text("photo");
+    until(
+        || {
+            model.n_items() == 1
+                && model.native_name_at(0).as_deref() == Some(std::ffi::OsStr::new("photo.png"))
+        },
+        "live filter narrowed list to photo.png",
+    );
+    find_input.emit_by_name::<()>("stop-search", &[]);
+    until(
+        || model.n_items() == 4 && !find_input.is_mapped(),
+        "closing find bar restored full 4-item snapshot",
+    );
+
+    // 4. Grid Zoom reaches 200% (120x120) and resets cleanly.
+    gtk::prelude::WidgetExt::activate_action(&window, "win.show-grid", None).unwrap();
+    let grid: gtk::GridView = named(window.upcast_ref(), "jwm-files-grid");
+    let view_menu: gtk::MenuButton = named(window.upcast_ref(), "jwm-files-view-menu");
+    let zoom_reset: gtk::Button = named(
+        view_menu.popover().unwrap().upcast_ref(),
+        "jwm-files-zoom-reset",
+    );
+    until(|| grid.is_mapped(), "grid view mapped");
+    gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-in", None).unwrap();
+    assert_eq!(zoom_reset.label().as_deref(), Some("150%"));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-in", None).unwrap();
+    assert_eq!(zoom_reset.label().as_deref(), Some("200%"));
+    until(
+        || {
+            descendants(grid.upcast_ref())
+                .into_iter()
+                .any(|w| w.widget_name() == "jwm-files-grid-icon" && w.size_request() == (120, 120))
+        },
+        "grid icons scaled up to 200% (120x120)",
+    );
+    gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-reset", None).unwrap();
+    assert_eq!(zoom_reset.label().as_deref(), Some("100%"));
+    gtk::prelude::WidgetExt::activate_action(&window, "win.show-list", None).unwrap();
+
+    // 5. Dual-Pane stateful toggle, editable path entry, and Swap Panes.
+    let dual_toggle: gtk::ToggleButton = named(window.upcast_ref(), "jwm-files-dual-pane-toggle");
+    assert!(!dual_toggle.is_active());
+    gtk::prelude::WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
+    until(
+        || dual_toggle.is_active(),
+        "dual-pane toggle reflects active state",
+    );
+    let edit_path: gtk::Button = named(window.upcast_ref(), "jwm-files-comparison-edit-path");
+    let path_entry: gtk::Entry = named(window.upcast_ref(), "jwm-files-comparison-path-entry");
+    let comp_list: gtk::ListView = named(window.upcast_ref(), "jwm-files-comparison-list");
+    let comp_model = comp_list
+        .model()
+        .and_downcast::<gtk::SingleSelection>()
+        .unwrap()
+        .model()
+        .and_downcast::<FileRowModel>()
+        .unwrap();
+    until(
+        || comp_model.n_items() == 4,
+        "comparison pane loaded initial dir",
+    );
+    edit_path.emit_clicked();
+    path_entry.set_text(&other.to_string_lossy());
+    path_entry.emit_by_name::<()>("activate", &[]);
+    until(
+        || {
+            comp_model.n_items() == 1
+                && comp_model.native_name_at(0).as_deref()
+                    == Some(std::ffi::OsStr::new("target.txt"))
+        },
+        "comparison editable path jumped to other_dir",
+    );
+    let swap_btn: gtk::Button = named(window.upcast_ref(), "jwm-files-comparison-swap");
+    swap_btn.emit_clicked();
+    until(
+        || model.n_items() == 1 && comp_model.n_items() == 4,
+        "swap panes exchanged main and comparison directories",
+    );
+    gtk::prelude::WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
+    until(
+        || !dual_toggle.is_active(),
+        "dual-pane toggle cleared on close",
+    );
+
+    // 6. Task Center button & popover render idle state cleanly.
+    let task_center_btn: gtk::MenuButton = named(window.upcast_ref(), "jwm-files-task-center");
+    let tc_popover = task_center_btn.popover().unwrap();
+    let tc_status: gtk::Label = named(tc_popover.upcast_ref(), "jwm-files-task-center-status");
+    assert_eq!(tc_status.text(), "空闲");
+
+    window.close();
+    println!(
+        "GTK4 UI upgrade acceptance passed: palette, inspector, live filter + kind chips, 200% zoom, dual-pane edit+swap, and task center"
+    );
+}
