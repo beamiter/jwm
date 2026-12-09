@@ -298,7 +298,7 @@ pub(super) fn show(
     selection: &gtk::MultiSelection,
     status: &gtk::Label,
 ) {
-    if comparison::has_focus(window) {
+    if comparison::has_focus(window) || state.borrow().in_knowledge() {
         return;
     }
     let selected = selection.selection().copy();

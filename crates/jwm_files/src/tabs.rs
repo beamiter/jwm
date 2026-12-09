@@ -1415,14 +1415,12 @@ mod tests {
         let initial = order();
         assert_eq!(initial.len(), 3);
         let (a_id, b_id, c_id) = (initial[0], initial[1], initial[2]);
-        assert!(
-            buttons()[0]
-                .child()
-                .and_downcast::<gtk::Label>()
-                .unwrap()
-                .text()
-                .contains(r"\x80")
-        );
+        let first = buttons()[0].child().expect("first tab button content");
+        let label = descendants(&first)
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .expect("label inside the first tab button");
+        assert!(label.text().contains(r"\x80"));
         let changes = Rc::new(Cell::new(0));
         model.connect_items_changed({
             let changes = changes.clone();

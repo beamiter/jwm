@@ -295,9 +295,17 @@ const STATIC_COMMANDS: &[StaticCommand] = &[
         title: "切换到知识库工作区",
         category: "工具",
         icon: "accessories-dictionary-symbolic",
-        shortcut: None,
+        shortcut: Some("Alt+K"),
         keywords: "knowledge notes pdf reader 知识库 笔记 阅读",
         action: "win.knowledge",
+    },
+    StaticCommand {
+        title: "返回文件浏览视图",
+        category: "工具",
+        icon: "folder-symbolic",
+        shortcut: Some("Alt+K"),
+        keywords: "files browser return back 文件 浏览 返回",
+        action: "win.files-mode",
     },
     StaticCommand {
         title: "在当前目录打开终端",

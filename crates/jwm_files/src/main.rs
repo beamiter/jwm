@@ -1984,8 +1984,19 @@ fn open_window_for_tabs(
 
     let show_sidebar = gio::SimpleAction::new_stateful("show-sidebar", None, &true.to_variant());
     show_sidebar.connect_change_state({
-        let (sidebar, window, views) = (sidebar.downgrade(), window.downgrade(), views.downgrade());
+        let (sidebar, window, views, modes) = (
+            sidebar.downgrade(),
+            window.downgrade(),
+            views.downgrade(),
+            modes.downgrade(),
+        );
         move |action, value| {
+            if modes
+                .upgrade()
+                .is_some_and(|modes| modes.visible_child_name().as_deref() == Some("knowledge"))
+            {
+                return;
+            }
             let (Some(visible), Some(sidebar)) = (
                 value.and_then(|value| value.get::<bool>()),
                 sidebar.upgrade(),
@@ -2163,6 +2174,7 @@ fn open_window_for_tabs(
             selection: &selection,
         },
     ));
+    app.set_accels_for_action("win.toggle-knowledge", &["<Alt>k"]);
     selection_summary::install(&summary, &state, &selection, &model, &status);
     let open_report_destination: batch_copy_result::OpenDestination = {
         let (state, address, status) = (
@@ -2675,6 +2687,9 @@ fn open_window_for_tabs(
         hidden.connect_toggled(move |toggle| {
             let target = {
                 let mut browser = state.borrow_mut();
+                if browser.in_knowledge() {
+                    return;
+                }
                 let active = toggle.is_active();
                 if browser.show_hidden == active {
                     return;
@@ -8306,7 +8321,10 @@ mod wayland_acceptance {
             .into_iter()
             .find_map(|widget| {
                 let button = widget.downcast::<gtk::Button>().ok()?;
-                let label = button.child().and_downcast::<gtk::Label>()?;
+                let content = button.child()?;
+                let label = descendants(&content)
+                    .into_iter()
+                    .find_map(|child| child.downcast::<gtk::Label>().ok())?;
                 (button.is_mapped()
                     && button.action_name().as_deref() == Some("win.activate-tab")
                     && label.text().as_str() == "conflict")
@@ -8346,7 +8364,10 @@ mod wayland_acceptance {
                 .into_iter()
                 .find_map(|widget| {
                     let button = widget.downcast::<gtk::Button>().ok()?;
-                    let label = button.child().and_downcast::<gtk::Label>()?;
+                    let content = button.child()?;
+                    let label = descendants(&content)
+                        .into_iter()
+                        .find_map(|child| child.downcast::<gtk::Label>().ok())?;
                     (button.is_mapped()
                         && button.action_name().as_deref() == Some("win.activate-tab")
                         && label.text().as_str() == name)
@@ -10571,14 +10592,56 @@ mod wayland_acceptance {
         navigate(&shared_target);
         at(&shared_target, "unchanged.txt");
         action("win.paste-file");
+        let shared_copy = shared_target.join("目录副本/sub");
         until(
-            || copy_noticed("已设置 sticky 位的共享目录"),
-            "native folder copy explained shared target policy",
+            || {
+                shared_copy.join("empty").is_dir()
+                    && copy_noticed("已复制文件夹：1 个文件，3 个目录。")
+            },
+            "native folder copy published in the owner-controlled group-writable target",
         );
-        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 1);
+        assert_eq!(fs::read(shared_copy.join(raw_leaf)).unwrap(), b"tree file");
+        assert_eq!(fs::read(nested.join(raw_leaf)).unwrap(), b"tree file");
+        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 2);
         assert_eq!(
             fs::read(shared_target.join("unchanged.txt")).unwrap(),
             b"leave this"
+        );
+        at(&shared_target, "▸ 目录副本");
+        fs::write(shared_copy.join(raw_leaf), b"keep the group target").unwrap();
+        action("win.paste-file");
+        until(
+            || copy_noticed("目标已有同名项目，未覆盖。"),
+            "native folder copy did not overwrite a group-writable target",
+        );
+        assert_eq!(
+            fs::read(shared_copy.join(raw_leaf)).unwrap(),
+            b"keep the group target"
+        );
+        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 2);
+
+        let unsafe_target = root.join("recursive-world-writable");
+        fs::create_dir(&unsafe_target).unwrap();
+        fs::set_permissions(
+            &unsafe_target,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o777),
+        )
+        .unwrap();
+        fs::write(unsafe_target.join("unchanged.txt"), b"do not touch").unwrap();
+        navigate(&unsafe_target);
+        at(&unsafe_target, "unchanged.txt");
+        action("win.paste-file");
+        until(
+            || copy_noticed("请选择可安全暂存的目标："),
+            "native folder copy explained the non-sticky world-writable target refusal",
+        );
+        assert_eq!(fs::read_dir(&unsafe_target).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(unsafe_target.join("unchanged.txt")).unwrap(),
+            b"do not touch"
+        );
+        println!(
+            "GTK4 Wayland folder copy: group-writable publish and no-overwrite, non-sticky world-writable refusal"
         );
         navigate(&tree_target);
         at(&tree_target, "keep.txt");

@@ -89,7 +89,7 @@ fn view_menu(
         Some("win.toggle-inspector"),
     );
     layout.append(Some("目录对照栏（F3）"), Some("win.comparison-pane"));
-    layout.append(Some("知识库"), Some("win.knowledge"));
+    layout.append(Some("知识库（Alt+K）"), Some("win.knowledge"));
     layout.append(Some("显示侧栏（F9）"), Some("win.show-sidebar"));
     menu.append_section(None, &layout);
 
@@ -115,7 +115,7 @@ fn view_menu(
 impl Toolbar {
     pub(super) fn new(show_hidden: bool, show_icons: bool) -> Self {
         let container = gtk::Box::builder()
-            .spacing(8)
+            .spacing(5)
             .accessible_role(gtk::AccessibleRole::Toolbar)
             .build();
         container.set_widget_name("jwm-files-toolbar");
@@ -147,7 +147,7 @@ impl Toolbar {
 
         let address = gtk::Entry::builder()
             .hexpand(true)
-            .width_chars(8)
+            .width_chars(4)
             .placeholder_text("输入目录路径或远程地址")
             .tooltip_text("输入目录路径或远程地址（Ctrl+L）")
             .build();
@@ -216,6 +216,14 @@ impl Toolbar {
         inspector.set_tooltip_text(Some("预览与详情侧栏（Alt+P）"));
         crate::browser_chrome::accessible_text(&inspector, "预览与详情侧栏", Some("Alt+P"));
         workspace_tools.append(&inspector);
+        let knowledge = command(
+            "accessories-dictionary-symbolic",
+            "win.knowledge",
+            "知识库模式",
+            "Alt+K",
+        );
+        knowledge.set_widget_name("jwm-files-knowledge-button");
+        workspace_tools.append(&knowledge);
         container.append(&workspace_tools);
 
         let task_center = gtk::MenuButton::builder()

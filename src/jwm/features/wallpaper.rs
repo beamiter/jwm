@@ -564,9 +564,6 @@ pub(crate) fn picker_current_at(
         .unwrap_or_else(|| resolve_wallpaper_for_tag_at(behavior, 0, active_tags, day).0)
 }
 
-/// Extensions the compositor's image loader handles.
-const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
-
 /// Most entries listed; a pictures directory can be enormous and the panel
 /// scrolls, but building and ordering rows for tens of thousands of pictures
 /// would stall the frame that opened it.
@@ -746,13 +743,9 @@ impl EntryKind {
 /// Whether a path looks like an image this compositor can draw.
 #[must_use]
 pub fn is_image(path: &Path) -> bool {
-    crate::backend::compositor_common::dynamic_wallpaper::is_heif(path)
-        || path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-            })
+    use crate::backend::compositor_common::dynamic_wallpaper::{is_heif, is_still_image};
+
+    is_heif(path) || is_still_image(path)
 }
 
 /// Where to look for wallpapers.

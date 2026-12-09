@@ -830,14 +830,69 @@ mod tests {
         until(|| mapped_menu(window).is_some());
     }
 
+    fn click_menu_item(window: &gtk::Window, menu: &gtk::PopoverMenu, text: &str) {
+        use glib::translate::ToGlibPtr;
+        unsafe extern "C" {
+            fn gdk_x11_surface_get_xid(surface: *mut gtk::gdk::ffi::GdkSurface) -> libc::c_ulong;
+        }
+        assert_eq!(
+            gtk::prelude::WidgetExt::display(window).type_().name(),
+            "GdkX11Display"
+        );
+        let mut point = None;
+        until(|| {
+            point = descendants(menu.upcast_ref())
+                .into_iter()
+                .find_map(|widget| {
+                    let label = widget.downcast::<gtk::Label>().ok()?;
+                    if !label.is_mapped() || label.text() != text {
+                        return None;
+                    }
+                    let bounds = label.compute_bounds(menu)?;
+                    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+                        return None;
+                    }
+                    let (tx, ty) = menu.surface_transform();
+                    Some((
+                        (f64::from(bounds.x() + bounds.width() / 2.0) - tx).round() as i32,
+                        (f64::from(bounds.y() + bounds.height() / 2.0) - ty).round() as i32,
+                    ))
+                });
+            point.is_some()
+        });
+        gtk::prelude::WidgetExt::display(window).sync();
+        let (x, y) = point.unwrap();
+        // A popover has its own native surface. Window-relative widget bounds
+        // can disagree with its final X11 position while the popup is presented.
+        let surface = menu.surface().unwrap();
+        // SAFETY: the display guard above ensures this live GDK surface uses X11.
+        let popup_id = unsafe { gdk_x11_surface_get_xid(surface.to_glib_none().0) }.to_string();
+        run(&[
+            "mousemove",
+            "--window",
+            &popup_id,
+            &x.to_string(),
+            &y.to_string(),
+        ]);
+        run(&["click", "1"]);
+        until(|| !menu.is_mapped());
+    }
+
     #[test]
     #[ignore = "requires private X11 display and xdotool"]
     fn archive_row_actions_refresh_list_and_round_trip_in_grid() {
+        use std::os::unix::fs::DirBuilderExt;
         gtk::init().unwrap();
+        // Native clicks use the allocated popup geometry after mapping.
+        gtk::Settings::default()
+            .unwrap()
+            .set_gtk_enable_animations(false);
         let fixture = std::env::temp_dir().join(format!("jwm-extract-menu-{}", std::process::id()));
-        fs::create_dir(&fixture).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&fixture).unwrap();
+        let state = fixture.join("state");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let source = fixture.join("browse");
-        fs::create_dir(&source).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&source).unwrap();
         fs::write(fixture.join("内容.txt"), b"archived contents").unwrap();
         let archive = source.join("样例.tar.gz");
         assert!(
@@ -858,7 +913,9 @@ mod tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
-        let buffer = crate::copy_ui::CopyBuffer::default();
+        let buffer = crate::copy_ui::ClipboardState::with_operations(
+            crate::copy_operations::Client::for_profile(&fixture, Some(state)),
+        );
         crate::open_window(&app, &source, &fixture, &[], &buffer);
         let window = app.active_window().unwrap();
         until(|| window.is_mapped());
@@ -913,7 +970,7 @@ mod tests {
                 extract_label,
                 extract
             ));
-            menu.activate_action(extract, None).unwrap();
+            click_menu_item(&window, &menu, extract_label);
             let directory_label = if icons {
                 output_name.to_owned()
             } else {
@@ -931,6 +988,34 @@ mod tests {
                 contents
             );
         }
+        // Exercise a ZIP which was selected before opening its pointer menu.
+        click(&window, id.trim(), "普通.txt");
+        let menu = mapped_menu(&window).unwrap();
+        click_menu_item(&window, &menu, "压缩为 .zip");
+        until(|| source.join("普通.txt.zip").is_file());
+        let view = descendants(window.upcast_ref())
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk::GridView>().ok())
+            .unwrap();
+        let selection = view.model().and_downcast::<gtk::MultiSelection>().unwrap();
+        let model = selection.model().and_downcast::<FileRowModel>().unwrap();
+        let mut zip = None;
+        until(|| {
+            zip = (0..model.n_items()).find(|position| {
+                model.native_name_at(*position).as_deref()
+                    == Some(std::ffi::OsStr::new("普通.txt.zip"))
+            });
+            zip.is_some()
+        });
+        selection.select_item(zip.unwrap(), true);
+        click(&window, id.trim(), "普通.txt.zip");
+        let menu = mapped_menu(&window).unwrap();
+        click_menu_item(&window, &menu, extract_label);
+        until(|| source.join("普通.txt (3)/普通.txt").is_file());
+        assert_eq!(
+            fs::read(source.join("普通.txt (3)/普通.txt")).unwrap(),
+            b"plain text"
+        );
         assert_eq!(fs::read(source.join("普通.txt")).unwrap(), b"plain text");
         window.close();
         fs::remove_dir_all(fixture).unwrap();
