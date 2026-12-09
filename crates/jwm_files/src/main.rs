@@ -10423,14 +10423,51 @@ mod wayland_acceptance {
         navigate(&shared_target);
         at(&shared_target, "unchanged.txt");
         action("win.paste-file");
+        let shared_copy = shared_target.join("目录副本/sub");
         until(
-            || copy_noticed("已设置 sticky 位的共享目录"),
-            "native folder copy explained shared target policy",
+            || {
+                shared_copy.join("empty").is_dir()
+                    && copy_noticed("已复制文件夹：1 个文件，3 个目录。")
+            },
+            "native folder copy published in the owner-controlled group-writable target",
         );
-        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 1);
+        assert_eq!(fs::read(shared_copy.join(raw_leaf)).unwrap(), b"tree file");
+        assert_eq!(fs::read(nested.join(raw_leaf)).unwrap(), b"tree file");
+        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 2);
         assert_eq!(
             fs::read(shared_target.join("unchanged.txt")).unwrap(),
             b"leave this"
+        );
+        action("win.paste-file");
+        until(
+            || copy_noticed("目标已有同名项目，未覆盖。"),
+            "native folder copy did not overwrite a group-writable target",
+        );
+        assert_eq!(fs::read(shared_copy.join(raw_leaf)).unwrap(), b"tree file");
+        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 2);
+
+        let unsafe_target = root.join("recursive-world-writable");
+        fs::create_dir(&unsafe_target).unwrap();
+        fs::set_permissions(
+            &unsafe_target,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o777),
+        )
+        .unwrap();
+        fs::write(unsafe_target.join("unchanged.txt"), b"do not touch").unwrap();
+        navigate(&unsafe_target);
+        at(&unsafe_target, "unchanged.txt");
+        action("win.paste-file");
+        until(
+            || copy_noticed("请选择可安全暂存的目标："),
+            "native folder copy explained the non-sticky world-writable target refusal",
+        );
+        assert_eq!(fs::read_dir(&unsafe_target).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(unsafe_target.join("unchanged.txt")).unwrap(),
+            b"do not touch"
+        );
+        println!(
+            "GTK4 Wayland folder copy: group-writable publish and no-overwrite, non-sticky world-writable refusal"
         );
         navigate(&tree_target);
         at(&tree_target, "keep.txt");
