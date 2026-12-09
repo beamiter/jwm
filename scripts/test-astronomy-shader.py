@@ -132,6 +132,44 @@ current=egl('eglMakeCurrent',U,[P,P,P,P])
 results={}
 PREVIEW_INSTANT=datetime.datetime.now(datetime.timezone.utc).timestamp()
 source=SOURCE.read_text().replace('// JWM_COSMIC_SKY_INCLUDE',(REPO/'src/backend/x11/compositor/shaders/cosmic_sky.glsl').read_text()).replace('// JWM_DEEP_SKY_CATALOG_INCLUDE',(REPO/'src/backend/x11/compositor/shaders/deep_sky_catalog.glsl').read_text()).replace('// JWM_PLANET_SURFACE_INCLUDE',(REPO/'src/backend/x11/compositor/shaders/planet_surface.glsl').read_text()).replace('// JWM_SOLAR_OPTICS_INCLUDE',(REPO/'src/backend/x11/compositor/shaders/solar_optics.glsl').read_text())
+# Test-only instrumentation of the assembled shader; lane zero stays original.
+def phase_shader_anchor(src,old,new):
+ assert src.count(old)==1,old
+ return src.replace(old,new)
+source=phase_shader_anchor(source,'out vec4 frag_color;','out vec4 frag_color;\nuniform int diagnostic_phase_lane;')
+source=phase_shader_anchor(source,'            return mix(procedural_background(p),', '''            if (diagnostic_phase_lane != 0) {
+                float w=smoothstep(0.0,circumference,x);
+                float first=procedural_background(p).r;
+                float second=procedural_background(p-vec2(circumference,0.0)).r;
+                float v=p.x;
+                if (diagnostic_phase_lane==2) v=p.y;
+                if (diagnostic_phase_lane==3) v=first;
+                if (diagnostic_phase_lane==4) v=second;
+                if (diagnostic_phase_lane==5) v=mix(first,second,w);
+                if (diagnostic_phase_lane==6) v=w;
+                if (diagnostic_phase_lane==7) v=sky_uv.x;
+                if (diagnostic_phase_lane==8) v=ray.x;
+                if (diagnostic_phase_lane==9) v=ray.z;
+                int mode=diagnostic_phase_lane;
+                // Offset modes 16..24 carry the top byte of the same f32.
+                if (mode>=16) {
+                    mode-=15;
+                    if (mode==1) v=p.x;
+                    if (mode==2) v=p.y;
+                    if (mode==3) v=first;
+                    if (mode==4) v=second;
+                    if (mode==5) v=mix(first,second,w);
+                    if (mode==6) v=w;
+                    if (mode==7) v=sky_uv.x;
+                    if (mode==8) v=ray.x;
+                    if (mode==9) v=ray.z;
+                    return vec3(float(floatBitsToUint(v)>>24u),0.0,0.0)/255.0;
+                }
+                uint bits=floatBitsToUint(v);
+                return vec3(float(bits&255u),float((bits>>8u)&255u),
+                            float((bits>>16u)&255u))/255.0;
+            }
+            return mix(procedural_background(p),''')
 vert='#version 330 core\nvoid main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }'
 def prepare(s,es):
  return '#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\n'+s.lstrip().split('\n',1)[1] if es else s
@@ -383,12 +421,13 @@ for es in (False,True):
  enable=gl('glEnable',None,[U]); disable=gl('glDisable',None,[U])
  scissor=gl('glScissor',None,[I,I,I,I]); clear=gl('glClear',None,[U])
  clear_color=gl('glClearColor',None,[F,F,F,F]); read=gl('glReadPixels',None,[I,I,I,I,U,U,P])
- def layout_image(width,height,outputs,repair=None,materials=None,instant=BASE+120,clouds_enabled=True,earth_minutes=1440,moon_minutes=39343,offset_seconds=0,sky_enabled=None,earth_rotating=False,earth_latitude=DEFAULT_LATITUDE,earth_longitude=DEFAULT_LONGITUDE,frozen_sun=None,legacy_earth=False,sky_minutes=0,sky_seconds=None,earth_roll=0,earth_axis=(0,1,0),moon_latitude=math.degrees(0.18),moon_longitude=0,moon_roll=0,moon_axis=(0,1,0),moon_rotating=True,body_frames=None,panorama=None,body_zoom=1.0,detail=None,dither_override=None):
+ def layout_image(width,height,outputs,repair=None,materials=None,instant=BASE+120,clouds_enabled=True,earth_minutes=1440,moon_minutes=39343,offset_seconds=0,sky_enabled=None,earth_rotating=False,earth_latitude=DEFAULT_LATITUDE,earth_longitude=DEFAULT_LONGITUDE,frozen_sun=None,legacy_earth=False,sky_minutes=0,sky_seconds=None,earth_roll=0,earth_axis=(0,1,0),moon_latitude=math.degrees(0.18),moon_longitude=0,moon_roll=0,moon_axis=(0,1,0),moon_rotating=True,body_frames=None,panorama=None,body_zoom=1.0,detail=None,dither_override=None,diagnostic_phase_lane=0):
   target=surface(d,cfg,attrs(0x3057,width,0x3056,height,0x3038));assert target
   assert current(d,target,target,ctx)
   old_dither=bool(gl('glIsEnabled',U,[U])(0x0BD0))
   if dither_override is not None:
    (enable if dither_override else disable)(0x0BD0)
+  unif1i(loc(prog,b'diagnostic_phase_lane'),diagnostic_phase_lane)
   gl('glViewport',None,[I,I,I,I])(0,0,width,height)
   unif1i(loc(prog,b'clouds_enabled'),int(clouds_enabled))
   unif1i(loc(prog,b'panorama_enabled'),int(panorama is not None))
@@ -1020,6 +1059,24 @@ void main() {
        'witness':[before.getpixel((108,32)),after.getpixel((108,32))]})
    print(json.dumps({'diagnostic':'sky-framebuffer-controls','api':kind,'renderer':renderer,
      'version':version,'samples':controls}),flush=True)
+  if not textured:
+   import struct
+   def stage_frame(t,mode):
+    # Moon supplies no atmospheric halo in the out-of-body witness pixel.
+    return layout_image(960,540,[(0,0,960,540)],materials={(0,0):'moon'},
+     sky_minutes=1440,sky_seconds=t,sky_enabled=False,dither_override=False,
+     diagnostic_phase_lane=mode)[0].getpixel((108,32))
+   samples=[]
+   for mode,label in enumerate(('screen_x','screen_y','side_a_r','side_b_r','mix_r','weight',
+     'sky_u','ray_x','ray_z'),1):
+    values=[]
+    for t in (-0.001,0.001):
+     lo=stage_frame(t,mode)
+     hi=stage_frame(t,mode+15)
+     values.append(struct.unpack('<f',bytes([*lo[:3],hi[0]]))[0])
+    samples.append((label,values))
+   print(json.dumps({'diagnostic':'sky-shader-stages','api':kind,
+     'witness':[stage_frame(t,0) for t in (-0.001,0.001)],'samples':samples}),flush=True)
   assert max(wrap_peaks)<=1, 'sky jumps across phase wrap'
   for before,after in ((7,8),(9,10)):
    assert max(v[1] for v in ImageChops.difference(moving[before],moving[after]).getextrema())<=1, 'sky jumps across longitude seam/atan branch'
