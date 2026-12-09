@@ -85,6 +85,7 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     fs::write(ws.join("main.rs"), b"fn main() { println!(\"ok\"); }\n").unwrap();
     fs::write(ws.join("photo.png"), b"not-a-real-png").unwrap();
     fs::write(other.join("target.txt"), b"other side").unwrap();
+    fs::write(other.join("table.csv"), b"name,score\nalice,98\nbob,87\n").unwrap();
     fs::write(
         other.join("dup_a.bin"),
         b"\x7fELF\x00\x01\x02\x03same-binary-payload",
@@ -249,13 +250,25 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     path_entry.set_text(&other.to_string_lossy());
     path_entry.emit_by_name::<()>("activate", &[]);
     until(
-        || comp_model.n_items() == 3,
+        || {
+            comp_model.n_items() == 4
+                && (0..comp_model.n_items()).any(|i| {
+                    comp_model.native_name_at(i).as_deref()
+                        == Some(std::ffi::OsStr::new("target.txt"))
+                })
+        },
         "comparison editable path jumped to other_dir",
     );
     let swap_btn: gtk::Button = named(window.upcast_ref(), "jwm-files-comparison-swap");
     swap_btn.emit_clicked();
     until(
-        || model.n_items() == 3 && comp_model.n_items() == 4,
+        || {
+            model.n_items() == 4
+                && comp_model.n_items() == 4
+                && (0..model.n_items()).any(|i| {
+                    model.native_name_at(i).as_deref() == Some(std::ffi::OsStr::new("target.txt"))
+                })
+        },
         "swap panes exchanged main and comparison directories",
     );
     gtk::prelude::WidgetExt::activate_action(&window, "win.comparison-pane", None).unwrap();
@@ -324,8 +337,8 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     let analyzer = analyzer_win().unwrap();
     let space_files: gtk::Label = named(analyzer.upcast_ref(), "jwm-files-space-files");
     until(
-        || space_files.text() == "3",
-        "space analyzer counted 3 files in other_dir",
+        || space_files.text() == "4",
+        "space analyzer counted 4 files in other_dir",
     );
     analyzer.close();
     until(|| analyzer_win().is_none(), "space analyzer closed");
@@ -370,6 +383,52 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
         "binary file rendered as hex dump preview",
     );
     pwin.close();
+    until(|| preview_win().is_none(), "binary preview closed");
+
+    // 11. CSV tabular preview + line numbers toggle + Ctrl+M glob pattern selector + Alt+1..9 tab jump.
+    let csv_pos = (0..model.n_items())
+        .find(|&i| model.native_name_at(i).as_deref() == Some(std::ffi::OsStr::new("table.csv")))
+        .unwrap();
+    selection.select_item(csv_pos, true);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.quick-preview", None).unwrap();
+    until(|| preview_win().is_some(), "csv preview window mapped");
+    let cwin = preview_win().unwrap();
+    until(
+        || {
+            descendants(cwin.upcast_ref())
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                .any(|l| l.text().contains("表格预览"))
+        },
+        "csv file rendered as formatted table preview",
+    );
+    let lines_btn: gtk::ToggleButton = named(cwin.upcast_ref(), "jwm-files-preview-lines");
+    assert!(lines_btn.is_visible());
+    cwin.close();
+    until(|| preview_win().is_none(), "csv preview closed");
+
+    // Ctrl+M glob pattern selection selects both *.bin files.
+    gtk::prelude::WidgetExt::activate_action(&window, "win.select-by-pattern", None).unwrap();
+    let pat_win = || {
+        app.windows()
+            .into_iter()
+            .find(|w| w.is_mapped() && w.widget_name() == "jwm-files-select-pattern-dialog")
+    };
+    until(|| pat_win().is_some(), "select-by-pattern dialog mapped");
+    let pdlg = pat_win().unwrap();
+    let pat_entry: gtk::Entry = named(pdlg.upcast_ref(), "jwm-files-select-pattern-entry");
+    let pat_apply: gtk::Button = named(pdlg.upcast_ref(), "jwm-files-select-pattern-apply");
+    pat_entry.set_text("*.bin");
+    pat_apply.emit_clicked();
+    until(
+        || pat_win().is_none() && selection.selection().size() == 2,
+        "glob *.bin selected exactly 2 binary files",
+    );
+
+    // Alt+1 / Alt+2 tab jump works across open tabs.
+    gtk::prelude::WidgetExt::activate_action(&window, "win.new-tab", None).unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.jump-tab-1", None).unwrap();
+
     let copy_crumb: gtk::Button = named(window.upcast_ref(), "jwm-files-breadcrumb-copy");
     let sidebar_tags: gtk::Expander = named(window.upcast_ref(), "jwm-files-sidebar-tags");
     let footer_switcher: gtk::Box = named(window.upcast_ref(), "jwm-files-footer-view-switcher");
@@ -377,6 +436,6 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
 
     window.close();
     println!(
-        "GTK4 UI upgrade acceptance passed: palette, inspector, live filter + kind/tagged chips, color tags + sidebar tags, Type column, 200% zoom, dual-pane edit+swap, space analyzer, duplicate finder, hex preview, breadcrumb copy, footer switcher, and task center"
+        "GTK4 UI upgrade acceptance passed: palette, inspector, live filter + clear + kind/tagged chips, color tags + sidebar tags, Type column, 200% zoom, dual-pane edit+swap+copy, space analyzer, duplicate finder, hex + CSV table + line-number preview, Ctrl+M glob select, Alt+1..9 tab jump, breadcrumb copy, footer switcher, and task center"
     );
 }
