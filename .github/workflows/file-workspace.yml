@@ -94,6 +94,10 @@ jobs:
           python3 tests/test-run-search-benchmark.py
           python3 tests/test-search-benchmark-native.py
           python3 tests/test-summarize-search-trials.py
+      - name: Compare full and narrowed directory name matching
+        working-directory: crates/jwm_file_core
+        timeout-minutes: 4
+        run: cargo test --locked --release name_find::tests::name_query_refinement_benchmark -- --exact --ignored --nocapture
       - name: Check and test the isolated core
         working-directory: crates/jwm_file_core
         run: |

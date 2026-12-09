@@ -177,6 +177,15 @@ fn native_find_selects_all_exact_matches_and_rejects_stale_intent() {
     assert_eq!(selected(&selection, &model), visible);
     assert!(selection::positions(&selection.selection()).all(|row| row >= many as u32));
 
+    entry.set_text("needle ordinary");
+    entry.emit_by_name::<()>("search-changed", &[]);
+    action(&window, "win.select-find-matches");
+    until(
+        || selected(&selection, &model) == [ordinary.to_owned()],
+        "a narrower completed query selected the same native row",
+    );
+    assert_eq!(find_in_folder::take_refinement_witness(), Some(3));
+
     let row_label = |name: &OsStr| {
         model
             .item(rank(name))
