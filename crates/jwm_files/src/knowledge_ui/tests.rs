@@ -2862,3 +2862,131 @@ fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
     );
     window.destroy();
 }
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let source = data.join(format!("jwm-knowledge-first-use-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let payload = "Opening workspace evidence: cedarcheckpoint\n";
+    fs::write(source.join("evidence.txt"), payload).unwrap();
+    assert!(
+        Store::from_environment()
+            .unwrap()
+            .spaces()
+            .unwrap()
+            .is_empty()
+    );
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeFirstUseAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
+    let file_view: gtk::ListView = named("jwm-files-list").downcast().unwrap();
+    until(
+        || file_view.model().is_some_and(|model| model.n_items() == 1),
+        "local Files directory ready",
+    );
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    action("win.knowledge");
+    let hint: gtk::Label = named("jwm-knowledge-setup-hint").downcast().unwrap();
+    let name: gtk::Entry = named("jwm-knowledge-space-name").downcast().unwrap();
+    let create: gtk::Button = named("jwm-knowledge-create-space").downcast().unwrap();
+    let pick: gtk::Button = named("jwm-knowledge-use-current-folder")
+        .downcast()
+        .unwrap();
+    let confirm: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
+    let rebuild: gtk::Button = named("jwm-knowledge-index-rebuild").downcast().unwrap();
+    let query: gtk::Entry = named("jwm-knowledge-query").downcast().unwrap();
+    let submit: gtk::Button = named("jwm-knowledge-search").downcast().unwrap();
+    let hits: gtk::ListBox = named("jwm-knowledge-search-results").downcast().unwrap();
+    until(
+        || hint.is_mapped() && hint.text().contains("新建知识空间") && create.is_sensitive(),
+        "fresh Knowledge gives the first step",
+    );
+    assert!(!pick.is_sensitive());
+    assert!(!confirm.is_visible());
+
+    name.set_text("First library");
+    create.emit_clicked();
+    until(
+        || {
+            spaces.active_text().as_deref() == Some("First library")
+                && pick.is_sensitive()
+                && hint.text().contains("还没有来源")
+        },
+        "empty space gives an actionable source step",
+    );
+    pick.emit_clicked();
+    until(
+        || confirm.is_visible() && confirm.is_sensitive(),
+        "current directory is staged for explicit confirmation",
+    );
+    assert!(!rebuild.is_sensitive());
+    let space = Store::from_environment().unwrap().spaces().unwrap()[0].0;
+    assert!(
+        Store::from_environment()
+            .unwrap()
+            .roots(space)
+            .unwrap()
+            .is_empty()
+    );
+
+    confirm.emit_clicked();
+    until(
+        || !hint.is_visible() && !confirm.is_visible() && roots.is_sensitive(),
+        "committed source appeared and first-use hint cleared",
+    );
+    let stored = Store::from_environment().unwrap().roots(space).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].path, source);
+    assert!(!rebuild.is_sensitive());
+    roots.set_active(Some(1));
+    until(
+        || rebuild.is_sensitive(),
+        "explicit source is ready to index",
+    );
+    rebuild.emit_clicked();
+    let status: gtk::Label = named("jwm-knowledge-index-status").downcast().unwrap();
+    until(
+        || status.text().contains("已索引 1 项"),
+        "index published for the confirmed source",
+    );
+    query.set_text("cedarcheckpoint");
+    until(|| submit.is_sensitive(), "local lexical search enabled");
+    submit.emit_clicked();
+    until(
+        || hits.row_at_index(0).is_some(),
+        "newly indexed document appeared in Knowledge",
+    );
+    assert!(hits.row_at_index(1).is_none());
+    assert_eq!(
+        fs::read_to_string(source.join("evidence.txt")).unwrap(),
+        payload
+    );
+    action("win.files-mode");
+    until(
+        || file_view.is_mapped(),
+        "returned to the original file tab",
+    );
+    window.close();
+    println!(
+        "Native Knowledge first use: explicit folder confirmation, local index, exact hit and return verified"
+    );
+}
