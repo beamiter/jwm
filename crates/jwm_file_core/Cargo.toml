@@ -9,6 +9,9 @@ publish = false
 # Kept isolated from the compositor and from future GTK/GVFS bindings.
 [workspace]
 
+[features]
+watched-name-search = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 jwm_content_core = { path = "../jwm_content_core" }
 jwm_content_image = { path = "../jwm_content_image", features = ["native-jpeg", "disk-cache"] }
