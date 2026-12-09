@@ -2895,9 +2895,7 @@ fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
     );
     let window = app.active_window().unwrap();
     let widget = window.upcast_ref::<gtk::Widget>();
-    let named = |name| {
-        find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap()
-    };
+    let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
     let file_view: gtk::ListView = named("jwm-files-list").downcast().unwrap();
     until(
         || file_view.model().is_some_and(|model| model.n_items() == 1),
