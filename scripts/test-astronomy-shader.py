@@ -984,6 +984,21 @@ void main() {
   print(json.dumps({'diagnostic':'sky-phase-wrap','api':kind,
     'textured':textured,'sky_texture_loaded':sky_available,'peak_delta':wrap_peaks,
     'bounds':wrap_extents,'r_g_b_pixels_over_one':wrap_over_limit}),flush=True)
+  def phase_compare(left,right):
+   delta=ImageChops.difference(left,right)
+   return {'peak':tuple(v[1] for v in delta.getextrema()),
+     'over_one':tuple(sum(channel.histogram()[2:]) for channel in delta.split())}
+  def phase_frame(t):
+   return layout_image(1920,540,[(0,0,960,540),(960,0,960,540)],
+     materials={(0,0):'earth',(960,0):'moon'},sky_minutes=1440,
+     sky_seconds=t,sky_enabled=textured)[0].convert('RGB')
+  around_zero=[phase_frame(t) for t in (-0.002,-0.001,-0.0005,0.0,0.0005,0.001,0.002)]
+  print(json.dumps({'diagnostic':'sky-phase-equivalence','api':kind,'textured':textured,
+    'wrapped_negative':phase_compare(moving[5],around_zero[1]),
+    'wrapped_positive':phase_compare(moving[6],around_zero[5]),
+    'repeated_center':phase_compare(moving[4],around_zero[3]),
+    'around_zero':[phase_compare(im,around_zero[3]) for im in around_zero],
+    'interior_control':[phase_compare(moving[i],moving[i+1]) for i in (7,9)]}),flush=True)
   assert max(wrap_peaks)<=1, 'sky jumps across phase wrap'
   for before,after in ((7,8),(9,10)):
    assert max(v[1] for v in ImageChops.difference(moving[before],moving[after]).getextrema())<=1, 'sky jumps across longitude seam/atan branch'
