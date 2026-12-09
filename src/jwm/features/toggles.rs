@@ -2108,6 +2108,22 @@ impl Jwm {
             self.refresh_wallpaper_library(backend);
             return;
         }
+        if choice == wallpaper_controls::PACK_FOLDER {
+            match crate::external_command::spawn_detached("jwm-tool", &["wallpaper-pack"], &[]) {
+                Ok(child) => {
+                    self.supervise_transient_child(child);
+                    self.close_system_ui(backend);
+                }
+                Err(error) => {
+                    set_wallpaper_picker_message(
+                        &mut self.features.system_ui,
+                        &format!("Could not open the folder importer: {error}"),
+                    );
+                    self.mark_system_ui_dirty();
+                }
+            }
+            return;
+        }
         if choice == wallpaper_controls::ROTATE_GALLERY && self.features.wallpaper_listing.is_some()
         {
             set_wallpaper_picker_message(

@@ -1,8 +1,10 @@
 //! JWM's native Remote Control surface and OpenSSH prompts.
 
+use clap::ValueEnum as _;
 use jwm::backend::compositor_font::render_ui_text_to_rgba;
 use jwm::config::Config;
 use jwm::remote::RemoteResult;
+use jwm::remote::quality::StreamQuality;
 use std::io;
 use x11rb::connection::Connection;
 use x11rb::image::Image;
@@ -23,18 +25,60 @@ const FOOT: usize = 62;
 const MAX_INPUT: usize = 2048;
 
 pub fn choose(title: &str, rows: &[String]) -> RemoteResult<Option<usize>> {
+    choose_at(title, rows, 0)
+}
+
+pub fn choose_at(title: &str, rows: &[String], selected: usize) -> RemoteResult<Option<usize>> {
     if rows.is_empty() {
         return Ok(None);
     }
+    let mut dialog = choices(title, rows, selected)?;
+    match dialog.run(&[])? {
+        Answer::Choice(index) => Ok(Some(index)),
+        _ => Ok(None),
+    }
+}
+
+fn choices<'a>(title: &'a str, rows: &'a [String], selected: usize) -> RemoteResult<Dialog<'a>> {
     if rows.len() > 520 {
         return Err(invalid("at most 520 remote choices are supported").into());
     }
     for row in rows {
         validate_line(row)?;
     }
-    match Dialog::new(title, Mode::Choose(rows))?.run()? {
-        Answer::Choice(index) => Ok(Some(index)),
-        _ => Ok(None),
+    let mut dialog = Dialog::new(title, Mode::Choose(rows))?;
+    dialog.move_selection(selected as isize);
+    Ok(dialog)
+}
+
+/// The first rows are computers. Quality controls edit those rows in-place,
+/// retaining the current filter, scroll position and keyboard focus.
+pub fn choose_computer(
+    rows: &[String],
+    qualities: &mut [StreamQuality],
+    mut save: impl FnMut(usize, StreamQuality) -> RemoteResult<()>,
+) -> RemoteResult<Option<usize>> {
+    let mut dialog = choices("Remote Control", rows, 0)?;
+    loop {
+        match dialog.run(qualities)? {
+            Answer::Quality(index, step) => {
+                let presets = StreamQuality::value_variants();
+                let current = presets.iter().position(|p| *p == qualities[index]).unwrap();
+                let next = (current as isize + step).rem_euclid(presets.len() as isize) as usize;
+                match save(index, presets[next]) {
+                    Ok(()) => {
+                        qualities[index] = presets[next];
+                        dialog.quality_error = None;
+                    }
+                    Err(error) => {
+                        dialog.quality_error =
+                            Some(format!("Could not save image quality: {error}"));
+                    }
+                }
+            }
+            Answer::Choice(index) => return Ok(Some(index)),
+            _ => return Ok(None),
+        }
     }
 }
 
@@ -48,7 +92,7 @@ pub fn prompt(title: &str, initial: &str) -> RemoteResult<Option<String>> {
             initial,
         },
     )?
-    .run()?
+    .run(&[])?
     {
         Answer::Text(mut value) => Ok(Some(std::mem::take(&mut *value))),
         _ => Ok(None),
@@ -64,7 +108,7 @@ pub fn secret_prompt(title: &str, message: &str) -> RemoteResult<Option<Zeroizin
             initial: "",
         },
     )?
-    .run()?
+    .run(&[])?
     {
         Answer::Text(value) => Ok(Some(value)),
         _ => Ok(None),
@@ -73,7 +117,7 @@ pub fn secret_prompt(title: &str, message: &str) -> RemoteResult<Option<Zeroizin
 
 pub fn confirm(title: &str, message: &str) -> RemoteResult<bool> {
     Ok(matches!(
-        Dialog::new(title, Mode::Confirm(message))?.run()?,
+        Dialog::new(title, Mode::Confirm(message))?.run(&[])?,
         Answer::Confirmed
     ))
 }
@@ -100,6 +144,7 @@ enum Mode<'a> {
 enum Answer {
     Cancelled,
     Choice(usize),
+    Quality(usize, isize),
     Text(Zeroizing<String>),
     Confirmed,
 }
@@ -129,6 +174,7 @@ struct Dialog<'a> {
     font: String,
     palette: ShellPalette,
     keyboard_grab: bool,
+    quality_error: Option<String>,
 }
 
 impl<'a> Dialog<'a> {
@@ -311,6 +357,7 @@ impl<'a> Dialog<'a> {
             font: config.system_ui_font().to_owned(),
             palette,
             keyboard_grab,
+            quality_error: None,
         })
     }
 
@@ -344,12 +391,12 @@ impl<'a> Dialog<'a> {
             self.first = self.selected + 1 - self.visible();
         }
     }
-    fn run(mut self) -> RemoteResult<Answer> {
-        self.draw()?;
+    fn run(&mut self, qualities: &[StreamQuality]) -> RemoteResult<Answer> {
+        self.draw(qualities)?;
         loop {
             let event = self.conn.wait_for_event()?;
             match event {
-                Event::Expose(event) if event.count == 0 => self.draw()?,
+                Event::Expose(event) if event.count == 0 => self.draw(qualities)?,
                 Event::ClientMessage(event) if event.data.as_data32()[0] == self.wm_delete => {
                     return Ok(Answer::Cancelled);
                 }
@@ -361,9 +408,23 @@ impl<'a> Dialog<'a> {
                             4 => self.move_selection(-1),
                             5 => self.move_selection(1),
                             1 if y >= TOP && y < self.height - FOOT => {
-                                let index = self.first + (y - TOP) / ROW;
-                                if let Some(choice) = self.matches.get(index) {
-                                    return Ok(Answer::Choice(*choice));
+                                let visible = (y - TOP) / ROW;
+                                if visible >= self.visible() {
+                                    continue;
+                                }
+                                let index = self.first + visible;
+                                if let Some(&choice) = self.matches.get(index) {
+                                    let x = usize::try_from(event.event_x).unwrap_or(0);
+                                    let (left, right) = self.quality_bounds();
+                                    if choice < qualities.len() && (left..right).contains(&x) {
+                                        if !(8..ROW - 14).contains(&((y - TOP) % ROW)) {
+                                            continue;
+                                        }
+                                        self.selected = index;
+                                        let step = if x < (left + right) / 2 { -1 } else { 1 };
+                                        return Ok(Answer::Quality(choice, step));
+                                    }
+                                    return Ok(Answer::Choice(choice));
                                 }
                             }
                             _ => {}
@@ -380,7 +441,7 @@ impl<'a> Dialog<'a> {
                             Zeroizing::new(String::new()),
                         )));
                     }
-                    self.draw()?;
+                    self.draw(qualities)?;
                 }
                 Event::KeyPress(event) => {
                     let code = usize::from(event.detail.saturating_sub(self.min_keycode));
@@ -440,6 +501,16 @@ impl<'a> Dialog<'a> {
                                 )));
                             }
                         },
+                        0xff51 | 0xff53 if !qualities.is_empty() => {
+                            if let Some(&index) = self.matches.get(self.selected)
+                                && index < qualities.len()
+                            {
+                                return Ok(Answer::Quality(
+                                    index,
+                                    if symbol == 0xff51 { -1 } else { 1 },
+                                ));
+                            }
+                        }
                         0xff52 => self.move_selection(-1),
                         0xff54 => self.move_selection(1),
                         0xff55 if matches!(self.mode, Mode::Choose(_)) => {
@@ -475,14 +546,19 @@ impl<'a> Dialog<'a> {
                         }
                         _ => {}
                     }
-                    self.draw()?;
+                    self.draw(qualities)?;
                 }
                 _ => {}
             }
         }
     }
 
-    fn draw(&self) -> RemoteResult<()> {
+    fn quality_bounds(&self) -> (usize, usize) {
+        let right = self.width - PAD;
+        (right - (self.width / 3).min(190), right)
+    }
+
+    fn draw(&self, qualities: &[StreamQuality]) -> RemoteResult<()> {
         let mut canvas = Canvas::new(self.width, self.height, self.palette.panel, &self.font);
         canvas.rect(0, 0, self.width, 4, self.palette.accent);
         canvas.text(
@@ -497,7 +573,7 @@ impl<'a> Dialog<'a> {
             Mode::Choose(rows) => {
                 canvas.rect(PAD, 76, self.width - PAD * 2, 40, self.palette.field);
                 let query = if self.typed.is_empty() {
-                    "Search computers"
+                    "Search"
                 } else {
                     &self.typed
                 };
@@ -509,6 +585,17 @@ impl<'a> Dialog<'a> {
                     self.palette.muted_ink,
                     self.width - PAD * 2 - 24,
                 );
+                let (left, right) = self.quality_bounds();
+                if !qualities.is_empty() {
+                    canvas.text(
+                        left + 6,
+                        TOP - 16,
+                        "Image quality",
+                        12.0,
+                        self.palette.muted_ink,
+                        right - left,
+                    );
+                }
                 for (visible, index) in self
                     .matches
                     .iter()
@@ -532,6 +619,29 @@ impl<'a> Dialog<'a> {
                     } else {
                         self.palette.ink
                     };
+                    let row_right = if let Some(quality) = qualities.get(*index) {
+                        let label = match quality {
+                            StreamQuality::Auto => "Auto",
+                            StreamQuality::Economy => "720p",
+                            StreamQuality::Balanced => "1080p",
+                            StreamQuality::High => "1440p",
+                            StreamQuality::Native => "Native",
+                        };
+                        canvas.rect(left, y + 8, right - left, ROW - 22, self.palette.field);
+                        canvas.text(left + 6, y + 17, "‹", 18.0, self.palette.ink, 14);
+                        canvas.text(
+                            left + 25,
+                            y + 18,
+                            label,
+                            15.0,
+                            self.palette.ink,
+                            right - left - 42,
+                        );
+                        canvas.text(right - 15, y + 17, "›", 18.0, self.palette.ink, 14);
+                        left
+                    } else {
+                        self.width - PAD
+                    };
                     let mut fields = rows[*index].split("  |  ");
                     canvas.text(
                         PAD + 8,
@@ -539,25 +649,18 @@ impl<'a> Dialog<'a> {
                         fields.next().unwrap_or_default(),
                         17.0,
                         ink,
-                        self.width - PAD * 2 - 16,
+                        row_right - PAD - 16,
                     );
                     let detail = fields.collect::<Vec<_>>().join(" · ");
                     if !detail.is_empty() {
-                        canvas.text(
-                            PAD + 8,
-                            y + 31,
-                            &detail,
-                            13.0,
-                            ink,
-                            self.width - PAD * 2 - 16,
-                        );
+                        canvas.text(PAD + 8, y + 31, &detail, 13.0, ink, row_right - PAD - 16);
                     }
                 }
                 if self.matches.is_empty() {
                     canvas.text(
                         PAD,
                         TOP + 24,
-                        "No matching computers",
+                        "No matches",
                         16.0,
                         self.palette.muted_ink,
                         self.width - PAD * 2,
@@ -566,7 +669,13 @@ impl<'a> Dialog<'a> {
                 canvas.text(
                     PAD,
                     self.height - 36,
-                    "↑ ↓  Select    Enter  Open    Esc  Close",
+                    self.quality_error
+                        .as_deref()
+                        .unwrap_or(if qualities.is_empty() {
+                            "↑ ↓  Navigate    Enter  Select    Esc  Close"
+                        } else {
+                            "← →  Quality    Enter  Open    Esc  Close"
+                        }),
                     13.0,
                     self.palette.muted_ink,
                     self.width - PAD * 2,

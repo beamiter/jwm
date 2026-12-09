@@ -135,6 +135,7 @@ valid_stable_path() {
         usr/share/wayland-sessions/jwm-wayland-debug.desktop|\
         usr/share/dbus-1/services/org.freedesktop.Notifications.service|\
         usr/local/share/applications/jwm-player.desktop|\
+        usr/local/share/applications/jwm-remote.desktop|\
         usr/local/share/applications/jwm-video.desktop|\
         usr/local/share/applications/org.jwm.Notes.desktop|\
         usr/local/share/applications/org.jwm.ImageViewer.desktop|\

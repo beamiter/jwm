@@ -1000,6 +1000,7 @@ build_and_install_jwm() {
     install_system_binary "$target_dir/jwm-tool" /usr/local/bin
     install_system_binary "$target_dir/jwm-support" /usr/local/bin
     install_system_binary "$target_dir/jwm-remote" /usr/local/bin
+    sudo install -Dm644 "$PROJECT_ROOT/packaging/jwm-remote.desktop" /usr/local/share/applications/jwm-remote.desktop
     install_system_binary "$PROJECT_ROOT/scripts/jwm-toggle-sidebar-mode" /usr/local/bin
     install_system_binary "$PROJECT_ROOT/scripts/jwm-display-preview" /usr/local/bin
     sudo install -Dm644 "$PROJECT_ROOT/packaging/69-jwm-touchpad-gestures.rules" \

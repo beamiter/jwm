@@ -1718,7 +1718,7 @@ impl Jwm {
     /// Push the current monitor list (geometry + active tag mask) down to the
     /// compositor. Called whenever monitors change, and also after tag-switch
     /// commands so per-tag wallpapers can be resolved.
-    pub(crate) fn refresh_compositor_monitors(&self, backend: &mut dyn Backend) {
+    pub(crate) fn refresh_compositor_monitors(&mut self, backend: &mut dyn Backend) {
         let mon_list: Vec<(u32, i32, i32, u32, u32, u32)> = self
             .state
             .monitor_order
@@ -1737,6 +1737,31 @@ impl Jwm {
                 })
             })
             .collect();
+        let config = crate::config::CONFIG.load();
+        let behavior = config.behavior();
+        let daily =
+            behavior.wallpaper_rotation == "daily" && !behavior.wallpaper_rotation_paths.is_empty();
+        let day = if daily {
+            super::features::wallpaper_rotation::local_day()
+        } else {
+            0
+        };
+        let sources = mon_list
+            .iter()
+            .enumerate()
+            .map(|(slot, &(idx, _, _, _, _, tags))| {
+                crate::backend::compositor_common::wallpaper::resolve_wallpaper_for_tag_at(
+                    behavior,
+                    if daily { slot as u32 } else { idx },
+                    tags,
+                    day,
+                )
+                .0
+            });
+        self.features.dynamic_wallpaper.set_sources(
+            std::iter::once(behavior.wallpaper.as_str()).chain(sources),
+            std::time::Instant::now(),
+        );
         use slotmap::Key as _;
         let identities: Vec<u64> = self
             .state

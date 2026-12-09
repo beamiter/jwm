@@ -228,6 +228,7 @@ assert_relative_link "$DESTDIR/usr/local/bin/jwm-remote"
 assert_file_contains "$DESTDIR/usr/local/bin/jwm-remote" release-v2:jwm-remote
 assert_file_contains "$DESTDIR/usr/local/lib/jwm/.release-state/backups/usr/local/bin/jwm-remote" legacy-remote
 assert_file_contains "$DESTDIR/usr/local/bin/jwm-player" release-v2:jwm-player
+assert_relative_link "$DESTDIR/usr/local/share/applications/jwm-remote.desktop"
 assert_relative_link "$DESTDIR/usr/local/share/applications/jwm-player.desktop"
 assert_relative_link "$DESTDIR/usr/local/share/applications/jwm-video.desktop"
 assert_file_contains "$DESTDIR/usr/local/lib/jwm/.release-state/backups/usr/local/bin/jwm-player" legacy-player
@@ -347,6 +348,7 @@ for required_path in \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/xsessions/jwm-x11rb.desktop \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/wayland-sessions/jwm-wayland.desktop \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/dbus-1/services/org.freedesktop.Notifications.service \
+    payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/applications/jwm-remote.desktop \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/applications/jwm-player.desktop \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/applications/jwm-video.desktop \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/applications/org.jwm.Notes.desktop \

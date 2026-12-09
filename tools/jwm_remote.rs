@@ -1,5 +1,6 @@
 //! JWM-to-JWM remote desktop helper for trusted X11 LANs.
 
+use clap::ValueEnum as _;
 use clap::{Args, Parser, Subcommand};
 use jwm::remote::capabilities;
 use jwm::remote::client::{
@@ -13,6 +14,7 @@ use jwm::remote::host::{HostOptions, run_host_with_video_codecs};
 use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
+use jwm::remote::quality::StreamQuality;
 use jwm::remote::resumable_control::ControlDuration;
 use jwm::remote::session_env;
 use jwm::remote::ssh::{SshOptions, run_ssh_with_gui_prompt, run_ssh_with_jpeg_override};
@@ -451,6 +453,9 @@ enum Command {
     /// session, with a fresh key handed over the SSH channel -- and opens it
     /// here through an SSH tunnel. Needs `jwm-remote` installed on both.
     Ssh {
+        /// Stream quality preset. Auto fits the viewer and keeps existing encoder settings.
+        #[arg(long, value_enum, default_value = "auto")]
+        quality: StreamQuality,
         /// Emit local viewer and remote host telemetry as JSON lines on stderr.
         #[arg(long)]
         stats_json: bool,
@@ -555,6 +560,9 @@ enum Command {
     #[command(group(clap::ArgGroup::new("viewer_scroll_lease").args(["wayland_pointer", "wayland_control"]).multiple(false)))]
     #[command(group(clap::ArgGroup::new("lossless_session_mode").args(["view_only", "wayland_keyboard", "wayland_pointer", "wayland_control"]).multiple(false)))]
     Connect {
+        /// Stream quality preset. Auto fits the viewer and keeps existing encoder settings.
+        #[arg(long, value_enum, default_value = "auto")]
+        quality: StreamQuality,
         /// Emit viewer telemetry as JSON lines on stderr.
         #[arg(long)]
         stats_json: bool,
@@ -852,6 +860,7 @@ fn profile_error(message: &str) -> std::io::Error {
 fn profile_from_command(command: Command) -> RemoteResult<Profile> {
     let (connection, viewer) = match command {
         Command::Connect {
+            quality,
             stats_json,
             viewer_backend,
             viewer_wayland_display,
@@ -955,6 +964,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             (
                 Connection::Connect { address, key_file },
                 Viewer {
+                    quality,
                     display,
                     window_size,
                     window_position,
@@ -972,6 +982,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             )
         }
         Command::Ssh {
+            quality,
             stats_json,
             destination,
             monitor,
@@ -1029,6 +1040,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                     low_bandwidth,
                 },
                 Viewer {
+                    quality,
                     display,
                     window_size,
                     window_position,
@@ -1116,6 +1128,17 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
         }
     }
     let viewer = &profile.viewer;
+    if !viewer.quality.is_auto() {
+        args.extend([
+            "--quality".into(),
+            viewer
+                .quality
+                .to_possible_value()
+                .unwrap()
+                .get_name()
+                .into(),
+        ]);
+    }
     if let Some(position) = viewer.window_position {
         args.extend(["--window-position".to_owned(), position.to_string()]);
     }
@@ -1607,6 +1630,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             )
         }
         Command::Ssh {
+            quality,
             stats_json,
             destination,
             fps,
@@ -1638,6 +1662,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             let shared_sources = shares.areas(&initial)?;
             let history_target = format!("ssh:{destination}");
             let options = SshOptions {
+                quality,
                 stats_json,
                 destination,
                 fps,
@@ -5107,6 +5132,7 @@ fn validate_wayland_seamless_cli(enabled: bool, backend: ViewerBackend) -> Remot
 /// Shared parser-to-runtime boundary, used by run and CLI regression tests.
 fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
     let Command::Connect {
+        quality,
         stats_json,
         viewer_backend,
         viewer_wayland_display,
@@ -5168,6 +5194,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
     )?;
     Ok((
         ClientOptions {
+            quality,
             stats_json,
             control_duration: wayland_control_duration.unwrap_or_default(),
             viewer_backend,

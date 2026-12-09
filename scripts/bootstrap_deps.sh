@@ -129,6 +129,8 @@ APT_BAR=(
 
 # Runtime helpers useful for nested testing / running a session.
 APT_RUNTIME=(
+    # Native Dynamic Desktop HEIC import/playback and the graphical folder chooser.
+    libheif1 zenity
     xwayland xserver-xephyr
     # jwm-display-preview requires the --json interface (wlr-randr>=0.5).
     wlr-randr
@@ -201,6 +203,12 @@ if [[ "$DO_APT" == true ]]; then
         ALL_PKGS+=("${APT_TAURI[@]}")
     fi
 
+    # Recent distributions split HEVC support out of libheif1.
+    for codec in libheif-plugin-libde265 libheif-plugin-x265; do
+        if apt-cache show "$codec" >/dev/null 2>&1; then
+            ALL_PKGS+=("$codec")
+        fi
+    done
     install_apt "${ALL_PKGS[@]}"
     ok "System packages installed."
 else

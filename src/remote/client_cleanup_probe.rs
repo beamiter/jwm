@@ -209,6 +209,7 @@ fn transport_cleanup_returns_local_input_before_waiting_for_receiver() {
             follow_source_size: false,
             window_size: None,
             window_position: None,
+            quality: Default::default(),
             x11_parent_window: None,
             address: address.to_string(),
             peer_label: label.clone(),
