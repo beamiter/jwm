@@ -108,6 +108,7 @@ fn apply_tile_zoom(tile: &gtk::Box, level: u8) {
 pub(crate) struct GridZoom {
     level: Rc<Cell<u8>>,
     view: glib::WeakRef<gtk::GridView>,
+    thumbnails: Rc<RefCell<Weak<Thumbnails>>>,
 }
 
 impl GridZoom {
@@ -116,6 +117,12 @@ impl GridZoom {
         let changed = self.level.replace(clamped) != clamped;
         if let Some(button) = indicator {
             button.set_label(spec(clamped).label);
+        }
+        if changed {
+            let thumbnails = self.thumbnails.borrow().upgrade();
+            if let Some(thumbnails) = thumbnails {
+                thumbnails.set_edge(spec(clamped).edge as u32);
+            }
         }
         if changed && let Some(view) = self.view.upgrade() {
             let mut child = view.first_child();
@@ -236,6 +243,7 @@ impl GridInitializer {
             return;
         };
         let (thumbnails, receive) = Thumbnails::new(&model, pending.browser.clone());
+        thumbnails.set_edge(spec(self.zoom_level.get()).edge as u32);
         thumbnails.set_enabled(
             self.action
                 .state()
@@ -300,7 +308,7 @@ pub(crate) fn new(
         model: model.downgrade(),
         zoom_level: zoom_level.clone(),
         action,
-        thumbnails,
+        thumbnails: thumbnails.clone(),
         pending: RefCell::new(Some(PendingGrid {
             reveal,
             browser,
@@ -310,6 +318,7 @@ pub(crate) fn new(
     let zoom = GridZoom {
         level: zoom_level,
         view: view.downgrade(),
+        thumbnails,
     };
     (view, zoom, initializer)
 }
