@@ -1,0 +1,100 @@
+[
+  {
+    "scenario": "empty",
+    "cases": [
+      {
+        "pair": 1,
+        "staged_ms": 782.732,
+        "hint_ms": 109.805
+      },
+      {
+        "pair": 2,
+        "staged_ms": 767.702,
+        "hint_ms": 116.215
+      },
+      {
+        "pair": 3,
+        "staged_ms": 769.321,
+        "hint_ms": 108.079
+      },
+      {
+        "pair": 4,
+        "staged_ms": 778.29,
+        "hint_ms": 119.015
+      },
+      {
+        "pair": 5,
+        "staged_ms": 771.573,
+        "hint_ms": 113.001
+      },
+      {
+        "pair": 6,
+        "staged_ms": 776.334,
+        "hint_ms": 111.511
+      },
+      {
+        "pair": 7,
+        "staged_ms": 793.202,
+        "hint_ms": 117.595
+      },
+      {
+        "pair": 8,
+        "staged_ms": 777.617,
+        "hint_ms": 120.561
+      }
+    ],
+    "staged": 776.9755,
+    "hint": 114.608,
+    "paired": 660.2585,
+    "wins": 8
+  },
+  {
+    "scenario": "deep",
+    "cases": [
+      {
+        "pair": 1,
+        "staged_ms": 769.472,
+        "hint_ms": 109.112
+      },
+      {
+        "pair": 2,
+        "staged_ms": 784.816,
+        "hint_ms": 120.271
+      },
+      {
+        "pair": 3,
+        "staged_ms": 780.608,
+        "hint_ms": 117.921
+      },
+      {
+        "pair": 4,
+        "staged_ms": 773.175,
+        "hint_ms": 108.771
+      },
+      {
+        "pair": 5,
+        "staged_ms": 770.44,
+        "hint_ms": 121.91
+      },
+      {
+        "pair": 6,
+        "staged_ms": 807.676,
+        "hint_ms": 111.637
+      },
+      {
+        "pair": 7,
+        "staged_ms": 785.923,
+        "hint_ms": 108.241
+      },
+      {
+        "pair": 8,
+        "staged_ms": 757.792,
+        "hint_ms": 107.836
+      }
+    ],
+    "staged": 776.8915,
+    "hint": 110.3745,
+    "paired": 663.5455,
+    "wins": 8
+  }
+]
