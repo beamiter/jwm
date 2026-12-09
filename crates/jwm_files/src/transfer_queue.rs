@@ -60,6 +60,10 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub(super) fn queued_count(&self) -> usize {
+        self.pending.len()
+    }
+
     pub(super) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }

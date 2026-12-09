@@ -5,12 +5,155 @@ use crate::{Browser, Shared};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
-use jwm_file_core::{Cancellation, FileEntry, NameQuery};
+use jwm_file_core::{Cancellation, FileEntry, FileKind, NameQuery};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    ffi::OsStr,
+    path::Path,
     rc::{Rc, Weak},
     sync::Arc,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum KindFilter {
+    #[default]
+    All,
+    Folders,
+    Images,
+    Documents,
+    Code,
+    Archives,
+    Media,
+}
+
+impl KindFilter {
+    const ALL: [(Self, &'static str, &'static str); 7] = [
+        (Self::All, "全部", "jwm-files-filter-kind-all"),
+        (Self::Folders, "文件夹", "jwm-files-filter-kind-folders"),
+        (Self::Images, "图片", "jwm-files-filter-kind-images"),
+        (Self::Documents, "文档", "jwm-files-filter-kind-documents"),
+        (Self::Code, "代码", "jwm-files-filter-kind-code"),
+        (Self::Archives, "压缩包", "jwm-files-filter-kind-archives"),
+        (Self::Media, "音视频", "jwm-files-filter-kind-media"),
+    ];
+
+    pub(crate) fn matches(self, entry: &FileEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Folders => entry.kind == FileKind::Directory,
+            Self::Images | Self::Documents | Self::Code | Self::Archives | Self::Media => {
+                if entry.kind != FileKind::Regular {
+                    return false;
+                }
+                let ext = Path::new(&entry.name)
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                match self {
+                    Self::Images => matches!(
+                        ext.as_str(),
+                        "png"
+                            | "jpg"
+                            | "jpeg"
+                            | "gif"
+                            | "webp"
+                            | "avif"
+                            | "heic"
+                            | "svg"
+                            | "bmp"
+                            | "tif"
+                            | "tiff"
+                    ),
+                    Self::Documents => matches!(
+                        ext.as_str(),
+                        "pdf"
+                            | "md"
+                            | "markdown"
+                            | "txt"
+                            | "rtf"
+                            | "doc"
+                            | "docx"
+                            | "odt"
+                            | "epub"
+                            | "csv"
+                            | "tsv"
+                            | "xls"
+                            | "xlsx"
+                            | "ods"
+                            | "ppt"
+                            | "pptx"
+                            | "odp"
+                    ),
+                    Self::Code => matches!(
+                        ext.as_str(),
+                        "rs" | "py"
+                            | "go"
+                            | "sh"
+                            | "bash"
+                            | "zsh"
+                            | "c"
+                            | "h"
+                            | "cpp"
+                            | "hpp"
+                            | "cc"
+                            | "js"
+                            | "jsx"
+                            | "ts"
+                            | "tsx"
+                            | "java"
+                            | "kt"
+                            | "swift"
+                            | "css"
+                            | "scss"
+                            | "html"
+                            | "xml"
+                            | "json"
+                            | "toml"
+                            | "yaml"
+                            | "yml"
+                            | "sql"
+                            | "lua"
+                            | "rb"
+                    ),
+                    Self::Archives => matches!(
+                        ext.as_str(),
+                        "zip"
+                            | "7z"
+                            | "rar"
+                            | "tar"
+                            | "tgz"
+                            | "gz"
+                            | "bz2"
+                            | "tbz"
+                            | "tbz2"
+                            | "xz"
+                            | "txz"
+                            | "zst"
+                    ),
+                    Self::Media => matches!(
+                        ext.as_str(),
+                        "mp3"
+                            | "flac"
+                            | "aac"
+                            | "m4a"
+                            | "wav"
+                            | "ogg"
+                            | "opus"
+                            | "mp4"
+                            | "mkv"
+                            | "mov"
+                            | "webm"
+                            | "avi"
+                            | "m4v"
+                            | "mpeg"
+                    ),
+                    Self::All | Self::Folders => unreachable!(),
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Target {
@@ -94,6 +237,9 @@ pub(super) struct Finder {
     next: gtk::Button,
     prev: gtk::Button,
     select_matches: gtk::Button,
+    filter_mode: gtk::ToggleButton,
+    kind_filter: Cell<KindFilter>,
+    all_chip: gtk::ToggleButton,
     selection: gtk::MultiSelection,
     list: glib::WeakRef<gtk::Widget>,
     grid: glib::WeakRef<gtk::Widget>,
@@ -135,8 +281,107 @@ impl Finder {
 
     fn close(&self) {
         self.reset();
+        self.restore_unfiltered();
+        self.filter_mode.set_active(false);
+        self.kind_filter.set(KindFilter::All);
+        self.all_chip.set_active(true);
         self.bar.set_reveal_child(false);
         self.focus_primary();
+    }
+
+    fn filtering_active(&self) -> bool {
+        self.filter_mode.is_active() || self.kind_filter.get() != KindFilter::All
+    }
+
+    fn restore_unfiltered(&self) {
+        let Some(browser_rc) = self.browser.upgrade() else {
+            return;
+        };
+        let restored = {
+            let mut browser = browser_rc.borrow_mut();
+            let Some(full) = browser.unfiltered_entries.take() else {
+                return;
+            };
+            browser.entries = full.clone();
+            full
+        };
+        if let Some(model) = self.selection.model().and_downcast::<FileRowModel>() {
+            model.replace(restored);
+        }
+    }
+
+    fn apply_live_filter(&self) {
+        let Some(browser_rc) = self.browser.upgrade() else {
+            return;
+        };
+        if !self.filtering_active() {
+            self.restore_unfiltered();
+            return;
+        }
+        let text = self.entry.text();
+        let query = NameQuery::parse(text.as_str());
+        let kind = self.kind_filter.get();
+
+        // If filter mode is on with empty text and All kind, restore full list.
+        if query.is_none() && kind == KindFilter::All {
+            self.restore_unfiltered();
+            self.info.remove_css_class("jwm-find-empty");
+            self.info.set_text("输入文字或选择类型以过滤");
+            return;
+        }
+
+        let base = {
+            let mut browser = browser_rc.borrow_mut();
+            if browser.pending.is_some() || browser.parent.is_none() || browser.dialog_open {
+                return;
+            }
+            let model_ok = self
+                .selection
+                .model()
+                .and_downcast::<FileRowModel>()
+                .is_some_and(|model| model.represents(&browser.entries));
+            if !model_ok {
+                return;
+            }
+            let current = browser.entries.clone();
+            browser.unfiltered_entries.get_or_insert(current).clone()
+        };
+
+        let total = base.len();
+        let cancel = Cancellation::default();
+        let mut filtered_entries: Vec<FileEntry> = if let Some(q) = query {
+            q.matching_rows(&base, &cancel)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|idx| base.get(idx))
+                .filter(|entry| kind.matches(entry))
+                .cloned()
+                .collect()
+        } else {
+            base.iter()
+                .filter(|entry| kind.matches(entry))
+                .cloned()
+                .collect()
+        };
+        filtered_entries.shrink_to_fit();
+        let shown = filtered_entries.len();
+        let next = Arc::new(filtered_entries);
+        {
+            let mut browser = browser_rc.borrow_mut();
+            browser.entries = next.clone();
+        }
+        if let Some(model) = self.selection.model().and_downcast::<FileRowModel>() {
+            model.replace(next);
+        }
+        self.info.set_text(&format!("已筛选 {shown} / {total} 项"));
+        if shown == 0 {
+            self.info.add_css_class("jwm-find-empty");
+        } else {
+            self.info.remove_css_class("jwm-find-empty");
+        }
+        self.next.set_sensitive(false);
+        self.prev.set_sensitive(false);
+        self.select_matches.set_sensitive(false);
     }
 
     fn committed_entries(&self) -> Option<Arc<Vec<FileEntry>>> {
@@ -154,14 +399,26 @@ impl Finder {
     }
 
     pub(super) fn snapshot_changed(self: &Rc<Self>) {
+        if let Some(browser) = self.browser.upgrade() {
+            browser.borrow_mut().unfiltered_entries = None;
+        }
         if self.bar.reveals_child() {
             self.reset();
-            self.query(None);
+            if self.filtering_active() {
+                self.apply_live_filter();
+            } else {
+                self.query(None);
+            }
         }
     }
 
     fn query(self: &Rc<Self>, intent: Option<Intent>) {
         if !self.bar.reveals_child() {
+            return;
+        }
+        if self.filtering_active() {
+            self.reset();
+            self.apply_live_filter();
             return;
         }
         let text = self.entry.text();
@@ -443,14 +700,19 @@ pub(super) fn install(
     bar.bind_property("reveal-child", &bar, "visible")
         .sync_create()
         .build();
+    let wrapper = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    wrapper.add_css_class("jwm-folder-search");
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    controls.add_css_class("jwm-folder-search");
     let entry = gtk::SearchEntry::new();
     entry.set_hexpand(true);
     entry.set_placeholder_text(Some(
-        "在当前目录筛选文件名…（Enter 下一个 / Shift+Enter 上一个）",
+        "在当前目录查找或筛选文件名…（Enter 下一个 / Shift+Enter 上一个）",
     ));
     entry.set_widget_name("jwm-files-folder-find-input");
+    let filter_mode = gtk::ToggleButton::with_label("仅显示匹配");
+    filter_mode.set_widget_name("jwm-files-folder-find-filter-mode");
+    filter_mode.add_css_class("jwm-filter-mode-toggle");
+    filter_mode.set_tooltip_text(Some("开启后实时隐藏不匹配的项目，仅显示符合条件的文件"));
     let step_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     step_group.add_css_class("linked");
     let prev = gtk::Button::from_icon_name("go-up-symbolic");
@@ -483,6 +745,7 @@ pub(super) fn install(
     info.connect_label_notify(|label| label.set_tooltip_text(Some(label.text().as_str())));
     for child in [
         entry.upcast_ref::<gtk::Widget>(),
+        filter_mode.upcast_ref(),
         step_group.upcast_ref(),
         select_matches.upcast_ref(),
         info.upcast_ref(),
@@ -491,7 +754,33 @@ pub(super) fn install(
     ] {
         controls.append(child);
     }
-    bar.set_child(Some(&controls));
+    wrapper.append(&controls);
+
+    let chips_row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    chips_row.add_css_class("jwm-filter-chips");
+    let chips_label = gtk::Label::new(Some("类型："));
+    chips_label.add_css_class("dim-label");
+    chips_row.append(&chips_label);
+    let mut chip_buttons: Vec<(KindFilter, gtk::ToggleButton)> = Vec::new();
+    let mut group_leader: Option<gtk::ToggleButton> = None;
+    for (kind, label, widget_name) in KindFilter::ALL {
+        let chip = gtk::ToggleButton::with_label(label);
+        chip.set_widget_name(widget_name);
+        chip.add_css_class("flat");
+        chip.add_css_class("jwm-filter-chip");
+        if let Some(leader) = &group_leader {
+            chip.set_group(Some(leader));
+        } else {
+            chip.set_active(true);
+            group_leader = Some(chip.clone());
+        }
+        chips_row.append(&chip);
+        chip_buttons.push((kind, chip));
+    }
+    let all_chip = group_leader.expect("All chip always created");
+    wrapper.append(&chips_row);
+
+    bar.set_child(Some(&wrapper));
     let finder = Rc::new(Finder {
         browser: Rc::downgrade(state),
         requests: RefCell::default(),
@@ -501,11 +790,46 @@ pub(super) fn install(
         next,
         prev,
         select_matches,
+        filter_mode,
+        kind_filter: Cell::new(KindFilter::All),
+        all_chip,
         selection: selection.clone(),
         list: list.downgrade(),
         grid: grid.downgrade(),
     });
     finder.reset();
+    finder.filter_mode.connect_toggled({
+        let weak = Rc::downgrade(&finder);
+        move |_| {
+            if let Some(finder) = weak.upgrade() {
+                if finder.filtering_active() {
+                    finder.reset();
+                    finder.apply_live_filter();
+                } else {
+                    finder.restore_unfiltered();
+                    finder.query(None);
+                }
+            }
+        }
+    });
+    for (kind, chip) in chip_buttons {
+        let weak = Rc::downgrade(&finder);
+        chip.connect_toggled(move |toggle| {
+            if !toggle.is_active() {
+                return;
+            }
+            if let Some(finder) = weak.upgrade() {
+                finder.kind_filter.set(kind);
+                if finder.filtering_active() {
+                    finder.reset();
+                    finder.apply_live_filter();
+                } else {
+                    finder.restore_unfiltered();
+                    finder.query(None);
+                }
+            }
+        });
+    }
     let select = gio::SimpleAction::new("select-find-matches", None);
     select.connect_activate({
         let weak = Rc::downgrade(&finder);
@@ -656,4 +980,34 @@ pub(super) fn install(
     window.add_action(&action);
     app.set_accels_for_action("win.find-in-folder", &["<Control>f"]);
     finder
+}
+
+#[cfg(test)]
+mod kind_filter_tests {
+    use super::*;
+    use jwm_file_core::Location;
+    use std::path::PathBuf;
+
+    fn sample(name: &str, kind: FileKind) -> FileEntry {
+        FileEntry {
+            location: Location::Local(PathBuf::from(name)),
+            name: name.into(),
+            kind,
+            identity: None,
+            bytes: Some(12),
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn kind_filter_classifies_common_file_categories() {
+        assert!(KindFilter::Folders.matches(&sample("docs", FileKind::Directory)));
+        assert!(!KindFilter::Folders.matches(&sample("docs.txt", FileKind::Regular)));
+        assert!(KindFilter::Images.matches(&sample("photo.PNG", FileKind::Regular)));
+        assert!(KindFilter::Documents.matches(&sample("report.pdf", FileKind::Regular)));
+        assert!(KindFilter::Code.matches(&sample("main.rs", FileKind::Regular)));
+        assert!(KindFilter::Archives.matches(&sample("backup.tar.gz", FileKind::Regular)));
+        assert!(KindFilter::Media.matches(&sample("clip.mp4", FileKind::Regular)));
+        assert!(!KindFilter::Images.matches(&sample("main.rs", FileKind::Regular)));
+    }
 }
