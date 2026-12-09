@@ -934,11 +934,14 @@ trees and exceeded directory-walk limits.
 
 The local Linux provider validates the planned source and selected destination,
 stages the whole tree privately, and publishes it with one no-replace rename.
-The destination directory must be owned by the effective user and unwritable
-by other users or groups. It refuses an existing same-name entry or a
-destination inside the source. Files and directories keep modes and timestamps
-where the destination filesystem supports them. A destination without symlink
-support refuses a tree containing links.
+Files can stage inside an owner-writable private destination or a sticky
+directory owned by you or the system administrator. For a group-writable
+destination you own, Files can stage under a protected ancestor on the same
+mount. This path records publication in History. If interrupted during staging,
+start a fresh copy after checking the reported operation. Files refuses an
+existing same-name entry or a destination inside the source. Files and
+directories keep modes and timestamps where the destination filesystem supports
+them. A destination without symlink support refuses a tree containing links.
 
 Use **Ctrl+C** and **Ctrl+V** on a selected directory. Use **操作 → 传输与记录 → 取消正在进行的文件传输**
 to cancel before publication. A process interruption can leave staging for

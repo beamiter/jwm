@@ -2019,7 +2019,7 @@ fn tree_error(error: TreeCopyError, target: &std::path::Path) -> String {
     match error {
         TreeCopyError::InvalidName => "目标名称无效。".into(),
         TreeCopyError::TargetNotPrivate => {
-            "请选择由你拥有且仅向你开放写入的目录，或由你或系统管理员拥有、已设置 sticky 位的共享目录。".into()
+            "请选择可安全暂存的目标：你拥有且仅由你写入的目录、由你或系统管理员拥有的 sticky 目录，或你拥有且在同一挂载点有受保护上级目录的组可写目录。".into()
         }
         TreeCopyError::Target(TreeCopyTargetError::TargetInsideSource) => {
             "不能将文件夹复制到自身或子目录。".into()
@@ -2394,20 +2394,21 @@ fn copy_selected_tree(
                         }),
                     },
                 );
+                if !stage_seen.get()
+                    && (matches!(&result, Err(TreeCopyError::TargetNotPrivate))
+                        || matches!(&result, Err(TreeCopyError::Io(error)) if error.kind() == std::io::ErrorKind::Unsupported))
+                {
+                    return copy_tree_no_replace_checkpointed_with_progress(
+                        plan,
+                        target,
+                        path,
+                        &source.name,
+                        transfer.cancel,
+                        transfer.report,
+                        before_publish,
+                    );
+                }
                 match result {
-                    Err(TreeCopyError::Io(error))
-                        if error.kind() == std::io::ErrorKind::Unsupported && !stage_seen.get() =>
-                    {
-                        copy_tree_no_replace_checkpointed_with_progress(
-                            plan,
-                            target,
-                            path,
-                            &source.name,
-                            transfer.cancel,
-                            transfer.report,
-                            before_publish,
-                        )
-                    }
                     Ok(outcome) => match outcome.publication {
                         TreeCopyPublication::Synced => Ok(outcome.receipt),
                         TreeCopyPublication::PublishedUnconfirmed(error)

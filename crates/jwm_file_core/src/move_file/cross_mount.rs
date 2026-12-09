@@ -19,7 +19,10 @@ use crate::{
     TreeCopyPlanError, compare_regular_content, plan_tree_copy,
     tree_copy_payload::{self, pinned_child_dir},
 };
-use crate::{copy::CopyProgress, tree_copy::copy_tree_no_replace_checkpointed_with_progress};
+use crate::{
+    copy::CopyProgress,
+    tree_copy::{TreeCopyOptions, copy_tree_with_naming},
+};
 pub use regular_resumable::{
     RegularMoveHold, RegularMoveResume, RegularRetirementEvidence,
     move_regular_across_mounts_resumable_with_receipt,
@@ -1126,18 +1129,22 @@ fn move_folder_with_identity(
     let payload = tree_copy_payload::measure(&plan, cancel).map_err(|error| {
         MoveAcrossError::Regular(RegularMoveError::Io(io::Error::other(format!("{error:?}"))))
     })?;
-    let copy = copy_tree_no_replace_checkpointed_with_progress(
+    let (_, copy) = copy_tree_with_naming(
         &plan,
         destination,
         displayed_destination,
         source.name,
         cancel,
-        progress,
-        &|name, identity| {
-            (hooks.checkpoint)(MoveCheckpoint::PublicationCandidate {
-                name: name.to_os_string(),
-                identity,
-            })
+        TreeCopyOptions {
+            keep_both: false,
+            allow_group_writable_target: false,
+            progress,
+            before_publish: Some(&|name, identity| {
+                (hooks.checkpoint)(MoveCheckpoint::PublicationCandidate {
+                    name: name.to_os_string(),
+                    identity,
+                })
+            }),
         },
     )
     .map_err(MoveAcrossError::TreeCopy)?;

@@ -323,6 +323,34 @@ cmp "$root/copy-from/$copy_name" "$root/copy-to/$copy_name"
 [[ $(cat "$root/copy-conflict/$copy_name") == 'existing' ]]
 printf 'GTK4 X11 copy: exact native bytes were copied without overwriting a conflict\n'
 
+# Reproduce copying an extracted private folder into a group-writable repo.
+mkdir -p "$root/tree-copy-from/private-folder/nested" "$root/tree-copy-to"
+chmod 700 "$root/tree-copy-from/private-folder"
+chmod 775 "$root/tree-copy-to"
+printf 'folder payload\n' > "$root/tree-copy-from/private-folder/payload.txt"
+printf 'nested payload\n' > "$root/tree-copy-from/private-folder/nested/payload.txt"
+visit_path tree-copy-from
+sleep 0.2
+xdotool mousemove --window "$window" 350 72 click 1
+xdotool key --clearmodifiers ctrl+c
+visit_path tree-copy-to
+xdotool key --clearmodifiers ctrl+v
+for attempt in {1..100}; do
+  if [[ -f "$root/tree-copy-to/private-folder/nested/payload.txt" ]] \
+    && [[ $(find "$root/tree-copy-to" -mindepth 1 -maxdepth 1 | wc -l) == 1 ]] \
+    && [[ -z $(find "$root" -maxdepth 1 -name '.jwm-files-copy-*' -print -quit) ]]; then
+    break
+  fi
+  sleep 0.1
+done
+cmp "$root/tree-copy-from/private-folder/payload.txt" "$root/tree-copy-to/private-folder/payload.txt"
+cmp "$root/tree-copy-from/private-folder/nested/payload.txt" "$root/tree-copy-to/private-folder/nested/payload.txt"
+[[ $(stat -c '%a' "$root/tree-copy-from/private-folder") == 700 ]]
+[[ $(stat -c '%a' "$root/tree-copy-to") == 775 ]]
+[[ $(find "$root/tree-copy-to" -mindepth 1 -maxdepth 1 | wc -l) == 1 ]]
+[[ -z $(find "$root" -maxdepth 1 -name '.jwm-files-copy-*' -print -quit) ]]
+printf 'GTK4 X11 copy: private folder copied into a user-owned 0775 directory with exact contents and staging cleanup\n'
+
 xdotool key --clearmodifiers ctrl+l
 xdotool type --clearmodifiers "$root/next"
 xdotool key --clearmodifiers ctrl+a ctrl+c
