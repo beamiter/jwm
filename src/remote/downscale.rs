@@ -421,7 +421,9 @@ mod tests {
         let rounds_twice =
             RgbImage::from_raw(2, 2, vec![0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0]).unwrap();
         assert_eq!(
-            candidate.scale_into(&rounds_twice, 1, 1, Vec::new()).as_raw(),
+            candidate
+                .scale_into(&rounds_twice, 1, 1, Vec::new())
+                .as_raw(),
             &[1, 1, 1]
         );
     }
