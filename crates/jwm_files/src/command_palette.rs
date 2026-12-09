@@ -44,6 +44,14 @@ const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.space-analyzer",
     },
     StaticCommand {
+        title: "查找重复文件（只读 SHA-256 校验）",
+        category: "工具",
+        icon: "edit-find-replace-symbolic",
+        shortcut: Some("Alt+D"),
+        keywords: "duplicate dedup sha256 finder 重复 文件 去重 查重",
+        action: "win.find-duplicates",
+    },
+    StaticCommand {
         title: "预览与详情侧栏",
         category: "视图",
         icon: "document-properties-symbolic",
