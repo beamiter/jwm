@@ -75,6 +75,7 @@ impl RootIndex {
         let mut db = NameIndex::memory_deferred_trigrams()?;
         let base = db.register(ROOT_SLOT, &self.root, self.identity)?;
         let mut watches = IndexWatchSet::new().ok();
+        let rebuild_started = Instant::now();
         let mut result = if let Some(watch) = &mut watches {
             db.rebuild_watched(ROOT_SLOT, base, self.options, cancel, watch)
         } else {
@@ -87,9 +88,17 @@ impl RootIndex {
             result = db.rebuild(ROOT_SLOT, base, self.options, cancel);
         }
         let (scope, summary) = result?;
-        if summary.observed_names < DEFER_AT_NAMES || watches.is_none() || before.is_none() {
+        let rebuild_us = rebuild_started.elapsed().as_micros();
+        let materialize_now =
+            summary.observed_names < DEFER_AT_NAMES || watches.is_none() || before.is_none();
+        let materialize_started = Instant::now();
+        if materialize_now {
             db.materialize_trigrams(ROOT_SLOT, scope, cancel)?;
         }
+        eprintln!(
+            "jwm-index-deep-phase rebuild_us={rebuild_us} materialize_now={materialize_now} materialize_us={}",
+            materialize_started.elapsed().as_micros()
+        );
         let after = mount_table::read(&self.root);
         if before != after {
             return Err(IndexError::Incomplete);

@@ -275,6 +275,8 @@ impl NameIndex {
         let mut bytes = 0usize;
         let mut insert = tx.prepare(INSERT_ENTRY)?;
         let mut written = Ok(());
+        let watched = watch.is_some();
+        let mut insert_time = std::time::Duration::ZERO;
         let mut visit = |entry: IndexEntry<'_>| {
             if written.is_err() {
                 return;
@@ -291,8 +293,11 @@ impl NameIndex {
                 regular: entry.kind == FileKind::Regular,
                 directory: entry.kind == FileKind::Directory,
             };
+            let started = std::time::Instant::now();
             written = insert_entry(&mut insert, &mut self.characters, id, entry.relative, item);
+            insert_time += started.elapsed();
         };
+        let visit_started = std::time::Instant::now();
         let summary = match watch {
             Some(watch) => {
                 visit_watched_local_index(&root, identity, options, cancel, watch, &mut visit)
@@ -300,6 +305,11 @@ impl NameIndex {
             None => visit_local_index(&root, identity, options, cancel, &mut visit),
         }
         .map_err(IndexError::Walk)?;
+        let visit_time = visit_started.elapsed();
+        eprintln!(
+            "jwm-index-deep-phase watched={watched} entries={count} eager_trigrams={} visit_us={} insert_us={}",
+            self.trigrams_ready, visit_time.as_micros(), insert_time.as_micros()
+        );
         written?;
         drop(insert);
         if summary.incomplete {

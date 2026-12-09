@@ -371,6 +371,27 @@ fi
 [[ $(cat "$root/cut-to/$cut_name") == 'one real cut' ]]
 printf 'GTK4 X11 cut: real shortcuts moved the exact inode and left address editing alone\n'
 
+mkdir -m755 "$root/cut-folder-from"
+mkdir -m775 "$root/cut-folder-to"
+mkdir -m700 "$root/cut-folder-from/recording"
+printf 'folder payload\n' > "$root/cut-folder-from/recording/.payload"
+folder_id=$(stat -c '%d:%i' "$root/cut-folder-from/recording")
+visit_path cut-folder-from
+sleep 0.2
+xdotool mousemove --window "$window" 350 72 click 1
+xdotool key --clearmodifiers ctrl+x
+visit_path cut-folder-to
+xdotool key --clearmodifiers ctrl+v
+for attempt in {1..40}; do
+  [[ ! -f "$root/cut-folder-to/recording/.payload" ]] || break
+  sleep 0.1
+done
+[[ ! -e "$root/cut-folder-from/recording" ]]
+[[ $(stat -c '%d:%i' "$root/cut-folder-to/recording") == "$folder_id" ]]
+[[ $(cat "$root/cut-folder-to/recording/.payload") == 'folder payload' ]]
+[[ $(stat -c '%a' "$root/cut-folder-to") == 775 ]]
+printf 'GTK4 X11 cut: moved a folder to a group-writable local directory with its inode and contents intact\n'
+
 # The clipboard path shortcut must populate an editable field, not the
 # process-local file-copy buffer. Navigate only from that pasted text.
 mkdir -p "$root/path-copy/target folder %"
