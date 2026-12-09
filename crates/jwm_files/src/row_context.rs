@@ -53,15 +53,9 @@ fn selection(widget: &gtk::Widget) -> Option<(gtk::Widget, gtk::MultiSelection)>
     None
 }
 
-fn show(
-    primary: &gtk::Widget,
-    state: &crate::Shared,
-    model: &FileRowModel,
-    selection: &gtk::MultiSelection,
-    popup: &gtk::PopoverMenu,
-    anchor: gtk::gdk::Rectangle,
-) {
-    show_anchored(primary, state, model, selection, popup, anchor, None);
+struct MenuAnchor {
+    point: gtk::gdk::Rectangle,
+    position: Option<u32>,
 }
 
 struct PointerAnchor {
@@ -75,10 +69,16 @@ fn show_anchored(
     model: &FileRowModel,
     selection: &gtk::MultiSelection,
     popup: &gtk::PopoverMenu,
-    anchor: gtk::gdk::Rectangle,
+    anchor: MenuAnchor,
     pointer: Option<Rc<PointerAnchor>>,
 ) {
-    let selected = selection.selection().copy();
+    let previous = selection.selection().copy();
+    let replace_selection = anchor
+        .position
+        .filter(|position| !previous.contains(*position));
+    let selected = replace_selection
+        .map(|position| gtk::Bitset::new_range(position, 1))
+        .unwrap_or_else(|| previous.clone());
     let (scope, kind, knowledge_text, can_duplicate, can_open_tabs, archive_actions) = {
         let browser = state.borrow();
         let Some(scope) = Scope::observe(&browser, model) else {
@@ -122,6 +122,19 @@ fn show_anchored(
         "move-to-home-trash",
         "item-properties",
     ];
+    let clipboard = primary.clipboard();
+    let cut = crate::system_transfer::owned_cut(&clipboard);
+    if crate::system_transfer::has_files(&clipboard) {
+        let folder = gio::Menu::new();
+        let label = if cut == Some(true) {
+            "移动到当前目录"
+        } else {
+            "粘贴到当前目录"
+        };
+        names.push("paste-file");
+        folder.append(Some(label), Some("row.paste-file"));
+        sections.push(folder);
+    }
     let open = gio::Menu::new();
     if single {
         names.extend(["open-selection", "rename", "copy-item-path"]);
@@ -192,8 +205,11 @@ fn show_anchored(
             model.downgrade(),
             selection.downgrade(),
         );
-        let (scope, selected, pointer) = (scope.clone(), selected.clone(), pointer.clone());
+        let (scope, previous, pointer) = (scope.clone(), previous.clone(), pointer.clone());
         action.connect_activate(move |action, _| {
+            let Some(popup) = popup.upgrade() else {
+                return;
+            };
             // Capture pointer authority before popdown retires its transient
             // anchor. A retained action cannot be used again after dismissal.
             let anchored = pointer
@@ -202,9 +218,7 @@ fn show_anchored(
             if !anchored {
                 return;
             }
-            if let Some(popup) = popup.upgrade() {
-                popup.popdown();
-            }
+            popup.popdown();
             let (Some(primary), Some(state), Some(model), Some(selection)) = (
                 primary.upgrade(),
                 state.upgrade(),
@@ -220,12 +234,21 @@ fn show_anchored(
             let current = {
                 let browser = state.borrow();
                 Scope::observe(&browser, &model).is_some_and(|current| scope.matches(&current))
-                    && selected.equals(&selection.selection())
+                    && previous.equals(&selection.selection())
                     && selection.model().as_ref() == Some(model.upcast_ref())
             };
-            if current && anchored && pointer.as_ref().is_none_or(|anchor| (anchor.check)()) {
-                let _ = primary.activate_action(&format!("win.{}", action.name()), None);
+            if !current || !pointer.as_ref().is_none_or(|anchor| (anchor.check)()) {
+                return;
             }
+            if name == "paste-file" {
+                // A menu opened for a copy must never consume a newer local cut.
+                if crate::system_transfer::owned_cut(&primary.clipboard()) != cut {
+                    return;
+                }
+            } else if let Some(position) = replace_selection {
+                selection.select_item(position, true);
+            }
+            let _ = primary.activate_action(&format!("win.{}", action.name()), None);
         });
         actions.add_action(&action);
     }
@@ -234,7 +257,7 @@ fn show_anchored(
     }
     popup.insert_action_group("row", Some(&actions));
     popup.set_menu_model(Some(&menu));
-    popup.set_pointing_to(Some(&anchor));
+    popup.set_pointing_to(Some(&anchor.point));
     popup.popup();
 }
 
@@ -309,7 +332,18 @@ pub(super) fn keyboard_opener(
             return;
         }
         let popup = popup_for(&view, &current);
-        show(&view, &state, &model, &selection, &popup, anchor);
+        show_anchored(
+            &view,
+            &state,
+            &model,
+            &selection,
+            &popup,
+            MenuAnchor {
+                point: anchor,
+                position: None,
+            },
+            None,
+        );
     }
 }
 
@@ -355,17 +389,18 @@ pub(crate) fn install(
             }
             gesture.set_state(gtk::EventSequenceState::Claimed);
             primary.grab_focus();
-            if !selection.is_selected(position) {
-                selection.select_item(position, true);
-            }
             let popup = popup_for(&child, &current);
-            show(
+            show_anchored(
                 &primary,
                 &state,
                 &model,
                 &selection,
                 &popup,
-                gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+                MenuAnchor {
+                    point: gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+                    position: Some(position),
+                },
+                None,
             );
         }
     });
@@ -559,9 +594,6 @@ pub(crate) fn install_grid(
             gesture.set_state(gtk::EventSequenceState::Claimed);
             retire_grid_menu(&current, &watch, true);
             view.grab_focus();
-            if !selection.is_selected(position) {
-                selection.select_item(position, true);
-            }
             if !(authority.check)() {
                 return;
             }
@@ -593,11 +625,8 @@ pub(crate) fn install_grid(
                                 .as_ref()
                                 .map(|anchor| anchor.authority.clone())
                         });
-                        // Retire authority synchronously, but leave GTK hierarchy
-                        // cleanup until the closed emission has fully unwound.
-                        if let Some(expected) = &expected {
-                            expected.live.set(false);
-                        }
+                        // GTK can close the menu just before activating its item.
+                        // Retire this anchor after that signal has unwound.
                         let popup = popup.downgrade();
                         let (current, watch) = (current.clone(), watch.clone());
                         glib::idle_add_local_once(move || {
@@ -660,7 +689,10 @@ pub(crate) fn install_grid(
                 &model,
                 &selection,
                 &popup,
-                gtk::gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1),
+                MenuAnchor {
+                    point: gtk::gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1),
+                    position: Some(position),
+                },
                 Some(authority),
             );
             if popup.menu_model().is_none() {
@@ -1083,9 +1115,9 @@ mod tests {
             buffer.take();
             until(|| menu.menu_model().is_none());
             assert!(menu.activate_action("row.copy-file", None).is_err());
+            let group = selection.selection().copy();
             click(&window, &id, "c.txt");
-            assert_eq!(selection.selection().size(), 1);
-            assert_eq!(selection.selection().minimum(), rank("c.txt"));
+            assert!(selection.selection().equals(&group));
             let menu = mapped_menu(&window).unwrap();
             assert!(menu_has(
                 &menu.menu_model().unwrap(),
@@ -1114,7 +1146,7 @@ mod tests {
             click(&window, &id, folder_label);
             let menu = mapped_menu(&window).unwrap();
             assert_eq!(selection.selection().size(), 1);
-            assert_eq!(selection.selection().minimum(), rank("chosen-folder"));
+            assert_eq!(selection.selection().minimum(), rank("a.txt"));
             assert!(menu_has(
                 &menu.menu_model().unwrap(),
                 "创建副本",
@@ -1127,7 +1159,7 @@ mod tests {
             ));
             menu.popdown();
             until(|| menu.menu_model().is_none());
-            selection.select_item(rank("a.txt"), false);
+            selection.select_item(rank("chosen-folder"), false);
             click(&window, &id, folder_label);
             let menu = mapped_menu(&window).unwrap();
             assert_eq!(selection.selection().size(), 2);

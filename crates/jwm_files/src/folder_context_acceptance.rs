@@ -114,17 +114,29 @@ fn secondary_click(
     widget: &gtk::Widget,
     point: gtk::graphene::Point,
 ) {
+    pointer_click(window, id, widget, point, "3");
+}
+
+fn pointer_click(
+    window: &gtk::Window,
+    id: &str,
+    widget: &gtk::Widget,
+    point: gtk::graphene::Point,
+    button: &str,
+) {
     let point = widget.compute_point(window, &point).unwrap();
+    let (tx, ty) = window.surface_transform();
+    gtk::prelude::WidgetExt::display(window).sync();
     xdo(&["windowraise", id]);
     xdo(&["windowfocus", "--sync", id]);
     xdo(&[
         "mousemove",
         "--window",
         id,
-        &(point.x().round() as i32).to_string(),
-        &(point.y().round() as i32).to_string(),
+        &((f64::from(point.x()) - tx).round() as i32).to_string(),
+        &((f64::from(point.y()) - ty).round() as i32).to_string(),
     ]);
-    xdo(&["click", "3"]);
+    xdo(&["click", button]);
 }
 
 fn blank_menu(window: &gtk::Window, id: &str) -> gtk::PopoverMenu {
@@ -152,41 +164,48 @@ fn blank_menu(window: &gtk::Window, id: &str) -> gtk::PopoverMenu {
     mapped_menu(window, "jwm-files-folder-menu").unwrap()
 }
 
-fn row_menu(window: &gtk::Window, id: &str, name: &str) {
+fn row_label(window: &gtk::Window, name: &str) -> gtk::Label {
     let mut label = None;
     until(
         || {
-            label = descendants(window.upcast_ref())
-                .into_iter()
-                .find_map(|widget| {
-                    let label = widget.downcast::<gtk::Label>().ok()?;
-                    (label.is_mapped()
-                        && label.text() == name
-                        && label.allocated_width() > 8
-                        && label.allocated_height() > 8)
-                        .then_some(label)
-                });
+            let view = current_view(window);
+            label = descendants(&view).into_iter().find_map(|widget| {
+                let label = widget.downcast::<gtk::Label>().ok()?;
+                let text = label.text();
+                if (text != name && text.strip_prefix("▸ ") != Some(name))
+                    || !crate::visible_in_file_view(label.upcast_ref(), &view)
+                {
+                    return None;
+                }
+                let bounds = label.compute_bounds(window)?;
+                let x = f64::from(bounds.x() + bounds.width() / 2.0);
+                let y = f64::from(bounds.y() + bounds.height() / 2.0);
+                (window.pick(x, y, gtk::PickFlags::DEFAULT).as_ref() == Some(label.upcast_ref()))
+                    .then_some(label)
+            });
             label.is_some()
         },
-        "the actual row label is mapped and allocated",
+        &format!("row {name} is visible in {:?}", window.title()),
     );
-    let label = label.unwrap();
-    secondary_click(
-        window,
-        id,
-        label.upcast_ref(),
-        gtk::graphene::Point::new(4.0, 4.0),
+    label.unwrap()
+}
+
+fn row_menu(window: &gtk::Window, id: &str, name: &str) -> gtk::PopoverMenu {
+    let label = row_label(window, name);
+    let center = gtk::graphene::Point::new(
+        label.allocated_width() as f32 / 2.0,
+        label.allocated_height() as f32 / 2.0,
     );
+    secondary_click(window, id, label.upcast_ref(), center);
     until(
         || mapped_menu(window, "jwm-files-row-menu").is_some(),
-        "row context menu owns its click",
+        &format!(
+            "row context menu owns its click on {name} in {:?}",
+            window.title()
+        ),
     );
     assert!(mapped_menu(window, "jwm-files-folder-menu").is_none());
-    mapped_menu(window, "jwm-files-row-menu").unwrap().popdown();
-    until(
-        || mapped_menu(window, "jwm-files-row-menu").is_none(),
-        "row popup closed",
-    );
+    mapped_menu(window, "jwm-files-row-menu").unwrap()
 }
 
 fn activate_menu_item(menu: &gtk::PopoverMenu, label: &str) {
@@ -252,6 +271,226 @@ fn assert_no_primary_popup(window: &gtk::Window, context: &str) {
         );
         std::thread::sleep(Duration::from_millis(4));
     }
+}
+
+#[test]
+#[ignore = "requires a private X11 display and xdotool; run in its own process"]
+fn native_filled_folder_row_paste_keeps_selection_and_targets_current_directory() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let source = fixture.0.join("clipboard source");
+    fs::DirBuilder::new().mode(0o700).create(&source).unwrap();
+    for view in ["grid", "list"] {
+        fs::write(
+            source.join(format!("{view}-copy.txt")),
+            b"original clipboard payload",
+        )
+        .unwrap();
+        fs::write(
+            source.join(format!("{view}-move.txt")),
+            b"explicit cut payload",
+        )
+        .unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.FilledFolderPasteAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let buffer = copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &source, &fixture.0, &[], &buffer);
+    let window = app.active_window().unwrap();
+    let (selection, model) = primary(&window);
+    until(|| window.is_mapped(), "filled-folder window mapped");
+    let id = xdo(&[
+        "search",
+        "--onlyvisible",
+        "--pid",
+        &std::process::id().to_string(),
+        "--name",
+        "^JWM Files",
+    ])
+    .lines()
+    .next()
+    .unwrap()
+    .to_owned();
+    let rank = |name: &str| {
+        (0..model.n_items())
+            .find(|position| model.native_name_at(*position).as_deref() == Some(OsStr::new(name)))
+            .unwrap()
+    };
+    let capture = |name: &str, key: &str| {
+        let label = row_label(&window, name);
+        pointer_click(
+            &window,
+            &id,
+            label.upcast_ref(),
+            gtk::graphene::Point::new(4.0, 4.0),
+            "1",
+        );
+        until(
+            || selection.is_selected(rank(name)) && primary_has_focus(&window),
+            "source row selected by its primary click",
+        );
+        context_key(key);
+        until(
+            || copy_ui::clipboard_source_paths(&buffer) == [source.clone(), source.join(name)],
+            "physical shortcut captured original source",
+        );
+    };
+    let folder_menu = || {
+        let view = current_view(&window);
+        let position = rank("a-clicked-folder");
+        view.activate_action("list.scroll-to-item", Some(&position.to_variant()))
+            .unwrap();
+        row_menu(&window, &id, "a-clicked-folder")
+    };
+    for grid in [false, true] {
+        let destination = fixture
+            .0
+            .join(if grid { "filled grid" } else { "filled list" });
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&destination)
+            .unwrap();
+        fs::create_dir(destination.join("a-clicked-folder")).unwrap();
+        fs::write(
+            destination.join("b-selected.txt"),
+            b"preserve selected file",
+        )
+        .unwrap();
+        for index in 0..160 {
+            fs::write(
+                destination.join(format!("item-{index:03}.txt")),
+                b"existing",
+            )
+            .unwrap();
+        }
+        let name = if grid {
+            "grid-copy.txt"
+        } else {
+            "list-copy.txt"
+        };
+        if grid {
+            navigate(&window, &source);
+        }
+        let title = crate::browser_title(source.as_os_str());
+        until(
+            || {
+                window.title().as_deref() == Some(title.as_str())
+                    && has_name(&model, OsStr::new(name))
+            },
+            "clipboard source committed",
+        );
+        capture(name, "ctrl+c");
+        navigate(&window, &destination);
+        let title = crate::browser_title(destination.as_os_str());
+        until(
+            || window.title().as_deref() == Some(title.as_str()) && model.n_items() == 162,
+            "filled destination committed",
+        );
+        gtk::prelude::WidgetExt::activate_action(
+            &window,
+            if grid {
+                "win.show-grid"
+            } else {
+                "win.show-list"
+            },
+            None,
+        )
+        .unwrap();
+        until(
+            || current_view(&window).is::<gtk::GridView>() == grid,
+            "destination view mapped",
+        );
+        selection.select_item(rank("b-selected.txt"), true);
+        let expected = selection.selection().copy();
+        let menu = folder_menu();
+        assert!(selection.selection().equals(&expected));
+        assert_eq!(
+            copy_ui::clipboard_source_paths(&buffer),
+            [source.clone(), source.join(name)]
+        );
+        activate_menu_item(&menu, "粘贴到当前目录");
+        until(
+            || destination.join(name).is_file() && has_name(&model, OsStr::new(name)),
+            "row-menu paste published into current directory",
+        );
+        assert!(!selection.is_selected(rank("a-clicked-folder")));
+        assert_eq!(
+            fs::read(destination.join(name)).unwrap(),
+            b"original clipboard payload"
+        );
+        assert_eq!(
+            fs::read(source.join(name)).unwrap(),
+            b"original clipboard payload"
+        );
+        assert!(!destination.join("a-clicked-folder").join(name).exists());
+        assert_eq!(
+            fs::read(destination.join("b-selected.txt")).unwrap(),
+            b"preserve selected file"
+        );
+
+        selection.select_item(rank("b-selected.txt"), true);
+        let expected = selection.selection().copy();
+        let menu = folder_menu();
+        assert!(selection.selection().equals(&expected));
+        activate_menu_item(&menu, "复制");
+        until(
+            || {
+                copy_ui::clipboard_source_paths(&buffer)
+                    == [destination.clone(), destination.join("a-clicked-folder")]
+            },
+            "item Copy applies the clicked row only on activation",
+        );
+        assert_eq!(selection.selection().size(), 1);
+        assert!(selection.is_selected(rank("a-clicked-folder")));
+
+        let moved = if grid {
+            "grid-move.txt"
+        } else {
+            "list-move.txt"
+        };
+        navigate(&window, &source);
+        let title = crate::browser_title(source.as_os_str());
+        until(
+            || {
+                window.title().as_deref() == Some(title.as_str())
+                    && has_name(&model, OsStr::new(moved))
+            },
+            "cut source committed",
+        );
+        capture(moved, "ctrl+x");
+        navigate(&window, &destination);
+        let title = crate::browser_title(destination.as_os_str());
+        until(
+            || window.title().as_deref() == Some(title.as_str()) && model.n_items() == 163,
+            "filled move destination committed",
+        );
+        selection.select_item(rank("b-selected.txt"), true);
+        let expected = selection.selection().copy();
+        let menu = folder_menu();
+        assert!(selection.selection().equals(&expected));
+        activate_menu_item(&menu, "移动到当前目录");
+        until(
+            || {
+                destination.join(moved).is_file()
+                    && !source.join(moved).exists()
+                    && has_name(&model, OsStr::new(moved))
+            },
+            "row-menu move kept its explicit cut intent",
+        );
+        assert!(!selection.is_selected(rank("a-clicked-folder")));
+        assert_eq!(
+            fs::read(destination.join(moved)).unwrap(),
+            b"explicit cut payload"
+        );
+        assert!(!destination.join("a-clicked-folder").join(moved).exists());
+    }
+    window.close();
+    println!(
+        "GTK4 filled folder paste: list/grid right clicks kept selection and copied into the current directory"
+    );
 }
 
 #[test]
@@ -677,7 +916,11 @@ fn native_blank_folder_menu_preserves_selection_and_dispatches_exact_actions() {
     );
     assert!(!destination.join(peer).exists());
     let shown = crate::trash_ui::display_path(&raw);
-    row_menu(&window, &id, &shown);
+    row_menu(&window, &id, &shown).popdown();
+    until(
+        || mapped_menu(&window, "jwm-files-row-menu").is_none(),
+        "row popup closed",
+    );
 
     let menu = blank_menu(&window, &id);
     assert!(menu.activate_action("folder.new-folder", None).is_ok());
@@ -737,7 +980,11 @@ fn native_blank_folder_menu_preserves_selection_and_dispatches_exact_actions() {
     let stale = blank_menu(&window, &id);
     assert!(selection.selection().equals(&group));
     stale.popdown();
-    row_menu(&window, &id, &shown);
+    row_menu(&window, &id, &shown).popdown();
+    until(
+        || mapped_menu(&window, "jwm-files-row-menu").is_none(),
+        "row popup closed",
+    );
     let stale = blank_menu(&window, &id);
     navigate(&window, &other);
     let _ = stale.activate_action("folder.new-folder", None);
