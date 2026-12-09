@@ -52,6 +52,7 @@ struct Requests {
     generation: u64,
     pending: Option<Pending>,
     matches: Option<Matches>,
+    refinement: Option<Matches>,
 }
 
 #[cfg(test)]
@@ -63,6 +64,12 @@ struct QueryPause {
 #[cfg(test)]
 thread_local! {
     static PAUSE_NEXT_QUERY: RefCell<Option<QueryPause>> = const { RefCell::new(None) };
+    static REFINEMENT_WITNESS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn take_refinement_witness() -> Option<usize> {
+    REFINEMENT_WITNESS.with(std::cell::Cell::take)
 }
 
 #[cfg(test)]
@@ -100,11 +107,22 @@ impl Finder {
     }
 
     fn reset(&self) -> u64 {
+        self.reset_requests(false)
+    }
+
+    fn reset_requests(&self, edited: bool) -> u64 {
         let mut r = self.requests.borrow_mut();
         if let Some(pending) = r.pending.take() {
             pending.cancel.cancel();
         }
-        r.matches = None;
+        if edited {
+            if let Some(matches) = r.matches.take() {
+                r.refinement = (matches.rows.len() <= 1024).then_some(matches);
+            }
+        } else {
+            r.matches = None;
+            r.refinement = None;
+        }
         r.generation = r.generation.wrapping_add(1);
         let generation = r.generation;
         drop(r);
@@ -157,7 +175,7 @@ impl Finder {
             self.info.set_text("请等待目录加载完成，再按回车查找。");
             return;
         };
-        {
+        let candidates = {
             let mut requests = self.requests.borrow_mut();
             if let Some(pending) = requests.pending.as_mut()
                 && pending.target.is_current(&entries, text.as_str())
@@ -178,7 +196,16 @@ impl Finder {
                 }
                 return;
             }
-        }
+            requests.refinement.take().and_then(|ready| {
+                let same_snapshot = Arc::ptr_eq(&ready.target.entries, &entries);
+                let narrower =
+                    NameQuery::parse(&ready.target.text).is_some_and(|prior| query.refines(&prior));
+                (same_snapshot && narrower && ready.rows.len() <= entries.len() / 8)
+                    .then_some(ready.rows)
+            })
+        };
+        #[cfg(test)]
+        REFINEMENT_WITNESS.with(|witness| witness.set(candidates.as_ref().map(Vec::len)));
         let generation = self.reset();
         let target = Target {
             entries,
@@ -204,7 +231,12 @@ impl Finder {
                         .resume
                         .recv_timeout(std::time::Duration::from_secs(3));
                 }
-                let _ = send.send(query.matching_rows(&source, &cancel));
+                let matched = if let Some(candidates) = candidates {
+                    query.matching_rows_within(&source, &candidates, &cancel)
+                } else {
+                    query.matching_rows(&source, &cancel)
+                };
+                let _ = send.send(matched);
                 #[cfg(test)]
                 if let Some(barrier) = barrier {
                     let _ = barrier.finished.send(());
@@ -519,7 +551,7 @@ pub(super) fn install(
         let weak = Rc::downgrade(&finder);
         move |_| {
             if let Some(finder) = weak.upgrade() {
-                finder.reset();
+                finder.reset_requests(true);
                 finder.info.set_text("输入文件名中的文字。");
             }
         }
