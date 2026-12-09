@@ -198,8 +198,8 @@ impl Finder {
             }
             requests.refinement.take().and_then(|ready| {
                 let same_snapshot = Arc::ptr_eq(&ready.target.entries, &entries);
-                let narrower = NameQuery::parse(&ready.target.text)
-                    .is_some_and(|prior| query.refines(&prior));
+                let narrower =
+                    NameQuery::parse(&ready.target.text).is_some_and(|prior| query.refines(&prior));
                 (same_snapshot && narrower && ready.rows.len() <= entries.len() / 8)
                     .then_some(ready.rows)
             })

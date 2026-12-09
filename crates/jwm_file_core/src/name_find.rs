@@ -175,7 +175,9 @@ mod tests {
             assert!(narrow.refines(&broad));
             let prior = broad.matching_rows(&entries, &cancel).unwrap();
             assert_eq!(
-                narrow.matching_rows_within(&entries, &prior, &cancel).unwrap(),
+                narrow
+                    .matching_rows_within(&entries, &prior, &cancel)
+                    .unwrap(),
                 narrow.matching_rows(&entries, &cancel).unwrap()
             );
         }
@@ -220,11 +222,7 @@ mod tests {
                 let sample = |restricted: bool| {
                     let start = Instant::now();
                     let result = if restricted {
-                        narrow.matching_rows_within(
-                            black_box(&entries),
-                            black_box(&prior),
-                            &cancel,
-                        )
+                        narrow.matching_rows_within(black_box(&entries), black_box(&prior), &cancel)
                     } else {
                         narrow.matching_rows(black_box(&entries), &cancel)
                     }
