@@ -53,7 +53,7 @@ float sky_noise(vec2 p) {
     return mix(mix(sky_hash(cell), sky_hash(cell+vec2(1,0)), f.x),
                mix(sky_hash(cell+vec2(0,1)), sky_hash(cell+vec2(1,1)), f.x), f.y);
 }
-vec3 star_layer(vec2 pixel, float spacing, float seed, float brightness) {
+vec3 star_layer(vec2 pixel, float spacing, float seed, float brightness, bool moving) {
     vec2 cell = floor(pixel / spacing) + seed;
     float h = sky_hash(cell);
     // Leave a margin so the complete star fits within its own cell.
@@ -66,10 +66,12 @@ vec3 star_layer(vec2 pixel, float spacing, float seed, float brightness) {
     vec3 tint = mix(vec3(0.63,0.76,1.0), vec3(1.0,0.89,0.70), h);
     // Large-scale variations break up the regular cell distribution.
     float density = sky_noise(pixel / 380.0 + seed);
-    float visible = step(mix(0.82, 0.32, density), h);
+    float cutoff = mix(0.82, 0.32, density);
+    // Moving sky must not switch a star on/off at one sample threshold.
+    float visible = moving ? smoothstep(cutoff-0.002, cutoff+0.002, h) : step(cutoff, h);
     return tint * (core+glow) * brightness * visible * (0.35+0.65*h*h);
 }
-vec3 procedural_background(vec2 pixel) {
+vec3 procedural_background(vec2 pixel, bool moving) {
     vec2 uv = (pixel-resolution*0.5)/max(resolution.y,1.0);
     // Diagonal milky band with a soft dust lane, scaled by screen height.
     float along = dot(uv,vec2(0.94,0.342));
@@ -85,9 +87,9 @@ vec3 procedural_background(vec2 pixel) {
     vec3 sky = vec3(0.003,0.005,0.013);
     sky += mix(vec3(0.065,0.075,0.105),vec3(0.18,0.16,0.18),cloud)
            * band * (0.28+cloud) * (1.0-0.78*dust) * (0.65+0.35*filaments);
-    sky += star_layer(pixel,23.0,5.0,0.30);
-    sky += star_layer(pixel,59.0,43.0,0.66);
-    sky += star_layer(pixel,137.0,91.0,0.90);
+    sky += star_layer(pixel,23.0,5.0,0.30,moving);
+    sky += star_layer(pixel,59.0,43.0,0.66,moving);
+    sky += star_layer(pixel,137.0,91.0,0.90,moving);
     return sky;
 }
 
@@ -120,7 +122,7 @@ vec3 galaxy_background(vec2 pixel) {
     }
     bool moving = dot(sky_rotation, sky_rotation) > 0.5;
     // Preserve the original static framing exactly when motion is disabled.
-    if (!moving && !sky_enabled) return procedural_background(pixel);
+    if (!moving && !sky_enabled) return procedural_background(pixel,false);
     vec2 uv = (pixel-resolution*0.5)/max(resolution.y,1.0);
     vec2 g = vec2(dot(uv,vec2(0.94,0.342)),dot(uv,vec2(-0.342,0.94))-0.08);
     vec2 sky_uv = vec2(0.57+g.x*0.22,0.5-g.y*0.44);
@@ -153,8 +155,8 @@ vec3 galaxy_background(vec2 pixel) {
             float x = fract(sky_uv.x)*circumference;
             vec2 p = vec2(x, (0.5-sky_uv.y)*max(resolution.y,1.0)/0.44
                             + resolution.y*0.5);
-            return mix(procedural_background(p),
-                       procedural_background(p-vec2(circumference,0.0)),
+            return mix(procedural_background(p,true),
+                       procedural_background(p-vec2(circumference,0.0),true),
                        smoothstep(0.0,circumference,x));
         }
     }
