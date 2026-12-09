@@ -421,8 +421,8 @@ impl<'a> Dialog<'a> {
                         };
                     }
                     let shortcuts = KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
-                    let accepts_text =
-                        !matches!(self.mode, Mode::Confirm(_)) && !event.state.intersects(shortcuts);
+                    let accepts_text = !matches!(self.mode, Mode::Confirm(_))
+                        && !event.state.intersects(shortcuts);
                     match symbol {
                         0xff1b => return Ok(Answer::Cancelled),
                         0xff0d | 0xff8d => match self.mode {
