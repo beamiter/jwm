@@ -466,6 +466,9 @@ enum Command {
         /// Use JPEG for this session. SSH otherwise tries hardware HEVC 4:4:4 and H.264 in order.
         #[arg(long)]
         jpeg: bool,
+        /// Use a 3.8 Mbit/s target for hardware HEVC or H.264; JPEG is the fallback.
+        #[arg(long, conflicts_with_all = ["jpeg", "jpeg_quality"])]
+        low_bandwidth: bool,
         /// Host adaptive JPEG quality ceiling (same range as host).
         #[arg(long, value_parser = parse_quality)]
         jpeg_quality: Option<u8>,
@@ -975,6 +978,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             shares,
             fps,
             jpeg,
+            low_bandwidth,
             jpeg_quality,
             max_width,
             display,
@@ -1022,6 +1026,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                     fps,
                     jpeg_quality,
                     max_width,
+                    low_bandwidth,
                 },
                 Viewer {
                     display,
@@ -1090,8 +1095,12 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
             fps,
             jpeg_quality,
             max_width,
+            low_bandwidth,
         } => {
             args.extend(["ssh".to_owned(), destination.clone()]);
+            if *low_bandwidth {
+                args.push("--low-bandwidth".to_owned());
+            }
             if let Some(monitor) = monitor {
                 args.extend(["--monitor".to_owned(), monitor.clone()]);
             }
@@ -1602,6 +1611,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             destination,
             fps,
             jpeg,
+            low_bandwidth,
             jpeg_quality,
             max_width,
             monitor,
@@ -1633,6 +1643,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
                 fps,
                 jpeg_quality,
                 max_width,
+                low_bandwidth,
                 ssh_options,
                 remote_command,
                 monitor,
@@ -3135,6 +3146,21 @@ mod tests {
     }
 
     #[test]
+    fn low_bandwidth_ssh_option_survives_saved_profile_selection() {
+        let args = ["jwm-remote", "ssh", "desk", "--low-bandwidth"];
+        let profile = profile_from_command(Cli::try_parse_from(args).unwrap().command).unwrap();
+        let profile = Profile::decode(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert!(matches!(
+            command_from_profile(&profile).unwrap(),
+            Command::Ssh {
+                low_bandwidth: true,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--jpeg"])).is_err());
+    }
+
+    #[test]
     fn profile_cli_roundtrips_settings_without_starting_a_session() {
         for args in [
             vec![
@@ -3402,6 +3428,7 @@ mod tests {
                 fps,
                 jpeg_quality: quality,
                 max_width: width,
+                low_bandwidth: false,
             };
             assert!(validated_profile(bad).is_err());
         }

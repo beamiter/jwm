@@ -76,8 +76,8 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
             except GLib.Error:pass
             time.sleep(.02)
         log.flush();log.seek(0);raise AssertionError("Thumbnail UI timeout\n"+log.read())
-    def desktop_blue(name):
-        picture=root/(name+".png");subprocess.run(["import","-window","root",str(picture)],check=True)
+    def desktop_blue(name, *, timeout=None):
+        picture=root/(name+".png");subprocess.run(["import","-window","root",str(picture)],check=True,timeout=timeout)
         image=GdkPixbuf.Pixbuf.new_from_file(str(picture));pixels=image.get_pixels();blue=0;red=0
         for y in range(image.get_height()):
             for x in range(image.get_width()):
@@ -109,7 +109,22 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
         main=subprocess.check_output(["xdotool","search","--onlyvisible","--name","^JWM Video$"],text=True).split()[0];geometry=dict(line.split("=",1) for line in subprocess.check_output(["xdotool","getwindowgeometry","--shell",main],text=True).splitlines())
         subprocess.run(["xdotool","mousemove","0","0"],check=True);baseline=desktop_blue("before")
         replacement=root/"replacement-launcher";replacement.write_text("#!/bin/sh\ntouch '"+str(root/"wrong-image")+"'\nexit 1\n");replacement.chmod(0o700);os.replace(replacement,launcher)
-        move(.75);wait(lambda:any(n.name.startswith("Preview 00:03.") for n in nodes()));shown=desktop_blue("hover-blue");assert shown[0]-baseline[0]>10_000 and shown[1]>50_000,(baseline,shown)
+        move(.75)
+        wait(lambda:any(n.name.startswith("Preview 00:03.") for n in nodes()))
+        preview_named_at = time.monotonic_ns()
+        shown = desktop_blue("hover-blue")
+        print(f"TIMELINE_PREVIEW_NAME_TO_SCREENSHOT_MS {(time.monotonic_ns()-preview_named_at)/1e6:.3f}", flush=True)
+        try:
+            assert shown[0]-baseline[0]>10_000 and shown[1]>50_000,(baseline,shown)
+        except AssertionError:
+            # A second observation is evidence only. It never rescues the first gate.
+            if os.environ.get("JWM_VIDEO_THUMB_GUI_EVIDENCE"):
+                try:
+                    desktop_blue("hover-blue-followup", timeout=2)
+                    print(f"TIMELINE_PREVIEW_NAME_TO_FOLLOWUP_MS {(time.monotonic_ns()-preview_named_at)/1e6:.3f}", flush=True)
+                except Exception as error:
+                    print(f"TIMELINE_FOLLOWUP_CAPTURE_FAILED {type(error).__name__}", flush=True)
+            raise
         assert value("PlaybackStatus")=="Paused" and value("Rate")==2. and abs(value("Position")-held)<50_000 and value("Metadata")==metadata
         assert not (root/"wrong-image").exists(),"worker followed the replaced launcher instead of the loaded executable"
         subprocess.run(["xdotool","mousemove","0","0"],check=True);wait(lambda:not children());time.sleep(.1);hidden=desktop_blue("leave");assert abs(hidden[0]-baseline[0])<500

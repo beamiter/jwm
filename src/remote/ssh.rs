@@ -71,6 +71,8 @@ pub struct SshOptions {
     pub fps: Option<u16>,
     pub jpeg_quality: Option<u8>,
     pub max_width: Option<u16>,
+    /// Request a lower bitrate for hardware video on the SSH host.
+    pub low_bandwidth: bool,
     pub frame_limits: FrameLimits,
     /// Local X11 display for the viewer window.
     pub display: Option<String>,
@@ -783,7 +785,11 @@ fn peer_label_with_jpeg_override(options: &SshOptions, jpeg_only: bool) -> Strin
         ""
     };
     // Automatic negotiation and its fallback keep the legacy session identity.
-    let codec = if jpeg_only { ";codec=jpeg" } else { "" };
+    let codec = match (jpeg_only, options.low_bandwidth) {
+        (true, _) => ";codec=jpeg",
+        (false, true) => ";video_bitrate=3800kbps",
+        (false, false) => "",
+    };
     let digest = Sha256::digest(
         format!(
             "session-v2;connection={:?};{:?};clipboard={content},{direction},{file_limit};view_only={};frames={:?};local_input={:?}{edge_release}{codec}",
@@ -958,12 +964,17 @@ fn remote_host_script_with_hardware(
         host.push_str(&format!(" --scaling {}", options.scaling));
     }
     let hardware_branch = if hardware_video {
+        let bitrate = if options.low_bandwidth {
+            "JWM_REMOTE_NVENC_BITRATE_KBPS=3800 "
+        } else {
+            ""
+        };
         format!(
             "if helper_help=$(\"$candidate\" host --help </dev/null 2>/dev/null) && \
              printf '%s\\n' \"$helper_help\" | grep -Eq -- '^[[:space:]]+--allow-h264([[:space:]]|$)'; then \
              if printf '%s\\n' \"$helper_help\" | grep -Eq -- '^[[:space:]]+--allow-hevc444([[:space:]]|$)'; then \
-             echo 'jwm-remote: {HEVC444_HELPER_READY}' >&2; exec \"$candidate\" {host} --allow-h264 --allow-hevc444; fi; \
-             echo 'jwm-remote: {H264_HELPER_READY}' >&2; exec \"$candidate\" {host} --allow-h264; fi; "
+             echo 'jwm-remote: {HEVC444_HELPER_READY}' >&2; {bitrate}exec \"$candidate\" {host} --allow-h264 --allow-hevc444; fi; \
+             echo 'jwm-remote: {H264_HELPER_READY}' >&2; {bitrate}exec \"$candidate\" {host} --allow-h264; fi; "
         )
     } else {
         String::new()
@@ -1025,6 +1036,7 @@ mod tests {
             fps: None,
             jpeg_quality: None,
             max_width: None,
+            low_bandwidth: false,
             frame_limits: FrameLimits::default(),
             display: None,
             view_only: false,
@@ -1037,6 +1049,30 @@ mod tests {
             escape_key: "F12".into(),
             scaling: ScalingPolicy::Auto,
         }
+    }
+
+    #[test]
+    fn low_bandwidth_limits_both_hardware_paths_and_keeps_a_distinct_session_policy() {
+        let normal = options();
+        let mut limited = normal.clone();
+        limited.low_bandwidth = true;
+        let script = remote_host_script_with_hardware(&limited, 50000, "/unused", true);
+        assert_eq!(
+            script
+                .matches("JWM_REMOTE_NVENC_BITRATE_KBPS=3800 exec")
+                .count(),
+            2
+        );
+        assert!(script.contains("--allow-h264 --allow-hevc444"));
+        assert!(
+            !remote_host_script_with_hardware(&normal, 50000, "/unused", true)
+                .contains("JWM_REMOTE_NVENC_BITRATE_KBPS")
+        );
+        assert!(!remote_host_script(&limited, 50000).contains("JWM_REMOTE_NVENC_BITRATE_KBPS"));
+        assert!(!same_session_policy(
+            &peer_label(&normal),
+            &peer_label(&limited)
+        ));
     }
 
     #[test]
