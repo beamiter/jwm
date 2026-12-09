@@ -954,11 +954,12 @@ retain the observed source identities for validation. A dispatched local cut
 is consumed once. Use **Ctrl+Shift+V** to keep the original and copy a single
 cut regular file under a new sibling name.
 
-The provider uses a no-replace rename on the same mount. Across mounts it
-publishes the destination, verifies the published object's identity and
-contents, and syncs the destination before retiring the source. The source
-and destination parents must be owned by the effective user and unwritable
-by other users or groups.
+The provider uses a no-replace rename on the same mount. The source parent
+must be owned by the effective user and writable only by its owner. The
+destination parent must be owned by the effective user and can allow group
+writes. Across mounts the provider checks destination protection, publishes
+the destination, verifies its identity and contents, and syncs it before
+retiring the source.
 
 Across mounts, Files also syncs the private source hold and original parent
 before deleting the held item, then syncs both directories again before
@@ -975,7 +976,8 @@ Paths use the same native-byte escapes as the file list. A recovery folder may
 contain a partial tree. Copy, verification, and retirement are separate
 filesystem steps. If the destination-side staging directory could not be
 removed, the status or batch details show its path. A completed move counts
-as successful and the batch can continue. Move undo is unavailable.
+as successful and the batch can continue. Undo requires a verified same-mount
+move into a destination parent writable only by its owner.
 
 The local provider's read-only content check can compare exact regular-file selections
 without changing either name. It rejects changed selections and file
@@ -1046,11 +1048,11 @@ native Wayland Files processes and verified the URI and resulting bytes.
 ### Move an ordinary directory
 
 On the same mount, the provider moves an observed directory with one
-no-replace rename. Both parents and the moved directory must be owned by
-the effective user and unwritable by other users or groups. A bounded
-metadata walk rejects nested mounts, special entries, incomplete trees and a
-target inside the source. Across mounts, contents are copied, verified and
-synced before guarded source retirement begins.
+no-replace rename. The same parent rules apply as for files, and the moved
+directory must be owned by the effective user and writable only by its owner.
+A bounded metadata walk rejects nested mounts, special entries, incomplete
+trees and a target inside the source. Across mounts, contents are copied,
+verified and synced before guarded source retirement begins.
 
 For a linked Git worktree, use Git's own
 [`git worktree move`](https://git-scm.com/docs/git-worktree) when supported,

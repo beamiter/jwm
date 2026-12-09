@@ -1462,7 +1462,10 @@ fn move_error(error: RegularMoveError) -> String {
         RegularMoveError::SameDirectory => "源和目标是同一个目录，未移动。".into(),
         RegularMoveError::ParentChanged => "源或目标目录已变化，未移动。".into(),
         RegularMoveError::ParentNotPrivate => {
-            "只支持你拥有、且未向组或其他用户开放写入的源和目标目录。".into()
+            "源目录及跨挂载点移动使用的普通目标目录必须归你所有，且仅允许所有者写入。".into()
+        }
+        RegularMoveError::RenameDestinationNotProtected => {
+            "目标目录必须归你所有，且不能向所有用户开放写入。".into()
         }
         RegularMoveError::SourceChanged | RegularMoveError::NotRegular => {
             "源文件已变化或不再是普通文件，未移动。".into()
