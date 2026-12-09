@@ -175,7 +175,7 @@ impl<'a> Dialog<'a> {
             .find(|visual| visual.visual_id == screen.root_visual)
             .ok_or_else(|| invalid("missing X11 root visual"))?;
         let masks = [visual.red_mask, visual.green_mask, visual.blue_mask];
-        if masks.iter().any(|mask| *mask == 0) {
+        if masks.contains(&0) {
             return Err(invalid("remote surface needs an RGB X11 visual").into());
         }
         let root = screen.root;
@@ -420,6 +420,9 @@ impl<'a> Dialog<'a> {
                             (base as u8).to_ascii_uppercase() as u32
                         };
                     }
+                    let shortcuts = KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
+                    let accepts_text =
+                        !matches!(self.mode, Mode::Confirm(_)) && !event.state.intersects(shortcuts);
                     match symbol {
                         0xff1b => return Ok(Answer::Cancelled),
                         0xff0d | 0xff8d => match self.mode {
@@ -460,22 +463,14 @@ impl<'a> Dialog<'a> {
                             pop_secret(&mut self.typed);
                             self.filter();
                         }
-                        _ if !event.state.intersects(
-                            KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4,
-                        ) =>
-                        {
-                            if !matches!(self.mode, Mode::Confirm(_)) {
-                                let character = xkbcommon::xkb::keysym_to_utf32(
-                                    xkbcommon::xkb::Keysym::new(symbol),
-                                );
-                                if let Some(ch) =
-                                    char::from_u32(character).filter(|ch| !ch.is_control())
-                                {
-                                    if self.typed.len() + ch.len_utf8() <= MAX_INPUT {
-                                        self.typed.push(ch);
-                                        self.filter();
-                                    }
-                                }
+                        _ if accepts_text => {
+                            let keysym = xkbcommon::xkb::Keysym::new(symbol);
+                            let character = xkbcommon::xkb::keysym_to_utf32(keysym);
+                            let printable = char::from_u32(character).filter(|ch| !ch.is_control());
+                            let fits = |ch: &char| self.typed.len() + ch.len_utf8() <= MAX_INPUT;
+                            if let Some(ch) = printable.filter(fits) {
+                                self.typed.push(ch);
+                                self.filter();
                             }
                         }
                         _ => {}
@@ -671,7 +666,8 @@ impl<'a> Dialog<'a> {
             self.depth,
             self.conn.setup(),
         )?;
-        for (index, pixel) in canvas.pixels.chunks_exact(3).enumerate() {
+        let (pixels, _) = canvas.pixels.as_chunks::<3>();
+        for (index, pixel) in pixels.iter().enumerate() {
             let color = self
                 .masks
                 .iter()
