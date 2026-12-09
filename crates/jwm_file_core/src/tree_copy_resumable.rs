@@ -302,9 +302,7 @@ impl<'a> PublishedWorkspace<'a> {
             return Err(TreeCopyError::StagingChanged);
         }
         let metadata = fs::fstat(&work.fd).map_err(io_error)?;
-        if metadata.st_uid != rustix::process::geteuid().as_raw()
-            || !matches!(metadata.st_mode & 0o7777, 0o700 | 0o2700)
-        {
+        if FileType::from_raw_mode(metadata.st_mode) != FileType::Directory {
             return Err(TreeCopyError::StagingChanged);
         }
         Ok(())
@@ -369,8 +367,7 @@ fn validate_published(
         let copied = pinned_child_dir(tree, relative).map_err(|_| TreeCopyError::StagingChanged)?;
         let origin = fs::fstat(&origin.fd).map_err(io_error)?;
         let copied = fs::fstat(&copied.fd).map_err(io_error)?;
-        if copied.st_uid != rustix::process::geteuid().as_raw()
-            || copied.st_mode & 0o7777 != origin.st_mode & 0o777
+        if copied.st_mode & 0o7777 != origin.st_mode & 0o777
             || copied.st_mtime != origin.st_mtime
             || copied.st_mtime_nsec != origin.st_mtime_nsec
         {
@@ -676,9 +673,7 @@ fn verify_namespace(
     }
     for dir in [stage.wrapper(), work] {
         let meta = fs::fstat(&dir.fd).map_err(io_error)?;
-        if meta.st_uid != rustix::process::geteuid().as_raw()
-            || !matches!(meta.st_mode & 0o7777, 0o700 | 0o2700)
-        {
+        if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
             return Err(TreeCopyError::StagingChanged);
         }
     }
@@ -808,8 +803,7 @@ impl DirectoryMaps {
         let stat = fs::fstat(&staged.fd).map_err(io_error)?;
         if self.source.get(path) != Some(&origin.identity())
             || self.staged.get(path) != Some(&staged.identity())
-            || stat.st_uid != rustix::process::geteuid().as_raw()
-            || !matches!(stat.st_mode & 0o7777, 0o700 | 0o2700)
+            || FileType::from_raw_mode(stat.st_mode) != FileType::Directory
         {
             return Err(TreeCopyError::StagingChanged);
         }
@@ -1229,6 +1223,7 @@ fn publish(
                     ));
                 }
                 stage.check_wrapper()?;
+                let _ = crate::tree_copy::restore_read_only_root_metadata(r.plan, tree);
                 if let Some(after_sync) = r.callbacks.after_sync {
                     after_sync(tree.identity())?;
                 }

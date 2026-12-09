@@ -565,7 +565,7 @@ fn paste_with_mode(
         StoredCopy::Tree(source) => {
             drop(browser);
             if mode == PasteMode::Sibling {
-                notice(status, "文件夹复制不支持自动改名，请使用 Ctrl+V。");
+                dispatch_tree_copy_sibling(state, status, parent, path, source);
             } else {
                 dispatch_tree_copy(state, status, parent, path, source);
             }
@@ -951,13 +951,15 @@ fn duplicate_item_unjournaled(
     progress: &dyn Fn(CopyProgress),
     before_publish: CopyPublicationCheckpoint<'_>,
 ) -> Result<DuplicateReceipt, CopyOperationError> {
+    let canonical_target =
+        jwm_file_ops::canonical_journal_parent(target).unwrap_or_else(|_| path.to_path_buf());
     let receipt = match kind {
         FileKind::Directory => {
             return with_tree_plan(source, cancel, progress, |plan| {
                 copy_tree_keep_both_checkpointed_with_progress(
                     plan,
                     target,
-                    path,
+                    &canonical_target,
                     &source.name,
                     cancel,
                     progress,
@@ -1461,11 +1463,8 @@ fn move_error(error: RegularMoveError) -> String {
         RegularMoveError::InvalidName => "文件名无效，未移动。".into(),
         RegularMoveError::SameDirectory => "源和目标是同一个目录，未移动。".into(),
         RegularMoveError::ParentChanged => "源或目标目录已变化，未移动。".into(),
-        RegularMoveError::ParentNotPrivate => {
-            "源目录及跨挂载点移动使用的普通目标目录必须归你所有，且仅允许所有者写入。".into()
-        }
-        RegularMoveError::RenameDestinationNotProtected => {
-            "目标目录必须归你所有，且不能向所有用户开放写入。".into()
+        RegularMoveError::ParentNotPrivate | RegularMoveError::RenameDestinationNotProtected => {
+            "无法访问源或目标目录，请检查目录权限，未移动。".into()
         }
         RegularMoveError::SourceChanged | RegularMoveError::NotRegular => {
             "源文件已变化或不再是普通文件，未移动。".into()
@@ -1498,9 +1497,7 @@ fn folder_move_error(error: FolderMoveError) -> String {
             format!("无法移动文件夹：{error}")
         }
         FolderMoveError::Guard(other) => move_error(other),
-        FolderMoveError::SourceNotPrivate => {
-            "只支持你拥有、且未向组或其他用户开放写入的源文件夹。".into()
-        }
+        FolderMoveError::SourceNotPrivate => "无法访问源文件夹，请检查权限，未移动。".into(),
         FolderMoveError::Target(TreeCopyTargetError::TargetInsideSource) => {
             "不能将文件夹移动到自身或子目录。".into()
         }
@@ -1549,30 +1546,37 @@ fn move_selected_item(
     transfer: &copy_operations::Transfer<'_>,
     scope: ReversalScope,
 ) -> BatchStatus {
-    let intent = (|| {
+    let (source_parent, destination_parent) = match (|| {
         let source_parent = jwm_file_ops::canonical_journal_parent(&source.parent)?;
         let destination_parent = jwm_file_ops::canonical_journal_parent(target)?;
-        Ok::<_, std::io::Error>(OperationIntent {
-            kind: OperationKind::Move,
-            sources: vec![FileReference {
-                path: source_parent.join(&source.name),
-                identity: source.identity,
-            }],
-            destination: Some(OperationDestination {
-                directory: FileReference {
-                    path: destination_parent,
-                    identity: target.identity(),
-                },
-                name: Some(source.name.clone()),
-            }),
-        })
-    })();
-    let intent = match intent {
-        Ok(intent) => intent,
+        Ok::<_, std::io::Error>((source_parent, destination_parent))
+    })() {
+        Ok(paths) => paths,
         Err(error) => {
             return BatchStatus::Failed(format!("无法核对移动记录的目录，未移动：{error}"));
         }
     };
+    let intent = OperationIntent {
+        kind: OperationKind::Move,
+        sources: vec![FileReference {
+            path: source_parent.join(&source.name),
+            identity: source.identity,
+        }],
+        destination: Some(OperationDestination {
+            directory: FileReference {
+                path: destination_parent.clone(),
+                identity: target.identity(),
+            },
+            name: Some(source.name.clone()),
+        }),
+    };
+    let canonical_source = StashedCopy {
+        parent: source.parent.clone(),
+        path: source_parent,
+        name: source.name.clone(),
+        identity: source.identity,
+    };
+    let _ = target_path;
     let journaled = operations.run_mutation_reversible(
         intent,
         "move requires verified destination before source retirement",
@@ -1586,10 +1590,10 @@ fn move_selected_item(
                 })
             };
             let value = execute_move_selected_item(
-                source,
+                &canonical_source,
                 kind,
                 target,
-                target_path,
+                &destination_parent,
                 transfer.cancel,
                 transfer.report,
                 &move_checkpoint,
@@ -2018,9 +2022,7 @@ fn plan_error(error: TreeCopyPlanError) -> String {
 fn tree_error(error: TreeCopyError, target: &std::path::Path) -> String {
     match error {
         TreeCopyError::InvalidName => "目标名称无效。".into(),
-        TreeCopyError::TargetNotPrivate => {
-            "请选择可安全暂存的目标：你拥有且仅由你写入的目录、由你或系统管理员拥有的 sticky 目录，或你拥有且在同一挂载点有受保护上级目录的组可写目录。".into()
-        }
+        TreeCopyError::TargetNotPrivate => "无法写入目标目录，请检查目录权限。".into(),
         TreeCopyError::Target(TreeCopyTargetError::TargetInsideSource) => {
             "不能将文件夹复制到自身或子目录。".into()
         }
@@ -2053,6 +2055,54 @@ fn tree_error(error: TreeCopyError, target: &std::path::Path) -> String {
 
 #[cfg(test)]
 pub(super) static TREE_COPY_TEST_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn dispatch_tree_copy_sibling(
+    state: &Shared,
+    status: &gtk::Label,
+    parent: Arc<DirectoryHandle>,
+    path: PathBuf,
+    source: StashedCopy,
+) -> bool {
+    let operations = state.borrow().copy_operations.clone();
+    let source_root = source.path.join(&source.name);
+    let detail = format!(
+        "{} → {}",
+        crate::trash_ui::display_path(source_root.as_os_str()),
+        crate::trash_ui::display_path(path.as_os_str())
+    );
+    let (target, target_path) = (parent.clone(), path.clone());
+    let initial_status = format!("正在复制文件夹（保留两份）：{detail}");
+    transfer_queue::submit(
+        state,
+        status,
+        Job {
+            parent,
+            path,
+            operation: "复制文件夹",
+            detail,
+            initial_status,
+            run: Box::new(move |cancel, progress| {
+                let report = |phase| progress.update(phase);
+                duplicate_mutation(
+                    duplicate_item(
+                        &operations,
+                        &source,
+                        FileKind::Directory,
+                        &target,
+                        &target_path,
+                        &copy_operations::Transfer {
+                            cancel,
+                            progress,
+                            report: &report,
+                        },
+                    ),
+                    target.identity(),
+                    &target_path,
+                )
+            }),
+        },
+    )
+}
 
 /// Acknowledges only a worker dispatch, not publication of a copied tree.
 pub(super) fn dispatch_tree_copy(
@@ -2185,14 +2235,16 @@ fn capture_external(path: &Path, cancel: &Cancellation) -> Result<TransferSource
         device: metadata.dev(),
         inode: metadata.ino(),
     };
+    let canonical_parent =
+        jwm_file_ops::canonical_journal_parent(&directory).unwrap_or_else(|_| parent.to_owned());
     let pin = directory
-        .pin_listed_item(parent, name, identity, kind)
+        .pin_listed_item(&canonical_parent, name, identity, kind)
         .map_err(|error| format!("源项目已变化，无法排入队列：{error}"))?;
     cancel.check().map_err(|_| "已取消读取文件列表。")?;
     Ok(TransferSource::Captured(
         StashedCopy {
             parent: Arc::new(directory),
-            path: parent.to_owned(),
+            path: canonical_parent,
             name: name.to_owned(),
             identity,
         },
@@ -2373,11 +2425,13 @@ fn copy_selected_tree(
         transfer,
         |before_publish, checkpoint| {
             let stage_seen = Cell::new(false);
+            let canonical_target = jwm_file_ops::canonical_journal_parent(target)
+                .unwrap_or_else(|_| path.to_path_buf());
             let outcome = with_tree_plan(source, transfer.cancel, transfer.report, |plan| {
                 let result = copy_tree_resumable(
                     plan,
                     target,
-                    path,
+                    &canonical_target,
                     &source.name,
                     transfer.cancel,
                     TreeCopyCallbacks {
@@ -2401,7 +2455,7 @@ fn copy_selected_tree(
                     return copy_tree_no_replace_checkpointed_with_progress(
                         plan,
                         target,
-                        path,
+                        &canonical_target,
                         &source.name,
                         transfer.cancel,
                         transfer.report,
@@ -2451,17 +2505,22 @@ fn with_tree_plan<T>(
     #[cfg(test)]
     let _test_gate = TREE_COPY_TEST_GATE.lock().unwrap();
     cancel.check().map_err(|_| TreeCopyError::Cancelled)?;
+    let canonical_source = jwm_file_ops::canonical_journal_parent(&source.parent)
+        .unwrap_or_else(|_| source.path.clone());
     let _held_source = source
         .parent
-        .open_listed_child(&source.path, &source.name, source.identity)
+        .open_listed_child(&canonical_source, &source.name, source.identity)
         .map_err(|_| TreeCopyError::SourceChanged)?;
     progress(CopyProgress::Preparing);
-    let plan = plan_tree_copy(&source.path.join(&source.name), source.identity, cancel).map_err(
-        |error| match error {
-            TreeCopyPlanError::Walk(ListError::Cancelled) => TreeCopyError::Cancelled,
-            error => TreeCopyError::Target(TreeCopyTargetError::Plan(error)),
-        },
-    )?;
+    let plan = plan_tree_copy(
+        &canonical_source.join(&source.name),
+        source.identity,
+        cancel,
+    )
+    .map_err(|error| match error {
+        TreeCopyPlanError::Walk(ListError::Cancelled) => TreeCopyError::Cancelled,
+        error => TreeCopyError::Target(TreeCopyTargetError::Plan(error)),
+    })?;
     copy(&plan)
 }
 

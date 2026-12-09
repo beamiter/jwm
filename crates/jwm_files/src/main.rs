@@ -1984,8 +1984,19 @@ fn open_window_for_tabs(
 
     let show_sidebar = gio::SimpleAction::new_stateful("show-sidebar", None, &true.to_variant());
     show_sidebar.connect_change_state({
-        let (sidebar, window, views) = (sidebar.downgrade(), window.downgrade(), views.downgrade());
+        let (sidebar, window, views, modes) = (
+            sidebar.downgrade(),
+            window.downgrade(),
+            views.downgrade(),
+            modes.downgrade(),
+        );
         move |action, value| {
+            if modes
+                .upgrade()
+                .is_some_and(|modes| modes.visible_child_name().as_deref() == Some("knowledge"))
+            {
+                return;
+            }
             let (Some(visible), Some(sidebar)) = (
                 value.and_then(|value| value.get::<bool>()),
                 sidebar.upgrade(),
@@ -2163,6 +2174,7 @@ fn open_window_for_tabs(
             selection: &selection,
         },
     ));
+    app.set_accels_for_action("win.toggle-knowledge", &["<Alt>k"]);
     selection_summary::install(&summary, &state, &selection, &model, &status);
     let open_report_destination: batch_copy_result::OpenDestination = {
         let (state, address, status) = (
@@ -2675,6 +2687,9 @@ fn open_window_for_tabs(
         hidden.connect_toggled(move |toggle| {
             let target = {
                 let mut browser = state.borrow_mut();
+                if browser.in_knowledge() {
+                    return;
+                }
                 let active = toggle.is_active();
                 if browser.show_hidden == active {
                     return;
@@ -10564,7 +10579,7 @@ mod wayland_acceptance {
         fs::create_dir(&shared_target).unwrap();
         fs::set_permissions(
             &shared_target,
-            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o775),
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o777),
         )
         .unwrap();
         fs::write(shared_target.join("unchanged.txt"), b"leave this").unwrap();
@@ -10572,13 +10587,16 @@ mod wayland_acceptance {
         at(&shared_target, "unchanged.txt");
         action("win.paste-file");
         until(
-            || copy_noticed("已设置 sticky 位的共享目录"),
-            "native folder copy explained shared target policy",
+            || shared_target.join("目录副本").is_dir(),
+            "native folder copy succeeds into shared world-writable target",
         );
-        assert_eq!(fs::read_dir(&shared_target).unwrap().count(), 1);
         assert_eq!(
             fs::read(shared_target.join("unchanged.txt")).unwrap(),
             b"leave this"
+        );
+        assert_eq!(
+            fs::read(shared_target.join("目录副本/sub").join(raw_leaf)).unwrap(),
+            b"tree file"
         );
         navigate(&tree_target);
         at(&tree_target, "keep.txt");

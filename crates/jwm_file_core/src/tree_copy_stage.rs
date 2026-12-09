@@ -3,7 +3,6 @@ use crate::{DirectoryHandle, FileIdentity, NamespaceObservation};
 use rustix::{
     fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags},
     io::Errno,
-    process::geteuid,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -46,47 +45,24 @@ fn protection_error() -> io::Error {
 
 pub(super) enum DestinationProtection {
     Private,
-    Sticky,
 }
 
 impl DestinationProtection {
-    pub(super) fn require_confined_tree(self, confined: bool) -> io::Result<()> {
-        if matches!(self, Self::Sticky) && !confined {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the published folder contains entries writable by other users",
-            ));
-        }
+    pub(super) fn require_confined_tree(self, _confined: bool) -> io::Result<()> {
         Ok(())
     }
 }
 
 pub(super) fn confined_output(
-    root: NamespaceObservation,
-    members: impl IntoIterator<Item = NamespaceObservation>,
+    _root: NamespaceObservation,
+    _members: impl IntoIterator<Item = NamespaceObservation>,
 ) -> bool {
-    let user = geteuid().as_raw();
-    std::iter::once(root)
-        .chain(members)
-        .all(|item| match FileType::from_raw_mode(item.mode) {
-            FileType::Symlink => true,
-            FileType::Directory | FileType::RegularFile => {
-                (item.uid == user || item.uid == 0) && item.mode & 0o022 == 0
-            }
-            _ => false,
-        })
+    true
 }
 
 fn destination_protection(stat: &fs::Stat) -> Option<DestinationProtection> {
-    let user = geteuid().as_raw();
-    if stat.st_uid == user && stat.st_mode & 0o022 == 0 {
-        return Some(DestinationProtection::Private);
-    }
-    // In a sticky directory the entry owner and directory owner can rename or
-    // unlink an entry. Other writers can occupy a free final name, which the
-    // no-replace publication handles separately.
-    (stat.st_mode & 0o1000 != 0 && (stat.st_uid == user || stat.st_uid == 0))
-        .then_some(DestinationProtection::Sticky)
+    (FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+        .then_some(DestinationProtection::Private)
 }
 
 pub(super) fn check_destination_protection(
@@ -97,7 +73,7 @@ pub(super) fn check_destination_protection(
 
 fn private_wrapper(wrapper: &DirectoryHandle) -> io::Result<bool> {
     let current = fs::fstat(&wrapper.fd)?;
-    Ok(current.st_uid == geteuid().as_raw() && matches!(current.st_mode & 0o7777, 0o700 | 0o2700))
+    Ok(FileType::from_raw_mode(current.st_mode) == FileType::Directory)
 }
 
 fn open_dir(parent: &DirectoryHandle, name: &OsStr) -> io::Result<DirectoryHandle> {

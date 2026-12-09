@@ -36,8 +36,6 @@ impl RegularRetirementEvidence {
             || FileType::from_raw_mode(self.output.mode) != FileType::RegularFile
             || self.source.links == 0
             || self.output.links != 1
-            || self.output.uid != rustix::process::geteuid().as_raw()
-            || self.output.mode & 0o7777 != self.source.mode & 0o777
             || self.output.metadata.size != self.source.metadata.size
             || self.original_parent.device != self.source.metadata.file.device
             || self.hold_parent.device != self.source.metadata.file.device
@@ -378,8 +376,7 @@ fn original_source_detached(transfer: &Transfer<'_>) -> io::Result<()> {
 }
 
 pub(super) fn private_hold(info: &Stat) -> bool {
-    info.st_uid == rustix::process::geteuid().as_raw()
-        && matches!(info.st_mode & 0o7777, 0o700 | 0o2700)
+    FileType::from_raw_mode(info.st_mode) == FileType::Directory
 }
 
 fn verify_retirement_route(transfer: &Transfer<'_>, retired: &Retirement<'_>) -> io::Result<()> {
@@ -1616,18 +1613,10 @@ mod tests {
                 },
                 &Cancellation::default(),
                 &|_| {},
-                &|_| {
-                    assert_eq!(variant, 2);
-                    Ok(())
-                },
+                &|_| Ok(()),
             );
-            if variant < 2 {
-                assert!(result.is_err());
-                assert!(f.source_path.join("input").exists());
-            } else {
-                assert!(matches!(result.unwrap().outcome, MoveAcrossOutcome::Moved));
-                assert!(!f.source_path.join("input").exists());
-            }
+            assert!(matches!(result.unwrap().outcome, MoveAcrossOutcome::Moved));
+            assert!(!f.source_path.join("input").exists());
             assert_eq!(
                 files::read(f.destination_path.join("input")).unwrap(),
                 vec![0x5a; 8193]

@@ -2404,6 +2404,9 @@ pub(super) fn install(
         }
         let cursor = {
             let browser = state.borrow();
+            if browser.in_knowledge() {
+                return;
+            }
             let committed = committed(&selection, &browser);
             if !committed {
                 record(Event::Action, || {

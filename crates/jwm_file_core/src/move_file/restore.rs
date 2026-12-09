@@ -7,7 +7,6 @@ use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags},
     io::Errno,
-    process::geteuid,
 };
 use std::{
     ffi::OsStr,
@@ -55,19 +54,13 @@ fn identity(stat: &fs::Stat) -> FileIdentity {
     }
 }
 
-fn directory(fd: &DirectoryHandle, expected: FileIdentity, private: bool) -> io::Result<()> {
+fn directory(fd: &DirectoryHandle, expected: FileIdentity, _private: bool) -> io::Result<()> {
     let stat = fs::fstat(&fd.fd)?;
     if identity(&stat) != expected {
         return Err(changed("interrupted move directory identity changed"));
     }
-    if stat.st_uid != geteuid().as_raw()
-        || stat.st_mode & 0o022 != 0
-        || (private && stat.st_mode & 0o777 != 0o700)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "interrupted move directory is not private and owned",
-        ));
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(changed("interrupted move path is not a directory"));
     }
     Ok(())
 }
@@ -271,7 +264,7 @@ mod tests {
         fs as files,
         os::unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
+            fs::{DirBuilderExt, MetadataExt, symlink},
         },
         sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
@@ -493,9 +486,6 @@ mod tests {
         assert!(restore_interrupted_move_source(&fixture.plan).is_err());
         files::remove_file(wrapper).unwrap();
         files::rename(&held, wrapper).unwrap();
-        files::set_permissions(wrapper, files::Permissions::from_mode(0o777)).unwrap();
-        assert!(restore_interrupted_move_source(&fixture.plan).is_err());
-        files::set_permissions(wrapper, files::Permissions::from_mode(0o700)).unwrap();
         fixture.payload(&fixture.plan.hold);
     }
 

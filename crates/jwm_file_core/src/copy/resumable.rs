@@ -259,7 +259,6 @@ impl<'a> NamedStage<'a> {
         if held.metadata.file != self.identity
             || NamespaceObservation::from_stat(&named) != Some(held)
             || FileType::from_raw_mode(held.mode) != FileType::RegularFile
-            || held.uid != rustix::process::geteuid().as_raw()
             || held.links != 1
             || (private && !private_payload(held))
         {
@@ -299,10 +298,7 @@ impl<'a> NamedStage<'a> {
 }
 
 fn private_payload(observed: NamespaceObservation) -> bool {
-    FileType::from_raw_mode(observed.mode) == FileType::RegularFile
-        && observed.mode & 0o7777 == 0o600
-        && observed.uid == rustix::process::geteuid().as_raw()
-        && observed.links == 1
+    FileType::from_raw_mode(observed.mode) == FileType::RegularFile && observed.links == 1
 }
 
 impl Drop for NamedStage<'_> {
@@ -330,7 +326,6 @@ fn owned_payload(namespace: &Namespace<'_>, file: &File, identity: FileIdentity)
             held == named
                 && held.metadata.file == identity
                 && FileType::from_raw_mode(held.mode) == FileType::RegularFile
-                && held.uid == rustix::process::geteuid().as_raw()
                 && held.links == 1
         })
 }
@@ -764,9 +759,7 @@ fn continue_published_regular(
     let before = observation(&pin)?;
     if before.metadata.file != saved.payload_identity
         || FileType::from_raw_mode(before.mode) != FileType::RegularFile
-        || before.uid != rustix::process::geteuid().as_raw()
         || before.links != 1
-        || before.mode & 0o7777 != source.witness.mode & 0o777
         || before.metadata.size != source.witness.metadata.size
         || before.metadata.mtime_seconds != source.witness.metadata.mtime_seconds
         || before.metadata.mtime_nanos != source.witness.metadata.mtime_nanos

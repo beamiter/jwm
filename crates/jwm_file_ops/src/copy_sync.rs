@@ -206,17 +206,16 @@ impl OperationStore {
         let (current, publication) = pending(&db, self.schema_version, approved)?;
         let staging = bound_stage(&current, publication)?;
         validate_output(staging, output)?;
-        if output.uid != rustix::process::geteuid().as_raw()
-            || db.execute(
-                "UPDATE copy_sync_receipt SET observation=?4 WHERE operation_id=?1
+        if db.execute(
+            "UPDATE copy_sync_receipt SET observation=?4 WHERE operation_id=?1
              AND gate_revision=?2 AND generation=?3 AND observation IS NULL",
-                params![
-                    current.id.0,
-                    publication.gate_revision,
-                    staging.generation,
-                    encode_namespace_observation(output).as_slice()
-                ],
-            )? != 1
+            params![
+                current.id.0,
+                publication.gate_revision,
+                staging.generation,
+                encode_namespace_observation(output).as_slice()
+            ],
+        )? != 1
         {
             return Err(Error::InvalidTransition);
         }

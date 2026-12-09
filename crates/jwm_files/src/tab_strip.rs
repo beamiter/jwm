@@ -554,7 +554,7 @@ impl TabStrip {
         {
             crate::preview_ui::active_tab_changed(&owner, active);
         }
-        let paths = describe_tabs(tabs.iter().map(|(id, path)| {
+        let mut paths = describe_tabs(tabs.iter().map(|(id, path)| {
             (
                 id,
                 path,
@@ -563,6 +563,11 @@ impl TabStrip {
                     .map(|remote| remote.location()),
             )
         }));
+        for entry in &mut paths {
+            if tabs.tab(entry.id).is_some_and(|tab| tab.knowledge.active) {
+                entry.title = format!("知识库 · {}", entry.title);
+            }
+        }
         let pinned = paths
             .iter()
             .map(|entry| tabs.tab(entry.id).is_some_and(|tab| tab.pinned))

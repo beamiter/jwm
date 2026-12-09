@@ -38,6 +38,7 @@ mod organize;
 mod pdf;
 mod search;
 mod smart_collections;
+mod source_browser;
 mod text_reader;
 mod web_links;
 
@@ -49,6 +50,7 @@ pub(super) struct TabState {
     space: Option<SpaceId>,
     collection: Option<CollectionId>,
     inbox: bool,
+    browse_sources: bool,
     root: Option<PathBuf>,
     document: Option<String>,
     pdf_page: Option<u32>,
@@ -114,17 +116,24 @@ pub(super) struct View {
     spaces: gtk::ComboBoxText,
     collections: gtk::ComboBoxText,
     roots: gtk::ComboBoxText,
+    remove_root: gtk::Button,
     space_name: gtk::Entry,
     create_space: gtk::Button,
     collection_name: gtk::Entry,
     create_collection: gtk::Button,
     setup_hint: gtk::Label,
     use_current_folder: gtk::Button,
+    pick_folder: gtk::Button,
+    intake_card: gtk::Box,
     intake: gtk::Label,
     add: gtk::Button,
     add_index: gtk::Button,
+    cancel_intake: gtk::Button,
     draft: draft::Action,
     documents: gtk::ListBox,
+    empty_docs_label: gtk::Label,
+    empty_docs_browse: gtk::Button,
+    source_browser: source_browser::Pane,
     layout: Rc<layout::Layout>,
     search: search::Pane,
     smart_collections: smart_collections::Pane,
@@ -152,6 +161,7 @@ pub(super) struct View {
     catalog: RefCell<Catalog>,
     open: RefCell<Option<Arc<OpenText>>>,
     saved_excerpts: RefCell<Vec<SavedExcerpt>>,
+    folder_chooser: RefCell<Option<gtk::FileChooserNative>>,
 }
 
 impl View {
@@ -161,17 +171,18 @@ impl View {
         browser: &Shared,
         files: FileWidgets<'_>,
     ) -> Rc<Self> {
-        let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel.set_widget_name("jwm-files-knowledge");
-        panel.set_margin_top(8);
-        panel.set_margin_bottom(8);
-        panel.set_margin_start(10);
-        panel.set_margin_end(10);
+        panel.add_css_class("jwm-knowledge");
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        toolbar.add_css_class("jwm-knowledge-toolbar");
         let back = gtk::Button::with_label("文件");
         back.set_action_name(Some("win.files-mode"));
+        back.set_tooltip_text(Some("返回文件视图（Alt+K）"));
         toolbar.append(&back);
-        toolbar.append(&heading("知识库"));
+        let kb_title = heading("知识库");
+        kb_title.add_css_class("jwm-knowledge-title");
+        toolbar.append(&kb_title);
         let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
         refresh.set_tooltip_text(Some("刷新知识库（F5）"));
         refresh.set_action_name(Some("win.knowledge-refresh"));
@@ -181,61 +192,120 @@ impl View {
         panel.append(&toolbar);
 
         let navigation = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        navigation.set_margin_end(8);
+        navigation.add_css_class("jwm-knowledge-nav");
         let spaces = combo("jwm-knowledge-spaces", "知识空间");
-        navigation.append(&heading("空间"));
+        navigation.append(&section_heading("空间"));
         navigation.append(&spaces);
         let (space_name, create_space) = name_field(&navigation, "新空间名称", "新建空间");
         space_name.set_widget_name("jwm-knowledge-space-name");
         create_space.set_widget_name("jwm-knowledge-create-space");
         let setup_hint = gtk::Label::builder()
             .wrap(true)
-            .max_width_chars(32)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
             .xalign(0.0)
             .build();
         setup_hint.set_widget_name("jwm-knowledge-setup-hint");
-        setup_hint.add_css_class("dim-label");
+        setup_hint.add_css_class("jwm-knowledge-setup-hint");
         navigation.append(&setup_hint);
         let collections = combo("jwm-knowledge-collections", "集合");
-        navigation.append(&heading("集合"));
+        navigation.append(&section_heading("集合"));
         navigation.append(&collections);
         let (collection_name, create_collection) =
             name_field(&navigation, "新集合名称", "新建集合");
+        collection_name.set_widget_name("jwm-knowledge-collection-name");
+        create_collection.set_widget_name("jwm-knowledge-create-collection");
         let roots = combo("jwm-knowledge-roots", "来源目录");
-        navigation.append(&heading("来源目录"));
-        navigation.append(&roots);
+        roots.set_hexpand(true);
+        let remove_root = gtk::Button::from_icon_name("list-remove-symbolic");
+        remove_root.set_widget_name("jwm-knowledge-remove-root");
+        remove_root.set_tooltip_text(Some("从当前空间移除所选来源目录（不删除原文件）"));
+        crate::browser_chrome::accessible_text(&remove_root, "移除所选来源目录", None);
+        remove_root.set_sensitive(false);
+        let roots_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        roots_row.add_css_class("linked");
+        roots_row.append(&roots);
+        roots_row.append(&remove_root);
+        navigation.append(&section_heading("来源目录"));
+        navigation.append(&roots_row);
+        let pick_folder = gtk::Button::with_label("选择本地目录…");
+        pick_folder.set_widget_name("jwm-knowledge-pick-folder");
+        pick_folder.set_tooltip_text(Some("浏览并选择本地文件夹作为当前空间的来源目录"));
+        navigation.append(&pick_folder);
         let use_current_folder = gtk::Button::with_label("选择当前目录作为来源…");
         use_current_folder.set_widget_name("jwm-knowledge-use-current-folder");
         navigation.append(&use_current_folder);
-        let intake = gtk::Label::builder().wrap(true).xalign(0.0).build();
-        navigation.append(&intake);
-        let add = gtk::Button::with_label("添加来源");
-        add.set_widget_name("jwm-knowledge-add");
-        navigation.append(&add);
+
+        let intake_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        intake_card.set_widget_name("jwm-knowledge-intake-card");
+        intake_card.add_css_class("jwm-knowledge-intake-card");
+        intake_card.set_visible(false);
+        let intake = gtk::Label::builder()
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .xalign(0.0)
+            .build();
+        intake_card.append(&intake);
         let add_index = gtk::Button::with_label("加入空间并建立索引");
         add_index.set_widget_name("jwm-knowledge-add-index");
+        add_index.add_css_class("suggested-action");
         add_index.set_tooltip_text(Some(
             "将此目录加入空间并扫描其中支持的文件，建立可搜索的正文索引",
         ));
-        navigation.append(&add_index);
+        intake_card.append(&add_index);
+        let intake_secondary = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let add = gtk::Button::with_label("添加来源");
+        add.set_widget_name("jwm-knowledge-add");
+        add.set_hexpand(true);
+        let cancel_intake = gtk::Button::with_label("取消");
+        cancel_intake.set_widget_name("jwm-knowledge-cancel-intake");
+        intake_secondary.append(&add);
+        intake_secondary.append(&cancel_intake);
+        intake_card.append(&intake_secondary);
+        navigation.append(&intake_card);
         let draft = draft::Action::new(&navigation);
 
         let documents = gtk::ListBox::new();
         documents.set_widget_name("jwm-knowledge-documents");
+        documents.add_css_class("jwm-knowledge-list");
         documents.set_activate_on_single_click(false);
+        let empty_docs = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        empty_docs.add_css_class("jwm-knowledge-empty");
+        empty_docs.set_valign(gtk::Align::Center);
+        let empty_docs_label = gtk::Label::builder()
+            .label("尚无已收藏资料。")
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .justify(gtk::Justification::Center)
+            .build();
+        empty_docs_label.add_css_class("dim-label");
+        let empty_docs_browse = gtk::Button::with_label("浏览来源目录文件");
+        empty_docs_browse.set_widget_name("jwm-knowledge-empty-browse");
+        empty_docs_browse.set_halign(gtk::Align::Center);
+        empty_docs_browse.set_visible(false);
+        empty_docs.append(&empty_docs_label);
+        empty_docs.append(&empty_docs_browse);
+        documents.set_placeholder(Some(&empty_docs));
+
+        let source_browser = source_browser::Pane::new();
         let document_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        document_column.set_margin_start(8);
-        document_column.set_margin_end(8);
-        document_column.append(&heading("资料"));
-        let search = search::Pane::new(&document_column, &navigation, &documents);
+        document_column.add_css_class("jwm-knowledge-doc-column");
+        document_column.append(&section_heading("资料"));
+        let search = search::Pane::new(
+            &document_column,
+            &navigation,
+            &documents,
+            source_browser.widget(),
+        );
         let smart_collections = smart_collections::Pane::new(&navigation);
 
         let reader = gtk::TextView::builder()
             .editable(false)
             .monospace(true)
             .wrap_mode(gtk::WrapMode::WordChar)
-            .left_margin(6)
-            .right_margin(6)
+            .left_margin(10)
+            .right_margin(10)
+            .top_margin(8)
+            .bottom_margin(8)
             .build();
         reader.set_widget_name("jwm-knowledge-reader");
         add_quote_tag(&reader.buffer());
@@ -246,8 +316,9 @@ impl View {
             .build();
         title.add_css_class("heading");
         let reader_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        reader_column.set_margin_start(8);
+        reader_column.add_css_class("jwm-knowledge-reader-column");
         let reader_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        reader_toolbar.add_css_class("jwm-knowledge-reader-header");
         reader_toolbar.append(&title);
         let backlinks = backlinks::Pane::new(&reader_toolbar);
         let metadata = metadata::button();
@@ -266,9 +337,10 @@ impl View {
         reader_column.append(&reader_stack);
         let (comment, capture) = name_field(&reader_column, "摘录评论（可选）", "保存选区摘录");
         capture.set_widget_name("jwm-knowledge-capture");
-        reader_column.append(&heading("摘录"));
+        reader_column.append(&section_heading("摘录"));
         let excerpts = gtk::ListBox::new();
         excerpts.set_widget_name("jwm-knowledge-excerpts");
+        excerpts.add_css_class("jwm-knowledge-list");
         excerpts.set_activate_on_single_click(false);
         let excerpt_scroll = gtk::ScrolledWindow::builder()
             .min_content_height(82)
@@ -287,6 +359,7 @@ impl View {
         panel.append(layout.widget());
         let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
         status.set_widget_name("jwm-knowledge-status");
+        status.add_css_class("jwm-knowledge-status-bar");
         panel.append(&status);
         modes.add_named(&panel, Some("knowledge"));
         let view = Rc::new(Self {
@@ -299,17 +372,24 @@ impl View {
             spaces,
             collections,
             roots,
+            remove_root,
             space_name,
             create_space,
             collection_name,
             create_collection,
             setup_hint,
             use_current_folder,
+            pick_folder,
+            intake_card,
             intake,
             add,
             add_index,
+            cancel_intake,
             draft,
             documents,
+            empty_docs_label,
+            empty_docs_browse,
+            source_browser,
             layout,
             search,
             smart_collections,
@@ -337,10 +417,12 @@ impl View {
             catalog: RefCell::default(),
             open: RefCell::default(),
             saved_excerpts: RefCell::default(),
+            folder_chooser: RefCell::default(),
         });
-        view.connect(window, files.selection);
+        view.connect(window, &panel, files.selection);
         view.draft.connect(&view);
         view.search.connect(&view);
+        view.source_browser.connect(&view);
         view.smart_collections.connect(&view);
         web_links::connect(&view);
         view.pdf.connect(&view);
@@ -353,14 +435,35 @@ impl View {
         view
     }
 
-    fn connect(self: &Rc<Self>, window: &gtk::ApplicationWindow, selection: &gtk::MultiSelection) {
+    fn connect(
+        self: &Rc<Self>,
+        window: &gtk::ApplicationWindow,
+        panel: &gtk::Box,
+        selection: &gtk::MultiSelection,
+    ) {
         let view = Rc::downgrade(self);
         window.connect_destroy(move |_| {
             if let Some(view) = view.upgrade() {
                 view.stop_live_index();
+                view.source_browser.cancel();
                 view.search.cancel_semantic_build();
             }
         });
+        let keys = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+            if key == gtk::gdk::Key::f
+                && modifiers == gtk::gdk::ModifierType::CONTROL_MASK
+                && let Some(view) = weak.upgrade()
+            {
+                view.search.focus_query();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        panel.add_controller(keys);
+
         for (name, mode) in [("knowledge", true), ("files-mode", false)] {
             let action = gio::SimpleAction::new(name, None);
             let view = Rc::downgrade(self);
@@ -370,6 +473,19 @@ impl View {
                 }
             });
             window.add_action(&action);
+        }
+        {
+            let toggle = gio::SimpleAction::new("toggle-knowledge", None);
+            let view = Rc::downgrade(self);
+            toggle.connect_activate(move |_, _| {
+                if let Some(view) = view.upgrade()
+                    && let Some(browser) = view.browser.upgrade()
+                {
+                    let active = browser.borrow().in_knowledge();
+                    view.show(!active, None);
+                }
+            });
+            window.add_action(&toggle);
         }
         for name in [
             "knowledge-add-root",
@@ -395,17 +511,50 @@ impl View {
             if view.pending.borrow().is_some() {
                 return;
             }
-            let Some(intake) = view.intake_from_files("knowledge-add-root", &selection, true)
-            else {
+            if let Some(intake) = view.intake_from_files("knowledge-add-root", &selection, true) {
+                view.stage_intake(intake);
+                return;
+            }
+            let fallback_path = view.browser.upgrade().and_then(|browser| {
+                let browser = browser.borrow();
+                (browser.tabs.active().remote.is_none()
+                    && browser.tabs.active().knowledge.active
+                    && !browser.dialog_open
+                    && !device_release::is_preparing(browser.path()))
+                .then(|| browser.path().clone())
+            });
+            let Some(path) = fallback_path else {
                 view.status
                     .set_text("当前目录不可用。请返回文件视图，打开一个本地目录后重试。");
                 return;
             };
-            if let Some(state) = view.update(|state| state.intake = Some(intake)) {
-                view.status.set_text("");
+            view.stage_local_folder(path);
+        });
+        let weak = Rc::downgrade(self);
+        self.pick_folder.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.pick_local_folder();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.cancel_intake.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade()
+                && let Some(state) = view.update(|state| state.intake = None)
+            {
                 view.render_intake(&state);
                 view.sync_controls();
-                view.add.grab_focus();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.remove_root.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.remove_selected_root();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.empty_docs_browse.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.set_browse_mode(true);
             }
         });
         let refresh = gio::SimpleAction::new("knowledge-refresh", None);
@@ -437,6 +586,18 @@ impl View {
         ] {
             let view = Rc::downgrade(self);
             button.connect_clicked(move |_| {
+                if let Some(view) = view.upgrade() {
+                    callback(&view);
+                }
+            });
+        }
+        for (entry, callback) in [
+            (&self.space_name, Self::create_space as fn(&Rc<Self>)),
+            (&self.collection_name, Self::create_collection),
+            (&self.comment, Self::capture_selection),
+        ] {
+            let view = Rc::downgrade(self);
+            entry.connect_activate(move |_| {
                 if let Some(view) = view.upgrade() {
                     callback(&view);
                 }
@@ -500,7 +661,11 @@ impl View {
         if self.requested.replace(shown) == shown {
             return;
         }
+        if shown.is_some() {
+            self.set_files_chrome_visible(false);
+        }
         self.backlinks.cancel();
+        self.source_browser.cancel();
         self.cancel_index_jobs();
         self.stop_live_index();
         self.search.cancel_semantic_build();
@@ -528,20 +693,7 @@ impl View {
         });
     }
 
-    fn show_page(self: &Rc<Self>, state: TabState, local: bool, shown: Option<TabId>) {
-        self.displayed.set(shown);
-        self.layout.show_reader(false);
-        self.rebuilding.set(true);
-        self.clear_reader();
-        self.status.set_text("");
-        self.search.restore(&state.query);
-        let semantic_scope = if local && shown.is_some() {
-            state.space
-        } else {
-            None
-        };
-        self.search
-            .sync_semantic_scope(&state.query, semantic_scope);
+    fn set_files_chrome_visible(&self, visible: bool) {
         for widget in [
             self.header
                 .upgrade()
@@ -556,15 +708,35 @@ impl View {
         .into_iter()
         .flatten()
         {
-            widget.set_visible(shown.is_none());
+            widget.set_visible(visible);
         }
+    }
+
+    fn apply_mode_visibility(&self, knowledge: bool) {
+        self.set_files_chrome_visible(!knowledge);
         if let Some(modes) = self.modes.upgrade() {
-            modes.set_visible_child_name(if shown.is_some() {
-                "knowledge"
-            } else {
-                "files"
-            });
+            modes.set_visible_child_name(if knowledge { "knowledge" } else { "files" });
         }
+    }
+
+    fn show_page(self: &Rc<Self>, state: TabState, local: bool, shown: Option<TabId>) {
+        self.displayed.set(shown);
+        self.layout.show_reader(false);
+        self.rebuilding.set(true);
+        self.clear_reader();
+        self.status.set_text("");
+        self.source_browser.clear();
+        self.search
+            .set_browse_active(state.browse_sources, state.query.submitted);
+        self.search.restore(&state.query);
+        let semantic_scope = if local && shown.is_some() {
+            state.space
+        } else {
+            None
+        };
+        self.search
+            .sync_semantic_scope(&state.query, semantic_scope);
+        self.apply_mode_visibility(shown.is_some());
         self.rebuilding.set(false);
         if shown.is_some() {
             self.catalog.replace(Catalog::default());
@@ -725,18 +897,21 @@ impl View {
     fn sync_controls(&self) {
         let idle = self.pending.borrow().is_none();
         let space = self.spaces.active().is_some();
+        let selected_root = self.roots.active().is_some_and(|position| position > 0);
         self.create_space.set_sensitive(idle);
+        self.pick_folder.set_sensitive(idle && space);
         self.use_current_folder.set_sensitive(idle && space);
+        self.remove_root
+            .set_sensitive(idle && space && selected_root);
         self.create_collection.set_sensitive(idle && space);
         self.smart_collections.sync_controls(idle && space);
         self.web_links.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
         self.add_index
             .set_sensitive(idle && space && self.search.index_idle());
+        self.cancel_intake.set_sensitive(idle);
         self.draft.sync_controls(
-            idle && space
-                && (self.roots.active().is_some_and(|index| index > 0)
-                    || self.catalog.borrow().roots.len() == 1),
+            idle && space && (selected_root || self.catalog.borrow().roots.len() == 1),
         );
         self.metadata
             .set_sensitive(idle && self.documents.selected_row().is_some());
@@ -896,13 +1071,31 @@ impl View {
         ));
         clear_rows(&self.documents);
         for doc in &catalog.documents {
-            let row = list_row(&display_path(&doc.path));
+            let row = document_row(doc);
             self.documents.append(&row);
             if state.document.as_deref() == Some(doc.id.as_str()) {
                 self.documents.select_row(Some(&row));
             }
         }
+        let doc_count = catalog.documents.len();
+        let has_spaces = !catalog.spaces.is_empty();
+        let has_roots = !catalog.roots.is_empty();
+        self.source_browser.sync_collected(&catalog.documents);
         drop(catalog);
+        self.search.update_counts(doc_count);
+        self.search
+            .set_browse_active(state.browse_sources, state.query.submitted);
+        self.empty_docs_label.set_text(if !has_spaces {
+            "请先在左侧新建一个知识空间。"
+        } else if !has_roots {
+            "当前空间尚无来源目录。请在左侧「选择本地目录…」或「选择当前目录」添加来源。"
+        } else if state.inbox {
+            "收件箱中暂无未读资料。"
+        } else {
+            "尚无已收藏资料。可点击下方按钮直接浏览来源目录中的文件，或在上方搜索正文。"
+        });
+        self.empty_docs_browse
+            .set_visible(has_spaces && has_roots && !state.inbox);
         self.render_setup_hint();
         self.render_intake(state);
         self.collections.set_sensitive(state.space.is_some());
@@ -914,20 +1107,33 @@ impl View {
         self.sync_live_index(state);
         self.search.sync_semantic_scope(&state.query, state.space);
         self.sync_controls();
+        if state.browse_sources {
+            self.refresh_source_browser();
+        }
+        if !has_spaces
+            && self
+                .spaces
+                .root()
+                .and_downcast::<gtk::Window>()
+                .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
+                .is_some_and(|focus| focus.is_ancestor(&self.spaces))
+        {
+            self.space_name.grab_focus();
+        }
     }
 
     fn render_setup_hint(&self) {
         let catalog = self.catalog.borrow();
         let hint = if catalog.spaces.is_empty() {
-            "先输入名称并新建知识空间。之后可选择来源目录，更新索引，再搜索正文。"
+            "先输入名称并新建知识空间。之后可选择来源目录，更新索引，再搜索正文或浏览来源文件。"
         } else if catalog.roots.is_empty() {
-            "此空间还没有来源。选择当前目录，确认加入空间并建立索引后即可搜索正文。"
+            "此空间还没有来源。选择本地目录或当前目录，确认加入空间并建立索引后即可搜索正文或浏览文件。"
         } else if !catalog.unavailable_roots.is_empty() {
             "部分来源或索引暂不可用。已收藏资料仍可阅读，可更新来源索引后重试搜索。"
         } else if !catalog.unindexed_roots.is_empty() {
             "此空间有尚未索引的来源。点击更新来源索引后，可搜索正文并收藏阅读。"
         } else if catalog.documents.is_empty() {
-            "来源已就绪。搜索正文，选择结果后点击收藏并阅读。"
+            "来源已就绪。可搜索正文，或切换到「来源文件」直接浏览并阅读。"
         } else {
             ""
         };
@@ -941,12 +1147,170 @@ impl View {
             Some(intake @ Intake::File(_, _)) => (display_path(intake.path()), "收藏文件"),
             None => (String::new(), "添加来源"),
         };
+        self.intake_card.set_visible(state.intake.is_some());
         self.intake.set_text(&label);
         self.intake.set_visible(state.intake.is_some());
         self.add.set_label(action);
         self.add.set_visible(state.intake.is_some());
         self.add_index
             .set_visible(matches!(state.intake, Some(Intake::Root(_, _))));
+        self.cancel_intake.set_visible(state.intake.is_some());
+    }
+
+    fn stage_intake(self: &Rc<Self>, intake: Intake) {
+        if let Some(state) = self.update(|state| state.intake = Some(intake)) {
+            self.status.set_text("");
+            self.render_intake(&state);
+            self.sync_controls();
+            if self.add_index.is_visible() && self.add_index.is_sensitive() {
+                self.add_index.grab_focus();
+            } else {
+                self.add.grab_focus();
+            }
+        }
+    }
+
+    fn stage_local_folder(self: &Rc<Self>, path: PathBuf) {
+        if device_release::is_preparing(&path) {
+            self.status.set_text(device_release::PREPARING);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                let local = jwm_knowledge::local_source::root_identity(&path)
+                    .map_err(|error| error.to_string())?;
+                let bytes = local.key_bytes();
+                let identity = FileIdentity {
+                    device: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+                    inode: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+                };
+                Ok::<_, String>((path, identity))
+            })
+            .await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(Ok((path, identity))) => view.stage_intake(Intake::Root(path, identity)),
+                Ok(Err(_)) | Err(_) => view
+                    .status
+                    .set_text("所选目录不可读或包含符号链接，请选择一个本地目录。"),
+            }
+        });
+    }
+
+    fn pick_local_folder(self: &Rc<Self>) {
+        if self.pending.borrow().is_some()
+            || self.folder_chooser.borrow().is_some()
+            || self.current().and_then(|s| s.space).is_none()
+        {
+            return;
+        }
+        let Some(parent) = self.reader.root().and_downcast::<gtk::Window>() else {
+            return;
+        };
+        let chooser = gtk::FileChooserNative::builder()
+            .transient_for(&parent)
+            .modal(true)
+            .title("选择知识库来源目录")
+            .action(gtk::FileChooserAction::SelectFolder)
+            .accept_label("选择此目录")
+            .build();
+        if let Some(browser) = self.browser.upgrade() {
+            let browser = browser.borrow();
+            if browser.tabs.active().remote.is_none() {
+                let _ = chooser.set_current_folder(Some(&gio::File::for_path(browser.path())));
+            }
+        }
+        let weak = Rc::downgrade(self);
+        chooser.connect_response(move |chooser, response| {
+            if let Some(view) = weak.upgrade() {
+                view.folder_chooser.take();
+                if response == gtk::ResponseType::Accept {
+                    if let Some(path) = chooser.file().and_then(|file| file.path()) {
+                        view.stage_local_folder(path);
+                    } else {
+                        view.status.set_text("请选择一个本地目录。");
+                    }
+                }
+            }
+            chooser.destroy();
+        });
+        self.folder_chooser.replace(Some(chooser.clone()));
+        chooser.show();
+    }
+
+    fn remove_selected_root(self: &Rc<Self>) {
+        if self.pending.borrow().is_some() {
+            return;
+        }
+        let Some(state) = self.current() else {
+            return;
+        };
+        let (Some(space), Some(root_path)) = (state.space, state.root) else {
+            return;
+        };
+        let Some(parent) = self.reader.root().and_downcast::<gtk::Window>() else {
+            return;
+        };
+        let space_name = self
+            .catalog
+            .borrow()
+            .spaces
+            .iter()
+            .find(|(id, _)| *id == space)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_default();
+        let root_display = display_path(&root_path);
+        let weak = Rc::downgrade(self);
+        organize::confirm_remove_root(&parent, &space_name, &root_display, move || {
+            let Some(view) = weak
+                .upgrade()
+                .filter(|view| view.pending.borrow().is_none())
+            else {
+                return;
+            };
+            if view.current().and_then(|s| s.space) != Some(space) {
+                return;
+            }
+            let path = root_path.clone();
+            view.run(
+                Job::Write,
+                None,
+                move |store, _| store.revoke_root(space, &path).map_err(error_text),
+                move |view, ()| {
+                    view.status
+                        .set_text("已从当前知识空间移除来源目录，原文件已保留。");
+                    if let Some(state) = view.update(|state| {
+                        state.root = None;
+                        state.query.clear_session();
+                    }) {
+                        view.search.clear_index_status();
+                        view.refresh(state);
+                    }
+                },
+            );
+        });
+    }
+
+    fn set_browse_mode(self: &Rc<Self>, browse: bool) {
+        let Some(state) = self.update(|state| {
+            state.browse_sources = browse;
+            if browse && state.query.submitted {
+                state.query.submitted = false;
+                state.query.clear_session();
+            }
+        }) else {
+            return;
+        };
+        self.rebuilding.set(true);
+        self.search.set_browse_active(browse, state.query.submitted);
+        self.rebuilding.set(false);
+        if browse {
+            self.refresh_source_browser();
+        }
+        self.sync_controls();
     }
 
     fn filter(self: &Rc<Self>, field: u8, position: Option<usize>) {
@@ -989,7 +1353,12 @@ impl View {
 
     fn create_space(self: &Rc<Self>) {
         let name = self.space_name.text().trim().to_owned();
-        if name.is_empty() || self.current().is_none() || self.pending.borrow().is_some() {
+        if self.current().is_none() || self.pending.borrow().is_some() {
+            return;
+        }
+        if name.is_empty() {
+            self.status.set_text("请输入知识空间名称。");
+            self.space_name.grab_focus();
             return;
         }
         self.run(
@@ -998,6 +1367,7 @@ impl View {
             move |store, _| store.create_space(&name).map_err(error_text),
             |view, space| {
                 view.space_name.set_text("");
+                view.status.set_text("已新建知识空间。");
                 if let Some(state) = view.update(|state| {
                     state.space = Some(space);
                     state.collection = None;
@@ -1018,7 +1388,12 @@ impl View {
         let Some(space) = self.current().and_then(|state| state.space) else {
             return;
         };
-        if name.is_empty() || self.pending.borrow().is_some() {
+        if self.pending.borrow().is_some() {
+            return;
+        }
+        if name.is_empty() {
+            self.status.set_text("请输入集合名称。");
+            self.collection_name.grab_focus();
             return;
         }
         self.run(
@@ -1027,6 +1402,7 @@ impl View {
             move |store, _| store.create_collection(space, &name).map_err(error_text),
             |view, collection| {
                 view.collection_name.set_text("");
+                view.status.set_text("已新建集合。");
                 if let Some(state) = view.update(|state| {
                     state.collection = Some(collection);
                     state.document = None;
@@ -1653,6 +2029,13 @@ fn heading(caption: &str) -> gtk::Label {
     text
 }
 
+fn section_heading(caption: &str) -> gtk::Label {
+    let text = gtk::Label::new(Some(caption));
+    text.add_css_class("jwm-section-title");
+    text.set_xalign(0.0);
+    text
+}
+
 fn combo(name: &str, caption: &str) -> gtk::ComboBoxText {
     let combo = gtk::ComboBoxText::new();
     combo.set_widget_name(name);
@@ -1665,7 +2048,7 @@ fn name_field(parent: &gtk::Box, placeholder: &str, label: &str) -> (gtk::Entry,
     group.add_css_class("linked");
     let field = gtk::Entry::builder()
         .placeholder_text(placeholder)
-        .width_chars(10)
+        .width_chars(6)
         .hexpand(true)
         .build();
     let action = gtk::Button::with_label(label);
@@ -1687,6 +2070,66 @@ fn clear_rows(rows: &gtk::ListBox) {
     while let Some(row) = rows.row_at_index(0) {
         rows.remove(&row);
     }
+}
+
+fn document_row(doc: &Document) -> gtk::ListBoxRow {
+    let full = display_path(&doc.path);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    body.set_margin_top(5);
+    body.set_margin_bottom(5);
+    body.set_margin_start(8);
+    body.set_margin_end(8);
+
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let kind = doc
+        .path
+        .file_name()
+        .map(source_browser::file_kind_badge)
+        .unwrap_or("文档");
+    let kind_badge = gtk::Label::new(Some(kind));
+    kind_badge.add_css_class("jwm-knowledge-badge");
+    top.append(&kind_badge);
+
+    let name = doc
+        .path
+        .file_name()
+        .map(jwm_file_core::display_native_name)
+        .unwrap_or_else(|| full.clone());
+    let title = gtk::Label::builder()
+        .label(&name)
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .build();
+    title.add_css_class("jwm-knowledge-row-title");
+    top.append(&title);
+
+    let (state_label, state_class) = match doc.state {
+        ReadingState::Inbox => ("未读", "jwm-knowledge-state-inbox"),
+        ReadingState::Reading => ("阅读中", "jwm-knowledge-state-reading"),
+        ReadingState::Organized => ("已整理", "jwm-knowledge-state-organized"),
+    };
+    let state_badge = gtk::Label::new(Some(state_label));
+    state_badge.add_css_class("jwm-knowledge-badge");
+    state_badge.add_css_class(state_class);
+    top.append(&state_badge);
+    body.append(&top);
+
+    if let Some(parent) = doc.path.parent() {
+        let route = gtk::Label::builder()
+            .label(display_path(parent))
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .build();
+        route.add_css_class("dim-label");
+        route.add_css_class("jwm-knowledge-row-path");
+        body.append(&route);
+    }
+
+    gtk::ListBoxRow::builder()
+        .child(&body)
+        .tooltip_text(&full)
+        .build()
 }
 
 fn list_row(text: &str) -> gtk::ListBoxRow {

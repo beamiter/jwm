@@ -76,6 +76,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Alt+O", "选择打开方式"),
             ("Ctrl+D", "将当前目录加入 GTK 书签"),
             ("Ctrl+Shift+Enter", "在当前目录打开终端"),
+            ("Alt+K", "切换知识库模式 / 文件浏览模式"),
             ("Ctrl+A / Ctrl+I / Ctrl+Shift+A", "全选 / 反选 / 清除选区"),
             ("Ctrl+M", "按通配符批量选择（支持 *.png, *.rs 等多模式）"),
             ("Shift+F10 / Menu", "打开上下文菜单"),

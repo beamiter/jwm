@@ -1,11 +1,14 @@
 .jwm-browser #jwm-files-toolbar {
     background-color: @theme_bg_color;
-    padding: 6px 10px;
+    padding: 5px 8px;
     border-bottom: 1px solid alpha(@theme_fg_color, .12);
 }
 .jwm-browser #jwm-files-toolbar button,
 .jwm-browser #jwm-files-toolbar menubutton > button {
     border-radius: 6px;
+    padding-left: 6px;
+    padding-right: 6px;
+    min-width: 24px;
 }
 .jwm-browser #jwm-files-sidebar-toggle:checked,
 .jwm-browser #jwm-files-inspector-toggle:checked,
@@ -569,4 +572,120 @@
 .jwm-space-analyzer .jwm-space-bar progress {
     min-height: 6px;
     border-radius: 99px;
+}
+/* Knowledge Workspace */
+.jwm-browser .jwm-knowledge {
+    background-color: @theme_bg_color;
+}
+.jwm-browser .jwm-knowledge-toolbar {
+    background-color: @theme_bg_color;
+    padding: 6px 10px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .12);
+}
+.jwm-browser .jwm-knowledge-toolbar button {
+    border-radius: 6px;
+}
+.jwm-browser .jwm-knowledge-title {
+    font-weight: 700;
+    font-size: 1.04em;
+    margin-left: 2px;
+    margin-right: 4px;
+}
+.jwm-browser .jwm-knowledge-nav {
+    background-color: mix(@theme_bg_color, @theme_base_color, .24);
+    padding: 10px 10px 14px;
+}
+.jwm-browser #jwm-knowledge-navigation {
+    border-right: 1px solid alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-knowledge-setup-hint {
+    background-color: alpha(@theme_selected_bg_color, .1);
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .24);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: .9em;
+}
+.jwm-browser .jwm-knowledge-intake-card {
+    background-color: mix(@theme_bg_color, @theme_base_color, .55);
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .35);
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+.jwm-browser .jwm-knowledge-doc-column {
+    padding: 10px 10px 8px;
+    border-right: 1px solid alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-knowledge-reader-column {
+    padding: 10px 12px 8px;
+}
+.jwm-browser .jwm-knowledge-reader-header {
+    padding-bottom: 6px;
+    border-bottom: 1px solid alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-knowledge-mode-bar togglebutton {
+    min-height: 26px;
+    padding: 2px 8px;
+    font-size: .92em;
+}
+.jwm-browser .jwm-knowledge-mode-bar togglebutton:checked {
+    background-color: alpha(@theme_selected_bg_color, .18);
+    color: @theme_text_color;
+    font-weight: 600;
+}
+.jwm-browser .jwm-knowledge-list {
+    background-color: @theme_base_color;
+    border-radius: 8px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .1);
+}
+.jwm-browser .jwm-knowledge-list > row {
+    border-radius: 6px;
+    margin: 2px 4px;
+    transition: background-color 110ms ease-out;
+}
+.jwm-browser .jwm-knowledge-list > row:hover {
+    background-color: alpha(@theme_fg_color, .06);
+}
+.jwm-browser .jwm-knowledge-list > row:selected {
+    background-color: alpha(@theme_selected_bg_color, .18);
+    color: @theme_text_color;
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .32);
+}
+.jwm-browser .jwm-knowledge-row-title {
+    font-weight: 600;
+}
+.jwm-browser .jwm-knowledge-row-path {
+    font-size: .84em;
+}
+.jwm-browser .jwm-knowledge-badge {
+    font-size: .76em;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background-color: alpha(@theme_fg_color, .09);
+}
+.jwm-browser .jwm-knowledge-badge-collected {
+    font-size: .76em;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background-color: alpha(@theme_selected_bg_color, .18);
+    color: @theme_text_color;
+}
+.jwm-browser .jwm-knowledge-state-inbox {
+    background-color: alpha(#d48b28, .18);
+}
+.jwm-browser .jwm-knowledge-state-reading {
+    background-color: alpha(@theme_selected_bg_color, .18);
+}
+.jwm-browser .jwm-knowledge-state-organized {
+    background-color: alpha(#3fa06c, .18);
+}
+.jwm-browser .jwm-knowledge-empty {
+    padding: 20px 14px;
+}
+.jwm-browser .jwm-knowledge-status-bar {
+    padding: 4px 12px 6px;
+    font-size: .9em;
+    border-top: 1px solid alpha(@theme_fg_color, .09);
+    background-color: mix(@theme_bg_color, @theme_base_color, .22);
 }

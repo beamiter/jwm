@@ -407,7 +407,14 @@ impl Inspector {
         let toggle = gio::SimpleAction::new_stateful("toggle-inspector", None, &false.to_variant());
         toggle.connect_activate({
             let inspector = Rc::downgrade(&inspector);
+            let state = Rc::downgrade(state);
             move |action, _| {
+                if state
+                    .upgrade()
+                    .is_some_and(|state| state.borrow().in_knowledge())
+                {
+                    return;
+                }
                 let Some(inspector) = inspector.upgrade() else {
                     return;
                 };
