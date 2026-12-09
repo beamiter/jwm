@@ -11,6 +11,7 @@ use rustix::{
     fd::{AsFd, OwnedFd},
     fs::{self, AtFlags, Mode, OFlags, ResolveFlags, StatxFlags},
     io::Errno,
+    process::geteuid,
 };
 use std::{ffi::OsStr, io, path::Path};
 
@@ -99,6 +100,9 @@ fn observed_folder(
     let stat = fs::fstat(&pin).map_err(guard_io)?;
     if identity(&stat) != expected {
         return Err(RegularMoveError::SourceChanged.into());
+    }
+    if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
+        return Err(FolderMoveError::SourceNotPrivate);
     }
     if mount(&pin)? != expected_mount {
         return Err(RegularMoveError::CrossMount.into());
@@ -416,10 +420,15 @@ mod tests {
     }
 
     #[test]
-    fn folder_move_allows_group_writable_root_and_rejects_replaced_displayed_parent() {
+    fn folder_move_rejects_nonprivate_root_and_replaced_displayed_parent() {
         let case = MoveCase::new();
         let source = case.from_path.join(case.name);
         local::set_permissions(&source, local::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            case.run(&Cancellation::default()),
+            Err(FolderMoveError::SourceNotPrivate)
+        ));
+        local::set_permissions(&source, local::Permissions::from_mode(0o755)).unwrap();
         let held = case.to_path.with_file_name("held-target-parent");
         local::rename(&case.to_path, &held).unwrap();
         local::create_dir(&case.to_path).unwrap();
@@ -430,15 +439,6 @@ mod tests {
         assert!(!case.to_path.join(case.name).exists());
         assert!(!held.join(case.name).exists());
         case.fixture_intact();
-        local::remove_dir(&case.to_path).unwrap();
-        local::rename(&held, &case.to_path).unwrap();
-        local::set_permissions(&case.from_path, local::Permissions::from_mode(0o775)).unwrap();
-        local::set_permissions(&case.to_path, local::Permissions::from_mode(0o777)).unwrap();
-        assert_eq!(
-            case.run(&Cancellation::default()).unwrap(),
-            FolderMoveOutcome::Moved
-        );
-        assert!(case.to_path.join(case.name).is_dir());
     }
 
     #[test]

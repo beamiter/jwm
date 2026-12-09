@@ -240,9 +240,16 @@ fn verify_member(
         return Err(changed());
     }
     match entry.kind {
-        FileKind::Directory => {}
+        FileKind::Directory => {
+            if (!matches!(copied.mode & 0o7777, 0o700 | 0o2700)
+                && copied.mode & 0o7777 != before.mode & 0o777)
+                || copied.uid != rustix::process::geteuid().as_raw()
+            {
+                return Err(changed());
+            }
+        }
         FileKind::Symlink => {
-            if copied.links != expected_links {
+            if copied.uid != rustix::process::geteuid().as_raw() || copied.links != expected_links {
                 return Err(changed());
             }
             if fs::readlinkat(&origin, "", Vec::new())? != fs::readlinkat(&target, "", Vec::new())?
@@ -251,7 +258,11 @@ fn verify_member(
             }
         }
         FileKind::Regular => {
-            if copied.links != expected_links || before.metadata.size != copied.metadata.size {
+            if copied.mode & 0o7777 != before.mode & 0o777
+                || copied.uid != rustix::process::geteuid().as_raw()
+                || copied.links != expected_links
+                || before.metadata.size != copied.metadata.size
+            {
                 return Err(changed());
             }
             if verify_payload {
@@ -572,6 +583,6 @@ mod tests {
             before
         );
         fs::set_permissions(f.0.join("stage/a"), fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(staged_prefix(&plan, &stage, 2, false, &cancel).is_ok());
+        assert!(staged_prefix(&plan, &stage, 2, false, &cancel).is_err());
     }
 }

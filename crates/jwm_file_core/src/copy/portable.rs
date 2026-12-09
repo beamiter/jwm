@@ -75,6 +75,14 @@ impl<P: Borrow<DirectoryHandle>> StageNamespace<P> {
             .map_err(|error| CopyError::StagingUnavailable(error.into()))?;
             let directory =
                 DirectoryHandle::from_directory_fd(fd).map_err(CopyError::StagingUnavailable)?;
+            let current = fs::fstat(&directory.fd).map_err(super::io_error)?;
+            if current.st_uid != rustix::process::geteuid().as_raw() || current.st_mode & 0o022 != 0
+            {
+                return Err(CopyError::StagingUnavailable(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "copy staging namespace is writable by another user",
+                )));
+            }
             return Ok(Self {
                 parent,
                 directory,
@@ -121,7 +129,8 @@ impl<P: Borrow<DirectoryHandle>> StageNamespace<P> {
         let directory = DirectoryHandle::from_directory_fd(fd).map_err(CopyError::Io)?;
         let current = fs::fstat(&directory.fd).map_err(super::io_error)?;
         if directory.identity() != expected
-            || FileType::from_raw_mode(current.st_mode) != FileType::Directory
+            || current.st_uid != rustix::process::geteuid().as_raw()
+            || !matches!(current.st_mode & 0o7777, 0o700 | 0o2700)
         {
             return Err(CopyError::Io(io::Error::other(
                 "resumable copy namespace changed",
@@ -145,7 +154,8 @@ impl<P: Borrow<DirectoryHandle>> StageNamespace<P> {
         if identity(&named) != self.directory.identity()
             || identity(&held) != self.directory.identity()
             || FileType::from_raw_mode(named.st_mode) != FileType::Directory
-            || FileType::from_raw_mode(held.st_mode) != FileType::Directory
+            || held.st_uid != rustix::process::geteuid().as_raw()
+            || !matches!(held.st_mode & 0o7777, 0o700 | 0o2700)
         {
             return Err(io::Error::other("resumable copy namespace changed"));
         }
@@ -244,6 +254,12 @@ impl<P: Borrow<DirectoryHandle>> FileStaging<P> {
                 return Err(CopyError::SourceChanged);
             }
         }
+        if current.st_uid != rustix::process::geteuid().as_raw() || current.st_mode & 0o077 != 0 {
+            return Err(CopyError::StagingUnavailable(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file staging is visible to another user",
+            )));
+        }
         Ok(current)
     }
 
@@ -276,14 +292,10 @@ impl<P: Borrow<DirectoryHandle>> Drop for FileStaging<P> {
 }
 
 /// Preserve ordinary permissions, including execute bits, without propagating
-/// setuid or setgid. Filesystems that do not support chmod or custom timestamps
-/// (such as FAT/exFAT/NTFS/CIFS mounts) are allowed to keep their defaults.
+/// setuid or setgid. Filesystems may round timestamps to their own precision.
 pub(crate) fn preserve_metadata(output: &File, source: &Stat) -> io::Result<()> {
-    match fs::fchmod(output, Mode::from_raw_mode(source.st_mode & 0o777)) {
-        Ok(()) | Err(Errno::PERM | Errno::OPNOTSUPP | Errno::INVAL) => {}
-        Err(error) => return Err(error.into()),
-    }
-    match fs::futimens(
+    fs::fchmod(output, Mode::from_raw_mode(source.st_mode & 0o777))?;
+    fs::futimens(
         output,
         &Timestamps {
             last_access: fs::Timespec {
@@ -295,10 +307,7 @@ pub(crate) fn preserve_metadata(output: &File, source: &Stat) -> io::Result<()> 
                 tv_nsec: source.st_mtime_nsec as _,
             },
         },
-    ) {
-        Ok(()) | Err(Errno::PERM | Errno::OPNOTSUPP | Errno::INVAL) => {}
-        Err(error) => return Err(error.into()),
-    }
+    )?;
     Ok(())
 }
 

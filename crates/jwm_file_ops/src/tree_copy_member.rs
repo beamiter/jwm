@@ -146,6 +146,12 @@ pub(super) fn save(db: &Connection, id: OperationId, next: &TreeCopyStageCheckpo
     };
     let stage = &member.stage;
     let synced_bytes = i64::try_from(stage.synced_bytes).map_err(|_| Error::InvalidIntent)?;
+    if member
+        .synced
+        .is_some_and(|output| output.uid != rustix::process::geteuid().as_raw())
+    {
+        return Err(Error::InvalidIntent);
+    }
     let synced = member.synced.map(encode_namespace_observation);
     db.execute(
         "INSERT INTO tree_copy_member_stage(operation_id,member_index,source_parent,staging_name,staging_identity,
