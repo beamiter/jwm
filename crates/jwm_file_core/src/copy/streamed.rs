@@ -296,9 +296,11 @@ mod tests {
         writer.write_all(b"private data").unwrap();
         let hidden = fixture.named_stage_path();
         fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
-        stage.publish(&writer, &Cancellation::default()).unwrap();
-        assert_eq!(fs::read(fixture.0.join("file")).unwrap(), b"private data");
-        fs::remove_file(fixture.0.join("file")).unwrap();
+        assert!(matches!(
+            stage.publish(&writer, &Cancellation::default()),
+            Err(CopyError::StagingUnavailable(_))
+        ));
+        assert!(fs::read_dir(&fixture.0).unwrap().next().is_none());
 
         let (stage, mut writer) =
             StagedRegularFile::prepare(destination, None, FileStaging::create_named).unwrap();

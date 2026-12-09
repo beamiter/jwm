@@ -399,6 +399,10 @@ impl<'a> Retirement<'a> {
             Mode::empty(),
         )?;
         let wrapper = DirectoryHandle::from_directory_fd(fd)?;
+        let current = fs::fstat(&wrapper.fd)?;
+        if current.st_uid != rustix::process::geteuid().as_raw() || current.st_mode & 0o022 != 0 {
+            return Err(io::Error::other("source retirement folder is unavailable"));
+        }
         let path = std::fs::read_link(crate::copy::fd_path(&wrapper.fd))?.join("item");
         let mut retirement = Self {
             parent: source.parent,
@@ -1059,25 +1063,43 @@ fn move_folder_with_identity(
         finalizing.set(true);
         hooks.same_mount_synced(&witness, destination, displayed_destination, pin)
     };
-    let attempt = super::folder::move_folder_observed(
-        FolderMoveSource {
-            parent: source.parent,
-            displayed_parent: source.displayed_parent,
-            name: source.name,
-            identity: source.identity,
-        },
-        destination,
-        displayed_destination,
-        cancel,
-        |_, _, target| match hooks.rename(&witness, target, displayed_destination) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                failure.replace(Some(error));
-                Err(rustix::io::Errno::CANCELED)
-            }
-        },
-        Some(&observe),
-    );
+    let sticky_cross = regular_resumable::distinct_mounts(source.parent, destination)
+        && matches!(
+            crate::tree_copy_stage::check_destination_protection(destination),
+            Ok(crate::tree_copy_stage::DestinationProtection::Sticky)
+        );
+    let attempt = if sticky_cross {
+        if !crate::mkdir::single_name(source.name) || source.name.len() > 255 {
+            return Err(MoveAcrossError::Folder(
+                RegularMoveError::InvalidName.into(),
+            ));
+        }
+        super::check(cancel).map_err(|error| MoveAcrossError::Folder(error.into()))?;
+        verify_parent(source.parent, source.displayed_parent).map_err(MoveAcrossError::Regular)?;
+        regular_resumable::verify_route(destination, displayed_destination, true)
+            .map_err(|error| MoveAcrossError::Regular(RegularMoveError::Io(error)))?;
+        Err(FolderMoveError::Guard(RegularMoveError::CrossMount))
+    } else {
+        super::folder::move_folder_observed(
+            FolderMoveSource {
+                parent: source.parent,
+                displayed_parent: source.displayed_parent,
+                name: source.name,
+                identity: source.identity,
+            },
+            destination,
+            displayed_destination,
+            cancel,
+            |_, _, target| match hooks.rename(&witness, target, displayed_destination) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    failure.replace(Some(error));
+                    Err(rustix::io::Errno::CANCELED)
+                }
+            },
+            Some(&observe),
+        )
+    };
     let attempt = match failure.into_inner() {
         Some(MoveAcrossError::Regular(error)) => Err(FolderMoveError::Guard(error)),
         Some(error) => return Err(error),
@@ -1115,6 +1137,7 @@ fn move_folder_with_identity(
         cancel,
         TreeCopyOptions {
             keep_both: false,
+            allow_group_writable_target: false,
             progress,
             before_publish: Some(&|name, identity| {
                 (hooks.checkpoint)(MoveCheckpoint::PublicationCandidate {
@@ -1852,32 +1875,21 @@ mod tests {
     }
 
     #[test]
-    fn group_writable_destination_allows_same_mount_and_cross_mount_moves() {
+    fn group_writable_destination_allows_same_mount_rename_only() {
         for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
             let Some(fixture) = Fixture::new() else {
                 return;
             };
             make_receipt_source(&fixture, kind);
             let name = OsStr::new("item");
-            let original = fixture.from.join(name);
-
-            std::fs::set_permissions(&fixture.from, std::fs::Permissions::from_mode(0o775))
-                .unwrap();
-            std::fs::set_permissions(&fixture.to, std::fs::Permissions::from_mode(0o775)).unwrap();
-            let receipt = fixture.receipt(kind, false, &|_| {}).unwrap();
-            assert!(matches!(
-                receipt.outcome,
-                MoveAcrossOutcome::Moved | MoveAcrossOutcome::MovedWithStaging { .. }
-            ));
-            assert!(std::fs::symlink_metadata(&original).is_err());
-            assert!(std::fs::symlink_metadata(fixture.to.join(name)).is_ok());
-
-            let Some(fixture) = Fixture::new() else {
-                return;
-            };
-            make_receipt_source(&fixture, kind);
             let expected = fixture.leaf(name).identity;
             let original = fixture.from.join(name);
+
+            std::fs::set_permissions(&fixture.to, std::fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(fixture.receipt(kind, false, &|_| {}).is_err());
+            assert_eq!(fixture.leaf(name).identity, expected);
+            assert!(std::fs::read_dir(&fixture.to).unwrap().next().is_none());
+
             let local = fixture.from.join("same-target");
             std::fs::create_dir(&local).unwrap();
             std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o775)).unwrap();
@@ -1890,11 +1902,7 @@ mod tests {
                 &local,
                 &Cancellation::default(),
                 &|phase| {
-                    assert!(matches!(
-                        phase,
-                        MoveCheckpoint::PublicationCandidate { .. }
-                            | MoveCheckpoint::SameMountSynced { .. }
-                    ));
+                    assert!(matches!(phase, MoveCheckpoint::PublicationCandidate { .. }));
                     Ok(())
                 },
             )
@@ -3239,6 +3247,7 @@ mod tests {
                     .unwrap()
                     .identity(),
             };
+            let deleting = std::cell::Cell::new(false);
             let receipt = move_folder_across_mounts_no_replace_checkpointed_with_receipt(
                 source,
                 &fixture.target,
@@ -3246,22 +3255,38 @@ mod tests {
                 &Cancellation::default(),
                 &|_| {},
                 &|event| {
-                    if matches!(event, MoveCheckpoint::SourceDeleteStarted) && variant == 2 {
-                        std::fs::set_permissions(
-                            &fixture.to,
-                            std::fs::Permissions::from_mode(0o777),
-                        )
-                        .unwrap();
+                    if matches!(event, MoveCheckpoint::SourceDeleteStarted) {
+                        deleting.set(true);
+                        if variant == 2 {
+                            std::fs::set_permissions(
+                                &fixture.to,
+                                std::fs::Permissions::from_mode(0o777),
+                            )
+                            .unwrap();
+                        }
                     }
                     Ok(())
                 },
             )
             .unwrap();
-            assert!(matches!(
-                receipt.outcome,
-                MoveAcrossOutcome::Moved | MoveAcrossOutcome::MovedWithStaging { .. }
-            ));
-            assert!(!root.exists());
+            if variant < 3 {
+                assert!(matches!(
+                    receipt.outcome,
+                    MoveAcrossOutcome::CopiedSourceRetained { .. }
+                ));
+                assert_eq!(receipt.identity, None);
+                assert_eq!(
+                    std::fs::read(root.join("file")).unwrap(),
+                    b"preserved source bytes"
+                );
+                assert_eq!(deleting.get(), variant == 2);
+            } else {
+                assert!(matches!(
+                    receipt.outcome,
+                    MoveAcrossOutcome::Moved | MoveAcrossOutcome::MovedWithStaging { .. }
+                ));
+                assert!(!root.exists());
+            }
             assert_eq!(
                 std::fs::read(fixture.to.join("folder/file")).unwrap(),
                 b"preserved source bytes"

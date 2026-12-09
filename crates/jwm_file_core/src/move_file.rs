@@ -3,6 +3,7 @@ use crate::{Cancellation, DirectoryHandle, FileIdentity};
 use rustix::{
     fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags},
     io::Errno,
+    process::geteuid,
 };
 use std::{ffi::OsStr, io, path::Path};
 
@@ -90,7 +91,7 @@ enum ParentAccess {
 fn verify_parent_access(
     held: &DirectoryHandle,
     path: &Path,
-    _access: ParentAccess,
+    access: ParentAccess,
 ) -> Result<DirectoryHandle, RegularMoveError> {
     let reopened = DirectoryHandle::open_without_symlinks(path).map_err(|error| {
         if matches!(
@@ -104,6 +105,16 @@ fn verify_parent_access(
     })?;
     if reopened.identity() != held.identity() {
         return Err(RegularMoveError::ParentChanged);
+    }
+    let stat = fs::fstat(&held.fd).map_err(|error| RegularMoveError::Io(error.into()))?;
+    // NOREPLACE protects an occupied destination. The source name needs
+    // stronger protection because rename cannot compare its inode atomically.
+    let (disallowed, error) = match access {
+        ParentAccess::Private => (0o022, RegularMoveError::ParentNotPrivate),
+        ParentAccess::RenameDestination => (0o002, RegularMoveError::RenameDestinationNotProtected),
+    };
+    if stat.st_uid != geteuid().as_raw() || stat.st_mode & disallowed != 0 {
+        return Err(error);
     }
     Ok(reopened)
 }
@@ -372,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn move_refuses_stale_source_and_allows_world_writable_target() {
+    fn move_refuses_stale_source_and_world_writable_target() {
         let fixture = Fixture::new();
         let (from, from_path, to, to_path) = fixture.opened();
         let name = OsStr::new("item");
@@ -385,15 +396,13 @@ mod tests {
             move_regular_no_replace(selected, &to, &to_path, &cancel),
             Err(RegularMoveError::SourceChanged)
         ));
-        files::set_permissions(&from_path, files::Permissions::from_mode(0o775)).unwrap();
         files::set_permissions(&to_path, files::Permissions::from_mode(0o777)).unwrap();
-        assert_eq!(
-            move_regular_no_replace(observe(&from, &from_path, name), &to, &to_path, &cancel)
-                .unwrap(),
-            RegularMoveOutcome::Moved
-        );
-        assert!(!from_path.join(name).exists());
-        assert_eq!(files::read(to_path.join(name)).unwrap(), b"replacement");
+        assert!(matches!(
+            move_regular_no_replace(observe(&from, &from_path, name), &to, &to_path, &cancel),
+            Err(RegularMoveError::RenameDestinationNotProtected)
+        ));
+        assert_eq!(files::read(from_path.join(name)).unwrap(), b"replacement");
+        assert!(files::read_dir(to_path).unwrap().next().is_none());
     }
 
     #[test]

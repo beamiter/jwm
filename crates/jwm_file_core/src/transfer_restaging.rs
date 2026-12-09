@@ -136,7 +136,8 @@ pub fn check_fresh_stage_route(
             || held.st_dev != named.st_dev
             || held.st_ino != named.st_ino
             || FileType::from_raw_mode(named.st_mode) != FileType::Directory
-            || FileType::from_raw_mode(held.st_mode) != FileType::Directory
+            || held.st_uid != rustix::process::geteuid().as_raw()
+            || !matches!(held.st_mode & 0o7777, 0o700 | 0o2700)
             || mount(&pin)? != mount(&routes.destination_parent.fd)?
         {
             return Err(changed());
@@ -487,7 +488,7 @@ mod tests {
         let old = f.routes(OsStr::new(".jwm-files-part-old"), new.identity());
         check_fresh_stage_route(&old, name, new.identity()).unwrap();
         files::set_permissions(&path, files::Permissions::from_mode(0o777)).unwrap();
-        check_fresh_stage_route(&old, name, new.identity()).unwrap();
+        assert!(check_fresh_stage_route(&old, name, new.identity()).is_err());
         files::set_permissions(&path, files::Permissions::from_mode(0o700)).unwrap();
         let moved = f.root.join("held-source");
         files::rename(&f.source_path, &moved).unwrap();

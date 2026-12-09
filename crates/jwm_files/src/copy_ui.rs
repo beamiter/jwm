@@ -1463,8 +1463,11 @@ fn move_error(error: RegularMoveError) -> String {
         RegularMoveError::InvalidName => "文件名无效，未移动。".into(),
         RegularMoveError::SameDirectory => "源和目标是同一个目录，未移动。".into(),
         RegularMoveError::ParentChanged => "源或目标目录已变化，未移动。".into(),
-        RegularMoveError::ParentNotPrivate | RegularMoveError::RenameDestinationNotProtected => {
-            "无法访问源或目标目录，请检查目录权限，未移动。".into()
+        RegularMoveError::ParentNotPrivate => {
+            "源目录及跨挂载点移动使用的普通目标目录必须归你所有，且仅允许所有者写入。".into()
+        }
+        RegularMoveError::RenameDestinationNotProtected => {
+            "目标目录必须归你所有，且不能向所有用户开放写入。".into()
         }
         RegularMoveError::SourceChanged | RegularMoveError::NotRegular => {
             "源文件已变化或不再是普通文件，未移动。".into()
@@ -1497,7 +1500,9 @@ fn folder_move_error(error: FolderMoveError) -> String {
             format!("无法移动文件夹：{error}")
         }
         FolderMoveError::Guard(other) => move_error(other),
-        FolderMoveError::SourceNotPrivate => "无法访问源文件夹，请检查权限，未移动。".into(),
+        FolderMoveError::SourceNotPrivate => {
+            "只支持你拥有、且未向组或其他用户开放写入的源文件夹。".into()
+        }
         FolderMoveError::Target(TreeCopyTargetError::TargetInsideSource) => {
             "不能将文件夹移动到自身或子目录。".into()
         }
@@ -2022,7 +2027,9 @@ fn plan_error(error: TreeCopyPlanError) -> String {
 fn tree_error(error: TreeCopyError, target: &std::path::Path) -> String {
     match error {
         TreeCopyError::InvalidName => "目标名称无效。".into(),
-        TreeCopyError::TargetNotPrivate => "无法写入目标目录，请检查目录权限。".into(),
+        TreeCopyError::TargetNotPrivate => {
+            "请选择可安全暂存的目标：你拥有且仅由你写入的目录、由你或系统管理员拥有的 sticky 目录，或你拥有且在同一挂载点有受保护上级目录的组可写目录。".into()
+        }
         TreeCopyError::Target(TreeCopyTargetError::TargetInsideSource) => {
             "不能将文件夹复制到自身或子目录。".into()
         }
