@@ -883,7 +883,8 @@ mod tests {
         let name = Path::new("study.jpg");
         let path = root.join(name);
         fs::write(&path, JPEG).unwrap();
-        let mut store = Store::at(&fixture.0.join("profile")).unwrap();
+        let profile = fixture.0.join("profile");
+        let mut store = Store::at(&profile).unwrap();
         let space = store.create_space("Study").unwrap();
         text_workspace::attach_root(&mut store, space, &root).unwrap();
         let cancel = Cancellation::default();
@@ -968,6 +969,58 @@ mod tests {
         assert_eq!(records[0].id, REGION);
         assert_eq!(records[0].version, original.version());
         assert_eq!(records[0].anchor.selection(), region());
+
+        // Reload the Markdown and database, and follow the emitted citation,
+        // not a separately supplied excerpt ID or a path cached by the picker.
+        let note = fixture.0.join("notes.md");
+        let mut saved = draft.text.to_owned();
+        saved.insert_str(at, &text);
+        fs::write(&note, &saved).unwrap();
+        drop(store);
+        let store = Store::at(&profile).unwrap();
+        let saved = fs::read_to_string(&note).unwrap();
+        let links = jwm_markdown::references::links(&saved);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].kind, jwm_markdown::references::Kind::Excerpt);
+        assert_eq!(links[0].range, at..at + text.len());
+        let located = store.locate_excerpt(links[0].id).unwrap().unwrap();
+        assert_eq!(located.space, space);
+        assert_eq!(located.path, path);
+        let SavedExcerpt::Image(excerpt) = located.excerpt else {
+            panic!("the citation must route to its saved image selection");
+        };
+        assert_eq!(excerpt, records[0]);
+        let reopened = reopen_excerpt(
+            &store,
+            located.space,
+            &excerpt,
+            PreviewSize::Original,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(reopened.resolution, ImageResolution::Exact(region()));
+        let source = reopened.source.unwrap();
+        assert_eq!(source.frame(), frame);
+        assert_eq!(source.version(), original.version());
+        assert!(source.raster().rgba[(12 * 32 + 8) * 4 + 2] > 240);
+
+        fs::rename(&path, fixture.0.join("held-original.jpg")).unwrap();
+        fs::write(&path, JPEG).unwrap();
+        let replacement = reopen_excerpt(
+            &store,
+            located.space,
+            &excerpt,
+            PreviewSize::Original,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            replacement.resolution,
+            ImageResolution::Unavailable(ImageAnchorUnavailable::Source(
+                SourceUnavailable::Replaced
+            ))
+        );
+        assert!(replacement.source.is_none());
     }
 
     #[test]
