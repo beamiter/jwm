@@ -14,10 +14,9 @@ card=$1 runner=$2 binary=$3 proof=$4
 [[ $(readlink /proc/self/ns/mnt) != "$JWM_DIAGNOSTIC_HOST_MNT" ]]
 [[ $runner != root ]]
 scratch=$(mktemp -d /tmp/jwm-vkms-session.XXXXXX)
-seat_pid= jwm_pid=
+jwm_pid=
 cleanup() {
     if [[ -n $jwm_pid ]]; then kill "$jwm_pid" 2>/dev/null || :; wait "$jwm_pid" 2>/dev/null || :; fi
-    if [[ -n $seat_pid ]]; then kill "$seat_pid" 2>/dev/null || :; wait "$seat_pid" 2>/dev/null || :; fi
     # All mounts belong to this namespace, which is destroyed at process exit.
 }
 trap cleanup EXIT
@@ -43,18 +42,29 @@ home=$scratch/home
 group=$(id -gn "$runner")
 chmod 0755 "$scratch"
 install -d -o "$runner" -g "$group" -m 0700 "$runtime" "$home" "$home/config" "$home/cache" "$home/data" "$home/state"
-seat_socket=$scratch/seatd.sock
-SEATD_VTBOUND=0 seatd -s "$seat_socket" -g "$group" >"$proof/seatd.log" 2>&1 &
-seat_pid=$!
-for i in {1..100}; do [[ -S "$seat_socket" ]] && break; kill -0 "$seat_pid"; sleep .05; done
-[[ -S "$seat_socket" ]]
 context=(env -i "PATH=/usr/bin:/bin" "HOME=$home" "XDG_RUNTIME_DIR=$runtime"
          "XDG_CONFIG_HOME=$home/config" "XDG_CACHE_HOME=$home/cache"
          "XDG_DATA_HOME=$home/data" "XDG_STATE_HOME=$home/state"
-         "JWM_DRM_DEVICE=$card" "LIBSEAT_BACKEND=seatd" "SEATD_SOCK=$seat_socket"
+         "JWM_DRM_DEVICE=$card" "LIBSEAT_BACKEND=seatd"
          "LIBGL_ALWAYS_SOFTWARE=1" "XDG_SESSION_TYPE=wayland" "RUST_LOG=info")
 runuser -u "$runner" -- "${context[@]}" "$binary" --backend wayland-udev --gen-config >"$proof/generate-config.log" 2>&1
-runuser -u "$runner" -- "${context[@]}" "$binary" --backend wayland-udev >"$proof/jwm.log" 2>&1 &
+# Ubuntu 24.04 seatd does not take -s. seatd-launch supplies a unique
+# private socket; grant the unprivileged fixture runner access only to it.
+SEATD_VTBOUND=0 seatd-launch -- bash -ceu '
+    user=$1 group=$2 binary=$3
+    shift 3
+    socket=${SEATD_SOCK:?seatd-launch did not publish a socket}
+    [[ $socket == /tmp/* && -S $socket && ! -L $socket && $(stat -c %u -- "$socket") == 0 ]]
+    parent=${socket%/*}
+    if [[ $parent != /tmp ]]; then
+        [[ $parent == /tmp/seatd-* && ! -L $parent && $(stat -c %u -- "$parent") == 0 ]]
+        chgrp -- "$group" "$parent"
+        chmod g+x -- "$parent"
+    fi
+    chgrp -- "$group" "$socket"
+    chmod 0660 -- "$socket"
+    exec runuser -u "$user" -- "$@" "SEATD_SOCK=$socket" "$binary" --backend wayland-udev
+' seat-launch "$runner" "$group" "$binary" "${context[@]}" >"$proof/jwm.log" 2>&1 &
 jwm_pid=$!
 display=
 for i in {1..150}; do
