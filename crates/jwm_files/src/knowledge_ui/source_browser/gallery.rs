@@ -113,7 +113,13 @@ impl Pane {
         self.updating.set(false);
     }
 
-    pub(super) fn render(self: &Rc<Self>, space: SpaceId, files: Vec<SourceFile>, selected: i32) {
+    pub(super) fn render(
+        self: &Rc<Self>,
+        space: SpaceId,
+        files: Vec<SourceFile>,
+        selected: i32,
+        batch: &Rc<super::batch::Pane>,
+    ) {
         self.clear();
         self.updating.set(true);
         let mut pending = VecDeque::new();
@@ -123,6 +129,7 @@ impl Pane {
             body.set_margin_bottom(7);
             body.set_margin_start(7);
             body.set_margin_end(7);
+            body.append(&batch.check(&file));
             let visual = gtk::Stack::builder()
                 .height_request(105)
                 .hexpand(true)

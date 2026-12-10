@@ -120,10 +120,22 @@ impl Store {
         path: &Path,
         patch: SourceMarkPatch,
     ) -> Result<SourceMark> {
-        let raw_path = absolute_path(path)?;
-        let raw_root = absolute_path(&root.path)?;
-        if !path.starts_with(&root.path) {
-            return Err(StoreError::RootNotAuthorized);
+        let mut marks =
+            self.set_source_marks(space, &[(root.clone(), path.to_path_buf())], patch)?;
+        Ok(marks.remove(0))
+    }
+
+    /// Apply the same patch atomically to a bounded, explicit selection.
+    pub fn set_source_marks(
+        &mut self,
+        space: SpaceId,
+        targets: &[(Root, PathBuf)],
+        patch: SourceMarkPatch,
+    ) -> Result<Vec<SourceMark>> {
+        if targets.is_empty() || targets.len() > 2000 {
+            return Err(StoreError::Invalid(
+                "Select between one and 2000 source files",
+            ));
         }
         if patch
             .note
@@ -137,16 +149,27 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let root_id: i64 = tx
-            .query_row(
-                "SELECT r.id FROM roots r JOIN space_roots sr ON sr.root_id=r.id
+        let mut marks = Vec::with_capacity(targets.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for (root, path) in targets {
+            if !path.starts_with(&root.path) {
+                return Err(StoreError::RootNotAuthorized);
+            }
+            let raw_path = absolute_path(path)?;
+            let raw_root = absolute_path(&root.path)?;
+            let root_id: i64 = tx
+                .query_row(
+                    "SELECT r.id FROM roots r JOIN space_roots sr ON sr.root_id=r.id
              WHERE sr.space_id=? AND r.path=? AND r.identity=?",
-                params![space.0, raw_root, root.identity],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(StoreError::RootNotAuthorized)?;
-        let mut mark = tx
+                    params![space.0, raw_root, root.identity],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::RootNotAuthorized)?;
+            if !seen.insert(raw_path) {
+                continue;
+            }
+            let mut mark = tx
             .query_row(
                 "SELECT path, starred, label, note FROM source_marks WHERE space_id=? AND path=? AND root_id=?",
                 params![space.0, raw_path, root_id],
@@ -157,35 +180,37 @@ impl Store {
                 path: path.to_path_buf(),
                 ..SourceMark::default()
             });
-        if let Some(starred) = patch.starred {
-            mark.starred = starred;
-        }
-        if let Some(label) = patch.label {
-            mark.label = label;
-        }
-        if let Some(note) = patch.note {
-            mark.note = note;
-        }
-        if !mark.starred && mark.label == AssetLabel::None && mark.note.is_empty() {
-            tx.execute(
-                "DELETE FROM source_marks WHERE space_id=? AND path=?",
-                params![space.0, raw_path],
-            )?;
-        } else {
-            let updated_at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .min(i64::MAX as u64) as i64;
-            tx.execute(
+            if let Some(starred) = patch.starred {
+                mark.starred = starred;
+            }
+            if let Some(label) = patch.label {
+                mark.label = label;
+            }
+            if let Some(note) = patch.note.clone() {
+                mark.note = note;
+            }
+            if !mark.starred && mark.label == AssetLabel::None && mark.note.is_empty() {
+                tx.execute(
+                    "DELETE FROM source_marks WHERE space_id=? AND path=?",
+                    params![space.0, raw_path],
+                )?;
+            } else {
+                let updated_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .min(i64::MAX as u64) as i64;
+                tx.execute(
                 "INSERT INTO source_marks(space_id,root_id,path,starred,label,note,updated_at) VALUES (?,?,?,?,?,?,?)
                  ON CONFLICT(space_id,path) DO UPDATE SET root_id=excluded.root_id,starred=excluded.starred,
                      label=excluded.label,note=excluded.note,updated_at=excluded.updated_at",
                 params![space.0, root_id, raw_path, mark.starred, mark.label.id(), mark.note, updated_at],
             )?;
+            }
+            marks.push(mark);
         }
         tx.commit()?;
-        Ok(mark)
+        Ok(marks)
     }
 }
 
@@ -193,6 +218,94 @@ impl Store {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn batch_marks_are_atomic_scoped_and_preserve_unselected_records() {
+        let directory = std::env::temp_dir().join(format!(
+            "jwm-source-mark-batch-{}",
+            crate::markdown::new_id().unwrap()
+        ));
+        let mut store = Store::at(&directory).unwrap();
+        let space = store.create_space("Batch").unwrap();
+        let root = Root {
+            path: PathBuf::from("/research"),
+            identity: b"batch root".to_vec(),
+        };
+        store.allow_root(space, &root.path, &root.identity).unwrap();
+        let first = root.path.join("first.md");
+        let second = root.path.join("second.md");
+        let unselected = root.path.join("untouched.md");
+        store
+            .set_source_mark(
+                space,
+                &root,
+                &first,
+                SourceMarkPatch {
+                    note: Some("existing note".into()),
+                    ..SourceMarkPatch::default()
+                },
+            )
+            .unwrap();
+        store
+            .set_source_mark(
+                space,
+                &root,
+                &unselected,
+                SourceMarkPatch {
+                    label: Some(AssetLabel::Todo),
+                    ..SourceMarkPatch::default()
+                },
+            )
+            .unwrap();
+        let invalid = Root {
+            identity: b"replaced".to_vec(),
+            ..root.clone()
+        };
+        assert!(
+            store
+                .set_source_marks(
+                    space,
+                    &[(root.clone(), first.clone()), (invalid, second.clone())],
+                    SourceMarkPatch {
+                        starred: Some(true),
+                        ..SourceMarkPatch::default()
+                    }
+                )
+                .is_err()
+        );
+        assert!(!store.source_mark(space, &first).unwrap().unwrap().starred);
+        assert!(store.source_mark(space, &second).unwrap().is_none());
+        let values = store
+            .set_source_marks(
+                space,
+                &[
+                    (root.clone(), first.clone()),
+                    (root.clone(), second.clone()),
+                    (root.clone(), first.clone()),
+                ],
+                SourceMarkPatch {
+                    starred: Some(true),
+                    label: Some(AssetLabel::Important),
+                    ..SourceMarkPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(values.len(), 2);
+        assert!(
+            values
+                .iter()
+                .all(|mark| mark.starred && mark.label == AssetLabel::Important)
+        );
+        assert_eq!(
+            store.source_mark(space, &first).unwrap().unwrap().note,
+            "existing note"
+        );
+        let untouched = store.source_mark(space, &unselected).unwrap().unwrap();
+        assert!(!untouched.starred);
+        assert_eq!(untouched.label, AssetLabel::Todo);
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn marks_survive_reopen_preserve_independent_fields_and_follow_root_authorization() {

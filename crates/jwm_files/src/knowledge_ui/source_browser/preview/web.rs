@@ -1,6 +1,8 @@
 //! Native interactive preview of a verified local report or Canvas component.
 
+mod editor;
 mod engine;
+mod export;
 
 use super::{authorized_root, canvas};
 use crate::knowledge_ui::source_browser::catalog::{FileCategory, SourceFile};
@@ -89,6 +91,7 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
 enum Scope {
     Local { space: SpaceId, root: Root },
     Remote(RemoteLocation),
@@ -97,6 +100,9 @@ enum Scope {
 struct Prepared {
     html: String,
     assets: Scope,
+    original: String,
+    relative: PathBuf,
+    version: Option<jwm_content_core::FileVersion>,
 }
 
 pub(super) struct Resources {
@@ -377,7 +383,13 @@ fn build(source: &str, file: &Path, html: bool, assets: Scope) -> Result<Prepare
         let path = jwm_file_core::display_native_name(file.file_name().unwrap_or(file.as_os_str()));
         canvas::document_with_assets(source, &path, &base)?
     };
-    Ok(Prepared { html, assets })
+    Ok(Prepared {
+        html,
+        assets,
+        original: source.to_owned(),
+        relative: file.to_path_buf(),
+        version: None,
+    })
 }
 
 fn prepare_local(
@@ -404,12 +416,14 @@ fn prepare_local(
     if authorized_root(&store, space, file, cancel)? != root {
         return Err("报告来源已更改。".into());
     }
-    build(
+    let mut prepared = build(
         &text.text,
         &file.relative,
         html,
         Scope::Local { space, root },
-    )
+    )?;
+    prepared.version = Some(text.version);
+    Ok(prepared)
 }
 
 async fn read_remote(
@@ -460,10 +474,16 @@ async fn prepare(source: Source, cancel: PreviewCancel) -> Result<Prepared, Stri
     }
 }
 
+type SourceSaved = Box<dyn Fn(SpaceId, PathBuf, FileIdentity)>;
+
 pub(in crate::knowledge_ui) struct Pane {
     button: gtk::ToggleButton,
     page: gtk::Box,
     status: gtk::Label,
+    stage: gtk::Box,
+    editor: Rc<editor::Pane>,
+    prepared: RefCell<Option<Prepared>>,
+    saved: RefCell<Vec<SourceSaved>>,
     source: RefCell<Option<Source>>,
     presentation: RefCell<Option<(engine::Engine, Rc<Resources>)>>,
     epoch: Cell<u64>,
@@ -486,14 +506,74 @@ impl Pane {
             .build();
         status.set_widget_name("jwm-knowledge-interactive-status");
         page.append(&status);
+        let editor = editor::Pane::new();
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        toolbar.append(editor.toggle());
+        let export = gtk::Button::with_label("导出 HTML…");
+        export.set_widget_name("jwm-knowledge-interactive-export");
+        toolbar.append(&export);
+        page.append(&toolbar);
+        let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        stage.set_vexpand(true);
+        let split = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&stage)
+            .end_child(editor.widget())
+            .position(520)
+            .vexpand(true)
+            .build();
+        page.append(&split);
         let pane = Rc::new(Self {
             button,
             page,
             status,
+            stage,
+            editor,
+            prepared: RefCell::default(),
+            saved: RefCell::default(),
             source: RefCell::default(),
             presentation: RefCell::default(),
             epoch: Cell::default(),
             cancel: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&pane);
+        export.connect_clicked(move |_| {
+            let Some(pane) = weak.upgrade() else { return };
+            let Some(source) = pane
+                .editor
+                .source()
+                .or_else(|| pane.source.borrow().clone())
+            else {
+                return;
+            };
+            let Some(parent) = pane.page.root().and_downcast::<gtk::Window>() else {
+                return;
+            };
+            match pane.editor.text() {
+                Some(text) => export::present_text(source, text, &parent),
+                None => export::present(source, &parent),
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.editor.connect_saved(move |source| {
+            if let Some(pane) = weak.upgrade() {
+                if let Target::Local { space, file } = &source.target {
+                    for callback in pane.saved.borrow().iter() {
+                        callback(*space, file.full.clone(), file.identity);
+                    }
+                }
+                if pane.source.borrow().as_ref().is_some_and(|current| {
+                    editor::source_key(current) == editor::source_key(&source)
+                }) {
+                    pane.source.replace(Some(source));
+                }
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.editor.connect_changed(move |text| {
+            if let Some(pane) = weak.upgrade() {
+                pane.render_draft(text);
+            }
         });
         let weak_pane = Rc::downgrade(&pane);
         let weak_stack = stack.downgrade();
@@ -519,6 +599,13 @@ impl Pane {
         pane
     }
 
+    pub(in crate::knowledge_ui) fn connect_source_saved(
+        &self,
+        saved: impl Fn(SpaceId, PathBuf, FileIdentity) + 'static,
+    ) {
+        self.saved.borrow_mut().push(Box::new(saved));
+    }
+
     pub(in crate::knowledge_ui) fn widget(&self) -> &gtk::Box {
         &self.page
     }
@@ -528,8 +615,11 @@ impl Pane {
 
     pub(in crate::knowledge_ui) fn set_source(&self, source: Option<Source>) {
         self.stop();
+        self.editor.clear();
+        self.prepared.take();
         self.button.set_active(false);
         self.button.set_visible(source.is_some());
+        let source = source.map(|source| self.editor.known_source(&source).unwrap_or(source));
         self.source.replace(source);
     }
 
@@ -540,7 +630,45 @@ impl Pane {
         self.epoch.set(self.epoch.get().wrapping_add(1));
         if let Some((engine, resources)) = self.presentation.take() {
             resources.cancel();
-            self.page.remove(engine.widget());
+            self.stage.remove(engine.widget());
+        }
+    }
+
+    fn render_draft(&self, text: String) {
+        let result = {
+            let prepared = self.prepared.borrow();
+            let source = self.source.borrow();
+            prepared
+                .as_ref()
+                .zip(source.as_ref())
+                .map(|(work, source)| {
+                    build(&text, &work.relative, source.html, work.assets.clone())
+                })
+        };
+        let Some(result) = result else { return };
+        let work = match result {
+            Ok(work) => work,
+            Err(error) => {
+                self.status.set_visible(true);
+                self.status.set_text(&error);
+                return;
+            }
+        };
+        if let Some((engine, resources)) = self.presentation.take() {
+            resources.cancel();
+            self.stage.remove(engine.widget());
+        }
+        let resources = Resources::new(work.assets);
+        match engine::Engine::new(&work.html, resources.clone()) {
+            Ok(engine) => {
+                self.status.set_visible(false);
+                self.stage.append(engine.widget());
+                self.presentation.replace(Some((engine, resources)));
+            }
+            Err(error) => {
+                self.status.set_visible(true);
+                self.status.set_text(&error);
+            }
         }
     }
 
@@ -553,22 +681,85 @@ impl Pane {
         let epoch = self.epoch.get();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result = prepare(source, cancel).await;
+            let original_source = source.clone();
+            let result = prepare(source.clone(), cancel).await;
+            let result = match result {
+                Err(error)
+                    if weak
+                        .upgrade()
+                        .is_some_and(|pane| pane.editor.has_draft(&source)) =>
+                {
+                    // Retained text can still be previewed after the original
+                    // changes. Its save keeps the old baseline and reports a
+                    // conflict until the user explicitly reloads or exports.
+                    let pane = weak.upgrade().expect("retained editor");
+                    if pane.epoch.get() != epoch {
+                        return;
+                    }
+                    pane.editor.activate_existing(&source);
+                    let draft = pane.editor.text().unwrap_or_default();
+                    let recovery = match &source.target {
+                        Target::Local { space, file } => {
+                            let store = Store::from_environment();
+                            store
+                                .ok()
+                                .and_then(|store| store.roots(*space).ok())
+                                .and_then(|roots| {
+                                    roots.into_iter().find(|root| root.path == file.root)
+                                })
+                                .ok_or(error.clone())
+                                .and_then(|root| {
+                                    build(
+                                        &draft,
+                                        &file.relative,
+                                        source.html,
+                                        Scope::Local {
+                                            space: *space,
+                                            root,
+                                        },
+                                    )
+                                })
+                        }
+                        Target::Remote { root, file } => {
+                            let (
+                                RemoteLocation::Sftp { path, .. },
+                                RemoteLocation::Sftp {
+                                    path: root_path, ..
+                                },
+                            ) = (file, root)
+                            else {
+                                return;
+                            };
+                            path.strip_prefix(root_path)
+                                .map_err(|_| error.clone())
+                                .and_then(|relative| {
+                                    build(
+                                        &draft,
+                                        relative,
+                                        source.html,
+                                        Scope::Remote(root.clone()),
+                                    )
+                                })
+                        }
+                    };
+                    pane.editor.status_message(&format!(
+                        "原文件已更改或无法读取，正在预览保留的草稿。{error}"
+                    ));
+                    recovery
+                }
+                result => result,
+            };
             let Some(pane) = weak.upgrade().filter(|pane| pane.epoch.get() == epoch) else {
                 return;
             };
             pane.cancel.take();
             match result {
                 Ok(work) => {
-                    let resources = Resources::new(work.assets);
-                    match engine::Engine::new(&work.html, resources.clone()) {
-                        Ok(engine) => {
-                            pane.status.set_visible(false);
-                            pane.page.append(engine.widget());
-                            pane.presentation.replace(Some((engine, resources)));
-                        }
-                        Err(error) => pane.status.set_text(&error),
-                    }
+                    pane.editor
+                        .set_document(original_source, work.original.clone(), work.version);
+                    let draft = pane.editor.text().unwrap_or_else(|| work.original.clone());
+                    pane.prepared.replace(Some(work));
+                    pane.render_draft(draft);
                 }
                 Err(error) => pane.status.set_text(&error),
             }

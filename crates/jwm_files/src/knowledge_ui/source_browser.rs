@@ -1,5 +1,6 @@
 //! Browse and preview files directly inside authorized Knowledge source roots.
 
+mod batch;
 mod catalog;
 mod gallery;
 pub(in crate::knowledge_ui) mod preview;
@@ -164,6 +165,7 @@ pub(super) struct Pane {
     list: gtk::ListBox,
     presentation: gtk::Stack,
     gallery: Rc<gallery::Pane>,
+    batch: Rc<batch::Pane>,
     pages: gtk::Box,
     page_label: gtk::Label,
     previous: gtk::Button,
@@ -330,6 +332,8 @@ impl Pane {
         summary.set_widget_name("jwm-knowledge-source-summary");
         summary.add_css_class("dim-label");
         page.append(&summary);
+        let batch = batch::Pane::new();
+        page.append(batch.widget());
 
         let list = gtk::ListBox::new();
         list.set_widget_name("jwm-knowledge-source-files");
@@ -346,7 +350,9 @@ impl Pane {
         page.append(&presentation);
 
         let previous = gtk::Button::from_icon_name("go-previous-symbolic");
+        previous.set_widget_name("jwm-knowledge-source-previous-page");
         let next = gtk::Button::from_icon_name("go-next-symbolic");
+        next.set_widget_name("jwm-knowledge-source-next-page");
         for (button, label) in [(&previous, "上一页来源文件"), (&next, "下一页来源文件")]
         {
             crate::browser_chrome::accessible_text(button, label, None);
@@ -399,6 +405,7 @@ impl Pane {
             list,
             presentation,
             gallery,
+            batch,
             pages,
             page_label,
             previous,
@@ -439,7 +446,15 @@ impl Pane {
     }
 
     pub(super) fn connect(&self, view: &Rc<View>) {
+        let weak = Rc::downgrade(view);
+        self.preview
+            .connect_source_saved(move |space, path, identity| {
+                if let Some(view) = weak.upgrade() {
+                    view.apply_source_replacement(space, &path, identity);
+                }
+            });
         self.tools.connect(view);
+        self.batch.connect(view);
         self.gallery.connect(view);
         let weak = Rc::downgrade(view);
         self.filter.connect_changed(move |entry| {
@@ -951,6 +966,33 @@ impl Drop for Pane {
 }
 
 impl View {
+    fn apply_source_replacement(
+        &self,
+        space: SpaceId,
+        path: &Path,
+        identity: jwm_file_core::FileIdentity,
+    ) {
+        let pane = &self.source_browser;
+        if pane
+            .scope
+            .borrow()
+            .as_ref()
+            .is_none_or(|scope| scope.space != space)
+        {
+            return;
+        }
+        pane.cancel_scan();
+        for file in pane
+            .files
+            .borrow_mut()
+            .iter_mut()
+            .filter(|file| file.full == path)
+        {
+            file.identity = identity;
+        }
+        pane.batch.replace_identity(path, identity);
+    }
+
     pub(super) fn step_source_preview(self: &Rc<Self>, forward: bool) {
         let pane = &self.source_browser;
         let selected = pane.selected_file();
@@ -1084,10 +1126,12 @@ impl View {
             return;
         };
         let Some(space) = state.space else {
+            pane.batch.set_scope(None);
             pane.clear();
             pane.set_summary("请先创建知识空间。");
             return;
         };
+        pane.batch.set_scope(Some(space));
         let (roots, docs) = {
             let catalog = self.catalog.borrow();
             let roots: Vec<Root> = catalog
@@ -1208,6 +1252,7 @@ impl View {
         pane.updating.set(true);
         clear_rows(&pane.list);
         let files = pane.files.borrow();
+        pane.batch.reconcile(&files);
         pane.render_navigation(&files, &settings);
         let scoped: Vec<usize> = files
             .iter()
@@ -1276,6 +1321,14 @@ impl View {
                 &display_path(&file.relative),
                 settings.layout != "compact",
             );
+            if let Some(content) = row.child() {
+                row.set_child(None::<&gtk::Widget>);
+                let body = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                body.append(&pane.batch.check(file));
+                content.set_hexpand(true);
+                body.append(&content);
+                row.set_child(Some(&body));
+            }
             if settings.layout == "grouped" {
                 let project = project_path(file).unwrap_or_else(|| file.root.clone());
                 if previous_project.as_ref() != Some(&project) {
@@ -1308,7 +1361,8 @@ impl View {
                 .map(|&index| files[index].clone())
                 .collect();
             if let Some(space) = state.space {
-                pane.gallery.render(space, page_files, row as i32);
+                pane.gallery
+                    .render(space, page_files, row as i32, &pane.batch);
             }
             pane.presentation.set_visible_child_name("gallery");
         } else {

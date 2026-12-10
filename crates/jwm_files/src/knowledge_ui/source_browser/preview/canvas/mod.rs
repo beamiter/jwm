@@ -10,7 +10,6 @@ pub(in crate::knowledge_ui) const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Create a standalone preview without importing files or executing project tools.
 /// The caller has already verified the source file and owns its preview lifetime.
-#[cfg(test)]
 pub(in crate::knowledge_ui) fn document(source: &str, path: &str) -> Result<String, String> {
     build_document(source, path, None)
 }

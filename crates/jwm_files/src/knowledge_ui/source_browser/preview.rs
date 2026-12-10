@@ -145,6 +145,13 @@ impl Pane {
         &self.page
     }
 
+    pub(super) fn connect_source_saved(
+        &self,
+        saved: impl Fn(SpaceId, PathBuf, jwm_file_core::FileIdentity) + 'static,
+    ) {
+        self.web.connect_source_saved(saved);
+    }
+
     pub(super) fn clear(&self) {
         self.web.set_source(None);
         self.clear_media();
@@ -214,6 +221,16 @@ impl Pane {
 
     pub(super) fn pause_media(&self) {
         self.media.pause();
+    }
+
+    pub(super) fn text_scroll(&self) -> Option<gtk::Adjustment> {
+        Some(
+            self.text
+                .ancestor(gtk::ScrolledWindow::static_type())?
+                .downcast::<gtk::ScrolledWindow>()
+                .ok()?
+                .vadjustment(),
+        )
     }
 
     pub(super) fn clear_media(&self) {
