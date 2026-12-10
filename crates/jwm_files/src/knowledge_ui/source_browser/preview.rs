@@ -29,7 +29,7 @@ pub(in crate::knowledge_ui) struct Pane {
     stack: gtk::Stack,
     text: gtk::TextView,
     image: std::rc::Rc<image_tools::Pane>,
-    media: media::Pane,
+    media: std::rc::Rc<media::Pane>,
     media_path: RefCell<Option<PathBuf>>,
     document: std::rc::Rc<reports::Pane>,
     web: std::rc::Rc<web::Pane>,
@@ -69,6 +69,9 @@ enum Body {
         input: File,
         path: PathBuf,
         video: bool,
+        space: SpaceId,
+        file: SourceFile,
+        version: jwm_file_core::PreviewVersion,
     },
 }
 
@@ -203,10 +206,17 @@ impl Pane {
                 self.image.show(raster);
                 self.stack.set_visible_child_name("image");
             }
-            Body::Media { input, path, video } => {
+            Body::Media {
+                input,
+                path,
+                video,
+                space,
+                file,
+                version,
+            } => {
                 self.media_path.replace(Some(path));
                 self.stack.set_visible_child_name("media");
-                self.media.show(input, video);
+                self.media.show(input, video, space, file, version);
             }
         }
     }
@@ -272,7 +282,7 @@ pub(in crate::knowledge_ui) fn load(
     )
     .map_err(message)?;
     let bytes = source.version().byte_len();
-    let (body, coverage) = load_body(&source, file, cancel)?;
+    let (body, coverage) = load_body(space, &source, file, cancel)?;
     source.verify(cancel).map_err(message)?;
     validate_indexed_regular(
         &file.root,
@@ -341,6 +351,7 @@ pub(super) fn verify_original(space: SpaceId, file: &SourceFile) -> Result<(), S
 }
 
 fn load_body(
+    space: SpaceId,
     source: &PreviewSource,
     file: &SourceFile,
     cancel: &Cancellation,
@@ -357,6 +368,9 @@ fn load_body(
                 input,
                 path: file.full.clone(),
                 video: file.category == FileCategory::Video,
+                space,
+                file: file.clone(),
+                version: source.version(),
             },
             coverage.into(),
         ));
@@ -526,5 +540,11 @@ impl Pane {
         (self.stack.visible_child_name().as_deref() == Some("image"))
             .then(|| self.image.comparison_texture())
             .flatten()
+    }
+}
+
+impl Pane {
+    pub(in crate::knowledge_ui) fn connect_media_replaced(&self, changed: impl Fn() + 'static) {
+        self.media.connect_replaced(changed);
     }
 }

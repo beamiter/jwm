@@ -1398,7 +1398,11 @@ fn filename_rank(
     })
 }
 
-fn kind_matches(kind: &str, category: FileCategory, path: &Path) -> bool {
+pub(in crate::knowledge_ui) fn kind_matches(
+    kind: &str,
+    category: FileCategory,
+    path: &Path,
+) -> bool {
     kind == "all"
         || kind == category.id()
         || (kind == "document"

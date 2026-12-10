@@ -1296,3 +1296,6 @@ impl Pane {
 
 #[cfg(test)]
 mod viewport_tests;
+
+#[cfg(test)]
+mod wheel_tests;

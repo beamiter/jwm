@@ -284,6 +284,10 @@ fn system_open(view: &Rc<View>) {
     ) else {
         return;
     };
+    system_open_file(view, space, file);
+}
+
+pub(in crate::knowledge_ui) fn system_open_file(view: &Rc<View>, space: SpaceId, file: SourceFile) {
     let hold = match crate::device_release::hold_transfer(&[&file.full]) {
         Ok(hold) => hold,
         Err(error) => {
@@ -479,12 +483,19 @@ impl Slot {
         preview.widget().set_margin_bottom(8);
         preview.widget().set_margin_start(10);
         preview.widget().set_margin_end(10);
-        Rc::new(Self {
+        let slot = Rc::new(Self {
             preview,
             epoch: Cell::default(),
             cancel: RefCell::default(),
             changed: RefCell::default(),
-        })
+        });
+        let weak = Rc::downgrade(&slot);
+        slot.preview.connect_media_replaced(move || {
+            if let Some(slot) = weak.upgrade() {
+                slot.notify_changed();
+            }
+        });
+        slot
     }
 
     fn cancel(&self) {

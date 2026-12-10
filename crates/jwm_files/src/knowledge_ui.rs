@@ -24,14 +24,18 @@ use std::{
 
 mod asset_marks;
 mod backlinks;
+mod batch_sources;
 mod code;
 mod draft;
 mod excerpt_clipboard;
 mod federated_sources;
+mod history;
+mod history_search;
 mod image;
 mod incoming_anchor;
 mod layout;
 mod media;
+mod media_compat;
 mod media_review;
 mod media_stream;
 #[cfg(test)]
@@ -143,6 +147,7 @@ pub(super) struct View {
     setup_hint: gtk::Label,
     use_current_folder: gtk::Button,
     pick_folder: gtk::Button,
+    batch_sources: gtk::Button,
     intake_card: gtk::Box,
     intake: gtk::Label,
     add: gtk::Button,
@@ -159,6 +164,7 @@ pub(super) struct View {
     smart_collections: smart_collections::Pane,
     source_views: gtk::Button,
     recent_sources: gtk::Button,
+    history: gtk::Button,
     remote_sources: gtk::Button,
     web_links: gtk::Button,
     reader_stack: gtk::Stack,
@@ -212,6 +218,8 @@ impl View {
         toolbar.append(&refresh);
         let web_links = web_links::button();
         toolbar.append(&web_links);
+        let history = history::button();
+        toolbar.append(&history);
         panel.append(&toolbar);
 
         let navigation = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -258,6 +266,8 @@ impl View {
         pick_folder.set_widget_name("jwm-knowledge-pick-folder");
         pick_folder.set_tooltip_text(Some("浏览并选择本地文件夹作为当前空间的来源目录"));
         navigation.append(&pick_folder);
+        let batch_sources = batch_sources::button();
+        navigation.append(&batch_sources);
         let use_current_folder = gtk::Button::with_label("选择当前目录作为来源…");
         use_current_folder.set_widget_name("jwm-knowledge-use-current-folder");
         navigation.append(&use_current_folder);
@@ -422,6 +432,7 @@ impl View {
             setup_hint,
             use_current_folder,
             pick_folder,
+            batch_sources,
             intake_card,
             intake,
             add,
@@ -438,6 +449,7 @@ impl View {
             smart_collections,
             source_views,
             recent_sources,
+            history,
             remote_sources,
             web_links,
             reader_stack,
@@ -472,6 +484,8 @@ impl View {
         view.unified_sources.connect(&view);
         view.smart_collections.connect(&view);
         recent_sources::connect(&view, &view.recent_sources);
+        history::connect(&view, &view.history);
+        batch_sources::connect(&view, &view.batch_sources);
         remote_sources::connect(&view, &view.remote_sources);
         let weak = Rc::downgrade(&view);
         view.source_views.connect_clicked(move |_| {
@@ -965,6 +979,7 @@ impl View {
         let selected_root = self.roots.active().is_some_and(|position| position > 0);
         self.create_space.set_sensitive(idle);
         self.pick_folder.set_sensitive(idle && space);
+        self.batch_sources.set_sensitive(idle && space);
         self.use_current_folder.set_sensitive(idle && space);
         self.remove_root
             .set_sensitive(idle && space && selected_root);
@@ -972,6 +987,12 @@ impl View {
         self.smart_collections.sync_controls(idle && space);
         self.source_views.set_sensitive(idle && space);
         self.recent_sources.set_sensitive(idle && space);
+        self.history.set_sensitive(
+            space && {
+                let catalog = self.catalog.borrow();
+                !catalog.roots.is_empty() || !catalog.remote_roots.is_empty()
+            },
+        );
         self.web_links.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
         self.add_index

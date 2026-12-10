@@ -1258,9 +1258,12 @@ filenames and paths or select **支持的正文** to match supported text. Filte
 by file type, location, project, folder, modification time, review mark, or Git
 tracking. **仅当前目录** limits results to direct files. Choose **画廊** to see
 thumbnails for visible local and SSH images, or **紧凑** to show more filenames
-at once. Hover over a video card to start its muted preview.
+at once. **按项目分组** keeps each project's results together under its
+location. Hover over a video card to start its muted preview.
 Each space supports up to 20 saved locations. Combined discovery covers eight
 levels of subdirectories and shares up to 20,000 results across locations.
+Use **批量添加本地目录…** to attach several local sources at once. Enter one
+absolute directory path per line, then choose **核对并全部加入**.
 **来源覆盖与状态**
 shows which locations were scanned, along with any scan limits or connection
 errors. If an SSH location disconnects, filename queries can use the last
@@ -1271,7 +1274,8 @@ folder of a selected SSH location. Applying a saved view checks that its source
 is still attached.
 The preview toolbar moves through the filtered results, copies a Markdown
 reference, locates a file in its source, opens a separate preview, or enters
-full-screen reading. Escape exits full-screen reading or closes the active
+full-screen reading. **用系统应用打开** hands a verified file to its default
+application. Escape exits full-screen reading or closes the active
 preview. Use **导出列表摘要…** to save a Markdown review summary of the
 filtered results, including review status and notes.
 
@@ -1283,6 +1287,13 @@ show changed lines, compare raster images, and play or seek both media streams
 together. **导出所选摘要…** limits the Markdown report to the selection. Each
 update checks that the selected entries still belong to their authorized
 sources.
+
+Open **全库历史…** to look for files beyond the recent inventory. Search by
+filename or path in all saved locations or one location. Choose **最早修改** or
+**最近修改** and move through pages of 24 results. The search reads up to eight
+levels of subdirectories and opens the selected file beside the results.
+When a location cannot be scanned completely, the coverage details show why.
+Start a new query after a source grant changes.
 
 Markdown and HTML reports open in a native reading view with in-preview find
 and source copy. TSX and Canvas files initially open as source. **交互预览**
@@ -1328,9 +1339,13 @@ the preview.
 For audio and video, select a file and use **播放** in the preview pane. The
 player provides pause, seeking, volume, and 0.5×, 1×, 1.5× and 2× playback.
 Loop the entire file or set A and B on the timeline to review a section.
-Use **复制当前帧 PNG** to copy the decoded video frame. When the decoder
+Files remembers the whole-file loop choice for subsequent previews.
+Use **复制当前帧 PNG** to copy the decoded video frame or
+**保存当前帧 PNG…** to write it to a new file. When the decoder
 reports a frame rate, the frame-interval controls pause playback and jump by
 one or five nominal frame intervals.
+When the media decoder reports an error, Files can prepare a compatible
+playback copy using FFmpeg and open it in the same preview.
 The comparison window can set the same speed on both streams. Selecting a
 different file or leaving Knowledge stops the preview. Inline playback uses
 the installed GStreamer codecs.

@@ -18,6 +18,7 @@ use jwm_knowledge::store::{AssetLabel, Root, SpaceId};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
+    ffi::OsString,
     path::PathBuf,
     rc::{Rc, Weak},
     time::{Duration, Instant},
@@ -53,13 +54,15 @@ enum ResultLayout {
     #[default]
     List,
     Compact,
+    Grouped,
     Gallery,
 }
 
 impl ResultLayout {
-    const OPTIONS: [(Self, &'static str); 3] = [
+    const OPTIONS: [(Self, &'static str); 4] = [
         (Self::List, "列表"),
         (Self::Compact, "紧凑"),
+        (Self::Grouped, "按项目分组"),
         (Self::Gallery, "画廊"),
     ];
 
@@ -67,6 +70,7 @@ impl ResultLayout {
         match self {
             Self::List => "list",
             Self::Compact => "compact",
+            Self::Grouped => "grouped",
             Self::Gallery => "gallery",
         }
     }
@@ -995,7 +999,22 @@ impl Pane {
         if let Some(requested) = self.requested.borrow_mut().as_mut() {
             requested.layout = layout;
         }
+        self.order_hits(layout);
         self.draw_hits(true, false);
+    }
+
+    fn order_hits(&self, layout: ResultLayout) {
+        let mut hits = self.hits.borrow_mut();
+        let sort = self
+            .requested
+            .borrow()
+            .as_ref()
+            .map(|request| request.sort)
+            .unwrap_or_default();
+        model::sort_hits(&mut hits, sort);
+        if layout == ResultLayout::Grouped {
+            hits.sort_by_cached_key(project_key);
+        }
     }
 
     pub(super) fn refresh(self: &Rc<Self>) {
@@ -1275,6 +1294,9 @@ impl Pane {
             self.render_navigation(&settings.browse);
         }
         self.hits.replace(outcome.hits);
+        if self.result_layout() == ResultLayout::Grouped {
+            self.order_hits(ResultLayout::Grouped);
+        }
         self.render_hits(true);
     }
 
@@ -1304,10 +1326,25 @@ impl Pane {
         self.batch
             .set_page(page.iter().map(|hit| hit.target.clone()).collect());
         let mut row_to_select = None;
+        let mut group = None;
         for (index, hit) in page.iter().enumerate() {
             let check = self.batch.check(hit.target.clone(), &hit.name);
             let row = hit_row(hit, &check, layout == ResultLayout::Compact);
             self.rows.append(&row);
+            if layout == ResultLayout::Grouped {
+                let key = project_key(hit);
+                if group.as_ref() != Some(&key) {
+                    let project = key
+                        .2
+                        .as_deref()
+                        .map(jwm_file_core::display_native_name)
+                        .unwrap_or_else(|| "来源根目录".into());
+                    let header = super::section_heading(&format!("{project} · {}", key.0));
+                    header.set_widget_name("jwm-knowledge-unified-project-header");
+                    row.set_header(Some(&header));
+                    group = Some(key);
+                }
+            }
             if reselect
                 && selected
                     .as_ref()
@@ -1406,6 +1443,22 @@ fn key_of(target: &model::Target) -> FileKey {
         model::Target::Local { file, .. } => FileKey::Local(file.full.clone()),
         model::Target::Sftp { root, target } => FileKey::Sftp(root.uri(), target.uri()),
     }
+}
+
+fn project_key(hit: &model::Hit) -> (String, String, Option<OsString>) {
+    let relative = match &hit.target {
+        model::Target::Local { file, .. } => Some(file.relative.as_path()),
+        model::Target::Sftp {
+            root: RemoteLocation::Sftp { path: root, .. },
+            target: RemoteLocation::Sftp { path: target, .. },
+        } => target.strip_prefix(root).ok(),
+        _ => None,
+    };
+    let project = relative
+        .and_then(std::path::Path::parent)
+        .and_then(|parent| parent.components().next())
+        .map(|component| component.as_os_str().to_os_string());
+    (hit.source.label(), hit.source.key(), project)
 }
 
 fn hit_row(hit: &model::Hit, check: &gtk::CheckButton, compact: bool) -> gtk::ListBoxRow {

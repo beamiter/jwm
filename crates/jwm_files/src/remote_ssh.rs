@@ -104,6 +104,24 @@ async fn mount(
     }
 }
 
+/// Authenticate/mount an exact saved history root before nofollow inspection.
+/// Does not enumerate or expose any rows. Command profiles use their own checked transport.
+pub(super) async fn ensure_history_mount(
+    uri: &str,
+    parent: &gtk::ApplicationWindow,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("已取消远程历史查询。".into());
+    }
+    if profile_route::is_profile_uri(uri) {
+        return Ok(());
+    }
+    mount(&gio::File::for_uri(uri), parent, cancel)
+        .await
+        .map_err(error_message)
+}
+
 fn entry(info: gio::FileInfo) -> Result<RemoteEntry, glib::Error> {
     let invalid_name =
         || glib::Error::new(gio::IOErrorEnum::InvalidData, "SFTP 返回了无效的文件名。");
@@ -258,6 +276,102 @@ pub(super) async fn list(
     })
     .await
     .map_err(error_message)
+}
+
+/// Enumerate fresh actual metadata with bounded per-directory buffering. No cache.
+/// False means the visitor stopped before EOF; callers must disclose partial coverage.
+pub(super) async fn visit_directory(
+    uri: &str,
+    parent: &gtk::ApplicationWindow,
+    cancel: &gio::Cancellable,
+    emit: &mut dyn FnMut(RemoteEntry) -> bool,
+) -> Result<bool, String> {
+    let child = gio::Cancellable::new();
+    let linked = child.clone();
+    let handler = cancel.connect_cancelled(move |_| linked.cancel());
+    let guard = PreviewRequest {
+        caller: cancel,
+        handler,
+        cancellable: child.clone(),
+    };
+    if cancel.is_cancelled() {
+        child.cancel();
+    }
+    let cancel = &child;
+    if profile_route::is_profile_uri(uri) {
+        enum Item {
+            Entry(RemoteEntry),
+            Done(Result<bool, String>),
+        }
+        let (send, receive) = mpsc::sync_channel(128);
+        let worker_cancel = child.clone();
+        let uri = uri.to_owned();
+        std::thread::Builder::new()
+            .name("jwm-history-directory".into())
+            .spawn(move || {
+                let result = profile_route::visit_directory(&uri, &worker_cancel, |entry| {
+                    send.send(Item::Entry(entry)).is_ok()
+                });
+                let _ = send.send(Item::Done(result));
+            })
+            .map_err(|_| "无法启动远端目录读取。".to_owned())?;
+        loop {
+            if cancel.is_cancelled() {
+                return Err("已取消远程历史查询。".into());
+            }
+            match receive.try_recv() {
+                Ok(Item::Entry(entry)) => {
+                    if !emit(entry) {
+                        return Ok(false);
+                    }
+                }
+                Ok(Item::Done(result)) => {
+                    drop(guard);
+                    return result;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("远端目录读取意外结束。".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    glib::timeout_future(Duration::from_millis(2)).await
+                }
+            }
+        }
+    }
+    let file = gio::File::for_uri(uri);
+    let enumerator = enumerate_with_mount(&file, parent, cancel)
+        .await
+        .map_err(error_message)?;
+    let result = async {
+        loop {
+            if cancel.is_cancelled() {
+                return Err("已取消远程历史查询。".into());
+            }
+            let batch = wait_for(|send| {
+                enumerator.next_files_async(
+                    BATCH_SIZE,
+                    glib::Priority::DEFAULT,
+                    Some(cancel),
+                    move |result| {
+                        let _ = send.send(result);
+                    },
+                )
+            })
+            .await
+            .map_err(error_message)?;
+            if batch.is_empty() {
+                return Ok(true);
+            }
+            for info in batch {
+                if !emit(entry(info).map_err(error_message)?) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    .await;
+    enumerator.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
+    result
 }
 
 pub(super) async fn nofollow_kind(

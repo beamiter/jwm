@@ -1,6 +1,6 @@
 //! Review controls for the actual decoded media stream; no guessed frame rate.
 use super::media_stream::Stream;
-use gtk4::{self as gtk, gdk, glib, prelude::*};
+use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -14,18 +14,27 @@ pub(super) struct Pane {
     b: gtk::Button,
     ab: gtk::ToggleButton,
     copy: gtk::Button,
+    save: gtk::Button,
+    save_cancel: RefCell<Option<gio::Cancellable>>,
     status: gtk::Label,
     stream: RefCell<Option<Stream>>,
     start: Cell<Option<i64>>,
     end: Cell<Option<i64>>,
     timer: RefCell<Option<glib::SourceId>>,
     last_seek: Cell<Option<std::time::Instant>>,
+    changing_whole: Cell<bool>,
 }
 impl Pane {
     pub(super) fn new() -> Rc<Self> {
         let page = gtk::Box::new(gtk::Orientation::Vertical, 4);
         page.set_widget_name("jwm-media-review");
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let actions = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(4)
+            .row_spacing(4)
+            .min_children_per_line(1)
+            .max_children_per_line(6)
+            .build();
         let whole = gtk::ToggleButton::with_label("整段循环");
         whole.set_widget_name("jwm-media-review-loop");
         let a = gtk::Button::with_label("设 A");
@@ -38,14 +47,17 @@ impl Pane {
         ab.set_widget_name("jwm-media-review-ab");
         let copy = gtk::Button::with_label("复制当前帧 PNG");
         copy.set_widget_name("jwm-media-review-copy");
+        let save = gtk::Button::with_label("保存当前帧 PNG…");
+        save.set_widget_name("jwm-media-review-save");
         for button in [
             whole.clone().upcast::<gtk::Widget>(),
             a.clone().upcast(),
             b.clone().upcast(),
             ab.clone().upcast(),
             copy.clone().upcast(),
+            save.clone().upcast(),
         ] {
-            actions.append(&button);
+            actions.insert(&button, -1);
         }
         page.append(&actions);
         let frame_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -73,12 +85,15 @@ impl Pane {
             b,
             ab,
             copy,
+            save,
+            save_cancel: RefCell::default(),
             status,
             stream: RefCell::default(),
             start: Cell::new(None),
             end: Cell::new(None),
             timer: RefCell::default(),
             last_seek: Cell::new(None),
+            changing_whole: Cell::new(false),
         });
         for (button, delta) in &pane.steps {
             let weak = Rc::downgrade(&pane);
@@ -107,6 +122,19 @@ impl Pane {
                     stream.set_loop(button.is_active());
                 }
                 p.last_seek.set(None);
+                if !p.changing_whole.get() {
+                    let mut window = p
+                        .page
+                        .root()
+                        .and_then(|root| root.downcast::<gtk::Window>().ok());
+                    while let Some(parent) = window {
+                        if let Some(app) = parent.application() {
+                            crate::view_preferences::remember_media_loop(&app, button.is_active());
+                            break;
+                        }
+                        window = parent.transient_for();
+                    }
+                }
             }
         });
         let weak = Rc::downgrade(&pane);
@@ -117,7 +145,7 @@ impl Pane {
                         button.set_active(false);
                         p.status.set_text("先设 A，再在更后的位置设 B。");
                     } else {
-                        p.whole.set_active(false);
+                        p.set_whole(false);
                     }
                 }
                 p.last_seek.set(None);
@@ -125,43 +153,135 @@ impl Pane {
         });
         let weak = Rc::downgrade(&pane);
         pane.copy.connect_clicked(move |button| {
-            if let Some(p) = weak.upgrade() {
-                let texture = p
-                    .stream
-                    .borrow()
-                    .as_ref()
-                    .and_then(|s| s.current_image().downcast::<gdk::Texture>().ok());
-                if let Some(texture) = texture {
-                    let png = gdk::pixbuf_get_from_texture(&texture)
-                        .and_then(|pixbuf| pixbuf.save_to_bufferv("png", &[]).ok());
-                    if let Some(png) = png {
-                        let providers = [
-                            gdk::ContentProvider::for_bytes(
-                                "image/png",
-                                &glib::Bytes::from_owned(png),
-                            ),
-                            gdk::ContentProvider::for_value(&texture.to_value()),
-                        ];
-                        if button
-                            .clipboard()
-                            .set_content(Some(&gdk::ContentProvider::new_union(&providers)))
-                            .is_ok()
-                        {
-                            p.status.set_text("已复制当前解码帧 PNG（原始像素尺寸）。");
-                        } else {
-                            p.status.set_text("无法复制当前帧。");
-                        }
+            let Some(p) = weak.upgrade() else { return };
+            match p.capture() {
+                Ok((texture, png)) => {
+                    let providers = [
+                        gdk::ContentProvider::for_bytes("image/png", &glib::Bytes::from_owned(png)),
+                        gdk::ContentProvider::for_value(&texture.to_value()),
+                    ];
+                    if button
+                        .clipboard()
+                        .set_content(Some(&gdk::ContentProvider::new_union(&providers)))
+                        .is_ok()
+                    {
+                        p.status.set_text("已复制当前解码帧 PNG（原始像素尺寸）。");
                     } else {
-                        p.status.set_text("无法编码当前帧 PNG。");
+                        p.status.set_text("无法复制当前帧。");
                     }
-                } else {
-                    p.status.set_text("尚无已解码的视频帧。")
                 }
+                Err(error) => p.status.set_text(&error),
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.save.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                p.save_frame();
             }
         });
         pane.clear();
         pane
     }
+    fn capture(&self) -> Result<(gdk::Texture, Vec<u8>), String> {
+        let texture = self
+            .stream
+            .borrow()
+            .as_ref()
+            .and_then(|stream| stream.current_image().downcast::<gdk::Texture>().ok())
+            .ok_or("尚无已解码的视频帧。")?;
+        let png = gdk::pixbuf_get_from_texture(&texture)
+            .ok_or("无法读取当前帧。")?
+            .save_to_bufferv("png", &[])
+            .map_err(|e| e.to_string())?;
+        Ok((texture, png))
+    }
+    fn save_frame(self: &Rc<Self>) {
+        let (_, png) = match self.capture() {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.status.set_text(&error);
+                return;
+            }
+        };
+        let Some(parent) = self
+            .page
+            .root()
+            .and_then(|root| root.downcast::<gtk::Window>().ok())
+        else {
+            return;
+        };
+        if let Some(cancel) = self.save_cancel.take() {
+            cancel.cancel();
+        }
+        let cancel = gio::Cancellable::new();
+        self.save_cancel.replace(Some(cancel.clone()));
+        let dialog = gtk::FileChooserNative::builder()
+            .title("保存当前帧 PNG（新文件）")
+            .action(gtk::FileChooserAction::Save)
+            .transient_for(&parent)
+            .modal(true)
+            .accept_label("保存")
+            .cancel_label("取消")
+            .build();
+        dialog.set_current_name("video-frame.png");
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("PNG 图片"));
+        filter.add_mime_type("image/png");
+        filter.add_pattern("*.png");
+        dialog.add_filter(&filter);
+        let close_cancel = cancel.clone();
+        let handler = parent.connect_unmap(move |_| close_cancel.cancel());
+        let parent = parent.downgrade();
+        let weak = Rc::downgrade(self);
+        let bytes = RefCell::new(Some(png));
+        let handler = RefCell::new(Some(handler));
+        dialog.connect_response(move |dialog, response| {
+            let path = dialog.file().and_then(|file| file.path());
+            dialog.destroy();
+            let connection = handler.take();
+            if response != gtk::ResponseType::Accept
+                || cancel.is_cancelled()
+                || parent.upgrade().is_none()
+            {
+                cancel.cancel();
+                if let (Some(parent), Some(handler)) = (parent.upgrade(), connection) {
+                    parent.disconnect(handler);
+                }
+                return;
+            }
+            let (Some(path), Some(png)) = (path, bytes.take()) else {
+                return;
+            };
+            let weak = weak.clone();
+            let parent = parent.clone();
+            let cancel = cancel.clone();
+            glib::spawn_future_local(async move {
+                let worker_cancel = cancel.clone();
+                let result =
+                    gio::spawn_blocking(move || save_png_new(&path, &png, &worker_cancel)).await;
+                if let (Some(parent), Some(handler)) = (parent.upgrade(), connection) {
+                    parent.disconnect(handler);
+                }
+                if let Some(pane) = weak.upgrade().filter(|_| {
+                    !cancel.is_cancelled()
+                        && parent.upgrade().is_some_and(|window| window.is_visible())
+                }) {
+                    pane.status.set_text(&match result {
+                        Ok(Ok(())) => "已保存当前帧 PNG。".to_owned(),
+                        Ok(Err(error)) => format!("保存失败（不会覆盖已有文件）：{error}"),
+                        Err(_) => "保存任务未完成。".to_owned(),
+                    });
+                }
+            });
+        });
+        dialog.show();
+    }
+    fn set_whole(&self, active: bool) {
+        let previous = self.changing_whole.replace(true);
+        self.whole.set_active(active);
+        self.changing_whole.set(previous);
+    }
+
     pub(super) fn widget(&self) -> &gtk::Box {
         &self.page
     }
@@ -169,6 +289,9 @@ impl Pane {
         self.clear();
         let Some(stream) = stream else { return };
         self.stream.replace(Some(stream.clone()));
+        let looping = crate::view_preferences::media_loop();
+        self.set_whole(looping);
+        stream.set_loop(looping);
         self.page.set_sensitive(true);
         let weak = Rc::downgrade(self);
         let timer = glib::timeout_add_local(Duration::from_millis(40), move || {
@@ -181,7 +304,38 @@ impl Pane {
         self.timer.replace(Some(timer));
         self.tick();
     }
+    /// Pause review polling during a compatible-decoder swap, retaining marks.
+    pub(super) fn suspend(&self) {
+        if let Some(cancel) = self.save_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(timer) = self.timer.take() {
+            timer.remove();
+        }
+        if let Some(stream) = self.stream.take() {
+            stream.set_loop(false);
+        }
+        self.last_seek.set(None);
+        self.page.set_sensitive(false);
+    }
+    /// Same source, new decoder: keep review marks while replacing actual stream.
+    pub(super) fn replace_stream(self: &Rc<Self>, stream: &Stream) {
+        let state = (
+            self.start.get(),
+            self.end.get(),
+            self.whole.is_active(),
+            self.ab.is_active(),
+        );
+        self.set_stream(Some(stream));
+        self.start.set(state.0);
+        self.end.set(state.1);
+        self.set_whole(state.2);
+        self.ab.set_active(state.3);
+    }
     pub(super) fn clear(&self) {
+        if let Some(cancel) = self.save_cancel.take() {
+            cancel.cancel();
+        }
         if let Some(timer) = self.timer.take() {
             timer.remove();
         }
@@ -191,7 +345,7 @@ impl Pane {
         self.start.set(None);
         self.end.set(None);
         self.last_seek.set(None);
-        self.whole.set_active(false);
+        self.set_whole(false);
         self.ab.set_active(false);
         self.page.set_sensitive(false);
         self.status.set_text("");
@@ -208,7 +362,7 @@ impl Pane {
             return;
         };
         self.ab.set_active(false);
-        self.whole.set_active(false);
+        self.set_whole(false);
         stream.pause();
         let target = pts
             .saturating_add(interval.saturating_mul(delta))
@@ -264,8 +418,9 @@ impl Pane {
         ] {
             widget.set_sensitive(seekable);
         }
-        self.copy
-            .set_sensitive(stream.current_image().is::<gdk::Texture>());
+        let has_frame = stream.current_image().is::<gdk::Texture>();
+        self.copy.set_sensitive(has_frame);
+        self.save.set_sensitive(has_frame);
         for (button, _) in &self.steps {
             button.set_sensitive(
                 seekable
@@ -300,6 +455,9 @@ impl Pane {
 }
 impl Drop for Pane {
     fn drop(&mut self) {
+        if let Some(cancel) = self.save_cancel.get_mut().take() {
+            cancel.cancel();
+        }
         if let Some(stream) = self.stream.get_mut().take() {
             stream.set_loop(false);
         }
@@ -313,9 +471,74 @@ fn label(time: Option<i64>) -> String {
         .unwrap_or_else(|| "未设置".into())
 }
 
+fn save_png_new(
+    path: &std::path::Path,
+    bytes: &[u8],
+    cancel: &gio::Cancellable,
+) -> std::io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let check = || {
+        if cancel.is_cancelled() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "已取消保存",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("请选择本地目录"))?;
+    let temporary = parent.join(format!(
+        ".jwm-frame-{}.tmp",
+        jwm_knowledge::markdown::new_id().map_err(std::io::Error::other)?
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        check()?;
+        std::fs::hard_link(&temporary, path)
+    })();
+    let _ = std::fs::remove_file(temporary);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_save_is_atomic_private_create_new_and_cancellable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!(
+            "jwm-frame-test-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("frame.png");
+        let cancel = gio::Cancellable::new();
+        save_png_new(&file, b"PNG fixture", &cancel).unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(save_png_new(&file, b"replace", &cancel).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"PNG fixture");
+        let link = root.join("link.png");
+        symlink(&file, &link).unwrap();
+        assert!(save_png_new(&link, b"replace", &cancel).is_err());
+        cancel.cancel();
+        assert!(save_png_new(&root.join("cancelled.png"), b"data", &cancel).is_err());
+        assert!(!root.join("cancelled.png").exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     fn until(check: impl Fn() -> bool) {
         let end = std::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -454,6 +677,18 @@ mod tests {
         until(|| !stream.is_seeking() && stream.timestamp() > 2_500_000);
         stream.play();
         until(|| stream.timestamp() < 500_000 && stream.is_playing());
+        let saved = directory.join("saved-frame.png");
+        let (_, png) = pane.capture().unwrap();
+        save_png_new(&saved, &png, &gio::Cancellable::new()).unwrap();
+        let saved_texture = gdk::Texture::from_file(&gio::File::for_path(&saved)).unwrap();
+        assert_eq!((saved_texture.width(), saved_texture.height()), (96, 64));
+        let marks = pane.range();
+        pane.suspend();
+        assert!(!stream.is_loop());
+        assert_eq!(pane.range(), marks);
+        pane.replace_stream(&stream);
+        assert!(stream.is_loop());
+        assert_eq!(pane.range(), marks);
         pane.clear();
         assert!(!stream.is_loop());
         assert!(pane.timer.borrow().is_none());
@@ -465,3 +700,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 }
+
+#[cfg(test)]
+mod loop_tests;

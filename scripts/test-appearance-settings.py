@@ -71,17 +71,13 @@ def main():
     text=fixture.edit_setting(text,"desktop_shell","enabled","false",required=False)
     text=fixture.edit_setting(text,"behavior","compositor","true")
     if args.textured_launcher:
-        wallpaper=private/"config/jwm/lens-pattern.png"
+        # Materialize the generated session's native default in its private config.
+        wallpaper=private/"config/jwm/wallpaper.jpg"
         width,height=1280,800
         palette=(bytes((26,46,90)),bytes((45,119,155)),bytes((111,67,137)),bytes((207,127,79)))
         pixels=b"".join(palette[((x+2*y)//43)%len(palette)] for y in range(height) for x in range(width))
         ppm=f"P6\n{width} {height}\n255\n".encode()+pixels
-        subprocess.run(["convert","ppm:-",str(wallpaper)],input=ppm,env=env,check=True,timeout=10)
-        if re.search(r"(?m)^wallpaper\s*=",text):
-            text=fixture.edit_setting(text,"behavior","wallpaper",json.dumps(str(wallpaper)))
-        else:
-            assert text.splitlines().count("[behavior]")==1
-            text=text.replace("[behavior]\n",f"[behavior]\nwallpaper = {json.dumps(str(wallpaper))}\n",1)
+        subprocess.run(["convert","ppm:-","-quality","98",str(wallpaper)],input=ppm,env=env,check=True,timeout=10)
         report["fixture_pixels_sha256"]=hashlib.sha256(pixels).hexdigest()
     config.write_text("# retained personal configuration note\n"+text)
     config.chmod(0o600)
@@ -127,7 +123,25 @@ def main():
             fixture.command(path,"togglefloating",{})
             subprocess.run(["xdotool","windowsize",window,"400","100"],env=env,check=True,timeout=5)
             subprocess.run(["xdotool","windowmove",window,"440","600"],env=env,check=True,timeout=5)
-            capture("pattern-desktop")
+            # The rendered bands, not file creation, establish a valid fixture.
+            def visible_wallpaper():
+                png=out/"pattern-desktop.png"
+                subprocess.run(["import","-window","root",str(png)],env=env,check=True,capture_output=True,timeout=5)
+                row=subprocess.check_output(["convert",str(png),"-crop","800x1+240+300","-depth","8","RGB:-"],env=env,timeout=5)
+                if len(row)!=800*3:
+                    return False
+                counts=[0]*len(palette)
+                for index in range(0,len(row),3):
+                    rgb=row[index:index+3]
+                    distances=[sum((a-b)**2 for a,b in zip(rgb,color)) for color in palette]
+                    nearest=min(range(len(palette)),key=distances.__getitem__)
+                    if distances[nearest] < 24**2:
+                        counts[nearest]+=1
+                if min(counts)<60:
+                    return False
+                report["wallpaper_band_pixels"]=counts
+                return True
+            wait(visible_wallpaper,"presented synthetic wallpaper bands")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         if args.probe_launcher_glass:

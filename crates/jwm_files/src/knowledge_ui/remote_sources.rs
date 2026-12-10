@@ -2,6 +2,7 @@
 
 mod browser_controls;
 mod command_profile;
+pub(in crate::knowledge_ui) mod history;
 pub(in crate::knowledge_ui) mod marks;
 pub(in crate::knowledge_ui) mod media;
 mod pdf;
@@ -148,6 +149,64 @@ impl Embedded {
             session.set_browser_visible(false);
             session.preview_result(root, target, remember);
         }
+    }
+
+    pub(super) fn open_selected_file(&self, root: RemoteLocation, target: RemoteLocation) -> bool {
+        let Some(session) = self.session.borrow().clone() else {
+            return false;
+        };
+        let matches = |session: &Session, root: &RemoteLocation, target: &RemoteLocation| {
+            !session.stale_listing.get()
+                && session.root.borrow().as_ref() == Some(root)
+                && session.selected.borrow().as_ref().is_some_and(|entry| {
+                    entry.kind == RemoteEntryKind::File
+                        && session
+                            .current
+                            .borrow()
+                            .as_ref()
+                            .and_then(|current| current.child(&entry.name))
+                            .as_ref()
+                            == Some(target)
+                })
+        };
+        if !matches(&session, &root, &target) {
+            return false;
+        }
+        let space = session.space;
+        let epoch = session.epoch.get();
+        let weak = Rc::downgrade(&session);
+        glib::spawn_future_local(async move {
+            let cancel = gio::Cancellable::new();
+            let checked = glib::future_with_timeout(Duration::from_secs(30), async {
+                verify_saved_root(space, &root).await?;
+                marks::verify(
+                    &marks::Target {
+                        root: root.clone(),
+                        location: target.clone(),
+                        kind: RemoteEntryKind::File,
+                    },
+                    &cancel,
+                )
+                .await?;
+                verify_saved_root(space, &root).await
+            })
+            .await;
+            let Some(session) = weak
+                .upgrade()
+                .filter(|session| session.epoch.get() == epoch && matches(session, &root, &target))
+            else {
+                return;
+            };
+            match checked {
+                Ok(Ok(())) => session.open_selected(),
+                Ok(Err(error)) => session.status.set_text(&error),
+                Err(_) => {
+                    cancel.cancel();
+                    session.status.set_text("核对远程文件超时。");
+                }
+            }
+        });
+        true
     }
 
     pub(super) fn stop(&self) {
@@ -1505,7 +1564,7 @@ impl Session {
             };
             self.preview.set_visible_child_name("media");
             self.media
-                .open(root, target, is_video(Path::new(&entry.name)));
+                .open(self.space, root, target, is_video(Path::new(&entry.name)));
             return;
         }
         if Path::new(&entry.name)

@@ -16,6 +16,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod history;
+pub(in crate::knowledge_ui) use history::{HistoryOutcome, visit_history};
+
 const MAX_FILES: usize = 120_000;
 const GENERATED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "dist", "build"];
 

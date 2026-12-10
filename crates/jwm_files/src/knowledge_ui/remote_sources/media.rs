@@ -336,6 +336,14 @@ fn write_media_bytes(
     Ok(())
 }
 
+#[derive(Clone)]
+struct Selection {
+    space: jwm_knowledge::store::SpaceId,
+    root: RemoteLocation,
+    target: RemoteLocation,
+    video: bool,
+}
+
 pub(super) struct Pane {
     page: gtk::Box,
     video: gtk::Video,
@@ -349,6 +357,13 @@ pub(super) struct Pane {
     bridge: RefCell<Option<Bridge>>,
     cancel: RefCell<Option<gio::Cancellable>>,
     epoch: Cell<u64>,
+    source: RefCell<Option<Selection>>,
+    compatibility: RefCell<Option<crate::knowledge_ui::media_compat::Prepared>>,
+    compatibility_cancel: RefCell<Option<gio::Cancellable>>,
+    compatibility_attempted: Cell<bool>,
+    fallback: gtk::Button,
+    fallback_cancel: gtk::Button,
+    fallback_status: gtk::Label,
 }
 
 impl Pane {
@@ -372,6 +387,22 @@ impl Pane {
         top.append(&rate);
         top.append(&status);
         page.append(&top);
+        let fallback_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let fallback = gtk::Button::with_label("兼容播放 / 重试");
+        fallback.set_widget_name("jwm-knowledge-remote-media-compat");
+        fallback.set_sensitive(false);
+        let fallback_cancel = gtk::Button::with_label("取消转换");
+        fallback_cancel.set_widget_name("jwm-knowledge-remote-media-compat-cancel");
+        fallback_cancel.set_visible(false);
+        let fallback_status = gtk::Label::new(None);
+        fallback_status.set_wrap(true);
+        fallback_status.set_xalign(0.0);
+        fallback_status.set_widget_name("jwm-knowledge-remote-media-compat-status");
+        fallback_row.append(&fallback);
+        fallback_row.append(&fallback_cancel);
+        fallback_row.append(&fallback_status);
+        page.append(&fallback_row);
+
         let video = gtk::Video::builder()
             .autoplay(false)
             .hexpand(true)
@@ -401,6 +432,31 @@ impl Pane {
             bridge: RefCell::default(),
             cancel: RefCell::default(),
             epoch: Cell::default(),
+            source: RefCell::default(),
+            compatibility: RefCell::default(),
+            compatibility_cancel: RefCell::default(),
+            compatibility_attempted: Cell::new(false),
+            fallback,
+            fallback_cancel,
+            fallback_status,
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.fallback.connect_clicked(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                pane.start_compatibility();
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.fallback_cancel.connect_clicked(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                pane.epoch.set(pane.epoch.get().wrapping_add(1));
+                if let Some(cancel) = pane.compatibility_cancel.take() {
+                    cancel.cancel();
+                }
+                pane.fallback.set_sensitive(pane.source.borrow().is_some());
+                pane.fallback_cancel.set_visible(false);
+                pane.fallback_status.set_text("已取消兼容转换，可重试。");
+            }
         });
         let weak = Rc::downgrade(&pane);
         pane.play.connect_clicked(move |_| {
@@ -438,12 +494,25 @@ impl Pane {
         &self.page
     }
 
-    pub(super) fn open(self: &Rc<Self>, root: RemoteLocation, target: RemoteLocation, video: bool) {
+    pub(super) fn open(
+        self: &Rc<Self>,
+        space: jwm_knowledge::store::SpaceId,
+        root: RemoteLocation,
+        target: RemoteLocation,
+        video: bool,
+    ) {
         self.clear();
         if !super::within(&root, &target) {
             self.status.set_text("媒体不在当前远程来源中。");
             return;
         }
+        self.source.replace(Some(Selection {
+            space,
+            root: root.clone(),
+            target: target.clone(),
+            video,
+        }));
+        self.fallback.set_sensitive(true);
         self.video.set_visible(video);
         self.icon.set_visible(!video);
         self.status.set_text("正在连接远程媒体…");
@@ -452,7 +521,13 @@ impl Pane {
         let epoch = self.epoch.get();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result = start(&target, &cancel).await;
+            let result = async {
+                super::verify_saved_root(space, &root).await?;
+                let result = start(&target, &cancel).await?;
+                super::verify_saved_root(space, &root).await?;
+                Ok::<_, String>(result)
+            }
+            .await;
             let Some(pane) = weak.upgrade().filter(|pane| pane.epoch.get() == epoch) else {
                 return;
             };
@@ -464,37 +539,11 @@ impl Pane {
                         Err(error) => {
                             pane.status.set_text(&error);
                             pane.clear_transport();
+                            pane.start_compatibility();
                             return;
                         }
                     };
-                    let _ = stream.set_rate(
-                        pane.rate
-                            .active_id()
-                            .and_then(|rate| rate.parse().ok())
-                            .unwrap_or(1.0),
-                    );
-                    let weak = Rc::downgrade(&pane);
-                    stream.connect_notify_local(None, move |stream, property| {
-                        if property.name() == "playback-rate" {
-                            if let Some(pane) = weak.upgrade() {
-                                pane.rate.set_active_id(Some(&stream.rate().to_string()));
-                            }
-                            return;
-                        }
-                        if matches!(
-                            property.name(),
-                            "prepared" | "playing" | "error" | "ended" | "duration"
-                        ) && let Some(pane) = weak.upgrade()
-                            && pane.stream.borrow().as_ref() == Some(stream)
-                        {
-                            pane.sync();
-                        }
-                    });
-                    pane.review.set_stream(Some(&stream));
-                    pane.stream.replace(Some(stream.clone()));
-                    pane.video.set_media_stream(Some(&stream));
-                    pane.controls.set_media_stream(Some(&stream));
-                    pane.sync();
+                    pane.attach_stream(stream);
                 }
                 Err(error) => {
                     pane.status.set_text(&format!("无法预览远程媒体。{error}"));
@@ -504,16 +553,152 @@ impl Pane {
         });
     }
 
-    fn sync(&self) {
+    fn attach_stream(self: &Rc<Self>, stream: Stream) {
+        let pane = self;
+        let _ = stream.set_rate(
+            pane.rate
+                .active_id()
+                .and_then(|rate| rate.parse().ok())
+                .unwrap_or(1.0),
+        );
+        let weak = Rc::downgrade(&pane);
+        stream.connect_notify_local(None, move |stream, property| {
+            if property.name() == "playback-rate" {
+                if let Some(pane) = weak.upgrade() {
+                    pane.rate.set_active_id(Some(&stream.rate().to_string()));
+                }
+                return;
+            }
+            if matches!(
+                property.name(),
+                "prepared" | "playing" | "error" | "ended" | "duration"
+            ) && let Some(pane) = weak.upgrade()
+            {
+                let current = pane.stream.borrow().as_ref() == Some(stream);
+                if current {
+                    pane.sync();
+                }
+            }
+        });
+        pane.stream.replace(Some(stream.clone()));
+        pane.video.set_media_stream(Some(&stream));
+        pane.controls.set_media_stream(Some(&stream));
+        if pane.compatibility.borrow().is_some() {
+            pane.review.replace_stream(&stream);
+        } else {
+            pane.review.set_stream(Some(&stream));
+        }
+        pane.sync();
+    }
+
+    fn start_compatibility(self: &Rc<Self>) {
+        let Some(source) = self.source.borrow().clone() else {
+            return;
+        };
+        if self.compatibility_cancel.borrow().is_some() {
+            return;
+        }
+        self.compatibility_attempted.set(true);
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        let epoch = self.epoch.get();
+        self.review.suspend();
+        self.clear_decoder();
+        self.clear_transport();
+        self.compatibility.take();
+        let cancel = gio::Cancellable::new();
+        self.compatibility_cancel.replace(Some(cancel.clone()));
+        self.fallback.set_sensitive(false);
+        self.fallback_cancel.set_visible(true);
+        self.fallback_status
+            .set_text("正在校验远程文件并生成兼容格式，请稍候…");
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = async {
+                super::verify_saved_root(source.space, &source.root).await?;
+                if !super::within(&source.root, &source.target) {
+                    return Err("媒体不在当前已保存来源中。".to_owned());
+                }
+                let parent = source.target.parent().ok_or("远程媒体路径无效。")?;
+                super::verify_route(&parent, &cancel).await?;
+                let name = match &source.target {
+                    RemoteLocation::Sftp { path, .. } => path.clone(),
+                    RemoteLocation::Docker(location) => location.path.clone(),
+                };
+                let kind = if source.video {
+                    crate::knowledge_ui::media_compat::OutputKind::Video
+                } else {
+                    crate::knowledge_ui::media_compat::OutputKind::Audio
+                };
+                let prepared = crate::knowledge_ui::media_compat::prepare(
+                    crate::knowledge_ui::media_compat::Input::Remote {
+                        uri: source.target.uri(),
+                        name,
+                    },
+                    kind,
+                    &cancel,
+                )
+                .await?;
+                if cancel.is_cancelled() {
+                    return Err("兼容转换已取消。".to_owned());
+                }
+                super::verify_saved_root(source.space, &source.root).await?;
+                super::verify_route(&parent, &cancel).await?;
+                if remote_ssh::nofollow_kind(&source.target.uri(), &cancel).await?
+                    != Some(crate::remote_location::RemoteEntryKind::File)
+                {
+                    return Err("远程媒体已移除或不再是普通文件。".to_owned());
+                }
+                Ok::<_, String>(prepared)
+            }
+            .await;
+            let Some(pane) = weak.upgrade().filter(|pane| pane.epoch.get() == epoch) else {
+                return;
+            };
+            pane.compatibility_cancel.take();
+            pane.fallback.set_sensitive(true);
+            pane.fallback_cancel.set_visible(false);
+            match result {
+                Ok(prepared) => match Stream::for_uri(&prepared.uri()) {
+                    Ok(stream) => {
+                        pane.compatibility.replace(Some(prepared));
+                        pane.fallback_status
+                            .set_text("兼容格式已就绪；播放速率、循环和帧工具可继续使用。");
+                        pane.attach_stream(stream.clone());
+                        stream.play();
+                    }
+                    Err(error) => pane
+                        .fallback_status
+                        .set_text(&format!("兼容格式仍无法播放：{error}")),
+                },
+                Err(error) => pane
+                    .fallback_status
+                    .set_text(&format!("兼容转换失败：{error}")),
+            }
+        });
+    }
+
+    fn sync(self: &Rc<Self>) {
+        let error = self
+            .stream
+            .borrow()
+            .as_ref()
+            .and_then(|stream| stream.error());
+        if let Some(error) = error {
+            self.play.set_sensitive(false);
+            self.status.set_text(&format!("无法播放远程媒体。{error}"));
+            if !self.compatibility_attempted.get() {
+                self.start_compatibility();
+            } else {
+                self.fallback_status
+                    .set_text("兼容格式仍无法解码，可重试转换或使用系统播放器。");
+            }
+            return;
+        }
+
         let active = self.stream.borrow();
         let Some(stream) = active.as_ref() else {
             return;
         };
-        if let Some(error) = stream.error() {
-            self.play.set_sensitive(false);
-            self.status.set_text(&format!("无法播放远程媒体。{error}"));
-            return;
-        }
         self.play.set_sensitive(true);
         self.play.set_label(if stream.is_playing() {
             "暂停"
@@ -539,15 +724,33 @@ impl Pane {
         self.bridge.take();
     }
 
-    pub(super) fn clear(&self) {
-        self.review.clear();
-        self.epoch.set(self.epoch.get().wrapping_add(1));
+    fn clear_decoder(&self) {
         if let Some(stream) = self.stream.take() {
             stream.pause();
             self.controls.set_media_stream(None::<&gtk::MediaStream>);
             self.video.set_media_stream(None::<&gtk::MediaStream>);
             stream.clear();
         }
+        self.play.set_sensitive(false);
+        self.controls.set_sensitive(false);
+    }
+    fn clear_stream(&self) {
+        self.review.clear();
+        self.clear_decoder();
+    }
+
+    pub(super) fn clear(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        if let Some(cancel) = self.compatibility_cancel.take() {
+            cancel.cancel();
+        }
+        self.clear_stream();
+        self.compatibility.take();
+        self.source.take();
+        self.compatibility_attempted.set(false);
+        self.fallback.set_sensitive(false);
+        self.fallback_cancel.set_visible(false);
+        self.fallback_status.set_text("");
         self.clear_transport();
         self.play.set_sensitive(false);
         self.controls.set_sensitive(false);
@@ -630,6 +833,134 @@ mod tests {
         let mut response = Vec::new();
         socket.read_to_end(&mut response).unwrap();
         response
+    }
+
+    #[test]
+    #[ignore = "requires private loopback SFTP, native GTK and FFmpeg"]
+    fn native_remote_compat_automatic_once_retry_cancel_and_revoke() {
+        gtk::init().unwrap();
+        let root = super::super::parse_root(&std::env::var("JWM_KNOWLEDGE_SFTP_FIXTURE").unwrap())
+            .unwrap();
+        let mut store = jwm_knowledge::store::Store::from_environment().unwrap();
+        let space = store
+            .create_space("Remote compatibility acceptance")
+            .unwrap();
+        store.add_remote_source(space, &root.uri()).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.RemoteCompatAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let pane = Pane::new();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .child(pane.widget())
+            .default_width(760)
+            .default_height(640)
+            .build();
+        window.present();
+        glib::MainContext::default()
+            .block_on(remote_ssh::ensure_history_mount(
+                &root.uri(),
+                &window,
+                &gio::Cancellable::new(),
+            ))
+            .unwrap();
+        fn until(check: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                while glib::MainContext::default().pending() {
+                    glib::MainContext::default().iteration(false);
+                }
+                if check() {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "remotecompatibilitystate didnotsettle"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let target = root.child(std::ffi::OsStr::new("sample.mp4")).unwrap();
+        pane.open(space, root.clone(), target.clone(), true);
+        until(|| {
+            pane.stream
+                .borrow()
+                .as_ref()
+                .is_some_and(|stream| stream.is_prepared())
+        });
+        pane.rate.set_active_id(Some("1.5"));
+        let mut widgets = vec![pane.review.widget().clone().upcast::<gtk::Widget>()];
+        let mut loop_button = None;
+        while let Some(widget) = widgets.pop() {
+            if widget.widget_name() == "jwm-media-review-loop" {
+                loop_button = widget.clone().downcast::<gtk::ToggleButton>().ok();
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                widgets.push(widget);
+            }
+        }
+        loop_button.unwrap().set_active(true);
+        let original = pane.stream.borrow().clone().unwrap();
+        original.set_error(glib::Error::new(
+            gio::IOErrorEnum::NotSupported,
+            "fixture decoder error",
+        ));
+        until(|| {
+            pane.compatibility.borrow().is_some()
+                && pane
+                    .stream
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|stream| stream.is_prepared())
+        });
+        assert!(pane.compatibility_attempted.get());
+        assert!(pane.compatibility_cancel.borrow().is_none());
+        assert!(!pane.fallback_cancel.is_visible());
+        let path = pane
+            .compatibility
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_path_buf();
+        assert!(path.exists());
+        assert!(pane.fallback_status.text().contains("兼容格式已就绪"));
+        let converted = pane.stream.borrow().clone().unwrap();
+        assert_eq!(converted.rate(), 1.5);
+        assert!(converted.has_video());
+        assert!(
+            converted.is_loop(),
+            "decoder swap must preserve whole-loop setting"
+        );
+        converted.set_error(glib::Error::new(
+            gio::IOErrorEnum::NotSupported,
+            "fixture repeated decoder error",
+        ));
+        assert!(pane.compatibility_cancel.borrow().is_none());
+        assert_eq!(pane.compatibility.borrow().as_ref().unwrap().path(), path);
+        assert!(pane.fallback_status.text().contains("仍无法解码"));
+        pane.fallback.emit_clicked();
+        assert!(pane.compatibility_cancel.borrow().is_some());
+        pane.fallback_cancel.emit_clicked();
+        assert!(pane.compatibility_cancel.borrow().is_none());
+        assert!(pane.fallback_status.text().contains("已取消"));
+        pane.clear();
+        assert!(!path.exists());
+        assert!(pane.source.borrow().is_none());
+        assert!(pane.stream.borrow().is_none());
+        assert!(!pane.fallback.is_sensitive());
+        store.remove_remote_source(space, &root.uri()).unwrap();
+        pane.open(space, root, target, true);
+        pane.fallback.emit_clicked();
+        until(|| pane.compatibility_cancel.borrow().is_none());
+        assert!(pane.compatibility.borrow().is_none());
+        assert!(pane.fallback_status.text().contains("移除"));
+        pane.clear();
+        window.close();
     }
 
     #[test]
@@ -754,7 +1085,10 @@ mod tests {
         let pane = Pane::new();
         window.set_child(Some(pane.widget()));
         let video_target = root.child(std::ffi::OsStr::new("sample.mp4")).unwrap();
-        pane.open(root.clone(), video_target, true);
+        let mut store = jwm_knowledge::store::Store::from_environment().unwrap();
+        let space = store.create_space("Remote playback grant").unwrap();
+        store.add_remote_source(space, &root.uri()).unwrap();
+        pane.open(space, root.clone(), video_target, true);
         let deadline = Instant::now() + Duration::from_secs(15);
         while !pane.play.is_sensitive() && Instant::now() < deadline {
             while context.pending() {
