@@ -83,12 +83,10 @@ pub(super) fn present(source: &Rc<Session>) {
     window.set_widget_name("jwm-knowledge-remote-search-window");
     crate::browser_chrome::style(&window);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    for side in [&body] {
-        side.set_margin_start(12);
-        side.set_margin_end(12);
-        side.set_margin_top(12);
-        side.set_margin_bottom(12);
-    }
+    body.set_margin_start(12);
+    body.set_margin_end(12);
+    body.set_margin_top(12);
+    body.set_margin_bottom(12);
     let query = gtk::Entry::builder()
         .placeholder_text("搜索文件名、路径或正文")
         .hexpand(true)
@@ -911,10 +909,10 @@ mod tests {
     fn find<T: IsA<gtk::Widget> + Clone + 'static>(root: &gtk::Widget, name: &str) -> Option<T> {
         let mut pending = vec![root.clone()];
         while let Some(widget) = pending.pop() {
-            if widget.widget_name() == name {
-                if let Ok(typed) = widget.clone().downcast::<T>() {
-                    return Some(typed);
-                }
+            if widget.widget_name() == name
+                && let Ok(typed) = widget.clone().downcast::<T>()
+            {
+                return Some(typed);
             }
             let mut child = widget.first_child();
             while let Some(widget) = child {

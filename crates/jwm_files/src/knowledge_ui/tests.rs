@@ -3417,7 +3417,9 @@ fn native_knowledge_media_preview_plays_without_collection_and_stops_on_selectio
             let mut pixels = vec![0; texture.width() as usize * texture.height() as usize * 4];
             texture.download(&mut pixels, texture.width() as usize * 4);
             pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80)
         },
         "decoded blue video frame renders through the GTK preview surface",
