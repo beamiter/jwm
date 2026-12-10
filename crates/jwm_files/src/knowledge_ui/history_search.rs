@@ -61,6 +61,35 @@ pub(super) struct Page {
     pub coverage: Vec<Coverage>,
     pub partial: bool,
 }
+/// Invalidated navigation requires a fresh first page. Retryable read failures
+/// retain their separate identity; UI code must never inspect display text.
+#[derive(Debug)]
+pub(super) enum PageError {
+    CursorInvalidated,
+    Other(String),
+}
+impl std::fmt::Display for PageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CursorInvalidated => {
+                f.write_str("历史查询条件或来源授权已改变，请从第一页重新查询。")
+            }
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for PageError {}
+impl From<String> for PageError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+impl From<&str> for PageError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Cursor {
     space: SpaceId,
@@ -228,27 +257,37 @@ fn binding(request: &Request, sources: &[model::Source]) -> Vec<u8> {
     out
 }
 
+fn cursor_binding(
+    space: SpaceId,
+    request: &Request,
+    sources: &[model::Source],
+    after: Option<&Cursor>,
+) -> Result<Vec<u8>, PageError> {
+    let expected = binding(request, sources);
+    if after.is_some_and(|cursor| cursor.space != space || cursor.binding.as_ref() != &expected) {
+        return Err(PageError::CursorInvalidated);
+    }
+    Ok(expected)
+}
+
 pub(super) async fn search(
     space: SpaceId,
     parent: &gtk::ApplicationWindow,
     request: &Request,
     after: Option<&Cursor>,
     cancel: &gio::Cancellable,
-) -> Result<Page, String> {
+) -> Result<Page, PageError> {
     if request.query.len() > 4096 || !model::KINDS.iter().any(|(kind, _)| *kind == request.kind) {
         return Err("历史查询条件无效。".into());
     }
     let sources = model::sources(space).await?;
-    let expected = binding(request, &sources);
-    if after.is_some_and(|cursor| cursor.space != space || cursor.binding.as_ref() != &expected) {
-        return Err("历史查询条件或来源授权已改变，请从第一页重新查询。".into());
-    }
+    let expected = cursor_binding(space, request, &sources, after)?;
     let sources = sources
         .into_iter()
         .filter(|source| selected(source, &request.scope))
         .collect::<Vec<_>>();
     if sources.is_empty() && matches!(request.scope, model::Scope::Source(_)) {
-        return Err("查询来源已移除。".into());
+        return Err(PageError::CursorInvalidated);
     }
     let mut ranker = Ranker::new(request, after.map(|cursor| cursor.key.clone()));
     let mut coverage = Vec::new();
@@ -348,7 +387,7 @@ pub(super) async fn search(
     }
     let authorized = model::sources(space).await?;
     if binding(request, &authorized) != expected {
-        return Err("来源授权在历史查询期间已改变，请重新查询。".into());
+        return Err(PageError::CursorInvalidated);
     }
     let partial = coverage
         .iter()
@@ -484,6 +523,58 @@ mod tests {
         );
         tracked.push(c);
         assert_eq!(tracked.best.len(), 1);
+    }
+    #[test]
+    fn stale_cursor_errors_are_typed_and_read_failures_remain_retryable() {
+        let directory = std::env::temp_dir().join(format!(
+            "jwm-cursor-errors-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        let store = Store::at(&directory).unwrap();
+        let first_space = store.create_space("first").unwrap();
+        let second_space = store.create_space("second").unwrap();
+        let request = Request::default();
+        let source = candidate("root", "a.md", 1).hit.source;
+        let cursor = Cursor {
+            space: first_space,
+            binding: Rc::new(binding(&request, std::slice::from_ref(&source))),
+            key: Key::of(&candidate("root", "a.md", 1)),
+        };
+        assert!(
+            cursor_binding(
+                first_space,
+                &request,
+                std::slice::from_ref(&source),
+                Some(&cursor)
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            cursor_binding(first_space, &request, &[], Some(&cursor)),
+            Err(PageError::CursorInvalidated)
+        ));
+        assert!(matches!(
+            cursor_binding(
+                first_space,
+                &Request {
+                    oldest: true,
+                    ..request.clone()
+                },
+                std::slice::from_ref(&source),
+                Some(&cursor)
+            ),
+            Err(PageError::CursorInvalidated)
+        ));
+        assert!(matches!(
+            cursor_binding(second_space, &request, &[source], Some(&cursor)),
+            Err(PageError::CursorInvalidated)
+        ));
+        assert!(matches!(
+            PageError::from("connection offline".to_string()),
+            PageError::Other(_)
+        ));
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn cursor_binding_detects_replaced_local_identity_removed_root_and_request_changes() {

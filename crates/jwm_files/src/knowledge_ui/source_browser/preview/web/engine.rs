@@ -34,7 +34,58 @@ type EvaluateFinish =
 type RegisterCors = unsafe extern "C" fn(Pointer, *const c_char);
 type RegisterScheme = unsafe extern "C" fn(Pointer, *const c_char, SchemeHandler, Pointer, Notify);
 
+type FindSearch = unsafe extern "C" fn(Pointer, *const c_char, u32, u32);
+struct FindApi {
+    get: GetObject,
+    search: FindSearch,
+    finish: Notify,
+    next: Notify,
+    previous: Notify,
+}
+fn find_api(library: Pointer) -> Option<FindApi> {
+    fn symbol(library: Pointer, name: &CStr) -> Option<Pointer> {
+        let entry = unsafe { libc::dlsym(library, name.as_ptr()) };
+        (!entry.is_null()).then_some(entry)
+    }
+    // Signatures and guint/FindOptions widths match installed WebKitGTK6 public
+    // WebKitFindController.h and WebKit-6.0.gir. Missing find symbols do not
+    // disable the existing isolated renderer.
+    Some(FindApi {
+        get: unsafe {
+            std::mem::transmute::<Pointer, GetObject>(symbol(
+                library,
+                c"webkit_web_view_get_find_controller",
+            )?)
+        },
+        search: unsafe {
+            std::mem::transmute::<Pointer, FindSearch>(symbol(
+                library,
+                c"webkit_find_controller_search",
+            )?)
+        },
+        finish: unsafe {
+            std::mem::transmute::<Pointer, Notify>(symbol(
+                library,
+                c"webkit_find_controller_search_finish",
+            )?)
+        },
+        next: unsafe {
+            std::mem::transmute::<Pointer, Notify>(symbol(
+                library,
+                c"webkit_find_controller_search_next",
+            )?)
+        },
+        previous: unsafe {
+            std::mem::transmute::<Pointer, Notify>(symbol(
+                library,
+                c"webkit_find_controller_search_previous",
+            )?)
+        },
+    })
+}
+
 struct Api {
+    find: Option<FindApi>,
     view_type: unsafe extern "C" fn() -> glib::ffi::GType,
     context: Constructor,
     session: Constructor,
@@ -100,6 +151,7 @@ fn api() -> Option<&'static Api> {
             }};
         }
         Some(Api {
+            find: find_api(library),
             view_type: symbol!(
                 "webkit_web_view_get_type",
                 unsafe extern "C" fn() -> glib::ffi::GType
@@ -177,6 +229,52 @@ fn api() -> Option<&'static Api> {
         })
     })
     .as_ref()
+}
+
+pub(super) struct Finder {
+    object: glib::Object,
+    _view: gtk::Widget,
+}
+impl Finder {
+    pub(super) fn object(&self) -> &glib::Object {
+        &self.object
+    }
+    pub(super) fn search(&self, text: &str, case: bool) -> bool {
+        let Some(find) = api().and_then(|api| api.find.as_ref()) else {
+            return false;
+        };
+        if text.is_empty() || text.len() > 4096 {
+            return false;
+        }
+        let Ok(text) = CString::new(text) else {
+            return false;
+        };
+        // CASE_INSENSITIVE=1, WRAP_AROUND=16; bound match highlighting/counting.
+        unsafe {
+            (find.search)(
+                self.object.as_ptr().cast(),
+                text.as_ptr(),
+                16 | u32::from(!case),
+                10000,
+            )
+        };
+        true
+    }
+    pub(super) fn next(&self) {
+        if let Some(find) = api().and_then(|api| api.find.as_ref()) {
+            unsafe { (find.next)(self.object.as_ptr().cast()) };
+        }
+    }
+    pub(super) fn previous(&self) {
+        if let Some(find) = api().and_then(|api| api.find.as_ref()) {
+            unsafe { (find.previous)(self.object.as_ptr().cast()) };
+        }
+    }
+    pub(super) fn finish(&self) {
+        if let Some(find) = api().and_then(|api| api.find.as_ref()) {
+            unsafe { (find.finish)(self.object.as_ptr().cast()) };
+        }
+    }
 }
 
 pub(super) struct Engine {
@@ -290,6 +388,18 @@ impl Engine {
         Ok(Self {
             widget,
             stop_on_drop: true,
+        })
+    }
+
+    pub(super) fn finder(&self) -> Option<Finder> {
+        let find = api()?.find.as_ref()?;
+        let object = unsafe { (find.get)(self.widget.as_ptr().cast()) };
+        if object.is_null() {
+            return None;
+        }
+        Some(Finder {
+            object: unsafe { from_glib_none(object.cast()) },
+            _view: self.widget.clone(),
         })
     }
 
