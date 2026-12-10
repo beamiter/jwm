@@ -1,0 +1,72 @@
+name: Glass on virtual DRM runner feasibility
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/glass-kms-seat-feasibility.yml'
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check isolated VKMS and software rendering prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          work="$RUNNER_TEMP/glass-vkms"
+          mkdir -p "$work"
+          exec > >(tee "$work/preflight.log") 2>&1
+          uname -a
+          cat /etc/os-release
+          printf 'runner=%s candidate=%s\n' "$RUNNER_ENVIRONMENT" "$GITHUB_SHA"
+          if ! modinfo vkms >"$work/vkms-module.txt" 2>&1; then
+            echo 'NO_VKMS_MODULE: this runner cannot exercise a virtual KMS output.'
+            exit 2
+          fi
+          if grep -q '^vkms ' /proc/modules; then
+            echo 'VKMS already in use; leaving existing virtual outputs untouched.'
+            exit 2
+          fi
+          opts=()
+          if modinfo -p vkms | grep -q '^create_default_dev:'; then
+            opts+=(create_default_dev=1)
+          fi
+          printf 'vkms module options: %s\n' "${opts[*]}"
+          sudo -n modprobe vkms "${opts[@]}"
+          trap 'sudo -n modprobe -r vkms' EXIT
+          udevadm settle --timeout=10
+          ls -l /sys/class/drm >"$work/drm-sysfs.txt"
+          if [[ -d /dev/dri ]]; then
+            ls -l /dev/dri >"$work/drm-device-nodes.txt"
+          fi
+          if [[ -r /sys/module/vkms/parameters/create_default_dev ]]; then
+            cat /sys/module/vkms/parameters/create_default_dev >"$work/vkms-default-instance.txt"
+          fi
+          bash scripts/ci-install-deps.sh libdrm-tests libdrm-dev libgbm-dev libegl-dev libgles-dev build-essential pkg-config seatd
+          # The new VKMS platform uses a generic faux bus driver name. Ask
+          # libdrm for DRM driver "vkms" instead of guessing from that symlink.
+          sudo -n modetest -M vkms -c -p | tee "$work/modetest.txt"
+          if ! grep -Eq '[[:space:]]connected[[:space:]]+Virtual-[0-9]+' "$work/modetest.txt"; then
+            echo 'NO_VIRTUAL_CONNECTOR: libdrm did not report a connected VKMS output.'
+            exit 2
+          fi
+          shopt -s nullglob
+          printf 'render nodes present:\n'
+          printf '  %s\n' /dev/dri/renderD*
+          cc -Wall -Wextra -Werror -std=gnu17 scripts/probe-vkms-gbm.c -o "$RUNNER_TEMP/probe-vkms-gbm" \
+            $(pkg-config --cflags --libs libdrm gbm egl glesv2)
+          sudo -n env LIBGL_ALWAYS_SOFTWARE=1 "$RUNNER_TEMP/probe-vkms-gbm" /dev/dri/card* | tee "$work/exact-gbm.txt"
+          echo 'PREFLIGHT_ONLY: exact VKMS GBM, EGL/GLES and buffer allocation completed; JWM output not exercised.'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: glass-vkms-preflight
+          path: ${{ runner.temp }}/glass-vkms
+          if-no-files-found: warn
