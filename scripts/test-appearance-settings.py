@@ -43,24 +43,20 @@ def main():
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
     parser.add_argument("--probe-launcher-glass",action="store_true")
-    parser.add_argument("--launcher-backend",choices=("x11rb","wayland-winit"),default="x11rb")
+    parser.add_argument("--textured-launcher",action="store_true",help="Compare controls over a synthetic wallpaper")
     parser.add_argument("--font-dir",type=Path,action="append",default=[])
     args=parser.parse_args()
-    nested=args.launcher_backend=="wayland-winit"
-    if nested and not args.probe_launcher_glass:
-        parser.error("wayland-winit is only supported for the launcher glass probe")
+    if args.textured_launcher and not args.probe_launcher_glass:
+        parser.error("--textured-launcher requires --probe-launcher-glass")
     binary=args.jwm.resolve(strict=True);out=args.evidence_dir.resolve();out.mkdir(parents=True,exist_ok=False)
     private=Path(tempfile.mkdtemp(prefix="jwm-appearance-"));children=fixture.Children()
-    report={"status":"failed","scope":"isolated_native_wayland_shell" if nested else "isolated_x11_real_keyboard_ui","binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),"startup_settle_ms":args.startup_settle_ms,"steps":[]}
+    report={"status":"failed","scope":"isolated_x11_real_keyboard_ui","binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),"startup_settle_ms":args.startup_settle_ms,"steps":[]}
     env=os.environ.copy()
     for key in list(env):
         if key.startswith(("JWM_","EVA_","OPENAI_","ANTHROPIC_","JTERM_","PULSE_","PIPEWIRE_")) or key in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","XAUTHORITY","DBUS_SESSION_BUS_ADDRESS"):env.pop(key,None)
     for key,leaf in (("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_STATE_HOME","state"),("XDG_DATA_HOME","data"),("XDG_CACHE_HOME","cache"),("XDG_RUNTIME_DIR","runtime")):
         path=private/leaf;path.mkdir(mode=0o700);env[key]=str(path)
     env.update(LIBGL_ALWAYS_SOFTWARE="1",WINIT_UNIX_BACKEND="x11",JWM_COMPOSITOR_API="glx",RUST_LOG="warn",GTK_A11Y="none",GTK_USE_PORTAL="0")
-    if nested:
-        env.pop("JWM_COMPOSITOR_API",None)
-        env.update(WINIT_X11_SCALE_FACTOR="1",DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={private}/absent-system-bus")
     if args.trace_render:env["RUST_LOG"]="warn,ui_frame_trace=debug"
     if args.font_dir:
         from xml.sax.saxutils import escape
@@ -69,12 +65,24 @@ def main():
         env["FONTCONFIG_FILE"]=str(fontconfig)
         report["explicit_fixture_font_dirs"]=[str(path.resolve())for path in args.font_dir]
     (private/"config/jwm").mkdir(mode=0o700)
-    subprocess.run([str(binary),"--backend",args.launcher_backend,"--gen-config"],env=env,check=True,capture_output=True,timeout=30)
+    subprocess.run([str(binary),"--backend","x11rb","--gen-config"],env=env,check=True,capture_output=True,timeout=30)
     config=next((private/"config/jwm").glob("config_*.toml"))
     text=fixture.edit_setting(config.read_text(),"status_bar","show_bar","false")
     text=fixture.edit_setting(text,"desktop_shell","enabled","false",required=False)
-    if not nested:
-        text=fixture.edit_setting(text,"behavior","compositor","true")
+    text=fixture.edit_setting(text,"behavior","compositor","true")
+    if args.textured_launcher:
+        wallpaper=private/"config/jwm/lens-pattern.png"
+        width,height=1280,800
+        palette=(bytes((26,46,90)),bytes((45,119,155)),bytes((111,67,137)),bytes((207,127,79)))
+        pixels=b"".join(palette[((x+2*y)//43)%len(palette)] for y in range(height) for x in range(width))
+        ppm=f"P6\n{width} {height}\n255\n".encode()+pixels
+        subprocess.run(["convert","ppm:-",str(wallpaper)],input=ppm,env=env,check=True,timeout=10)
+        if re.search(r"(?m)^wallpaper\s*=",text):
+            text=fixture.edit_setting(text,"behavior","wallpaper",json.dumps(str(wallpaper)))
+        else:
+            assert text.splitlines().count("[behavior]")==1
+            text=text.replace("[behavior]\n",f"[behavior]\nwallpaper = {json.dumps(str(wallpaper))}\n",1)
+        report["fixture_pixels_sha256"]=hashlib.sha256(pixels).hexdigest()
     config.write_text("# retained personal configuration note\n"+text)
     config.chmod(0o600)
     if args.probe_launcher_glass:
@@ -98,38 +106,28 @@ def main():
     def open_theme():
         key("alt+F10");wait(lambda:query("get_system_ui")["kind"]=="control_center","Hub")
         key("t");wait(lambda:query("get_system_ui")["kind"]=="theme_picker","Theme settings")
-    output_drawable="root"
     def capture(name):
         time.sleep(.6)  # Capture the settled card/selection, not an opening animation frame.
-        subprocess.run(["import","-window",output_drawable,str(out/(name+".png"))],env=env,check=True,capture_output=True,timeout=5)
+        subprocess.run(["import","-window","root",str(out/(name+".png"))],env=env,check=True,capture_output=True,timeout=5)
     try:
         bus=private/"bus.conf";bus.write_text('<busconfig><type>session</type><listen>unix:tmpdir='+env["XDG_RUNTIME_DIR"]+'</listen><policy context="default"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>')
         bus_log=out/"bus.log";children.spawn(["dbus-daemon","--nofork","--print-address=1","--config-file="+str(bus)],env,bus_log)
         env["DBUS_SESSION_BUS_ADDRESS"]=wait(lambda:bus_log.read_text().splitlines()[0] if bus_log.exists() and bus_log.read_text().strip() else None,"private bus")
-        env["DISPLAY"]=children.display("Xvfb",env,out)
-        if not nested:
-            env["DISPLAY"]=children.display("Xephyr",env,out)
-        env["JWM_SOCKET"]=str(path)
-        wm=children.spawn([str(binary),"--backend",args.launcher_backend],env,out/"jwm.log")
-        report["wm_pid"]=wm.pid
-        if nested:
-            def outer_output():
-                result=subprocess.run(["xdotool","search","--onlyvisible","--name","^JWM "],env=env,capture_output=True,text=True,timeout=3)
-                return result.stdout.splitlines()[0] if result.returncode==0 and result.stdout.strip() else None
-            output_drawable=wait(outer_output,"owned Winit output")
-            subprocess.run(["xdotool","windowsize",output_drawable,"1280","800"],env=env,check=True,timeout=5)
-            subprocess.run(["xdotool","windowfocus",output_drawable],env=env,check=True,timeout=5)
-            wait(lambda:any(row["w"]==1280 and row["h"]==800 for row in query("get_monitors")),"1280x800 Wayland output")
-            report["native_wayland_socket"]=wait(lambda:next((p.name for p in (private/"runtime").glob("wayland-*") if p.is_socket()),None),"private Wayland socket")
-        else:
-            wait(lambda:query("get_execution_context").get("monitors"),"private JWM")
-            client=children.spawn(["xmessage","-title","Appearance fixture","-buttons","OK:0","Private appearance settings test"],env,out/"client.log")
-            def ready_window():
-                result=subprocess.run(["xdotool","search","--onlyvisible","--name","^Appearance fixture$"],env=env,capture_output=True,text=True,timeout=3)
-                return result.stdout.splitlines()[0] if result.returncode==0 and result.stdout.strip() else None
-            window=wait(ready_window,"native focus fixture")
-            subprocess.run(["xdotool","windowactivate","--sync",window],env=env,check=True,timeout=5)
-            wait(lambda:query("get_execution_context")["focus_token"],"native input focus")
+        env["DISPLAY"]=children.display("Xvfb",env,out);env["DISPLAY"]=children.display("Xephyr",env,out)
+        env["JWM_SOCKET"]=str(path);wm=children.spawn([str(binary),"--backend","x11rb"],env,out/"jwm.log");report["wm_pid"]=wm.pid
+        wait(lambda:query("get_execution_context").get("monitors"),"private JWM")
+        client=children.spawn(["xmessage","-title","Appearance fixture","-buttons","OK:0","Private appearance settings test"],env,out/"client.log")
+        def ready_window():
+            result=subprocess.run(["xdotool","search","--onlyvisible","--name","^Appearance fixture$"],env=env,capture_output=True,text=True,timeout=3)
+            return result.stdout.splitlines()[0] if result.returncode==0 and result.stdout.strip() else None
+        window=wait(ready_window,"native focus fixture")
+        subprocess.run(["xdotool","windowactivate","--sync",window],env=env,check=True,timeout=5)
+        wait(lambda:query("get_execution_context")["focus_token"],"native input focus")
+        if args.textured_launcher:
+            fixture.command(path,"togglefloating",{})
+            subprocess.run(["xdotool","windowsize",window,"400","100"],env=env,check=True,timeout=5)
+            subprocess.run(["xdotool","windowmove",window,"440","600"],env=env,check=True,timeout=5)
+            capture("pattern-desktop")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         if args.probe_launcher_glass:
@@ -149,7 +147,7 @@ def main():
                 samples.append(theme)
             assert config.read_text()==disk,"fixture theme preview wrote config"
             report.update(status="launcher_pixels_captured",themes=samples,physical_display=False,
-                          coverage="owned launcher, keyboard and Escape; image evidence for visual review")
+                          coverage="owned X11 real launcher, keyboard and Escape; image evidence for visual review")
             return
         if args.probe_initial:
             before=query("get_metrics")
