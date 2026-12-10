@@ -1,5 +1,6 @@
 //! Route opaque Knowledge locations to their separately authenticated SFTP sessions.
 
+mod git_metadata;
 mod trust;
 
 use crate::{
@@ -225,6 +226,48 @@ fn verify_directories(
         return Err("远程来源路径包含符号链接或非目录项目。".into());
     }
     Ok(())
+}
+
+/// Internal Git index-only capability for a currently saved command-profile root.
+/// This does not broaden Data reads, listings, or file opens above the grant.
+pub(super) async fn git_index_for_ancestor(
+    root_uri: &str,
+    ancestor: &Path,
+    cancel: &gio::Cancellable,
+) -> Result<Option<Vec<u8>>, String> {
+    struct Request<'a> {
+        caller: &'a gio::Cancellable,
+        child: gio::Cancellable,
+        handler: Option<gio::CancelledHandlerId>,
+    }
+    impl Drop for Request<'_> {
+        fn drop(&mut self) {
+            self.child.cancel();
+            if let Some(handler) = self.handler.take() {
+                self.caller.disconnect_cancelled(handler);
+            }
+        }
+    }
+    let child = gio::Cancellable::new();
+    let linked = child.clone();
+    let handler = cancel.connect_cancelled(move |_| linked.cancel());
+    let _request = Request {
+        caller: cancel,
+        child: child.clone(),
+        handler,
+    };
+    if cancel.is_cancelled() {
+        child.cancel();
+    }
+    let root_uri = root_uri.to_owned();
+    let ancestor = ancestor.to_path_buf();
+    gtk4::glib::future_with_timeout(
+        std::time::Duration::from_secs(45),
+        gio::spawn_blocking(move || git_metadata::probe(&root_uri, &ancestor, &child)),
+    )
+    .await
+    .map_err(|_| "Git 元数据检查超时。".to_owned())?
+    .map_err(|_| "Git 元数据检查任务中断。".to_owned())?
 }
 
 pub(super) fn list(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<RemoteEntry>, String> {
