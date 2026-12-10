@@ -170,6 +170,24 @@ def main():
                 with render_trace.open() as log:
                     log.seek(offset)
                     return [(on=="true",*map(float,coords)) for on,*coords in state.findall(log.read())]
+            def probe_notification(label, suppressed):
+                title = "Private Glass DND fixture: " + label
+                posted = fixture.command(path, "notify", {
+                    "title": title, "body": "Synthetic normal notification",
+                    "urgency": 1, "timeout_ms": 1200,
+                })["data"]["id"]
+                try:
+                    def lookup():
+                        state = query("get_notifications")
+                        assert state["do_not_disturb"] == suppressed, state
+                        return next((item for item in state["notifications"]
+                                     if item["id"] == posted), None)
+                    item = wait(lookup, "retained notification with glass DND state")
+                    assert item["summary"] == title and item["suppressed"] == suppressed, item
+                    return {"retained": True, "suppressed": item["suppressed"]}
+                finally:
+                    fixture.command(path, "close_notification", {"id": posted})
+
             report["switch"]=[]
             original=query("get_dnd")["enabled"]
             for motion in (True,False):
@@ -187,11 +205,15 @@ def main():
                 transitions=[r[-1] for r in samples(onset) if r[0]!=original]
                 assert bool(any(0<p<1 for p in transitions))==motion,transitions
                 capture(f"dnd-after-{motion}")
+                clicked = probe_notification(f"pointer/{motion}", not original)
                 key("Return")  # Same selected row, now by keyboard.
                 wait(lambda:query("get_dnd")["enabled"]==original,"keyboard restores DND state")
+                restored = probe_notification(f"keyboard/{motion}", original)
                 key("Escape")
                 wait(lambda:not query("get_system_ui")["active"],"control center Escape")
-                report["switch"].append(dict(motion=motion,before=original,samples=transitions))
+                report["switch"].append(dict(motion=motion,before=original,samples=transitions,
+                                             pointer_notification=clicked,
+                                             keyboard_notification=restored))
             report.update(status="native_dnd_switch_verified",physical_display=False)
             return
         if args.probe_toolbar_glass:
