@@ -460,7 +460,8 @@ impl UiPalette {
         if hover <= 0.0 {
             return None;
         }
-        self.control_lens(size, hover).map(|lens| (lens, 0.32 * hover))
+        self.control_lens(size, hover)
+            .map(|lens| (lens, 0.32 * hover))
     }
 
     /// Shadow spread for a surface whose Material spread is `base`.
@@ -1136,7 +1137,11 @@ mod tests {
         let glass = UiTheme::Glass.palette();
         assert!(glass.toolbar_control_lens(32.0, false, true, 1.0).is_none());
         assert!(glass.toolbar_control_lens(32.0, true, false, 0.0).is_none());
-        assert!(glass.toolbar_control_lens(32.0, true, false, f32::NAN).is_none());
+        assert!(
+            glass
+                .toolbar_control_lens(32.0, true, false, f32::NAN)
+                .is_none()
+        );
         let selected = glass.toolbar_control_lens(32.0, true, true, 0.0).unwrap();
         let hover = glass.toolbar_control_lens(32.0, true, false, 1.0).unwrap();
         assert!(selected.1 > hover.1);
