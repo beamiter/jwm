@@ -191,7 +191,19 @@ def exercise():
     assert state == {"raw": 12, "writes": []}, state
     rounded = {"viewport": list(bright.size), "level": 80, "row_blue_run": marker,
                "physical_backlight": False, "interaction": "none", "status": "pending"}
-    ok = marker is not None and marker[2] >= 110
+    ghost_ink = None
+    if marker is not None:
+        x, y, length = marker
+        # In the previous actual snapshot, 160+ adjacent pixels at y-9
+        # were darker than both neighboring rows: the old text rail's edge.
+        ghost_ink = sum(
+            sum(bright.getpixel((column, y - 9))) + 35
+            < min(sum(bright.getpixel((column, y - 10))),
+                  sum(bright.getpixel((column, y - 8))))
+            for column in range(x + 5, x + length - 9)
+        )
+    rounded["isolated_ghost_ink_pixels"] = ghost_ink
+    ok = marker is not None and marker[2] >= 110 and ghost_ink is not None and ghost_ink <= 12
     rounded["status"] = "native_vkms_brightness_pixels_verified" if ok else "brightness_pixel_invariant_failed"
     (output / "brightness.json").write_text(json.dumps(rounded, indent=2) + "\n")
     assert ok, rounded
