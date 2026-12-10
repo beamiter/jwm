@@ -37,7 +37,9 @@ permissions:
 # Behavioral failures retain artifacts and remain failures, never green skips.
 jobs:
   acceptance:
-    runs-on: ubuntu-latest
+    # Keep the native acceptance fixture on the runner with the Ubuntu
+    # source layout required by the shared authenticated APT helper.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
