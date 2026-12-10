@@ -1,0 +1,1130 @@
+//! Explicit bounded search across saved SFTP sources.
+
+use super::{Content, Session, parse_root, read, verify_route, within};
+use crate::{
+    remote_location::{RemoteEntryKind, RemoteLocation},
+    remote_ssh,
+};
+use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use jwm_knowledge::store::Store;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashSet, VecDeque},
+    ffi::OsStr,
+    path::Path,
+    rc::{Rc, Weak},
+    time::{Duration, Instant, SystemTime},
+};
+
+const PAGE_SIZE: usize = 80;
+const MAX_ENTRIES: usize = 20_000;
+const MAX_DIRECTORIES: usize = 4_096;
+const MAX_DEPTH: usize = 24;
+const MAX_HITS: usize = 2_000;
+const MAX_CONTENT_FILES: usize = 1_500;
+const MAX_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SEARCH_TIME: Duration = Duration::from_secs(180);
+const SKIP_DIRECTORIES: &[&str] = &[
+    "node_modules",
+    "target",
+    "__pycache__",
+    "venv",
+    "build",
+    "dist",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Filename,
+    Content,
+}
+
+#[derive(Clone)]
+struct Request {
+    query: String,
+    mode: Mode,
+    case_sensitive: bool,
+    kind: String,
+}
+
+#[derive(Clone)]
+struct Hit {
+    root: RemoteLocation,
+    target: RemoteLocation,
+    name: String,
+    relative: String,
+    detail: String,
+    line: Option<usize>,
+    modified: Option<SystemTime>,
+    rank: u8,
+}
+
+#[derive(Default)]
+struct Outcome {
+    hits: Vec<Hit>,
+    observed: usize,
+    content_files: usize,
+    truncated: bool,
+    failures: Vec<String>,
+}
+
+pub(super) fn present(source: &Rc<Session>) {
+    let Some(parent) = source.window.upgrade() else {
+        return;
+    };
+    let window = gtk::Window::builder()
+        .title("远程资料全库查询")
+        .transient_for(&parent)
+        .destroy_with_parent(true)
+        .default_width(1080)
+        .default_height(760)
+        .build();
+    window.set_application(parent.application().as_ref());
+    window.set_widget_name("jwm-knowledge-remote-search-window");
+    crate::browser_chrome::style(&window);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    for side in [&body] {
+        side.set_margin_start(12);
+        side.set_margin_end(12);
+        side.set_margin_top(12);
+        side.set_margin_bottom(12);
+    }
+    let query = gtk::Entry::builder()
+        .placeholder_text("搜索文件名、路径或正文")
+        .hexpand(true)
+        .build();
+    query.set_widget_name("jwm-knowledge-remote-search-query");
+    let submit = gtk::Button::with_label("查询");
+    submit.set_widget_name("jwm-knowledge-remote-search-submit");
+    let cancel = gtk::Button::with_label("取消");
+    cancel.set_sensitive(false);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bar.append(&query);
+    bar.append(&submit);
+    bar.append(&cancel);
+    body.append(&bar);
+    let scope = gtk::ComboBoxText::new();
+    scope.set_widget_name("jwm-knowledge-remote-search-scope");
+    scope.append(Some("current"), "当前来源");
+    scope.append(Some("all"), "全部已保存来源");
+    scope.set_active_id(Some("current"));
+    let mode = gtk::ComboBoxText::new();
+    mode.set_widget_name("jwm-knowledge-remote-search-mode");
+    mode.set_tooltip_text(Some("正文查询读取 UTF-8 文档、代码和配置，每份文件最多 2 MiB，单次最多读取 1500 份。PDF、音视频和二进制内容可按文件名查询。"));
+    mode.append(Some("filename"), "文件名与路径");
+    mode.append(Some("content"), "正文全文");
+    mode.set_active_id(Some("filename"));
+    let kind = gtk::ComboBoxText::new();
+    kind.set_widget_name("jwm-knowledge-remote-search-kind");
+    for (id, label) in [
+        ("all", "全部类型"),
+        ("document", "文档与报告"),
+        ("code", "代码与配置"),
+        ("image", "图片"),
+        ("video", "视频"),
+        ("audio", "音频"),
+    ] {
+        kind.append(Some(id), label);
+    }
+    kind.set_active_id(Some("all"));
+    let case_sensitive = gtk::CheckButton::with_label("区分大小写");
+    let options = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    options.append(&scope);
+    options.append(&mode);
+    options.append(&kind);
+    options.append(&case_sensitive);
+    body.append(&options);
+    let status = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .label("选择来源并查询。文件名查询可留空浏览资料，正文查询需要关键词。")
+        .build();
+    status.set_widget_name("jwm-knowledge-remote-search-status");
+    body.append(&status);
+    let results = gtk::ListBox::new();
+    results.set_widget_name("jwm-knowledge-remote-search-results");
+    results.set_activate_on_single_click(false);
+    let previous = gtk::Button::with_label("上一页");
+    let next = gtk::Button::with_label("下一页");
+    let page = gtk::Label::builder().hexpand(true).build();
+    let pagination = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    pagination.append(&previous);
+    pagination.append(&page);
+    pagination.append(&next);
+    let left = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    left.append(&super::super::scroll(&results));
+    left.append(&pagination);
+    let title = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .selectable(true)
+        .build();
+    let text = gtk::TextView::builder()
+        .editable(false)
+        .monospace(true)
+        .left_margin(10)
+        .right_margin(10)
+        .top_margin(8)
+        .bottom_margin(8)
+        .build();
+    text.set_widget_name("jwm-knowledge-remote-search-preview-text");
+    let document = super::reports::Pane::new(&text);
+    let picture = gtk::Picture::builder()
+        .can_shrink(true)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let preview = gtk::Stack::builder()
+        .vexpand(true)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .build();
+    preview.add_named(document.widget(), Some("text"));
+    preview.add_named(&picture, Some("image"));
+    let open = gtk::Button::with_label("在来源目录中查看");
+    open.set_sensitive(false);
+    let right = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    right.append(&title);
+    right.append(&preview);
+    right.append(&open);
+    let split = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .start_child(&left)
+        .end_child(&right)
+        .position(430)
+        .vexpand(true)
+        .build();
+    body.append(&split);
+    window.set_child(Some(&body));
+    let state = Rc::new(SearchWindow {
+        window: window.downgrade(),
+        source: Rc::downgrade(source),
+        query,
+        submit,
+        cancel,
+        scope,
+        mode,
+        kind,
+        case_sensitive,
+        status,
+        results,
+        previous,
+        next,
+        page,
+        title,
+        preview,
+        document,
+        picture,
+        open,
+        outcome: RefCell::default(),
+        offset: Cell::default(),
+        epoch: Cell::default(),
+        pending: RefCell::default(),
+        preview_cancel: RefCell::default(),
+        preview_epoch: Cell::default(),
+        selected: RefCell::default(),
+        rendering: Cell::default(),
+    });
+    state.connect();
+    window.connect_destroy(move |_| state.stop());
+    window.present();
+}
+
+struct SearchWindow {
+    window: glib::WeakRef<gtk::Window>,
+    source: Weak<Session>,
+    query: gtk::Entry,
+    submit: gtk::Button,
+    cancel: gtk::Button,
+    scope: gtk::ComboBoxText,
+    mode: gtk::ComboBoxText,
+    kind: gtk::ComboBoxText,
+    case_sensitive: gtk::CheckButton,
+    status: gtk::Label,
+    results: gtk::ListBox,
+    previous: gtk::Button,
+    next: gtk::Button,
+    page: gtk::Label,
+    title: gtk::Label,
+    preview: gtk::Stack,
+    document: super::reports::Pane,
+    picture: gtk::Picture,
+    open: gtk::Button,
+    outcome: RefCell<Outcome>,
+    offset: Cell<usize>,
+    epoch: Cell<u64>,
+    pending: RefCell<Option<gio::Cancellable>>,
+    preview_cancel: RefCell<Option<gio::Cancellable>>,
+    preview_epoch: Cell<u64>,
+    selected: RefCell<Option<Hit>>,
+    rendering: Cell<bool>,
+}
+
+impl SearchWindow {
+    fn connect(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.submit.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.start();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.query.connect_activate(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.start();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.cancel.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.stop();
+                state.status.set_text("已取消远程查询。");
+            }
+        });
+        for (button, back) in [(&self.previous, true), (&self.next, false)] {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(state) = weak.upgrade() {
+                    state.offset.set(if back {
+                        state.offset.get().saturating_sub(PAGE_SIZE)
+                    } else {
+                        state.offset.get() + PAGE_SIZE
+                    });
+                    state.render();
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        self.results.connect_row_selected(move |_, row| {
+            if let Some(state) = weak.upgrade().filter(|state| !state.rendering.get())
+                && let Some(row) = row
+            {
+                state.preview_hit(row.index());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.open.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.reveal();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.results.connect_row_activated(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                state.reveal();
+            }
+        });
+    }
+
+    fn stop_preview(&self) {
+        if let Some(cancel) = self.preview_cancel.take() {
+            cancel.cancel();
+        }
+        self.preview_epoch
+            .set(self.preview_epoch.get().wrapping_add(1));
+    }
+    fn stop(&self) {
+        if let Some(cancel) = self.pending.take() {
+            cancel.cancel();
+        }
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.stop_preview();
+        self.cancel.set_sensitive(false);
+        self.submit.set_sensitive(true);
+    }
+
+    fn start(self: &Rc<Self>) {
+        let query = self.query.text().trim().to_owned();
+        if query.len() > 4096 {
+            self.status.set_text("查询最多 4096 字节。");
+            return;
+        }
+        let mode = if self.mode.active_id().as_deref() == Some("content") {
+            Mode::Content
+        } else {
+            Mode::Filename
+        };
+        if mode == Mode::Content && query.is_empty() {
+            self.status.set_text("请输入正文查询关键词。");
+            return;
+        }
+        let Some(source) = self.source.upgrade() else {
+            return;
+        };
+        let Some(parent) = source.parent.upgrade() else {
+            return;
+        };
+        let current = source.root.borrow().clone();
+        let space = source.space;
+        let all = self.scope.active_id().as_deref() == Some("all");
+        if !all && current.is_none() {
+            self.status
+                .set_text("请先连接当前来源，或选择全部已保存来源。");
+            return;
+        }
+        let request = Request {
+            query,
+            mode,
+            case_sensitive: self.case_sensitive.is_active(),
+            kind: self
+                .kind
+                .active_id()
+                .map_or_else(|| "all".into(), |id| id.to_string()),
+        };
+        self.stop();
+        let epoch = self.epoch.get();
+        let cancel = gio::Cancellable::new();
+        self.pending.replace(Some(cancel.clone()));
+        self.submit.set_sensitive(false);
+        self.cancel.set_sensitive(true);
+        self.status.set_text("正在查询远程资料…");
+        self.outcome.replace(Outcome::default());
+        self.offset.set(0);
+        self.render();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let roots = if all {
+                match gio::spawn_blocking(move || Store::from_environment()?.remote_sources(space))
+                    .await
+                {
+                    Ok(Ok(saved)) => saved
+                        .into_iter()
+                        .filter_map(|uri| parse_root(&uri).ok())
+                        .collect(),
+                    Ok(Err(error)) => {
+                        if let Some(state) =
+                            weak.upgrade().filter(|state| state.epoch.get() == epoch)
+                        {
+                            state.pending.take();
+                            state.submit.set_sensitive(true);
+                            state.cancel.set_sensitive(false);
+                            state.status.set_text(&format!("无法读取远程来源。{error}"));
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        if let Some(state) =
+                            weak.upgrade().filter(|state| state.epoch.get() == epoch)
+                        {
+                            state.pending.take();
+                            state.submit.set_sensitive(true);
+                            state.cancel.set_sensitive(false);
+                            state.status.set_text("无法读取已保存的远程来源。");
+                        }
+                        return;
+                    }
+                }
+            } else {
+                current.into_iter().collect()
+            };
+            let result = match glib::future_with_timeout(
+                MAX_SEARCH_TIME,
+                scan(roots, &parent, &request, &cancel),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    cancel.cancel();
+                    Err("远程查询超时。请缩小来源范围后重试。".into())
+                }
+            };
+            let Some(state) = weak.upgrade().filter(|state| state.epoch.get() == epoch) else {
+                return;
+            };
+            state.pending.take();
+            state.submit.set_sensitive(true);
+            state.cancel.set_sensitive(false);
+            match result {
+                Ok(outcome) => {
+                    state.outcome.replace(outcome);
+                    state.render();
+                }
+                Err(error) => state.status.set_text(&error),
+            }
+        });
+    }
+
+    fn render(self: &Rc<Self>) {
+        self.stop_preview();
+        self.selected.take();
+        self.open.set_sensitive(false);
+        self.rendering.set(true);
+        super::super::clear_rows(&self.results);
+        let result = self.outcome.borrow();
+        let start = self
+            .offset
+            .get()
+            .min(result.hits.len().saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
+        self.offset.set(start);
+        for hit in result.hits.iter().skip(start).take(PAGE_SIZE) {
+            let body = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            body.set_margin_start(8);
+            body.set_margin_end(8);
+            body.set_margin_top(6);
+            body.set_margin_bottom(6);
+            let label = gtk::Label::builder()
+                .label(&hit.name)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            label.add_css_class("heading");
+            body.append(&label);
+            let path = gtk::Label::builder()
+                .label(&hit.relative)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .build();
+            path.add_css_class("dim-label");
+            body.append(&path);
+            let detail = gtk::Label::builder()
+                .label(&hit.detail)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .xalign(0.0)
+                .lines(3)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            body.append(&detail);
+            let row = gtk::ListBoxRow::builder()
+                .child(&body)
+                .tooltip_text(hit.target.uri())
+                .build();
+            self.results.append(&row);
+        }
+        self.previous.set_sensitive(start > 0);
+        self.next
+            .set_sensitive(start + PAGE_SIZE < result.hits.len());
+        self.page.set_text(&format!(
+            "{} / {}",
+            start / PAGE_SIZE + 1,
+            result.hits.len().div_ceil(PAGE_SIZE).max(1)
+        ));
+        if self.pending.borrow().is_none() {
+            let partial = if result.truncated {
+                " · 达到扫描额度，结果不完整"
+            } else {
+                ""
+            };
+            let mut status = format!(
+                "{} 个命中 · 检查 {} 项 · 读取 {} 份正文{partial}",
+                result.hits.len(),
+                result.observed,
+                result.content_files
+            );
+            if !result.failures.is_empty() {
+                status.push_str(&format!(" · {} 个位置读取失败", result.failures.len()));
+                self.status.set_tooltip_text(Some(&format!(
+                    "单次最多检查 {MAX_ENTRIES} 项、读取 {MAX_CONTENT_FILES} 份 UTF-8 正文，保留排序前 {MAX_HITS} 个命中。\n{}",
+                    result.failures.join("\n")
+                )));
+            } else {
+                self.status.set_tooltip_text(Some(&format!("单次最多检查 {MAX_ENTRIES} 项、读取 {MAX_CONTENT_FILES} 份 UTF-8 正文，保留排序前 {MAX_HITS} 个命中。")));
+            }
+            self.status.set_text(&status);
+        }
+        drop(result);
+        self.rendering.set(false);
+        if let Some(row) = self.results.row_at_index(0) {
+            self.results.select_row(Some(&row));
+        } else {
+            self.document.show(
+                "没有符合条件的远程资料。",
+                "没有符合条件的远程资料。",
+                super::reports::Format::Plain,
+            );
+            self.preview.set_visible_child_name("text");
+        }
+    }
+
+    fn preview_hit(self: &Rc<Self>, row: i32) {
+        let Some(hit) = usize::try_from(row).ok().and_then(|row| {
+            self.outcome
+                .borrow()
+                .hits
+                .get(self.offset.get() + row)
+                .cloned()
+        }) else {
+            return;
+        };
+        self.stop_preview();
+        self.selected.replace(Some(hit.clone()));
+        self.open.set_sensitive(true);
+        self.title.set_text(&match hit.line {
+            Some(line) => format!("{} · 第 {line} 行", hit.target.uri()),
+            None => hit.target.uri(),
+        });
+        self.picture.set_paintable(None::<&gdk::Paintable>);
+        self.preview.set_visible_child_name("text");
+        let path = target_path(&hit.target);
+        let format = crate::preview_ui::image_format(path);
+        if !is_content_path(path) && format.is_none() {
+            self.document.show(
+                "选择「在来源目录中查看」可打开此资料的预览或播放器。",
+                "选择「在来源目录中查看」可打开此资料的预览或播放器。",
+                super::reports::Format::Plain,
+            );
+            return;
+        }
+        self.document.show(
+            "正在读取远程预览…",
+            "正在读取远程预览…",
+            super::reports::Format::Plain,
+        );
+        let epoch = self.preview_epoch.get();
+        let cancel = gio::Cancellable::new();
+        self.preview_cancel.replace(Some(cancel.clone()));
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let limit = if format.is_some() {
+                jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT
+            } else {
+                jwm_file_core::TEXT_PREVIEW_LIMIT
+            };
+            let result = match glib::future_with_timeout(
+                Duration::from_secs(40),
+                read(&hit.target, limit, format, &cancel),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    cancel.cancel();
+                    Err("远程结果预览超时。".into())
+                }
+            };
+            let Some(state) = weak
+                .upgrade()
+                .filter(|state| state.preview_epoch.get() == epoch)
+            else {
+                return;
+            };
+            state.preview_cancel.take();
+            match result {
+                Ok(Content::Image(image)) => {
+                    let texture = gdk::MemoryTexture::new(
+                        image.width as i32,
+                        image.height as i32,
+                        gdk::MemoryFormat::R8g8b8a8,
+                        &glib::Bytes::from_owned(image.rgba),
+                        image.width as usize * 4,
+                    );
+                    state.picture.set_paintable(Some(&texture));
+                    state.preview.set_visible_child_name("image");
+                }
+                Ok(Content::Text(text)) => {
+                    let format = match target_path(&hit.target)
+                        .extension()
+                        .and_then(OsStr::to_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "md" | "markdown" => super::reports::Format::Markdown,
+                        "htm" | "html" => super::reports::Format::Html,
+                        "txt" => super::reports::Format::Plain,
+                        _ => super::reports::Format::Code,
+                    };
+                    state.document.show(&text.text, &text.text, format);
+                }
+                Err(error) => state
+                    .document
+                    .show(&error, &error, super::reports::Format::Plain),
+            }
+        });
+    }
+
+    fn reveal(&self) {
+        let (Some(hit), Some(source)) = (self.selected.borrow().clone(), self.source.upgrade())
+        else {
+            return;
+        };
+        source.reveal_search_hit(hit.root, hit.target);
+        if let Some(window) = self.window.upgrade() {
+            window.close();
+        }
+    }
+}
+
+async fn scan(
+    roots: Vec<RemoteLocation>,
+    parent: &gtk::ApplicationWindow,
+    request: &Request,
+    cancel: &gio::Cancellable,
+) -> Result<Outcome, String> {
+    let mut outcome = Outcome::default();
+    let mut roots_seen = HashSet::new();
+    let started = Instant::now();
+    let needle = fold(&request.query, request.case_sensitive);
+    let mut directories = 0;
+    'sources: for root in roots {
+        if !roots_seen.insert(root.uri()) {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err("已取消远程查询。".into());
+        }
+        let mut pending = VecDeque::from([(root.clone(), 0usize)]);
+        while let Some((directory, depth)) = pending.pop_front() {
+            if cancel.is_cancelled() {
+                return Err("已取消远程查询。".into());
+            }
+            if directories >= MAX_DIRECTORIES
+                || outcome.observed >= MAX_ENTRIES
+                || started.elapsed() >= MAX_SEARCH_TIME
+            {
+                outcome.truncated = true;
+                break 'sources;
+            }
+            directories += 1;
+            let listing = glib::future_with_timeout(
+                Duration::from_secs(30),
+                remote_ssh::list(&directory.uri(), parent, cancel),
+            )
+            .await;
+            let mut entries = match listing {
+                Ok(Ok(entries)) => entries,
+                Ok(Err(error)) => {
+                    outcome
+                        .failures
+                        .push(format!("{} · {error}", directory.uri()));
+                    continue;
+                }
+                Err(_) => {
+                    cancel.cancel();
+                    return Err("远程目录查询超时，请检查连接后重试。".into());
+                }
+            };
+            if let Err(error) = verify_route(&directory, cancel).await {
+                outcome
+                    .failures
+                    .push(format!("{} · {error}", directory.uri()));
+                continue;
+            }
+            entries.sort_by(|left, right| left.name.cmp(&right.name));
+            for entry in entries {
+                if cancel.is_cancelled() {
+                    return Err("已取消远程查询。".into());
+                }
+                if outcome.observed >= MAX_ENTRIES || started.elapsed() >= MAX_SEARCH_TIME {
+                    outcome.truncated = true;
+                    break 'sources;
+                }
+                outcome.observed += 1;
+                if entry.name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let Some(target) = directory
+                    .child(&entry.name)
+                    .filter(|target| within(&root, target))
+                else {
+                    continue;
+                };
+                if entry.kind == RemoteEntryKind::Directory {
+                    if SKIP_DIRECTORIES.iter().any(|name| entry.name == *name) {
+                        continue;
+                    }
+                    if depth < MAX_DEPTH {
+                        pending.push_back((target, depth + 1));
+                    } else {
+                        outcome.truncated = true;
+                    }
+                    continue;
+                }
+                if entry.kind != RemoteEntryKind::File {
+                    continue;
+                }
+                let path = target_path(&target);
+                if !kind_matches(&request.kind, path) {
+                    continue;
+                }
+                let relative = path
+                    .strip_prefix(target_path(&root))
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned();
+                let name = jwm_file_core::display_native_name(&entry.name);
+                if request.mode == Mode::Filename {
+                    let haystack = fold(&relative, request.case_sensitive);
+                    let name_key = fold(&name, request.case_sensitive);
+                    let path_needle = needle.trim_start_matches("dir:").replace('\\', "/");
+                    if !haystack.contains(&path_needle) {
+                        continue;
+                    }
+                    let rank = if name_key == needle {
+                        0
+                    } else if name_key.contains(&needle) {
+                        1
+                    } else {
+                        2
+                    };
+                    outcome.hits.push(Hit {
+                        root: root.clone(),
+                        target,
+                        name,
+                        relative,
+                        detail: "文件名或路径匹配".into(),
+                        line: None,
+                        modified: entry.modified,
+                        rank,
+                    });
+                } else {
+                    if !is_content_path(path)
+                        || entry
+                            .size
+                            .is_some_and(|bytes| bytes > MAX_CONTENT_BYTES as u64)
+                    {
+                        continue;
+                    }
+                    if outcome.content_files >= MAX_CONTENT_FILES {
+                        outcome.truncated = true;
+                        break 'sources;
+                    }
+                    outcome.content_files += 1;
+                    match content_hits(&target, &needle, request.case_sensitive, cancel).await {
+                        Ok(Some((line, snippet))) => outcome.hits.push(Hit {
+                            root: root.clone(),
+                            target,
+                            name,
+                            relative,
+                            detail: format!("第 {line} 行 · {snippet}"),
+                            line: Some(line),
+                            modified: entry.modified,
+                            rank: 0,
+                        }),
+                        Ok(None) => {}
+                        Err(error) => outcome.failures.push(format!("{} · {error}", target.uri())),
+                    }
+                }
+            }
+        }
+    }
+    outcome.hits.sort_by(|left, right| {
+        left.rank
+            .cmp(&right.rank)
+            .then_with(|| right.modified.cmp(&left.modified))
+            .then_with(|| left.target.uri().cmp(&right.target.uri()))
+    });
+    if outcome.hits.len() > MAX_HITS {
+        outcome.hits.truncate(MAX_HITS);
+        outcome.truncated = true;
+    }
+    Ok(outcome)
+}
+
+async fn content_hits(
+    target: &RemoteLocation,
+    needle: &str,
+    case_sensitive: bool,
+    cancel: &gio::Cancellable,
+) -> Result<Option<(usize, String)>, String> {
+    let parent = target.parent().ok_or("远程文件没有所在目录。")?;
+    verify_route(&parent, cancel).await?;
+    let bytes = remote_ssh::read_preview(&target.uri(), MAX_CONTENT_BYTES + 1, cancel).await?;
+    verify_route(&parent, cancel).await?;
+    if bytes.len() > MAX_CONTENT_BYTES {
+        return Ok(None);
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return Ok(None),
+    };
+    for (line_number, line) in text.lines().enumerate() {
+        if fold(line, case_sensitive).contains(needle) {
+            return Ok(Some((
+                line_number + 1,
+                snippet(line, needle, case_sensitive),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn snippet(line: &str, needle: &str, case_sensitive: bool) -> String {
+    let chars: Vec<_> = line.trim().chars().collect();
+    if chars.len() <= 240 {
+        return chars.into_iter().collect();
+    }
+    let folded = fold(line.trim(), case_sensitive);
+    let position = folded
+        .find(needle)
+        .map_or(0, |byte| folded[..byte].chars().count());
+    let start = position.saturating_sub(50).min(chars.len());
+    let end = (start + 240).min(chars.len());
+    format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        chars[start..end].iter().collect::<String>(),
+        if end < chars.len() { "…" } else { "" }
+    )
+}
+fn fold(text: &str, case_sensitive: bool) -> String {
+    if case_sensitive {
+        text.to_owned()
+    } else {
+        text.to_lowercase()
+    }
+}
+fn target_path(location: &RemoteLocation) -> &Path {
+    match location {
+        RemoteLocation::Sftp { path, .. } => path,
+        RemoteLocation::Docker(location) => &location.path,
+    }
+}
+fn kind_matches(kind: &str, path: &Path) -> bool {
+    if kind == "all" {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match kind {
+        "document" => matches!(
+            ext.as_str(),
+            "md" | "markdown" | "txt" | "htm" | "html" | "pdf"
+        ),
+        "code" => jwm_knowledge::code_workspace::supports_code(path),
+        "image" => crate::preview_ui::image_format(path).is_some(),
+        "audio" => matches!(
+            ext.as_str(),
+            "wav" | "mp3" | "flac" | "ogg" | "opus" | "m4a" | "aac"
+        ),
+        "video" => super::is_media(path) && !kind_matches("audio", path),
+        _ => false,
+    }
+}
+fn is_content_path(path: &Path) -> bool {
+    jwm_knowledge::text_workspace::supports_text(path)
+        || jwm_knowledge::code_workspace::supports_code(path)
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find<T: IsA<gtk::Widget> + Clone + 'static>(root: &gtk::Widget, name: &str) -> Option<T> {
+        let mut pending = vec![root.clone()];
+        while let Some(widget) = pending.pop() {
+            if widget.widget_name() == name {
+                if let Ok(typed) = widget.clone().downcast::<T>() {
+                    return Some(typed);
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                pending.push(widget);
+            }
+        }
+        None
+    }
+
+    fn wait(check: impl Fn() -> bool, message: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let context = glib::MainContext::default();
+        loop {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if check() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{message}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    #[test]
+    fn source_search_terms_and_snippets_keep_unicode_and_types() {
+        assert!(kind_matches("document", Path::new("report.HTML")));
+        assert!(kind_matches("audio", Path::new("voice.WAV")));
+        assert!(!kind_matches("video", Path::new("voice.WAV")));
+        assert!(is_content_path(Path::new("run.tsx")));
+        assert_eq!(fold("报告 HELLO", false), "报告 hello");
+        let line = format!("{} unique {}", "汉字".repeat(90), "长尾".repeat(100));
+        let snippet = snippet(&line, "unique", false);
+        assert!(snippet.contains("unique"));
+        assert!(snippet.chars().count() <= 242);
+    }
+
+    #[test]
+    #[ignore = "requires the private loopback SFTP fixture and isolated GTK display"]
+    fn native_sftp_search_reads_names_and_text_across_root() {
+        let root = parse_root(&std::env::var("JWM_KNOWLEDGE_SFTP_FIXTURE").unwrap()).unwrap();
+        assert!(
+            matches!(&root,RemoteLocation::Sftp{server,path}if server.contains("@127.0.0.1:")&&path.starts_with("/tmp"))
+        );
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.RemoteSearchFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        let cancel = gio::Cancellable::new();
+        glib::MainContext::default().block_on(async {
+            let request = Request {
+                query: "report".into(),
+                mode: Mode::Filename,
+                case_sensitive: false,
+                kind: "all".into(),
+            };
+            let outcome = scan(vec![root.clone()], &window, &request, &cancel)
+                .await
+                .unwrap();
+            assert!(outcome.hits.iter().any(|hit| hit.name == "report.md"));
+            assert!(outcome.hits.iter().any(|hit| hit.name == "report.html"));
+            assert!(!outcome.hits.iter().any(|hit| hit.name == "linked.md"));
+            let request = Request {
+                query: "Loopback knowledge report".into(),
+                mode: Mode::Content,
+                case_sensitive: true,
+                kind: "document".into(),
+            };
+            let outcome = scan(vec![root.clone()], &window, &request, &cancel)
+                .await
+                .unwrap();
+            assert!(
+                outcome
+                    .hits
+                    .iter()
+                    .any(|hit| hit.name == "report.md" && hit.line == Some(1))
+            );
+            assert!(!outcome.hits.iter().any(|hit| hit.name == "linked.md"));
+            let request = Request {
+                query: "loopback knowledge report".into(),
+                mode: Mode::Content,
+                case_sensitive: true,
+                kind: "document".into(),
+            };
+            assert!(
+                scan(vec![root], &window, &request, &cancel)
+                    .await
+                    .unwrap()
+                    .hits
+                    .is_empty()
+            );
+        });
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires the private loopback SFTP fixture and isolated GTK display"]
+    fn native_sftp_search_result_reveals_and_previews_verified_file() {
+        let root = parse_root(&std::env::var("JWM_KNOWLEDGE_SFTP_FIXTURE").unwrap()).unwrap();
+        assert!(
+            matches!(&root, RemoteLocation::Sftp { server, path } if server.contains("@127.0.0.1:") && path.starts_with("/tmp"))
+        );
+        gtk::init().unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Remote search acceptance").unwrap();
+        store.add_remote_source(space, &root.uri()).unwrap();
+        let local = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.RemoteSearchUiFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(
+            &app,
+            &local,
+            &local,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let main = app.active_window().unwrap();
+        gtk::prelude::WidgetExt::activate_action(&main, "win.knowledge", None).unwrap();
+        let button =
+            find::<gtk::Button>(main.upcast_ref(), "jwm-knowledge-remote-sources").unwrap();
+        wait(
+            || button.is_mapped() && button.is_sensitive(),
+            "remote source button ready",
+        );
+        button.emit_clicked();
+        let remote_window = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                .find(|window| {
+                    window.widget_name() == "jwm-knowledge-remote-window" && window.is_mapped()
+                })
+        };
+        wait(|| remote_window().is_some(), "remote source window opens");
+        let remote = remote_window().unwrap();
+        let address =
+            find::<gtk::Entry>(remote.upcast_ref(), "jwm-knowledge-remote-address").unwrap();
+        address.set_text(&root.uri());
+        find::<gtk::Button>(remote.upcast_ref(), "jwm-knowledge-remote-connect")
+            .unwrap()
+            .emit_clicked();
+        let list = find::<gtk::ListBox>(remote.upcast_ref(), "jwm-knowledge-remote-files").unwrap();
+        wait(|| list.row_at_index(0).is_some(), "remote directory loaded");
+        find::<gtk::Button>(remote.upcast_ref(), "jwm-knowledge-remote-search")
+            .unwrap()
+            .emit_clicked();
+        let search_window = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                .find(|window| {
+                    window.widget_name() == "jwm-knowledge-remote-search-window"
+                        && window.is_mapped()
+                })
+        };
+        wait(|| search_window().is_some(), "remote search window opens");
+        let search = search_window().unwrap();
+        let query =
+            find::<gtk::Entry>(search.upcast_ref(), "jwm-knowledge-remote-search-query").unwrap();
+        let scope =
+            find::<gtk::ComboBoxText>(search.upcast_ref(), "jwm-knowledge-remote-search-scope")
+                .unwrap();
+        let mode =
+            find::<gtk::ComboBoxText>(search.upcast_ref(), "jwm-knowledge-remote-search-mode")
+                .unwrap();
+        scope.set_active_id(Some("all"));
+        mode.set_active_id(Some("content"));
+        query.set_text("Loopback knowledge report");
+        find::<gtk::Button>(search.upcast_ref(), "jwm-knowledge-remote-search-submit")
+            .unwrap()
+            .emit_clicked();
+        let results =
+            find::<gtk::ListBox>(search.upcast_ref(), "jwm-knowledge-remote-search-results")
+                .unwrap();
+        let preview = find::<gtk::TextView>(
+            search.upcast_ref(),
+            "jwm-knowledge-remote-search-preview-text",
+        )
+        .unwrap();
+        wait(
+            || results.row_at_index(0).is_some(),
+            "saved-source content query returns hit",
+        );
+        wait(
+            || {
+                let buffer = preview.buffer();
+                buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                    .contains("Loopback knowledge report")
+            },
+            "search hit shows body preview",
+        );
+        let row = results.row_at_index(0).unwrap();
+        results.emit_by_name::<()>("row-activated", &[&row]);
+        let filter =
+            find::<gtk::Entry>(remote.upcast_ref(), "jwm-knowledge-remote-filter").unwrap();
+        let title =
+            find::<gtk::Label>(remote.upcast_ref(), "jwm-knowledge-remote-preview-title").unwrap();
+        wait(
+            || !search.is_visible() && filter.text().is_empty() && title.text() == "report.md",
+            "search result reveals exact source file",
+        );
+        assert!(store.documents(space, None).unwrap().is_empty());
+        remote.close();
+        main.close();
+    }
+}
