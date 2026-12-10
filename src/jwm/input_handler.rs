@@ -601,9 +601,8 @@ impl Jwm {
             // dynamic names and all unrelated rows are untouched.
             if self.features.system_ui.is_control_center() {
                 let config = CONFIG.load();
-                let mut has_glyph = crate::backend::compositor_font::ui_glyph_coverage(
-                    config.system_ui_font(),
-                );
+                let mut has_glyph =
+                    crate::backend::compositor_font::ui_glyph_coverage(config.system_ui_font());
                 use_control_center_title_fallback(&mut parts.title, &mut has_glyph);
                 for item in &mut parts.items {
                     use_quick_setting_icon_fallback(item, &mut has_glyph);
@@ -669,7 +668,9 @@ impl Jwm {
                         row,
                         span,
                         level,
-                        pressed: self.control_slider_drag.is_some_and(|drag| drag.kind == kind),
+                        pressed: self
+                            .control_slider_drag
+                            .is_some_and(|drag| drag.kind == kind),
                     })
                 })
             };
