@@ -31,6 +31,7 @@ pub(super) struct Pane {
     save: gtk::Button,
     revert: gtk::Button,
     reload: gtk::Button,
+    refresh: gtk::Button,
     status: gtk::Label,
     drafts: RefCell<HashMap<String, Draft>>,
     active: RefCell<Option<String>>,
@@ -64,11 +65,17 @@ impl Pane {
         revert.set_widget_name("jwm-knowledge-live-editor-revert");
         let reload = gtk::Button::with_label("重新读取文件");
         reload.set_widget_name("jwm-knowledge-live-editor-reload");
+        let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+        refresh.set_widget_name("jwm-knowledge-live-editor-refresh");
+        refresh.set_tooltip_text(Some("刷新当前草稿的预览（Ctrl+Enter）"));
+        crate::browser_chrome::accessible_text(&refresh, "刷新草稿预览", None);
+        refresh.set_sensitive(false);
         let status = gtk::Label::builder().xalign(0.0).wrap(true).build();
         status.set_widget_name("jwm-knowledge-live-editor-status");
         actions.append(&save);
         actions.append(&revert);
         actions.append(&reload);
+        actions.append(&refresh);
         page.append(&actions);
         page.append(&status);
         page.append(
@@ -85,6 +92,7 @@ impl Pane {
             save,
             revert,
             reload,
+            refresh,
             status,
             drafts: RefCell::default(),
             active: RefCell::default(),
@@ -142,7 +150,14 @@ impl Pane {
                 pane.reload();
             }
         });
+        let weak = Rc::downgrade(&pane);
+        pane.refresh.connect_clicked(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                pane.refresh_preview();
+            }
+        });
         let keys = gtk::EventControllerKey::new();
+        keys.set_name(Some("jwm-knowledge-live-editor-keys"));
         let weak = Rc::downgrade(&pane);
         keys.connect_key_pressed(move |_, key, _, mods| {
             if key == gdk::Key::s
@@ -150,6 +165,13 @@ impl Pane {
                 && let Some(pane) = weak.upgrade()
             {
                 pane.save();
+                return glib::Propagation::Stop;
+            }
+            if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                && mods & gtk::accelerator_get_default_mod_mask() == gdk::ModifierType::CONTROL_MASK
+                && let Some(pane) = weak.upgrade()
+            {
+                pane.refresh_preview();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -259,6 +281,8 @@ impl Pane {
         self.save.set_sensitive(dirty && local && !self.busy.get());
         self.revert.set_sensitive(dirty && !self.busy.get());
         self.reload.set_sensitive(local && !self.busy.get());
+        self.refresh
+            .set_sensitive(draft.is_some() && !self.busy.get());
         self.text.set_editable(!self.busy.get());
         self.status.set_text(if dirty {
             if local {
@@ -276,6 +300,14 @@ impl Pane {
                 callback(text.clone());
             }
         }
+    }
+    fn refresh_preview(&self) {
+        if self.busy.get() || self.active.borrow().is_none() {
+            return;
+        }
+        // An explicit refresh supersedes the update queued by the last edit.
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.emit();
     }
     fn revert(&self) {
         let Some(key) = self.active.borrow().clone() else {
@@ -741,7 +773,43 @@ mod live_tests {
                     .text
                     .buffer()
                     .set_text(&source_text.replace("ONE", "TWO"));
+                let before = pane
+                    .presentation
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .widget()
+                    .clone();
+                let controllers = pane.editor.text.observe_controllers();
+                let keys = (0..controllers.n_items())
+                    .filter_map(|index| controllers.item(index))
+                    .filter_map(|controller| controller.downcast::<gtk::EventControllerKey>().ok())
+                    .find(|controller| {
+                        controller.name().as_deref() == Some("jwm-knowledge-live-editor-keys")
+                    })
+                    .unwrap();
+                assert!(keys.emit_by_name::<bool>(
+                    "key-pressed",
+                    &[&gdk::Key::Return, &0_u32, &gdk::ModifierType::CONTROL_MASK],
+                ));
+                let refreshed = pane
+                    .presentation
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .widget()
+                    .clone();
+                assert_ne!(
+                    before, refreshed,
+                    "explicit refresh does not wait for debounce"
+                );
                 glib::timeout_future(Duration::from_millis(500)).await;
+                assert_eq!(
+                    pane.presentation.borrow().as_ref().unwrap().0.widget(),
+                    &refreshed
+                );
                 assert_eq!(value(&pane).await, "value:TWO");
             })
             .await

@@ -3,6 +3,7 @@
 mod editor;
 mod engine;
 mod export;
+mod find;
 
 use super::{authorized_root, canvas, reports};
 use crate::knowledge_ui::source_browser::catalog::{FileCategory, SourceFile};
@@ -529,6 +530,7 @@ pub(in crate::knowledge_ui) struct Pane {
     html_controls: gtk::Box,
     viewport: gtk::ComboBoxText,
     reload: gtk::Button,
+    find: Rc<find::Bar>,
     editor: Rc<editor::Pane>,
     prepared: RefCell<Option<Prepared>>,
     saved: RefCell<Vec<SourceSaved>>,
@@ -561,7 +563,10 @@ impl Pane {
         let export = gtk::Button::with_label("导出 HTML…");
         export.set_widget_name("jwm-knowledge-interactive-export");
         toolbar.append(&export);
+        let find = find::Bar::new();
+        toolbar.append(find.button());
         page.append(&toolbar);
+        page.append(find.widget());
         let html_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         html_controls.set_widget_name("jwm-knowledge-html-controls");
         html_controls.set_visible(false);
@@ -612,6 +617,7 @@ impl Pane {
             html_controls,
             viewport,
             reload,
+            find,
             editor,
             prepared: RefCell::default(),
             saved: RefCell::default(),
@@ -703,6 +709,7 @@ impl Pane {
                 }
             }
         });
+        find::bind_shortcuts(&pane);
         pane
     }
 
@@ -726,6 +733,11 @@ impl Pane {
 
     pub(in crate::knowledge_ui) fn set_source(&self, source: Option<Source>) {
         self.stop();
+        self.find.scope(
+            source
+                .as_ref()
+                .is_some_and(|source| source.format == DocumentFormat::Html),
+        );
         self.editor.clear();
         self.prepared.take();
         self.button.set_active(false);
@@ -755,6 +767,7 @@ impl Pane {
     }
 
     fn stop(&self) {
+        self.find.reset();
         self.reload.set_sensitive(true);
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
@@ -803,6 +816,7 @@ impl Pane {
                 return;
             }
         };
+        self.find.reset();
         if let Some((engine, resources)) = self.presentation.take() {
             resources.cancel();
             self.stage.remove(engine.widget());
@@ -823,6 +837,14 @@ impl Pane {
             Ok(engine) => {
                 self.status.set_visible(false);
                 self.stage.append(engine.widget());
+                if self
+                    .source
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|source| source.format == DocumentFormat::Html)
+                {
+                    self.find.bind(&engine);
+                }
                 self.presentation.replace(Some((engine, resources)));
             }
             Err(error) => {
