@@ -20,7 +20,7 @@ jobs:
         with:
           toolchain: '1.92.0'
       - name: Install the same dependencies as Files GTK4 acceptance
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs poppler-utils qpdf
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs poppler-utils qpdf libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - name: Run just the exact existing native layout case for diagnosis
         shell: bash
         run: |
