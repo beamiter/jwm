@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/native-system-panel-glass.yml'
       - 'scripts/test-appearance-settings.py'
+      - 'scripts/fixtures/private-brightnessctl.py'
       - 'src/backend/compositor_common/ui_theme.rs'
       - 'src/backend/x11/compositor/render.rs'
       - 'src/backend/wayland_udev/compositor/render.rs'
@@ -29,6 +30,8 @@ jobs:
             libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libegl1-mesa-dev libgl1-mesa-dri libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             xvfb xauth xserver-xephyr dbus-x11 xdotool x11-utils imagemagick fonts-dejavu-core xdg-terminal-exec
+      - name: Verify the isolated synthetic backlight contract
+        run: python3 scripts/fixtures/private-brightnessctl.py --self-test
       - name: Verify shared bounds and capture the actual launcher
         shell: bash
         run: |
