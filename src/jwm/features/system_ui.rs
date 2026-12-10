@@ -1137,16 +1137,32 @@ fn slider_row_text(kind: ControlKind, percent: u8, enabled: bool) -> String {
     format!("{prefix}{bar}{suffix}")
 }
 
+/// Exact font-measured horizontal track in row-text coordinates. Keep this
+/// shared between the visible track and pointer mapping; the mute icon and
+/// bar glyphs can change widths with the configured font.
+fn slider_track_span(
+    kind: ControlKind,
+    percent: u8,
+    enabled: bool,
+    font_description: &str,
+    pixel_size: f32,
+) -> Option<(f32, f32)> {
+    let (prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
+    let measure = |text: &str| {
+        crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
+            as f32
+    };
+    let start = measure(&prefix) - TEXT_PAD;
+    let span = measure(&bar) - 2.0 * TEXT_PAD;
+    (span > 0.0).then_some((start, span))
+}
+
 /// The percent a pointer at `text_x` sets on a slider.
 ///
-/// `text_x` is the pointer's offset into the row's text texture. The bar's
-/// geometry there is measured, never derived from cell counts: it starts at
-/// `measure(prefix) − TEXT_PAD` and spans `measure(bar) − 2·TEXT_PAD`, where
-/// the measured strings are the exact ones [`SystemUiState::control_row_text`]
-/// drew (a muted Volume row's bar is the all-empty one). With `clamp` off, a
-/// position outside the bar is `None`, so a press on the row's icon, label or
-/// value keeps the row's ordinary click; with it on, such positions peg to
-/// the near end, which is what a drag holding the slider wants.
+/// The offset is in the drawn row's text texture, including the rasterizer's
+/// margin. With `clamp` off, a position outside the bar is `None`, so a
+/// press on the icon, label or value keeps the row's ordinary click. With
+/// it on, such positions peg to the near end for a drag holding the slider.
 #[must_use]
 fn slider_value_from_x(
     kind: ControlKind,
@@ -1157,16 +1173,8 @@ fn slider_value_from_x(
     pixel_size: f32,
     clamp: bool,
 ) -> Option<u8> {
-    let (prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
-    let measure = |text: &str| {
-        crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
-            as f32
-    };
-    let bar_start = measure(&prefix) - TEXT_PAD;
-    let bar_span = measure(&bar) - 2.0 * TEXT_PAD;
-    if bar_span <= 0.0 {
-        return None;
-    }
+    let (bar_start, bar_span) =
+        slider_track_span(kind, percent, enabled, font_description, pixel_size)?;
     let offset = text_x - bar_start;
     if !clamp && !(0.0..=bar_span).contains(&offset) {
         return None;
@@ -3843,6 +3851,35 @@ impl SystemUiState {
             pixel_size,
             true,
         )
+    }
+
+    /// Carry the visible volume track and displayed level to the compositor.
+    pub(crate) fn volume_track_at_visible_row(
+        &self,
+        row: usize,
+        font_description: &str,
+        pixel_size: f32,
+    ) -> Option<([f32; 2], u8)> {
+        let Self::ControlCenter { entries, .. } = self else {
+            return None;
+        };
+        let entry = entries.get(self.visible_row_target(row)?)?;
+        if entry.kind != ControlKind::Volume {
+            return None;
+        }
+        let (start, span) = slider_track_span(
+            entry.kind,
+            entry.percent,
+            entry.enabled,
+            font_description,
+            pixel_size,
+        )?;
+        let level = if entry.enabled {
+            0
+        } else {
+            entry.percent.min(100)
+        };
+        Some(([start, span], level))
     }
 
     /// Write back the live value of one control row after a side effect.
@@ -9499,6 +9536,23 @@ mod tests {
     /// 192 − TEXT_PAD = 190 px, spanning 240 − 2·TEXT_PAD = 236 px.
     fn fallback_font() -> String {
         "x".repeat(1100)
+    }
+
+    #[test]
+    fn shared_track_span_matches_muted_and_unmuted_pointer_edges() {
+        let font = fallback_font();
+        for enabled in [false, true] {
+            let (start, span) =
+                slider_track_span(ControlKind::Volume, 45, enabled, &font, 18.0).unwrap();
+            assert_eq!((start, span), (190.0, 236.0));
+            let at =
+                |x| slider_value_from_x(ControlKind::Volume, 45, enabled, x, &font, 18.0, false);
+            assert_eq!(at(start - 0.5), None);
+            assert_eq!(at(start), Some(0));
+            assert_eq!(at(start + span), Some(100));
+            assert_eq!(at(start + span + 0.5), None);
+        }
+        assert!(slider_track_span(ControlKind::NightLight, 0, true, &font, 18.0).is_none());
     }
 
     #[test]

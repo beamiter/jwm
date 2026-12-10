@@ -583,6 +583,30 @@ impl Jwm {
             } else {
                 None
             };
+            let volume_slider = if crate::backend::compositor_common::ui_theme::palette()
+                .glass
+                .is_some()
+            {
+                let config = CONFIG.load();
+                let font = config.system_ui_font();
+                let size = crate::backend::compositor_font::ui_font_pixel_size(font);
+                (0..parts.items.len()).find_map(|row| {
+                    let (span, level) = self
+                        .features
+                        .system_ui
+                        .volume_track_at_visible_row(row, font, size)?;
+                    Some(crate::backend::api::SystemUiVolumeSlider {
+                        row,
+                        span,
+                        level,
+                        pressed: self.control_slider_drag.is_some_and(|drag| {
+                            drag.kind == crate::jwm::features::ControlKind::Volume
+                        }),
+                    })
+                })
+            } else {
+                None
+            };
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,
@@ -639,6 +663,7 @@ impl Jwm {
                 query_selected: self.system_ui_query_replace,
                 scroll_drag_t: self.system_ui_scroll_drag_t,
                 dnd_switch,
+                volume_slider,
                 list_viewport: parts
                     .scroll
                     .and_then(|_| self.features.system_ui.list_viewport()),

@@ -1221,9 +1221,19 @@ pub struct SystemUiOverlay {
     pub scroll_drag_t: Option<f32>,
     /// Visual row, authoritative state and measured label width for DND.
     pub dnd_switch: Option<(usize, bool, u32)>,
+    /// Existing volume track only; no new input target.
+    pub volume_slider: Option<SystemUiVolumeSlider>,
     /// A fractional first row plus one guard row for continuous list scrolling.
     /// Appended status/prompt rows stay below this scrolling region.
     pub list_viewport: Option<SystemUiListViewport>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemUiVolumeSlider {
+    pub row: usize,
+    pub span: [f32; 2],
+    pub level: u8,
+    pub pressed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
