@@ -441,6 +441,28 @@ impl UiPalette {
         })
     }
 
+    /// Add optics only to a selected or actually hovered, enabled toolbar chip.
+    /// The calling renderer retains the established accent and icon above it.
+    pub(crate) fn toolbar_control_lens(
+        &self,
+        size: f32,
+        enabled: bool,
+        selected: bool,
+        hover: f32,
+    ) -> Option<(Self, f32)> {
+        if !enabled || !hover.is_finite() {
+            return None;
+        }
+        let hover = hover.clamp(0.0, 1.0);
+        if selected {
+            return self.control_lens(size, 0.0).map(|lens| (lens, 0.48));
+        }
+        if hover <= 0.0 {
+            return None;
+        }
+        self.control_lens(size, hover).map(|lens| (lens, 0.32 * hover))
+    }
+
     /// Shadow spread for a surface whose Material spread is `base`.
     pub(crate) fn spread(&self, base: f32) -> f32 {
         base * self.shadow_spread_scale
@@ -1105,6 +1127,23 @@ mod tests {
             UiTheme::Material
                 .palette()
                 .control_lens(36.0, 0.0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn toolbar_control_lens_preserves_disabled_flat_and_idle_states() {
+        let glass = UiTheme::Glass.palette();
+        assert!(glass.toolbar_control_lens(32.0, false, true, 1.0).is_none());
+        assert!(glass.toolbar_control_lens(32.0, true, false, 0.0).is_none());
+        assert!(glass.toolbar_control_lens(32.0, true, false, f32::NAN).is_none());
+        let selected = glass.toolbar_control_lens(32.0, true, true, 0.0).unwrap();
+        let hover = glass.toolbar_control_lens(32.0, true, false, 1.0).unwrap();
+        assert!(selected.1 > hover.1);
+        assert!(
+            UiTheme::Paper
+                .palette()
+                .toolbar_control_lens(32.0, true, true, 1.0)
                 .is_none()
         );
     }

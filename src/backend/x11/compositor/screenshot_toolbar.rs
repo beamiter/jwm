@@ -191,7 +191,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 } else {
                     0.0
                 };
-                if wash <= 0.0 {
+                if wash <= 0.0 && !log::log_enabled!(target: "ui_frame_trace", log::Level::Debug) {
                     continue;
                 }
                 let Some([x, y, w, h]) =
@@ -199,7 +199,42 @@ impl<C: CompositorConnection> Compositor<C> {
                 else {
                     continue;
                 };
+                log::debug!(
+                    target: "ui_frame_trace",
+                    "toolbar_button index={index} active={} enabled={} x={x} y={y} w={w} h={h}",
+                    button.active,
+                    button.enabled,
+                );
+                if wash <= 0.0 {
+                    continue;
+                }
                 let radius = toolbar::pill_radius(h.min(w));
+                if self.glass_backdrop.is_some()
+                    && let Some((lens, strength)) = ui.toolbar_control_lens(
+                        h.min(w),
+                        button.enabled,
+                        button.active,
+                        if Some(index) == hovered { hover_p } else { 0.0 },
+                    )
+                {
+                    self.ui_fill_island(
+                        proj,
+                        &lens,
+                        x,
+                        y,
+                        w,
+                        h,
+                        radius,
+                        radius,
+                        ui.card,
+                        strength * appear,
+                    );
+                    log::debug!(
+                        target: "ui_frame_trace",
+                        "toolbar_lens index={index} active={} x={x} y={y} w={w} h={h} strength={strength}",
+                        button.active,
+                    );
+                }
                 self.sysui_fill_rounded(
                     x,
                     y,
