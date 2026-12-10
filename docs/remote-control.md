@@ -310,11 +310,12 @@ rejection are unchanged; this is not a timeout for slow filesystem/device I/O.
 Start with viewing only:
 
 ```bash
-# Host: sharing this machine's desktop on your trusted LAN
-jwm-remote host --listen 0.0.0.0 --allow-lan
+# Replace the example address with the host machine's actual LAN IP.
+# Host
+jwm-remote host --listen 192.168.1.50 --allow-lan
 
-# Viewer: replace HOST with that machine's actual LAN hostname or IP
-jwm-remote connect HOST --view-only
+# Viewer
+jwm-remote connect 192.168.1.50 --view-only
 ```
 
 The default port is 48221: `HOST`, `HOST:48221`, `[::1]`, and `[::1]:48221`
@@ -833,8 +834,13 @@ keycode keeps the session, remapping a real key ends it.
 
 ## First LAN connection
 
-Create the key once on either machine. The command refuses to overwrite an
-existing path:
+Direct TCP needs the viewer to reach the host's private address; there is no
+relay or automatic NAT traversal. Sharing a company network does not guarantee
+reachability between devices or VLANs. If direct TCP is unavailable but SSH is
+authorized, use [SSH mode](#quickest-over-ssh).
+
+Start in view-only mode. Create the key once on either machine. The command
+refuses to overwrite an existing path:
 
 ```bash
 install -d -m 700 ~/.config/jwm
@@ -854,25 +860,32 @@ On the machine being controlled:
 
 ```bash
 jwm-remote host \
-  --listen 0.0.0.0:48221 \
+  --listen 192.168.1.50:48221 \
   --allow-lan \
-  --allow-input \
   --key-file ~/.config/jwm/remote.key
 ```
 
-Restrict TCP port `48221` to the intended local subnet in the host firewall.
-On the controlling JWM machine, replace the address with the host's LAN IP:
+Replace the example with the host's own LAN address, rather than binding all
+interfaces. Restrict TCP port `48221` to the intended viewer or trusted subnet
+as permitted by your network administrator. Connect to the same address from
+the viewer:
 
 ```bash
 jwm-remote connect 192.168.1.50:48221 \
   --key-file ~/.config/jwm/remote.key \
-  --grab-input
+  --view-only
 ```
+
+Use brackets for an IPv6 address with an explicit port, for example
+`'[fd00::50]:48221'` in both commands.
 
 With a hardware-enabled build on both machines, this connection can select
 HEVC 4:4:4 or H.264 automatically. [Automatic hardware video](#automatic-hardware-video)
 
-With `--grab-input`, click inside the viewer before using JWM shortcuts. Press
+Once you verify the expected desktop, restart the host with `--allow-input`
+and reconnect with `--grab-input` instead of `--view-only` if you need
+keyboard and pointer control. Click inside the viewer before using JWM
+shortcuts. Press
 **Ctrl+Super+F12** (Super is the Win key) to release the local keyboard/pointer
 grab and every remotely held key/button. This matches JWM's default shortcut
 for third-party remote desktop passthrough. Caps Lock, Num Lock and held mouse
@@ -882,17 +895,9 @@ For example, `--escape-key Pause` uses Ctrl+Super+Pause.
 
 Without Ctrl+Super, F12 is forwarded to the remote machine like any other key,
 including repeated presses and double taps. The release shortcut itself is
-handled locally. Closing the viewer also releases input. Without
-`--grab-input`, ordinary pointer and key events are forwarded while the viewer
-has focus, but local JWM global shortcuts may win their passive grabs.
-
-For view-only use, omit host `--allow-input` or pass client `--view-only`:
-
-```bash
-jwm-remote connect 192.168.1.50:48221 \
-  --key-file ~/.config/jwm/remote.key \
-  --view-only
-```
+handled locally. Closing the viewer also releases input. If the host allows control and the viewer is not view-only, ordinary pointer
+and key events can still be forwarded without `--grab-input` while the viewer
+has focus. Local JWM shortcuts may intercept some keys.
 
 ### Super+R for bidirectional LAN control
 
