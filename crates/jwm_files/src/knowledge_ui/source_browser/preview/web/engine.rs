@@ -17,6 +17,21 @@ type GetString = unsafe extern "C" fn(Pointer) -> *const c_char;
 type Notify = unsafe extern "C" fn(Pointer);
 type SchemeHandler = unsafe extern "C" fn(Pointer, Pointer);
 
+type Evaluate = unsafe extern "C" fn(
+    Pointer,
+    *const c_char,
+    isize,
+    *const c_char,
+    *const c_char,
+    Pointer,
+    SchemeHandler3,
+    Pointer,
+);
+type EvaluateFinish =
+    unsafe extern "C" fn(Pointer, Pointer, *mut *mut glib::ffi::GError) -> Pointer;
+type RegisterCors = unsafe extern "C" fn(Pointer, *const c_char);
+type RegisterScheme = unsafe extern "C" fn(Pointer, *const c_char, SchemeHandler, Pointer, Notify);
+
 type FindSearch = unsafe extern "C" fn(Pointer, *const c_char, u32, u32);
 struct FindApi {
     get: GetObject,
@@ -73,8 +88,8 @@ struct Api {
     context: Constructor,
     session: Constructor,
     security: GetObject,
-    register_cors: unsafe extern "C" fn(Pointer, *const c_char),
-    register_scheme: unsafe extern "C" fn(Pointer, *const c_char, SchemeHandler, Pointer, Notify),
+    register_cors: RegisterCors,
+    register_scheme: RegisterScheme,
     proxy_new: unsafe extern "C" fn(*const c_char, *const *const c_char) -> Pointer,
     proxy_free: Notify,
     set_proxy: unsafe extern "C" fn(Pointer, c_int, Pointer),
@@ -95,17 +110,8 @@ struct Api {
     response_headers: unsafe extern "C" fn(Pointer, Pointer),
     headers_new: unsafe extern "C" fn(c_int) -> Pointer,
     header_add: unsafe extern "C" fn(Pointer, *const c_char, *const c_char),
-    evaluate: unsafe extern "C" fn(
-        Pointer,
-        *const c_char,
-        isize,
-        *const c_char,
-        *const c_char,
-        Pointer,
-        SchemeHandler3,
-        Pointer,
-    ),
-    evaluate_finish: unsafe extern "C" fn(Pointer, Pointer, *mut *mut glib::ffi::GError) -> Pointer,
+    evaluate: Evaluate,
+    evaluate_finish: EvaluateFinish,
     javascript_string: unsafe extern "C" fn(Pointer) -> *mut c_char,
 }
 
@@ -126,7 +132,7 @@ fn api() -> Option<&'static Api> {
             return None;
         }
         macro_rules! symbol {
-            ($name:literal) => {{
+            ($name:literal, $signature:ty) => {{
                 let name =
                     CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()).expect("C symbol");
                 let entry = unsafe { libc::dlsym(library, name.as_ptr()) };
@@ -135,40 +141,82 @@ fn api() -> Option<&'static Api> {
                     return None;
                 }
                 // The field type is the matching declaration from the GTK6 API.
-                unsafe { std::mem::transmute(entry) }
+                unsafe { std::mem::transmute::<Pointer, $signature>(entry) }
             }};
         }
         Some(Api {
             find: find_api(library),
-            view_type: symbol!("webkit_web_view_get_type"),
-            context: symbol!("webkit_web_context_new"),
-            session: symbol!("webkit_network_session_new_ephemeral"),
-            security: symbol!("webkit_web_context_get_security_manager"),
-            register_cors: symbol!("webkit_security_manager_register_uri_scheme_as_cors_enabled"),
-            register_scheme: symbol!("webkit_web_context_register_uri_scheme"),
-            proxy_new: symbol!("webkit_network_proxy_settings_new"),
-            proxy_free: symbol!("webkit_network_proxy_settings_free"),
-            set_proxy: symbol!("webkit_network_session_set_proxy_settings"),
-            settings: symbol!("webkit_web_view_get_settings"),
-            load_html: symbol!("webkit_web_view_load_html"),
-            stop: symbol!("webkit_web_view_stop_loading"),
-            action: symbol!("webkit_navigation_policy_decision_get_navigation_action"),
-            navigation_request: symbol!("webkit_navigation_action_get_request"),
-            request_uri: symbol!("webkit_uri_request_get_uri"),
-            policy_ignore: symbol!("webkit_policy_decision_ignore"),
-            permission_deny: symbol!("webkit_permission_request_deny"),
-            resource_uri: symbol!("webkit_uri_scheme_request_get_uri"),
-            resource_method: symbol!("webkit_uri_scheme_request_get_http_method"),
-            respond: symbol!("webkit_uri_scheme_request_finish_with_response"),
-            respond_error: symbol!("webkit_uri_scheme_request_finish_error"),
-            response: symbol!("webkit_uri_scheme_response_new"),
-            response_type: symbol!("webkit_uri_scheme_response_set_content_type"),
-            response_headers: symbol!("webkit_uri_scheme_response_set_http_headers"),
-            headers_new: symbol!("soup_message_headers_new"),
-            header_add: symbol!("soup_message_headers_append"),
-            evaluate: symbol!("webkit_web_view_evaluate_javascript"),
-            evaluate_finish: symbol!("webkit_web_view_evaluate_javascript_finish"),
-            javascript_string: symbol!("jsc_value_to_string"),
+            view_type: symbol!(
+                "webkit_web_view_get_type",
+                unsafe extern "C" fn() -> glib::ffi::GType
+            ),
+            context: symbol!("webkit_web_context_new", Constructor),
+            session: symbol!("webkit_network_session_new_ephemeral", Constructor),
+            security: symbol!("webkit_web_context_get_security_manager", GetObject),
+            register_cors: symbol!(
+                "webkit_security_manager_register_uri_scheme_as_cors_enabled",
+                RegisterCors
+            ),
+            register_scheme: symbol!("webkit_web_context_register_uri_scheme", RegisterScheme),
+            proxy_new: symbol!(
+                "webkit_network_proxy_settings_new",
+                unsafe extern "C" fn(*const c_char, *const *const c_char) -> Pointer
+            ),
+            proxy_free: symbol!("webkit_network_proxy_settings_free", Notify),
+            set_proxy: symbol!(
+                "webkit_network_session_set_proxy_settings",
+                unsafe extern "C" fn(Pointer, c_int, Pointer)
+            ),
+            settings: symbol!("webkit_web_view_get_settings", GetObject),
+            load_html: symbol!(
+                "webkit_web_view_load_html",
+                unsafe extern "C" fn(Pointer, *const c_char, *const c_char)
+            ),
+            stop: symbol!("webkit_web_view_stop_loading", Notify),
+            action: symbol!(
+                "webkit_navigation_policy_decision_get_navigation_action",
+                GetObject
+            ),
+            navigation_request: symbol!("webkit_navigation_action_get_request", GetObject),
+            request_uri: symbol!("webkit_uri_request_get_uri", GetString),
+            policy_ignore: symbol!("webkit_policy_decision_ignore", Notify),
+            permission_deny: symbol!("webkit_permission_request_deny", Notify),
+            resource_uri: symbol!("webkit_uri_scheme_request_get_uri", GetString),
+            resource_method: symbol!("webkit_uri_scheme_request_get_http_method", GetString),
+            respond: symbol!(
+                "webkit_uri_scheme_request_finish_with_response",
+                unsafe extern "C" fn(Pointer, Pointer)
+            ),
+            respond_error: symbol!(
+                "webkit_uri_scheme_request_finish_error",
+                unsafe extern "C" fn(Pointer, *mut glib::ffi::GError)
+            ),
+            response: symbol!(
+                "webkit_uri_scheme_response_new",
+                unsafe extern "C" fn(Pointer, i64) -> Pointer
+            ),
+            response_type: symbol!(
+                "webkit_uri_scheme_response_set_content_type",
+                unsafe extern "C" fn(Pointer, *const c_char)
+            ),
+            response_headers: symbol!(
+                "webkit_uri_scheme_response_set_http_headers",
+                unsafe extern "C" fn(Pointer, Pointer)
+            ),
+            headers_new: symbol!(
+                "soup_message_headers_new",
+                unsafe extern "C" fn(c_int) -> Pointer
+            ),
+            header_add: symbol!(
+                "soup_message_headers_append",
+                unsafe extern "C" fn(Pointer, *const c_char, *const c_char)
+            ),
+            evaluate: symbol!("webkit_web_view_evaluate_javascript", Evaluate),
+            evaluate_finish: symbol!("webkit_web_view_evaluate_javascript_finish", EvaluateFinish),
+            javascript_string: symbol!(
+                "jsc_value_to_string",
+                unsafe extern "C" fn(Pointer) -> *mut c_char
+            ),
         })
     })
     .as_ref()

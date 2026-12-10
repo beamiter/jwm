@@ -162,6 +162,13 @@ struct Scope {
     roots: Vec<Root>,
 }
 
+#[derive(PartialEq, Eq)]
+struct NavigationStamp {
+    epoch: u64,
+    project: Option<PathBuf>,
+    folder: Option<PathBuf>,
+}
+
 pub(super) struct Pane {
     page: gtk::Box,
     kind: gtk::ComboBoxText,
@@ -196,7 +203,7 @@ pub(super) struct Pane {
     filtered: RefCell<Vec<usize>>,
     projects: RefCell<Vec<PathBuf>>,
     folders: RefCell<Vec<PathBuf>>,
-    navigation: RefCell<Option<(u64, Option<PathBuf>, Option<PathBuf>)>>,
+    navigation: RefCell<Option<NavigationStamp>>,
     truncated: Cell<bool>,
     git_partial: Cell<bool>,
     rendered: Cell<bool>,
@@ -911,11 +918,11 @@ impl Pane {
     }
 
     fn render_navigation(&self, files: &[SourceFile], settings: &Preferences) {
-        let navigation = (
-            self.epoch.get(),
-            settings.scope.project.clone(),
-            settings.scope.folder.clone(),
-        );
+        let navigation = NavigationStamp {
+            epoch: self.epoch.get(),
+            project: settings.scope.project.clone(),
+            folder: settings.scope.folder.clone(),
+        };
         if self.navigation.borrow().as_ref() == Some(&navigation) {
             return;
         }
@@ -1902,21 +1909,23 @@ mod tests {
 
     #[test]
     fn saved_browse_preferences_keep_raw_folders_and_clear_selection() {
-        let mut settings = Preferences::default();
-        settings.kind = FileCategory::Html;
-        settings.order = SortOrder::Size;
-        settings.filter = "dir:reports robot".into();
-        settings.scope = BrowseScope {
-            project: Some(PathBuf::from("/tmp/project")),
-            folder: Some(PathBuf::from(OsString::from_vec(
-                b"/tmp/project/reports-\xff".to_vec(),
-            ))),
-            direct_only: true,
-            age_days: 7,
+        let settings = Preferences {
+            kind: FileCategory::Html,
+            order: SortOrder::Size,
+            filter: "dir:reports robot".into(),
+            scope: BrowseScope {
+                project: Some(PathBuf::from("/tmp/project")),
+                folder: Some(PathBuf::from(OsString::from_vec(
+                    b"/tmp/project/reports-\xff".to_vec(),
+                ))),
+                direct_only: true,
+                age_days: 7,
+            },
+            mark_filter: "important".into(),
+            layout: "grouped".into(),
+            selected: Some(PathBuf::from("/tmp/previous.html")),
+            ..Preferences::default()
         };
-        settings.mark_filter = "important".into();
-        settings.layout = "grouped".into();
-        settings.selected = Some(PathBuf::from("/tmp/previous.html"));
         let saved = settings.to_json();
         let restored = Preferences::from_json(&saved).unwrap();
         assert_eq!(restored.to_json(), saved);

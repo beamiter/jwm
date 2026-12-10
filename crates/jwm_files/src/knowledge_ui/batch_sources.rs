@@ -68,7 +68,8 @@ fn present(view: &Rc<View>, space: SpaceId, revision: i64) {
     save.add_css_class("suggested-action");
     let content = dialog.content_area();
     content.set_spacing(8);
-    for margin in [6] {
+    {
+        let margin = 6;
         content.set_margin_top(margin);
         content.set_margin_bottom(margin);
         content.set_margin_start(margin);

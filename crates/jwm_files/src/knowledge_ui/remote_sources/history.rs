@@ -175,9 +175,7 @@ pub(in crate::knowledge_ui) async fn visit(
             return Err("已取消远程历史查询。".into());
         }
         verify_saved_root(space, root).await?;
-        if let Err(error) = verify_route(&directory, cancel).await {
-            return Err(error);
-        }
+        verify_route(&directory, cancel).await?;
         if expired {
             break;
         }
