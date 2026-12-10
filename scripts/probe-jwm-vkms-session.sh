@@ -99,13 +99,8 @@ printf 'NATIVE_UDEV_VIRTUAL_OUTPUT: one protocol output on exact private VKMS; n
 # impersonation). Capture through the compositor's real Wayland output.
 out=$home/glass-proof
 install -d -o "$runner" -g "$group" -m 0700 "$out"
-install -o "$runner" -g "$group" -m 0600 /dev/null "$home/jwm-frame.trace"
-# Copy only the expected daemon trace into a pipe the authorized private
-# GUI user can read; output artefacts stay private to this fixture.
-tail -F -n +1 -- "$proof/jwm.log" > "$home/jwm-frame.trace" 2>/dev/null &
-trace_reader=$!
-trap 'kill "$trace_reader" 2>/dev/null || :; wait "$trace_reader" 2>/dev/null || :; cp -a "$out/." "$proof/glass/"; cleanup' EXIT
+trap 'cp -a "$out/." "$proof/glass/"; cleanup' EXIT
 mkdir -p "$proof/glass"
 runuser -u "$runner" -- "${context[@]}" WAYLAND_DISPLAY="$display" /usr/bin/python3 \
-  "$PWD/scripts/probe-native-vkms-glass-pixels.py" "$runtime/jwm-ipc.sock" "$home/jwm-frame.trace" "$out" "$proof/wayland-info.txt"
+  "$PWD/scripts/probe-native-vkms-glass-pixels.py" "$runtime/jwm-ipc.sock" "$out" "$proof/wayland-info.txt"
 

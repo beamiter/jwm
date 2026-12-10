@@ -40,8 +40,13 @@ def scene():
 if sys.argv[1:] == ["--scene"]:
     raise SystemExit(scene())
 
-sock, trace, output, info = map(Path, sys.argv[1:])
-pattern = re.compile(r"dnd_switch on=(true|false) x=([0-9.]+) y=([0-9.]+) w=([0-9.]+) h=([0-9.]+) progress=([0-9.]+)")
+sock, output, info = map(Path, sys.argv[1:])
+# Stable reference from real 1024×768 captures after the opening spring settles.
+# Off-knob center (886,294); the track occupies x=878..911, y=286..302.
+TRACK = (878, 286, 912, 303)
+LEFT_KNOB = (882, 291, 892, 298)
+RIGHT_KNOB = (898, 291, 908, 298)
+ADJACENT = (878, 307, 912, 324)
 
 
 def ipc(kind, name, args=None):
@@ -64,20 +69,14 @@ def wait(label, observe):
     raise RuntimeError("No verified " + label)
 
 
-def latest(enabled, offset):
-    with trace.open() as log:
-        log.seek(offset)
-        hits = pattern.findall(log.read())
-    return next((rect for state, *rect in reversed(hits)
-                 if (state == "true") == enabled and float(rect[-1]) == float(enabled)), None)
+def dark_ink(scene, bounds):
+    return sum(max(rgb) <= 125 for rgb in scene.crop(bounds).getdata())
 
 
-def settled_rect(enabled, offset):
-    # Do not sample early panel-spring coordinates from the trace. The
-    # renderer publishes repeated bounds while the opening animation runs.
-    wait("painted DND switch", lambda: latest(enabled, offset))
-    time.sleep(.7)
-    return wait("settled DND paint bounds", lambda: latest(enabled, offset))
+def strongly_changed(before, after, bounds):
+    return sum(sum(abs(a - b) for a, b in zip(left, right, strict=True)) >= 50
+               for left, right in zip(before.crop(bounds).getdata(),
+                                      after.crop(bounds).getdata(), strict=True))
 
 
 def exercise():
@@ -108,46 +107,46 @@ def exercise():
     assert not state, "fixture must begin with DND off"
     ipc("command", "set_config", {"key": "appearance.ui_theme", "value": "glass"})
     wait("Glass theme", lambda: ipc("query", "get_ui_theme")["theme"] == "glass")
-    offset = trace.stat().st_size
     ipc("command", "control_center")
     wait("native Control Center state", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
-    # Keep a diagnostically useful frame even if the renderer never
-    # publishes actual Glass-switch bounds.
-    subprocess.run(["grim", "-o", head, str(output / "wayland-panel-initial.png")],
-                   timeout=8, check=True)
+
+    def capture(name):
+        path = output / name
+        subprocess.run(["grim", "-o", head, str(path)], timeout=8, check=True)
+        with Image.open(path) as png:
+            assert png.size == (1024, 768), png.size
+            return png.convert("RGB")
+
+    capture("wayland-panel-initial.png")
     time.sleep(1.0)
-    subprocess.run(["grim", "-o", head, str(output / "wayland-panel-settled.png")],
-                   timeout=8, check=True)
-    before = settled_rect(False, offset)
-    off = output / "wayland-dnd-off.png"
-    subprocess.run(["grim", "-o", head, str(off)], timeout=8, check=True)
-    offset = trace.stat().st_size
-    ipc("command", "toggle_dnd")
-    wait("authoritative DND state", lambda: ipc("query", "get_dnd")["enabled"])
-    after = settled_rect(True, offset)
-    on = output / "wayland-dnd-on.png"
-    subprocess.run(["grim", "-o", head, str(on)], timeout=8, check=True)
-    first = tuple(round(float(v)) for v in before[:4])
-    second = tuple(round(float(v)) for v in after[:4])
-    assert first == second, (first, second)
-    x, y, w, h = first
-    assert w == 34 and h == 17, first
-    with Image.open(off) as off_png, Image.open(on) as on_png:
-        assert off_png.size == on_png.size and x + w < off_png.width and y + h < off_png.height
-        rect = (x, y, x + w, y + h)
-        off_pixels = list(off_png.convert("RGB").crop(rect).getdata())
-        on_pixels = list(on_png.convert("RGB").crop(rect).getdata())
-        changed = sum(sum(abs(a - b) for a, b in zip(l, r, strict=True)) >= 30
-                      for l, r in zip(off_pixels, on_pixels, strict=True))
-    ipc("command", "toggle_dnd")
-    assert not ipc("query", "get_dnd")["enabled"]
-    report = {"status": "native_vkms_glass_dnd_pixels_verified",
-              "scope": "actual_wayland_udev_vkms_wlr_screencopy",
+    off = capture("wayland-dnd-off.png")
+    try:
+        ipc("command", "toggle_dnd")
+        wait("authoritative DND state", lambda: ipc("query", "get_dnd")["enabled"])
+        time.sleep(1.0)
+        on = capture("wayland-dnd-on.png")
+    finally:
+        if ipc("query", "get_dnd")["enabled"]:
+            ipc("command", "toggle_dnd")
+        assert not ipc("query", "get_dnd")["enabled"]
+
+    off_left, off_right = dark_ink(off, LEFT_KNOB), dark_ink(off, RIGHT_KNOB)
+    on_left, on_right = dark_ink(on, LEFT_KNOB), dark_ink(on, RIGHT_KNOB)
+    changed = strongly_changed(off, on, TRACK)
+    control_changed = strongly_changed(off, on, ADJACENT)
+    report = {"scope": "actual_wayland_udev_vkms_wlr_screencopy",
               "interaction": "ipc", "physical_display": False,
               "drm_metadata_access": "seatd_only",
-              "output": head, "switch_rect": first, "changed_pixels": changed}
+              "output": head, "switch_rect": TRACK, "changed_pixels": changed,
+              "off_knob_ink_left_right": [off_left, off_right],
+              "on_knob_ink_left_right": [on_left, on_right],
+              "adjacent_changed": control_changed}
+    ok = (off_left >= 30 and off_right <= 6 and on_right >= 30 and on_left <= 6
+          and changed >= 100 and control_changed <= 12)
+    report["status"] = "native_vkms_glass_dnd_pixels_verified" if ok else "pixel_invariant_failed"
+
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
-    assert changed >= 100, report
+    assert ok, report
     print(json.dumps(report))
 
 
