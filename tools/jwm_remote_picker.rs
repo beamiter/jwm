@@ -1,6 +1,6 @@
 use super::{
-    Cli, StreamQuality, command_from_profile, picker_ui, profile_directory, profile_error,
-    profile_from_command, run, run_with_ssh_prompt, validated_profile,
+    Cli, Command, SeamlessInput, StreamQuality, command_from_profile, picker_ui, profile_directory,
+    profile_error, profile_from_command, run, run_with_ssh_prompt, validated_profile,
 };
 use clap::{Args, Parser, ValueEnum};
 use jwm::remote::RemoteResult;
@@ -316,13 +316,31 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
 }
 
 fn open(profile: &Profile) -> RemoteResult<()> {
-    let command = command_from_profile(profile)?;
+    let command = picker_command(profile)?;
     if matches!(profile.connection, Connection::Ssh { .. }) {
         let askpass = std::env::current_exe()?;
         run_with_ssh_prompt(command, Some(&askpass))
     } else {
         run(command)
     }
+}
+
+fn picker_command(profile: &Profile) -> RemoteResult<Command> {
+    let mut command = command_from_profile(profile)?;
+    match &mut command {
+        Command::Connect {
+            grab_input: true,
+            seamless_input,
+            ..
+        }
+        | Command::Ssh {
+            grab_input: true,
+            seamless_input,
+            ..
+        } => *seamless_input = Some(SeamlessInput::ClickIfAvailable),
+        _ => {}
+    }
+    Ok(command)
 }
 
 fn new_profile(
@@ -479,6 +497,42 @@ fn add_connection(directory: &Path) -> RemoteResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_enables_click_edge_release_for_x11_grab_profiles() {
+        fn mode(command: Command) -> Option<SeamlessInput> {
+            match command {
+                Command::Connect { seamless_input, .. } | Command::Ssh { seamless_input, .. } => {
+                    seamless_input
+                }
+                _ => unreachable!("a picker profile must launch a viewer"),
+            }
+        }
+
+        for transport in ["connect", "ssh"] {
+            for (options, expected) in [
+                (&["--grab-input"][..], Some(SeamlessInput::ClickIfAvailable)),
+                (&["--view-only"][..], None),
+                (&[][..], None),
+            ] {
+                let args = ["jwm-remote", transport, "localhost"]
+                    .into_iter()
+                    .chain(options.iter().copied());
+                let profile =
+                    profile_from_command(Cli::try_parse_from(args).unwrap().command).unwrap();
+                let saved = serde_json::to_vec(&profile).unwrap();
+                let loaded = validated_profile(Profile::decode(&saved).unwrap()).unwrap();
+
+                assert_eq!(
+                    mode(picker_command(&loaded).unwrap()),
+                    expected,
+                    "{transport} {options:?}"
+                );
+                assert_eq!(mode(command_from_profile(&loaded).unwrap()), None);
+                assert_eq!(loaded, profile);
+            }
+        }
+    }
 
     #[test]
     fn image_quality_roundtrips_for_both_transports_and_legacy_profiles() {

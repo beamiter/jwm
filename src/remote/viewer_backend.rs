@@ -28,6 +28,27 @@ pub enum ViewerBackend {
 pub enum SeamlessInput {
     Hover,
     Click,
+    /// Use click-to-grab when the peer permits pointer control. The picker
+    /// also opens hosts that only permit viewing.
+    #[value(skip)]
+    ClickIfAvailable,
+}
+
+impl SeamlessInput {
+    fn resolve(self, pointer: bool, keyboard: bool) -> RemoteResult<Option<Self>> {
+        match self {
+            Self::Hover if !(pointer && keyboard) => Err(std::io::Error::other(
+                "seamless input requires negotiated pointer and keyboard control; check host input permission and keymap compatibility",
+            )
+            .into()),
+            Self::Click if !pointer => Err(std::io::Error::other(
+                "click-to-grab with edge release requires negotiated pointer control",
+            )
+            .into()),
+            Self::ClickIfAvailable => Ok(pointer.then_some(Self::Click)),
+            mode => Ok(Some(mode)),
+        }
+    }
 }
 
 impl ViewerBackend {
@@ -86,18 +107,10 @@ impl Viewer {
             options.grab_input,
             options.view_only,
         )?;
-        match options.seamless_input {
-            Some(SeamlessInput::Hover) if !(pointer && keyboard) => {
-                return Err(std::io::Error::other("seamless input requires negotiated pointer and keyboard control; check host input permission and keymap compatibility").into());
-            }
-            Some(SeamlessInput::Click) if !pointer => {
-                return Err(std::io::Error::other(
-                    "click-to-grab with edge release requires negotiated pointer control",
-                )
-                .into());
-            }
-            _ => {}
-        }
+        let seamless = match options.seamless_input {
+            Some(mode) => mode.resolve(pointer, keyboard)?,
+            None => None,
+        };
         match options.viewer_backend {
             ViewerBackend::X11 => {
                 let mut viewer = x11_viewer::Viewer::connect_with_window_geometry(
@@ -115,7 +128,7 @@ impl Viewer {
                     &options.escape_key,
                     &options.peer_label,
                 )?;
-                viewer.set_seamless_input(options.seamless_input);
+                viewer.set_seamless_input(seamless);
                 Ok(Self::X11(Box::new(viewer)))
             }
             ViewerBackend::Wayland => {
@@ -822,7 +835,12 @@ mod tests {
     #[test]
     fn seamless_input_requires_explicit_x11_control_at_every_entry_point() {
         for backend in [ViewerBackend::X11, ViewerBackend::Wayland] {
-            for seamless in [None, Some(SeamlessInput::Hover), Some(SeamlessInput::Click)] {
+            for seamless in [
+                None,
+                Some(SeamlessInput::Hover),
+                Some(SeamlessInput::Click),
+                Some(SeamlessInput::ClickIfAvailable),
+            ] {
                 for grab in [false, true] {
                     for view_only in [false, true] {
                         assert_eq!(
@@ -836,6 +854,19 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn picker_click_mode_uses_negotiated_pointer_permission() {
+        let mode = SeamlessInput::ClickIfAvailable;
+        for keyboard in [false, true] {
+            assert_eq!(
+                mode.resolve(true, keyboard).unwrap(),
+                Some(SeamlessInput::Click)
+            );
+            assert_eq!(mode.resolve(false, keyboard).unwrap(), None);
+            assert!(SeamlessInput::Click.resolve(false, keyboard).is_err());
         }
     }
 

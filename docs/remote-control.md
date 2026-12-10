@@ -2422,6 +2422,13 @@ seen destination. Choose **Add connection…** to save a LAN endpoint or SSH
 destination, and use `jwm-remote profile remove NAME` to remove a saved profile.
 For LAN, the selected host must already be listening and you need its shared key.
 
+For X11 connections configured to grab input, click the remote image to take
+control when the host allows it. Move out of the image to return input to your
+local desktop, then click the image again to resume. A small excursion takes
+500 ms to release. Moving 24 pixels beyond the image releases immediately
+once any drag has ended. **Ctrl+Super+F12** releases immediately with the
+default shortcut.
+
 On the **Remote Control** panel, click the arrows in a computer’s **Image
 quality** column or highlight the computer and press **Left/Right**. Each step
 updates the displayed preset. Saved connections remember it immediately.

@@ -17,7 +17,6 @@ type GetString = unsafe extern "C" fn(Pointer) -> *const c_char;
 type Notify = unsafe extern "C" fn(Pointer);
 type SchemeHandler = unsafe extern "C" fn(Pointer, Pointer);
 
-#[cfg(test)]
 type Evaluate = unsafe extern "C" fn(
     Pointer,
     *const c_char,
@@ -28,7 +27,6 @@ type Evaluate = unsafe extern "C" fn(
     SchemeHandler3,
     Pointer,
 );
-#[cfg(test)]
 type EvaluateFinish =
     unsafe extern "C" fn(Pointer, Pointer, *mut *mut glib::ffi::GError) -> Pointer;
 type RegisterCors = unsafe extern "C" fn(Pointer, *const c_char);
@@ -112,11 +110,8 @@ struct Api {
     response_headers: unsafe extern "C" fn(Pointer, Pointer),
     headers_new: unsafe extern "C" fn(c_int) -> Pointer,
     header_add: unsafe extern "C" fn(Pointer, *const c_char, *const c_char),
-    #[cfg(test)]
     evaluate: Evaluate,
-    #[cfg(test)]
     evaluate_finish: EvaluateFinish,
-    #[cfg(test)]
     javascript_string: unsafe extern "C" fn(Pointer) -> *mut c_char,
 }
 
@@ -217,11 +212,8 @@ fn api() -> Option<&'static Api> {
                 "soup_message_headers_append",
                 unsafe extern "C" fn(Pointer, *const c_char, *const c_char)
             ),
-            #[cfg(test)]
             evaluate: symbol!("webkit_web_view_evaluate_javascript", Evaluate),
-            #[cfg(test)]
             evaluate_finish: symbol!("webkit_web_view_evaluate_javascript_finish", EvaluateFinish),
-            #[cfg(test)]
             javascript_string: symbol!(
                 "jsc_value_to_string",
                 unsafe extern "C" fn(Pointer) -> *mut c_char
