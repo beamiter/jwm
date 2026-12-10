@@ -49,6 +49,16 @@ def wait(predicate, label, timeout=15):
     raise RuntimeError(f"{label} timed out: {last}")
 
 
+def source_resize_receipts(text):
+    """Extract only public status, dimensions and capture generation."""
+    return [
+        dict(status=status, width=int(width), height=int(height), generation=int(generation))
+        for status, width, height, generation in re.findall(
+            r"^jwm-remote: source resize ([A-Za-z]+): (\d+)x(\d+) \(capture geometry (\d+)\)$",
+            text, flags=re.MULTILINE)
+    ]
+
+
 def private_environment(work):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("JWM_", "OPENAI_", "PULSE_", "PIPEWIRE_"))
@@ -358,11 +368,25 @@ def run(args):
         host, address = start_host("permitted", True)
         baseline, focus = host_x.geometry(other), host_x.focus()
         log = work / "permitted-client.log"
+        attempt = dict(requested_size=[480, 320], previous_size=size(host_x.geometry(target)))
+        report["authorized_resize"] = attempt
         viewer = children.spawn([args.remote, "connect", address, "--key-file", str(key),
             "--view-only", "--resize-source", "480x320"], view_env, log)
-        wait(lambda: size(host_x.geometry(target)) == (480, 320), "real host/connect resize")
-        wait(lambda: re.search(r"source resize Applied: 480x320 \(capture geometry [1-9][0-9]*\)",
-                              log.read_text(errors="replace")), "viewer applied acknowledgment")
+        try:
+            wait(lambda: size(host_x.geometry(target)) == (480, 320), "real host/connect resize")
+            wait(lambda: re.search(r"source resize Applied: 480x320 \(capture geometry [1-9][0-9]*\)",
+                                  log.read_text(errors="replace")), "viewer applied acknowledgment")
+        finally:
+            attempt["host_exit"] = host.poll()
+            attempt["viewer_exit"] = viewer.poll()
+            try:
+                attempt["observed_size"] = size(host_x.geometry(target))
+            except (OSError, RuntimeError, ValueError):
+                attempt["observed_size"] = None
+            try:
+                attempt["receipts"] = source_resize_receipts(log.read_text(errors="replace"))
+            except OSError:
+                attempt["receipts"] = []
         require(viewer.poll() is None and host.poll() is None, "resize session failed")
         require(host_x.geometry(other) == baseline and host_x.focus() == focus, "remote resize changed unrelated geometry/focus")
         report["checks"].append("real_host_connect_resize_native_geometry")
@@ -411,6 +435,9 @@ def main():
             env = private_environment(Path(path))
             require("DISPLAY" not in env and "XAUTHORITY" not in env, "inherited display leaked")
             require(env["XDG_RUNTIME_DIR"] == str(Path(path) / "runtime"), "private IPC discovery")
+        require(source_resize_receipts(
+            "irrelevant\n" + "jwm-remote: source resize Applied: 480x320 (capture geometry 4)\n"
+        ) == [dict(status="Applied", width=480, height=320, generation=4)], "resize receipt")
         print("self-test passed (no sockets/processes)")
         return 0
     require(args.jwm and args.remote, "--jwm and --remote are required prebuilt executable paths")
