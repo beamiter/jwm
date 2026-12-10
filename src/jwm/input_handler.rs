@@ -601,11 +601,12 @@ impl Jwm {
             // dynamic names and all unrelated rows are untouched.
             if self.features.system_ui.is_control_center() {
                 let config = CONFIG.load();
-                let font = config.system_ui_font();
-                let has_glyph = |ch| crate::backend::compositor_font::ui_has_glyph(font, ch);
-                use_control_center_title_fallback(&mut parts.title, has_glyph);
+                let mut has_glyph = crate::backend::compositor_font::ui_glyph_coverage(
+                    config.system_ui_font(),
+                );
+                use_control_center_title_fallback(&mut parts.title, &mut has_glyph);
                 for item in &mut parts.items {
-                    use_quick_setting_icon_fallback(item, has_glyph);
+                    use_quick_setting_icon_fallback(item, &mut has_glyph);
                 }
             }
             if self.touchpad_switcher_active() {

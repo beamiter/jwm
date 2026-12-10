@@ -368,12 +368,15 @@ fn source_for_char(primary: &FontArc, ch: char, budget: &mut FontLookupBudget) -
     GlyphSource::Fallback(fonts.len() - 1)
 }
 
-/// Check one built-in decoration through the same bounded path as text.
-// Callers use this only on compositor-owned chrome, never user strings.
-pub(crate) fn ui_has_glyph(font_description: &str, ch: char) -> bool {
-    load_ui_font(font_description).is_some_and(|font| {
-        source_for_char(&font, ch, &mut FontLookupBudget::new()) != GlyphSource::Missing
-    })
+/// Resolve the compositor-owned decorations of one panel with one fallback
+/// budget, not a new 250 ms search window per icon.
+pub(crate) fn ui_glyph_coverage(font_description: &str) -> impl FnMut(char) -> bool {
+    let font = load_ui_font(font_description);
+    let mut budget = FontLookupBudget::new();
+    move |ch| {
+        font.as_ref()
+            .is_some_and(|font| source_for_char(font, ch, &mut budget) != GlyphSource::Missing)
+    }
 }
 
 /// The font behind a source, cloned out of the cache.
