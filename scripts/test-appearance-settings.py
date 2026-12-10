@@ -44,6 +44,7 @@ def main():
     parser.add_argument("--probe-warm-reopen",action="store_true")
     parser.add_argument("--probe-launcher-glass",action="store_true")
     parser.add_argument("--probe-scroll-press",action="store_true",help="Verify real scrollbar hold and release")
+    parser.add_argument("--probe-toolbar-glass",action="store_true",help="Verify screenshot editor toolbar active and hover optics")
     parser.add_argument("--textured-launcher",action="store_true",help="Compare controls over a synthetic wallpaper")
     parser.add_argument("--font-dir",type=Path,action="append",default=[])
     args=parser.parse_args()
@@ -58,7 +59,7 @@ def main():
     for key,leaf in (("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_STATE_HOME","state"),("XDG_DATA_HOME","data"),("XDG_CACHE_HOME","cache"),("XDG_RUNTIME_DIR","runtime")):
         path=private/leaf;path.mkdir(mode=0o700);env[key]=str(path)
     env.update(LIBGL_ALWAYS_SOFTWARE="1",WINIT_UNIX_BACKEND="x11",JWM_COMPOSITOR_API="glx",RUST_LOG="warn",GTK_A11Y="none",GTK_USE_PORTAL="0")
-    if args.trace_render or args.probe_scroll_press:env["RUST_LOG"]="warn,ui_frame_trace=debug"
+    if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass:env["RUST_LOG"]="warn,ui_frame_trace=debug"
     if args.font_dir:
         from xml.sax.saxutils import escape
         fontconfig=private/"fontconfig.xml"
@@ -146,24 +147,70 @@ def main():
             wait(visible_wallpaper,"presented synthetic wallpaper bands")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
+        def owned_trace():
+            leaf=f"jwm-logs-{os.geteuid()}"
+            stem=f"jwm_jwm_bar_global_*_p{wm.pid}"
+            for directory in (Path("/var/tmp")/leaf,Path(tempfile.gettempdir())/leaf):
+                hits=sorted(
+                    (p for pattern in (stem+".log",stem+"_*.log") for p in directory.glob(pattern)
+                     if p.is_file() and not p.is_symlink()),
+                    key=lambda p:p.stat().st_mtime_ns,
+                    reverse=True,
+                )
+                if hits:
+                    return hits[0]
+            return None
+        if args.probe_toolbar_glass:
+            render_trace=wait(owned_trace,"fixture's owned renderer log")
+            geometry=re.compile(r"toolbar_button index=(\d+) active=(true|false) enabled=(true|false) x=([0-9.]+) y=([0-9.]+) w=([0-9.]+) h=([0-9.]+)")
+            optics=re.compile(r"toolbar_lens index=(\d+) active=(true|false)")
+            def trace_from(offset):
+                with render_trace.open() as log:
+                    log.seek(offset)
+                    return log.read()
+            report["toolbar"]=[]
+            for theme in ("glass","paper"):
+                fixture.command(path,"set_config",{"key":"appearance.ui_theme","value":theme})
+                wait(lambda:query("get_ui_theme")["theme"]==theme,"fixture theme")
+                opening=render_trace.stat().st_size
+                key("Print")
+                key("g")
+                subprocess.run(["xdotool","mousemove","290","180","mousedown","1"],env=env,check=True,timeout=5)
+                try:
+                    subprocess.run(["xdotool","mousemove","970","460"],env=env,check=True,timeout=5)
+                    time.sleep(.12)
+                finally:
+                    subprocess.run(["xdotool","mouseup","1"],env=env,check=True,timeout=5)
+                key("a")  # Select the Arrow tool without drawing or saving.
+                def buttons():
+                    data=geometry.findall(trace_from(opening))
+                    if any(b[1]=="true" for b in data) and any(b[1]=="false" and b[2]=="true" for b in data):
+                        return dict((row[0],row) for row in data)
+                    return None
+                placed=wait(buttons,"selected toolbar button and enabled hover target")
+                active=next(i for i,row in placed.items() if row[1]=="true")
+                target=next(row for row in placed.values() if row[1]=="false" and row[2]=="true")
+                _,_,_,x,y,w,h=target
+                capture(theme+"-toolbar-selected")
+                onset=render_trace.stat().st_size
+                subprocess.run(["xdotool","mousemove",str(round(float(x)+float(w)/2)),str(round(float(y)+float(h)/2))],env=env,check=True,timeout=5)
+                if theme=="glass":
+                    wait(lambda:(target[0],"false") in optics.findall(trace_from(onset)),"hovered glass toolbar lens")
+                    assert (active,"true") in optics.findall(trace_from(opening))
+                else:
+                    wait(lambda:bool(geometry.findall(trace_from(onset))),"Paper toolbar repaints after hover")
+                    assert not optics.findall(trace_from(opening)),"Paper must not draw a lens"
+                capture(theme+"-toolbar-hover")
+                report["toolbar"].append(dict(theme=theme,active=active,hover=target[0]))
+                key("Escape")
+            assert config.read_text()==disk,"fixture toolbar settings wrote config"
+            report.update(status="native_toolbar_optics_verified",physical_display=False)
+            return
         if args.probe_scroll_press:
             fixture.command(path,"set_config",{"key":"appearance.ui_theme","value":"glass"})
             wait(lambda:query("get_ui_theme")["theme"]=="glass","glass theme")
             # flexi_logger sends DEBUG to its PID-scoped file, not the
             # Info-only stdout captured by Children.spawn.
-            def owned_trace():
-                leaf=f"jwm-logs-{os.geteuid()}"
-                stem=f"jwm_jwm_bar_global_*_p{wm.pid}"
-                for directory in (Path("/var/tmp")/leaf,Path(tempfile.gettempdir())/leaf):
-                    hits=sorted(
-                        (p for pattern in (stem+".log",stem+"_*.log") for p in directory.glob(pattern)
-                         if p.is_file() and not p.is_symlink()),
-                        key=lambda p:p.stat().st_mtime_ns,
-                        reverse=True,
-                    )
-                    if hits:
-                        return hits[0]
-                return None
             render_trace=wait(owned_trace,"fixture's owned renderer log")
             trace=render_trace
             fields=re.compile(r"scroll_thumb x=([\d.]+) y=([\d.]+) w=([\d.]+) h=([\d.]+) pressure=([\d.]+) inset=([\d.]+) pressed=(true|false) motion=(true|false)")

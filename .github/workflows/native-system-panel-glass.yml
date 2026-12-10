@@ -41,6 +41,10 @@ jobs:
         run: |
           cargo test --locked --no-default-features --features backend-x11rb --lib scroll_thumb_press_returns_to_rest_and_honors_reduced_motion -- --nocapture
           python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-scroll-press --evidence-dir "$RUNNER_TEMP/glass-launcher/scroll-press"
+      - name: Verify native screenshot toolbar glass hover and flat fallback
+        run: |
+          cargo test --locked --no-default-features --features backend-x11rb --lib toolbar_control_lens_preserves_disabled_flat_and_idle_states -- --nocapture
+          python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-toolbar-glass --evidence-dir "$RUNNER_TEMP/glass-launcher/toolbar"
       - name: Capture same-theme before and after over fixed high-contrast bands
         shell: bash
         run: |
