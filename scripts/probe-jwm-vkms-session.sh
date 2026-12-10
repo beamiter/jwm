@@ -66,7 +66,7 @@ context=(env -i "PATH=/usr/bin:/bin" "HOME=$home" "XDG_RUNTIME_DIR=$runtime"
          "XDG_CONFIG_HOME=$home/config" "XDG_CACHE_HOME=$home/cache"
          "XDG_DATA_HOME=$home/data" "XDG_STATE_HOME=$home/state"
          "JWM_DRM_DEVICE=$card" "LIBSEAT_BACKEND=seatd" "SEATD_SOCK=/run/seatd.sock"
-         "LIBGL_ALWAYS_SOFTWARE=1" "XDG_SESSION_TYPE=wayland" "RUST_LOG=info")
+         "LIBGL_ALWAYS_SOFTWARE=1" "XDG_SESSION_TYPE=wayland" "RUST_LOG=info,ui_frame_trace=debug")
 runuser -u "$runner" -- "${context[@]}" "$binary" --backend wayland-udev --gen-config >"$proof/generate-config.log" 2>&1
 runuser -u "$runner" -- "${context[@]}" "$binary" --backend wayland-udev >"$proof/jwm.log" 2>&1 &
 jwm_pid=$!
@@ -87,3 +87,17 @@ test "$(grep -c "interface: 'wl_output'" "$proof/wayland-info.txt")" -eq 1
 grep -Eq 'Virtual-[0-9]+' "$proof/wayland-info.txt"
 kill -0 "$jwm_pid"
 printf 'NATIVE_UDEV_VIRTUAL_OUTPUT: one protocol output on exact private VKMS; no input or Glass pixel proof yet.\n' | tee "$proof/result.txt"
+# This stage opens the existing system UI through IPC (not keyboard
+# impersonation). Capture through the compositor's real Wayland output.
+out=$home/glass-proof
+install -d -o "$runner" -g "$group" -m 0700 "$out"
+install -o "$runner" -g "$group" -m 0600 /dev/null "$home/jwm-frame.trace"
+# Copy only the expected daemon trace into a pipe the authorized private
+# GUI user can read; output artefacts stay private to this fixture.
+tail -F -n +1 -- "$proof/jwm.log" > "$home/jwm-frame.trace" 2>/dev/null &
+trace_reader=$!
+trap 'kill "$trace_reader" 2>/dev/null || :; wait "$trace_reader" 2>/dev/null || :; cp -a "$out/." "$proof/glass/"; cleanup' EXIT
+mkdir -p "$proof/glass"
+runuser -u "$runner" -- "${context[@]}" WAYLAND_DISPLAY="$display" /usr/bin/python3 \
+  "$PWD/scripts/probe-native-vkms-glass-pixels.py" "$runtime/jwm-ipc.sock" "$home/jwm-frame.trace" "$out" "$proof/wayland-info.txt"
+
