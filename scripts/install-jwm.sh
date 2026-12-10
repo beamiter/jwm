@@ -446,8 +446,9 @@ build_and_install_companion() (
     stage=$(mktemp -d "${TMPDIR:-/tmp}/jwm-companion-install.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
     info "编译共享 Eva 协调器（固定兼容版本）..."
+    # Includes kernel-generation evidence for retiring pre-reboot bodies.
     cargo install --locked --git https://github.com/beamiter/jcompanion.git \
-        --rev 24f5ee38cf7e34ea6fd8211fde98084431d3ef92 --root "$stage" jcompaniond
+        --rev 70fc4d03b54a95f2365f41d11dbeb6c198c0cc53 --root "$stage" jcompaniond
     install_system_binary "$stage/bin/jcompaniond" /usr/local/bin
 )
 
