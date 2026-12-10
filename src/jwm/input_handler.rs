@@ -285,6 +285,33 @@ fn choose_system_ui_viewport(
         .unwrap_or(fullscreen)
 }
 
+fn use_control_center_title_fallback(title: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    const DECORATION: char = '\u{f1de}';
+    if matches!(
+        title.as_str(),
+        "\u{f1de}  JWM SHELL" | "\u{f1de}  CONTROL CENTER"
+    ) && !has_glyph(DECORATION)
+    {
+        title.replace_range(..DECORATION.len_utf8(), "=");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn control_center_title_fallback_preserves_supported_and_user_text() {
+    let mut shell = "\u{f1de}  JWM SHELL".to_owned();
+    use_control_center_title_fallback(&mut shell, |_| true);
+    assert_eq!(shell, "\u{f1de}  JWM SHELL");
+    use_control_center_title_fallback(&mut shell, |_| false);
+    assert_eq!(shell, "=  JWM SHELL");
+    let mut center = "\u{f1de}  CONTROL CENTER".to_owned();
+    use_control_center_title_fallback(&mut center, |_| false);
+    assert_eq!(center, "=  CONTROL CENTER");
+    let mut unrelated = "\u{f1de}  项目?".to_owned();
+    use_control_center_title_fallback(&mut unrelated, |_| panic!("unexpected lookup"));
+    assert_eq!(unrelated, "\u{f1de}  项目?");
+}
+
 fn eva_action_binding(action: EvaLocalAction) -> (Mods, u32) {
     (
         Mods::ALT | Mods::CONTROL,
@@ -542,6 +569,15 @@ impl Jwm {
         }
         backend.compositor_set_system_ui(active.then(|| {
             let mut parts = self.features.system_ui.overlay_parts();
+            // This title prefix is ours. Preserve the icon when supported;
+            // otherwise use an ASCII mark rather than displaying a missing
+            // glyph as a question mark. Dynamic names and rows are untouched.
+            if self.features.system_ui.is_control_center() {
+                let config = CONFIG.load();
+                use_control_center_title_fallback(&mut parts.title, |ch| {
+                    crate::backend::compositor_font::ui_has_glyph(config.system_ui_font(), ch)
+                });
+            }
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
             }

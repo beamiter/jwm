@@ -368,6 +368,14 @@ fn source_for_char(primary: &FontArc, ch: char, budget: &mut FontLookupBudget) -
     GlyphSource::Fallback(fonts.len() - 1)
 }
 
+/// Check one built-in decoration through the same bounded path as text.
+// Callers use this only on compositor-owned chrome, never user strings.
+pub(crate) fn ui_has_glyph(font_description: &str, ch: char) -> bool {
+    load_ui_font(font_description).is_some_and(|font| {
+        source_for_char(&font, ch, &mut FontLookupBudget::new()) != GlyphSource::Missing
+    })
+}
+
 /// The font behind a source, cloned out of the cache.
 fn font_for_source(primary: &FontArc, source: GlyphSource) -> Option<FontArc> {
     match source {
