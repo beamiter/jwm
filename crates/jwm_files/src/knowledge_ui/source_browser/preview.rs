@@ -1,6 +1,7 @@
 //! Read-only previews of authorized source files before collection.
 
 mod media;
+pub(in crate::knowledge_ui) mod reports;
 
 use super::catalog::{FileCategory, SourceFile};
 use gtk4::{self as gtk, gdk, glib, prelude::*};
@@ -27,6 +28,7 @@ pub(super) struct Pane {
     picture: gtk::Picture,
     media: media::Pane,
     media_path: RefCell<Option<PathBuf>>,
+    document: reports::Pane,
 }
 
 pub(super) struct Loaded {
@@ -35,10 +37,27 @@ pub(super) struct Loaded {
     body: Body,
 }
 
+impl Loaded {
+    pub(super) fn comparison_text(&self) -> Option<&str> {
+        match &self.body {
+            Body::Text { original, .. } => Some(original),
+            _ => None,
+        }
+    }
+
+    pub(super) fn comparison_image(&self) -> Option<&ImagePreview> {
+        match &self.body {
+            Body::Image(image) => Some(image),
+            _ => None,
+        }
+    }
+}
+
 enum Body {
     Text {
         text: String,
-        monospace: bool,
+        original: String,
+        format: reports::Format,
     },
     Image(ImagePreview),
     Media {
@@ -93,7 +112,8 @@ impl Pane {
             .hhomogeneous(false)
             .vhomogeneous(false)
             .build();
-        stack.add_named(&super::super::scroll(&text), Some("text"));
+        let document = reports::Pane::new(&text);
+        stack.add_named(document.widget(), Some("text"));
         stack.add_named(&super::super::scroll(&picture), Some("image"));
         let media = media::Pane::new();
         stack.add_named(media.widget(), Some("media"));
@@ -107,6 +127,7 @@ impl Pane {
             picture,
             media,
             media_path: RefCell::default(),
+            document,
         };
         pane.clear();
         pane
@@ -143,7 +164,14 @@ impl Pane {
         self.title.set_text(&loaded.title);
         self.detail.set_text(&loaded.detail);
         match loaded.body {
-            Body::Text { text, monospace } => self.show_text(&text, monospace),
+            Body::Text {
+                text,
+                original,
+                format,
+            } => {
+                self.document.show(&text, &original, format);
+                self.stack.set_visible_child_name("text");
+            }
             Body::Image(raster) => {
                 let texture = gdk::MemoryTexture::new(
                     raster.width as i32,
@@ -168,6 +196,14 @@ impl Pane {
         self.media_path.borrow().clone()
     }
 
+    pub(super) fn media_stream(&self) -> Option<gtk::MediaStream> {
+        self.media.stream()
+    }
+
+    pub(super) fn pause_media(&self) {
+        self.media.pause();
+    }
+
     pub(super) fn clear_media(&self) {
         if self.media_path.take().is_some() {
             self.media.clear();
@@ -175,6 +211,7 @@ impl Pane {
     }
 
     fn show_text(&self, content: &str, monospace: bool) {
+        self.document.clear();
         self.text.set_monospace(monospace);
         self.text.set_wrap_mode(if monospace {
             gtk::WrapMode::None
@@ -350,6 +387,7 @@ fn load_body(
         "全文预览"
     }
     .to_owned();
+    let original = preview.text.clone();
     let text = match extension.as_str() {
         "csv" => crate::preview_ui::format_delimited_table(&preview.text, ',')
             .map(table_without_source_hint)
@@ -363,8 +401,25 @@ fn load_body(
             .unwrap_or(preview.text),
         _ => preview.text,
     };
-    let monospace = !matches!(extension.as_str(), "md" | "markdown" | "txt");
-    Ok((Body::Text { text, monospace }, coverage))
+    let format = match extension.as_str() {
+        "md" | "markdown" => reports::Format::Markdown,
+        "html" | "htm" => reports::Format::Html,
+        "txt" => reports::Format::Plain,
+        _ => reports::Format::Code,
+    };
+    let coverage = match extension.as_str() {
+        "html" | "htm" => format!("HTML 正文预览 · {coverage}"),
+        "tsx" | "jsx" => format!("组件源码预览 · {coverage}"),
+        _ => coverage,
+    };
+    Ok((
+        Body::Text {
+            text,
+            original,
+            format,
+        },
+        coverage,
+    ))
 }
 
 fn table_without_source_hint(table: String) -> String {

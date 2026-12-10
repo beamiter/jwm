@@ -1218,10 +1218,36 @@ time when creation time is unavailable. You can also sort by modification time
 or filename. Select a row to preview it and choose **收藏并阅读** to add a
 supported source to the space. **已收藏** opens the collected documents.
 
+The source browser groups files by project and can narrow the list to a folder.
+**仅当前目录** excludes nested folders. The filename filter also accepts
+`dir:reports`, and the time filter uses the files' modification dates. Use the
+layout control to switch between the list, compact rows, project groups, and
+the gallery. The gallery loads image thumbnails for the current page.
+
+Use the star, follow-up status, and note controls on a file or project folder
+to track reviews. The source filters can show starred or marked files, and
+**资料智能视图…** saves the active source and filter settings for reuse. These
+records belong to the current Knowledge space.
+
+Markdown and HTML reports open in a native reading view with in-preview find
+and source copy. The HTML reader presents static report text. TSX and Canvas
+files open as source. **对比** opens two filtered files side by side with
+synchronized playback for media. **差异** shows changed lines or pixels for
+compatible files. The preview toolbar also opens fullscreen reading, steps
+through the filtered list, and copies Markdown file links. **资料操作** exports
+the current file list and review notes as a Markdown summary.
+
 For audio and video, select a file and use **播放** in the preview pane. The
 player provides pause, seeking and volume controls. Selecting a different file
 or leaving Knowledge stops the preview. On Debian and Ubuntu, inline playback
 uses `libgtk-4-media-gstreamer` and the installed GStreamer codecs.
+
+**远程资料…** opens an SSH/SFTP source using the Files connection backend.
+Enter an `ssh://` or `sftp://` directory to browse its folders, filter the
+current listing, and preview supported documents and images. Connect a source
+successfully to keep it in the current space's remote locations. Credentials
+are handled by the connection backend. Open other files through Files' remote
+file opening workflow.
 
 1. In a new workspace, enter a name and choose **新建空间**. To use the
    directory already open in the file tab, choose **选择当前目录作为来源…**

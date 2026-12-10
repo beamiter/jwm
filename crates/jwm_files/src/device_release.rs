@@ -127,7 +127,7 @@ impl Registered {
         }
         paths.extend(self.comparison.paths());
         if let Some(knowledge) = self.knowledge.upgrade() {
-            paths.extend(knowledge.preview_media_path());
+            paths.extend(knowledge.preview_media_paths());
         }
         if let Some(window) = self.window.upgrade() {
             paths.extend(grid_thumbnails::paths(&window));

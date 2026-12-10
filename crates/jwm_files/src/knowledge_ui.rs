@@ -22,6 +22,7 @@ use std::{
     sync::Arc,
 };
 
+mod asset_marks;
 mod backlinks;
 mod code;
 mod draft;
@@ -36,9 +37,11 @@ mod metadata;
 mod notes;
 mod organize;
 mod pdf;
+mod remote_sources;
 mod search;
 mod smart_collections;
 mod source_browser;
+mod source_views;
 mod text_reader;
 mod web_links;
 
@@ -144,6 +147,8 @@ pub(super) struct View {
     layout: Rc<layout::Layout>,
     search: search::Pane,
     smart_collections: smart_collections::Pane,
+    source_views: gtk::Button,
+    remote_sources: gtk::Button,
     web_links: gtk::Button,
     reader_stack: gtk::Stack,
     reader: gtk::TextView,
@@ -304,6 +309,12 @@ impl View {
             source_browser.widget(),
         );
         let smart_collections = smart_collections::Pane::new(&navigation);
+        let source_views = gtk::Button::with_label("资料智能视图…");
+        source_views.set_widget_name("jwm-knowledge-source-views");
+        source_views.set_sensitive(false);
+        navigation.append(&source_views);
+        let remote_sources = remote_sources::button();
+        navigation.append(&remote_sources);
 
         let reader = gtk::TextView::builder()
             .editable(false)
@@ -400,6 +411,8 @@ impl View {
             layout,
             search,
             smart_collections,
+            source_views,
+            remote_sources,
             web_links,
             reader_stack,
             reader,
@@ -431,6 +444,13 @@ impl View {
         view.search.connect(&view);
         view.source_browser.connect(&view);
         view.smart_collections.connect(&view);
+        remote_sources::connect(&view, &view.remote_sources);
+        let weak = Rc::downgrade(&view);
+        view.source_views.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.open_source_views();
+            }
+        });
         web_links::connect(&view);
         view.pdf.connect(&view);
         view.image.connect(&view);
@@ -913,6 +933,7 @@ impl View {
             .set_sensitive(idle && space && selected_root);
         self.create_collection.set_sensitive(idle && space);
         self.smart_collections.sync_controls(idle && space);
+        self.source_views.set_sensitive(idle && space);
         self.web_links.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
         self.add_index

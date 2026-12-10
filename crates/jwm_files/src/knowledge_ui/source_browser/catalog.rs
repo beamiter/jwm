@@ -5,11 +5,14 @@ use jwm_content_index::RESEARCH_WALK_OPTIONS;
 use jwm_file_core::{
     Cancellation, FileIdentity, FileKind, open_indexed_preview, visit_local_index,
 };
-use jwm_knowledge::{local_source, store::Root};
+use jwm_knowledge::{
+    local_source,
+    store::{Root, SourceMark},
+};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_FILES: usize = 120_000;
@@ -19,6 +22,8 @@ const GENERATED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "dist
 pub(super) enum FileCategory {
     #[default]
     All,
+    Html,
+    Canvas,
     Markdown,
     Text,
     Pdf,
@@ -31,8 +36,10 @@ pub(super) enum FileCategory {
 }
 
 impl FileCategory {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::All,
+        Self::Html,
+        Self::Canvas,
         Self::Markdown,
         Self::Text,
         Self::Pdf,
@@ -47,6 +54,8 @@ impl FileCategory {
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::All => "all",
+            Self::Html => "html",
+            Self::Canvas => "canvas",
             Self::Markdown => "markdown",
             Self::Text => "text",
             Self::Pdf => "pdf",
@@ -62,6 +71,8 @@ impl FileCategory {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::All => "全部类型",
+            Self::Html => "HTML 报告",
+            Self::Canvas => "Canvas / TSX",
             Self::Markdown => "Markdown",
             Self::Text => "文本",
             Self::Pdf => "PDF",
@@ -83,7 +94,11 @@ impl FileCategory {
             path.extension()
                 .is_some_and(|ext| names.iter().any(|name| ext.eq_ignore_ascii_case(name)))
         };
-        if extension(&["csv", "tsv"]) {
+        if extension(&["html", "htm"]) {
+            Some(Self::Html)
+        } else if extension(&["tsx", "jsx"]) {
+            Some(Self::Canvas)
+        } else if extension(&["csv", "tsv"]) {
             Some(Self::Table)
         } else if pdf::supports(path) {
             Some(Self::Pdf)
@@ -117,16 +132,26 @@ pub(super) enum SortOrder {
     RecentlyAdded,
     RecentlyModified,
     Name,
+    Size,
+    CollectedFirst,
 }
 
 impl SortOrder {
-    pub(super) const ALL: [Self; 3] = [Self::RecentlyAdded, Self::RecentlyModified, Self::Name];
+    pub(super) const ALL: [Self; 5] = [
+        Self::RecentlyAdded,
+        Self::RecentlyModified,
+        Self::Name,
+        Self::Size,
+        Self::CollectedFirst,
+    ];
 
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::RecentlyAdded => "recently-added",
             Self::RecentlyModified => "recently-modified",
             Self::Name => "name",
+            Self::Size => "size",
+            Self::CollectedFirst => "priority",
         }
     }
 
@@ -135,6 +160,8 @@ impl SortOrder {
             Self::RecentlyAdded => "最近加入",
             Self::RecentlyModified => "最近修改",
             Self::Name => "文件名",
+            Self::Size => "文件大小",
+            Self::CollectedFirst => "收藏与最新优先",
         }
     }
 }
@@ -152,6 +179,9 @@ pub(super) struct SourceFile {
     /// Filesystem creation time, falling back to modification time when unavailable.
     pub(super) added: SystemTime,
     pub(super) modified: SystemTime,
+    pub(super) bytes: u64,
+    pub(super) mark: SourceMark,
+    pub(super) project_mark: SourceMark,
     pub(super) search_key: String,
     name_key: String,
 }
@@ -161,12 +191,97 @@ pub(super) struct ScanOutcome {
     pub(super) truncated: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct BrowseScope {
+    pub(super) project: Option<PathBuf>,
+    pub(super) folder: Option<PathBuf>,
+    pub(super) direct_only: bool,
+    pub(super) age_days: u32,
+}
+
+impl BrowseScope {
+    pub(super) fn matches(&self, file: &SourceFile, now: SystemTime) -> bool {
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| !file.full.starts_with(project))
+        {
+            return false;
+        }
+        let folder = self.folder.as_deref().unwrap_or(&file.root);
+        if !file.full.starts_with(folder)
+            || (self.direct_only && file.full.parent() != Some(folder))
+        {
+            return false;
+        }
+        self.age_days == 0
+            || now.duration_since(file.modified).unwrap_or_default()
+                <= Duration::from_secs(u64::from(self.age_days) * 86_400)
+    }
+}
+
+pub(super) struct FilenameQuery {
+    terms: Vec<String>,
+    directories: Vec<String>,
+}
+
+impl FilenameQuery {
+    pub(super) fn new(query: &str) -> Self {
+        let mut terms = Vec::new();
+        let mut directories = Vec::new();
+        for word in query.split_whitespace() {
+            let word = word.to_lowercase().replace('\\', "/");
+            if let Some(directory) = word
+                .strip_prefix("dir:")
+                .or_else(|| word.strip_prefix("folder:"))
+            {
+                if !directory.is_empty() {
+                    directories.push(directory.trim_matches('/').to_owned());
+                }
+            } else if word != "-" {
+                terms.push(word);
+            }
+        }
+        Self { terms, directories }
+    }
+
+    pub(super) fn matches(&self, file: &SourceFile) -> bool {
+        let directory = file
+            .full
+            .parent()
+            .unwrap_or(&file.root)
+            .to_string_lossy()
+            .to_lowercase();
+        let note = format!("{} {}", file.mark.note, file.project_mark.note).to_lowercase();
+        self.terms
+            .iter()
+            .all(|term| file.search_key.contains(term) || note.contains(term))
+            && self.directories.iter().all(|term| directory.contains(term))
+    }
+}
+
+pub(super) fn project_path(file: &SourceFile) -> Option<PathBuf> {
+    let mut parts = file.relative.components();
+    let first = parts.next()?;
+    parts.next().map(|_| file.root.join(first.as_os_str()))
+}
+
 pub(super) fn sort_files(files: &mut [SourceFile], order: SortOrder) {
     files.sort_by(|left, right| {
         let date_order = match order {
             SortOrder::RecentlyAdded => right.added.cmp(&left.added),
             SortOrder::RecentlyModified => right.modified.cmp(&left.modified),
             SortOrder::Name => std::cmp::Ordering::Equal,
+            SortOrder::Size => right.bytes.cmp(&left.bytes),
+            SortOrder::CollectedFirst => (right.mark.starred || right.project_mark.starred)
+                .cmp(&(left.mark.starred || left.project_mark.starred))
+                .then_with(|| {
+                    right
+                        .collected_id
+                        .is_some()
+                        .cmp(&left.collected_id.is_some())
+                })
+                .then_with(|| right.modified.cmp(&left.modified)),
         };
         date_order
             .then_with(|| left.name_key.cmp(&right.name_key))
@@ -256,7 +371,7 @@ pub(super) fn scan_roots(
                 files.push(SourceFile {
                     root: root.path.clone(),
                     root_identity,
-                    search_key: relative.to_string_lossy().to_lowercase(),
+                    search_key: full.to_string_lossy().to_lowercase(),
                     name_key: relative
                         .file_name()
                         .unwrap_or_default()
@@ -270,6 +385,9 @@ pub(super) fn scan_roots(
                     collected_id,
                     added,
                     modified,
+                    bytes: metadata.len(),
+                    mark: SourceMark::default(),
+                    project_mark: SourceMark::default(),
                 });
             },
         );
@@ -368,6 +486,105 @@ mod tests {
                 &cancelled
             )
             .is_err()
+        );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn folder_scope_queries_and_time_filters_compose_before_sorting() {
+        let folder = std::env::temp_dir().join(format!(
+            "jwm-source-filters-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(folder.join("project/eval/plots")).unwrap();
+        fs::write(folder.join("project/eval/report.html"), "<h1>Result</h1>").unwrap();
+        fs::write(folder.join("project/eval/plots/curve.txt"), "curve").unwrap();
+        fs::write(
+            folder.join("project/summary.canvas.tsx"),
+            "export default function Summary() {} ",
+        )
+        .unwrap();
+        let identity = local_source::root_identity(&folder).unwrap();
+        let root = Root {
+            path: folder.clone(),
+            identity: identity.key_bytes().to_vec(),
+        };
+        let mut outcome = scan_roots(&[root], &[], &Cancellation::default()).unwrap();
+        assert_eq!(outcome.files.len(), 3);
+        assert!(
+            outcome
+                .files
+                .iter()
+                .any(|file| file.category == FileCategory::Html)
+        );
+        assert!(
+            outcome
+                .files
+                .iter()
+                .any(|file| file.category == FileCategory::Canvas)
+        );
+        let mut scope = BrowseScope {
+            project: Some(folder.join("project")),
+            folder: Some(folder.join("project/eval")),
+            ..BrowseScope::default()
+        };
+        let now = SystemTime::now();
+        assert_eq!(
+            outcome
+                .files
+                .iter()
+                .filter(|file| scope.matches(file, now))
+                .count(),
+            2
+        );
+        scope.direct_only = true;
+        assert_eq!(
+            outcome
+                .files
+                .iter()
+                .filter(|file| scope.matches(file, now))
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcome
+                .files
+                .iter()
+                .filter(|file| FilenameQuery::new("dir:eval report").matches(file))
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcome
+                .files
+                .iter()
+                .filter(|file| FilenameQuery::new("folder:plots curve").matches(file))
+                .count(),
+            1
+        );
+        let report = outcome
+            .files
+            .iter_mut()
+            .find(|file| file.category == FileCategory::Html)
+            .unwrap();
+        report.modified = now - Duration::from_secs(8 * 86_400);
+        report.mark.note = "verified robot experiment".into();
+        report.mark.starred = true;
+        assert!(FilenameQuery::new("robot experiment").matches(report));
+        scope.age_days = 7;
+        assert!(!scope.matches(report, now));
+        sort_files(&mut outcome.files, SortOrder::CollectedFirst);
+        assert_eq!(outcome.files[0].category, FileCategory::Html);
+        sort_files(&mut outcome.files, SortOrder::Size);
+        assert!(
+            outcome
+                .files
+                .windows(2)
+                .all(|pair| pair[0].bytes >= pair[1].bytes)
         );
         fs::remove_dir_all(folder).unwrap();
     }

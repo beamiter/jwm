@@ -154,6 +154,10 @@ impl Pane {
         }
     }
 
+    pub(super) fn stream(&self) -> Option<gtk::MediaStream> {
+        self.controls.media_stream()
+    }
+
     pub(super) fn clear(&self) {
         self.pause();
         self.controls.set_media_stream(None::<&gtk::MediaStream>);

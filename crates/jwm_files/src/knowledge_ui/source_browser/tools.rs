@@ -1,0 +1,642 @@
+//! Actions on the source files shown in Knowledge.
+
+use super::{catalog::SourceFile, preview};
+mod difference;
+use crate::knowledge_ui::{View, display_path};
+use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use jwm_file_core::Cancellation;
+use jwm_knowledge::store::{AssetLabel, SourceMark, SpaceId};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    fmt::Write as _,
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
+};
+
+const COMPARISON_CHOICES: usize = 200;
+
+pub(super) struct Pane {
+    toolbar: gtk::Box,
+    previous: gtk::Button,
+    next: gtk::Button,
+    compare: gtk::Button,
+    fullscreen: gtk::Button,
+    close: gtk::Button,
+    menu: gtk::Popover,
+    copy_path: gtk::Button,
+    copy_link: gtk::Button,
+    reveal: gtk::Button,
+    export: gtk::Button,
+    windows: RefCell<Vec<Weak<Session>>>,
+}
+
+impl Pane {
+    pub(super) fn new() -> Self {
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        toolbar.set_widget_name("jwm-knowledge-source-tools");
+        let previous = icon("go-previous-symbolic", "上一份资料");
+        let next = icon("go-next-symbolic", "下一份资料");
+        let compare = gtk::Button::with_label("对比");
+        compare.set_widget_name("jwm-knowledge-source-compare");
+        let fullscreen = icon("view-fullscreen-symbolic", "全屏预览");
+        let close = icon("window-close-symbolic", "关闭预览");
+        close.set_widget_name("jwm-knowledge-source-close-preview");
+        let more = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .build();
+        crate::browser_chrome::accessible_text(&more, "资料操作", None);
+        let menu = gtk::Popover::new();
+        let actions = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let copy_path = gtk::Button::with_label("复制文件路径");
+        let copy_link = gtk::Button::with_label("复制 Markdown 引用");
+        let reveal = gtk::Button::with_label("在 Files 中定位");
+        let export = gtk::Button::with_label("导出当前资料清单…");
+        for button in [&copy_path, &copy_link, &reveal, &export] {
+            actions.append(button);
+        }
+        menu.set_child(Some(&actions));
+        more.set_popover(Some(&menu));
+        for widget in [
+            previous.upcast_ref::<gtk::Widget>(),
+            next.upcast_ref(),
+            compare.upcast_ref(),
+            fullscreen.upcast_ref(),
+            more.upcast_ref(),
+            close.upcast_ref(),
+        ] {
+            toolbar.append(widget);
+        }
+        toolbar.set_visible(false);
+        Self {
+            toolbar,
+            previous,
+            next,
+            compare,
+            fullscreen,
+            close,
+            menu,
+            copy_path,
+            copy_link,
+            reveal,
+            export,
+            windows: RefCell::default(),
+        }
+    }
+
+    pub(super) fn widget(&self) -> &gtk::Box {
+        &self.toolbar
+    }
+
+    pub(super) fn set_active(&self, active: bool) {
+        self.toolbar.set_visible(active);
+    }
+
+    pub(super) fn connect(&self, view: &Rc<View>) {
+        for (button, forward) in [(&self.previous, false), (&self.next, true)] {
+            let weak = Rc::downgrade(view);
+            button.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.step_source_preview(forward);
+                }
+            });
+        }
+        for (button, action) in [
+            (&self.compare, compare as fn(&Rc<View>)),
+            (&self.fullscreen, fullscreen),
+            (&self.close, dismiss),
+            (&self.copy_path, copy_path),
+            (&self.copy_link, copy_link),
+            (&self.reveal, reveal),
+            (&self.export, export),
+        ] {
+            let weak = Rc::downgrade(view);
+            button.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.source_browser.tools.menu.popdown();
+                    action(&view);
+                }
+            });
+        }
+        let controller = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(view);
+        controller.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape
+                && let Some(view) = weak
+                    .upgrade()
+                    .filter(|view| view.source_browser.showing_preview())
+            {
+                view.dismiss_source_preview();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        view.source_browser.reader.add_controller(controller);
+    }
+
+    pub(super) fn media_paths(&self) -> Vec<PathBuf> {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .flat_map(|session| {
+                session
+                    .slots
+                    .iter()
+                    .filter_map(|slot| slot.preview.media_path())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    pub(super) fn release_media(&self, under: &dyn Fn(&Path) -> bool) {
+        for session in self.windows.borrow().iter().filter_map(Weak::upgrade) {
+            for slot in &session.slots {
+                if slot.preview.media_path().as_deref().is_some_and(under) {
+                    slot.preview.show_error(crate::device_release::PREPARING);
+                }
+            }
+        }
+    }
+}
+
+fn dismiss(view: &Rc<View>) {
+    view.dismiss_source_preview();
+}
+
+fn icon(name: &str, label: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(name);
+    button.set_tooltip_text(Some(label));
+    crate::browser_chrome::accessible_text(&button, label, None);
+    button
+}
+
+fn copy_path(view: &Rc<View>) {
+    if let Some(file) = view.source_browser.selected_file() {
+        view.reader.clipboard().set_text(&display_path(&file.full));
+        view.status.set_text("已复制文件路径。");
+    }
+}
+
+fn copy_link(view: &Rc<View>) {
+    if let Some(file) = view.source_browser.selected_file() {
+        view.reader.clipboard().set_text(&reference(&file));
+        view.status.set_text("已复制 Markdown 引用。");
+    }
+}
+
+fn reference(file: &SourceFile) -> String {
+    let name = display_path(Path::new(
+        file.relative
+            .file_name()
+            .unwrap_or(file.relative.as_os_str()),
+    ));
+    let name = name
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]");
+    let uri = gio::File::for_path(&file.full).uri();
+    format!("[{name}](<{uri}>)")
+}
+
+fn reveal(view: &Rc<View>) {
+    let (Some(file), Ok(program)) = (view.source_browser.selected_file(), std::env::current_exe())
+    else {
+        return;
+    };
+    let command = [
+        program.as_os_str(),
+        "--reveal".as_ref(),
+        file.full.as_os_str(),
+    ];
+    match gio::Subprocess::newv(&command, gio::SubprocessFlags::NONE) {
+        Ok(process) => process.wait_async(gio::Cancellable::NONE, |_| {}),
+        Err(error) => view.status.set_text(&format!("无法定位文件：{error}")),
+    }
+}
+
+fn export(view: &Rc<View>) {
+    let files = view.source_browser.filtered_files();
+    if files.is_empty() {
+        view.status.set_text("当前视图没有可导出的资料。");
+        return;
+    }
+    let Some(parent) = view.reader.root().and_downcast::<gtk::Window>() else {
+        return;
+    };
+    let dialog = gtk::FileChooserNative::builder()
+        .title("导出知识库资料清单")
+        .action(gtk::FileChooserAction::Save)
+        .transient_for(&parent)
+        .modal(true)
+        .accept_label("导出")
+        .cancel_label("取消")
+        .build();
+    dialog.set_current_name("knowledge-assets.md");
+    let weak = Rc::downgrade(view);
+    let files = RefCell::new(Some(files));
+    dialog.connect_response(move |dialog, response| {
+        let destination = dialog.file();
+        dialog.destroy();
+        let (Some(destination), Some(files)) = (destination, files.take()) else {
+            return;
+        };
+        if response != gtk::ResponseType::Accept {
+            return;
+        }
+        let weak = weak.clone();
+        glib::spawn_future_local(async move {
+            let report = gio::spawn_blocking(move || review_summary(&files).into_bytes()).await;
+            let result = match report {
+                Ok(report) => destination
+                    .replace_contents_future(
+                        report,
+                        None,
+                        false,
+                        gio::FileCreateFlags::REPLACE_DESTINATION,
+                    )
+                    .await
+                    .map(|_| ()),
+                Err(_) => {
+                    if let Some(view) = weak.upgrade() {
+                        view.status.set_text("无法生成资料清单。");
+                    }
+                    return;
+                }
+            };
+            if let Some(view) = weak.upgrade() {
+                match result {
+                    Ok(()) => view.status.set_text("已导出 Markdown 资料清单。"),
+                    Err((_, error)) => view.status.set_text(&format!("导出失败：{error}")),
+                }
+            }
+        });
+    });
+    dialog.show();
+}
+
+fn review_summary(files: &[SourceFile]) -> String {
+    let mut groups = BTreeMap::<PathBuf, Vec<&SourceFile>>::new();
+    for file in files {
+        let project = if file.relative.components().count() > 1 {
+            file.root.join(
+                file.relative
+                    .components()
+                    .next()
+                    .expect("nested relative path"),
+            )
+        } else {
+            file.root.clone()
+        };
+        groups.entry(project).or_default().push(file);
+    }
+    let starred = files.iter().filter(|file| file.mark.starred).count();
+    let mut report = format!(
+        "# 知识库复盘摘要\n\n{} 个项目 · {} 个文件 · {starred} 个星标文件\n\n",
+        groups.len(),
+        files.len()
+    );
+    for (project, files) in groups {
+        let name = display_path(Path::new(
+            project.file_name().unwrap_or(project.as_os_str()),
+        ));
+        let _ = writeln!(report, "## {}\n\n{} 个文件\n", md_text(&name), files.len());
+        if let Some(file) = files.iter().find(|file| file.project_mark.path == project) {
+            if file.project_mark.starred || file.project_mark.label != AssetLabel::None {
+                let _ = writeln!(
+                    report,
+                    "{}\n",
+                    mark_suffix(&file.project_mark).trim_start_matches(" · ")
+                );
+            }
+            for line in file.project_mark.note.lines() {
+                let _ = writeln!(report, "> {}", md_text(line));
+            }
+            if !file.project_mark.note.is_empty() {
+                report.push('\n');
+            }
+        }
+        for file in files {
+            let _ = writeln!(
+                report,
+                "- {} · {}{}",
+                reference(file),
+                file.category.label(),
+                mark_suffix(&file.mark)
+            );
+            for line in file.mark.note.lines() {
+                let _ = writeln!(report, "  > {}", md_text(line));
+            }
+        }
+        report.push('\n');
+    }
+    report
+}
+
+fn mark_suffix(mark: &SourceMark) -> String {
+    let mut result = String::new();
+    if mark.starred {
+        result.push_str(" · 星标");
+    }
+    if mark.label != AssetLabel::None {
+        let _ = write!(result, " · {}", mark.label.label());
+    }
+    result
+}
+
+fn md_text(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if "\\`*_{}[]()<>#+-.!|&".contains(ch) {
+            result.push('\\');
+        }
+        result.push(ch);
+    }
+    result
+}
+
+struct Slot {
+    preview: preview::Pane,
+    epoch: Cell<u64>,
+    cancel: RefCell<Option<Cancellation>>,
+}
+
+impl Slot {
+    fn new() -> Rc<Self> {
+        let preview = preview::Pane::new();
+        preview.widget().set_margin_top(8);
+        preview.widget().set_margin_bottom(8);
+        preview.widget().set_margin_start(10);
+        preview.widget().set_margin_end(10);
+        Rc::new(Self {
+            preview,
+            epoch: Cell::default(),
+            cancel: RefCell::default(),
+        })
+    }
+
+    fn cancel(&self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+    }
+
+    fn open(self: &Rc<Self>, space: SpaceId, file: SourceFile) {
+        self.cancel();
+        self.preview.show_loading(&file.full);
+        let hold = match crate::device_release::hold_transfer(&[&file.full]) {
+            Ok(hold) => hold,
+            Err(error) => {
+                self.preview.show_error(error);
+                return;
+            }
+        };
+        let cancel = Cancellation::default();
+        self.cancel.replace(Some(cancel.clone()));
+        let epoch = self.epoch.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let _hold = hold;
+            let result = gio::spawn_blocking(move || preview::load(space, &file, &cancel)).await;
+            let Some(slot) = weak.upgrade().filter(|slot| slot.epoch.get() == epoch) else {
+                return;
+            };
+            slot.cancel.take();
+            match result {
+                Ok(Ok(loaded)) => slot.preview.show(loaded),
+                Ok(Err(error)) => slot.preview.show_error(&error),
+                Err(_) => slot.preview.show_error("无法读取资料预览。"),
+            }
+        });
+    }
+}
+
+struct Session {
+    slots: Vec<Rc<Slot>>,
+}
+
+fn window(view: &View, title: &str, slots: Vec<Rc<Slot>>) -> Option<gtk::Window> {
+    let parent = view.reader.root().and_downcast::<gtk::Window>()?;
+    let window = gtk::Window::builder()
+        .title(title)
+        .transient_for(&parent)
+        .destroy_with_parent(true)
+        .modal(true)
+        .default_width(1100)
+        .default_height(720)
+        .build();
+    let keys = gtk::EventControllerKey::new();
+    let weak = window.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape
+            && let Some(window) = weak.upgrade()
+        {
+            window.close();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(keys);
+    let session = Rc::new(Session { slots });
+    let mut windows = view.source_browser.tools.windows.borrow_mut();
+    windows.retain(|window| window.strong_count() > 0);
+    windows.push(Rc::downgrade(&session));
+    window.connect_destroy(move |_| {
+        for slot in &session.slots {
+            slot.cancel();
+            slot.preview.clear();
+        }
+    });
+    view.source_browser.preview.pause_media();
+    Some(window)
+}
+
+fn fullscreen(view: &Rc<View>) {
+    let (Some(space), Some(file)) = (
+        view.current().and_then(|state| state.space),
+        view.source_browser.selected_file(),
+    ) else {
+        return;
+    };
+    let slot = Slot::new();
+    let Some(window) = window(view, "全屏资料预览", vec![slot.clone()]) else {
+        return;
+    };
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let close = gtk::Button::with_label("退出全屏");
+    close.set_halign(gtk::Align::End);
+    let weak = window.downgrade();
+    close.connect_clicked(move |_| {
+        if let Some(window) = weak.upgrade() {
+            window.close();
+        }
+    });
+    body.append(&close);
+    body.append(slot.preview.widget());
+    window.set_child(Some(&body));
+    window.fullscreen();
+    window.present();
+    slot.open(space, file);
+}
+
+fn compare(view: &Rc<View>) {
+    let (Some(space), Some(first)) = (
+        view.current().and_then(|state| state.space),
+        view.source_browser.selected_file(),
+    ) else {
+        return;
+    };
+    let mut files = view.source_browser.filtered_files();
+    let Some(second) = files
+        .iter()
+        .find(|file| file.full != first.full && file.category == first.category)
+        .or_else(|| files.iter().find(|file| file.full != first.full))
+        .cloned()
+    else {
+        view.status.set_text("至少需要两份资料才能对比。");
+        return;
+    };
+    files.retain(|file| file.full != first.full && file.full != second.full);
+    files.truncate(COMPARISON_CHOICES - 2);
+    files.insert(0, second);
+    files.insert(0, first);
+    let files = Rc::new(files);
+    let left = Slot::new();
+    let right = Slot::new();
+    let Some(window) = window(view, "同屏对比", vec![left.clone(), right.clone()]) else {
+        return;
+    };
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    toolbar.set_margin_start(8);
+    toolbar.set_margin_end(8);
+    toolbar.set_margin_top(8);
+    let left_choice = compare_choice(&files, &left, space, 0, "左侧资料");
+    let right_choice = compare_choice(&files, &right, space, 1, "右侧资料");
+    toolbar.append(&left_choice);
+    toolbar.append(&right_choice);
+    let swap = icon("object-flip-horizontal-symbolic", "交换左右资料");
+    swap.connect_clicked({
+        let (left, right) = (left_choice.clone(), right_choice.clone());
+        move |_| {
+            let old = left.selected();
+            left.set_selected(right.selected());
+            right.set_selected(old);
+        }
+    });
+    toolbar.append(&swap);
+    let sync = gtk::Button::with_label("同步播放 / 暂停");
+    sync.connect_clicked({
+        let (left, right) = (Rc::downgrade(&left), Rc::downgrade(&right));
+        move |_| {
+            if let (Some(left), Some(right)) = (left.upgrade(), right.upgrade())
+                && let (Some(left), Some(right)) =
+                    (left.preview.media_stream(), right.preview.media_stream())
+            {
+                if left.is_playing() || right.is_playing() {
+                    left.pause();
+                    right.pause();
+                } else {
+                    if left.is_seekable() && right.is_seekable() {
+                        right.seek(left.timestamp().min(right.duration()));
+                    }
+                    right.set_muted(true);
+                    left.play();
+                    right.play();
+                }
+            }
+        }
+    });
+    toolbar.append(&sync);
+    let difference = gtk::ToggleButton::with_label("差异");
+    difference.set_widget_name("jwm-knowledge-comparison-difference");
+    toolbar.append(&difference);
+    body.append(&toolbar);
+    let panes = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .start_child(left.preview.widget())
+        .end_child(right.preview.widget())
+        .position(540)
+        .vexpand(true)
+        .build();
+    let diff = difference::Pane::new();
+    let stack = gtk::Stack::builder()
+        .vexpand(true)
+        .hhomogeneous(false)
+        .build();
+    stack.add_named(&panes, Some("split"));
+    stack.add_named(diff.widget(), Some("diff"));
+    let render = {
+        let (left_choice, right_choice, files, stack, diff, difference) = (
+            left_choice.downgrade(),
+            right_choice.downgrade(),
+            files.clone(),
+            stack.downgrade(),
+            diff.clone(),
+            difference.downgrade(),
+        );
+        Rc::new(move || {
+            let (Some(left), Some(right), Some(stack), Some(toggle)) = (
+                left_choice.upgrade(),
+                right_choice.upgrade(),
+                stack.upgrade(),
+                difference.upgrade(),
+            ) else {
+                return;
+            };
+            if toggle.is_active() {
+                stack.set_visible_child_name("diff");
+                if let (Some(left), Some(right)) = (
+                    files.get(left.selected() as usize),
+                    files.get(right.selected() as usize),
+                ) {
+                    diff.show(space, left.clone(), right.clone());
+                }
+            } else {
+                diff.cancel();
+                stack.set_visible_child_name("split");
+            }
+        })
+    };
+    let render_diff = render.clone();
+    difference.connect_toggled(move |_| render_diff());
+    for chooser in [left_choice, right_choice] {
+        let render = render.clone();
+        chooser.connect_selected_notify(move |_| render());
+    }
+    window.connect_destroy(move |_| diff.cancel());
+    body.append(&stack);
+    window.set_child(Some(&body));
+    window.present();
+}
+
+fn compare_choice(
+    files: &Rc<Vec<SourceFile>>,
+    slot: &Rc<Slot>,
+    space: SpaceId,
+    position: u32,
+    label: &str,
+) -> gtk::DropDown {
+    let labels: Vec<_> = files
+        .iter()
+        .map(|file| display_path(&file.relative))
+        .collect();
+    let raw: Vec<_> = labels.iter().map(String::as_str).collect();
+    let chooser = gtk::DropDown::from_strings(&raw);
+    chooser.set_hexpand(true);
+    chooser.set_enable_search(true);
+    crate::browser_chrome::accessible_text(&chooser, label, None);
+    chooser.set_selected(position);
+    slot.open(space, files[position as usize].clone());
+    let files = files.clone();
+    let weak = Rc::downgrade(slot);
+    chooser.connect_selected_notify(move |chooser| {
+        if let Some(slot) = weak.upgrade()
+            && let Some(file) = files.get(chooser.selected() as usize)
+        {
+            slot.open(space, file.clone());
+        }
+    });
+    chooser
+}

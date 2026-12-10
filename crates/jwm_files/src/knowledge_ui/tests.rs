@@ -3430,3 +3430,138 @@ fn native_knowledge_media_preview_plays_without_collection_and_stops_on_selectio
     );
     window.close();
 }
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_source_saved_view_restores_filter_and_opens_comparison() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let source = data.join(format!("jwm-native-source-views-{}", std::process::id()));
+    let reports = source.join("runs/reports");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(
+        reports.join("report-a.md"),
+        "# Summary\n\nprevious metric\n",
+    )
+    .unwrap();
+    fs::write(reports.join("report-b.md"), "# Summary\n\nnext metric\n").unwrap();
+    fs::write(source.join("decoy.txt"), "Outside active filters\n").unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Runs").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&source).unwrap();
+    store
+        .allow_root(space, &source, &identity.key_bytes())
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.NativeSourceViewsAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1280, 850);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|child: &gtk::Widget| {
+            child.widget_name() == name
+        })
+        .unwrap()
+    };
+    let kind: gtk::ComboBoxText = named("jwm-knowledge-source-kind").downcast().unwrap();
+    let input: gtk::Entry = named("jwm-knowledge-source-filter").downcast().unwrap();
+    let views: gtk::Button = named("jwm-knowledge-source-views").downcast().unwrap();
+    let rows: gtk::ListBox = named("jwm-knowledge-source-files").downcast().unwrap();
+    until(
+        || views.is_sensitive() && rows.row_at_index(2).is_some(),
+        "loaded source catalog",
+    );
+    kind.set_active_id(Some("markdown"));
+    input.set_text("dir:reports");
+    let ready = || rows.row_at_index(1).is_some() && rows.row_at_index(2).is_none();
+    until(ready, "directory term and format filters agree");
+
+    let views_dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+            .find(|dialog| {
+                dialog.widget_name() == "jwm-knowledge-source-saved-views" && dialog.is_mapped()
+            })
+    };
+    views.emit_clicked();
+    until(|| views_dialog().is_some(), "saved view dialog opened");
+    let dialog = views_dialog().unwrap();
+    let name = find(dialog.upcast_ref(), &|entry: &gtk::Entry| {
+        entry.widget_name() == "jwm-knowledge-source-saved-view-name"
+    })
+    .unwrap();
+    name.set_text("Reports only");
+    dialog.response(gtk::ResponseType::Other(1));
+    until(
+        || {
+            store
+                .source_views(space)
+                .is_ok_and(|views| views.len() == 1)
+        },
+        "view persisted in the active space",
+    );
+
+    kind.set_active_id(Some("text"));
+    input.set_text("decoy");
+    until(
+        || views.is_sensitive() && rows.row_at_index(0).is_some() && rows.row_at_index(1).is_none(),
+        "changed current filters",
+    );
+    views.emit_clicked();
+    until(|| views_dialog().is_some(), "saved view reopened");
+    views_dialog().unwrap().response(gtk::ResponseType::Apply);
+    until(
+        || {
+            kind.active_id().as_deref() == Some("markdown")
+                && input.text() == "dir:reports"
+                && ready()
+        },
+        "restored saved filters",
+    );
+
+    let compare: gtk::Button = named("jwm-knowledge-source-compare").downcast().unwrap();
+    until(|| compare.is_mapped(), "source preview toolbar ready");
+    compare.emit_clicked();
+    let comparison = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Window>().ok())
+            .find(|window| window.title().as_deref() == Some("同屏对比") && window.is_mapped())
+    };
+    until(|| comparison().is_some(), "two-pane comparison opened");
+    let compare = comparison().unwrap();
+    let diff = find(compare.upcast_ref(), &|button: &gtk::ToggleButton| {
+        button.widget_name() == "jwm-knowledge-comparison-difference"
+    })
+    .unwrap();
+    diff.set_active(true);
+    until(
+        || {
+            find(compare.upcast_ref(), &|text: &gtk::TextView| {
+                let buffer = text.buffer();
+                let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                text.contains("− ")
+                    && text.contains("+ ")
+                    && text.contains("previous metric")
+                    && text.contains("next metric")
+            })
+            .is_some()
+        },
+        "verified source texts are compared line by line",
+    );
+    assert!(store.documents(space, None).unwrap().is_empty());
+    compare.close();
+    window.close();
+}
