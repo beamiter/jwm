@@ -23,8 +23,11 @@ def samples(root, original, candidate, out):
     anchor = '            pointer(released, 0.48, "click", "2")'
     text = source.read_text()
     assert text.count(anchor) == 1
-    fixture.write_text(text.replace(anchor, "            if os.environ.get(\"JWM_VOLUME_FRAME_PROBE\") == \"1\":\n                fixture.command(path, \"set_config\", {\"key\": \"animation.enabled\", \"value\": False})\n                time.sleep(.6)\n                samples = []\n                frame_line = re.compile(r\"draw_end frame=(\\d+) .* cpu_us=(\\d+)\")\n                wanted_level = released[\"level\"]\n                x = round(released[\"track_x\"] - 14)\n                y = round(released[\"row_y\"] + released[\"row_h\"] * 0.5)\n                for index in range(40):\n                    offset = render_trace.stat().st_size\n                    subprocess.run([\"xdotool\", \"mousemove\", str(x),\n                                    str(y + (18 if index % 2 else 0))],\n                                   env=env, check=True, timeout=5)\n                    def matching_frame():\n                        with render_trace.open() as log:\n                            log.seek(offset)\n                            lines = log.read()\n                        for match in frame_line.finditer(lines):\n                            # A successful frame must draw the live 72%\n                            # volume row, not an opening/closing trace.\n                            if re.search(r\"volume_grip .* level=\" + str(wanted_level) +\n                                         r\" pressed=false\", lines[:match.start()]):\n                                return tuple(map(int, match.groups()))\n                        return None\n                    frame, cpu_us = wait(matching_frame, \"warm native hover frame\", timeout=4)\n                    samples.append({\"frame\": frame, \"cpu_us\": cpu_us,\n                                    \"warmup\": index < 8})\n                    time.sleep(.03)\n                assert len({x[\"frame\"] for x in samples}) == len(samples), samples\n                assert audio_state() == applied, \"benchmark should not write sound\"\n                report.update(status=\"native_volume_frame_sample\", frames=samples,\n                              physical_display=False, level=wanted_level)\n                return\n\n" + anchor))
-    order = [(original, "base"), (candidate, "rail"), (candidate, "rail"), (original, "base")]
+    fixture.write_text(text.replace(anchor, "            if os.environ.get(\"JWM_VOLUME_FRAME_PROBE\") == \"1\":\n                fixture.command(path, \"set_config\", {\"key\": \"animation.enabled\", \"value\": False})\n                time.sleep(.6)\n                samples = []\n                frame_line = re.compile(r\"draw_end frame=(\\d+) .* cpu_us=(\\d+)\")\n                wanted_level = released[\"level\"]\n                x = round(released[\"track_x\"] - 14)\n                y = round(released[\"row_y\"] + released[\"row_h\"] * 0.5)\n                for index in range(40):\n                    offset = render_trace.stat().st_size\n                    subprocess.run([\"xdotool\", \"mousemove\", str(x),\n                                    str(y + (18 if index % 2 else 0))],\n                                   env=env, check=True, timeout=5)\n                    def matching_frame():\n                        with render_trace.open() as log:\n                            log.seek(offset)\n                            lines = log.read()\n                        for match in frame_line.finditer(lines):\n                            frame, cpu_us = map(int, match.groups())\n                            raw = lines[:match.start()]\n                            begin = list(re.finditer(\n                                rf\"draw_begin frame={frame} .* dirty=(true|false) \", raw))\n                            if not begin:\n                                continue\n                            # Only count a grip from this draw, and keep\n                            # text-rebuild and warm-cache frames separate.\n                            body = raw[begin[-1].end():]\n                            if re.search(r\"volume_grip .* level=\" + str(wanted_level) +\n                                         r\" pressed=false\", body):\n                                return frame, cpu_us, begin[-1][1] == \"true\"\n                        return None\n                    frame, cpu_us, dirty = wait(matching_frame, \"warm native hover frame\", timeout=4)\n                    samples.append({\"frame\": frame, \"cpu_us\": cpu_us, \"text_rebuild\": dirty,\n                                    \"warmup\": index < 8})\n                    time.sleep(.03)\n                assert len({x[\"frame\"] for x in samples}) == len(samples), samples\n                assert audio_state() == applied, \"benchmark should not write sound\"\n                report.update(status=\"native_volume_frame_sample\", frames=samples,\n                              physical_display=False, level=wanted_level)\n                return\n\n" + anchor))
+    arms = {"A": (original, "base"), "B": (candidate, "rail")}
+    sequence = os.environ.get("JWM_VOLUME_SAMPLE_ORDER", "ABBA")
+    assert sequence in ("ABBA", "BAAB"), sequence
+    order = [arms[name] for name in sequence]
     batches = []
     try:
         for i, (binpath, label) in enumerate(order):
@@ -37,16 +40,22 @@ def samples(root, original, candidate, out):
             assert receipt["status"] == "native_volume_frame_sample" and receipt["level"] == 72
             values = [x["cpu_us"] for x in receipt["frames"] if not x["warmup"]]
             assert len(values) == 32 and min(values) > 0, values
-            batches.append({"arm": label, "values_us": values})
+            cached = [x["cpu_us"] for x in receipt["frames"]
+                      if not x["warmup"] and not x["text_rebuild"]]
+            batches.append({"arm": label, "values_us": values, "cached_us": cached})
         def stats(values):
             ordered = sorted(values)
+            if not ordered:
+                return {"count": 0}
             return {"count": len(values), "median_us": statistics.median(values),
                     "p95_us": ordered[(95 * len(ordered) + 99) // 100 - 1]}
         summary = {name: stats([v for run in batches if run["arm"] == name
                                 for v in run["values_us"]]) for name in ("base", "rail")}
-        (out / "comparison.json").write_text(json.dumps({"order": batches, "summary": summary},
-                                                         indent=2) + "\n")
-        print(summary)
+        cached = {name: stats([v for run in batches if run["arm"] == name
+                               for v in run["cached_us"]]) for name in ("base", "rail")}
+        result = {"sequence": sequence, "sessions": batches, "all": summary, "cached": cached}
+        (out / "comparison.json").write_text(json.dumps(result, indent=2) + "\n")
+        print(result["sequence"], "all", summary, "cached", cached)
     finally:
         fixture.unlink(missing_ok=True)
 
