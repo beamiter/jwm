@@ -8297,6 +8297,26 @@ impl WaylandCompositor {
             } else {
                 self.system_ui_dnd_slide = Default::default();
             }
+            let volume_grip = overlay.volume_slider.and_then(|slider| {
+                if !inset_lenses || ui.glass.is_none() {
+                    return None;
+                }
+                let row = panel::contents_scrolled(
+                    [x, y, panel_w, panel_h],
+                    &raw_sizes,
+                    overlay.items.len(),
+                    Some(slider.row),
+                    None,
+                    overlay.list_viewport,
+                )
+                .selection?;
+                let [text_x, _] = layout.items?;
+                let grip =
+                    panel::volume_grip(row, text_x, slider.span, slider.level, slider.pressed)?;
+                Some((grip, slider, text_x + slider.span[0], row))
+            });
+            let volume_cutout = volume_grip
+                .and_then(|(_, slider, _, _)| layout.volume_ink_cutout(slider.row, slider.span));
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
             let hint_pos = layout.hint.map(|[hx, hy]| (hx, hy));
@@ -8390,15 +8410,25 @@ impl WaylandCompositor {
                     vec![([tx, ty], None)]
                 };
                 for ([px, py], clip) in passes {
-                    self.sysui_apply_list_clip(
-                        gl,
-                        clip,
-                        previous_scissor,
-                        previous_scissor_enabled,
-                    );
+                    let regions = if slot == 2
+                        && let Some(mask) = volume_cutout
+                    {
+                        panel::exclude_ink_rect(clip.unwrap_or([px, py, w as f32, h as f32]), mask)
+                            .map(|region| region.map(Some))
+                    } else {
+                        [Some(clip), None, None, None]
+                    };
                     gl.Uniform4f(text_rect, px, py, w as f32, h as f32);
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
-                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                    for region in regions.into_iter().flatten() {
+                        self.sysui_apply_list_clip(
+                            gl,
+                            region,
+                            previous_scissor,
+                            previous_scissor_enabled,
+                        );
+                        self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                    }
                 }
             }
             self.sysui_apply_list_clip(gl, None, previous_scissor, previous_scissor_enabled);
@@ -8441,25 +8471,36 @@ impl WaylandCompositor {
                 }
             }
             self.sysui_apply_list_clip(gl, None, previous_scissor, previous_scissor_enabled);
-            let volume_grip = overlay.volume_slider.and_then(|slider| {
-                if !inset_lenses || ui.glass.is_none() {
-                    return None;
-                }
-                let row = panel::contents_scrolled(
-                    [x, y, panel_w, panel_h],
-                    &raw_sizes,
-                    overlay.items.len(),
-                    Some(slider.row),
-                    None,
-                    overlay.list_viewport,
-                )
-                .selection?;
-                let [text_x, _] = layout.items?;
-                let grip =
-                    panel::volume_grip(row, text_x, slider.span, slider.level, slider.pressed)?;
-                Some((grip, slider, text_x + slider.span[0], row))
-            });
             if let Some(([gx, gy, gw, gh], slider, track_x, row)) = volume_grip {
+                // Rebind after the text pass before writing border uniforms.
+                gl.UseProgram(self.border_program);
+                self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+                gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));
+                if volume_cutout.is_some() {
+                    let track_w = slider.span[1];
+                    let track_y = gy + gh * 0.5 - 3.0;
+                    self.sysui_fill_rounded(
+                        gl,
+                        track_x,
+                        track_y,
+                        track_w,
+                        6.0,
+                        3.0,
+                        UiPalette::faded(ui.slider_track, content_a),
+                    );
+                    let fill = track_w * f32::from(slider.level) / 100.0;
+                    if fill >= 2.0 {
+                        self.sysui_fill_rounded(
+                            gl,
+                            track_x,
+                            track_y,
+                            fill,
+                            6.0,
+                            (fill * 0.5).min(3.0),
+                            UiPalette::faded([accent[0], accent[1], accent[2], 0.67], content_a),
+                        );
+                    }
+                }
                 if let Some(lens) = ui.control_lens(gw, f32::from(u8::from(slider.pressed))) {
                     self.ui_fill_surface(
                         gl,

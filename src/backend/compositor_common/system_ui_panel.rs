@@ -310,6 +310,27 @@ impl PanelContents {
         }
     }
 
+    /// The raster band's actual row stride excludes the extra selection
+    /// padding. Never redact a clipped guard row or neighboring text.
+    pub(crate) fn volume_ink_cutout(&self, row: usize, span: [f32; 2]) -> Option<Rect> {
+        let (origin, clip) = self.row_origin(row)?;
+        let [start, width] = span;
+        let left = (origin[0] + start - 1.0).floor();
+        let right = (origin[0] + start + width + 1.0).ceil();
+        let top = (origin[1] + TEXT_PAD + row as f32 * self.row_height).round();
+        let bottom = (origin[1] + TEXT_PAD + (row + 1) as f32 * self.row_height).round();
+        let hole = [left, top, right - left, bottom - top];
+        if !hole.into_iter().all(f32::is_finite) || hole[2] <= 0.0 || hole[3] <= 0.0 {
+            return None;
+        }
+        if let Some(clip) = clip
+            && clip_rect(hole, clip) != Some(hole)
+        {
+            return None;
+        }
+        Some(hole)
+    }
+
     pub(crate) fn texture_passes(&self) -> Vec<([f32; 2], Option<Rect>)> {
         let Some(first) = self.row_origin(0) else {
             return Vec::new();
@@ -637,6 +658,43 @@ fn volume_glass_grip_stays_inside_the_original_track() {
         Some([75.0, 26.0, 10.0, 10.0]),
     );
     assert!(volume_grip(row, 16.0, [150.0, 80.0], 50, false).is_none());
+}
+
+/// Partition a text scissor around a one-row cutout. Integer cutout edges
+/// keep the four passes from painting back into the masked strip.
+pub(crate) fn exclude_ink_rect(outer: Rect, mask: Rect) -> [Option<Rect>; 4] {
+    let Some([x, y, w, h]) = clip_rect(mask, outer) else {
+        return [Some(outer), None, None, None];
+    };
+    let [ox, oy, ow, oh] = outer;
+    [
+        [ox, oy, ow, y - oy],
+        [ox, y + h, ow, oy + oh - y - h],
+        [ox, y, x - ox, h],
+        [x + w, y, ox + ow - x - w, h],
+    ]
+    .map(|rect| (rect[2] > 0.0 && rect[3] > 0.0).then_some(rect))
+}
+
+#[test]
+fn volume_ink_cutout_preserves_other_text_bands() {
+    let layout = PanelContents {
+        items: Some([10.0, 20.0]),
+        row_height: 18.0,
+        ..PanelContents::default()
+    };
+    let mask = layout.volume_ink_cutout(1, [60.0, 100.0]).unwrap();
+    assert_eq!(mask, [69.0, 40.0, 102.0, 18.0]);
+    let clips = exclude_ink_rect([10.0, 20.0, 200.0, 70.0], mask);
+    assert_eq!(
+        clips,
+        [
+            Some([10.0, 20.0, 200.0, 20.0]),
+            Some([10.0, 58.0, 200.0, 32.0]),
+            Some([10.0, 40.0, 59.0, 18.0]),
+            Some([171.0, 40.0, 39.0, 18.0]),
+        ]
+    );
 }
 
 /// Fill for the search field. A selected field (click-to-replace) wears the
