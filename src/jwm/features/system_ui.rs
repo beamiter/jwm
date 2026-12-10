@@ -5495,7 +5495,7 @@ impl SystemUiState {
                         "Click/Enter  confirm    Esc  back".into()
                     } else if entries.get(*selected).is_some_and(|entry| matches!(entry.kind,
                         ControlKind::BarPosition | ControlKind::BarThickness | ControlKind::BarPadding)) {
-                        "\u{f060}/\u{f061} / wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
+                        "Left/Right or wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
                     } else if *shell_hub {
                         "U music  V video  A apps  N notices  C clipboard  D calendar  W wallpaper  T theme    \u{f062}/\u{f063}  Enter  Esc"
                             .into()
@@ -7172,6 +7172,7 @@ mod tests {
             } else {
                 assert!(text.contains("all screens") && text.contains("px"));
             }
+            assert!(parts.hint.contains("Left/Right or wheel"));
             assert!(parts.hint.contains("Saved automatically"));
         }
     }
