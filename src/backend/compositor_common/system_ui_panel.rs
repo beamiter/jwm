@@ -593,6 +593,52 @@ fn toggle_track_stays_inside_the_row_and_out_of_its_text() {
     assert!(toggle_track([10.0, 20.0, 180.0, 12.0], 16.0, 60).is_none());
 }
 
+/// Place a glass grip inside the already pressable track. If the whole
+/// track is not in the painted row, keep the text-only slider.
+pub(crate) fn volume_grip(
+    row: Rect,
+    text_x: f32,
+    span: [f32; 2],
+    level: u8,
+    pressed: bool,
+) -> Option<Rect> {
+    let [offset, width] = span;
+    let start = text_x + offset;
+    let size = if pressed { 10.0 } else { 12.0 };
+    if !start.is_finite()
+        || !width.is_finite()
+        || width < size * 2.0
+        || row[3] < size + 2.0
+        || start < row[0]
+        || start + width > row[0] + row[2]
+    {
+        return None;
+    }
+    let center = start + width * f32::from(level.min(100)) / 100.0;
+    let x = (center - size * 0.5).clamp(start, start + width - size);
+    let y = row[1] + (row[3] - size) * 0.5;
+    Some([x, y, size, size])
+}
+
+#[test]
+fn volume_glass_grip_stays_inside_the_original_track() {
+    let row = [10.0, 20.0, 180.0, 22.0];
+    let span = [24.0, 80.0];
+    assert_eq!(
+        volume_grip(row, 16.0, span, 0, false),
+        Some([40.0, 25.0, 12.0, 12.0]),
+    );
+    assert_eq!(
+        volume_grip(row, 16.0, span, 100, false),
+        Some([108.0, 25.0, 12.0, 12.0]),
+    );
+    assert_eq!(
+        volume_grip(row, 16.0, span, 50, true),
+        Some([75.0, 26.0, 10.0, 10.0]),
+    );
+    assert!(volume_grip(row, 16.0, [150.0, 80.0], 50, false).is_none());
+}
+
 /// Fill for the search field. A selected field (click-to-replace) wears the
 /// same accent wash as the list's selection pill so the two states agree.
 #[must_use]

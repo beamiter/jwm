@@ -8441,6 +8441,60 @@ impl WaylandCompositor {
                 }
             }
             self.sysui_apply_list_clip(gl, None, previous_scissor, previous_scissor_enabled);
+            let volume_grip = overlay.volume_slider.and_then(|slider| {
+                if !inset_lenses || ui.glass.is_none() {
+                    return None;
+                }
+                let row = panel::contents_scrolled(
+                    [x, y, panel_w, panel_h],
+                    &raw_sizes,
+                    overlay.items.len(),
+                    Some(slider.row),
+                    None,
+                    overlay.list_viewport,
+                )
+                .selection?;
+                let [text_x, _] = layout.items?;
+                let grip =
+                    panel::volume_grip(row, text_x, slider.span, slider.level, slider.pressed)?;
+                Some((grip, slider, text_x + slider.span[0], row))
+            });
+            if let Some(([gx, gy, gw, gh], slider, track_x, row)) = volume_grip {
+                if let Some(lens) = ui.control_lens(gw, f32::from(u8::from(slider.pressed))) {
+                    self.ui_fill_surface(
+                        gl,
+                        projection,
+                        &lens,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        gh * 0.5,
+                        ui.panel,
+                        content_a * 0.70,
+                        scene_linear,
+                    );
+                }
+                let opacity = if slider.pressed { 0.92 } else { 0.72 };
+                self.sysui_fill_rounded(
+                    gl,
+                    gx,
+                    gy,
+                    gw,
+                    gh,
+                    gh * 0.5,
+                    UiPalette::faded([accent[0], accent[1], accent[2], opacity], content_a),
+                );
+                log::debug!(
+                    target: "ui_frame_trace",
+                    "volume_grip x={gx} y={gy} w={gw} h={gh} track_x={track_x} track_w={} row_y={} row_h={} level={} pressed={}",
+                    slider.span[1],
+                    row[1],
+                    row[3],
+                    slider.level,
+                    slider.pressed,
+                );
+            }
             if overlay.query.is_some() {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

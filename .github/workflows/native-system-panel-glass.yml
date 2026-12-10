@@ -48,6 +48,8 @@ jobs:
       - name: Verify native Do Not Disturb glass switch with normal and reduced motion
         run: |
           cargo test --locked --no-default-features --features backend-x11rb --lib toggle_track_stays_inside_the_row_and_out_of_its_text -- --nocapture
+          cargo test --locked --no-default-features --features backend-x11rb --lib volume_glass_grip_stays_inside_the_original_track -- --nocapture
+          cargo test --locked --no-default-features --features backend-x11rb --lib shared_track_span_matches_muted_and_unmuted_pointer_edges -- --nocapture
           python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-dnd-switch --evidence-dir "$RUNNER_TEMP/glass-launcher/dnd-switch"
       - name: Capture same-theme before and after over fixed high-contrast bands
         shell: bash
