@@ -100,9 +100,10 @@ jobs:
         id: picture-two-windows
         timeout-minutes: 3
         run: |
+          /usr/bin/python3 -m unittest discover -s crates/jwm_apps/src/viewer/tests -p 'test_region*.py' -v
           /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
             --binary target/native-apps/debug/jwm-image-viewer \
-            --evidence artifacts/native-apps/regions-two-windows --two-windows
+            --evidence artifacts/native-apps/regions-two-windows --two-windows --sample-x11-pan
       - name: Upload Picture two-window evidence
         if: ${{ !cancelled() && (steps.picture-two-windows.outcome == 'success' || steps.picture-two-windows.outcome == 'failure') }}
         timeout-minutes: 2
