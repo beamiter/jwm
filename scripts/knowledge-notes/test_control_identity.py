@@ -1,6 +1,8 @@
 from types import SimpleNamespace as Obj
 from unittest import TestCase
-from native_notes_round_trip import action_index, capture_status, named, stable_observations
+from native_notes_round_trip import (
+    action_index, capture_status, collected_document_title, named, stable_observations,
+)
 
 
 class ControlIdentityTests(TestCase):
@@ -58,3 +60,43 @@ class ControlIdentityTests(TestCase):
             raise ValueError("caller disconnected")
         with self.assertRaisesRegex(ValueError, "caller disconnected"):
             list(stable_observations(Obj(clear_cache=unrelated), lambda _: None, (ValueError,)))
+
+
+class CollectedDocumentTests(TestCase):
+    atspi = Obj(Role=Obj(LIST_ITEM="row", LABEL="label"))
+    basename = "Video research note.md"
+    parent = "/isolated/fixture/notebook"
+
+    def row(self, index, parent, *, visible=True, route_visible=True):
+        title = object()
+        return title, [
+            ((index,), object(), ("row", "", visible)),
+            ((index, 0, 0, 1), title, ("label", self.basename, visible)),
+            ((index, 0, 1), object(), ("label", parent, visible and route_visible)),
+        ]
+
+    def pick(self, items):
+        return collected_document_title(items, self.basename, self.parent, self.atspi)
+
+    def test_exact_same_row_path_not_sidebar_or_other_basename(self):
+        _, other = self.row(0, "/different")
+        title, exact = self.row(1, self.parent)
+        spoof = ((0, 1), object(), ("label", self.parent, False))
+        sidebar = ((2,), object(), ("label", self.parent, True))
+        self.assertIs(self.pick(other + [spoof, sidebar] + exact), title)
+
+    def test_basename_without_its_own_visible_parent_does_not_match(self):
+        _, row = self.row(0, self.parent, route_visible=False)
+        unrelated = ((1,), object(), ("label", self.parent, True))
+        self.assertIsNone(self.pick(row + [unrelated]))
+
+    def test_two_visible_exact_rows_fail_instead_of_selecting_first(self):
+        _, a = self.row(0, self.parent)
+        _, b = self.row(1, self.parent)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.pick(a + b)
+
+    def test_hidden_exact_row_is_not_a_candidate(self):
+        _, old = self.row(0, self.parent, visible=False)
+        title, new = self.row(1, self.parent)
+        self.assertIs(self.pick(old + new), title)
