@@ -29,7 +29,8 @@ type Evaluate = unsafe extern "C" fn(
     Pointer,
 );
 #[cfg(test)]
-type EvaluateFinish = unsafe extern "C" fn(Pointer, Pointer, *mut *mut glib::ffi::GError) -> Pointer;
+type EvaluateFinish =
+    unsafe extern "C" fn(Pointer, Pointer, *mut *mut glib::ffi::GError) -> Pointer;
 type RegisterCors = unsafe extern "C" fn(Pointer, *const c_char);
 type RegisterScheme = unsafe extern "C" fn(Pointer, *const c_char, SchemeHandler, Pointer, Notify);
 
@@ -126,7 +127,10 @@ fn api() -> Option<&'static Api> {
                 unsafe extern "C" fn(Pointer, *const c_char, *const c_char)
             ),
             stop: symbol!("webkit_web_view_stop_loading", Notify),
-            action: symbol!("webkit_navigation_policy_decision_get_navigation_action", GetObject),
+            action: symbol!(
+                "webkit_navigation_policy_decision_get_navigation_action",
+                GetObject
+            ),
             navigation_request: symbol!("webkit_navigation_action_get_request", GetObject),
             request_uri: symbol!("webkit_uri_request_get_uri", GetString),
             policy_ignore: symbol!("webkit_policy_decision_ignore", Notify),
