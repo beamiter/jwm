@@ -49,7 +49,7 @@ jobs:
           if [[ -r /sys/module/vkms/parameters/create_default_dev ]]; then
             cat /sys/module/vkms/parameters/create_default_dev >"$work/vkms-default-instance.txt"
           fi
-          bash scripts/ci-install-deps.sh libdrm-tests mesa-utils seatd
+          bash scripts/ci-install-deps.sh libdrm-tests libdrm-dev libgbm-dev libegl-dev libgles-dev build-essential pkg-config seatd
           # The new VKMS platform uses a generic faux bus driver name. Ask
           # libdrm for DRM driver "vkms" instead of guessing from that symlink.
           sudo -n modetest -M vkms -c -p | tee "$work/modetest.txt"
@@ -60,8 +60,10 @@ jobs:
           shopt -s nullglob
           printf 'render nodes present:\n'
           printf '  %s\n' /dev/dri/renderD*
-          EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 eglinfo -B >"$work/eglinfo.txt"
-          echo 'PREFLIGHT_ONLY: virtual connector and software EGL probes completed; JWM output not exercised.'
+          cc -Wall -Wextra -Werror -std=gnu17 scripts/probe-vkms-gbm.c -o "$RUNNER_TEMP/probe-vkms-gbm" \
+            $(pkg-config --cflags --libs libdrm gbm egl glesv2)
+          sudo -n env LIBGL_ALWAYS_SOFTWARE=1 "$RUNNER_TEMP/probe-vkms-gbm" /dev/dri/card* | tee "$work/exact-gbm.txt"
+          echo 'PREFLIGHT_ONLY: exact VKMS GBM, EGL/GLES and buffer allocation completed; JWM output not exercised.'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
