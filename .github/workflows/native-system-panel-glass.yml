@@ -37,6 +37,10 @@ jobs:
           cargo test --locked --no-default-features --features backend-x11rb --lib control_lenses_follow_theme_and_stay_bounded -- --nocapture
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
           python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-launcher-glass --evidence-dir "$RUNNER_TEMP/glass-launcher"
+      - name: Verify real X11 scrollbar down, hold and release with both motion policies
+        run: |
+          cargo test --locked --no-default-features --features backend-x11rb --lib scroll_thumb_press_returns_to_rest_and_honors_reduced_motion -- --nocapture
+          python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-scroll-press --evidence-dir "$RUNNER_TEMP/glass-launcher/scroll-press"
       - name: Capture same-theme before and after over fixed high-contrast bands
         shell: bash
         run: |

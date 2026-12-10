@@ -43,6 +43,7 @@ def main():
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
     parser.add_argument("--probe-launcher-glass",action="store_true")
+    parser.add_argument("--probe-scroll-press",action="store_true",help="Verify real scrollbar hold and release")
     parser.add_argument("--textured-launcher",action="store_true",help="Compare controls over a synthetic wallpaper")
     parser.add_argument("--font-dir",type=Path,action="append",default=[])
     args=parser.parse_args()
@@ -57,7 +58,7 @@ def main():
     for key,leaf in (("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_STATE_HOME","state"),("XDG_DATA_HOME","data"),("XDG_CACHE_HOME","cache"),("XDG_RUNTIME_DIR","runtime")):
         path=private/leaf;path.mkdir(mode=0o700);env[key]=str(path)
     env.update(LIBGL_ALWAYS_SOFTWARE="1",WINIT_UNIX_BACKEND="x11",JWM_COMPOSITOR_API="glx",RUST_LOG="warn",GTK_A11Y="none",GTK_USE_PORTAL="0")
-    if args.trace_render:env["RUST_LOG"]="warn,ui_frame_trace=debug"
+    if args.trace_render or args.probe_scroll_press:env["RUST_LOG"]="warn,ui_frame_trace=debug"
     if args.font_dir:
         from xml.sax.saxutils import escape
         fontconfig=private/"fontconfig.xml"
@@ -81,9 +82,9 @@ def main():
         report["fixture_pixels_sha256"]=hashlib.sha256(pixels).hexdigest()
     config.write_text("# retained personal configuration note\n"+text)
     config.chmod(0o600)
-    if args.probe_launcher_glass:
+    if args.probe_launcher_glass or args.probe_scroll_press:
         desktop_entries=private/"data/applications";desktop_entries.mkdir(exist_ok=True)
-        for index in range(3):
+        for index in range(70 if args.probe_scroll_press else 3):
             (desktop_entries/f"liquid-fixture-{index}.desktop").write_text(
                 f"[Desktop Entry]\nType=Application\nName=Liquid Fixture {index}\nExec=/bin/true\n")
     path=private/"runtime/jwm-ipc.sock"
@@ -105,6 +106,7 @@ def main():
     def capture(name):
         time.sleep(.6)  # Capture the settled card/selection, not an opening animation frame.
         subprocess.run(["import","-window","root",str(out/(name+".png"))],env=env,check=True,capture_output=True,timeout=5)
+    render_trace=None
     try:
         bus=private/"bus.conf";bus.write_text('<busconfig><type>session</type><listen>unix:tmpdir='+env["XDG_RUNTIME_DIR"]+'</listen><policy context="default"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>')
         bus_log=out/"bus.log";children.spawn(["dbus-daemon","--nofork","--print-address=1","--config-file="+str(bus)],env,bus_log)
@@ -144,6 +146,66 @@ def main():
             wait(visible_wallpaper,"presented synthetic wallpaper bands")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
+        if args.probe_scroll_press:
+            fixture.command(path,"set_config",{"key":"appearance.ui_theme","value":"glass"})
+            wait(lambda:query("get_ui_theme")["theme"]=="glass","glass theme")
+            # flexi_logger sends DEBUG to its PID-scoped file, not the
+            # Info-only stdout captured by Children.spawn.
+            def owned_trace():
+                leaf=f"jwm-logs-{os.geteuid()}"
+                stem=f"jwm_jwm_bar_global_*_p{wm.pid}"
+                for directory in (Path("/var/tmp")/leaf,Path(tempfile.gettempdir())/leaf):
+                    hits=sorted(
+                        (p for pattern in (stem+".log",stem+"_*.log") for p in directory.glob(pattern)
+                         if p.is_file() and not p.is_symlink()),
+                        key=lambda p:p.stat().st_mtime_ns,
+                        reverse=True,
+                    )
+                    if hits:
+                        return hits[0]
+                return None
+            render_trace=wait(owned_trace,"fixture's owned renderer log")
+            trace=render_trace
+            fields=re.compile(r"scroll_thumb x=([\d.]+) y=([\d.]+) w=([\d.]+) h=([\d.]+) pressure=([\d.]+) inset=([\d.]+) pressed=(true|false) motion=(true|false)")
+            def records(offset):
+                with trace.open() as log:
+                    log.seek(offset)
+                    return [(*map(float,row[:6]),row[6]=="true",row[7]=="true") for row in fields.findall(log.read())]
+            report["trials"]=[]
+            for motion in (True,False):
+                fixture.command(path,"set_config",{"key":"animation.enabled","value":motion})
+                opening=trace.stat().st_size
+                key("alt+r");wait(lambda:query("get_system_ui")["kind"]=="launcher","real launcher")
+                for letter in "liquid":
+                    key(letter)
+                capture(f"before-{motion}")
+                rest=wait(lambda:next((r for r in reversed(records(opening)) if not r[6] and r[7]==motion and r[4]==0),None),"painted scrollbar at rest")
+                left,top,width,height,*_=rest
+                press_log=trace.stat().st_size
+                subprocess.run(["xdotool","mousemove",str(round(left+width/2)),str(round(top+height/2)),"mousedown","1"],env=env,check=True,timeout=5)
+                try:
+                    held=wait(lambda:next((r for r in records(press_log) if r[6] and r[4]==1 and r[7]==motion),None),"held scrollbar reached target")
+                    capture(f"held-{motion}")
+                finally:
+                    release_log=trace.stat().st_size
+                    subprocess.run(["xdotool","mouseup","1"],env=env,check=True,timeout=5)
+                settled=wait(lambda:next((r for r in records(release_log) if not r[6] and r[4]==0 and r[7]==motion),None),"released scrollbar returned to rest")
+                capture(f"settled-{motion}")
+                during_press=[r for r in records(press_log) if r[6]]
+                during_release=[r for r in records(release_log) if not r[6]]
+                if motion:
+                    assert held[5]>0 and any(0<r[4]<1 for r in during_press),during_press
+                    assert any(0<r[4]<1 for r in during_release),during_release
+                else:
+                    assert all(r[4]==1 and r[5]==0 for r in during_press),during_press
+                    assert all(r[4]==0 and r[5]==0 for r in during_release),during_release
+                assert settled[5]==0 and query("get_system_ui")["kind"]=="launcher"
+                report["trials"].append(dict(motion=motion,rest=rest,held=held,settled=settled,
+                                              press_samples=len(during_press),release_samples=len(during_release)))
+                key("Escape");wait(lambda:not query("get_system_ui")["active"],"launcher Escape")
+            assert config.read_text()==disk,"temporary motion controls wrote config"
+            report.update(status="native_scroll_press_verified",physical_display=False)
+            return
         if args.probe_launcher_glass:
             samples=[]
             for theme in ("glass","glass-dark","paper"):
@@ -227,7 +289,11 @@ def main():
         except Exception:pass
         raise
     finally:
-        children.close();(out/"result.json").write_text(json.dumps(report,indent=2)+"\n");shutil.rmtree(private)
+        children.close()
+        if render_trace is not None and render_trace.is_file():
+            shutil.copyfile(render_trace,out/"render-trace.log")
+        (out/"result.json").write_text(json.dumps(report,indent=2)+"\n")
+        shutil.rmtree(private)
 
 
 if __name__=="__main__":main()

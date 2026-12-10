@@ -3406,14 +3406,39 @@ impl<C: CompositorConnection> Compositor<C> {
                     panel::SCROLLBAR_RADIUS,
                     UiPalette::faded(ui.track, content_a),
                 );
+                let (pressure, animating) = if inset_lenses && ui.glass.is_some() {
+                    self.system_ui_scroll_press.sample(
+                        std::time::Instant::now(),
+                        overlay.scroll_drag_t.is_some(),
+                        motion_enabled,
+                    )
+                } else {
+                    self.system_ui_scroll_press = Default::default();
+                    (0.0, false)
+                };
+                self.needs_render |= animating;
+                // The paint compresses around the thumb center. Neither the
+                // hit rectangle nor the drag fraction follows this paint.
+                let inset = if motion_enabled {
+                    pressure * hh * 0.06
+                } else {
+                    0.0
+                };
+                log::debug!(
+                    target: "ui_frame_trace",
+                    "scroll_thumb x={hx} y={hy} w={hw} h={hh} pressure={pressure} inset={inset} pressed={} motion={motion_enabled}",
+                    overlay.scroll_drag_t.is_some()
+                );
                 self.sysui_fill_rounded(
                     hx,
-                    hy,
+                    hy + inset,
                     hw,
-                    hh,
+                    hh - inset * 2.0,
                     panel::SCROLLBAR_RADIUS,
-                    UiPalette::ink(ui.item_ink, 0.55 * content_a),
+                    UiPalette::ink(ui.item_ink, (0.55 + 0.28 * pressure) * content_a),
                 );
+            } else {
+                self.system_ui_scroll_press = Default::default();
             }
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
