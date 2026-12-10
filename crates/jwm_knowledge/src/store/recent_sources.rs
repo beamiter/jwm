@@ -11,7 +11,7 @@ use std::{
 const RECENT_LIMIT: i64 = 8;
 
 pub(super) const SCHEMA_V14: &str = "
-CREATE TABLE recent_sources (
+CREATE TABLE IF NOT EXISTS recent_sources (
     space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK(kind IN ('local','sftp')),
     root BLOB NOT NULL,
@@ -21,7 +21,7 @@ CREATE TABLE recent_sources (
     opened INTEGER NOT NULL CHECK(opened > 0),
     PRIMARY KEY(space_id,kind,target)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE recent_source_clears (
+CREATE TABLE IF NOT EXISTS recent_source_clears (
     space_id INTEGER PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
     cleared INTEGER NOT NULL CHECK(cleared > 0)
 ) STRICT;
@@ -368,7 +368,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            14
+            super::super::SCHEMA_VERSION
         );
         assert!(store.recent_sources(space).unwrap().is_empty());
         let root = Root {

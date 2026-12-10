@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 // Every local profile supports migration and export of saved link records.
@@ -282,7 +282,11 @@ pub use source_marks::{AssetLabel, SourceMark, SourceMarkPatch};
 mod source_views;
 pub use source_views::SourceView;
 
+mod remote_marks;
 mod remote_sources;
+pub use remote_marks::{
+    AssetMark, AssetMarkTarget, RemoteMark, RemoteMarkTarget, remote_mark_within,
+};
 
 mod recent_sources;
 pub use recent_sources::{RecentSource, recent_source_time};
@@ -440,6 +444,9 @@ impl Store {
         }
         if version < 14 {
             tx.execute_batch(recent_sources::SCHEMA_V14)?;
+        }
+        if version < 15 {
+            tx.execute_batch(remote_marks::SCHEMA_V15)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

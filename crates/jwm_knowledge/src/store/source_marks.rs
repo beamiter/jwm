@@ -52,7 +52,7 @@ impl AssetLabel {
         }
     }
 
-    fn from_sql(value: String) -> rusqlite::Result<Self> {
+    pub(super) fn from_sql(value: String) -> rusqlite::Result<Self> {
         Self::ALL
             .into_iter()
             .find(|label| label.id() == value)
@@ -132,86 +132,101 @@ impl Store {
         targets: &[(Root, PathBuf)],
         patch: SourceMarkPatch,
     ) -> Result<Vec<SourceMark>> {
-        if targets.is_empty() || targets.len() > 2000 {
-            return Err(StoreError::Invalid(
-                "Select between one and 2000 source files",
-            ));
-        }
-        if patch
-            .note
-            .as_ref()
-            .is_some_and(|note| note.chars().count() > 4000 || note.contains('\0'))
-        {
-            return Err(StoreError::Invalid(
-                "Source note must contain at most 4000 characters",
-            ));
-        }
+        validate_patch(targets.len(), &patch)?;
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut marks = Vec::with_capacity(targets.len());
-        let mut seen = std::collections::BTreeSet::new();
-        for (root, path) in targets {
-            if !path.starts_with(&root.path) {
-                return Err(StoreError::RootNotAuthorized);
-            }
-            let raw_path = absolute_path(path)?;
-            let raw_root = absolute_path(&root.path)?;
-            let root_id: i64 = tx
-                .query_row(
-                    "SELECT r.id FROM roots r JOIN space_roots sr ON sr.root_id=r.id
-             WHERE sr.space_id=? AND r.path=? AND r.identity=?",
-                    params![space.0, raw_root, root.identity],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(StoreError::RootNotAuthorized)?;
-            if !seen.insert(raw_path) {
-                continue;
-            }
-            let mut mark = tx
-            .query_row(
-                "SELECT path, starred, label, note FROM source_marks WHERE space_id=? AND path=? AND root_id=?",
-                params![space.0, raw_path, root_id],
-                read_mark,
-            )
-            .optional()?
-            .unwrap_or_else(|| SourceMark {
-                path: path.to_path_buf(),
-                ..SourceMark::default()
-            });
-            if let Some(starred) = patch.starred {
-                mark.starred = starred;
-            }
-            if let Some(label) = patch.label {
-                mark.label = label;
-            }
-            if let Some(note) = patch.note.clone() {
-                mark.note = note;
-            }
-            if !mark.starred && mark.label == AssetLabel::None && mark.note.is_empty() {
-                tx.execute(
-                    "DELETE FROM source_marks WHERE space_id=? AND path=?",
-                    params![space.0, raw_path],
-                )?;
-            } else {
-                let updated_at = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-                    .min(i64::MAX as u64) as i64;
-                tx.execute(
-                "INSERT INTO source_marks(space_id,root_id,path,starred,label,note,updated_at) VALUES (?,?,?,?,?,?,?)
-                 ON CONFLICT(space_id,path) DO UPDATE SET root_id=excluded.root_id,starred=excluded.starred,
-                     label=excluded.label,note=excluded.note,updated_at=excluded.updated_at",
-                params![space.0, root_id, raw_path, mark.starred, mark.label.id(), mark.note, updated_at],
-            )?;
-            }
-            marks.push(mark);
-        }
+        let marks = set_in(&tx, space, targets, &patch)?;
         tx.commit()?;
         Ok(marks)
     }
+}
+
+pub(super) fn validate_patch(count: usize, patch: &SourceMarkPatch) -> Result<()> {
+    if count == 0 || count > 2000 {
+        return Err(StoreError::Invalid(
+            "Select between one and 2000 source files",
+        ));
+    }
+    if patch
+        .note
+        .as_ref()
+        .is_some_and(|note| note.chars().count() > 4000 || note.contains('\0'))
+    {
+        return Err(StoreError::Invalid(
+            "Source note must contain at most 4000 characters",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn set_in(
+    tx: &rusqlite::Connection,
+    space: SpaceId,
+    targets: &[(Root, PathBuf)],
+    patch: &SourceMarkPatch,
+) -> Result<Vec<SourceMark>> {
+    let mut marks = Vec::with_capacity(targets.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (root, path) in targets {
+        if !path.starts_with(&root.path) {
+            return Err(StoreError::RootNotAuthorized);
+        }
+        let raw_path = absolute_path(path)?;
+        let raw_root = absolute_path(&root.path)?;
+        let root_id: i64 = tx
+            .query_row(
+                "SELECT r.id FROM roots r JOIN space_roots sr ON sr.root_id=r.id
+         WHERE sr.space_id=? AND r.path=? AND r.identity=?",
+                params![space.0, raw_root, root.identity],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::RootNotAuthorized)?;
+        if !seen.insert(raw_path) {
+            continue;
+        }
+        let mut mark = tx
+        .query_row(
+            "SELECT path, starred, label, note FROM source_marks WHERE space_id=? AND path=? AND root_id=?",
+            params![space.0, raw_path, root_id],
+            read_mark,
+        )
+        .optional()?
+        .unwrap_or_else(|| SourceMark {
+            path: path.to_path_buf(),
+            ..SourceMark::default()
+        });
+        if let Some(starred) = patch.starred {
+            mark.starred = starred;
+        }
+        if let Some(label) = patch.label {
+            mark.label = label;
+        }
+        if let Some(note) = patch.note.clone() {
+            mark.note = note;
+        }
+        if !mark.starred && mark.label == AssetLabel::None && mark.note.is_empty() {
+            tx.execute(
+                "DELETE FROM source_marks WHERE space_id=? AND path=?",
+                params![space.0, raw_path],
+            )?;
+        } else {
+            let updated_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .min(i64::MAX as u64) as i64;
+            tx.execute(
+            "INSERT INTO source_marks(space_id,root_id,path,starred,label,note,updated_at) VALUES (?,?,?,?,?,?,?)
+             ON CONFLICT(space_id,path) DO UPDATE SET root_id=excluded.root_id,starred=excluded.starred,
+                 label=excluded.label,note=excluded.note,updated_at=excluded.updated_at",
+            params![space.0, root_id, raw_path, mark.starred, mark.label.id(), mark.note, updated_at],
+        )?;
+        }
+        marks.push(mark);
+    }
+    Ok(marks)
 }
 
 #[cfg(test)]

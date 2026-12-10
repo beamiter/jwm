@@ -1,8 +1,9 @@
 //! Explicit SFTP source browsing through Files' existing desktop connection.
 
+pub(in crate::knowledge_ui) mod marks;
 mod media;
 mod pdf;
-mod search;
+pub(in crate::knowledge_ui) mod search;
 mod tracked;
 
 use super::{
@@ -25,6 +26,123 @@ use std::{
 
 const PAGE_SIZE: usize = 80;
 
+/// The same authenticated browser and preview used by the standalone window,
+/// mounted under the owning Files window for shared-source workflows.
+pub(super) struct Embedded {
+    page: gtk::Box,
+    view: Weak<View>,
+    space: Cell<Option<SpaceId>>,
+    session: RefCell<Option<Rc<Session>>>,
+}
+
+impl Embedded {
+    pub(super) fn new(view: &Rc<View>) -> Rc<Self> {
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        page.set_widget_name("jwm-knowledge-embedded-remote");
+        page.set_hexpand(true);
+        page.set_vexpand(true);
+        Rc::new(Self {
+            page,
+            view: Rc::downgrade(view),
+            space: Cell::new(None),
+            session: RefCell::default(),
+        })
+    }
+
+    pub(super) fn widget(&self) -> &gtk::Box {
+        &self.page
+    }
+
+    pub(super) fn set_space(&self, space: Option<SpaceId>) {
+        if self.space.get() == space && (space.is_none() || self.session.borrow().is_some()) {
+            return;
+        }
+        self.stop();
+        self.space.set(space);
+        if let Some(previous) = self.session.take() {
+            self.page.remove(&previous.page_widget);
+        }
+        let (Some(space), Some(view)) = (space, self.view.upgrade()) else {
+            return;
+        };
+        let Some(parent) = view.reader.root().and_downcast::<gtk::ApplicationWindow>() else {
+            return;
+        };
+        let session = create_session(Rc::downgrade(&view), &parent, space, parent.upcast_ref());
+        session
+            .page_widget
+            .set_widget_name("jwm-knowledge-embedded-remote-session");
+        self.page.append(&session.page_widget);
+        self.session.replace(Some(session));
+    }
+
+    pub(super) fn is_configured(&self) -> bool {
+        self.session.borrow().is_some()
+    }
+
+    pub(super) fn focus_filter(&self) {
+        if let Some(session) = self.session.borrow().as_ref() {
+            session.filter.grab_focus();
+            session.filter.select_region(0, -1);
+        }
+    }
+
+    pub(super) fn refresh_saved_sources(&self) {
+        if let Some(session) = self.session.borrow().clone() {
+            let root = session.root.borrow().as_ref().map(RemoteLocation::uri);
+            session.load_saved(root);
+        }
+    }
+
+    pub(super) fn open_saved_root(&self, root: RemoteLocation) {
+        if let Some(session) = self.session.borrow().clone() {
+            session.show_embedded_navigation();
+            session.open_saved_root(root);
+        }
+    }
+
+    pub(super) fn reveal_hit(&self, root: RemoteLocation, target: RemoteLocation) {
+        if let Some(session) = self.session.borrow().clone() {
+            session.show_embedded_navigation();
+            session.reveal_search_hit(root, target);
+        }
+    }
+
+    pub(super) fn preview_result(
+        &self,
+        root: RemoteLocation,
+        target: RemoteLocation,
+        remember: bool,
+    ) {
+        if let Some(session) = self.session.borrow().clone() {
+            session.set_browser_visible(false);
+            session.preview_result(root, target, remember);
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        if let Some(session) = self.session.borrow().as_ref() {
+            session.stop();
+        }
+    }
+
+    pub(super) fn refresh(&self) {
+        if let Some(session) = self.session.borrow().clone() {
+            session.load_saved(session.root.borrow().as_ref().map(RemoteLocation::uri));
+            let current = session.current.borrow().clone();
+            if let Some(current) = current {
+                session.load(current, false);
+            }
+        }
+    }
+}
+
+impl Drop for Embedded {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub(super) fn button() -> gtk::Button {
     let button = gtk::Button::with_label("远程资料…");
     button.set_widget_name("jwm-knowledge-remote-sources");
@@ -46,6 +164,11 @@ struct Session {
     space: SpaceId,
     parent: glib::WeakRef<gtk::ApplicationWindow>,
     view: Weak<View>,
+    page_widget: gtk::Box,
+    connection_bar: gtk::Box,
+    source_bar: gtk::Box,
+    navigation_bar: gtk::Box,
+    file_column: gtk::Box,
     address: gtk::Entry,
     saved: gtk::ComboBoxText,
     remove: gtk::Button,
@@ -69,6 +192,8 @@ struct Session {
     media: Rc<media::Pane>,
     pdf: Rc<pdf::Pane>,
     web: Rc<web::Pane>,
+    marks: Rc<marks::Pane>,
+    batch: Rc<marks::Batch>,
     previous: gtk::Button,
     next: gtk::Button,
     page: gtk::Label,
@@ -81,13 +206,12 @@ struct Session {
     rendering: Cell<bool>,
     epoch: Cell<u64>,
     pending: RefCell<Option<gio::Cancellable>>,
+    saved_scope: Cell<bool>,
 }
 
 pub(super) fn reveal_recent(view: &Rc<View>, root: RemoteLocation, target: RemoteLocation) {
-    if within(&root, &target)
-        && let Some(session) = present(view)
-    {
-        session.reveal_search_hit(root, target);
+    if within(&root, &target) {
+        view.unified_sources.reveal_remote(view, root, target);
     }
 }
 
@@ -109,7 +233,22 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
     window.set_application(parent.application().as_ref());
     window.set_widget_name("jwm-knowledge-remote-window");
     crate::browser_chrome::style(&window);
+    let session = create_session(Rc::downgrade(view), &parent, space, window.upcast_ref());
+    window.set_child(Some(&session.page_widget));
+    let shutdown = session.clone();
+    window.connect_destroy(move |_| shutdown.stop());
+    window.present();
+    Some(session)
+}
+
+fn create_session(
+    view: Weak<View>,
+    parent: &gtk::ApplicationWindow,
+    space: SpaceId,
+    owner: &gtk::Window,
+) -> Rc<Session> {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    page.set_vexpand(true);
     page.set_margin_top(12);
     page.set_margin_bottom(12);
     page.set_margin_start(12);
@@ -174,6 +313,9 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
     tracked.set_widget_name("jwm-knowledge-remote-tracked-toggle");
     left.append(&tracked);
     left.append(&filter);
+    let batch = marks::Batch::new();
+    batch.set_space(Some(space));
+    left.append(batch.widget());
     left.append(&super::scroll(&list));
     let previous = gtk::Button::with_label("上一页");
     let next = gtk::Button::with_label("下一页");
@@ -231,6 +373,8 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
     right.append(&title);
     right.append(web.button());
     right.append(&preview);
+    let marks = marks::Pane::new();
+    right.append(marks.widget());
     right.append(&actions);
     let split = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -250,12 +394,16 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
         .build();
     status.set_widget_name("jwm-knowledge-remote-status");
     page.append(&status);
-    window.set_child(Some(&page));
     let session = Rc::new(Session {
-        window: window.downgrade(),
+        window: owner.downgrade(),
         space,
         parent: parent.downgrade(),
-        view: Rc::downgrade(view),
+        view,
+        page_widget: page,
+        connection_bar: connection,
+        source_bar: sources,
+        navigation_bar: navigation,
+        file_column: left,
         address,
         saved,
         remove,
@@ -279,6 +427,8 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
         media,
         pdf,
         web,
+        marks,
+        batch,
         previous,
         next,
         page: page_number,
@@ -291,17 +441,139 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
         rendering: Cell::default(),
         epoch: Cell::default(),
         pending: RefCell::default(),
+        saved_scope: Cell::new(false),
     });
     session.bind();
     session.load_saved(None);
-    let shutdown = session.clone();
-    window.connect_destroy(move |_| shutdown.stop());
-    window.present();
-    Some(session)
+    let weak = Rc::downgrade(&session);
+    session.page_widget.connect_unmap(move |_| {
+        if let Some(session) = weak.upgrade() {
+            session.stop();
+        }
+    });
+    session
 }
 
 impl Session {
+    fn show_embedded_navigation(&self) {
+        self.set_browser_visible(true);
+        self.connection_bar.set_visible(false);
+        self.source_bar.set_visible(false);
+    }
+
+    fn set_browser_visible(&self, visible: bool) {
+        self.connection_bar.set_visible(visible);
+        self.source_bar.set_visible(visible);
+        self.navigation_bar.set_visible(visible);
+        self.file_column.set_visible(visible);
+        self.open_directory.set_visible(visible);
+    }
+
+    fn open_saved_root(self: &Rc<Self>, root: RemoteLocation) {
+        self.stop();
+        self.saved_scope.set(true);
+        self.root.replace(Some(root.clone()));
+        self.address.set_text(&root.uri());
+        self.load(root, false);
+    }
+
+    fn preview_result(
+        self: &Rc<Self>,
+        root: RemoteLocation,
+        target: RemoteLocation,
+        remember: bool,
+    ) {
+        if !within(&root, &target) {
+            return;
+        }
+        let (Some(parent), Some(directory)) = (self.parent.upgrade(), target.parent()) else {
+            return;
+        };
+        let RemoteLocation::Sftp { path, .. } = &target else {
+            return;
+        };
+        let Some(name) = path.file_name().map(|name| name.to_os_string()) else {
+            return;
+        };
+        self.stop();
+        self.saved_scope.set(true);
+        self.title
+            .set_text(&jwm_file_core::display_native_name(&name));
+        self.status.set_text("正在核对远程资料…");
+        self.document
+            .show("正在读取预览…", "正在读取预览…", reports::Format::Plain);
+        self.preview.set_visible_child_name("text");
+        let cancel = gio::Cancellable::new();
+        self.pending.replace(Some(cancel.clone()));
+        let epoch = self.epoch.get();
+        let space = self.space;
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = glib::future_with_timeout(Duration::from_secs(30), async {
+                verify_saved_root(space, &root).await?;
+                let entries = remote_ssh::list(&directory.uri(), &parent, &cancel).await?;
+                verify_route(&directory, &cancel).await?;
+                let entry = entries
+                    .into_iter()
+                    .find(|entry| entry.name == name && entry.kind == RemoteEntryKind::File)
+                    .ok_or_else(|| "此远程资料已移除或不再是普通文件。".to_owned())?;
+                verify_saved_root(space, &root).await?;
+                Ok::<_, String>(entry)
+            })
+            .await;
+            let Some(session) = weak
+                .upgrade()
+                .filter(|session| session.epoch.get() == epoch && !cancel.is_cancelled())
+            else {
+                return;
+            };
+            session.pending.take();
+            match result {
+                Ok(Ok(entry)) => {
+                    session.root.replace(Some(root));
+                    session.current.replace(Some(directory));
+                    session.entries.replace(vec![entry]);
+                    session.visible.replace(vec![0]);
+                    session.select(0);
+                    if remember {
+                        session.remember_recent(0);
+                    }
+                }
+                Ok(Err(error)) => session
+                    .status
+                    .set_text(&format!("无法打开远程资料。{error}")),
+                Err(_) => {
+                    cancel.cancel();
+                    session
+                        .status
+                        .set_text("读取远程资料超时。可重新选择后再试。");
+                }
+            }
+        });
+    }
+
     fn bind(self: &Rc<Self>) {
+        for marker in [false, true] {
+            let weak = Rc::downgrade(self);
+            let changed = move |_: &[jwm_knowledge::store::RemoteMark]| {
+                if let Some(session) = weak.upgrade() {
+                    let name = session
+                        .selected
+                        .borrow()
+                        .as_ref()
+                        .map(|entry| entry.name.clone());
+                    session.render_select(name.as_deref());
+                    if let Some(view) = session.view.upgrade() {
+                        view.unified_sources.marks_changed(Some(session.space));
+                    }
+                }
+            };
+            if marker {
+                self.batch.connect_changed(changed);
+            } else {
+                self.marks.connect_changed(changed);
+            }
+        }
         let weak = Rc::downgrade(self);
         self.saved.connect_changed(move |saved| {
             if let Some(session) = weak.upgrade().filter(|session| !session.rendering.get()) {
@@ -321,13 +593,31 @@ impl Session {
                 let space = session.space;
                 let weak = Rc::downgrade(&session);
                 glib::spawn_future_local(async move {
+                    let removed = uri.clone();
                     let result = gio::spawn_blocking(move || {
                         Store::from_environment()?.remove_remote_source(space, &uri)
                     })
                     .await;
                     if let Some(session) = weak.upgrade() {
                         match result {
-                            Ok(Ok(())) => session.load_saved(None),
+                            Ok(Ok(())) => {
+                                if session
+                                    .root
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|root| root.uri() == removed)
+                                {
+                                    session.stop();
+                                    session.root.take();
+                                    session.current.take();
+                                    session.entries.borrow_mut().clear();
+                                    session.render();
+                                }
+                                session.load_saved(None);
+                                if let Some(view) = session.view.upgrade() {
+                                    view.remote_sources_changed(space);
+                                }
+                            }
                             Ok(Err(error)) => session
                                 .status
                                 .set_text(&format!("无法移除远程来源。{error}")),
@@ -460,13 +750,40 @@ impl Session {
             };
             match result {
                 Ok(Ok(roots)) => {
+                    let attached = session
+                        .root
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|root| roots.contains(&root.uri()));
+                    if session.saved_scope.get() && !attached {
+                        session.stop();
+                        session.root.take();
+                        session.current.take();
+                        session.entries.borrow_mut().clear();
+                        session.visible.borrow_mut().clear();
+                        clear_rows(&session.list);
+                        session.title.set_text("");
+                        session.preview.set_visible_child_name("text");
+                        session.document.show(
+                            "此远程来源已从当前空间移除。",
+                            "此远程来源已从当前空间移除。",
+                            reports::Format::Plain,
+                        );
+                        session.status.set_text("此远程来源已从当前空间移除。");
+                    }
                     session.rendering.set(true);
                     session.saved.remove_all();
-                    for root in roots {
-                        session.saved.append(Some(&root), &root);
+                    for root in &roots {
+                        session.saved.append(Some(root), root);
                     }
-                    session.saved.set_active_id(selected.as_deref());
-                    session.remove.set_sensitive(selected.is_some());
+                    session.saved.set_active_id(
+                        selected
+                            .as_deref()
+                            .filter(|uri| roots.iter().any(|root| root == uri)),
+                    );
+                    session
+                        .remove
+                        .set_sensitive(session.saved.active_id().is_some());
                     session.rendering.set(false);
                 }
                 Ok(Err(error)) => session
@@ -488,7 +805,12 @@ impl Session {
             .await;
             if let Some(session) = weak.upgrade() {
                 match result {
-                    Ok(Ok(())) => session.load_saved(Some(selected)),
+                    Ok(Ok(())) => {
+                        session.load_saved(Some(selected));
+                        if let Some(view) = session.view.upgrade() {
+                            view.remote_sources_changed(space);
+                        }
+                    }
                     Ok(Err(error)) => session
                         .status
                         .set_text(&format!("远程目录已连接，无法保存来源。{error}")),
@@ -499,6 +821,7 @@ impl Session {
     }
 
     fn stop(&self) {
+        self.marks.clear();
         self.media.clear();
         self.pdf.clear();
         self.web.set_source(None);
@@ -511,7 +834,10 @@ impl Session {
 
     fn submit(self: &Rc<Self>) {
         match parse_root(self.address.text().trim()) {
-            Ok(root) => self.load(root, true),
+            Ok(root) => {
+                self.saved_scope.set(false);
+                self.load(root, true);
+            }
             Err(error) => self.status.set_text(error),
         }
     }
@@ -531,6 +857,7 @@ impl Session {
             return;
         };
         if within(&root, &parent) {
+            self.saved_scope.set(true);
             self.load_target(parent, false, Some((root, name)));
         }
     }
@@ -573,24 +900,11 @@ impl Session {
         self.pending.replace(Some(cancel.clone()));
         let weak = Rc::downgrade(self);
         let space = self.space;
+        let saved_scope = self.saved_scope.get();
         glib::spawn_future_local(async move {
             let result = glib::future_with_timeout(Duration::from_secs(30), async {
-                if let Some((root, _)) = reveal
-                    .as_ref()
-                    .filter(|(root, _)| Some(root) != current_root.as_ref())
-                {
-                    let uri = root.uri();
-                    let authorized = gio::spawn_blocking(move || {
-                        Store::from_environment()?
-                            .remote_sources(space)
-                            .map(|roots| roots.contains(&uri))
-                    })
-                    .await
-                    .map_err(|_| "无法核对远程来源。".to_owned())?
-                    .map_err(|error| error.to_string())?;
-                    if !authorized {
-                        return Err("搜索结果所属的远程来源已移除。".into());
-                    }
+                if saved_scope && let Some(root) = requested_root.as_ref() {
+                    verify_saved_root(space, root).await?;
                 }
                 let entries = remote_ssh::list(&target.uri(), &parent, &cancel).await?;
                 verify_route(&target, &cancel).await?;
@@ -602,6 +916,9 @@ impl Session {
                 let mut git = tracked::Classifier::new(&scope, &cancel).await;
                 if entries.iter().any(|entry| entry.name == ".git") {
                     git.inspect(&target, &cancel).await;
+                }
+                if saved_scope && let Some(root) = requested_root.as_ref() {
+                    verify_saved_root(space, root).await?;
                 }
                 Ok::<_, String>((entries, git))
             })
@@ -737,6 +1054,27 @@ impl Session {
         self.offset.set(offset);
         let end = (offset + PAGE_SIZE).min(matches.len());
         self.visible.replace(matches[offset..end].to_vec());
+        let root = self.root.borrow().clone();
+        let current = self.current.borrow().clone();
+        let mark_target = |entry: &RemoteEntry| {
+            root.clone()
+                .zip(
+                    current
+                        .as_ref()
+                        .and_then(|current| current.child(&entry.name)),
+                )
+                .map(|(root, location)| marks::Target {
+                    root,
+                    location,
+                    kind: entry.kind,
+                })
+        };
+        self.batch.set_page(
+            matches[offset..end]
+                .iter()
+                .filter_map(|&index| mark_target(&entries[index]))
+                .collect(),
+        );
         for &index in &matches[offset..end] {
             let entry = &entries[index];
             let name = jwm_file_core::display_native_name(&entry.name);
@@ -763,8 +1101,14 @@ impl Session {
                 size.add_css_class("dim-label");
                 body.append(&size);
             }
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            if let Some(target) = mark_target(entry) {
+                row.append(&self.batch.check(target));
+            }
+            body.set_hexpand(true);
+            row.append(&body);
             self.list
-                .append(&gtk::ListBoxRow::builder().child(&body).build());
+                .append(&gtk::ListBoxRow::builder().child(&row).build());
         }
         self.previous.set_sensitive(offset > 0);
         self.next.set_sensitive(end < matches.len());
@@ -846,6 +1190,14 @@ impl Session {
         let Some(entry) = self.entry(row) else { return };
         self.stop();
         self.selected.replace(Some(entry.clone()));
+        if let Some((root, target)) = self.root.borrow().clone().zip(
+            self.current
+                .borrow()
+                .as_ref()
+                .and_then(|current| current.child(&entry.name)),
+        ) {
+            self.marks.select(self.space, root, target, entry.kind);
+        }
         self.title
             .set_text(&jwm_file_core::display_native_name(&entry.name));
         self.picture.set_paintable(None::<&gdk::Paintable>);
@@ -1049,6 +1401,22 @@ fn parse_root(input: &str) -> Result<RemoteLocation, &'static str> {
     }
 }
 
+async fn verify_saved_root(space: SpaceId, root: &RemoteLocation) -> Result<(), String> {
+    let uri = root.uri();
+    let authorized = gio::spawn_blocking(move || {
+        Store::from_environment()?
+            .remote_sources(space)
+            .map(|roots| roots.contains(&uri))
+    })
+    .await
+    .map_err(|_| "无法核对远程来源。".to_owned())?
+    .map_err(|error| error.to_string())?;
+    if !authorized {
+        return Err("此远程来源已从当前知识空间移除。".into());
+    }
+    Ok(())
+}
+
 pub(in crate::knowledge_ui) fn within(root: &RemoteLocation, target: &RemoteLocation) -> bool {
     matches!((root, target), (RemoteLocation::Sftp { server: root_server, path: root_path }, RemoteLocation::Sftp { server, path }) if server == root_server && path.starts_with(root_path))
 }
@@ -1139,6 +1507,155 @@ async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private loopback SFTP fixture and isolated GTK display"]
+    fn native_embedded_sftp_preview_keeps_host_query_and_releases_when_hidden() {
+        let root = parse_root(&std::env::var("JWM_KNOWLEDGE_SFTP_FIXTURE").unwrap()).unwrap();
+        assert!(
+            matches!(&root, RemoteLocation::Sftp { server, path } if server.contains("@127.0.0.1:") && path.starts_with("/tmp"))
+        );
+        gtk::init().unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Embedded SFTP").unwrap();
+        store.add_remote_source(space, &root.uri()).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.EmbeddedSftpAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(1080)
+            .default_height(720)
+            .build();
+        let session = create_session(Weak::new(), &window, space, window.upcast_ref());
+        let query = gtk::Entry::builder()
+            .text("host unified search stays here")
+            .build();
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        body.append(&query);
+        body.append(&session.page_widget);
+        window.set_child(Some(&body));
+        window.present();
+        let before = gtk::Window::list_toplevels().len();
+        session.set_browser_visible(false);
+        session.preview_result(
+            root.clone(),
+            root.child(std::ffi::OsStr::new("report.md")).unwrap(),
+            true,
+        );
+        wait_embedded(
+            || find_text(&session.page_widget, "Loopback knowledge report"),
+            "remote Markdown appears inline",
+        );
+        assert_eq!(query.text(), "host unified search stays here");
+        assert!(!session.file_column.is_visible());
+        assert!(!session.connection_bar.is_visible());
+        assert_eq!(gtk::Window::list_toplevels().len(), before);
+        assert_eq!(session.title.text(), "report.md");
+        assert!(store.documents(space, None).unwrap().is_empty());
+        let star = find_named::<gtk::ToggleButton>(
+            session.marks.widget().upcast_ref(),
+            "jwm-knowledge-remote-mark-star",
+        )
+        .unwrap();
+        wait_embedded(|| star.is_sensitive(), "embedded file mark loaded");
+        star.set_active(true);
+        let target = jwm_knowledge::store::RemoteMarkTarget {
+            root: root.uri(),
+            uri: root.child(std::ffi::OsStr::new("report.md")).unwrap().uri(),
+        };
+        wait_embedded(
+            || {
+                store
+                    .remote_mark(space, &target)
+                    .is_ok_and(|value| value.is_some_and(|mark| mark.starred))
+            },
+            "embedded preview saves its current file mark",
+        );
+        assert_eq!(query.text(), "host unified search stays here");
+        session.set_browser_visible(true);
+        session.open_saved_root(root.clone());
+        wait_embedded(
+            || session.list.row_at_index(0).is_some() && session.pending.borrow().is_none(),
+            "same embedded widget opens root navigation",
+        );
+        assert!(session.file_column.is_visible());
+        store.remove_remote_source(space, &root.uri()).unwrap();
+        session.set_browser_visible(false);
+        session.preview_result(
+            root.clone(),
+            root.child(std::ffi::OsStr::new("report.md")).unwrap(),
+            false,
+        );
+        wait_embedded(
+            || session.status.text().contains("移除"),
+            "revoked root cannot reopen through cached preview",
+        );
+        session.page_widget.set_visible(false);
+        wait_embedded(
+            || session.pending.borrow().is_none(),
+            "hidden embedded widget cancels its read",
+        );
+        window.close();
+    }
+
+    fn find_text(root: &gtk::Box, needle: &str) -> bool {
+        let mut pending = vec![root.clone().upcast::<gtk::Widget>()];
+        while let Some(widget) = pending.pop() {
+            if let Some(text) = widget.downcast_ref::<gtk::TextView>() {
+                let buffer = text.buffer();
+                if buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                    .contains(needle)
+                {
+                    return true;
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                pending.push(widget);
+            }
+        }
+        false
+    }
+
+    fn find_named<T: IsA<gtk::Widget> + Clone + 'static>(
+        root: &gtk::Widget,
+        name: &str,
+    ) -> Option<T> {
+        let mut pending = vec![root.clone()];
+        while let Some(widget) = pending.pop() {
+            if widget.widget_name() == name
+                && let Ok(value) = widget.clone().downcast::<T>()
+            {
+                return Some(value);
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                pending.push(widget);
+            }
+        }
+        None
+    }
+
+    fn wait_embedded(check: impl Fn() -> bool, message: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let context = glib::MainContext::default();
+        loop {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if check() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{message}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
     #[test]
     fn explicit_sftp_roots_reject_credentials_and_keep_navigation_in_scope() {
         let root = parse_root("ssh://alice@host.example:2222/reports").unwrap();

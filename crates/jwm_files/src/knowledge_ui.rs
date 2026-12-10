@@ -27,6 +27,7 @@ mod backlinks;
 mod code;
 mod draft;
 mod excerpt_clipboard;
+mod federated_sources;
 mod image;
 mod incoming_anchor;
 mod layout;
@@ -45,6 +46,7 @@ mod smart_collections;
 mod source_browser;
 mod source_views;
 mod text_reader;
+mod unified_sources;
 mod web_links;
 
 const QUOTE_TAG: &str = "jwm-knowledge-quote";
@@ -57,6 +59,8 @@ pub(super) struct TabState {
     inbox: bool,
     show_collected: bool,
     source_preferences: source_browser::Preferences,
+    location: unified_sources::Location,
+    unified_preferences: unified_sources::Preferences,
     root: Option<PathBuf>,
     document: Option<String>,
     pdf_page: Option<u32>,
@@ -91,6 +95,7 @@ struct Catalog {
     collections: Vec<(CollectionId, String)>,
     smart_collections: Vec<SmartCollection>,
     roots: Vec<Root>,
+    remote_roots: Vec<String>,
     documents: Vec<Document>,
     unindexed_roots: Vec<PathBuf>,
     unavailable_roots: Vec<PathBuf>,
@@ -146,6 +151,7 @@ pub(super) struct View {
     empty_docs_label: gtk::Label,
     empty_docs_browse: gtk::Button,
     source_browser: source_browser::Pane,
+    unified_sources: Rc<unified_sources::Pane>,
     layout: Rc<layout::Layout>,
     search: search::Pane,
     smart_collections: smart_collections::Pane,
@@ -230,6 +236,10 @@ impl View {
         collection_name.set_widget_name("jwm-knowledge-collection-name");
         create_collection.set_widget_name("jwm-knowledge-create-collection");
         let roots = combo("jwm-knowledge-roots", "来源目录");
+        let locations = combo("jwm-knowledge-locations", "资料位置");
+        locations.set_hexpand(true);
+        navigation.append(&section_heading("资料位置"));
+        navigation.append(&locations);
         roots.set_hexpand(true);
         let remove_root = gtk::Button::from_icon_name("list-remove-symbolic");
         remove_root.set_widget_name("jwm-knowledge-remove-root");
@@ -374,12 +384,18 @@ impl View {
         let excerpt_clipboard = excerpt_clipboard::Actions::new(&reader_column);
         backlinks.mount(&reader_column);
 
+        let source_pages = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .vhomogeneous(false)
+            .build();
         let layout = layout::Layout::new(
             &toolbar,
             scroll(&navigation),
             document_column,
             source_browser.mount_reader(&reader_column),
+            &source_pages,
         );
+        let unified_sources = unified_sources::Pane::new(window, locations, &source_pages);
         panel.append(layout.widget());
         let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
         status.set_widget_name("jwm-knowledge-status");
@@ -414,6 +430,7 @@ impl View {
             empty_docs_label,
             empty_docs_browse,
             source_browser,
+            unified_sources,
             layout,
             search,
             smart_collections,
@@ -450,6 +467,7 @@ impl View {
         view.draft.connect(&view);
         view.search.connect(&view);
         view.source_browser.connect(&view);
+        view.unified_sources.connect(&view);
         view.smart_collections.connect(&view);
         recent_sources::connect(&view, &view.recent_sources);
         remote_sources::connect(&view, &view.remote_sources);
@@ -481,6 +499,7 @@ impl View {
             if let Some(view) = view.upgrade() {
                 view.stop_live_index();
                 view.source_browser.cancel();
+                view.unified_sources.stop();
                 view.search.cancel_semantic_build();
             }
         });
@@ -492,7 +511,12 @@ impl View {
                 && modifiers == gtk::gdk::ModifierType::CONTROL_MASK
                 && let Some(view) = weak.upgrade()
             {
-                view.search.focus_query();
+                if !view
+                    .unified_sources
+                    .focus_query(view.layout.sources_page().as_deref())
+                {
+                    view.search.focus_query();
+                }
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -601,6 +625,7 @@ impl View {
                 && let Some(state) = view.current()
             {
                 view.status.set_text("");
+                view.unified_sources.refresh();
                 view.refresh(state);
             }
         });
@@ -701,6 +726,7 @@ impl View {
         }
         self.backlinks.cancel();
         self.source_browser.cancel();
+        self.unified_sources.stop();
         self.cancel_index_jobs();
         self.stop_live_index();
         self.search.cancel_semantic_build();
@@ -756,6 +782,7 @@ impl View {
 
     fn show_page(self: &Rc<Self>, state: TabState, local: bool, shown: Option<TabId>) {
         self.displayed.set(shown);
+        self.layout.show_sources_page("local");
         self.layout.show_reader(false);
         self.rebuilding.set(true);
         self.clear_reader();
@@ -1030,6 +1057,11 @@ impl View {
                     state.space = space;
                     state.collection = collection;
                     state.root = root;
+                    if let unified_sources::Location::Sftp(uri) = &state.location
+                        && !view.catalog.borrow().remote_roots.contains(uri)
+                    {
+                        state.location = unified_sources::Location::Local;
+                    }
                     if state.document.as_ref().is_some_and(|id| {
                         !view
                             .catalog
@@ -1050,6 +1082,9 @@ impl View {
                 }
                 view.render_catalog(&state);
                 view.resume_index_jobs(space, jobs);
+                if state.location != unified_sources::Location::Local {
+                    return;
+                }
                 let stale = state.document.as_ref().is_some_and(|id| {
                     view.open
                         .borrow()
@@ -1142,11 +1177,12 @@ impl View {
         self.layout
             .set_document(state.document.is_some() || self.source_browser.showing_preview());
         self.rebuilding.set(false);
+        self.unified_sources.render_locations(self, state);
         self.set_backlink_scope(state);
         self.sync_live_index(state);
         self.search.sync_semantic_scope(&state.query, state.space);
         self.sync_controls();
-        if state.shows_source_files() {
+        if state.shows_source_files() && state.location == unified_sources::Location::Local {
             self.refresh_source_browser();
         }
         if !has_spaces
@@ -1159,6 +1195,14 @@ impl View {
         {
             self.space_name.grab_focus();
         }
+    }
+
+    fn remote_sources_changed(self: &Rc<Self>, space: SpaceId) {
+        let Some(state) = self.current().filter(|state| state.space == Some(space)) else {
+            return;
+        };
+        self.unified_sources.invalidate();
+        self.refresh(state);
     }
 
     fn render_setup_hint(&self) {
@@ -1335,6 +1379,7 @@ impl View {
 
     fn set_browse_mode(self: &Rc<Self>, browse: bool) {
         let Some(state) = self.update(|state| {
+            state.location = unified_sources::Location::Local;
             state.show_collected = !browse;
             if state.query.submitted {
                 state.query.submitted = false;
@@ -1343,6 +1388,7 @@ impl View {
         }) else {
             return;
         };
+        self.unified_sources.render_locations(self, &state);
         self.rebuilding.set(true);
         self.search.set_browse_active(browse, state.query.submitted);
         self.search.prepare(&state.query);
@@ -1364,19 +1410,23 @@ impl View {
                         .and_then(|position| catalog.spaces.get(position).map(|(id, _)| *id));
                     state.collection = None;
                     state.root = None;
+                    state.location = unified_sources::Location::Local;
+                    state.unified_preferences = unified_sources::Preferences::default();
                 }
                 1 => {
                     state.collection = position
                         .and_then(|position| position.checked_sub(1))
                         .and_then(|position| catalog.collections.get(position).map(|(id, _)| *id));
                     state.show_collected = true;
+                    state.location = unified_sources::Location::Local;
                 }
                 _ => {
                     state.root = position
                         .and_then(|position| position.checked_sub(1))
                         .and_then(|position| {
                             catalog.roots.get(position).map(|root| root.path.clone())
-                        })
+                        });
+                    state.location = unified_sources::Location::Local;
                 }
             }
             state.document = None;
@@ -1413,6 +1463,8 @@ impl View {
                 view.status.set_text("已新建知识空间。");
                 if let Some(state) = view.update(|state| {
                     state.space = Some(space);
+                    state.location = unified_sources::Location::Local;
+                    state.unified_preferences = unified_sources::Preferences::default();
                     state.collection = None;
                     state.root = None;
                     state.document = None;
@@ -1993,6 +2045,7 @@ fn read_catalog(
     catalog.collections = store.collections(space).map_err(error_text)?;
     catalog.smart_collections = store.smart_collections(space).map_err(error_text)?;
     catalog.roots = store.roots(space).map_err(error_text)?;
+    catalog.remote_roots = store.remote_sources(space).map_err(error_text)?;
     if !catalog.roots.is_empty() {
         match jwm_knowledge::text_index::TextIndex::from_environment() {
             Ok(index) => {
