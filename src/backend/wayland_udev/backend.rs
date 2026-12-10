@@ -3125,8 +3125,8 @@ impl UdevBackend {
                 let kms = kms.borrow();
                 (kms.dev_t() as u64, kms.drm_device_fd.clone())
             };
-            let selected_missing = !current_output_device_ids(&shared.lock_safe())
-                .contains(&borrowed_device.0);
+            let selected_missing =
+                !current_output_device_ids(&shared.lock_safe()).contains(&borrowed_device.0);
             if selected_missing {
                 use std::os::fd::AsFd;
                 if let Err(err) = rebuild_outputs_with_kms_fd(
