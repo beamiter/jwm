@@ -69,13 +69,29 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
 
     window.set_default_size(660, 680);
+    let last_compact = std::cell::Cell::new(None);
+    let viewport = document_pane
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>();
     until(
         || {
-            window.width() < 800
-                && document_pane.is_mapped()
-                && navigation.is_mapped()
-                && !reader_pane.is_mapped()
-                && !switch.is_visible()
+            let state = (
+                window.width(),
+                viewport.as_ref().map(|view| view.hadjustment().page_size()),
+                document_pane.is_mapped(),
+                navigation.is_mapped(),
+                reader_pane.is_mapped(),
+                switch.is_visible(),
+            );
+            let (width, page_size, list_mapped, nav_mapped, reader_mapped, switch_visible) = state;
+            if last_compact.replace(Some(state)) != Some(state) {
+                eprintln!(
+                    "knowledge_compact_window width={width} viewport_page={page_size:?} \
+                     list_mapped={list_mapped} nav_mapped={nav_mapped} \
+                     reader_mapped={reader_mapped} switch_visible={switch_visible}"
+                );
+            }
+            width < 800 && list_mapped && nav_mapped && !reader_mapped && !switch_visible
         },
         "unselected compact window starts on its list",
     );
