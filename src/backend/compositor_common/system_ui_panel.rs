@@ -678,7 +678,10 @@ pub(crate) fn exclude_ink_rect(outer: Rect, mask: Rect) -> [Option<Rect>; 4] {
 
 /// Up to two independent visible slider rows share the existing text texture.
 /// Partition its scissor without allocating a texture or redacting other rows.
-pub(crate) fn exclude_slider_ink(outer: Rect, masks: [Option<Rect>; 2]) -> impl Iterator<Item = Rect> {
+pub(crate) fn exclude_slider_ink(
+    outer: Rect,
+    masks: [Option<Rect>; 2],
+) -> impl Iterator<Item = Rect> {
     let keep = |rect, mask| match mask {
         Some(mask) => exclude_ink_rect(rect, mask),
         None => [Some(rect), None, None, None],
