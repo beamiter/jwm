@@ -40,6 +40,11 @@ jobs:
           # This scratch command proposes machine-applicable edits only.
           # The before/after strict runs both retain -D warnings.
           cargo clippy --fix --manifest-path "$package" --locked --all-targets --no-deps             >"$audit/fix.log" 2>&1 || fixed=$?
+          # An accepted no-op removal can leave whitespace; normalize it
+          # before checking the candidate diff. Treat out-of-scope format
+          # changes the same way as out-of-scope automatic repairs.
+          fmt=0
+          cargo fmt --manifest-path "$package" >"$audit/fmt.log" 2>&1 || fmt=$?
           git diff --name-only >"$audit/changed-files.txt"
           if grep -qv '^crates/jwm_files/src/' "$audit/changed-files.txt"; then
             echo "Unexpected path modified by the diagnostic; refusing to export edits." >&2
@@ -49,7 +54,7 @@ jobs:
           git diff -- crates/jwm_files/src >"$audit/suggested.patch"
           cargo clippy --manifest-path "$package" --locked --all-targets --message-format=json -- -D warnings             >"$audit/after.jsonl" 2>"$audit/after.log" || after=$?
           printf 'strict_before=%s\nautofix=%s\nstrict_after=%s\n' "$before" "$fixed" "$after" | tee "$audit/results.txt"
-          test "$after" -eq 0
+          test "$fmt" -eq 0 && test "$after" -eq 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
