@@ -7,9 +7,9 @@ pub(in crate::knowledge_ui) mod marks;
 pub(in crate::knowledge_ui) mod media;
 mod pdf;
 pub(in crate::knowledge_ui) mod search;
-mod tracked;
 #[cfg(test)]
 mod subroot_tests;
+mod tracked;
 
 use super::{
     View, clear_rows,
