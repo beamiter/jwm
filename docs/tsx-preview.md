@@ -4,6 +4,15 @@ This first version is an **external-browser development tool**, not an embedded
 Notes panel and not a sandbox. Edit and save in JWM Notes, then view the saved
 project in your browser. Nothing starts just because a TSX file is opened.
 
+## Optional launcher installation
+
+On Linux, run `bash scripts/install-tsx-preview.sh` from this checkout (Python 3
+is required). It installs or replaces only `~/.local/bin/jwm-tsx-preview` and
+does not install Node or dependencies, execute project code, or grant trust.
+A failed copy leaves the previous launcher intact. A symlink for HOME itself
+is resolved once, but symlinks within the installation path, unsafe writable
+directories, and special-file targets are refused rather than repaired.
+
 ## Start and stop
 
 Requirements: Linux, Node 22.12+ (or 20.19+), and an existing trusted project with
