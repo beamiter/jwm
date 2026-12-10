@@ -154,7 +154,39 @@ fn native_history_cursor_bridges_ssh_and_local_and_restores_pages() {
         || !info.text().contains("正在读取") && !info.text().contains("24 项资料"),
         "revocation invalidates an established cursor",
     );
-    assert_eq!(page.text(), "第 1 页");
+    assert_eq!(
+        count(&results),
+        0,
+        "invalidated rows must not remain selectable"
+    );
+    assert!(!next.is_sensitive(), "stale next cursor must be discarded");
+    assert!(
+        !previous.is_sensitive(),
+        "stale previous navigation must be discarded"
+    );
+    assert!(page.text().is_empty());
+    assert!(
+        !visible_text(root, "remote history preview"),
+        "invalidated preview must be cleared"
+    );
+    assert_eq!(query.text(), "");
+    assert_eq!(scope.active_id().as_deref(), Some("all"));
+    query.emit_activate();
+    wait(
+        || {
+            count(&results) == 24
+                && first(&results) == "record-000.md"
+                && page.text() == "第 1 页"
+                && next.is_sensitive()
+        },
+        "fresh query rebuilds authorized local history from page one",
+    );
+    assert!(!previous.is_sensitive());
+    next.emit_clicked();
+    wait(
+        || count(&results) == 24 && first(&results) == "record-024.md" && page.text() == "第 2 页",
+        "fresh navigation does not reuse the invalidated mixed cursor",
+    );
     assert!(store.documents(space, None).unwrap().is_empty());
     history.close();
 

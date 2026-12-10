@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import selectors
 import shutil
 import signal
 import socket
@@ -103,26 +102,36 @@ class Children:
             break
         else:
             raise RuntimeError('no conservatively free private X display')
-        read, write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
-        # The readiness fd is deliberately closed after the first report.
-        # Keep private X servers alive across a last-client disconnect and avoid
-        # a reset attempting another readiness report through that closed fd.
-        argv = [executable, f':{number}', '-displayfd', str(write), '-noreset', '-nolisten', 'tcp', '-ac']
+        # We already reserved an explicit number. Avoid -displayfd here:
+        # Xephyr can attempt a second readiness write during startup once the
+        # reader is gone, terminating the otherwise healthy private server.
+        display = f':{number}'
+        argv = [executable, display, '-noreset', '-nolisten', 'tcp', '-ac']
         argv.extend(['-screen', '0', '1280x800x24', '+extension', 'GLX', '+extension', 'RENDER']
                     if executable == 'Xvfb' else ['-screen', '1280x800'])
-        child = self.spawn(argv, env, directory / (executable.lower() + '.log'), (write,))
-        os.close(write)
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(read, selectors.EVENT_READ)
-                if not selector.select(8):
-                    raise RuntimeError(f'{executable} startup timed out')
-                reported = os.read(read, 64).strip().decode()
-                if reported != str(number) or child.poll() is not None:
-                    raise RuntimeError(f'{executable} did not start its reserved display')
-        finally:
-            os.close(read)
-        return f':{number}'
+        logfile = directory / (executable.lower() + '.log')
+        child = self.spawn(argv, env, logfile)
+        probe_env = dict(env, DISPLAY=display)
+        lock = Path(f'/tmp/.X{number}-lock')
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if child.poll() is not None:
+                raise RuntimeError(f'{executable} exited during private startup: {logfile}')
+            try:
+                owner = int(lock.read_text().strip())
+            except (FileNotFoundError, ValueError):
+                owner = None
+            if owner == child.pid:
+                try:
+                    probe = subprocess.run(['xdpyinfo'], env=probe_env, timeout=1,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    if probe.returncode == 0 and child.poll() is None:
+                        return display
+            time.sleep(.05)
+        raise RuntimeError(f'{executable} did not accept clients on its owned display {display}')
 
 
 def edit_setting(text, section, key, literal, required=True):
