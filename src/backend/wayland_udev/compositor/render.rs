@@ -8413,11 +8413,8 @@ impl WaylandCompositor {
                     let regions = if slot == 2
                         && let Some(mask) = volume_cutout
                     {
-                        panel::exclude_ink_rect(
-                            clip.unwrap_or([px, py, w as f32, h as f32]),
-                            mask,
-                        )
-                        .map(|region| region.map(Some))
+                        panel::exclude_ink_rect(clip.unwrap_or([px, py, w as f32, h as f32]), mask)
+                            .map(|region| region.map(Some))
                     } else {
                         [Some(clip), None, None, None]
                     };
