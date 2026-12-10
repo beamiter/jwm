@@ -115,6 +115,9 @@ def exercise():
     # publishes actual Glass-switch bounds.
     subprocess.run(["grim", "-o", head, str(output / "wayland-panel-initial.png")],
                    timeout=8, check=True)
+    time.sleep(1.0)
+    subprocess.run(["grim", "-o", head, str(output / "wayland-panel-settled.png")],
+                   timeout=8, check=True)
     before = settled_rect(False, offset)
     off = output / "wayland-dnd-off.png"
     subprocess.run(["grim", "-o", head, str(off)], timeout=8, check=True)
@@ -141,7 +144,7 @@ def exercise():
     report = {"status": "native_vkms_glass_dnd_pixels_verified",
               "scope": "actual_wayland_udev_vkms_wlr_screencopy",
               "interaction": "ipc", "physical_display": False,
-              "drm_metadata_access": "direct_private_vkms_inode",
+              "drm_metadata_access": "seatd_only",
               "output": head, "switch_rect": first, "changed_pixels": changed}
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
     assert changed >= 100, report

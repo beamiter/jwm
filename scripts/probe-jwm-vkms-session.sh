@@ -28,22 +28,15 @@ if [[ -d /dev/input ]]; then
     mount -t tmpfs -o mode=0755,nodev tmpfs /dev/input
 fi
 mount -t tmpfs -o mode=0755 tmpfs /dev/dri
-# Same VKMS dev_t, but a fresh inode inside this mount namespace only.
-# This control compares normal direct DRM access with the prior seatd-only
-# run, without chmod/chown of the bound host device or exposing any other card.
-read -r major_hex minor_hex < <(stat -c '%t %T' "$target")
-[[ $major_hex =~ ^[[:xdigit:]]+$ && $minor_hex =~ ^[[:xdigit:]]+$ ]]
-mknod -m 0600 "$card" c "$((16#$major_hex))" "$((16#$minor_hex))"
-chown "$runner" "$card"
-[[ $(stat -c '%d:%i' "$card") != "$(stat -c '%d:%i' "$target")" ]]
-[[ $(stat -c '%t:%T' "$card") == "$(stat -c '%t:%T' "$target")" ]]
+touch "$card"
+mount --bind "$target" "$card"
 shopt -s nullglob
 input_nodes=(/dev/input/*)
 (("${#input_nodes[@]}" == 0))
 visible=(/dev/dri/*)
 (("${#visible[@]}" == 1))
 [[ ${visible[0]} == "$card" && -c "$card" ]]
-printf 'isolated device: %s (private inode with direct fixture owner access)\n' "$card" | tee "$proof/isolated-device.txt"
+printf 'isolated device: %s\n' "$card" | tee "$proof/isolated-device.txt"
 
 runtime=$scratch/runtime
 home=$scratch/home
@@ -93,6 +86,14 @@ done
 test "$(grep -c "interface: 'wl_output'" "$proof/wayland-info.txt")" -eq 1
 grep -Eq 'Virtual-[0-9]+' "$proof/wayland-info.txt"
 kill -0 "$jwm_pid"
+# Geometry regression specifically exercises seat-authorized KMS without
+# granting the compositor any direct access to the DRM node.
+if runuser -u "$runner" -- test -w "$card"; then
+    echo 'Expected a broker-only DRM device for this test' >&2
+    exit 1
+fi
+read -r width height < <(sed -nE 's/.*logical_width: ([0-9]+), logical_height: ([0-9]+).*/\1 \2/p' "$proof/wayland-info.txt")
+grep -F "Screen info - resolution: ${width}x${height}, " "$proof/jwm.log" | tee "$proof/initial-screen.txt"
 printf 'NATIVE_UDEV_VIRTUAL_OUTPUT: one protocol output on exact private VKMS; no input or Glass pixel proof yet.\n' | tee "$proof/result.txt"
 # This stage opens the existing system UI through IPC (not keyboard
 # impersonation). Capture through the compositor's real Wayland output.
