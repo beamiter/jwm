@@ -5457,12 +5457,12 @@ impl SystemUiState {
                         "Click/Enter  confirm    Esc  back".into()
                     } else if entries.get(*selected).is_some_and(|entry| matches!(entry.kind,
                         ControlKind::BarPosition | ControlKind::BarThickness | ControlKind::BarPadding)) {
-                        "\u{f060}/\u{f061} / wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
+                        "Left/Right or wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
                     } else if *shell_hub {
-                        "U music  V video  A apps  N notices  C clipboard  D calendar  W wallpaper  T theme    \u{f062}/\u{f063}  Enter  Esc"
+                        "U music  V video  A apps  N notices  C clipboard  D calendar  W wallpaper  T theme  Up/Down  Enter  Esc"
                             .into()
                     } else {
-                        "\u{f060}/\u{f061}  adjust    Click/Enter  toggle    Esc  close".into()
+                        "Left/Right  adjust    Click/Enter  toggle    Esc  close".into()
                     },
                     scroll,
                 }
@@ -7134,6 +7134,8 @@ mod tests {
             } else {
                 assert!(text.contains("all screens") && text.contains("px"));
             }
+            assert!(parts.hint.contains("Left/Right or wheel"));
+            assert!(parts.hint.is_ascii());
             assert!(parts.hint.contains("Saved automatically"));
         }
     }
@@ -9117,6 +9119,8 @@ mod tests {
             Some(ControlKind::Shell(ShellHubRoute::Applications))
         );
         let parts = state.overlay_parts();
+        assert!(parts.hint.contains("Up/Down  Enter  Esc"));
+        assert!(parts.hint.is_ascii());
         assert_eq!(parts.title, "\u{f1de}  JWM SHELL");
         let selected = parts.selected.expect("hub selection");
         assert_eq!(state.visible_row_target(selected), Some(0));
@@ -9133,6 +9137,19 @@ mod tests {
         assert!(parts.items.iter().any(|row| row.contains("aurora.png")));
         assert!(parts.items.iter().any(|row| row.contains("tokyo-night")));
         assert!(parts.items.iter().any(|row| row.contains("[T]")));
+    }
+
+    #[test]
+    fn direct_control_center_hint_does_not_require_icon_fonts() {
+        let state = SystemUiState::control_center(&ControlCenterInputs {
+            shell_hub: false,
+            volume: Some((45, false)),
+            ..Default::default()
+        });
+        let hint = state.overlay_parts().hint;
+        assert!(hint.starts_with("Left/Right"));
+        assert!(hint.contains("Click/Enter"));
+        assert!(hint.is_ascii());
     }
 
     #[test]
