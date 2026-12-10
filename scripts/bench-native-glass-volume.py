@@ -22,6 +22,23 @@ def samples(root, original, candidate, out):
     fixture = source.with_name(".bench-native-glass-volume-private.py")
     anchor = '            pointer(released, 0.48, "click", "2")'
     text = source.read_text()
+    # The card springs horizontally while the first grip is painted. Re-read
+    # the latest geometry after a settled capture and keep the chosen targets
+    # in the receipt rather than widening the audio-value tolerance.
+    for shot, refresh in (
+        ("volume-glass-idle",
+         'initial = wait(lambda: current_grip(opening, False, 0), "settled initial grip")'),
+        ("volume-glass-held",
+         'held = wait(lambda: current_grip(0, True), "settled held grip")'),
+        ("volume-glass-released",
+         'released = wait(lambda: current_grip(0, False, applied["level"]), "settled released grip")'),
+    ):
+        capture = f'            capture("{shot}")\n'
+        assert text.count(capture) == 1
+        target = {"volume-glass-idle": "initial", "volume-glass-held": "held",
+                  "volume-glass-released": "released"}[shot]
+        text = text.replace(capture, capture + f"            {refresh}\n"
+                            + f'            report["benchmark_{target}"] = {target}\n')
     assert text.count(anchor) == 1
     fixture.write_text(text.replace(anchor, "            if os.environ.get(\"JWM_VOLUME_FRAME_PROBE\") == \"1\":\n                fixture.command(path, \"set_config\", {\"key\": \"animation.enabled\", \"value\": False})\n                time.sleep(.6)\n                samples = []\n                frame_line = re.compile(r\"draw_end frame=(\\d+) .* cpu_us=(\\d+)\")\n                wanted_level = released[\"level\"]\n                x = round(released[\"track_x\"] - 14)\n                y = round(released[\"row_y\"] + released[\"row_h\"] * 0.5)\n                for index in range(40):\n                    offset = render_trace.stat().st_size\n                    subprocess.run([\"xdotool\", \"mousemove\", str(x),\n                                    str(y + (18 if index % 2 else 0))],\n                                   env=env, check=True, timeout=5)\n                    def matching_frame():\n                        with render_trace.open() as log:\n                            log.seek(offset)\n                            lines = log.read()\n                        for match in frame_line.finditer(lines):\n                            frame, cpu_us = map(int, match.groups())\n                            raw = lines[:match.start()]\n                            begin = list(re.finditer(\n                                rf\"draw_begin frame={frame} .* dirty=(true|false) \", raw))\n                            if not begin:\n                                continue\n                            # Only count a grip from this draw, and keep\n                            # text-rebuild and warm-cache frames separate.\n                            body = raw[begin[-1].end():]\n                            if re.search(r\"volume_grip .* level=\" + str(wanted_level) +\n                                         r\" pressed=false\", body):\n                                return frame, cpu_us, begin[-1][1] == \"true\"\n                        return None\n                    frame, cpu_us, dirty = wait(matching_frame, \"warm native hover frame\", timeout=4)\n                    samples.append({\"frame\": frame, \"cpu_us\": cpu_us, \"text_rebuild\": dirty,\n                                    \"warmup\": index < 8})\n                    time.sleep(.03)\n                assert len({x[\"frame\"] for x in samples}) == len(samples), samples\n                assert audio_state() == applied, \"benchmark should not write sound\"\n                report.update(status=\"native_volume_frame_sample\", frames=samples,\n                              physical_display=False, level=wanted_level)\n                return\n\n" + anchor))
     arms = {"A": (original, "base"), "B": (candidate, "rail")}
