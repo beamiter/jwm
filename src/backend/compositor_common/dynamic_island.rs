@@ -595,7 +595,10 @@ impl SwitchSlide {
         const TRAVEL: f32 = 16.0;
         let target = [0.0, if on { TRAVEL } else { 0.0 }, 1.0, 1.0];
         let frame = self.axis.advance_with_motion(now, target, motion);
-        ((frame[1] / TRAVEL).clamp(0.0, 1.0), self.axis.animating(target))
+        (
+            (frame[1] / TRAVEL).clamp(0.0, 1.0),
+            self.axis.animating(target),
+        )
     }
 }
 

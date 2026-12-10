@@ -3457,11 +3457,9 @@ impl<C: CompositorConnection> Compositor<C> {
                 panel::toggle_track(row_rect, text_x, text_width).map(|track| (track, on))
             });
             if let Some(([sx, sy, sw, sh], on)) = dnd_track {
-                let (progress, moving) = self.system_ui_dnd_slide.sample(
-                    std::time::Instant::now(),
-                    on,
-                    motion_enabled,
-                );
+                let (progress, moving) =
+                    self.system_ui_dnd_slide
+                        .sample(std::time::Instant::now(), on, motion_enabled);
                 self.needs_render |= moving;
                 self.sysui_fill_rounded(
                     sx,
