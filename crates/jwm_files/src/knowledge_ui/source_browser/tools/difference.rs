@@ -135,7 +135,9 @@ fn compare(left: &preview::Loaded, right: &preview::Loaded) -> Result<Difference
             return Err("像素差异需要两个同尺寸预览。可切回并排视图。".into());
         }
         let mut rgba = Vec::with_capacity(left.rgba.len());
-        for (left, right) in left.rgba.chunks_exact(4).zip(right.rgba.chunks_exact(4)) {
+        let (left_pixels, _) = left.rgba.as_chunks::<4>();
+        let (right_pixels, _) = right.rgba.as_chunks::<4>();
+        for (left, right) in left_pixels.iter().zip(right_pixels) {
             for channel in 0..3 {
                 let composite = |pixel: &[u8]| {
                     let alpha = u16::from(pixel[3]);
