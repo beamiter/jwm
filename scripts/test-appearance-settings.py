@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--probe-target-seconds",type=float)
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
+    parser.add_argument("--probe-launcher-glass",action="store_true")
     parser.add_argument("--font-dir",type=Path,action="append",default=[])
     args=parser.parse_args()
     binary=args.jwm.resolve(strict=True);out=args.evidence_dir.resolve();out.mkdir(parents=True,exist_ok=False)
@@ -68,6 +69,11 @@ def main():
     text=fixture.edit_setting(text,"behavior","compositor","true")
     config.write_text("# retained personal configuration note\n"+text)
     config.chmod(0o600)
+    if args.probe_launcher_glass:
+        desktop_entries=private/"data/applications";desktop_entries.mkdir(exist_ok=True)
+        for index in range(3):
+            (desktop_entries/f"liquid-fixture-{index}.desktop").write_text(
+                f"[Desktop Entry]\nType=Application\nName=Liquid Fixture {index}\nExec=/bin/true\n")
     path=private/"runtime/jwm-ipc.sock"
     def query(name):
         data=fixture.query(path,name)
@@ -103,6 +109,25 @@ def main():
         wait(lambda:query("get_execution_context")["focus_token"],"native input focus")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
+        if args.probe_launcher_glass:
+            samples=[]
+            for theme in ("glass","glass-dark","paper"):
+                fixture.command(path,"set_config",{"key":"appearance.ui_theme","value":theme})
+                wait(lambda:query("get_ui_theme")["theme"]==theme,"fixture theme")
+                key("alt+r");wait(lambda:query("get_system_ui")["kind"]=="launcher","real launcher")
+                for letter in "Liquid":
+                    key(letter.lower())
+                key("Home")
+                capture(theme+"-first-row")
+                key("Down")
+                capture(theme+"-second-row")
+                assert query("get_system_ui")["kind"]=="launcher"
+                key("Escape");wait(lambda:not query("get_system_ui")["active"],"launcher Escape")
+                samples.append(theme)
+            assert config.read_text()==disk,"fixture theme preview wrote config"
+            report.update(status="launcher_pixels_captured",themes=samples,physical_display=False,
+                          coverage="owned X11 real launcher, keyboard and Escape; image evidence for visual review")
+            return
         if args.probe_initial:
             before=query("get_metrics")
             if args.probe_entry=="hotkey":open_theme()
