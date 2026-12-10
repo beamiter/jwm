@@ -109,7 +109,13 @@ visit_path() {
   xdotool key --clearmodifiers ctrl+l
   xdotool type --clearmodifiers "$root/$1"
   xdotool key Return
-  [[ $(title_id "^JWM Files · .*/$1\$") == "$window" ]]
+  local visited
+  if ! visited=$(title_id "^JWM Files · .*/$1\$") || [[ "$visited" != "$window" ]]; then
+    printf 'GTK4 X11 navigation: expected %q in window %s, matched %s\n' "$1" "$window" "${visited:-none}" >&2
+    printf 'GTK4 X11 navigation: current window title: %s\n' "$(timeout 2s xdotool getwindowname "$window" 2>/dev/null || true)" >&2
+    printf 'GTK4 X11 navigation: focused title: %s\n' "$(timeout 2s xdotool getwindowfocus getwindowname 2>/dev/null || true)" >&2
+    return 1
+  fi
 }
 activate_first_row() {
   # Wait for the first row widgets to bind following navigation.
