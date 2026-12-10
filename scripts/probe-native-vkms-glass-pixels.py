@@ -41,6 +41,14 @@ def latest(enabled, offset):
                  if (state == "true") == enabled and float(rect[-1]) == float(enabled)), None)
 
 
+def settled_rect(enabled, offset):
+    # Do not sample early panel-spring coordinates from the trace. The
+    # renderer publishes repeated bounds while the opening animation runs.
+    wait("painted DND switch", lambda: latest(enabled, offset))
+    time.sleep(.7)
+    return wait("settled DND paint bounds", lambda: latest(enabled, offset))
+
+
 def main():
     display_info = info.read_text()
     heads = re.findall(r"^\s+name: (Virtual-\d+)$", display_info, re.MULTILINE)
@@ -53,13 +61,13 @@ def main():
     offset = trace.stat().st_size
     ipc("command", "control_center")
     wait("native Control Center state", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
-    before = wait("initial painted DND switch", lambda: latest(False, offset))
+    before = settled_rect(False, offset)
     off = output / "wayland-dnd-off.png"
     subprocess.run(["grim", "-o", head, str(off)], timeout=8, check=True)
     offset = trace.stat().st_size
     ipc("command", "toggle_dnd")
     wait("authoritative DND state", lambda: ipc("query", "get_dnd")["enabled"])
-    after = wait("painted enabled DND switch", lambda: latest(True, offset))
+    after = settled_rect(True, offset)
     on = output / "wayland-dnd-on.png"
     subprocess.run(["grim", "-o", head, str(on)], timeout=8, check=True)
     first = tuple(round(float(v)) for v in before[:4])
