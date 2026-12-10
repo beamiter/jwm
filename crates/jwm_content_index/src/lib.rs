@@ -67,7 +67,7 @@ const INDEX_LIMIT: WalkOptions = WalkOptions {
 /// Traversal budget for a complete watched or explicit research rebuild.
 pub const RESEARCH_WALK_OPTIONS: WalkOptions = WalkOptions {
     entries: 160_000,
-    directories: 8_192,
+    directories: 16_384,
     depth: 24,
     show_hidden: false,
 };
@@ -964,7 +964,7 @@ impl Store {
     }
 
     /// Build a research catalog of up to 120,000 Markdown, text, PDF, code and log documents
-    /// under one root, visiting at most 160,000 names and 8,192 directories.
+    /// under one root, visiting at most 160,000 names and 16,384 directories.
     /// The indexed payload is capped at 768 MiB. SQLite database pages are capped
     /// at 1 GiB for disposable staging and 4 GiB for the catalog. SQLite may also
     /// use a journal while committing. A previous generation stays queryable

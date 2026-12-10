@@ -887,6 +887,7 @@ dependencies = [
  "jwm_file_ops",
  "jwm_knowledge",
  "jwm_markdown",
+ "jwm_pdf",
  "libc",
  "rusqlite",
  "serde",

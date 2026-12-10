@@ -1211,6 +1211,18 @@ In a narrow window, the toolbar switches between reading and the source list.
 The selected source, text selection, and scroll positions stay available when
 you return. Widen the window to see all three panes.
 
+With a source attached, the workspace opens on **来源文件** and previews the
+first file. Use **文件类型** to choose a category or filter by filename or path.
+**最近加入** sorts by filesystem creation time, falling back to modification
+time when creation time is unavailable. You can also sort by modification time
+or filename. Select a row to preview it and choose **收藏并阅读** to add a
+supported source to the space. **已收藏** opens the collected documents.
+
+For audio and video, select a file and use **播放** in the preview pane. The
+player provides pause, seeking and volume controls. Selecting a different file
+or leaving Knowledge stops the preview. On Debian and Ubuntu, inline playback
+uses `libgtk-4-media-gstreamer` and the installed GStreamer codecs.
+
 1. In a new workspace, enter a name and choose **新建空间**. To use the
    directory already open in the file tab, choose **选择当前目录作为来源…**
    and check the displayed path. Choose **加入空间并建立索引** to make its

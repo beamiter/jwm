@@ -50,13 +50,20 @@ pub(super) struct TabState {
     space: Option<SpaceId>,
     collection: Option<CollectionId>,
     inbox: bool,
-    browse_sources: bool,
+    show_collected: bool,
+    source_preferences: source_browser::Preferences,
     root: Option<PathBuf>,
     document: Option<String>,
     pdf_page: Option<u32>,
     incoming_excerpt: Option<String>,
     intake: Option<Intake>,
     query: search::Query,
+}
+
+impl TabState {
+    fn shows_source_files(&self) -> bool {
+        !self.show_collected && !self.query.submitted
+    }
 }
 
 #[derive(Clone)]
@@ -354,7 +361,7 @@ impl View {
             &toolbar,
             scroll(&navigation),
             document_column,
-            reader_column,
+            source_browser.mount_reader(&reader_column),
         );
         panel.append(layout.widget());
         let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
@@ -726,8 +733,9 @@ impl View {
         self.clear_reader();
         self.status.set_text("");
         self.source_browser.clear();
+        self.source_browser.restore(&state.source_preferences);
         self.search
-            .set_browse_active(state.browse_sources, state.query.submitted);
+            .set_browse_active(!state.show_collected, state.query.submitted);
         self.search.restore(&state.query);
         let semantic_scope = if local && shown.is_some() {
             state.space
@@ -950,7 +958,8 @@ impl View {
     }
 
     fn refresh(self: &Rc<Self>, state: TabState) {
-        self.layout.set_document(state.document.is_some());
+        self.layout
+            .set_document(state.document.is_some() || self.source_browser.showing_preview());
         self.search.prepare(&state.query);
         self.rebuilding.set(true);
         clear_rows(&self.documents);
@@ -1080,11 +1089,10 @@ impl View {
         let doc_count = catalog.documents.len();
         let has_spaces = !catalog.spaces.is_empty();
         let has_roots = !catalog.roots.is_empty();
-        self.source_browser.sync_collected(&catalog.documents);
         drop(catalog);
         self.search.update_counts(doc_count);
         self.search
-            .set_browse_active(state.browse_sources, state.query.submitted);
+            .set_browse_active(!state.show_collected, state.query.submitted);
         self.empty_docs_label.set_text(if !has_spaces {
             "请先在左侧新建一个知识空间。"
         } else if !has_roots {
@@ -1101,13 +1109,14 @@ impl View {
         self.collections.set_sensitive(state.space.is_some());
         self.roots.set_sensitive(state.space.is_some());
         self.documents.set_sensitive(state.space.is_some());
-        self.layout.set_document(state.document.is_some());
+        self.layout
+            .set_document(state.document.is_some() || self.source_browser.showing_preview());
         self.rebuilding.set(false);
         self.set_backlink_scope(state);
         self.sync_live_index(state);
         self.search.sync_semantic_scope(&state.query, state.space);
         self.sync_controls();
-        if state.browse_sources {
+        if state.shows_source_files() {
             self.refresh_source_browser();
         }
         if !has_spaces
@@ -1296,8 +1305,8 @@ impl View {
 
     fn set_browse_mode(self: &Rc<Self>, browse: bool) {
         let Some(state) = self.update(|state| {
-            state.browse_sources = browse;
-            if browse && state.query.submitted {
+            state.show_collected = !browse;
+            if state.query.submitted {
                 state.query.submitted = false;
                 state.query.clear_session();
             }
@@ -1306,9 +1315,12 @@ impl View {
         };
         self.rebuilding.set(true);
         self.search.set_browse_active(browse, state.query.submitted);
+        self.search.prepare(&state.query);
         self.rebuilding.set(false);
         if browse {
             self.refresh_source_browser();
+        } else {
+            self.leave_source_preview(&state);
         }
         self.sync_controls();
     }
@@ -1326,7 +1338,8 @@ impl View {
                 1 => {
                     state.collection = position
                         .and_then(|position| position.checked_sub(1))
-                        .and_then(|position| catalog.collections.get(position).map(|(id, _)| *id))
+                        .and_then(|position| catalog.collections.get(position).map(|(id, _)| *id));
+                    state.show_collected = true;
                 }
                 _ => {
                     state.root = position
@@ -1533,6 +1546,7 @@ impl View {
     }
 
     fn clear_reader(&self) {
+        self.source_browser.show_reader();
         self.layout.reset_reader_scroll();
         self.backlinks.clear();
         self.open.take();

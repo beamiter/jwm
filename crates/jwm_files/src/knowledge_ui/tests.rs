@@ -3040,6 +3040,9 @@ fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
     fs::write(nested.join("arch.md"), note_body).unwrap();
     fs::write(source.join("main.rs"), "fn main() {}\n").unwrap();
     fs::write(ignored.join("skip.md"), "ignored dependency\n").unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    let recent_body = "Most recently added source opens before any search.\n";
+    fs::write(source.join("recent.txt"), recent_body).unwrap();
 
     let app = gtk::Application::builder()
         .application_id("org.jwm.Files.KnowledgeBrowseAcceptance")
@@ -3077,6 +3080,9 @@ fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
     let browse_toggle: gtk::ToggleButton = named("jwm-knowledge-mode-browse").downcast().unwrap();
     let source_filter: gtk::Entry = named("jwm-knowledge-source-filter").downcast().unwrap();
     let source_files: gtk::ListBox = named("jwm-knowledge-source-files").downcast().unwrap();
+    let source_kind: gtk::ComboBoxText = named("jwm-knowledge-source-kind").downcast().unwrap();
+    let source_sort: gtk::ComboBoxText = named("jwm-knowledge-source-sort").downcast().unwrap();
+    let source_preview = named("jwm-knowledge-source-preview");
     let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
     let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
     let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
@@ -3116,18 +3122,77 @@ fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
         "source root attached and removable",
     );
 
-    // Browse source files directly without searching first.
-    browse_toggle.set_active(true);
+    // The source landing page opens populated, with the newest source previewed.
     until(
-        || source_files.row_at_index(1).is_some() && source_files.row_at_index(2).is_none(),
-        "source browser lists supported files and skips node_modules",
+        || {
+            browse_toggle.is_active()
+                && source_files.row_at_index(2).is_some()
+                && source_files.row_at_index(3).is_none()
+        },
+        "default source browser lists files and skips node_modules without a search",
     );
+    assert_eq!(source_kind.active_id().as_deref(), Some("all"));
+    assert_eq!(source_sort.active_id().as_deref(), Some("recently-added"));
+    let first = source_files.row_at_index(0).unwrap();
+    assert!(
+        find(first.upcast_ref(), &|label: &gtk::Label| label.text()
+            == "recent.txt")
+        .is_some()
+    );
+    let preview_has = |expected: &str| {
+        find(&source_preview, &|text: &gtk::TextView| {
+            let buffer = text.buffer();
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .contains(expected)
+        })
+        .is_some()
+    };
+    until(
+        || preview_has(recent_body.trim()),
+        "newest file has a read-only preview before collection",
+    );
+    let store = Store::from_environment().unwrap();
+    let space = store.spaces().unwrap()[0].0;
+    assert!(store.documents(space, None).unwrap().is_empty());
+
+    source_kind.set_active_id(Some("markdown"));
+    until(
+        || {
+            source_files.row_at_index(0).is_some()
+                && source_files.row_at_index(1).is_none()
+                && preview_has("Knowledge source browser opens this note directly.")
+        },
+        "Markdown category narrows files and updates the automatic preview",
+    );
+    assert!(store.documents(space, None).unwrap().is_empty());
+
+    source_kind.set_active_id(Some("all"));
     source_filter.set_text("arch");
     until(
         || source_files.row_at_index(0).is_some() && source_files.row_at_index(1).is_none(),
         "source browser filters by filename",
     );
+    action("win.files-mode");
+    until(
+        || !panel.is_mapped(),
+        "file browser opens from the source landing page",
+    );
+    action("win.knowledge");
+    until(
+        || {
+            panel.is_mapped()
+                && browse_toggle.is_active()
+                && source_filter.text() == "arch"
+                && source_kind.active_id().as_deref() == Some("all")
+                && source_sort.active_id().as_deref() == Some("recently-added")
+                && source_files.selected_row().is_some()
+                && preview_has("Knowledge source browser opens this note directly.")
+        },
+        "source filters, selection, and preview survive a return from Files mode",
+    );
     let row = source_files.row_at_index(0).unwrap();
+    assert_eq!(source_files.selected_row(), Some(row.clone()));
     source_files.emit_by_name::<()>("row-activated", &[&row]);
     let buffer = reader.buffer();
     until(
@@ -3168,5 +3233,200 @@ fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
     // Toggle back to Files mode via win.toggle-knowledge.
     action("win.toggle-knowledge");
     until(|| !panel.is_mapped(), "returned to Files mode via toggle");
+    window.close();
+}
+
+#[test]
+#[ignore = "requires an isolated native display, GTK media backend, XDG profile, and ffmpeg"]
+fn native_knowledge_media_preview_plays_without_collection_and_stops_on_selection() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    let source = data.join(format!("jwm-media-preview-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let note_body = "Switching to this text releases the active media preview.\n";
+    fs::write(source.join("readme.txt"), note_body).unwrap();
+    const SAMPLE_RATE: u32 = 48_000;
+    const CHANNELS: u16 = 2;
+    const FRAME_BYTES: u16 = CHANNELS * 2;
+    const PCM_BYTES: u32 = 8 * SAMPLE_RATE * FRAME_BYTES as u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + PCM_BYTES).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(CHANNELS.to_le_bytes());
+    wav.extend(SAMPLE_RATE.to_le_bytes());
+    wav.extend((SAMPLE_RATE * FRAME_BYTES as u32).to_le_bytes());
+    wav.extend(FRAME_BYTES.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(PCM_BYTES.to_le_bytes());
+    wav.resize(44 + PCM_BYTES as usize, 0);
+    fs::write(source.join("sample.wav"), wav).unwrap();
+    let video = source.join("sample.mp4");
+    let encoded = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=96x64:r=10",
+            "-t",
+            "4",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&video)
+        .output()
+        .expect("ffmpeg media fixture encoder");
+    assert!(
+        encoded.status.success(),
+        "video fixture encoding failed: {}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Inline media preview").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&source).unwrap();
+    store
+        .allow_root(space, &source, &identity.key_bytes())
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeMediaPreviewAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    action("win.knowledge");
+    let kind: gtk::ComboBoxText = named("jwm-knowledge-source-kind").downcast().unwrap();
+    let preview = named("jwm-knowledge-source-preview");
+    let media = find(&preview, &|_: &gtk::Video| true).expect("inline media preview surface");
+    let play: gtk::Button = named("jwm-knowledge-source-preview-media-play")
+        .downcast()
+        .unwrap();
+    until(
+        || kind.is_sensitive() && kind.is_mapped(),
+        "source landing page ready",
+    );
+    kind.set_active_id(Some("audio"));
+    until(
+        || media.media_stream().is_some(),
+        "audio source connected without collection",
+    );
+    let audio = media.media_stream().unwrap();
+    assert!(!audio.is_playing());
+    assert!(store.documents(space, None).unwrap().is_empty());
+    audio.set_muted(true);
+    assert!(play.is_sensitive());
+    play.emit_clicked();
+    until(
+        || {
+            assert!(
+                audio.error().is_none(),
+                "audio media error: {:?}",
+                audio.error()
+            );
+            audio.is_prepared() && audio.is_playing() && audio.timestamp() > 100_000
+        },
+        "audio decoder prepares and plays inside preview",
+    );
+    assert!(audio.has_audio());
+    assert!(!audio.has_video());
+    assert!(audio.duration() >= 7_000_000);
+    play.emit_clicked();
+    until(|| !audio.is_playing(), "audio preview pauses");
+    assert!(audio.is_seekable());
+    audio.seek(3_000_000);
+    until(
+        || !audio.is_seeking() && (audio.timestamp() - 3_000_000).abs() < 250_000,
+        "audio preview seeks to the requested position",
+    );
+    play.emit_clicked();
+    until(|| audio.is_playing(), "audio resumes before source change");
+
+    kind.set_active_id(Some("text"));
+    until(
+        || {
+            let text_ready = find(&preview, &|text: &gtk::TextView| {
+                let buffer = text.buffer();
+                buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == note_body
+            })
+            .is_some();
+            text_ready && !audio.is_playing() && media.media_stream().is_none()
+        },
+        "selecting a text file stops and detaches the previous audio stream",
+    );
+    assert!(store.documents(space, None).unwrap().is_empty());
+    kind.set_active_id(Some("video"));
+    until(
+        || media.media_stream().is_some(),
+        "video source connected without collection",
+    );
+    let video = media.media_stream().unwrap();
+    assert!(!video.is_playing());
+    video.set_muted(true);
+    assert!(play.is_sensitive());
+    play.emit_clicked();
+    until(
+        || {
+            assert!(
+                video.error().is_none(),
+                "video media error: {:?}",
+                video.error()
+            );
+            video.is_prepared()
+                && video.has_video()
+                && video.is_playing()
+                && video.timestamp() > 100_000
+        },
+        "video decoder prepares and plays inside preview",
+    );
+    assert_eq!(video.intrinsic_width(), 96);
+    assert_eq!(video.intrinsic_height(), 64);
+    until(
+        || {
+            let snapshot = gtk::Snapshot::new();
+            video.snapshot(&snapshot, 96.0, 64.0);
+            let Some(node) = snapshot.to_node() else {
+                return false;
+            };
+            let texture = window.renderer().unwrap().render_texture(&node, None);
+            let mut pixels = vec![0; texture.width() as usize * texture.height() as usize * 4];
+            texture.download(&mut pixels, texture.width() as usize * 4);
+            pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80)
+        },
+        "decoded blue video frame renders through the GTK preview surface",
+    );
+    assert!(store.documents(space, None).unwrap().is_empty());
+    action("win.files-mode");
+    until(
+        || !video.is_playing() && media.media_stream().is_none(),
+        "leaving Knowledge stops and detaches video playback",
+    );
     window.close();
 }

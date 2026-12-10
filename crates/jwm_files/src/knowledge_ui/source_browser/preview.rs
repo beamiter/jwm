@@ -1,0 +1,409 @@
+//! Read-only previews of authorized source files before collection.
+
+mod media;
+
+use super::catalog::{FileCategory, SourceFile};
+use gtk4::{self as gtk, gdk, glib, prelude::*};
+use jwm_file_core::{
+    Cancellation, ImagePreview, PreviewFormat, PreviewSize, PreviewSource, decode_preview_image,
+    open_indexed_preview, validate_indexed_regular,
+};
+use jwm_knowledge::{
+    local_source,
+    store::{Root, SpaceId, Store},
+};
+use std::{
+    cell::RefCell,
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+pub(super) struct Pane {
+    page: gtk::Box,
+    title: gtk::Label,
+    detail: gtk::Label,
+    stack: gtk::Stack,
+    text: gtk::TextView,
+    picture: gtk::Picture,
+    media: media::Pane,
+    media_path: RefCell<Option<PathBuf>>,
+}
+
+pub(super) struct Loaded {
+    title: String,
+    detail: String,
+    body: Body,
+}
+
+enum Body {
+    Text {
+        text: String,
+        monospace: bool,
+    },
+    Image(ImagePreview),
+    Media {
+        input: File,
+        path: PathBuf,
+        video: bool,
+    },
+}
+
+impl Pane {
+    pub(super) fn new() -> Self {
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        page.set_widget_name("jwm-knowledge-source-preview");
+        let title = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .build();
+        title.set_widget_name("jwm-knowledge-source-preview-title");
+        title.add_css_class("jwm-knowledge-row-title");
+        page.append(&title);
+        let detail = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .build();
+        detail.set_widget_name("jwm-knowledge-source-preview-detail");
+        detail.add_css_class("dim-label");
+        page.append(&detail);
+        let text = gtk::TextView::builder()
+            .editable(false)
+            .cursor_visible(false)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .left_margin(12)
+            .right_margin(12)
+            .top_margin(12)
+            .bottom_margin(12)
+            .build();
+        text.set_widget_name("jwm-knowledge-source-preview-text");
+        let picture = gtk::Picture::builder()
+            .can_shrink(true)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        picture.set_widget_name("jwm-knowledge-source-preview-image");
+        picture.set_alternative_text(Some("来源文件预览"));
+        let stack = gtk::Stack::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .hhomogeneous(false)
+            .vhomogeneous(false)
+            .build();
+        stack.add_named(&super::super::scroll(&text), Some("text"));
+        stack.add_named(&super::super::scroll(&picture), Some("image"));
+        let media = media::Pane::new();
+        stack.add_named(media.widget(), Some("media"));
+        page.append(&stack);
+        let pane = Self {
+            page,
+            title,
+            detail,
+            stack,
+            text,
+            picture,
+            media,
+            media_path: RefCell::default(),
+        };
+        pane.clear();
+        pane
+    }
+
+    pub(super) fn widget(&self) -> &gtk::Box {
+        &self.page
+    }
+
+    pub(super) fn clear(&self) {
+        self.clear_media();
+        self.title.set_text("来源预览");
+        self.detail.set_text("");
+        self.show_text("选择一个文件以预览内容。", false);
+        self.picture.set_paintable(None::<&gdk::Paintable>);
+    }
+
+    pub(super) fn show_loading(&self, path: &Path) {
+        self.clear_media();
+        self.title
+            .set_text(&jwm_file_core::display_native_name(path.as_os_str()));
+        self.detail.set_text("正在读取预览…");
+        self.show_text("", false);
+        self.picture.set_paintable(None::<&gdk::Paintable>);
+    }
+
+    pub(super) fn show_error(&self, error: &str) {
+        self.clear_media();
+        self.detail.set_text("暂时无法预览此文件");
+        self.show_text(error, false);
+    }
+
+    pub(super) fn show(&self, loaded: Loaded) {
+        self.title.set_text(&loaded.title);
+        self.detail.set_text(&loaded.detail);
+        match loaded.body {
+            Body::Text { text, monospace } => self.show_text(&text, monospace),
+            Body::Image(raster) => {
+                let texture = gdk::MemoryTexture::new(
+                    raster.width as i32,
+                    raster.height as i32,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &glib::Bytes::from_owned(raster.rgba),
+                    raster.width as usize * 4,
+                );
+                self.text.buffer().set_text("");
+                self.picture.set_paintable(Some(&texture));
+                self.stack.set_visible_child_name("image");
+            }
+            Body::Media { input, path, video } => {
+                self.media_path.replace(Some(path));
+                self.stack.set_visible_child_name("media");
+                self.media.show(input, video);
+            }
+        }
+    }
+
+    pub(super) fn media_path(&self) -> Option<PathBuf> {
+        self.media_path.borrow().clone()
+    }
+
+    pub(super) fn clear_media(&self) {
+        if self.media_path.take().is_some() {
+            self.media.clear();
+        }
+    }
+
+    fn show_text(&self, content: &str, monospace: bool) {
+        self.text.set_monospace(monospace);
+        self.text.set_wrap_mode(if monospace {
+            gtk::WrapMode::None
+        } else {
+            gtk::WrapMode::WordChar
+        });
+        self.text.buffer().set_text(content);
+        self.stack.set_visible_child_name("text");
+        let mut start = self.text.buffer().start_iter();
+        self.text.scroll_to_iter(&mut start, 0.0, false, 0.0, 0.0);
+    }
+}
+
+/// Run on a worker. Reading a preview never writes Knowledge membership or versions.
+pub(super) fn load(
+    space: SpaceId,
+    file: &SourceFile,
+    cancel: &Cancellation,
+) -> Result<Loaded, String> {
+    let store = Store::from_environment().map_err(message)?;
+    let root = authorized_root(&store, space, file, cancel)?;
+    let source = open_indexed_preview(
+        &file.root,
+        file.root_identity,
+        &file.relative,
+        file.parent_identity,
+        file.identity,
+        cancel,
+    )
+    .map_err(message)?;
+    let bytes = source.version().byte_len();
+    let (body, coverage) = load_body(&source, file, cancel)?;
+    source.verify(cancel).map_err(message)?;
+    validate_indexed_regular(
+        &file.root,
+        file.root_identity,
+        &file.relative,
+        file.parent_identity,
+        file.identity,
+        cancel,
+    )
+    .map_err(message)?;
+    if authorized_root(&store, space, file, cancel)? != root {
+        return Err("来源授权已改变，请刷新来源文件。".into());
+    }
+    Ok(Loaded {
+        title: jwm_file_core::display_native_name(
+            file.relative
+                .file_name()
+                .unwrap_or(file.relative.as_os_str()),
+        ),
+        detail: format!(
+            "{} · {} · {coverage}",
+            jwm_file_core::display_native_name(file.relative.as_os_str()),
+            byte_label(bytes)
+        ),
+        body,
+    })
+}
+
+fn authorized_root(
+    store: &Store,
+    space: SpaceId,
+    file: &SourceFile,
+    cancel: &Cancellation,
+) -> Result<Root, String> {
+    cancel.check().map_err(message)?;
+    let root = store
+        .roots(space)
+        .map_err(message)?
+        .into_iter()
+        .find(|root| root.path == file.root)
+        .ok_or_else(|| "此目录已从知识空间移除。".to_owned())?;
+    let current = local_source::root_identity(&root.path).map_err(message)?;
+    if root.identity != current.key_bytes()
+        || current.device != file.root_identity.device
+        || current.inode != file.root_identity.inode
+    {
+        return Err("来源目录已改变，请刷新来源文件。".into());
+    }
+    Ok(root)
+}
+
+fn load_body(
+    source: &PreviewSource,
+    file: &SourceFile,
+    cancel: &Cancellation,
+) -> Result<(Body, String), String> {
+    let coverage = match file.category {
+        FileCategory::Audio => Some("音频预览"),
+        FileCategory::Video => Some("视频预览"),
+        _ => None,
+    };
+    if let Some(coverage) = coverage {
+        let input = source.clone_input().map_err(message)?;
+        return Ok((
+            Body::Media {
+                input,
+                path: file.full.clone(),
+                video: file.category == FileCategory::Video,
+            },
+            coverage.into(),
+        ));
+    }
+    let relative = &file.relative;
+    let extension = relative
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let image_format = match extension.as_str() {
+        "png" => Some(PreviewFormat::Png),
+        "jpg" | "jpeg" => Some(PreviewFormat::Jpeg),
+        _ => None,
+    };
+    if let Some(format) = image_format {
+        let image_source = source.clone_input().map_err(message)?;
+        let bytes = read_image(image_source, cancel)?;
+        let raster = decode_preview_image(
+            &bytes,
+            format,
+            PreviewSize::Fit {
+                width: 1200,
+                height: 1200,
+            },
+            cancel,
+        )
+        .map_err(message)?;
+        let coverage = format!("图片 {} × {}", raster.source_width, raster.source_height);
+        return Ok((Body::Image(raster.image), coverage));
+    }
+    if extension == "pdf" {
+        let document = jwm_pdf::PdfDocument::open(source.clone_input().map_err(message)?, &|| {
+            cancel.check().is_err()
+        })
+        .map_err(message)?;
+        let page = document
+            .render_page(1, 1200, &|| cancel.check().is_err())
+            .map_err(message)?;
+        document.verify().map_err(message)?;
+        let raster = decode_preview_image(
+            &page.png,
+            PreviewFormat::Png,
+            PreviewSize::Fit {
+                width: 1200,
+                height: 1200,
+            },
+            cancel,
+        )
+        .map_err(message)?;
+        return Ok((
+            Body::Image(raster.image),
+            format!("第 1 页 / 共 {} 页", document.page_count()),
+        ));
+    }
+    let mut input = source.clone_input().map_err(message)?;
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(jwm_file_core::TEXT_PREVIEW_LIMIT + 1);
+    let mut chunk = [0; 8192];
+    while bytes.len() <= jwm_file_core::TEXT_PREVIEW_LIMIT {
+        cancel.check().map_err(message)?;
+        let remaining = (jwm_file_core::TEXT_PREVIEW_LIMIT + 1 - bytes.len()).min(chunk.len());
+        let count = input.read(&mut chunk[..remaining]).map_err(message)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    let preview = jwm_file_core::decode_preview_text(bytes).map_err(message)?;
+    let coverage = if preview.truncated {
+        "预览前 128 KiB"
+    } else {
+        "全文预览"
+    }
+    .to_owned();
+    let text = match extension.as_str() {
+        "csv" => crate::preview_ui::format_delimited_table(&preview.text, ',')
+            .map(table_without_source_hint)
+            .unwrap_or(preview.text),
+        "tsv" => crate::preview_ui::format_delimited_table(&preview.text, '\t')
+            .map(table_without_source_hint)
+            .unwrap_or(preview.text),
+        "json" if !preview.truncated => serde_json::from_str::<serde_json::Value>(&preview.text)
+            .ok()
+            .and_then(|value| serde_json::to_string_pretty(&value).ok())
+            .unwrap_or(preview.text),
+        _ => preview.text,
+    };
+    let monospace = !matches!(extension.as_str(), "md" | "markdown" | "txt");
+    Ok((Body::Text { text, monospace }, coverage))
+}
+
+fn table_without_source_hint(table: String) -> String {
+    const HINT: &str = "，点击「查看源码」查看完整文本）\n";
+    match table.strip_suffix(HINT) {
+        Some(prefix) => format!("{prefix}）\n"),
+        None => table,
+    }
+}
+
+fn read_image(mut input: std::fs::File, cancel: &Cancellation) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let limit = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT;
+    if input.metadata().map_err(message)?.len() > limit as u64 {
+        return Err("图片超过预览大小上限。".into());
+    }
+    cancel.check().map_err(message)?;
+    let mut bytes = Vec::new();
+    (&mut input)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(message)?;
+    cancel.check().map_err(message)?;
+    if bytes.len() > limit {
+        return Err("图片超过预览大小上限。".into());
+    }
+    Ok(bytes)
+}
+
+fn byte_label(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn message(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
