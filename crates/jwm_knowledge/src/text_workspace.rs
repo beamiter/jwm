@@ -11,6 +11,7 @@ use crate::{
     },
     local_source::{
         self, FINGERPRINT_BYTES, LocalIdentity, LocalSourceError, LocalText, METADATA_BYTES,
+        editor::TextEdit,
     },
     markdown,
     notes_member::NotesMemberVersion,
@@ -19,7 +20,6 @@ use crate::{
         VersionId,
     },
 };
-use jwm_content_core::FileVersion;
 pub use jwm_content_core::text_formats::supports_log;
 use jwm_file_core::{Cancellation, FileIdentity};
 use sha2::{Digest, Sha256};
@@ -103,13 +103,11 @@ pub fn save_edited_text(
     store: &mut Store,
     space: SpaceId,
     root: &Root,
-    relative: &Path,
-    expected: FileVersion,
-    original: &str,
-    edited: &str,
+    edit: TextEdit<'_>,
     max_bytes: usize,
     cancel: &Cancellation,
 ) -> Result<LocalText> {
+    let relative = edit.relative;
     require_readable(relative)?;
     let root_identity = verify_root(root)?;
     let (authorization, roots) = store.root_authorization(space)?;
@@ -120,10 +118,7 @@ pub fn save_edited_text(
     Ok(local_source::editor::save_text_with_publish(
         &root.path,
         root_identity,
-        relative,
-        expected,
-        original,
-        edited,
+        edit,
         max_bytes,
         cancel,
         |before, after| {
@@ -804,10 +799,12 @@ mod tests {
             &mut store,
             space,
             &root,
-            relative,
-            baseline.version,
-            before,
-            after,
+            TextEdit {
+                relative,
+                expected: baseline.version,
+                original: before,
+                edited: after,
+            },
             4096,
             &cancel,
         )

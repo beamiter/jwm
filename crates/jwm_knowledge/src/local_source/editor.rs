@@ -11,43 +11,42 @@ use std::{
     path::Path,
 };
 
+/// An edit carries the relative path, exact version and original bytes that
+/// were displayed together with the proposed replacement.
+pub struct TextEdit<'a> {
+    pub relative: &'a Path,
+    pub expected: FileVersion,
+    pub original: &'a str,
+    pub edited: &'a str,
+}
+
 /// Save exactly the revision displayed by an editor. A changed original is
 /// restored after the exchange and reported as a conflict, leaving the draft
 /// available for review. All paths are relative to the witnessed root.
 pub fn save_text(
     root: &Path,
     expected_root: LocalIdentity,
-    relative: &Path,
-    expected: FileVersion,
-    original: &str,
-    edited: &str,
+    edit: TextEdit<'_>,
     max_bytes: usize,
     cancel: &Cancellation,
 ) -> Result<LocalText, LocalSourceError> {
-    save_text_with_publish(
-        root,
-        expected_root,
-        relative,
-        expected,
-        original,
-        edited,
-        max_bytes,
-        cancel,
-        |_, _| Ok(()),
-    )
+    save_text_with_publish(root, expected_root, edit, max_bytes, cancel, |_, _| Ok(()))
 }
 
 pub fn save_text_with_publish(
     root: &Path,
     expected_root: LocalIdentity,
-    relative: &Path,
-    expected: FileVersion,
-    original: &str,
-    edited: &str,
+    edit: TextEdit<'_>,
     max_bytes: usize,
     cancel: &Cancellation,
     publish: impl FnOnce(&LocalText, &LocalText) -> Result<(), LocalSourceError>,
 ) -> Result<LocalText, LocalSourceError> {
+    let TextEdit {
+        relative,
+        expected,
+        original,
+        edited,
+    } = edit;
     if edited.len() > max_bytes {
         return Err(LocalSourceError::TooLarge { max_bytes });
     }
@@ -209,10 +208,12 @@ mod tests {
         let saved = save_text(
             &root,
             identity,
-            Path::new("report.tsx"),
-            text.version,
-            &text.text,
-            "edited",
+            TextEdit {
+                relative: Path::new("report.tsx"),
+                expected: text.version,
+                original: &text.text,
+                edited: "edited",
+            },
             4096,
             &cancel,
         )
@@ -223,10 +224,12 @@ mod tests {
             save_text(
                 &root,
                 identity,
-                Path::new("report.tsx"),
-                saved.version,
-                &saved.text,
-                "lost update",
+                TextEdit {
+                    relative: Path::new("report.tsx"),
+                    expected: saved.version,
+                    original: &saved.text,
+                    edited: "lost update",
+                },
                 4096,
                 &cancel
             )
@@ -255,10 +258,12 @@ mod tests {
             save_text_with_publish(
                 &root,
                 identity,
-                Path::new("report.tsx"),
-                baseline.version,
-                &baseline.text,
-                "candidate",
+                TextEdit {
+                    relative: Path::new("report.tsx"),
+                    expected: baseline.version,
+                    original: &baseline.text,
+                    edited: "candidate",
+                },
                 4096,
                 &cancel,
                 |_, _| Err(LocalSourceError::Changed)
@@ -270,10 +275,12 @@ mod tests {
         save_text(
             &root,
             identity,
-            Path::new("report.tsx"),
-            after.version,
-            &after.text,
-            "saved",
+            TextEdit {
+                relative: Path::new("report.tsx"),
+                expected: after.version,
+                original: &after.text,
+                edited: "saved",
+            },
             4096,
             &cancel,
         )
@@ -285,10 +292,12 @@ mod tests {
             save_text(
                 &root,
                 identity,
-                Path::new("report.tsx"),
-                current.version,
-                &current.text,
-                "hardlink change",
+                TextEdit {
+                    relative: Path::new("report.tsx"),
+                    expected: current.version,
+                    original: &current.text,
+                    edited: "hardlink change",
+                },
                 4096,
                 &cancel
             )

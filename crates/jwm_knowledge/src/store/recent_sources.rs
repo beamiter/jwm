@@ -49,6 +49,14 @@ pub fn recent_source_time() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
+struct RecentSourceRow<'a> {
+    kind: &'a str,
+    root: &'a [u8],
+    root_identity: &'a [u8],
+    target: &'a [u8],
+    file_identity: &'a [u8],
+}
+
 impl Store {
     /// The caller has verified the selected ordinary file against this grant.
     pub fn remember_local_source(
@@ -79,11 +87,13 @@ impl Store {
         file_identity[8..].copy_from_slice(&identity.inode.to_le_bytes());
         self.remember_source(
             space,
-            "local",
-            root_path,
-            &root.identity,
-            target,
-            &file_identity,
+            RecentSourceRow {
+                kind: "local",
+                root: root_path,
+                root_identity: &root.identity,
+                target,
+                file_identity: &file_identity,
+            },
             opened,
         )
     }
@@ -106,11 +116,13 @@ impl Store {
         }
         self.remember_source(
             space,
-            "sftp",
-            root.as_bytes(),
-            &[],
-            uri.as_bytes(),
-            &[],
+            RecentSourceRow {
+                kind: "sftp",
+                root: root.as_bytes(),
+                root_identity: &[],
+                target: uri.as_bytes(),
+                file_identity: &[],
+            },
             opened,
         )
     }
@@ -118,13 +130,16 @@ impl Store {
     fn remember_source(
         &mut self,
         space: SpaceId,
-        kind: &str,
-        root: &[u8],
-        root_identity: &[u8],
-        target: &[u8],
-        file_identity: &[u8],
+        source: RecentSourceRow<'_>,
         opened: i64,
     ) -> Result<()> {
+        let RecentSourceRow {
+            kind,
+            root,
+            root_identity,
+            target,
+            file_identity,
+        } = source;
         if opened <= 0 {
             return Err(StoreError::Invalid("Invalid recent source time"));
         }
@@ -285,7 +300,7 @@ mod tests {
         );
         store.revoke_root(space, &root.path).unwrap();
         assert!(store.recent_sources(space).unwrap().is_empty());
-        store.allow_root(space, &root.path, &vec![2; 33]).unwrap();
+        store.allow_root(space, &root.path, &[2; 33]).unwrap();
         assert!(store.recent_sources(space).unwrap().is_empty());
         let remote = "sftp://user@host/reports";
         store.add_remote_source(space, remote).unwrap();

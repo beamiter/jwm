@@ -459,10 +459,12 @@ fn save(draft: &Draft) -> Result<Draft, String> {
         &mut store,
         *space,
         &root,
-        &file.relative,
-        expected,
-        &draft.original,
-        &draft.text,
+        jwm_knowledge::local_source::editor::TextEdit {
+            relative: &file.relative,
+            expected,
+            original: &draft.original,
+            edited: &draft.text,
+        },
         limit(draft.source.format),
         &cancel,
     )
