@@ -47,6 +47,7 @@ TRACK = (878, 286, 912, 303)
 LEFT_KNOB = (882, 291, 892, 298)
 RIGHT_KNOB = (898, 291, 908, 298)
 ADJACENT = (878, 307, 912, 324)
+STATUS_TEXT = (295, 285, 370, 303)
 
 
 def ipc(kind, name, args=None):
@@ -71,6 +72,10 @@ def wait(label, observe):
 
 def dark_ink(scene, bounds):
     return sum(max(rgb) <= 125 for rgb in scene.crop(bounds).getdata())
+
+
+def text_mask(scene):
+    return tuple(max(rgb) <= 110 for rgb in scene.crop(STATUS_TEXT).getdata())
 
 
 def strongly_changed(before, after, bounds):
@@ -130,6 +135,11 @@ def exercise():
             ipc("command", "toggle_dnd")
         assert not ipc("query", "get_dnd")["enabled"]
 
+    time.sleep(1.0)
+    restored = capture("wayland-dnd-restored.png")
+    off_label, on_label, restored_label = map(text_mask, (off, on, restored))
+    label_changed = sum(a != b for a, b in zip(off_label, on_label, strict=True))
+    label_restored = sum(a != b for a, b in zip(off_label, restored_label, strict=True))
     off_left, off_right = dark_ink(off, LEFT_KNOB), dark_ink(off, RIGHT_KNOB)
     on_left, on_right = dark_ink(on, LEFT_KNOB), dark_ink(on, RIGHT_KNOB)
     changed = strongly_changed(off, on, TRACK)
@@ -140,9 +150,12 @@ def exercise():
               "output": head, "switch_rect": TRACK, "changed_pixels": changed,
               "off_knob_ink_left_right": [off_left, off_right],
               "on_knob_ink_left_right": [on_left, on_right],
-              "adjacent_changed": control_changed}
+              "adjacent_changed": control_changed,
+              "label_ink_changed": label_changed, "label_ink_reset_diff": label_restored}
     ok = (off_left >= 30 and off_right <= 6 and on_right >= 30 and on_left <= 6
-          and changed >= 100 and control_changed <= 12)
+          and changed >= 100 and control_changed <= 12
+          and label_changed >= 18 and label_restored <= 6
+          and dark_ink(restored, LEFT_KNOB) >= 30 and dark_ink(restored, RIGHT_KNOB) <= 6)
     report["status"] = "native_vkms_glass_dnd_pixels_verified" if ok else "pixel_invariant_failed"
 
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")

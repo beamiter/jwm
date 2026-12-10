@@ -1466,12 +1466,6 @@ impl Jwm {
                         // a bar subscribed to it would otherwise keep drawing
                         // the state this row just left.
                         let _ = self.toggle_dnd(backend, &WMArgEnum::Int(0));
-                        let enabled = self.do_not_disturb;
-                        self.features.system_ui.update_control(
-                            ControlKind::DoNotDisturb,
-                            0,
-                            enabled,
-                        );
                     }
                 }
                 ControlKind::Caffeine => {
