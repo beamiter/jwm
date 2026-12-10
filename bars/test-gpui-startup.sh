@@ -20,7 +20,7 @@ for _ in $(seq 1 150); do
   kill -0 "$pid" 2>/dev/null || exit 1
   if xid="$(xdotool search --onlyvisible --class "^$2$" 2>/dev/null)"; then
     geometry="$(xdotool getwindowgeometry "$xid")"
-    grep -Eq 'Geometry: 1280x[1-9][0-9]?
+    grep -Exq ' *Geometry: 1280x[1-9][0-9]?' <<<"$geometry" || { printf '%s\n' "$geometry" >&2; exit 1; }
     printf 'X11: %s visible, %s\n' "$2" "$(grep 'Geometry:' <<<"$geometry")"
     exit 0
   fi

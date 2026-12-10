@@ -912,7 +912,9 @@ fn main() {
             cx.new(|cx| Root::new(view, window, cx))
         });
         cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-            window.await.expect("failed to open gpui_component_bar window");
+            window
+                .await
+                .expect("failed to open gpui_component_bar window");
             cx.update(|cx| cx.activate(true));
         })
         .detach();
