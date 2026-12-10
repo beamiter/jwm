@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read actual wlr-screencopy on the private VKMS JWM output after normal IPC."""
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -162,9 +163,42 @@ def exercise():
     assert ok, report
     print(json.dumps(report))
 
+    # Reopen the same native hub without the optional Clipboard row in
+    # this generated private profile. This fits Sound & Display on the
+    # initial page without sending synthetic WM keyboard shortcuts.
+    ipc("command", "control_center")
+    wait("control center closed", lambda: not ipc("query", "get_system_ui")["active"])
+    ipc("command", "set_config", {"key": "behavior.clipboard_history", "value": False})
+    ipc("command", "control_center")
+    wait("control center visible again", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
+    time.sleep(1.0)
+    bright = capture("wayland-brightness-80.png")
+    marker = None
+    for y in range(335, 402):
+        start = None
+        for x in range(205, 610):
+            r, g, b = bright.getpixel((x, y))
+            blue = b > r + 78 and g > r + 32 and b > g + 44
+            if blue:
+                if start is None:
+                    start = x
+            else:
+                if start is not None and (marker is None or x - start > marker[2]):
+                    marker = [start, y, x - start]
+                start = None
+    raw = Path(os.environ["JWM_BRIGHTNESS_FIXTURE_ROOT"]) / "state.json"
+    state = json.loads(raw.read_text())
+    assert state == {"raw": 12, "writes": []}, state
+    rounded = {"viewport": list(bright.size), "level": 80, "row_blue_run": marker,
+               "physical_backlight": False, "interaction": "none", "status": "pending"}
+    ok = marker is not None and marker[2] >= 110
+    rounded["status"] = "native_vkms_brightness_pixels_verified" if ok else "brightness_pixel_invariant_failed"
+    (output / "brightness.json").write_text(json.dumps(rounded, indent=2) + "\n")
+    assert ok, rounded
+    print(json.dumps(rounded))
+
 
 if __name__ == "__main__":
-    import os
     with (output / "gtk-scene.log").open("wb") as log:
         proc = subprocess.Popen([sys.executable, __file__, "--scene"],
                                 env=dict(os.environ, GDK_BACKEND="wayland", GTK_A11Y="none"),

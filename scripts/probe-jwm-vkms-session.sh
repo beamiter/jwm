@@ -62,7 +62,16 @@ SEATD_VTBOUND=0 seatd -g "$group" >"$proof/seatd.log" 2>&1 &
 seat_pid=$!
 for i in {1..100}; do [[ -S /run/seatd.sock ]] && break; kill -0 "$seat_pid"; sleep .05; done
 [[ -S /run/seatd.sock ]]
-context=(env -i "PATH=/usr/bin:/bin" "HOME=$home" "XDG_RUNTIME_DIR=$runtime"
+# The private, class-pinned fixture shadows brightnessctl before boot;
+# only its local state file is writable and this pixel probe never sets it.
+mock=$home/jwm-appearance-vkms/brightness-fixture
+install -d -o "$runner" -g "$group" -m 0700 "$home/jwm-appearance-vkms" "$mock"
+install -o "$runner" -g "$group" -m 0700 scripts/fixtures/private-brightnessctl.py "$mock/brightnessctl"
+printf '{"raw":12,"writes":[]}\n' >"$mock/state.json"
+chmod 0600 "$mock/state.json"
+chown "$runner:$group" "$mock/state.json"
+context=(env -i "PATH=$mock:/usr/bin:/bin" "JWM_BRIGHTNESS_FIXTURE_ROOT=$mock"
+         "HOME=$home" "XDG_RUNTIME_DIR=$runtime"
          "XDG_CONFIG_HOME=$home/config" "XDG_CACHE_HOME=$home/cache"
          "XDG_DATA_HOME=$home/data" "XDG_STATE_HOME=$home/state"
          "JWM_DRM_DEVICE=$card" "LIBSEAT_BACKEND=seatd" "SEATD_SOCK=/run/seatd.sock"
