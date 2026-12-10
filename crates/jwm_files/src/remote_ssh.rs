@@ -29,6 +29,8 @@ const SFTP_ENUMERATION_RETRY_DELAYS: [Duration; 3] = [
 ];
 const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
+const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(90);
 const RENAME_TIMEOUT: Duration = Duration::from_secs(20);
 const WITNESS_TIMEOUT: Duration = Duration::from_secs(8);
 const UPLOAD_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -293,6 +295,54 @@ pub(super) async fn read_preview(
     if byte_limit > PREVIEW_LIMIT {
         return Err("SFTP 预览请求超出字节限制".into());
     }
+    let uri = uri.to_owned();
+    read_with_timeout(cancel, PREVIEW_TIMEOUT, move |cancel| {
+        read_preview_on_worker(&uri, byte_limit, cancel)
+    })
+    .await
+}
+
+/// Read the full verified file for a format that cannot use a truncated prefix.
+pub(crate) async fn read_document(
+    uri: &str,
+    max_bytes: usize,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<u8>, String> {
+    if max_bytes > DOCUMENT_LIMIT {
+        return Err("SFTP 文档预览请求超出字节限制。".into());
+    }
+    let uri = uri.to_owned();
+    read_with_timeout(cancel, DOCUMENT_TIMEOUT, move |cancel| {
+        with_regular_reader(&uri, cancel, |reader| {
+            let reader = reader.with_unknown_zero_size();
+            let too_large = || {
+                format!(
+                    "远程文件超过 {} MiB 的预览上限。",
+                    max_bytes / (1024 * 1024)
+                )
+            };
+            if reader.size.is_some_and(|size| size > max_bytes as u64) {
+                return Err(too_large());
+            }
+            let mut bytes = Vec::with_capacity(reader.size.unwrap_or(0) as usize);
+            reader.transfer(Some(max_bytes + 1), |chunk| {
+                if bytes.len() + chunk.len() > max_bytes {
+                    return Err(too_large());
+                }
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            })?;
+            Ok(bytes)
+        })
+    })
+    .await
+}
+
+async fn read_with_timeout(
+    cancel: &gio::Cancellable,
+    timeout: Duration,
+    read: impl FnOnce(&gio::Cancellable) -> Result<Vec<u8>, String> + Send + 'static,
+) -> Result<Vec<u8>, String> {
     let cancellable = gio::Cancellable::new();
     let request = PreviewRequest {
         caller: cancel,
@@ -302,15 +352,9 @@ pub(super) async fn read_preview(
         }),
         cancellable,
     };
-    let uri = uri.to_owned();
-    glib::future_with_timeout(
-        PREVIEW_TIMEOUT,
-        worker(&request.cancellable, move |cancel| {
-            read_preview_on_worker(&uri, byte_limit, cancel)
-        }),
-    )
-    .await
-    .map_err(|_| "读取 SFTP 预览超时。".to_owned())?
+    glib::future_with_timeout(timeout, worker(&request.cancellable, read))
+        .await
+        .map_err(|_| "读取 SFTP 预览超时。".to_owned())?
 }
 
 fn download_on_worker(
@@ -386,6 +430,132 @@ struct RegularReader<'a> {
     stream: &'a gio::FileInputStream,
     cancel: &'a gio::Cancellable,
     size: Option<u64>,
+}
+
+/// A pinned SFTP input used by a single media relay worker. Its path and open
+/// handle retain the same witnesses for the lifetime of the relay.
+pub(crate) struct MediaReader {
+    source: gio::File,
+    stream: gio::FileInputStream,
+    before: ReadWitness,
+    opened: ReadWitness,
+    cancel: gio::Cancellable,
+    attributes: String,
+}
+
+impl MediaReader {
+    pub(crate) fn open(uri: &str, cancel: &gio::Cancellable) -> Result<Self, String> {
+        check_cancel(cancel)?;
+        let source = gio::File::for_uri(uri);
+        verify_media_route(&source, cancel)?;
+        let attributes = format!(
+            "{WITNESS_ATTRIBUTES},standard::is-symlink,{}",
+            READ_VERSION_ATTRIBUTES.join(",")
+        );
+        let before = ReadWitness::new(
+            source
+                .query_info(
+                    &attributes,
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    Some(cancel),
+                )
+                .map_err(error_message)?,
+        )?;
+        let stream = source.read(Some(cancel)).map_err(error_message)?;
+        let opened = ReadWitness::new(
+            stream
+                .query_info(&attributes, Some(cancel))
+                .map_err(error_message)?,
+        )?;
+        if !before.agrees(&opened) || !stream.can_seek() {
+            let _ = stream.close(gio::Cancellable::NONE);
+            return Err("远程媒体不支持已验证的随机读取。".into());
+        }
+        let reader = Self {
+            source,
+            stream,
+            before,
+            opened,
+            cancel: cancel.clone(),
+            attributes,
+        };
+        reader.verify()?;
+        if reader.len()? == 0 {
+            return Err("远程媒体文件为空。".into());
+        }
+        Ok(reader)
+    }
+
+    pub(crate) fn len(&self) -> Result<u64, String> {
+        self.opened
+            .size
+            .or(self.before.size)
+            .ok_or_else(|| "无法确认远程媒体文件大小。".into())
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        check_cancel(&self.cancel)?;
+        verify_media_route(&self.source, &self.cancel)?;
+        let path = ReadWitness::new(
+            self.source
+                .query_info(
+                    &self.attributes,
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    Some(&self.cancel),
+                )
+                .map_err(error_message)?,
+        )?;
+        let opened = ReadWitness::new(
+            self.stream
+                .query_info(&self.attributes, Some(&self.cancel))
+                .map_err(error_message)?,
+        )?;
+        if path != self.before || opened != self.opened {
+            return Err(READ_FILE_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, String> {
+        check_cancel(&self.cancel)?;
+        let offset = i64::try_from(offset).map_err(|_| "远程媒体偏移超出范围。")?;
+        self.stream
+            .seek(offset, glib::SeekType::Set, Some(&self.cancel))
+            .map_err(error_message)?;
+        self.stream
+            .read(buffer, Some(&self.cancel))
+            .map_err(error_message)
+    }
+}
+
+fn verify_media_route(source: &gio::File, cancel: &gio::Cancellable) -> Result<(), String> {
+    let mut parent = source.parent();
+    let mut depth = 0;
+    while let Some(directory) = parent {
+        check_cancel(cancel)?;
+        if depth >= 48 {
+            return Err("远程媒体目录层级超出读取限制。".into());
+        }
+        let info = directory
+            .query_info(
+                "standard::type,standard::is-symlink",
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                Some(cancel),
+            )
+            .map_err(error_message)?;
+        if info.file_type() != gio::FileType::Directory || info.is_symlink() {
+            return Err("远程媒体目录已改变。".into());
+        }
+        parent = directory.parent();
+        depth += 1;
+    }
+    Ok(())
+}
+
+impl Drop for MediaReader {
+    fn drop(&mut self) {
+        let _ = self.stream.close(gio::Cancellable::NONE);
+    }
 }
 
 impl RegularReader<'_> {

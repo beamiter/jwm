@@ -1,6 +1,13 @@
 //! Explicit SFTP source browsing through Files' existing desktop connection.
 
-use super::{View, clear_rows, source_browser::preview::reports};
+mod media;
+mod pdf;
+mod search;
+
+use super::{
+    View, clear_rows,
+    source_browser::preview::{reports, web},
+};
 use crate::{
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
     remote_ssh,
@@ -49,12 +56,16 @@ struct Session {
     open_directory: gtk::Button,
     open_file: gtk::Button,
     filter: gtk::Entry,
+    search: gtk::Button,
     list: gtk::ListBox,
     status: gtk::Label,
     title: gtk::Label,
     preview: gtk::Stack,
     document: reports::Pane,
     picture: gtk::Picture,
+    media: Rc<media::Pane>,
+    pdf: Rc<pdf::Pane>,
+    web: Rc<web::Pane>,
     previous: gtk::Button,
     next: gtk::Button,
     page: gtk::Label,
@@ -140,11 +151,14 @@ fn present(view: &Rc<View>) {
     let filter = gtk::Entry::builder()
         .placeholder_text("筛选当前目录文件名…")
         .build();
+    let search = gtk::Button::with_label("远程全库检索…");
+    search.set_widget_name("jwm-knowledge-remote-search");
     filter.set_widget_name("jwm-knowledge-remote-filter");
     let list = gtk::ListBox::new();
     list.set_widget_name("jwm-knowledge-remote-files");
     list.set_activate_on_single_click(false);
     let left = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    left.append(&search);
     left.append(&filter);
     left.append(&super::scroll(&list));
     let previous = gtk::Button::with_label("上一页");
@@ -184,6 +198,12 @@ fn present(view: &Rc<View>) {
         .build();
     preview.add_named(document.widget(), Some("text"));
     preview.add_named(&super::scroll(&picture), Some("image"));
+    let media = media::Pane::new();
+    preview.add_named(media.widget(), Some("media"));
+    let pdf = pdf::Pane::new();
+    preview.add_named(pdf.widget(), Some("pdf"));
+    let web = web::Pane::new(&preview);
+    preview.add_named(web.widget(), Some("interactive"));
     let open_directory = gtk::Button::with_label("在 Files 中打开目录");
     open_directory.set_sensitive(false);
     open_directory.set_widget_name("jwm-knowledge-remote-open-directory");
@@ -195,6 +215,7 @@ fn present(view: &Rc<View>) {
     actions.append(&open_file);
     let right = gtk::Box::new(gtk::Orientation::Vertical, 8);
     right.append(&title);
+    right.append(web.button());
     right.append(&preview);
     right.append(&actions);
     let split = gtk::Paned::builder()
@@ -232,12 +253,16 @@ fn present(view: &Rc<View>) {
         open_directory,
         open_file,
         filter,
+        search,
         list,
         status,
         title,
         preview,
         document,
         picture,
+        media,
+        pdf,
+        web,
         previous,
         next,
         page: page_number,
@@ -337,8 +362,14 @@ impl Session {
             }
         });
         let weak = Rc::downgrade(self);
-        self.filter.connect_changed(move |_| {
+        self.search.connect_clicked(move |_| {
             if let Some(session) = weak.upgrade() {
+                search::present(&session);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.filter.connect_changed(move |_| {
+            if let Some(session) = weak.upgrade().filter(|session| !session.rendering.get()) {
                 session.offset.set(0);
                 session.render();
             }
@@ -442,6 +473,9 @@ impl Session {
     }
 
     fn stop(&self) {
+        self.media.clear();
+        self.pdf.clear();
+        self.web.set_source(None);
         if let Some(cancel) = self.pending.take() {
             cancel.cancel();
         }
@@ -457,13 +491,36 @@ impl Session {
     }
 
     fn load(self: &Rc<Self>, target: RemoteLocation, new_root: bool) {
-        if !new_root
-            && !self
-                .root
-                .borrow()
-                .as_ref()
-                .is_some_and(|root| within(root, &target))
-        {
+        self.load_target(target, new_root, None);
+    }
+
+    fn reveal_search_hit(self: &Rc<Self>, root: RemoteLocation, target: RemoteLocation) {
+        let RemoteLocation::Sftp { path, .. } = &target else {
+            return;
+        };
+        let Some((parent, name)) = target
+            .parent()
+            .zip(path.file_name().map(|name| name.to_os_string()))
+        else {
+            return;
+        };
+        if within(&root, &parent) {
+            self.load_target(parent, false, Some((root, name)));
+        }
+    }
+
+    fn load_target(
+        self: &Rc<Self>,
+        target: RemoteLocation,
+        new_root: bool,
+        reveal: Option<(RemoteLocation, std::ffi::OsString)>,
+    ) {
+        let current_root = self.root.borrow().clone();
+        let requested_root = reveal
+            .as_ref()
+            .map(|(root, _)| root)
+            .or(current_root.as_ref());
+        if !new_root && !requested_root.is_some_and(|root| within(root, &target)) {
             return;
         }
         let Some(parent) = self.parent.upgrade() else {
@@ -485,8 +542,26 @@ impl Session {
         let cancel = gio::Cancellable::new();
         self.pending.replace(Some(cancel.clone()));
         let weak = Rc::downgrade(self);
+        let space = self.space;
         glib::spawn_future_local(async move {
             let result = glib::future_with_timeout(Duration::from_secs(30), async {
+                if let Some((root, _)) = reveal
+                    .as_ref()
+                    .filter(|(root, _)| Some(root) != current_root.as_ref())
+                {
+                    let uri = root.uri();
+                    let authorized = gio::spawn_blocking(move || {
+                        Store::from_environment()?
+                            .remote_sources(space)
+                            .map(|roots| roots.contains(&uri))
+                    })
+                    .await
+                    .map_err(|_| "无法核对远程来源。".to_owned())?
+                    .map_err(|error| error.to_string())?;
+                    if !authorized {
+                        return Err("搜索结果所属的远程来源已移除。".into());
+                    }
+                }
                 let entries = remote_ssh::list(&target.uri(), &parent, &cancel).await?;
                 verify_route(&target, &cancel).await?;
                 Ok::<_, String>(entries)
@@ -532,6 +607,14 @@ impl Session {
                         session.filter.set_text("");
                         session.save_root(target.uri());
                     }
+                    let revealed_name = reveal.as_ref().map(|(root, name)| {
+                        session.root.replace(Some(root.clone()));
+                        session.address.set_text(&root.uri());
+                        session.rendering.set(true);
+                        session.filter.set_text("");
+                        session.rendering.set(false);
+                        name.as_os_str()
+                    });
                     session.current.replace(Some(target.clone()));
                     session.entries.replace(entries);
                     session.offset.set(0);
@@ -546,7 +629,7 @@ impl Session {
                             .as_ref()
                             .is_some_and(|root| root != &target),
                     );
-                    session.render();
+                    session.render_select(revealed_name);
                 }
                 Err(error) => {
                     session
@@ -558,6 +641,10 @@ impl Session {
     }
 
     fn render(self: &Rc<Self>) {
+        self.render_select(None);
+    }
+
+    fn render_select(self: &Rc<Self>, target: Option<&std::ffi::OsStr>) {
         self.rendering.set(true);
         clear_rows(&self.list);
         self.selected.take();
@@ -576,6 +663,14 @@ impl Session {
             })
             .map(|(index, _)| index)
             .collect();
+        let target = target.and_then(|name| {
+            matches
+                .iter()
+                .position(|&index| entries[index].name == name)
+        });
+        if let Some(target) = target {
+            self.offset.set(target / PAGE_SIZE * PAGE_SIZE);
+        }
         let offset = self
             .offset
             .get()
@@ -625,7 +720,10 @@ impl Session {
         ));
         drop(entries);
         self.rendering.set(false);
-        if let Some(row) = self.list.row_at_index(0) {
+        if let Some(row) = self
+            .list
+            .row_at_index(target.map_or(0, |target| (target - offset) as i32))
+        {
             self.list.select_row(Some(&row));
         } else {
             self.stop();
@@ -671,16 +769,24 @@ impl Session {
             return;
         };
         let format = crate::preview_ui::image_format(Path::new(&entry.name));
-        if is_media(Path::new(&entry.name))
-            || Path::new(&entry.name)
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+        if is_media(Path::new(&entry.name)) {
+            let Some(root) = self.root.borrow().clone() else {
+                return;
+            };
+            self.preview.set_visible_child_name("media");
+            self.media
+                .open(root, target, is_video(Path::new(&entry.name)));
+            return;
+        }
+        if Path::new(&entry.name)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
         {
-            self.document.show(
-                "选择「用系统应用打开所选文件」可通过 Files 下载并打开此资料。",
-                "选择「用系统应用打开所选文件」可通过 Files 下载并打开此资料。",
-                reports::Format::Plain,
-            );
+            let Some(root) = self.root.borrow().clone() else {
+                return;
+            };
+            self.preview.set_visible_child_name("pdf");
+            self.pdf.open(root, target);
             return;
         }
         let limit = if format.is_some() {
@@ -751,6 +857,12 @@ impl Session {
                     };
                     session.document.show(&text.text, &text.text, format);
                     session.preview.set_visible_child_name("text");
+                    let source = session
+                        .root
+                        .borrow()
+                        .clone()
+                        .and_then(|root| web::Source::from_remote(root, target));
+                    session.web.set_source(source);
                     session.status.set_text(if text.truncated {
                         "远程预览已就绪 · 前 128 KiB"
                     } else {
@@ -838,7 +950,7 @@ fn parse_root(input: &str) -> Result<RemoteLocation, &'static str> {
     }
 }
 
-fn within(root: &RemoteLocation, target: &RemoteLocation) -> bool {
+pub(in crate::knowledge_ui) fn within(root: &RemoteLocation, target: &RemoteLocation) -> bool {
     matches!((root, target), (RemoteLocation::Sftp { server: root_server, path: root_path }, RemoteLocation::Sftp { server, path }) if server == root_server && path.starts_with(root_path))
 }
 
@@ -846,12 +958,23 @@ fn is_media(path: &Path) -> bool {
     jwm_knowledge::media_workspace::supports_media(path)
 }
 
+fn is_video(path: &Path) -> bool {
+    !path.extension().is_some_and(|extension| {
+        ["aac", "flac", "m4a", "mp3", "ogg", "opus", "wav"]
+            .iter()
+            .any(|audio| extension.eq_ignore_ascii_case(audio))
+    })
+}
+
 enum Content {
     Text(jwm_file_core::TextPreview),
     Image(ImagePreview),
 }
 
-async fn verify_route(location: &RemoteLocation, cancel: &gio::Cancellable) -> Result<(), String> {
+pub(in crate::knowledge_ui) async fn verify_route(
+    location: &RemoteLocation,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
     let location = location.clone();
     let cancel = cancel.clone();
     gio::spawn_blocking(move || {

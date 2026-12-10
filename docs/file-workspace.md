@@ -1230,8 +1230,16 @@ to track reviews. The source filters can show starred or marked files, and
 records belong to the current Knowledge space.
 
 Markdown and HTML reports open in a native reading view with in-preview find
-and source copy. The HTML reader presents static report text. TSX and Canvas
-files open as source. **对比** opens two filtered files side by side with
+and source copy. TSX and Canvas files initially open as source. **交互预览**
+opens HTML, TSX or Canvas in a separate WebKitGTK 6 frame, and the same control
+returns to text. Reports can load supported sibling resources under the
+authorized source. The frame has an opaque origin and cannot use external
+network connections, browser storage shared with other pages, or native Files
+actions. Canvas components compile in the browser from the selected source and
+use the bundled Canvas runtime. On Debian and Ubuntu this view requires
+`libwebkitgtk-6.0-4`.
+
+**对比** opens two filtered files side by side with
 synchronized playback for media. **差异** shows changed lines or pixels for
 compatible files. The preview toolbar also opens fullscreen reading, steps
 through the filtered list, and copies Markdown file links. **资料操作** exports
@@ -1244,10 +1252,18 @@ uses `libgtk-4-media-gstreamer` and the installed GStreamer codecs.
 
 **远程资料…** opens an SSH/SFTP source using the Files connection backend.
 Enter an `ssh://` or `sftp://` directory to browse its folders, filter the
-current listing, and preview supported documents and images. Connect a source
-successfully to keep it in the current space's remote locations. Credentials
-are handled by the connection backend. Open other files through Files' remote
-file opening workflow.
+current listing, and preview supported documents and images. **远程全库检索…**
+can search filenames and text across the current or all saved SFTP sources.
+The search window shows scan limits and partial results. Activate a result to
+reopen its directory and select the exact file. Connect a source successfully
+to keep it in the current space's remote locations. The connection backend
+handles credentials.
+
+Remote audio and video use the right-hand **播放** controls. Playback reads
+requested ranges over the verified SFTP connection, so it can start and seek
+before all bytes arrive. A remote PDF of up to 64 MiB loads into a temporary
+read-only snapshot for page navigation and text copy. HTML and Canvas can also
+use **交互预览** from the remote reader.
 
 1. In a new workspace, enter a name and choose **新建空间**. To use the
    directory already open in the file tab, choose **选择当前目录作为来源…**

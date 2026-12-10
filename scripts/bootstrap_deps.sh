@@ -128,7 +128,7 @@ APT_BAR=(
 
 # Files PDF and media previews, and the native Video build and playback dependencies.
 APT_CONTENT=(
-    libgtk-4-media-gstreamer
+    libgtk-4-media-gstreamer libwebkitgtk-6.0-4
     libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good
     gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl

@@ -1,7 +1,9 @@
 //! Read-only previews of authorized source files before collection.
 
+mod canvas;
 mod media;
 pub(in crate::knowledge_ui) mod reports;
+pub(in crate::knowledge_ui) mod web;
 
 use super::catalog::{FileCategory, SourceFile};
 use gtk4::{self as gtk, gdk, glib, prelude::*};
@@ -29,12 +31,14 @@ pub(super) struct Pane {
     media: media::Pane,
     media_path: RefCell<Option<PathBuf>>,
     document: reports::Pane,
+    web: std::rc::Rc<web::Pane>,
 }
 
 pub(super) struct Loaded {
     title: String,
     detail: String,
     body: Body,
+    interactive: Option<web::Source>,
 }
 
 impl Loaded {
@@ -117,6 +121,9 @@ impl Pane {
         stack.add_named(&super::super::scroll(&picture), Some("image"));
         let media = media::Pane::new();
         stack.add_named(media.widget(), Some("media"));
+        let web = web::Pane::new(&stack);
+        page.append(web.button());
+        stack.add_named(web.widget(), Some("interactive"));
         page.append(&stack);
         let pane = Self {
             page,
@@ -128,6 +135,7 @@ impl Pane {
             media,
             media_path: RefCell::default(),
             document,
+            web,
         };
         pane.clear();
         pane
@@ -138,6 +146,7 @@ impl Pane {
     }
 
     pub(super) fn clear(&self) {
+        self.web.set_source(None);
         self.clear_media();
         self.title.set_text("来源预览");
         self.detail.set_text("");
@@ -146,6 +155,7 @@ impl Pane {
     }
 
     pub(super) fn show_loading(&self, path: &Path) {
+        self.web.set_source(None);
         self.clear_media();
         self.title
             .set_text(&jwm_file_core::display_native_name(path.as_os_str()));
@@ -155,12 +165,14 @@ impl Pane {
     }
 
     pub(super) fn show_error(&self, error: &str) {
+        self.web.set_source(None);
         self.clear_media();
         self.detail.set_text("暂时无法预览此文件");
         self.show_text(error, false);
     }
 
     pub(super) fn show(&self, loaded: Loaded) {
+        self.web.set_source(loaded.interactive);
         self.title.set_text(&loaded.title);
         self.detail.set_text(&loaded.detail);
         match loaded.body {
@@ -269,6 +281,7 @@ pub(super) fn load(
             byte_label(bytes)
         ),
         body,
+        interactive: web::Source::from_file(space, file),
     })
 }
 
