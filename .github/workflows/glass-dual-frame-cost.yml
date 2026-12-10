@@ -1,0 +1,65 @@
+name: Same-host dual Glass slider CPU comparison
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/glass-dual-frame-cost.yml'
+      - 'scripts/bench-native-glass-dual.py'
+permissions:
+  contents: read
+jobs:
+  sample:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_OPT_LEVEL: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Install private GLX launcher fixture dependencies
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libjpeg-dev libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libasound2-dev libdbus-1-dev libudev-dev libinput-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
+            libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgl1-mesa-dri libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            xvfb xauth xserver-xephyr dbus-x11 xdotool x11-utils imagemagick fonts-dejavu-core xdg-terminal-exec
+      - name: Compare two exact versions on the same X11 software renderer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rail=3018087a3c528f4ba4a2c0264c18f6bbc92e7f2f
+          base=d2d384b8921ae79d1fe9b3ed6ca859b4b1f8834a
+          test "$(git rev-parse HEAD^1)" = "$rail"
+          proof="$RUNNER_TEMP/glass-dual-bench"
+          mkdir -p "$proof"
+          git worktree add --detach "$RUNNER_TEMP/grip-src" "$base"
+          git worktree add --detach "$RUNNER_TEMP/rail-src" "$rail"
+          { printf 'base=%s\nrail=%s\n' "$base" "$rail"; rustc -Vv; lscpu; } >"$proof/source.txt"
+          python3 scripts/bench-native-glass-dual.py instrument "$RUNNER_TEMP/grip-src" "$RUNNER_TEMP/rail-src"
+          for arm in grip rail; do
+            # Package names and versions match across the worktrees; an
+            # isolated target prevents Cargo reusing the other arm's binary.
+            target="$RUNNER_TEMP/$arm-target"
+            git -C "$RUNNER_TEMP/$arm-src" diff --exit-code -- ':!src/backend/x11/compositor/render.rs'
+            git -C "$RUNNER_TEMP/$arm-src" diff --stat >"$proof/$arm-instrumentation.txt"
+            cargo build --locked --manifest-path "$RUNNER_TEMP/$arm-src/Cargo.toml" \
+              --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
+            cp "$target/debug/jwm" "$RUNNER_TEMP/$arm-jwm"
+          done
+          sha256sum "$RUNNER_TEMP/grip-jwm" "$RUNNER_TEMP/rail-jwm" >"$proof/binaries.sha256"
+          if cmp -s "$RUNNER_TEMP/grip-jwm" "$RUNNER_TEMP/rail-jwm"; then
+            echo "No valid A/B comparison: binaries are identical" >&2
+            exit 2
+          fi
+          python3 scripts/bench-native-glass-dual.py compare "$PWD" "$RUNNER_TEMP/grip-jwm" "$RUNNER_TEMP/rail-jwm" "$proof"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: glass-dual-frame-comparison
+          path: ${{ runner.temp }}/glass-dual-bench
+          if-no-files-found: error
