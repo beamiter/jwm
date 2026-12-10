@@ -1137,7 +1137,7 @@ fn slider_row_text(kind: ControlKind, percent: u8, enabled: bool) -> String {
     format!("{prefix}{bar}{suffix}")
 }
 
-/// Exact Pango-measured horizontal track in row-text coordinates. Keep this
+/// Exact font-measured horizontal track in row-text coordinates. Keep this
 /// shared between the visible track and pointer mapping; the mute icon and
 /// bar glyphs can change widths with the configured font.
 fn slider_track_span(
