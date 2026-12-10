@@ -69,6 +69,21 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
 
     window.set_default_size(660, 680);
+    // The documented default previews the first source, but must keep the
+    // list as the active compact pane until the user opens the reader.
+    until(
+        || {
+            window.width() < 800
+                && document_pane.is_mapped()
+                && navigation.is_mapped()
+                && !reader_pane.is_mapped()
+                && switch.is_visible()
+                && list.selected_row().is_none()
+        },
+        "compact source browsing offers its first preview without hiding the list",
+    );
+    let collected: gtk::ToggleButton = named("jwm-knowledge-mode-collected").downcast().unwrap();
+    collected.set_active(true);
     until(
         || {
             window.width() < 800
@@ -77,7 +92,7 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
                 && !reader_pane.is_mapped()
                 && !switch.is_visible()
         },
-        "unselected compact window starts on its list",
+        "unselected compact collected mode displays only its list",
     );
     window.set_default_size(1120, 680);
     until(
