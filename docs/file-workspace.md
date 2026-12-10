@@ -1229,6 +1229,12 @@ to track reviews. The source filters can show starred or marked files, and
 **资料智能视图…** saves the active source and filter settings for reuse. These
 records belong to the current Knowledge space.
 
+**批量管理** adds checkboxes to the active layout. You can select the current
+page and keep individual checks across pagination, layout changes and filtering.
+Apply stars or review statuses to the selection, open two selected files in
+comparison, or export just the selected review summary. Exiting batch management
+clears the checks.
+
 Markdown and HTML reports open in a native reading view with in-preview find
 and source copy. TSX and Canvas files initially open as source. **交互预览**
 opens HTML, TSX or Canvas in a separate WebKitGTK 6 frame, and the same control
@@ -1239,11 +1245,20 @@ actions. Canvas components compile in the browser from the selected source and
 use the bundled Canvas runtime. On Debian and Ubuntu this view requires
 `libwebkitgtk-6.0-4`.
 
-**对比** opens two filtered files side by side with
-synchronized playback for media. **差异** shows changed lines or pixels for
-compatible files. The preview toolbar also opens fullscreen reading, steps
-through the filtered list, and copies Markdown file links. **资料操作** exports
-the current file list and review notes as a Markdown summary.
+In **交互预览**, use **分屏编辑** to change the source alongside a live preview.
+Switching sources retains drafts in the open window. **保存** and `Ctrl+S`
+write a local draft after checking the source revision. If the source changed
+elsewhere, review the conflict before using **重新读取文件**. Remote drafts can
+be previewed and exported locally. **导出 HTML** saves a single document with
+the verified relative assets needed for offline viewing.
+
+**对比** opens two filtered files side by side. It offers linked document
+scrolling, a shared media timeline and screenshot export. **差异** can show
+only changed lines and jump between them. For images it supports adjustable
+pixel difference, wipe and transparency. The preview toolbar also opens
+fullscreen reading, steps through the filtered list, and copies Markdown file
+links. **资料操作** exports the current file list and review notes as a Markdown
+summary.
 
 For audio and video, select a file and use **播放** in the preview pane. The
 player provides pause, seeking and volume controls. Selecting a different file

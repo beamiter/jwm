@@ -251,6 +251,7 @@ pub struct Store(Connection);
 mod rename;
 pub(crate) use rename::RenameBinding;
 
+mod source_edit;
 mod source_move;
 pub use source_move::SourceMove;
 

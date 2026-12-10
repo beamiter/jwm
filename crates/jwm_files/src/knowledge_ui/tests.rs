@@ -3567,3 +3567,121 @@ fn native_source_saved_view_restores_filter_and_opens_comparison() {
     compare.close();
     window.close();
 }
+
+#[test]
+#[ignore = "requires isolated GTK, FFmpeg, and the GTK media backend"]
+fn native_comparison_timelines_play_seek_and_lock_together() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let source = data.join(format!("jwm-comparison-timeline-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    for (name, color) in [("left.mp4", "red"), ("right.mp4", "blue")] {
+        let input = format!("color={color}:s=96x64:r=25");
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-f", "lavfi", "-i", &input, "-t", "5", "-an", "-c:v", "libx264",
+                "-pix_fmt", "yuv420p",
+            ])
+            .arg(source.join(name))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Media review").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&source).unwrap();
+    store
+        .allow_root(space, &source, &identity.key_bytes())
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeTimelineAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1280, 820);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let compare = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-source-compare"
+    })
+    .unwrap();
+    until(|| compare.is_mapped(), "source comparison control ready");
+    compare.emit_clicked();
+    let dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Window>().ok())
+            .find(|window| window.title().as_deref() == Some("同屏对比") && window.is_mapped())
+    };
+    until(|| dialog().is_some(), "comparison window mapped");
+    let dialog = dialog().unwrap();
+    let play = find(dialog.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-compare-sync-play"
+    })
+    .unwrap();
+    let scale = find(dialog.upcast_ref(), &|scale: &gtk::Scale| {
+        scale.widget_name() == "jwm-knowledge-compare-timeline"
+    })
+    .unwrap();
+    let panes = find(dialog.upcast_ref(), &|pane: &gtk::Paned| {
+        pane.start_child()
+            .is_some_and(|child| child.widget_name() == "jwm-knowledge-source-preview")
+    })
+    .unwrap();
+    let left = find(&panes.start_child().unwrap(), &|_: &gtk::Video| true).unwrap();
+    let right = find(&panes.end_child().unwrap(), &|_: &gtk::Video| true).unwrap();
+    until(
+        || play.is_mapped() && play.is_sensitive(),
+        "two media streams connected",
+    );
+    let left = left.media_stream().unwrap();
+    let right = right.media_stream().unwrap();
+    play.emit_clicked();
+    until(
+        || left.timestamp() > 200_000 && right.timestamp() > 200_000 && scale.is_sensitive(),
+        "both timelines decode and advance",
+    );
+    play.emit_clicked();
+    until(
+        || !left.is_playing() && !right.is_playing(),
+        "both streams paused",
+    );
+    scale.set_value(1.50);
+    until(
+        || {
+            [left.clone(), right.clone()].iter().all(|stream| {
+                !stream.is_seeking() && (stream.timestamp() - 1_500_000).abs() <= 120_000
+            })
+        },
+        "shared timeline jumps both streams",
+    );
+    left.seek(2_750_000);
+    until(
+        || {
+            [left.clone(), right.clone()].iter().all(|stream| {
+                !stream.is_seeking() && (stream.timestamp() - 2_750_000).abs() <= 120_000
+            })
+        },
+        "a manual seek mirrors to the second stream",
+    );
+    let capture = find(dialog.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-compare-capture"
+    })
+    .unwrap();
+    assert!(capture.is_sensitive());
+    assert!(store.documents(space, None).unwrap().is_empty());
+    dialog.close();
+    window.close();
+}

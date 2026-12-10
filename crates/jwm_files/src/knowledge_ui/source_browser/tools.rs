@@ -2,6 +2,7 @@
 
 use super::{catalog::SourceFile, preview};
 mod difference;
+mod media_compare;
 use crate::knowledge_ui::{View, display_path};
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use jwm_file_core::Cancellation;
@@ -216,7 +217,10 @@ fn reveal(view: &Rc<View>) {
 }
 
 fn export(view: &Rc<View>) {
-    let files = view.source_browser.filtered_files();
+    export_files(view, view.source_browser.filtered_files());
+}
+
+pub(super) fn export_files(view: &Rc<View>, files: Vec<SourceFile>) {
     if files.is_empty() {
         view.status.set_text("当前视图没有可导出的资料。");
         return;
@@ -359,6 +363,7 @@ struct Slot {
     preview: preview::Pane,
     epoch: Cell<u64>,
     cancel: RefCell<Option<Cancellation>>,
+    changed: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl Slot {
@@ -372,6 +377,7 @@ impl Slot {
             preview,
             epoch: Cell::default(),
             cancel: RefCell::default(),
+            changed: RefCell::default(),
         })
     }
 
@@ -385,6 +391,7 @@ impl Slot {
     fn open(self: &Rc<Self>, space: SpaceId, file: SourceFile) {
         self.cancel();
         self.preview.show_loading(&file.full);
+        self.notify_changed();
         let hold = match crate::device_release::hold_transfer(&[&file.full]) {
             Ok(hold) => hold,
             Err(error) => {
@@ -408,7 +415,14 @@ impl Slot {
                 Ok(Err(error)) => slot.preview.show_error(&error),
                 Err(_) => slot.preview.show_error("无法读取资料预览。"),
             }
+            slot.notify_changed();
         });
+    }
+
+    fn notify_changed(&self) {
+        if let Some(callback) = self.changed.borrow().as_ref() {
+            callback();
+        }
     }
 }
 
@@ -416,7 +430,7 @@ struct Session {
     slots: Vec<Rc<Slot>>,
 }
 
-fn window(view: &View, title: &str, slots: Vec<Rc<Slot>>) -> Option<gtk::Window> {
+fn window(view: &Rc<View>, title: &str, slots: Vec<Rc<Slot>>) -> Option<gtk::Window> {
     let parent = view.reader.root().and_downcast::<gtk::Window>()?;
     let window = gtk::Window::builder()
         .title(title)
@@ -438,6 +452,15 @@ fn window(view: &View, title: &str, slots: Vec<Rc<Slot>>) -> Option<gtk::Window>
         glib::Propagation::Proceed
     });
     window.add_controller(keys);
+    for slot in &slots {
+        let weak = Rc::downgrade(view);
+        slot.preview
+            .connect_source_saved(move |space, path, identity| {
+                if let Some(view) = weak.upgrade() {
+                    view.apply_source_replacement(space, &path, identity);
+                }
+            });
+    }
     let session = Rc::new(Session { slots });
     let mut windows = view.source_browser.tools.windows.borrow_mut();
     windows.retain(|window| window.strong_count() > 0);
@@ -481,10 +504,7 @@ fn fullscreen(view: &Rc<View>) {
 }
 
 fn compare(view: &Rc<View>) {
-    let (Some(space), Some(first)) = (
-        view.current().and_then(|state| state.space),
-        view.source_browser.selected_file(),
-    ) else {
+    let Some(first) = view.source_browser.selected_file() else {
         return;
     };
     let mut files = view.source_browser.filtered_files();
@@ -498,9 +518,25 @@ fn compare(view: &Rc<View>) {
         return;
     };
     files.retain(|file| file.full != first.full && file.full != second.full);
-    files.truncate(COMPARISON_CHOICES - 2);
     files.insert(0, second);
     files.insert(0, first);
+    open_comparison(view, files);
+}
+
+pub(super) fn compare_files(view: &Rc<View>, files: &[SourceFile]) {
+    if files.len() >= 2 {
+        open_comparison(
+            view,
+            files.iter().take(COMPARISON_CHOICES).cloned().collect(),
+        );
+    }
+}
+
+fn open_comparison(view: &Rc<View>, mut files: Vec<SourceFile>) {
+    let Some(space) = view.current().and_then(|state| state.space) else {
+        return;
+    };
+    files.truncate(COMPARISON_CHOICES);
     let files = Rc::new(files);
     let left = Slot::new();
     let right = Slot::new();
@@ -526,33 +562,18 @@ fn compare(view: &Rc<View>) {
         }
     });
     toolbar.append(&swap);
-    let sync = gtk::Button::with_label("同步播放 / 暂停");
-    sync.connect_clicked({
-        let (left, right) = (Rc::downgrade(&left), Rc::downgrade(&right));
-        move |_| {
-            if let (Some(left), Some(right)) = (left.upgrade(), right.upgrade())
-                && let (Some(left), Some(right)) =
-                    (left.preview.media_stream(), right.preview.media_stream())
-            {
-                if left.is_playing() || right.is_playing() {
-                    left.pause();
-                    right.pause();
-                } else {
-                    if left.is_seekable() && right.is_seekable() {
-                        right.seek(left.timestamp().min(right.duration()));
-                    }
-                    right.set_muted(true);
-                    left.play();
-                    right.play();
-                }
-            }
-        }
-    });
-    toolbar.append(&sync);
+    let scroll_lock = gtk::CheckButton::with_label("同步滚动");
+    scroll_lock.set_widget_name("jwm-knowledge-compare-scroll-lock");
+    bind_scroll_lock(&left, &right, &scroll_lock);
+    toolbar.append(&scroll_lock);
     let difference = gtk::ToggleButton::with_label("差异");
     difference.set_widget_name("jwm-knowledge-comparison-difference");
     toolbar.append(&difference);
     body.append(&toolbar);
+    let media = media_compare::Controls::new(&left, &right);
+    body.append(media.widget());
+    let closing_media = media.clone();
+    window.connect_destroy(move |_| closing_media.close());
     let panes = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .start_child(left.preview.widget())
@@ -585,6 +606,7 @@ fn compare(view: &Rc<View>) {
             ) else {
                 return;
             };
+            media.set_visible(!toggle.is_active());
             if toggle.is_active() {
                 stack.set_visible_child_name("diff");
                 if let (Some(left), Some(right)) = (
@@ -609,6 +631,41 @@ fn compare(view: &Rc<View>) {
     body.append(&stack);
     window.set_child(Some(&body));
     window.present();
+}
+
+fn bind_scroll_lock(left: &Slot, right: &Slot, enabled: &gtk::CheckButton) {
+    let (Some(left), Some(right)) = (left.preview.text_scroll(), right.preview.text_scroll())
+    else {
+        return;
+    };
+    let syncing = Rc::new(Cell::new(false));
+    for (source, target) in [(&left, &right), (&right, &left)] {
+        let (weak_target, weak_enabled, syncing) =
+            (target.downgrade(), enabled.downgrade(), syncing.clone());
+        source.connect_value_changed(move |source| {
+            if syncing.get() {
+                return;
+            }
+            let Some(target) = weak_target.upgrade() else {
+                return;
+            };
+            if weak_enabled
+                .upgrade()
+                .is_none_or(|enabled| !enabled.is_active())
+            {
+                return;
+            }
+            let source_span = source.upper() - source.page_size() - source.lower();
+            let target_span = target.upper() - target.page_size() - target.lower();
+            if source_span <= 0.0 || target_span <= 0.0 {
+                return;
+            }
+            let fraction = ((source.value() - source.lower()) / source_span).clamp(0.0, 1.0);
+            syncing.set(true);
+            target.set_value(target.lower() + fraction * target_span);
+            syncing.set(false);
+        });
+    }
 }
 
 fn compare_choice(
