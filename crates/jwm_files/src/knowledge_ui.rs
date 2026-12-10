@@ -31,12 +31,14 @@ mod image;
 mod incoming_anchor;
 mod layout;
 mod media;
+mod media_stream;
 #[cfg(test)]
 mod media_tests;
 mod metadata;
 mod notes;
 mod organize;
 mod pdf;
+mod recent_sources;
 mod remote_sources;
 mod search;
 mod smart_collections;
@@ -148,6 +150,7 @@ pub(super) struct View {
     search: search::Pane,
     smart_collections: smart_collections::Pane,
     source_views: gtk::Button,
+    recent_sources: gtk::Button,
     remote_sources: gtk::Button,
     web_links: gtk::Button,
     reader_stack: gtk::Stack,
@@ -313,6 +316,9 @@ impl View {
         source_views.set_widget_name("jwm-knowledge-source-views");
         source_views.set_sensitive(false);
         navigation.append(&source_views);
+        let recent_sources = recent_sources::button();
+        recent_sources.set_sensitive(false);
+        navigation.append(&recent_sources);
         let remote_sources = remote_sources::button();
         navigation.append(&remote_sources);
 
@@ -412,6 +418,7 @@ impl View {
             search,
             smart_collections,
             source_views,
+            recent_sources,
             remote_sources,
             web_links,
             reader_stack,
@@ -444,6 +451,7 @@ impl View {
         view.search.connect(&view);
         view.source_browser.connect(&view);
         view.smart_collections.connect(&view);
+        recent_sources::connect(&view, &view.recent_sources);
         remote_sources::connect(&view, &view.remote_sources);
         let weak = Rc::downgrade(&view);
         view.source_views.connect_clicked(move |_| {
@@ -934,6 +942,7 @@ impl View {
         self.create_collection.set_sensitive(idle && space);
         self.smart_collections.sync_controls(idle && space);
         self.source_views.set_sensitive(idle && space);
+        self.recent_sources.set_sensitive(idle && space);
         self.web_links.set_sensitive(idle && space);
         self.add.set_sensitive(idle && space);
         self.add_index

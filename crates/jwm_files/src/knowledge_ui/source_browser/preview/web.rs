@@ -4,7 +4,7 @@ mod editor;
 mod engine;
 mod export;
 
-use super::{authorized_root, canvas};
+use super::{authorized_root, canvas, reports};
 use crate::knowledge_ui::source_browser::catalog::{FileCategory, SourceFile};
 use crate::{
     knowledge_ui::remote_sources::{verify_route, within},
@@ -45,7 +45,31 @@ const REPORT_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe
 #[derive(Clone)]
 pub(in crate::knowledge_ui) struct Source {
     target: Target,
-    html: bool,
+    format: DocumentFormat,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DocumentFormat {
+    Html,
+    Canvas,
+    Markdown,
+}
+
+impl DocumentFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Markdown => "编辑 Markdown",
+            Self::Html | Self::Canvas => "交互预览",
+        }
+    }
+
+    fn report_format(self) -> reports::Format {
+        match self {
+            Self::Html => reports::Format::Html,
+            Self::Canvas => reports::Format::Code,
+            Self::Markdown => reports::Format::Markdown,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -62,13 +86,18 @@ enum Target {
 
 impl Source {
     pub(super) fn from_file(space: SpaceId, file: &SourceFile) -> Option<Self> {
-        let html = file.category == FileCategory::Html;
-        (html || file.category == FileCategory::Canvas).then(|| Self {
+        let format = match file.category {
+            FileCategory::Html => DocumentFormat::Html,
+            FileCategory::Canvas => DocumentFormat::Canvas,
+            FileCategory::Markdown => DocumentFormat::Markdown,
+            _ => return None,
+        };
+        Some(Self {
             target: Target::Local {
                 space,
                 file: file.clone(),
             },
-            html,
+            format,
         })
     }
 
@@ -83,10 +112,14 @@ impl Source {
             return None;
         };
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        let html = matches!(extension.as_str(), "htm" | "html");
-        (html || matches!(extension.as_str(), "tsx" | "jsx")).then_some(Self {
+        let format = match extension.as_str() {
+            "htm" | "html" => DocumentFormat::Html,
+            "tsx" | "jsx" => DocumentFormat::Canvas,
+            _ => return None,
+        };
+        Some(Self {
             target: Target::Remote { root, file },
-            html,
+            format,
         })
     }
 }
@@ -98,7 +131,7 @@ enum Scope {
 }
 
 struct Prepared {
-    html: String,
+    html: Option<String>,
     assets: Scope,
     original: String,
     relative: PathBuf,
@@ -367,21 +400,29 @@ fn report_document(source: &str, base: &str) -> String {
     )
 }
 
-fn limit(html: bool) -> usize {
-    if html {
-        REPORT_BYTES
-    } else {
-        canvas::MAX_SOURCE_BYTES
+fn limit(format: DocumentFormat) -> usize {
+    match format {
+        DocumentFormat::Html => REPORT_BYTES,
+        DocumentFormat::Canvas => canvas::MAX_SOURCE_BYTES,
+        DocumentFormat::Markdown => 8 * 1024 * 1024,
     }
 }
 
-fn build(source: &str, file: &Path, html: bool, assets: Scope) -> Result<Prepared, String> {
+fn build(
+    source: &str,
+    file: &Path,
+    format: DocumentFormat,
+    assets: Scope,
+) -> Result<Prepared, String> {
     let base = asset_base(file.parent().unwrap_or_else(|| Path::new("")));
-    let html = if html {
-        report_document(source, &base)
-    } else {
-        let path = jwm_file_core::display_native_name(file.file_name().unwrap_or(file.as_os_str()));
-        canvas::document_with_assets(source, &path, &base)?
+    let html = match format {
+        DocumentFormat::Html => Some(report_document(source, &base)),
+        DocumentFormat::Canvas => {
+            let path =
+                jwm_file_core::display_native_name(file.file_name().unwrap_or(file.as_os_str()));
+            Some(canvas::document_with_assets(source, &path, &base)?)
+        }
+        DocumentFormat::Markdown => None,
     };
     Ok(Prepared {
         html,
@@ -395,7 +436,7 @@ fn build(source: &str, file: &Path, html: bool, assets: Scope) -> Result<Prepare
 fn prepare_local(
     space: SpaceId,
     file: &SourceFile,
-    html: bool,
+    format: DocumentFormat,
     cancel: &Cancellation,
 ) -> Result<Prepared, String> {
     let store = Store::from_environment().map_err(|error| error.to_string())?;
@@ -409,7 +450,7 @@ fn prepare_local(
         witness,
         &file.relative,
         file.identity,
-        limit(html),
+        limit(format),
         cancel,
     )
     .map_err(|error| error.to_string())?;
@@ -419,7 +460,7 @@ fn prepare_local(
     let mut prepared = build(
         &text.text,
         &file.relative,
-        html,
+        format,
         Scope::Local { space, root },
     )?;
     prepared.version = Some(text.version);
@@ -443,16 +484,16 @@ async fn read_remote(
 }
 
 async fn prepare(source: Source, cancel: PreviewCancel) -> Result<Prepared, String> {
-    let html = source.html;
+    let format = source.format;
     match source.target {
         Target::Local { space, file } => {
             let _hold = crate::device_release::hold_transfer(&[&file.full])?;
-            gio::spawn_blocking(move || prepare_local(space, &file, html, &cancel.local))
+            gio::spawn_blocking(move || prepare_local(space, &file, format, &cancel.local))
                 .await
                 .map_err(|_| "无法读取交互预览。".to_owned())?
         }
         Target::Remote { root, file } => {
-            let bytes = read_remote(&file, limit(html), &cancel.remote).await?;
+            let bytes = read_remote(&file, limit(format), &cancel.remote).await?;
             let (
                 RemoteLocation::Sftp { path, .. },
                 RemoteLocation::Sftp {
@@ -467,7 +508,7 @@ async fn prepare(source: Source, cancel: PreviewCancel) -> Result<Prepared, Stri
                 .map_err(|_| "远程报告不在所选来源内。")?
                 .to_path_buf();
             let text = String::from_utf8(bytes).map_err(|_| "交互报告需要 UTF-8 编码。")?;
-            gio::spawn_blocking(move || build(&text, &relative, html, Scope::Remote(root)))
+            gio::spawn_blocking(move || build(&text, &relative, format, Scope::Remote(root)))
                 .await
                 .map_err(|_| "无法读取交互预览。".to_owned())?
         }
@@ -475,15 +516,19 @@ async fn prepare(source: Source, cancel: PreviewCancel) -> Result<Prepared, Stri
 }
 
 type SourceSaved = Box<dyn Fn(SpaceId, PathBuf, FileIdentity)>;
+type DocumentSaved = Box<dyn Fn(&str, reports::Format)>;
 
 pub(in crate::knowledge_ui) struct Pane {
     button: gtk::ToggleButton,
     page: gtk::Box,
     status: gtk::Label,
     stage: gtk::Box,
+    markdown: reports::Pane,
+    export: gtk::Button,
     editor: Rc<editor::Pane>,
     prepared: RefCell<Option<Prepared>>,
     saved: RefCell<Vec<SourceSaved>>,
+    document_saved: RefCell<Option<DocumentSaved>>,
     source: RefCell<Option<Source>>,
     presentation: RefCell<Option<(engine::Engine, Rc<Resources>)>>,
     epoch: Cell<u64>,
@@ -494,7 +539,7 @@ impl Pane {
     pub(in crate::knowledge_ui) fn new(stack: &gtk::Stack) -> Rc<Self> {
         let button = gtk::ToggleButton::with_label("交互预览");
         button.set_widget_name("jwm-knowledge-interactive-toggle");
-        button.set_tooltip_text(Some("在隔离的 WebKit 窗格中打开 HTML 报告或 Canvas"));
+        button.set_tooltip_text(Some("打开隔离的交互预览或 Markdown 分屏编辑"));
         button.set_halign(gtk::Align::Start);
         button.set_visible(false);
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -515,6 +560,14 @@ impl Pane {
         page.append(&toolbar);
         let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
         stage.set_vexpand(true);
+        let markdown_text = gtk::TextView::builder()
+            .editable(false)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .build();
+        markdown_text.set_widget_name("jwm-knowledge-live-markdown-preview");
+        let markdown = reports::Pane::new(&markdown_text);
+        markdown.widget().set_visible(false);
+        stage.append(markdown.widget());
         let split = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .start_child(&stage)
@@ -528,9 +581,12 @@ impl Pane {
             page,
             status,
             stage,
+            markdown,
+            export: export.clone(),
             editor,
             prepared: RefCell::default(),
             saved: RefCell::default(),
+            document_saved: RefCell::default(),
             source: RefCell::default(),
             presentation: RefCell::default(),
             epoch: Cell::default(),
@@ -565,6 +621,11 @@ impl Pane {
                 if pane.source.borrow().as_ref().is_some_and(|current| {
                     editor::source_key(current) == editor::source_key(&source)
                 }) {
+                    if let Some(text) = pane.editor.text()
+                        && let Some(saved) = pane.document_saved.borrow().as_ref()
+                    {
+                        saved(&text, source.format.report_format());
+                    }
                     pane.source.replace(Some(source));
                 }
             }
@@ -590,7 +651,9 @@ impl Pane {
                 pane.run(source);
             } else {
                 pane.stop();
-                button.set_label("交互预览");
+                if let Some(source) = pane.source.borrow().as_ref() {
+                    button.set_label(source.format.label());
+                }
                 if stack.visible_child_name().as_deref() == Some("interactive") {
                     stack.set_visible_child_name("text");
                 }
@@ -606,6 +669,10 @@ impl Pane {
         self.saved.borrow_mut().push(Box::new(saved));
     }
 
+    pub(super) fn connect_document_saved(&self, saved: impl Fn(&str, reports::Format) + 'static) {
+        self.document_saved.replace(Some(Box::new(saved)));
+    }
+
     pub(in crate::knowledge_ui) fn widget(&self) -> &gtk::Box {
         &self.page
     }
@@ -619,6 +686,14 @@ impl Pane {
         self.prepared.take();
         self.button.set_active(false);
         self.button.set_visible(source.is_some());
+        self.export.set_visible(
+            source
+                .as_ref()
+                .is_some_and(|source| source.format != DocumentFormat::Markdown),
+        );
+        if let Some(source) = source.as_ref() {
+            self.button.set_label(source.format.label());
+        }
         let source = source.map(|source| self.editor.known_source(&source).unwrap_or(source));
         self.source.replace(source);
     }
@@ -628,6 +703,8 @@ impl Pane {
             cancel.cancel();
         }
         self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.markdown.clear();
+        self.markdown.widget().set_visible(false);
         if let Some((engine, resources)) = self.presentation.take() {
             resources.cancel();
             self.stage.remove(engine.widget());
@@ -635,6 +712,21 @@ impl Pane {
     }
 
     fn render_draft(&self, text: String) {
+        if self
+            .source
+            .borrow()
+            .as_ref()
+            .is_some_and(|source| source.format == DocumentFormat::Markdown)
+        {
+            let visible = &text
+                [..text.floor_char_boundary(jwm_file_core::TEXT_PREVIEW_LIMIT.min(text.len()))];
+            self.status.set_text("正在显示 Markdown 预览前 128 KiB。");
+            self.status.set_visible(visible.len() != text.len());
+            self.markdown
+                .show(visible, &text, reports::Format::Markdown);
+            self.markdown.widget().set_visible(true);
+            return;
+        }
         let result = {
             let prepared = self.prepared.borrow();
             let source = self.source.borrow();
@@ -642,7 +734,7 @@ impl Pane {
                 .as_ref()
                 .zip(source.as_ref())
                 .map(|(work, source)| {
-                    build(&text, &work.relative, source.html, work.assets.clone())
+                    build(&text, &work.relative, source.format, work.assets.clone())
                 })
         };
         let Some(result) = result else { return };
@@ -659,7 +751,8 @@ impl Pane {
             self.stage.remove(engine.widget());
         }
         let resources = Resources::new(work.assets);
-        match engine::Engine::new(&work.html, resources.clone()) {
+        let Some(html) = work.html else { return };
+        match engine::Engine::new(&html, resources.clone()) {
             Ok(engine) => {
                 self.status.set_visible(false);
                 self.stage.append(engine.widget());
@@ -712,7 +805,7 @@ impl Pane {
                                     build(
                                         &draft,
                                         &file.relative,
-                                        source.html,
+                                        source.format,
                                         Scope::Local {
                                             space: *space,
                                             root,
@@ -736,7 +829,7 @@ impl Pane {
                                     build(
                                         &draft,
                                         relative,
-                                        source.html,
+                                        source.format,
                                         Scope::Remote(root.clone()),
                                     )
                                 })
@@ -755,8 +848,12 @@ impl Pane {
             pane.cancel.take();
             match result {
                 Ok(work) => {
+                    let markdown = original_source.format == DocumentFormat::Markdown;
                     pane.editor
                         .set_document(original_source, work.original.clone(), work.version);
+                    if markdown {
+                        pane.editor.toggle().set_active(true);
+                    }
                     let draft = pane.editor.text().unwrap_or_else(|| work.original.clone());
                     pane.prepared.replace(Some(work));
                     pane.render_draft(draft);
@@ -977,7 +1074,7 @@ mod tests {
                 remote_ssh::list(&root.uri(), &window, &cancel).await.unwrap();
                 let file = root.child(OsStr::new("interactive.html")).unwrap();
                 let prepared = prepare(Source::from_remote(root, file).unwrap(), PreviewCancel::default()).await.unwrap();
-                let engine = engine::Engine::new(&prepared.html, Resources::new(prepared.assets)).unwrap();
+                let engine = engine::Engine::new(prepared.html.as_deref().unwrap(), Resources::new(prepared.assets)).unwrap();
                 window.set_child(Some(engine.widget()));
                 while engine.evaluate("!!document.querySelector('iframe') && document.readyState === 'complete'").await.unwrap() != "true" {
                     glib::timeout_future(Duration::from_millis(25)).await;

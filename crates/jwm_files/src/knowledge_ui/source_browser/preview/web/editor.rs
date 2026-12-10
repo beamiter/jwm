@@ -463,7 +463,7 @@ fn save(draft: &Draft) -> Result<Draft, String> {
         expected,
         &draft.original,
         &draft.text,
-        limit(draft.source.html),
+        limit(draft.source.format),
         &cancel,
     )
     .map_err(|error| error.to_string())?;
@@ -491,7 +491,7 @@ fn reload(draft: &Draft) -> Result<Draft, String> {
         &root.path,
         identity,
         &file.relative,
-        limit(draft.source.html),
+        limit(draft.source.format),
         &cancel,
     )
     .map_err(|error| error.to_string())?;
@@ -636,6 +636,64 @@ mod live_tests {
     use super::*;
     use crate::knowledge_ui::source_browser::catalog::scan_roots;
     use std::{fs, path::PathBuf};
+
+    #[test]
+    #[ignore = "requires isolated GTK and XDG profile"]
+    fn native_split_edit_updates_markdown_and_saves_verified_file() {
+        gtk::init().unwrap();
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated data"));
+        assert!(data.starts_with(std::env::temp_dir()));
+        let folder = data.join("live-markdown-test");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("note.md");
+        let before = "# First heading\n\n**first body**\n";
+        let next = "# Next heading\n\n**later body**\n";
+        fs::write(&path, before).unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Markdown edit").unwrap();
+        let root = local_source::root_identity(&folder).unwrap();
+        store.allow_root(space, &folder, &root.key_bytes()).unwrap();
+        let files = scan_roots(&store.roots(space).unwrap(), &[], &Cancellation::default())
+            .unwrap()
+            .files;
+        let source = Source::from_file(space, &files[0]).unwrap();
+        let stack = gtk::Stack::new();
+        stack.add_named(&gtk::Label::new(Some("source")), Some("text"));
+        let pane = super::super::Pane::new(&stack);
+        stack.add_named(pane.widget(), Some("interactive"));
+        let window = gtk::Window::builder()
+            .child(&stack)
+            .default_width(1100)
+            .default_height(700)
+            .build();
+        window.present();
+        pane.set_source(Some(source));
+        assert_eq!(pane.button.label().as_deref(), Some("编辑 Markdown"));
+        pane.button.set_active(true);
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(10), async {
+                while !pane.editor.toggle.is_active() || !pane.markdown.widget().is_visible() {
+                    glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                pane.editor.text.buffer().set_text(next);
+                while !matches!(pane.markdown.widget().last_child()
+                    .and_downcast::<gtk::ScrolledWindow>()
+                    .and_then(|scroll| scroll.child().and_downcast::<gtk::TextView>()), Some(view)
+                        if view.buffer().text(&view.buffer().start_iter(), &view.buffer().end_iter(), false).contains("later body"))
+                {
+                    glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                assert_eq!(fs::read_to_string(&path).unwrap(), before);
+                assert!(pane.presentation.borrow().is_none(), "Markdown uses the native renderer");
+                pane.editor.save.emit_clicked();
+                while pane.editor.busy.get() {
+                    glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                assert_eq!(fs::read_to_string(&path).unwrap(), next);
+            }).await.expect("native Markdown preview and editor did not update");
+        });
+        window.close();
+    }
 
     #[test]
     #[ignore = "requires isolated GTK, WebKitGTK 6, and XDG profile"]

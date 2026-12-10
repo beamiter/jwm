@@ -30,7 +30,7 @@ pub(super) struct Pane {
     picture: gtk::Picture,
     media: media::Pane,
     media_path: RefCell<Option<PathBuf>>,
-    document: reports::Pane,
+    document: std::rc::Rc<reports::Pane>,
     web: std::rc::Rc<web::Pane>,
 }
 
@@ -116,12 +116,18 @@ impl Pane {
             .hhomogeneous(false)
             .vhomogeneous(false)
             .build();
-        let document = reports::Pane::new(&text);
+        let document = std::rc::Rc::new(reports::Pane::new(&text));
         stack.add_named(document.widget(), Some("text"));
         stack.add_named(&super::super::scroll(&picture), Some("image"));
         let media = media::Pane::new();
         stack.add_named(media.widget(), Some("media"));
         let web = web::Pane::new(&stack);
+        let original = std::rc::Rc::downgrade(&document);
+        web.connect_document_saved(move |text, format| {
+            if let Some(document) = original.upgrade() {
+                document.show(text, text, format);
+            }
+        });
         page.append(web.button());
         stack.add_named(web.widget(), Some("interactive"));
         page.append(&stack);

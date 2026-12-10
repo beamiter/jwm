@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 // Every local profile supports migration and export of saved link records.
@@ -284,6 +284,9 @@ pub use source_views::SourceView;
 
 mod remote_sources;
 
+mod recent_sources;
+pub use recent_sources::{RecentSource, recent_source_time};
+
 #[cfg(feature = "web-links")]
 mod web_links;
 #[cfg(feature = "web-links")]
@@ -434,6 +437,9 @@ impl Store {
             tx.execute_batch(source_marks::SCHEMA_V13)?;
             tx.execute_batch(source_views::SCHEMA_V13)?;
             tx.execute_batch(remote_sources::SCHEMA_V13)?;
+        }
+        if version < 14 {
+            tx.execute_batch(recent_sources::SCHEMA_V14)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

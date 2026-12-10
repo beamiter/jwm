@@ -59,7 +59,7 @@ impl Store {
     }
 }
 
-fn validate(uri: &str) -> Result<()> {
+pub(super) fn validate(uri: &str) -> Result<()> {
     valid_uri(uri).ok_or(StoreError::Invalid(
         "Use a normalized SFTP address without credentials or control characters",
     ))

@@ -3651,6 +3651,28 @@ fn native_comparison_timelines_play_seek_and_lock_together() {
         || left.timestamp() > 200_000 && right.timestamp() > 200_000 && scale.is_sensitive(),
         "both timelines decode and advance",
     );
+    let rate = find(dialog.upcast_ref(), &|choice: &gtk::ComboBoxText| {
+        choice.widget_name() == "jwm-knowledge-compare-rate"
+    })
+    .unwrap();
+    rate.set_active_id(Some("2"));
+    until(
+        || {
+            [left.clone(), right.clone()]
+                .iter()
+                .all(|stream| stream.property::<f64>("playback-rate") == 2.0)
+        },
+        "comparison speed control changes both media segments",
+    );
+    rate.set_active_id(Some("1"));
+    until(
+        || {
+            [left.clone(), right.clone()]
+                .iter()
+                .all(|stream| stream.property::<f64>("playback-rate") == 1.0)
+        },
+        "comparison speed returns to one times on both streams",
+    );
     play.emit_clicked();
     until(
         || !left.is_playing() && !right.is_playing(),
@@ -3681,5 +3703,95 @@ fn native_comparison_timelines_play_seek_and_lock_together() {
     assert!(capture.is_sensitive());
     assert!(store.documents(space, None).unwrap().is_empty());
     dialog.close();
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated XDG data and a native display"]
+fn native_compare_basket_keeps_pinned_sources_across_filters() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let root = data.join(format!("jwm-compare-basket-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("first.txt"), "First pinned text").unwrap();
+    fs::write(root.join("second.txt"), "Second pinned text").unwrap();
+    fs::write(root.join("other.txt"), "Unrelated visible file").unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Pinned comparison").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&root).unwrap();
+    store
+        .allow_root(space, &root, &identity.key_bytes())
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.CompareBasketAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &root,
+        &root,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1280, 820);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let filter = find(window.upcast_ref(), &|entry: &gtk::Entry| {
+        entry.widget_name() == "jwm-knowledge-source-filter"
+    })
+    .unwrap();
+    let pin = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-source-compare-pin"
+    })
+    .unwrap();
+    let compare = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-compare-basket-open"
+    })
+    .unwrap();
+    let title = find(window.upcast_ref(), &|label: &gtk::Label| {
+        label.widget_name() == "jwm-knowledge-source-preview-title"
+    })
+    .unwrap();
+    for name in ["first.txt", "second.txt"] {
+        filter.set_text(name);
+        until(
+            || pin.is_mapped() && title.text() == name,
+            "requested source is in preview",
+        );
+        pin.emit_clicked();
+    }
+    filter.set_text("other.txt");
+    until(
+        || title.text() == "other.txt" && compare.is_sensitive(),
+        "unrelated filter leaves both pins available",
+    );
+    compare.emit_clicked();
+    let compare_window = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|item| item.downcast::<gtk::Window>().ok())
+            .find(|item| item.is_mapped() && item.title().as_deref() == Some("同屏对比"))
+    };
+    until(
+        || compare_window().is_some(),
+        "pinned comparison window opened",
+    );
+    let compare_window = compare_window().unwrap();
+    until(
+        || {
+            ["first.txt", "second.txt"].iter().all(|name| {
+                find(compare_window.upcast_ref(), &|label: &gtk::Label| {
+                    label.widget_name() == "jwm-knowledge-source-preview-title"
+                        && label.text() == *name
+                })
+                .is_some()
+            })
+        },
+        "comparison shows the pinned pair rather than the current filter",
+    );
+    compare_window.close();
+    assert!(store.documents(space, None).unwrap().is_empty());
     window.close();
 }

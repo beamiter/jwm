@@ -78,6 +78,13 @@ impl Store {
                 params![document, observation.version_fingerprint, path],
             )?;
         }
+        // A deliberate editor replacement keeps existing recent shortcuts on
+        // the same file route without changing their last-opened ordering.
+        tx.execute(
+            "UPDATE recent_sources SET file_identity=?1
+             WHERE kind='local' AND target=?2 AND file_identity=?3",
+            params![&observation.source_identity[..16], path, &previous[..16]],
+        )?;
         verify()?;
         tx.commit()?;
         Ok(())

@@ -1,6 +1,7 @@
 //! Seekable inline playback over one verified SFTP input.
 
 use super::{RemoteLocation, remote_ssh};
+use crate::knowledge_ui::media_stream::Stream;
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -78,6 +79,19 @@ async fn start(
                     Ok((mut socket, peer)) => {
                         if !peer.ip().is_loopback() {
                             continue;
+                        }
+                        // Bound bytes queued after a seek abandons an older
+                        // HTTP request; the relay should promptly backpressure.
+                        use std::os::fd::AsRawFd;
+                        let send_buffer = 64 * 1024i32;
+                        unsafe {
+                            libc::setsockopt(
+                                socket.as_raw_fd(),
+                                libc::SOL_SOCKET,
+                                libc::SO_SNDBUF,
+                                (&send_buffer as *const i32).cast(),
+                                std::mem::size_of::<i32>() as libc::socklen_t,
+                            );
                         }
                         let _ = socket.set_read_timeout(Some(SOCKET_TIMEOUT));
                         let _ = socket.set_write_timeout(Some(SOCKET_TIMEOUT));
@@ -328,8 +342,9 @@ pub(super) struct Pane {
     icon: gtk::Image,
     controls: gtk::MediaControls,
     play: gtk::Button,
+    rate: gtk::ComboBoxText,
     status: gtk::Label,
-    stream: RefCell<Option<gtk::MediaFile>>,
+    stream: RefCell<Option<Stream>>,
     bridge: RefCell<Option<Bridge>>,
     cancel: RefCell<Option<gio::Cancellable>>,
     epoch: Cell<u64>,
@@ -350,7 +365,10 @@ impl Pane {
             .build();
         status.set_widget_name("jwm-knowledge-remote-media-status");
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let rate =
+            crate::knowledge_ui::media_stream::rate_selector("jwm-knowledge-remote-media-rate");
         top.append(&play);
+        top.append(&rate);
         top.append(&status);
         page.append(&top);
         let video = gtk::Video::builder()
@@ -373,6 +391,7 @@ impl Pane {
             icon,
             controls,
             play,
+            rate,
             status,
             stream: RefCell::default(),
             bridge: RefCell::default(),
@@ -389,6 +408,17 @@ impl Pane {
                 } else {
                     stream.play();
                 }
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.rate.connect_changed(move |choice| {
+            if let Some(pane) = weak.upgrade()
+                && let Some(stream) = pane.stream.borrow().as_ref()
+                && let Some(rate) = choice.active_id().and_then(|rate| rate.parse().ok())
+                && let Err(error) = stream.set_rate(rate)
+            {
+                choice.set_active_id(Some(&stream.rate().to_string()));
+                pane.status.set_text(&error);
             }
         });
         let weak = Rc::downgrade(&pane);
@@ -425,9 +455,28 @@ impl Pane {
             match result {
                 Ok((bridge, url, _)) => {
                     pane.bridge.replace(Some(bridge));
-                    let stream = gtk::MediaFile::new();
+                    let stream = match Stream::for_uri(&url) {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            pane.status.set_text(&error);
+                            pane.clear_transport();
+                            return;
+                        }
+                    };
+                    let _ = stream.set_rate(
+                        pane.rate
+                            .active_id()
+                            .and_then(|rate| rate.parse().ok())
+                            .unwrap_or(1.0),
+                    );
                     let weak = Rc::downgrade(&pane);
                     stream.connect_notify_local(None, move |stream, property| {
+                        if property.name() == "playback-rate" {
+                            if let Some(pane) = weak.upgrade() {
+                                pane.rate.set_active_id(Some(&stream.rate().to_string()));
+                            }
+                            return;
+                        }
                         if matches!(
                             property.name(),
                             "prepared" | "playing" | "error" | "ended" | "duration"
@@ -440,7 +489,6 @@ impl Pane {
                     pane.stream.replace(Some(stream.clone()));
                     pane.video.set_media_stream(Some(&stream));
                     pane.controls.set_media_stream(Some(&stream));
-                    stream.set_file(Some(&gio::File::for_uri(&url)));
                     pane.sync();
                 }
                 Err(error) => {
@@ -619,7 +667,7 @@ mod tests {
         assert_eq!(bridge.served.load(Ordering::Relaxed), 1024);
         let invalid = response(&url, "GET", Some("bytes=999999999999-"));
         assert!(invalid.starts_with(b"HTTP/1.1 416 Error\r\n"));
-        let media = gtk::MediaFile::for_file(&gio::File::for_uri(&url));
+        let media = Stream::for_uri(&url).unwrap();
         media.set_muted(true);
         video.set_media_stream(Some(&media));
         media.play();
@@ -639,6 +687,21 @@ mod tests {
             panic!("remote media state did not advance");
         };
         until(&|| media.is_prepared() && media.timestamp() > 100_000);
+        for rate in [0.5, 2.0] {
+            media.set_rate(rate).unwrap();
+            let settle = Instant::now() + Duration::from_millis(200);
+            until(&|| Instant::now() > settle);
+            let started = Instant::now();
+            let before = media.timestamp();
+            until(&|| started.elapsed() > Duration::from_millis(600));
+            let actual =
+                (media.timestamp() - before) as f64 / 1_000_000.0 / started.elapsed().as_secs_f64();
+            assert!(
+                (actual - rate).abs() < 0.25,
+                "remote rate {rate} measured {actual}"
+            );
+        }
+        media.set_rate(1.0).unwrap();
         assert!(
             bridge.served.load(Ordering::Relaxed) < size / 2,
             "playback downloaded entire media"

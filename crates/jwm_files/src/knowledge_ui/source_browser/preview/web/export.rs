@@ -1,6 +1,8 @@
 //! Standalone HTML with verified source assets embedded inside an opaque frame.
 
-use super::{PreviewCancel, Resources, Source, asset_base, asset_path, content_type, prepare};
+use super::{
+    DocumentFormat, PreviewCancel, Resources, Source, asset_base, asset_path, content_type, prepare,
+};
 use crate::knowledge_ui::source_browser::preview::canvas;
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
@@ -77,7 +79,11 @@ fn choose(source: Source, text: Option<String>, parent: &gtk::Window) {
 }
 
 pub(super) async fn document(source: Source, draft: Option<String>) -> Result<String, String> {
-    let html = source.html;
+    let html = match source.format {
+        DocumentFormat::Html => true,
+        DocumentFormat::Canvas => false,
+        DocumentFormat::Markdown => return Err("独立 HTML 导出支持 HTML 与 Canvas 报告。".into()),
+    };
     let prepared = prepare(source, PreviewCancel::default()).await?;
     let source = draft.unwrap_or(prepared.original);
     let limit = if html {

@@ -1,6 +1,7 @@
 //! Actions on the source files shown in Knowledge.
 
 use super::{catalog::SourceFile, preview};
+mod basket;
 mod difference;
 mod media_compare;
 use crate::knowledge_ui::{View, display_path};
@@ -22,6 +23,7 @@ pub(super) struct Pane {
     previous: gtk::Button,
     next: gtk::Button,
     compare: gtk::Button,
+    pin: gtk::Button,
     fullscreen: gtk::Button,
     close: gtk::Button,
     menu: gtk::Popover,
@@ -29,6 +31,7 @@ pub(super) struct Pane {
     copy_link: gtk::Button,
     reveal: gtk::Button,
     export: gtk::Button,
+    basket: basket::Basket,
     windows: RefCell<Vec<Weak<Session>>>,
 }
 
@@ -40,6 +43,8 @@ impl Pane {
         let next = icon("go-next-symbolic", "下一份资料");
         let compare = gtk::Button::with_label("对比");
         compare.set_widget_name("jwm-knowledge-source-compare");
+        let pin = icon("list-add-symbolic", "加入或移出对比篮");
+        pin.set_widget_name("jwm-knowledge-source-compare-pin");
         let fullscreen = icon("view-fullscreen-symbolic", "全屏预览");
         let close = icon("window-close-symbolic", "关闭预览");
         close.set_widget_name("jwm-knowledge-source-close-preview");
@@ -62,6 +67,7 @@ impl Pane {
             previous.upcast_ref::<gtk::Widget>(),
             next.upcast_ref(),
             compare.upcast_ref(),
+            pin.upcast_ref(),
             fullscreen.upcast_ref(),
             more.upcast_ref(),
             close.upcast_ref(),
@@ -74,6 +80,7 @@ impl Pane {
             previous,
             next,
             compare,
+            pin,
             fullscreen,
             close,
             menu,
@@ -81,6 +88,7 @@ impl Pane {
             copy_link,
             reveal,
             export,
+            basket: basket::Basket::new(),
             windows: RefCell::default(),
         }
     }
@@ -89,11 +97,28 @@ impl Pane {
         &self.toolbar
     }
 
+    pub(super) fn basket_widget(&self) -> &gtk::Box {
+        self.basket.widget()
+    }
+
+    pub(super) fn basket_set_space(&self, space: Option<SpaceId>) {
+        self.basket.set_space(space);
+    }
+
+    pub(super) fn basket_update_identity(
+        &self,
+        path: &Path,
+        identity: jwm_file_core::FileIdentity,
+    ) {
+        self.basket.update_identity(path, identity);
+    }
+
     pub(super) fn set_active(&self, active: bool) {
         self.toolbar.set_visible(active);
     }
 
     pub(super) fn connect(&self, view: &Rc<View>) {
+        self.basket.connect(view);
         for (button, forward) in [(&self.previous, false), (&self.next, true)] {
             let weak = Rc::downgrade(view);
             button.connect_clicked(move |_| {
@@ -104,6 +129,7 @@ impl Pane {
         }
         for (button, action) in [
             (&self.compare, compare as fn(&Rc<View>)),
+            (&self.pin, pin),
             (&self.fullscreen, fullscreen),
             (&self.close, dismiss),
             (&self.copy_path, copy_path),
@@ -158,6 +184,15 @@ impl Pane {
                 }
             }
         }
+    }
+}
+
+fn pin(view: &Rc<View>) {
+    if let (Some(space), Some(file)) = (
+        view.current().and_then(|state| state.space),
+        view.source_browser.selected_file(),
+    ) {
+        view.source_browser.tools.basket.toggle(space, file);
     }
 }
 
@@ -482,12 +517,30 @@ fn fullscreen(view: &Rc<View>) {
     ) else {
         return;
     };
+    show_single(view, space, file, true);
+}
+
+pub(super) fn preview_file(view: &Rc<View>, space: SpaceId, file: SourceFile) {
+    show_single(view, space, file, false);
+}
+
+fn show_single(view: &Rc<View>, space: SpaceId, file: SourceFile, fullscreen: bool) {
     let slot = Slot::new();
-    let Some(window) = window(view, "全屏资料预览", vec![slot.clone()]) else {
+    let title = if fullscreen {
+        "全屏资料预览"
+    } else {
+        "资料预览"
+    };
+    let Some(window) = window(view, title, vec![slot.clone()]) else {
         return;
     };
+    remember(view, space, &file);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let close = gtk::Button::with_label("退出全屏");
+    let close = gtk::Button::with_label(if fullscreen {
+        "退出全屏"
+    } else {
+        "返回资料列表"
+    });
     close.set_halign(gtk::Align::End);
     let weak = window.downgrade();
     close.connect_clicked(move |_| {
@@ -498,7 +551,9 @@ fn fullscreen(view: &Rc<View>) {
     body.append(&close);
     body.append(slot.preview.widget());
     window.set_child(Some(&body));
-    window.fullscreen();
+    if fullscreen {
+        window.fullscreen();
+    }
     window.present();
     slot.open(space, file);
 }
@@ -543,13 +598,16 @@ fn open_comparison(view: &Rc<View>, mut files: Vec<SourceFile>) {
     let Some(window) = window(view, "同屏对比", vec![left.clone(), right.clone()]) else {
         return;
     };
+    for file in files.iter().take(2) {
+        remember(view, space, file);
+    }
     let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     toolbar.set_margin_start(8);
     toolbar.set_margin_end(8);
     toolbar.set_margin_top(8);
-    let left_choice = compare_choice(&files, &left, space, 0, "左侧资料");
-    let right_choice = compare_choice(&files, &right, space, 1, "右侧资料");
+    let left_choice = compare_choice(view, &files, &left, space, 0, "左侧资料");
+    let right_choice = compare_choice(view, &files, &right, space, 1, "右侧资料");
     toolbar.append(&left_choice);
     toolbar.append(&right_choice);
     let swap = icon("object-flip-horizontal-symbolic", "交换左右资料");
@@ -669,6 +727,7 @@ fn bind_scroll_lock(left: &Slot, right: &Slot, enabled: &gtk::CheckButton) {
 }
 
 fn compare_choice(
+    view: &Rc<View>,
     files: &Rc<Vec<SourceFile>>,
     slot: &Rc<Slot>,
     space: SpaceId,
@@ -688,12 +747,28 @@ fn compare_choice(
     slot.open(space, files[position as usize].clone());
     let files = files.clone();
     let weak = Rc::downgrade(slot);
+    let view = Rc::downgrade(view);
     chooser.connect_selected_notify(move |chooser| {
         if let Some(slot) = weak.upgrade()
             && let Some(file) = files.get(chooser.selected() as usize)
         {
             slot.open(space, file.clone());
+            if let Some(view) = view.upgrade() {
+                remember(&view, space, file);
+            }
         }
     });
     chooser
+}
+
+fn remember(view: &Rc<View>, space: SpaceId, file: &SourceFile) {
+    if let Some(root) = view
+        .catalog
+        .borrow()
+        .roots
+        .iter()
+        .find(|root| root.path == file.root)
+    {
+        view.remember_recent_local(space, root.clone(), file.full.clone(), file.identity);
+    }
 }

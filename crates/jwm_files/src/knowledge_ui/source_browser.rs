@@ -5,6 +5,7 @@ mod catalog;
 mod gallery;
 pub(in crate::knowledge_ui) mod preview;
 mod tools;
+mod tracked;
 
 use super::{
     Job, TabState, View, asset_marks, clear_rows, display_path, error_text, image, media, pdf,
@@ -43,6 +44,7 @@ pub(super) struct Preferences {
     mark_filter: String,
     layout: String,
     dismissed: bool,
+    git_tracked: bool,
 }
 
 impl Default for Preferences {
@@ -56,6 +58,7 @@ impl Default for Preferences {
             mark_filter: String::new(),
             layout: "list".into(),
             dismissed: false,
+            git_tracked: false,
         }
     }
 }
@@ -76,6 +79,7 @@ impl Preferences {
             "project": encode(&self.scope.project), "folder": encode(&self.scope.folder),
             "direct_only": self.scope.direct_only, "age_days": self.scope.age_days,
             "mark": self.mark_filter, "layout": self.layout,
+            "git_tracked": self.git_tracked,
         })
     }
 
@@ -129,6 +133,10 @@ impl Preferences {
             filter,
             mark_filter,
             layout,
+            git_tracked: value
+                .get("git_tracked")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
             scope: BrowseScope {
                 project: decode("project")?,
                 folder: decode("folder")?,
@@ -162,6 +170,7 @@ pub(super) struct Pane {
     layout: gtk::ComboBoxText,
     filter: gtk::Entry,
     summary: gtk::Label,
+    tracked: tracked::Pane,
     list: gtk::ListBox,
     presentation: gtk::Stack,
     gallery: Rc<gallery::Pane>,
@@ -179,6 +188,7 @@ pub(super) struct Pane {
     folders: RefCell<Vec<PathBuf>>,
     navigation: RefCell<Option<(u64, Option<PathBuf>, Option<PathBuf>)>>,
     truncated: Cell<bool>,
+    git_partial: Cell<bool>,
     rendered: Cell<bool>,
     updating: Cell<bool>,
     epoch: Cell<u64>,
@@ -332,6 +342,8 @@ impl Pane {
         summary.set_widget_name("jwm-knowledge-source-summary");
         summary.add_css_class("dim-label");
         page.append(&summary);
+        let tracked = tracked::Pane::new();
+        page.append(tracked.widget());
         let batch = batch::Pane::new();
         page.append(batch.widget());
 
@@ -375,6 +387,7 @@ impl Pane {
         preview_column.add_css_class("jwm-knowledge-reader-column");
         let marks = asset_marks::Pane::new();
         let tools = tools::Pane::new();
+        page.append(tools.basket_widget());
         preview_column.append(tools.widget());
         preview_column.append(preview.widget());
         preview_column.append(marks.widget());
@@ -402,6 +415,7 @@ impl Pane {
             layout,
             filter,
             summary,
+            tracked,
             list,
             presentation,
             gallery,
@@ -419,6 +433,7 @@ impl Pane {
             folders: RefCell::default(),
             navigation: RefCell::default(),
             truncated: Cell::default(),
+            git_partial: Cell::default(),
             rendered: Cell::default(),
             updating: Cell::default(),
             epoch: Cell::default(),
@@ -456,6 +471,22 @@ impl Pane {
         self.tools.connect(view);
         self.batch.connect(view);
         self.gallery.connect(view);
+        let weak = Rc::downgrade(view);
+        self.tracked.toggle.connect_toggled(move |toggle| {
+            let Some(view) = weak
+                .upgrade()
+                .filter(|view| !view.source_browser.updating.get())
+            else {
+                return;
+            };
+            view.update(|state| {
+                state.source_preferences.git_tracked = toggle.is_active();
+                state.source_preferences.selected = None;
+                state.source_preferences.dismissed = false;
+            });
+            view.source_browser.offset.set(0);
+            view.render_source_files(false, true);
+        });
         let weak = Rc::downgrade(view);
         self.filter.connect_changed(move |entry| {
             entry.set_icon_from_icon_name(
@@ -727,12 +758,14 @@ impl Pane {
                 && let Some(row) = row
             {
                 view.source_browser.gallery.select(row.index());
+                view.remember_source_row(row.index());
                 view.preview_source_row(row.index());
             }
         });
         let weak = Rc::downgrade(view);
         self.list.connect_row_activated(move |_, row| {
             if let Some(view) = weak.upgrade() {
+                view.remember_source_row(row.index());
                 if view
                     .source_browser
                     .file_at(row.index())
@@ -769,6 +802,7 @@ impl Pane {
             .set_active_id(Some(&settings.scope.age_days.to_string()));
         self.mark_filter.set_active_id(Some(&settings.mark_filter));
         self.layout.set_active_id(Some(&settings.layout));
+        self.tracked.toggle.set_active(settings.git_tracked);
         self.updating.set(false);
     }
 
@@ -817,12 +851,14 @@ impl Pane {
         self.filtered.borrow_mut().clear();
         self.navigation.take();
         self.truncated.set(false);
+        self.git_partial.set(false);
         self.rendered.set(false);
         self.offset.set(0);
         self.updating.set(true);
         clear_rows(&self.list);
         self.updating.set(false);
         self.pages.set_visible(false);
+        self.tracked.clear();
         self.set_summary("");
         self.show_reader();
     }
@@ -991,6 +1027,83 @@ impl View {
             file.identity = identity;
         }
         pane.batch.replace_identity(path, identity);
+        pane.tools.basket_update_identity(path, identity);
+    }
+
+    fn remember_source_row(self: &Rc<Self>, row: i32) {
+        let pane = &self.source_browser;
+        let Some(space) = self.current().and_then(|state| state.space) else {
+            return;
+        };
+        let Some(file) = pane.file_at(row) else {
+            return;
+        };
+        let root = pane.scope.borrow().as_ref().and_then(|scope| {
+            scope
+                .roots
+                .iter()
+                .find(|root| root.path == file.root)
+                .cloned()
+        });
+        if let Some(root) = root {
+            self.remember_recent_local(space, root, file.full, file.identity);
+        }
+    }
+
+    pub(super) fn reveal_source_path(
+        self: &Rc<Self>,
+        root: PathBuf,
+        target: PathBuf,
+        expected: jwm_file_core::FileIdentity,
+    ) {
+        let Some(space) = self.current().and_then(|state| state.space) else {
+            return;
+        };
+        let Some(grant) = self
+            .catalog
+            .borrow()
+            .roots
+            .iter()
+            .find(|entry| entry.path == root)
+            .cloned()
+        else {
+            return;
+        };
+        if !target.starts_with(&root) {
+            return;
+        }
+        let cached = self
+            .source_browser
+            .files
+            .borrow()
+            .iter()
+            .find(|file| file.full == target && file.identity == expected)
+            .cloned();
+        if let Some(file) = cached {
+            tools::preview_file(self, space, file);
+            return;
+        }
+        let Some(hold) = self.hold(&target) else {
+            return;
+        };
+        self.run(
+            Job::Read,
+            Some(hold),
+            move |store, cancel| {
+                if !store.roots(space).map_err(error_text)?.contains(&grant) {
+                    return Err("来源已从当前空间移除。".into());
+                }
+                let collected = store
+                    .documents(space, None)
+                    .map_err(error_text)?
+                    .into_iter()
+                    .find(|document| document.path == target)
+                    .map(|document| document.id);
+                catalog::observe_path(&grant, &target, expected, collected, &cancel)
+                    .ok_or_else(|| "最近打开的文件已被替换或移除。".to_owned())
+            },
+            move |view, file| tools::preview_file(view, space, file),
+        );
     }
 
     pub(super) fn step_source_preview(self: &Rc<Self>, forward: bool) {
@@ -1125,6 +1238,7 @@ impl View {
         let Some(state) = self.current().filter(|state| state.shows_source_files()) else {
             return;
         };
+        pane.tools.basket_set_space(state.space);
         let Some(space) = state.space else {
             pane.batch.set_scope(None);
             pane.clear();
@@ -1214,6 +1328,7 @@ impl View {
                     let first_render = !pane.rendered.replace(true);
                     pane.files.replace(outcome.files);
                     pane.truncated.set(outcome.truncated);
+                    pane.git_partial.set(outcome.git_partial);
                     view.render_source_files(first_render, false);
                 }
                 _ => pane.set_summary("无法读取来源目录。"),
@@ -1271,6 +1386,21 @@ impl View {
                     }
             })
             .map(|(index, _)| index)
+            .collect();
+        let tracked_matches = scoped
+            .iter()
+            .filter(|&&index| files[index].git_tracked)
+            .count();
+        let tracked_total = files.iter().filter(|file| file.git_tracked).count();
+        pane.tracked.render(
+            tracked_matches,
+            tracked_total,
+            pane.git_partial.get(),
+            settings.git_tracked,
+        );
+        let scoped: Vec<_> = scoped
+            .into_iter()
+            .filter(|&index| files[index].git_tracked == settings.git_tracked)
             .collect();
         let mut counts = BTreeMap::<&str, usize>::new();
         for &index in &scoped {
@@ -1595,6 +1725,11 @@ fn file_row(file: &SourceFile, rel_text: &str, details: bool) -> gtk::ListBoxRow
     let badge = gtk::Label::new(Some(file.category.label()));
     badge.add_css_class("jwm-knowledge-badge");
     top.append(&badge);
+    if file.git_tracked {
+        let label = gtk::Label::new(Some("Git 跟踪"));
+        label.add_css_class("jwm-knowledge-badge");
+        top.append(&label);
+    }
     if file.mark.starred {
         let star = gtk::Label::new(Some("★"));
         star.add_css_class("jwm-knowledge-badge");

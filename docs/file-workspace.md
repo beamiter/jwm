@@ -1224,6 +1224,12 @@ The source browser groups files by project and can narrow the list to a folder.
 layout control to switch between the list, compact rows, project groups, and
 the gallery. The gallery loads image thumbnails for the current page.
 
+The local source list separates files tracked by Git from other eligible
+assets, including generated files that Git ignores. Use **查看 Git 跟踪文件** to
+browse or filter the tracked files by filename or path. If Git metadata cannot
+be read, Files marks the classification as partial and keeps those files
+available.
+
 Use the star, follow-up status, and note controls on a file or project folder
 to track reviews. The source filters can show starred or marked files, and
 **资料智能视图…** saves the active source and filter settings for reuse. These
@@ -1234,6 +1240,10 @@ page and keep individual checks across pagination, layout changes and filtering.
 Apply stars or review statuses to the selection, open two selected files in
 comparison, or export just the selected review summary. Exiting batch management
 clears the checks.
+
+**最近打开…** lists up to eight files explicitly opened in the current space,
+including files from saved SFTP sources. Reopening an entry keeps the current
+list and filters. The dialog also lets you clear the list for that space.
 
 Markdown and HTML reports open in a native reading view with in-preview find
 and source copy. TSX and Canvas files initially open as source. **交互预览**
@@ -1260,10 +1270,16 @@ fullscreen reading, steps through the filtered list, and copies Markdown file
 links. **资料操作** exports the current file list and review notes as a Markdown
 summary.
 
+Use the preview toolbar's comparison basket control to pin two files while
+changing filters. **开始对比** opens the pinned pair. **编辑 Markdown** opens the
+source alongside the rendered text and uses the same verified save and revision
+checks as the HTML and TSX editor.
+
 For audio and video, select a file and use **播放** in the preview pane. The
-player provides pause, seeking and volume controls. Selecting a different file
-or leaving Knowledge stops the preview. On Debian and Ubuntu, inline playback
-uses `libgtk-4-media-gstreamer` and the installed GStreamer codecs.
+player provides pause, seeking, volume, and 0.5×, 1×, 1.5× and 2× playback.
+The comparison window can set the same speed on both streams. Selecting a
+different file or leaving Knowledge stops the preview. Inline playback uses
+the installed GStreamer codecs.
 
 **远程资料…** opens an SSH/SFTP source using the Files connection backend.
 Enter an `ssh://` or `sftp://` directory to browse its folders, filter the

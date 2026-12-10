@@ -1,6 +1,7 @@
 //! Bounded source discovery for the Knowledge landing page.
 
 use super::super::{code_workspace, image_workspace, media_workspace, pdf, text_workspace};
+use super::tracked::Classifier;
 use jwm_content_index::RESEARCH_WALK_OPTIONS;
 use jwm_file_core::{
     Cancellation, FileIdentity, FileKind, open_indexed_preview, visit_local_index,
@@ -175,6 +176,7 @@ pub(super) struct SourceFile {
     pub(super) identity: FileIdentity,
     pub(super) parent_identity: FileIdentity,
     pub(super) category: FileCategory,
+    pub(super) git_tracked: bool,
     pub(super) collected_id: Option<String>,
     /// Filesystem creation time, falling back to modification time when unavailable.
     pub(super) added: SystemTime,
@@ -189,6 +191,7 @@ pub(super) struct SourceFile {
 pub(super) struct ScanOutcome {
     pub(super) files: Vec<SourceFile>,
     pub(super) truncated: bool,
+    pub(super) git_partial: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -299,6 +302,7 @@ pub(super) fn scan_roots(
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     let mut truncated = false;
+    let mut git_partial = false;
     for root in roots {
         cancel.check().map_err(|_| ())?;
         let Ok(identity) = local_source::root_identity(&root.path) else {
@@ -313,15 +317,22 @@ pub(super) fn scan_roots(
             device: identity.device,
             inode: identity.inode,
         };
+        let mut git = Classifier::new(&root.path, cancel);
         let result = visit_local_index(
             &root.path,
             root_identity,
             RESEARCH_WALK_OPTIONS,
             cancel,
             |entry| {
+                if entry.kind == FileKind::Directory {
+                    git.inspect(&root.path.join(entry.relative), cancel);
+                    return;
+                }
                 if entry.kind != FileKind::Regular {
                     return;
                 }
+                let full = root.path.join(entry.relative);
+                let git_tracked = git.contains(&full);
                 if entry
                     .relative
                     .parent()
@@ -332,13 +343,15 @@ pub(super) fn scan_roots(
                             .iter()
                             .any(|directory| part.as_os_str() == *directory)
                     })
+                    && !git_tracked
                 {
                     return;
                 }
-                let Some(category) = FileCategory::of_path(entry.relative) else {
+                let Some(category) = FileCategory::of_path(entry.relative)
+                    .or(git_tracked.then_some(FileCategory::Code))
+                else {
                     return;
                 };
-                let full = root.path.join(entry.relative);
                 if files.len() >= MAX_FILES {
                     truncated = true;
                     return;
@@ -346,55 +359,89 @@ pub(super) fn scan_roots(
                 if !seen.insert(full.clone()) {
                     return;
                 }
-                let metadata = open_indexed_preview(
-                    &root.path,
+                match observe_file(
+                    root,
                     root_identity,
                     entry.relative,
                     entry.parent_identity,
                     entry.identity,
-                    cancel,
-                )
-                .and_then(|source| {
-                    source
-                        .clone_input()
-                        .and_then(|file| file.metadata())
-                        .map_err(jwm_file_core::PreviewError::Io)
-                });
-                let Ok(metadata) = metadata else {
-                    truncated = true;
-                    return;
-                };
-                let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
-                let added = metadata.created().unwrap_or(modified);
-                let relative = entry.relative.to_path_buf();
-                let collected_id = collected.get(&full).map(|id| (*id).clone());
-                files.push(SourceFile {
-                    root: root.path.clone(),
-                    root_identity,
-                    search_key: full.to_string_lossy().to_lowercase(),
-                    name_key: relative
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_lowercase(),
-                    relative,
-                    full,
-                    identity: entry.identity,
-                    parent_identity: entry.parent_identity,
                     category,
-                    collected_id,
-                    added,
-                    modified,
-                    bytes: metadata.len(),
-                    mark: SourceMark::default(),
-                    project_mark: SourceMark::default(),
-                });
+                    git_tracked,
+                    collected.get(&full).map(|id| (*id).clone()),
+                    cancel,
+                ) {
+                    Some(file) => files.push(file),
+                    None => truncated = true,
+                }
             },
         );
         cancel.check().map_err(|_| ())?;
+        git_partial |= git.incomplete;
         match result {
             Ok(summary) => truncated |= summary.incomplete,
             Err(_) => truncated = true,
+        }
+
+        // Git can name tracked files inside hidden/generated directories that the
+        // asset traversal intentionally omits. Observe those exact index paths
+        // through the same constrained root before exposing them to the reader.
+        for full in git.paths_within(&root.path) {
+            cancel.check().map_err(|_| ())?;
+            if seen.contains(&full) {
+                continue;
+            }
+            if files.len() >= MAX_FILES {
+                truncated = true;
+                break;
+            }
+            let Ok(relative) = full.strip_prefix(&root.path) else {
+                continue;
+            };
+            let Some(parent) = relative.parent() else {
+                continue;
+            };
+            let parent_path = if parent.as_os_str().is_empty() {
+                root.path.clone()
+            } else {
+                root.path.join(parent)
+            };
+            let Ok(directory) = local_source::root_identity(&parent_path) else {
+                continue;
+            };
+            let parent_identity = FileIdentity {
+                device: directory.device,
+                inode: directory.inode,
+            };
+            let Some(name) = relative.file_name() else {
+                continue;
+            };
+            let key = jwm_file_core::IndexChildKey {
+                directory: parent.into(),
+                directory_identity: parent_identity,
+                name: name.into(),
+            };
+            let Ok(jwm_file_core::IndexChildState::Present {
+                kind: FileKind::Regular,
+                identity: item,
+            }) = jwm_file_core::observe_index_child(&root.path, root_identity, &key, cancel)
+            else {
+                continue;
+            };
+            let category = FileCategory::of_path(relative).unwrap_or(FileCategory::Code);
+            if let Some(file) = observe_file(
+                root,
+                root_identity,
+                relative,
+                parent_identity,
+                item,
+                category,
+                true,
+                collected.get(&full).map(|id| (*id).clone()),
+                cancel,
+            ) {
+                seen.insert(full.clone());
+                files.push(file);
+            }
         }
         if local_source::root_identity(&root.path).ok() != Some(identity) {
             files.retain(|file| {
@@ -410,7 +457,103 @@ pub(super) fn scan_roots(
     }
     cancel.check().map_err(|_| ())?;
     sort_files(&mut files, SortOrder::RecentlyAdded);
-    Ok(ScanOutcome { files, truncated })
+    Ok(ScanOutcome {
+        files,
+        truncated,
+        git_partial,
+    })
+}
+
+pub(super) fn observe_path(
+    root: &Root,
+    path: &Path,
+    expected: FileIdentity,
+    collected_id: Option<String>,
+    cancel: &Cancellation,
+) -> Option<SourceFile> {
+    let root_id = local_source::root_identity(&root.path).ok()?;
+    if root_id.key_bytes().as_slice() != root.identity {
+        return None;
+    }
+    let relative = path.strip_prefix(&root.path).ok()?;
+    let parent = relative.parent()?;
+    let parent_path = if parent.as_os_str().is_empty() {
+        root.path.clone()
+    } else {
+        root.path.join(parent)
+    };
+    let parent_id = local_source::root_identity(&parent_path).ok()?;
+    let root_identity = FileIdentity {
+        device: root_id.device,
+        inode: root_id.inode,
+    };
+    let parent_identity = FileIdentity {
+        device: parent_id.device,
+        inode: parent_id.inode,
+    };
+    let source = observe_file(
+        root,
+        root_identity,
+        relative,
+        parent_identity,
+        expected,
+        FileCategory::of_path(relative).unwrap_or(FileCategory::Code),
+        false,
+        collected_id,
+        cancel,
+    )?;
+    if local_source::root_identity(&root.path).ok() != Some(root_id) {
+        return None;
+    }
+    Some(source)
+}
+
+fn observe_file(
+    root: &Root,
+    root_identity: FileIdentity,
+    relative: &Path,
+    parent_identity: FileIdentity,
+    identity: FileIdentity,
+    category: FileCategory,
+    git_tracked: bool,
+    collected_id: Option<String>,
+    cancel: &Cancellation,
+) -> Option<SourceFile> {
+    let source = open_indexed_preview(
+        &root.path,
+        root_identity,
+        relative,
+        parent_identity,
+        identity,
+        cancel,
+    )
+    .ok()?;
+    let metadata = source.clone_input().ok()?.metadata().ok()?;
+    let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+    let added = metadata.created().unwrap_or(modified);
+    let full = root.path.join(relative);
+    Some(SourceFile {
+        root: root.path.clone(),
+        root_identity,
+        search_key: full.to_string_lossy().to_lowercase(),
+        name_key: relative
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase(),
+        relative: relative.into(),
+        full,
+        identity,
+        parent_identity,
+        category,
+        git_tracked,
+        collected_id,
+        added,
+        modified,
+        bytes: metadata.len(),
+        mark: SourceMark::default(),
+        project_mark: SourceMark::default(),
+    })
 }
 
 #[cfg(test)]

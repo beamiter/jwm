@@ -36,6 +36,7 @@ pub(super) struct Controls {
     scale: gtk::Scale,
     capture: gtk::Button,
     status: gtk::Label,
+    rate: gtk::ComboBoxText,
     open: Cell<bool>,
     visible: Cell<bool>,
     updating: Cell<bool>,
@@ -64,6 +65,8 @@ impl Controls {
             actions.append(control);
         }
         actions.append(&lock);
+        let rate = crate::knowledge_ui::media_stream::rate_selector("jwm-knowledge-compare-rate");
+        actions.append(&rate);
         row.append(&actions);
         let timeline = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.05);
@@ -88,6 +91,7 @@ impl Controls {
             scale,
             capture,
             status,
+            rate,
             open: Cell::new(true),
             visible: Cell::new(true),
             updating: Cell::default(),
@@ -157,6 +161,11 @@ impl Controls {
             self.mirrored[side].set(None);
             self.seeking_from[side].set(None);
             if let Some(stream) = next {
+                if let Some(rate) = self.rate.active_id().and_then(|rate| rate.parse().ok())
+                    && let Err(error) = crate::knowledge_ui::media_stream::set_rate(&stream, rate)
+                {
+                    self.status.set_text(&error);
+                }
                 self.last_position[side].set(stream.timestamp());
                 let weak = Rc::downgrade(self);
                 let handler = stream.connect_notify_local(None, move |stream, property| {
@@ -227,6 +236,22 @@ impl Controls {
     }
 
     fn bind(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.rate.connect_changed(move |choice| {
+            let Some(controls) = weak.upgrade() else {
+                return;
+            };
+            let Some(pair) = controls.pair() else { return };
+            let Some(rate) = choice.active_id().and_then(|rate| rate.parse().ok()) else {
+                return;
+            };
+            for stream in pair {
+                if let Err(error) = crate::knowledge_ui::media_stream::set_rate(&stream, rate) {
+                    controls.status.set_text(&error);
+                    break;
+                }
+            }
+        });
         let weak = Rc::downgrade(self);
         self.play.connect_clicked(move |_| {
             let Some(controls) = weak.upgrade() else {

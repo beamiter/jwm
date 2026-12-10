@@ -1,10 +1,11 @@
 //! Inline playback of a verified, pinned local media descriptor.
 
+use crate::knowledge_ui::media_stream::Stream;
 use gtk4::{self as gtk, gio, prelude::*};
 use std::{cell::RefCell, fs::File, os::fd::AsRawFd, rc::Rc};
 
 struct Active {
-    stream: gtk::MediaFile,
+    stream: Stream,
     // Keep the descriptor named by the /proc URI open until the decoder closes.
     _input: File,
 }
@@ -16,6 +17,7 @@ pub(super) struct Pane {
     controls: gtk::MediaControls,
     play: gtk::Button,
     status: gtk::Label,
+    rate: gtk::ComboBoxText,
     active: Rc<RefCell<Option<Active>>>,
 }
 
@@ -55,7 +57,9 @@ impl Pane {
         status.set_widget_name("jwm-knowledge-source-preview-media-status");
         status.add_css_class("dim-label");
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let rate = crate::knowledge_ui::media_stream::rate_selector("jwm-knowledge-media-rate");
         actions.append(&play);
+        actions.append(&rate);
         actions.append(&status);
         page.append(&actions);
         page.append(&video);
@@ -75,6 +79,19 @@ impl Pane {
             }
         });
         let weak = Rc::downgrade(&active);
+        let weak_status = status.downgrade();
+        rate.connect_changed(move |choice| {
+            if let Some(active) = weak.upgrade()
+                && let Some(active) = active.borrow().as_ref()
+                && let Some(rate) = choice.active_id().and_then(|rate| rate.parse().ok())
+                && let Err(error) = active.stream.set_rate(rate)
+                && let Some(status) = weak_status.upgrade()
+            {
+                choice.set_active_id(Some(&active.stream.rate().to_string()));
+                status.set_text(&error);
+            }
+        });
+        let weak = Rc::downgrade(&active);
         page.connect_unmap(move |_| {
             if let Some(active) = weak.upgrade()
                 && let Some(active) = active.borrow().as_ref()
@@ -89,6 +106,7 @@ impl Pane {
             controls,
             play,
             status,
+            rate,
             active,
         }
     }
@@ -103,14 +121,27 @@ impl Pane {
         self.video.set_visible(video_hint);
         self.audio.set_visible(!video_hint);
         let file = gio::File::for_path(format!("/proc/self/fd/{}", input.as_raw_fd()));
-        let stream = gtk::MediaFile::new();
+        let stream = match Stream::for_uri(file.uri().as_str()) {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.status.set_text(&error);
+                return;
+            }
+        };
         stream.set_loop(false);
         let weak_status = self.status.downgrade();
         let weak_video = self.video.downgrade();
         let weak_audio = self.audio.downgrade();
         let weak_controls = self.controls.downgrade();
         let weak_play = self.play.downgrade();
+        let weak_rate = self.rate.downgrade();
         stream.connect_notify_local(None, move |stream, property| {
+            if property.name() == "playback-rate" {
+                if let Some(rate) = weak_rate.upgrade() {
+                    rate.set_active_id(Some(&stream.rate().to_string()));
+                }
+                return;
+            }
             if !matches!(
                 property.name(),
                 "prepared" | "error" | "duration" | "playing" | "ended" | "has-video"
@@ -131,13 +162,18 @@ impl Pane {
             }
             update_status(stream, &status, &video, &audio, &controls, &play);
         });
+        let _ = stream.set_rate(
+            self.rate
+                .active_id()
+                .and_then(|rate| rate.parse().ok())
+                .unwrap_or(1.0),
+        );
         self.active.replace(Some(Active {
             stream: stream.clone(),
             _input: input,
         }));
         self.video.set_media_stream(Some(&stream));
         self.controls.set_media_stream(Some(&stream));
-        stream.set_file(Some(&file));
         update_status(
             &stream,
             &self.status,
@@ -181,7 +217,7 @@ impl Drop for Pane {
 }
 
 fn update_status(
-    stream: &gtk::MediaFile,
+    stream: &Stream,
     status: &gtk::Label,
     video: &gtk::Video,
     audio: &gtk::Image,
@@ -197,7 +233,7 @@ fn update_status(
     let ready = stream.is_prepared();
     controls.set_sensitive(ready);
     // GTK's GStreamer backend can defer preparation until the first play call.
-    play.set_sensitive(stream.file().is_some());
+    play.set_sensitive(stream.error().is_none());
     play.set_label(if stream.is_playing() {
         "暂停"
     } else {

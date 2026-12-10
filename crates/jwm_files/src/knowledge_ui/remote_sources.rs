@@ -35,7 +35,7 @@ pub(super) fn connect(view: &Rc<View>, button: &gtk::Button) {
     let view = Rc::downgrade(view);
     button.connect_clicked(move |_| {
         if let Some(view) = view.upgrade() {
-            present(&view);
+            let _ = present(&view);
         }
     });
 }
@@ -80,13 +80,21 @@ struct Session {
     pending: RefCell<Option<gio::Cancellable>>,
 }
 
-fn present(view: &Rc<View>) {
+pub(super) fn reveal_recent(view: &Rc<View>, root: RemoteLocation, target: RemoteLocation) {
+    if within(&root, &target)
+        && let Some(session) = present(view)
+    {
+        session.reveal_search_hit(root, target);
+    }
+}
+
+fn present(view: &Rc<View>) -> Option<Rc<Session>> {
     let Some(space) = view.current().and_then(|state| state.space) else {
         view.status.set_text("请先创建并选择一个知识空间。");
-        return;
+        return None;
     };
     let Some(parent) = view.reader.root().and_downcast::<gtk::ApplicationWindow>() else {
-        return;
+        return None;
     };
     let window = gtk::Window::builder()
         .title("JWM Files · 远程知识资料")
@@ -278,8 +286,10 @@ fn present(view: &Rc<View>) {
     });
     session.bind();
     session.load_saved(None);
-    window.connect_destroy(move |_| session.stop());
+    let shutdown = session.clone();
+    window.connect_destroy(move |_| shutdown.stop());
     window.present();
+    Some(session)
 }
 
 impl Session {
@@ -380,6 +390,7 @@ impl Session {
                 && let Some(row) = row
             {
                 session.select(row.index());
+                session.remember_recent(row.index());
             }
         });
         let weak = Rc::downgrade(self);
@@ -724,7 +735,13 @@ impl Session {
             .list
             .row_at_index(target.map_or(0, |target| (target - offset) as i32))
         {
+            self.rendering.set(true);
             self.list.select_row(Some(&row));
+            self.rendering.set(false);
+            self.select(row.index());
+            if target.is_some() {
+                self.remember_recent(row.index());
+            }
         } else {
             self.stop();
             self.title.set_text("");
@@ -741,6 +758,30 @@ impl Session {
     fn entry(&self, row: i32) -> Option<RemoteEntry> {
         let index = *self.visible.borrow().get(usize::try_from(row).ok()?)?;
         self.entries.borrow().get(index).cloned()
+    }
+
+    fn remember_recent(&self, row: i32) {
+        let (Some(view), Some(root), Some(entry)) = (
+            self.view.upgrade(),
+            self.root.borrow().clone(),
+            self.entry(row),
+        ) else {
+            return;
+        };
+        if entry.kind != RemoteEntryKind::File {
+            return;
+        }
+        let Some(target) = self
+            .current
+            .borrow()
+            .as_ref()
+            .and_then(|current| current.child(&entry.name))
+        else {
+            return;
+        };
+        if within(&root, &target) {
+            view.remember_recent_remote(self.space, root.uri(), target.uri());
+        }
     }
 
     fn select(self: &Rc<Self>, row: i32) {
