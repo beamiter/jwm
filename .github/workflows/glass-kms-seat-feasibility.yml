@@ -34,9 +34,21 @@ jobs:
             echo 'VKMS already in use; leaving existing virtual outputs untouched.'
             exit 2
           fi
-          sudo -n modprobe vkms
+          opts=()
+          if modinfo -p vkms | grep -q '^create_default_dev:'; then
+            opts+=(create_default_dev=1)
+          fi
+          printf 'vkms module options: %s\n' "${opts[*]}"
+          sudo -n modprobe vkms "${opts[@]}"
           trap 'sudo -n modprobe -r vkms' EXIT
           udevadm settle --timeout=10
+          ls -l /sys/class/drm >"$work/drm-sysfs.txt"
+          if [[ -d /dev/dri ]]; then
+            ls -l /dev/dri >"$work/drm-device-nodes.txt"
+          fi
+          if [[ -r /sys/module/vkms/parameters/create_default_dev ]]; then
+            cat /sys/module/vkms/parameters/create_default_dev >"$work/vkms-default-instance.txt"
+          fi
           shopt -s nullglob
           count=0
           for connector in /sys/class/drm/card*-*/status; do
@@ -44,8 +56,9 @@ jobs:
             name="${parent##*/}"
             card="${name%%-*}"
             driver=$(readlink -f "/sys/class/drm/$card/device/driver" || true)
-            if [[ ${driver##*/} == vkms && -c /dev/dri/$card ]]; then
-              printf 'vkms card=%s connector=%s state=%s\n' "$card" "$name" "$(cat "$connector")"
+            state=$(cat "$connector")
+            printf 'card=%s driver=%s connector=%s state=%s\n' "$card" "$driver" "$name" "$state"
+            if [[ ${driver##*/} == vkms && -c /dev/dri/$card && $state == connected ]]; then
               count=$((count + 1))
             fi
           done
