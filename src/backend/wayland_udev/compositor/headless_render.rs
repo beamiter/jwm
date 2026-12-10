@@ -8351,8 +8351,14 @@ fn wayland_control_lens_shifts_the_backdrop_in_opposite_directions_at_its_edges(
     let bent = draw(lens.refraction);
     let pixel = |frame: &[u8], x| frame_pixel(frame, W as usize, H as usize, x, 22);
     let delta = |x| i32::from(pixel(&bent, x)[0]) - i32::from(pixel(&flat, x)[0]);
-    assert!(delta(9) <= -4, "left bevel must move toward the darker ramp");
-    assert!(delta(54) >= 4, "right bevel must move toward the brighter ramp");
+    assert!(
+        delta(9) <= -4,
+        "left bevel must move toward the darker ramp"
+    );
+    assert!(
+        delta(54) >= 4,
+        "right bevel must move toward the brighter ramp"
+    );
     assert_eq!(pixel(&flat, 6), pixel(&bent, 6));
     assert_eq!(pixel(&flat, 57), pixel(&bent, 57));
     unsafe { gl.delete_program(program) };
