@@ -313,11 +313,21 @@ impl PanelContents {
     /// The raster band's actual row stride excludes the extra selection
     /// padding. Never redact a clipped guard row or neighboring text.
     pub(crate) fn volume_ink_cutout(&self, row: usize, span: [f32; 2]) -> Option<Rect> {
+        self.slider_ink_cutout(row, span, 0.0)
+    }
+
+    pub(crate) fn brightness_ink_cutout(&self, row: usize, span: [f32; 2]) -> Option<Rect> {
+        // The legacy brightness glyph's antialias can reach one pixel
+        // above its nominal raster row on the native Glass panel.
+        self.slider_ink_cutout(row, span, 1.0)
+    }
+
+    fn slider_ink_cutout(&self, row: usize, span: [f32; 2], top_outset: f32) -> Option<Rect> {
         let (origin, clip) = self.row_origin(row)?;
         let [start, width] = span;
         let left = (origin[0] + start - 1.0).floor();
         let right = (origin[0] + start + width + 1.0).ceil();
-        let top = (origin[1] + TEXT_PAD + row as f32 * self.row_height).round();
+        let top = (origin[1] + TEXT_PAD + row as f32 * self.row_height).round() - top_outset;
         let bottom = (origin[1] + TEXT_PAD + (row + 1) as f32 * self.row_height).round();
         let hole = [left, top, right - left, bottom - top];
         if !hole.into_iter().all(f32::is_finite) || hole[2] <= 0.0 || hole[3] <= 0.0 {
@@ -674,6 +684,46 @@ pub(crate) fn exclude_ink_rect(outer: Rect, mask: Rect) -> [Option<Rect>; 4] {
         [x + w, y, ox + ow - x - w, h],
     ]
     .map(|rect| (rect[2] > 0.0 && rect[3] > 0.0).then_some(rect))
+}
+
+/// Up to two independent visible slider rows share the existing text texture.
+/// Partition its scissor without allocating a texture or redacting other rows.
+pub(crate) fn exclude_slider_ink(
+    outer: Rect,
+    masks: [Option<Rect>; 2],
+) -> impl Iterator<Item = Rect> {
+    let keep = |rect, mask| match mask {
+        Some(mask) => exclude_ink_rect(rect, mask),
+        None => [Some(rect), None, None, None],
+    };
+    keep(outer, masks[0])
+        .into_iter()
+        .flatten()
+        .flat_map(move |rect| keep(rect, masks[1]).into_iter().flatten())
+}
+
+#[test]
+fn dual_slider_ink_cutouts_preserve_every_pixel_outside_two_bands() {
+    let outer = [0.0, 0.0, 40.0, 20.0];
+    let masks = [Some([8.0, 2.0, 17.0, 4.0]), Some([12.0, 9.0, 17.0, 4.0])];
+    let parts: Vec<_> = exclude_slider_ink(outer, masks).collect();
+    let contains = |rect: Rect, x: f32, y: f32| {
+        x >= rect[0] && x < rect[0] + rect[2] && y >= rect[1] && y < rect[1] + rect[3]
+    };
+    for y in 0..20 {
+        for x in 0..40 {
+            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+            let hidden = masks.into_iter().flatten().any(|rect| contains(rect, x, y));
+            assert_eq!(
+                parts.iter().filter(|&&rect| contains(rect, x, y)).count(),
+                usize::from(!hidden),
+            );
+        }
+    }
+    assert_eq!(
+        exclude_slider_ink(outer, [None, None]).collect::<Vec<_>>(),
+        vec![outer]
+    );
 }
 
 #[test]

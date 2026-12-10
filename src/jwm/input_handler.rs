@@ -285,6 +285,59 @@ fn choose_system_ui_viewport(
         .unwrap_or(fullscreen)
 }
 
+fn use_control_center_title_fallback(title: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    const DECORATION: char = '\u{f1de}';
+    if matches!(
+        title.as_str(),
+        "\u{f1de}  JWM SHELL" | "\u{f1de}  CONTROL CENTER"
+    ) && !has_glyph(DECORATION)
+    {
+        title.replace_range(..DECORATION.len_utf8(), "=");
+    }
+}
+
+fn use_quick_setting_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    let (decoration, fallback) = if row.starts_with("\u{f186}  Night Light") {
+        ('\u{f186}', "*")
+    } else if row.starts_with("\u{f1f6}  Do Not Disturb") {
+        ('\u{f1f6}', "-")
+    } else if row.starts_with("\u{f0f4}  Caffeine") {
+        ('\u{f0f4}', "+")
+    } else {
+        return;
+    };
+    if !has_glyph(decoration) {
+        row.replace_range(..decoration.len_utf8(), fallback);
+    }
+}
+
+#[test]
+fn quick_setting_icon_fallback_preserves_the_state_and_unrelated_rows() {
+    let mut dnd = "\u{f1f6}  Do Not Disturb  [ off ]".to_owned();
+    use_quick_setting_icon_fallback(&mut dnd, |ch| ch == '\u{f1f6}');
+    assert_eq!(dnd, "\u{f1f6}  Do Not Disturb  [ off ]");
+    use_quick_setting_icon_fallback(&mut dnd, |_| false);
+    assert_eq!(dnd, "-  Do Not Disturb  [ off ]");
+    let mut user = "\u{f1f6}  脚本 ?".to_owned();
+    use_quick_setting_icon_fallback(&mut user, |_| panic!("unexpected lookup"));
+    assert_eq!(user, "\u{f1f6}  脚本 ?");
+}
+
+#[test]
+fn control_center_title_fallback_preserves_supported_and_user_text() {
+    let mut shell = "\u{f1de}  JWM SHELL".to_owned();
+    use_control_center_title_fallback(&mut shell, |_| true);
+    assert_eq!(shell, "\u{f1de}  JWM SHELL");
+    use_control_center_title_fallback(&mut shell, |_| false);
+    assert_eq!(shell, "=  JWM SHELL");
+    let mut center = "\u{f1de}  CONTROL CENTER".to_owned();
+    use_control_center_title_fallback(&mut center, |_| false);
+    assert_eq!(center, "=  CONTROL CENTER");
+    let mut unrelated = "\u{f1de}  项目?".to_owned();
+    use_control_center_title_fallback(&mut unrelated, |_| panic!("unexpected lookup"));
+    assert_eq!(unrelated, "\u{f1de}  项目?");
+}
+
 fn eva_action_binding(action: EvaLocalAction) -> (Mods, u32) {
     (
         Mods::ALT | Mods::CONTROL,
@@ -542,6 +595,19 @@ impl Jwm {
         }
         backend.compositor_set_system_ui(active.then(|| {
             let mut parts = self.features.system_ui.overlay_parts();
+            // This title prefix is ours. Preserve the icon when supported;
+            // otherwise use an ASCII mark rather than displaying a missing
+            // glyph as a question mark. Only built-in chrome is rewritten;
+            // dynamic names and all unrelated rows are untouched.
+            if self.features.system_ui.is_control_center() {
+                let config = CONFIG.load();
+                let mut has_glyph =
+                    crate::backend::compositor_font::ui_glyph_coverage(config.system_ui_font());
+                use_control_center_title_fallback(&mut parts.title, &mut has_glyph);
+                for item in &mut parts.items {
+                    use_quick_setting_icon_fallback(item, &mut has_glyph);
+                }
+            }
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
             }
@@ -583,10 +649,13 @@ impl Jwm {
             } else {
                 None
             };
-            let volume_slider = if crate::backend::compositor_common::ui_theme::palette()
-                .glass
-                .is_some()
-            {
+            let slider = |kind| {
+                if crate::backend::compositor_common::ui_theme::palette()
+                    .glass
+                    .is_none()
+                {
+                    return None;
+                }
                 let config = CONFIG.load();
                 let font = config.system_ui_font();
                 let size = crate::backend::compositor_font::ui_font_pixel_size(font);
@@ -594,19 +663,19 @@ impl Jwm {
                     let (span, level) = self
                         .features
                         .system_ui
-                        .volume_track_at_visible_row(row, font, size)?;
+                        .control_track_at_visible_row(row, kind, font, size)?;
                     Some(crate::backend::api::SystemUiVolumeSlider {
                         row,
                         span,
                         level,
-                        pressed: self.control_slider_drag.is_some_and(|drag| {
-                            drag.kind == crate::jwm::features::ControlKind::Volume
-                        }),
+                        pressed: self
+                            .control_slider_drag
+                            .is_some_and(|drag| drag.kind == kind),
                     })
                 })
-            } else {
-                None
             };
+            let volume_slider = slider(crate::jwm::features::ControlKind::Volume);
+            let brightness_slider = slider(crate::jwm::features::ControlKind::Brightness);
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,
@@ -664,6 +733,7 @@ impl Jwm {
                 scroll_drag_t: self.system_ui_scroll_drag_t,
                 dnd_switch,
                 volume_slider,
+                brightness_slider,
                 list_viewport: parts
                     .scroll
                     .and_then(|_| self.features.system_ui.list_viewport()),
@@ -1466,12 +1536,6 @@ impl Jwm {
                         // a bar subscribed to it would otherwise keep drawing
                         // the state this row just left.
                         let _ = self.toggle_dnd(backend, &WMArgEnum::Int(0));
-                        let enabled = self.do_not_disturb;
-                        self.features.system_ui.update_control(
-                            ControlKind::DoNotDisturb,
-                            0,
-                            enabled,
-                        );
                     }
                 }
                 ControlKind::Caffeine => {

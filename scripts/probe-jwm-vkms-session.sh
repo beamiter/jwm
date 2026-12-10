@@ -62,11 +62,20 @@ SEATD_VTBOUND=0 seatd -g "$group" >"$proof/seatd.log" 2>&1 &
 seat_pid=$!
 for i in {1..100}; do [[ -S /run/seatd.sock ]] && break; kill -0 "$seat_pid"; sleep .05; done
 [[ -S /run/seatd.sock ]]
-context=(env -i "PATH=/usr/bin:/bin" "HOME=$home" "XDG_RUNTIME_DIR=$runtime"
+# The private, class-pinned fixture shadows brightnessctl before boot;
+# only its local state file is writable and this pixel probe never sets it.
+mock=$home/jwm-appearance-vkms/brightness-fixture
+install -d -o "$runner" -g "$group" -m 0700 "$home/jwm-appearance-vkms" "$mock"
+install -o "$runner" -g "$group" -m 0700 scripts/fixtures/private-brightnessctl.py "$mock/brightnessctl"
+printf '{"raw":12,"writes":[]}\n' >"$mock/state.json"
+chmod 0600 "$mock/state.json"
+chown "$runner:$group" "$mock/state.json"
+context=(env -i "PATH=$mock:/usr/bin:/bin" "JWM_BRIGHTNESS_FIXTURE_ROOT=$mock"
+         "HOME=$home" "XDG_RUNTIME_DIR=$runtime"
          "XDG_CONFIG_HOME=$home/config" "XDG_CACHE_HOME=$home/cache"
          "XDG_DATA_HOME=$home/data" "XDG_STATE_HOME=$home/state"
          "JWM_DRM_DEVICE=$card" "LIBSEAT_BACKEND=seatd" "SEATD_SOCK=/run/seatd.sock"
-         "LIBGL_ALWAYS_SOFTWARE=1" "XDG_SESSION_TYPE=wayland" "RUST_LOG=info")
+         "LIBGL_ALWAYS_SOFTWARE=1" "XDG_SESSION_TYPE=wayland" "RUST_LOG=info,ui_frame_trace=debug")
 runuser -u "$runner" -- "${context[@]}" "$binary" --backend wayland-udev --gen-config >"$proof/generate-config.log" 2>&1
 runuser -u "$runner" -- "${context[@]}" "$binary" --backend wayland-udev >"$proof/jwm.log" 2>&1 &
 jwm_pid=$!
@@ -86,4 +95,21 @@ done
 test "$(grep -c "interface: 'wl_output'" "$proof/wayland-info.txt")" -eq 1
 grep -Eq 'Virtual-[0-9]+' "$proof/wayland-info.txt"
 kill -0 "$jwm_pid"
+# Geometry regression specifically exercises seat-authorized KMS without
+# granting the compositor any direct access to the DRM node.
+if runuser -u "$runner" -- test -w "$card"; then
+    echo 'Expected a broker-only DRM device for this test' >&2
+    exit 1
+fi
+read -r width height < <(sed -nE 's/.*logical_width: ([0-9]+), logical_height: ([0-9]+).*/\1 \2/p' "$proof/wayland-info.txt")
+grep -F "Screen info - resolution: ${width}x${height}, " "$proof/jwm.log" | tee "$proof/initial-screen.txt"
 printf 'NATIVE_UDEV_VIRTUAL_OUTPUT: one protocol output on exact private VKMS; no input or Glass pixel proof yet.\n' | tee "$proof/result.txt"
+# This stage opens the existing system UI through IPC (not keyboard
+# impersonation). Capture through the compositor's real Wayland output.
+out=$home/glass-proof
+install -d -o "$runner" -g "$group" -m 0700 "$out"
+trap 'cp -a "$out/." "$proof/glass/"; cleanup' EXIT
+mkdir -p "$proof/glass"
+runuser -u "$runner" -- "${context[@]}" WAYLAND_DISPLAY="$display" /usr/bin/python3 \
+  "$PWD/scripts/probe-native-vkms-glass-pixels.py" "$runtime/jwm-ipc.sock" "$out" "$proof/wayland-info.txt"
+

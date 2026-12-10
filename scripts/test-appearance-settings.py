@@ -46,6 +46,7 @@ def main():
     parser.add_argument("--probe-scroll-press",action="store_true",help="Verify real scrollbar hold and release")
     parser.add_argument("--probe-toolbar-glass",action="store_true",help="Verify screenshot editor toolbar active and hover optics")
     parser.add_argument("--probe-dnd-switch",action="store_true",help="Verify real DND state and glass thumb travel")
+    parser.add_argument("--probe-brightness",action="store_true",help="Exercise the real brightness slider without hardware")
     parser.add_argument("--probe-volume-grip",action="store_true",help="Verify Glass volume gestures with a private audio tool")
     parser.add_argument("--require-volume-rail-pixels", action="store_true",
                         help="Require visible filled and empty rounded rail segments")
@@ -65,17 +66,26 @@ def main():
     for key,leaf in (("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_STATE_HOME","state"),("XDG_DATA_HOME","data"),("XDG_CACHE_HOME","cache"),("XDG_RUNTIME_DIR","runtime")):
         path=private/leaf;path.mkdir(mode=0o700);env[key]=str(path)
     env.update(LIBGL_ALWAYS_SOFTWARE="1",WINIT_UNIX_BACKEND="x11",JWM_COMPOSITOR_API="glx",RUST_LOG="warn",GTK_A11Y="none",GTK_USE_PORTAL="0")
-    if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass or args.probe_dnd_switch or args.probe_volume_grip:env["RUST_LOG"]="warn,ui_frame_trace=debug"
-    if args.probe_volume_grip:
+    if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass or args.probe_dnd_switch or args.probe_volume_grip or args.probe_brightness:env["RUST_LOG"]="warn,ui_frame_trace=debug"
+    if args.probe_volume_grip or args.probe_brightness:
         audio = private / "volume-fixture"
         audio.mkdir(mode=0o700)
-        (audio / "state.json").write_text(json.dumps({"level": 35, "muted": True, "writes": []}))
+        (audio / "state.json").write_text(json.dumps({"level": 35, "muted": not args.probe_brightness, "writes": []}))
         for executable in ("wpctl", "pactl", "amixer"):
             target = audio / executable
             shutil.copyfile(ROOT / "scripts/fixtures/private-wpctl-volume.py", target)
             target.chmod(0o700)
         env["JWM_VOLUME_FIXTURE_ROOT"] = str(audio)
         env["PATH"] = str(audio) + os.pathsep + os.defpath
+    if args.probe_brightness:
+        brightness = private / "brightness-fixture"
+        brightness.mkdir(mode=0o700)
+        (brightness / "state.json").write_text(json.dumps({"raw": 3, "writes": []}))
+        target = brightness / "brightnessctl"
+        shutil.copyfile(ROOT / "scripts/fixtures/private-brightnessctl.py", target)
+        target.chmod(0o700)
+        env["JWM_BRIGHTNESS_FIXTURE_ROOT"] = str(brightness)
+        env["PATH"] = str(brightness) + os.pathsep + env["PATH"]
     if args.font_dir:
         from xml.sax.saxutils import escape
         fontconfig=private/"fontconfig.xml"
@@ -176,6 +186,139 @@ def main():
                 if hits:
                     return hits[0]
             return None
+        if args.probe_brightness:
+            trace = wait(owned_trace, "owned renderer log for brightness")
+            pattern = re.compile(r"brightness_track x=([0-9.]+) w=([0-9.]+) y=([0-9.]+) h=([0-9.]+) level=(\d+) pressed=(true|false)")
+            def bounds(level, pressed):
+                candidates = [p for p in pattern.findall(trace.read_text())
+                              if int(p[4]) == level and (p[5] == "true") == pressed]
+                return tuple(map(float, candidates[-1][:4])) if candidates else None
+            volume_pattern = re.compile(
+                r"volume_grip .*?track_x=([0-9.]+) track_w=([0-9.]+) row_y=([0-9.]+) row_h=([0-9.]+) level=35 pressed=false")
+            def volume_bounds(offset):
+                with trace.open() as log:
+                    log.seek(offset)
+                    matches = volume_pattern.findall(log.read())
+                return tuple(map(float, matches[-1])) if matches else None
+            def brightness_state():
+                return json.loads((brightness / "state.json").read_text())
+            def audio_state():
+                return json.loads((audio / "state.json").read_text())
+            def pointer_track(rect, fraction, *args):
+                x, w, y, h = rect
+                subprocess.run(["xdotool", "mousemove", str(round(x + w * fraction)),
+                                str(round(y + h * .5)), *args], env=env, check=True, timeout=5)
+            fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "glass"})
+            wait(lambda: query("get_ui_theme")["theme"] == "glass", "glass theme")
+            key("alt+F10")
+            wait(lambda: query("get_system_ui")["kind"] == "control_center", "control center")
+            for _ in range(15):
+                if bounds(20, False):
+                    break
+                key("Down")
+            wait(lambda: bounds(20, False), "painted native brightness row")
+            time.sleep(.6)
+            untouched = brightness_state()
+            initial_audio = audio_state()
+            assert untouched == {"raw": 3, "writes": []}, untouched
+            assert initial_audio == {"level": 35, "muted": False, "writes": []}, initial_audio
+            pointer_track(bounds(20, False), .54, "mousedown", "1")
+            wait(lambda: brightness_state()["raw"] == 8, "brightness press wrote raw 8/15")
+            held = wait(lambda: bounds(53, True), "53 percent receipt after quantized press")
+            pointer_track(held, .79)
+            wait(lambda: brightness_state()["raw"] == 12, "brightness drag wrote raw 12/15")
+            wait(lambda: bounds(80, True), "80 percent receipt after quantized drag")
+            before_release = brightness_state()
+            release_offset = trace.stat().st_size
+            subprocess.run(["xdotool", "mouseup", "1"], env=env, check=True, timeout=5)
+            wait(lambda: bounds(80, False), "brightness pointer released")
+            assert brightness_state() == before_release
+            assert audio_state() == initial_audio, audio_state()
+            volume_rect = wait(lambda: volume_bounds(release_offset), "volume visible during brightness release")
+            capture("brightness-x11-released")
+            painted = out / "brightness-x11-released.png"
+            brightness_rect = bounds(80, False)
+            assert volume_rect[2] + volume_rect[3] * .5 < brightness_rect[2] + brightness_rect[3] * .5
+            def sample(rect, fraction):
+                tx, tw, ry, rh = rect
+                center_y = round(ry + rh * .5)
+                left = round(tx + tw * fraction)
+                raw = subprocess.check_output(
+                    ["convert", str(painted), "-crop", f"16x1+{left}+{center_y}",
+                     "+repage", "-depth", "8", "rgb:-"], env=env, timeout=5)
+                assert len(raw) == 48, len(raw)
+                return [list(raw[i::3]) for i in range(3)]
+            def validated_rail(rect, fractions):
+                fill, empty = (sample(rect, part) for part in fractions)
+                assert all(max(channel) - min(channel) <= 5 for channel in fill), fill
+                assert all(max(channel) - min(channel) <= 5 for channel in empty), empty
+                assert sum(abs(a[0] - b[0]) for a, b in zip(fill, empty, strict=True)) >= 25
+                return {"filled": [c[0] for c in fill], "empty": [c[0] for c in empty]}
+            report.update(status="native_dual_glass_sliders_verified", backlight=before_release,
+                          audio=audio_state(), brightness_rail=validated_rail(brightness_rect, (.35, .87)),
+                          volume_rail=validated_rail(volume_rect, (.13, .65)),
+                          physical_backlight=False)
+            # With motion off, keep direct geometry and release semantics.
+            # Fresh trace offsets cannot match an earlier pressed frame.
+            fixture.command(path, "set_config", {"key": "animation.enabled", "value": False})
+            grip_pattern = re.compile(
+                r"brightness_grip x=-?[\d.]+ y=-?[\d.]+ w=([\d.]+) h=([\d.]+) "
+                r"track_x=-?[\d.]+ track_w=[\d.]+ row_y=-?[\d.]+ row_h=[\d.]+ "
+                r"level=(\d+) pressed=(true|false)")
+            def grip_size(offset, level, held):
+                with trace.open() as log:
+                    log.seek(offset)
+                    matches = grip_pattern.findall(log.read())
+                return next(((float(w), float(h)) for w, h, value, pressed in reversed(matches)
+                             if int(value) == level and (pressed == "true") == held), None)
+            reduced_offset = trace.stat().st_size
+            pointer_track(brightness_rect, .54, "mousedown", "1")
+            try:
+                reduced_held = wait(lambda: grip_size(reduced_offset, 53, True),
+                                    "reduced-motion brightness grip pressed")
+                assert reduced_held == (10.0, 10.0), reduced_held
+                target = wait(lambda: bounds(53, True), "reduced-motion brightness track")
+                pointer_track(target, .79)
+                wait(lambda: brightness_state()["raw"] == 12, "reduced-motion brightness reads 12/15")
+                wait(lambda: grip_size(reduced_offset, 80, True), "reduced-motion brightness at 80")
+                reduced_device = brightness_state()
+                assert reduced_device["writes"][len(before_release["writes"]):] == [
+                    {"device": "jwm_fixture_panel", "raw": 8},
+                    {"device": "jwm_fixture_panel", "raw": 12},
+                ], reduced_device
+            finally:
+                released_offset = trace.stat().st_size
+                subprocess.run(["xdotool", "mouseup", "1"], env=env, check=True, timeout=5)
+            reduced_released = wait(lambda: grip_size(released_offset, 80, False),
+                                    "reduced-motion brightness grip released")
+            assert reduced_released == (12.0, 12.0), reduced_released
+            assert brightness_state() == reduced_device and audio_state() == initial_audio
+            report["reduced_motion"] = {"pressed_px": reduced_held, "released_px": reduced_released,
+                                        "release_writes": 0, "device": reduced_device}
+            before_release = reduced_device
+            # Non-Glass keeps the useful plain-text rows, not a lens with
+            # stale samples. Changing theme must not change either device.
+            key("Escape")
+            wait(lambda: not query("get_system_ui")["active"], "glass panel closed")
+            changed_at = trace.stat().st_size
+            fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "paper"})
+            wait(lambda: query("get_ui_theme")["theme"] == "paper", "paper theme")
+            key("alt+F10")
+            wait(lambda: query("get_system_ui")["kind"] == "control_center", "paper control center")
+            for _ in range(14):
+                key("Down")
+            time.sleep(.5)
+            capture("brightness-paper-fallback")
+            with trace.open() as log:
+                log.seek(changed_at)
+                paper = log.read()
+            assert "draw_end " in paper, "paper panel did not paint"
+            assert not re.search(r"(?:volume_grip|brightness_grip|brightness_track) ", paper), paper[-2000:]
+            assert brightness_state() == before_release and audio_state() == initial_audio
+            assert not (audio / "denied.log").exists(), "fixture attempted a real audio fallback"
+            report["paper"] = {"native_frame": True, "glass_slider_traces": 0,
+                               "device_state_unchanged": True}
+            return
         if args.probe_volume_grip:
             render_trace = wait(owned_trace, "fixture's owned renderer log")
             number = r"(-?[0-9.]+)"
