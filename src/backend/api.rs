@@ -1219,6 +1219,8 @@ pub struct SystemUiOverlay {
     /// While the pointer is dragging the list scroll track, the thumb sits
     /// at this `0..=1` fraction instead of at the windowed-list position.
     pub scroll_drag_t: Option<f32>,
+    /// Visual row, authoritative state and measured label width for DND.
+    pub dnd_switch: Option<(usize, bool, u32)>,
     /// A fractional first row plus one guard row for continuous list scrolling.
     /// Appended status/prompt rows stay below this scrolling region.
     pub list_viewport: Option<SystemUiListViewport>,

@@ -1103,6 +1103,7 @@ impl<C: CompositorConnection> Compositor<C> {
             system_ui_island: Default::default(),
             system_ui_highlight: Default::default(),
             system_ui_scroll_press: Default::default(),
+            system_ui_dnd_slide: Default::default(),
             system_ui_hover_ease: Default::default(),
             system_ui_width_floor: 0.0,
             system_ui_identity: String::new(),

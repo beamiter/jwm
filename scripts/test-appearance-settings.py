@@ -45,6 +45,7 @@ def main():
     parser.add_argument("--probe-launcher-glass",action="store_true")
     parser.add_argument("--probe-scroll-press",action="store_true",help="Verify real scrollbar hold and release")
     parser.add_argument("--probe-toolbar-glass",action="store_true",help="Verify screenshot editor toolbar active and hover optics")
+    parser.add_argument("--probe-dnd-switch",action="store_true",help="Verify real DND state and glass thumb travel")
     parser.add_argument("--textured-launcher",action="store_true",help="Compare controls over a synthetic wallpaper")
     parser.add_argument("--font-dir",type=Path,action="append",default=[])
     args=parser.parse_args()
@@ -59,7 +60,7 @@ def main():
     for key,leaf in (("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_STATE_HOME","state"),("XDG_DATA_HOME","data"),("XDG_CACHE_HOME","cache"),("XDG_RUNTIME_DIR","runtime")):
         path=private/leaf;path.mkdir(mode=0o700);env[key]=str(path)
     env.update(LIBGL_ALWAYS_SOFTWARE="1",WINIT_UNIX_BACKEND="x11",JWM_COMPOSITOR_API="glx",RUST_LOG="warn",GTK_A11Y="none",GTK_USE_PORTAL="0")
-    if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass:env["RUST_LOG"]="warn,ui_frame_trace=debug"
+    if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass or args.probe_dnd_switch:env["RUST_LOG"]="warn,ui_frame_trace=debug"
     if args.font_dir:
         from xml.sax.saxutils import escape
         fontconfig=private/"fontconfig.xml"
@@ -160,6 +161,61 @@ def main():
                 if hits:
                     return hits[0]
             return None
+        if args.probe_dnd_switch:
+            render_trace=wait(owned_trace,"fixture's owned renderer log")
+            fixture.command(path,"set_config",{"key":"appearance.ui_theme","value":"glass"})
+            wait(lambda:query("get_ui_theme")["theme"]=="glass","glass theme")
+            state=re.compile(r"dnd_switch on=(true|false) x=([0-9.]+) y=([0-9.]+) w=([0-9.]+) h=([0-9.]+) progress=([0-9.]+)")
+            def samples(offset):
+                with render_trace.open() as log:
+                    log.seek(offset)
+                    return [(on=="true",*map(float,coords)) for on,*coords in state.findall(log.read())]
+            def probe_notification(label, suppressed):
+                title = "Private Glass DND fixture: " + label
+                posted = fixture.command(path, "notify", {
+                    "title": title, "body": "Synthetic normal notification",
+                    "urgency": 1, "timeout_ms": 1200,
+                })["data"]["id"]
+                try:
+                    def lookup():
+                        state = query("get_notifications")
+                        assert state["do_not_disturb"] == suppressed, state
+                        return next((item for item in state["notifications"]
+                                     if item["id"] == posted), None)
+                    item = wait(lookup, "retained notification with glass DND state")
+                    assert item["summary"] == title and item["suppressed"] == suppressed, item
+                    return {"retained": True, "suppressed": item["suppressed"]}
+                finally:
+                    fixture.command(path, "close_notification", {"id": posted})
+
+            report["switch"]=[]
+            original=query("get_dnd")["enabled"]
+            for motion in (True,False):
+                fixture.command(path,"set_config",{"key":"animation.enabled","value":motion})
+                opening=render_trace.stat().st_size
+                key("alt+F10")
+                wait(lambda:query("get_system_ui")["kind"]=="control_center","control center")
+                start=wait(lambda:next((r for r in reversed(samples(opening)) if r[0]==original and r[-1]==float(original)),None),"painted initial DND switch")
+                capture(f"dnd-before-{motion}")
+                onset=render_trace.stat().st_size
+                _,x,y,w,h,_=start
+                subprocess.run(["xdotool","mousemove",str(round(x+w/2)),str(round(y+h/2)),"click","1"],env=env,check=True,timeout=5)
+                wait(lambda:query("get_dnd")["enabled"]!=original,"authoritative DND toggle")
+                wait(lambda:any(r[0]!=original and r[-1]==float(not original) for r in samples(onset)),"thumb reaches opposite side")
+                transitions=[r[-1] for r in samples(onset) if r[0]!=original]
+                assert bool(any(0<p<1 for p in transitions))==motion,transitions
+                capture(f"dnd-after-{motion}")
+                clicked = probe_notification(f"pointer/{motion}", not original)
+                key("Return")  # Same selected row, now by keyboard.
+                wait(lambda:query("get_dnd")["enabled"]==original,"keyboard restores DND state")
+                restored = probe_notification(f"keyboard/{motion}", original)
+                key("Escape")
+                wait(lambda:not query("get_system_ui")["active"],"control center Escape")
+                report["switch"].append(dict(motion=motion,before=original,samples=transitions,
+                                             pointer_notification=clicked,
+                                             keyboard_notification=restored))
+            report.update(status="native_dnd_switch_verified",physical_display=False)
+            return
         if args.probe_toolbar_glass:
             render_trace=wait(owned_trace,"fixture's owned renderer log")
             geometry=re.compile(r"toolbar_button index=(\d+) active=(true|false) enabled=(true|false) x=([0-9.]+) y=([0-9.]+) w=([0-9.]+) h=([0-9.]+)")

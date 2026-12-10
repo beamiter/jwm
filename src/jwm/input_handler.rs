@@ -560,6 +560,29 @@ impl Jwm {
                 // launcher was scrolled to no longer describes what is drawn.
                 parts.scroll = None;
             }
+            let dnd_switch = if crate::backend::compositor_common::ui_theme::palette()
+                .glass
+                .is_some()
+            {
+                (0..parts.items.len())
+                    .find(|&row| {
+                        self.features.system_ui.control_at_visible_row(row)
+                            == Some(crate::jwm::features::ControlKind::DoNotDisturb)
+                    })
+                    .map(|row| {
+                        let config = CONFIG.load();
+                        let font = config.system_ui_font();
+                        let size = crate::backend::compositor_font::ui_font_pixel_size(font);
+                        let text = crate::backend::compositor_font::measure_ui_text_width(
+                            &parts.items[row],
+                            font,
+                            size,
+                        );
+                        (row, self.do_not_disturb, text)
+                    })
+            } else {
+                None
+            };
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,
@@ -615,6 +638,7 @@ impl Jwm {
                 touchpad_swipe_id: self.touchpad_switcher_id(),
                 query_selected: self.system_ui_query_replace,
                 scroll_drag_t: self.system_ui_scroll_drag_t,
+                dnd_switch,
                 list_viewport: parts
                     .scroll
                     .and_then(|_| self.features.system_ui.list_viewport()),

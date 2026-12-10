@@ -1749,6 +1749,7 @@ pub(crate) struct WaylandCompositor {
     /// Slide of the selection pill between rows of the open list.
     system_ui_highlight: crate::backend::compositor_common::dynamic_island::RowHighlight,
     system_ui_scroll_press: crate::backend::compositor_common::dynamic_island::ScrollThumbPress,
+    system_ui_dnd_slide: crate::backend::compositor_common::dynamic_island::SwitchSlide,
     /// Fade-in of the quiet pointer-hover cue, keyed by the hovered row. It
     /// previews under the pointer; the pill above owns the real selection.
     system_ui_hover_ease: crate::backend::compositor_common::dynamic_island::HoverEase<usize>,
@@ -3220,6 +3221,7 @@ impl WaylandCompositor {
                 system_ui_island: Default::default(),
                 system_ui_highlight: Default::default(),
                 system_ui_scroll_press: Default::default(),
+                system_ui_dnd_slide: Default::default(),
                 system_ui_hover_ease: Default::default(),
                 system_ui_width_floor: 0.0,
                 system_ui_identity: String::new(),

@@ -8227,6 +8227,76 @@ impl WaylandCompositor {
             } else {
                 self.system_ui_scroll_press = Default::default();
             }
+            let dnd_track = overlay.dnd_switch.and_then(|(row, on, text_width)| {
+                if !inset_lenses || ui.glass.is_none() {
+                    return None;
+                }
+                let row_rect = panel::contents_scrolled(
+                    [x, y, panel_w, panel_h],
+                    &raw_sizes,
+                    overlay.items.len(),
+                    Some(row),
+                    None,
+                    overlay.list_viewport,
+                )
+                .selection?;
+                let [text_x, _] = layout.items?;
+                panel::toggle_track(row_rect, text_x, text_width).map(|track| (track, on))
+            });
+            if let Some(([sx, sy, sw, sh], on)) = dnd_track {
+                let (progress, moving) =
+                    self.system_ui_dnd_slide
+                        .sample(std::time::Instant::now(), on, motion_enabled);
+                self.needs_render |= moving;
+                self.sysui_fill_rounded(
+                    gl,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    sh * 0.5,
+                    UiPalette::faded(
+                        if on {
+                            [accent[0], accent[1], accent[2], 0.72]
+                        } else {
+                            ui.track
+                        },
+                        content_a,
+                    ),
+                );
+                let size = sh - 4.0;
+                let knob_x = sx + 2.0 + progress * (sw - size - 4.0);
+                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {
+                    self.ui_fill_surface(
+                        gl,
+                        projection,
+                        &lens,
+                        knob_x,
+                        sy + 2.0,
+                        size,
+                        size,
+                        size * 0.5,
+                        ui.panel,
+                        content_a * 0.58,
+                        scene_linear,
+                    );
+                }
+                self.sysui_fill_rounded(
+                    gl,
+                    knob_x,
+                    sy + 2.0,
+                    size,
+                    size,
+                    size * 0.5,
+                    UiPalette::ink(ui.item_ink, content_a * 0.76),
+                );
+                log::debug!(
+                    target: "ui_frame_trace",
+                    "dnd_switch on={on} x={sx} y={sy} w={sw} h={sh} progress={progress}",
+                );
+            } else {
+                self.system_ui_dnd_slide = Default::default();
+            }
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
             let hint_pos = layout.hint.map(|[hx, hy]| (hx, hy));
