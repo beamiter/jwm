@@ -105,7 +105,7 @@ jobs:
         run: python3 scripts/test-player-reuse-observation.py
   native:
     needs: inventory
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       LIBGL_ALWAYS_SOFTWARE: '1'
@@ -123,9 +123,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Install native build and private display dependencies
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+          bash scripts/ci-install-deps.sh build-essential pkg-config \
             libgtk-3-dev libgtk-4-dev libadwaita-1-dev libwebkit2gtk-4.1-dev libxdo-dev \
             libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev \
             libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libwayland-dev \

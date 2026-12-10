@@ -83,7 +83,7 @@ jobs:
 
   server:
     name: JWM protocol and cancellation (${{ matrix.profile }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -102,9 +102,9 @@ jobs:
         with:
           key: eva-${{ matrix.profile }}
       - name: Install JWM native build dependencies
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config python3 \
+          bash scripts/ci-install-deps.sh build-essential pkg-config python3 \
             libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev \
             libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev libegl1-mesa-dev \
             libgl1-mesa-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev \
