@@ -42,11 +42,20 @@ jobs:
           { printf 'base=%s\nrail=%s\n' "$base" "$rail"; rustc -Vv; lscpu; } >"$proof/source.txt"
           python3 scripts/bench-native-glass-volume.py instrument "$RUNNER_TEMP/grip-src" "$RUNNER_TEMP/rail-src"
           for arm in grip rail; do
+            # Package names and versions match across the worktrees; an
+            # isolated target prevents Cargo reusing the other arm's binary.
+            target="$RUNNER_TEMP/$arm-target"
+            git -C "$RUNNER_TEMP/$arm-src" diff --exit-code -- ':!src/backend/x11/compositor/render.rs'
+            git -C "$RUNNER_TEMP/$arm-src" diff --stat >"$proof/$arm-instrumentation.txt"
             cargo build --locked --manifest-path "$RUNNER_TEMP/$arm-src/Cargo.toml" \
-              --target-dir "$RUNNER_TEMP/target" --no-default-features --features backend-x11rb --bin jwm
-            cp "$RUNNER_TEMP/target/debug/jwm" "$RUNNER_TEMP/$arm-jwm"
+              --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
+            cp "$target/debug/jwm" "$RUNNER_TEMP/$arm-jwm"
           done
           sha256sum "$RUNNER_TEMP/grip-jwm" "$RUNNER_TEMP/rail-jwm" >"$proof/binaries.sha256"
+          if cmp -s "$RUNNER_TEMP/grip-jwm" "$RUNNER_TEMP/rail-jwm"; then
+            echo "No valid A/B comparison: binaries are identical" >&2
+            exit 2
+          fi
           python3 scripts/bench-native-glass-volume.py samples "$PWD" "$RUNNER_TEMP/grip-jwm" "$RUNNER_TEMP/rail-jwm" "$proof"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
