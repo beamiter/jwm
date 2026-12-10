@@ -50,7 +50,7 @@ pub(in crate::knowledge_ui) struct Source {
 enum Target {
     Local {
         space: SpaceId,
-        file: SourceFile,
+        file: Box<SourceFile>,
     },
     Remote {
         root: RemoteLocation,
@@ -64,7 +64,7 @@ impl Source {
         (html || file.category == FileCategory::Canvas).then(|| Self {
             target: Target::Local {
                 space,
-                file: file.clone(),
+                file: Box::new(file.clone()),
             },
             html,
         })
