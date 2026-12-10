@@ -1,0 +1,58 @@
+name: Files strict lint repair receipt
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/files-lint-receipt.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  lint-receipt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+          components: rustfmt, clippy
+      - name: Install only the Files build dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - name: Collect suggestions without committing anything
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "18f0f6ea9823efb11e32ecc9d212afa30f5b7616"
+          audit="$RUNNER_TEMP/files-clippy-receipt"
+          mkdir -p "$audit"
+          { git rev-parse HEAD HEAD^1 HEAD^2; rustc --version --verbose; cargo clippy --version; } >"$audit/source.txt"
+          test -z "$(git status --porcelain)"
+          package=crates/jwm_files/Cargo.toml
+          before=0
+          fixed=0
+          after=0
+          cargo clippy --manifest-path "$package" --locked --all-targets --message-format=json -- -D warnings             >"$audit/before.jsonl" 2>"$audit/before.log" || before=$?
+          # This scratch command proposes machine-applicable edits only.
+          # The before/after strict runs both retain -D warnings.
+          cargo clippy --fix --manifest-path "$package" --locked --all-targets --no-deps             >"$audit/fix.log" 2>&1 || fixed=$?
+          git diff --name-only >"$audit/changed-files.txt"
+          if grep -qv '^crates/jwm_files/src/' "$audit/changed-files.txt"; then
+            echo "Unexpected path modified by the diagnostic; refusing to export edits." >&2
+            exit 2
+          fi
+          git diff --check
+          git diff -- crates/jwm_files/src >"$audit/suggested.patch"
+          cargo clippy --manifest-path "$package" --locked --all-targets --message-format=json -- -D warnings             >"$audit/after.jsonl" 2>"$audit/after.log" || after=$?
+          printf 'strict_before=%s\nautofix=%s\nstrict_after=%s\n' "$before" "$fixed" "$after" | tee "$audit/results.txt"
+          test "$after" -eq 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-clippy-receipt
+          path: ${{ runner.temp }}/files-clippy-receipt
+          if-no-files-found: error
