@@ -1,5 +1,6 @@
 //! Explicit SFTP source browsing through Files' existing desktop connection.
 
+mod browser_controls;
 pub(in crate::knowledge_ui) mod marks;
 mod media;
 mod pdf;
@@ -80,6 +81,14 @@ impl Embedded {
         self.session.borrow().is_some()
     }
 
+    pub(super) fn current_directory(&self) -> Option<(String, std::path::PathBuf)> {
+        let session = self.session.borrow();
+        let session = session.as_ref()?;
+        let root = session.root.borrow().clone()?;
+        let current = session.current.borrow().clone()?;
+        Some((root.uri(), browser_controls::relative(&current, &root)?))
+    }
+
     pub(super) fn focus_filter(&self) {
         if let Some(session) = self.session.borrow().as_ref() {
             session.filter.grab_focus();
@@ -95,9 +104,25 @@ impl Embedded {
     }
 
     pub(super) fn open_saved_root(&self, root: RemoteLocation) {
+        self.open_saved_directory(root, Path::new(""));
+    }
+
+    pub(super) fn open_saved_directory(&self, root: RemoteLocation, relative: &Path) {
         if let Some(session) = self.session.borrow().clone() {
+            let mut target = root.clone();
+            for component in relative.components() {
+                let Component::Normal(name) = component else {
+                    session.status.set_text("保存的 SSH 文件夹路径无效。");
+                    return;
+                };
+                let Some(child) = target.child(name) else {
+                    session.status.set_text("保存的 SSH 文件夹路径无效。");
+                    return;
+                };
+                target = child;
+            }
             session.show_embedded_navigation();
-            session.open_saved_root(root);
+            session.open_saved_directory(root, target);
         }
     }
 
@@ -180,6 +205,7 @@ struct Session {
     open_directory: gtk::Button,
     open_file: gtk::Button,
     filter: gtk::Entry,
+    browser_controls: browser_controls::Controls,
     search: gtk::Button,
     tracked: gtk::ToggleButton,
     git: RefCell<tracked::Classifier>,
@@ -207,6 +233,11 @@ struct Session {
     epoch: Cell<u64>,
     pending: RefCell<Option<gio::Cancellable>>,
     saved_scope: Cell<bool>,
+    directory_cache: RefCell<browser_controls::Cache>,
+    stale_listing: Cell<bool>,
+    stale_tracked: RefCell<std::collections::BTreeSet<std::ffi::OsString>>,
+    stale_git_partial: Cell<bool>,
+    listing_error: RefCell<Option<String>>,
 }
 
 pub(super) fn reveal_recent(view: &Rc<View>, root: RemoteLocation, target: RemoteLocation) {
@@ -313,6 +344,8 @@ fn create_session(
     tracked.set_widget_name("jwm-knowledge-remote-tracked-toggle");
     left.append(&tracked);
     left.append(&filter);
+    let browser_controls = browser_controls::Controls::new();
+    left.append(browser_controls.widget());
     let batch = marks::Batch::new();
     batch.set_space(Some(space));
     left.append(batch.widget());
@@ -415,6 +448,7 @@ fn create_session(
         open_directory,
         open_file,
         filter,
+        browser_controls,
         search,
         tracked,
         git: RefCell::default(),
@@ -442,6 +476,11 @@ fn create_session(
         epoch: Cell::default(),
         pending: RefCell::default(),
         saved_scope: Cell::new(false),
+        directory_cache: RefCell::default(),
+        stale_listing: Cell::default(),
+        stale_tracked: RefCell::default(),
+        stale_git_partial: Cell::default(),
+        listing_error: RefCell::default(),
     });
     session.bind();
     session.load_saved(None);
@@ -469,12 +508,20 @@ impl Session {
         self.open_directory.set_visible(visible);
     }
 
+    #[cfg(test)]
     fn open_saved_root(self: &Rc<Self>, root: RemoteLocation) {
+        self.open_saved_directory(root.clone(), root);
+    }
+
+    fn open_saved_directory(self: &Rc<Self>, root: RemoteLocation, target: RemoteLocation) {
+        if !within(&root, &target) {
+            return;
+        }
         self.stop();
         self.saved_scope.set(true);
         self.root.replace(Some(root.clone()));
         self.address.set_text(&root.uri());
-        self.load(root, false);
+        self.load(target, false);
     }
 
     fn preview_result(
@@ -496,6 +543,8 @@ impl Session {
             return;
         };
         self.stop();
+        self.stale_listing.set(false);
+        self.listing_error.take();
         self.saved_scope.set(true);
         self.title
             .set_text(&jwm_file_core::display_native_name(&name));
@@ -553,6 +602,40 @@ impl Session {
     }
 
     fn bind(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.browser_controls.path.connect_activate(move |entry| {
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            let (Some(root), Some(current)) = (
+                session.root.borrow().clone(),
+                session.current.borrow().clone(),
+            ) else {
+                return;
+            };
+            match browser_controls::resolve(&current, &root, &entry.text()) {
+                Ok(target) => session.load(target, false),
+                Err(error) => session.status.set_text(error),
+            }
+        });
+        for control in [
+            &self.browser_controls.kind,
+            &self.browser_controls.order,
+            &self.browser_controls.age,
+        ] {
+            let weak = Rc::downgrade(self);
+            control.connect_changed(move |_| {
+                if let Some(session) = weak.upgrade().filter(|session| !session.rendering.get()) {
+                    let name = session
+                        .selected
+                        .borrow()
+                        .as_ref()
+                        .map(|entry| entry.name.clone());
+                    session.offset.set(0);
+                    session.render_select(name.as_deref());
+                }
+            });
+        }
         for marker in [false, true] {
             let weak = Rc::downgrade(self);
             let changed = move |_: &[jwm_knowledge::store::RemoteMark]| {
@@ -750,6 +833,7 @@ impl Session {
             };
             match result {
                 Ok(Ok(roots)) => {
+                    session.directory_cache.borrow_mut().retain_roots(&roots);
                     let attached = session
                         .root
                         .borrow()
@@ -885,7 +969,30 @@ impl Session {
         };
         self.stop();
         self.selected.take();
+        self.stale_listing.set(true);
+        self.listing_error.take();
+        self.batch.widget().set_sensitive(false);
         self.open_file.set_sensitive(false);
+        self.open_directory.set_sensitive(false);
+        if self.current.borrow().as_ref() != Some(&target) {
+            clear_rows(&self.list);
+            self.entries.borrow_mut().clear();
+            self.visible.borrow_mut().clear();
+        } else {
+            let tracked = self
+                .entries
+                .borrow()
+                .iter()
+                .filter(|entry| {
+                    target
+                        .child(&entry.name)
+                        .is_some_and(|file| self.git.borrow().contains(&file))
+                })
+                .map(|entry| entry.name.clone())
+                .collect();
+            self.stale_tracked.replace(tracked);
+            self.stale_git_partial.set(self.git.borrow().partial);
+        }
         self.picture.set_paintable(None::<&gdk::Paintable>);
         self.preview.set_visible_child_name("text");
         self.document.show(
@@ -948,16 +1055,9 @@ impl Session {
                                 RemoteEntryKind::Directory | RemoteEntryKind::File
                             )
                     });
-                    entries.sort_by(|left, right| {
-                        (left.kind != RemoteEntryKind::Directory)
-                            .cmp(&(right.kind != RemoteEntryKind::Directory))
-                            .then_with(|| {
-                                left.name
-                                    .to_ascii_lowercase()
-                                    .cmp(&right.name.to_ascii_lowercase())
-                            })
-                            .then_with(|| left.name.cmp(&right.name))
-                    });
+                    session.stale_listing.set(false);
+                    session.listing_error.take();
+                    session.batch.widget().set_sensitive(true);
                     if new_root {
                         session.root.replace(Some(target.clone()));
                         session.address.set_text(&target.uri());
@@ -979,10 +1079,33 @@ impl Session {
                         name.as_os_str()
                     });
                     session.current.replace(Some(target.clone()));
+                    if let Some(root) = session.root.borrow().clone() {
+                        let tracked = entries
+                            .iter()
+                            .filter(|entry| {
+                                target
+                                    .child(&entry.name)
+                                    .is_some_and(|file| session.git.borrow().contains(&file))
+                            })
+                            .map(|entry| entry.name.clone())
+                            .collect();
+                        session
+                            .directory_cache
+                            .borrow_mut()
+                            .insert(browser_controls::Listing {
+                                root,
+                                directory: target.clone(),
+                                entries: entries.clone(),
+                                tracked,
+                                git_partial: session.git.borrow().partial,
+                                partial: false,
+                            });
+                    }
                     session.entries.replace(entries);
                     session.offset.set(0);
                     session.location.set_text(&target.uri());
                     session.location.set_tooltip_text(Some(&target.uri()));
+                    session.browser_controls.location(&target);
                     session.refresh.set_sensitive(true);
                     session.open_directory.set_sensitive(true);
                     session.up.set_sensitive(
@@ -995,11 +1118,98 @@ impl Session {
                     session.render_select(revealed_name);
                 }
                 Err(error) => {
-                    session
-                        .status
-                        .set_text(&format!("无法读取远程目录。{error}"));
+                    if let Some(root) = requested_root.or_else(|| session.root.borrow().clone()) {
+                        session.restore_cached_directory(root, target, error);
+                    } else {
+                        session
+                            .status
+                            .set_text(&format!("无法读取远程目录。{error}"));
+                    }
                 }
             }
+        });
+    }
+
+    fn restore_cached_directory(
+        self: &Rc<Self>,
+        root: RemoteLocation,
+        target: RemoteLocation,
+        error: String,
+    ) {
+        let cached = self
+            .directory_cache
+            .borrow()
+            .get(&root, &target)
+            .or_else(|| {
+                self.current
+                    .borrow()
+                    .as_ref()
+                    .filter(|current| within(&root, current))
+                    .and_then(|current| self.directory_cache.borrow().get(&root, current))
+            });
+        let Some(cached) = cached else {
+            self.entries.borrow_mut().clear();
+            self.visible.borrow_mut().clear();
+            clear_rows(&self.list);
+            self.status.set_text(&format!("无法读取远程目录。{error}"));
+            self.document.show(
+                "当前目录未读取成功。",
+                "当前目录未读取成功。",
+                reports::Format::Plain,
+            );
+            return;
+        };
+        let epoch = self.epoch.get();
+        let space = self.space;
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let authorized = verify_saved_root(space, &root).await;
+            let Some(session) = weak
+                .upgrade()
+                .filter(|session| session.epoch.get() == epoch)
+            else {
+                return;
+            };
+            if let Err(reason) = authorized {
+                session.entries.borrow_mut().clear();
+                session.visible.borrow_mut().clear();
+                clear_rows(&session.list);
+                session.status.set_text(&reason);
+                session
+                    .document
+                    .show(&reason, &reason, reports::Format::Plain);
+                return;
+            }
+            session.stop();
+            session.root.replace(Some(cached.root));
+            session.current.replace(Some(cached.directory.clone()));
+            session.entries.replace(cached.entries);
+            session.stale_tracked.replace(cached.tracked);
+            session.stale_git_partial.set(cached.git_partial);
+            session.stale_listing.set(true);
+            session.listing_error.replace(Some(format!(
+                "{}读取 {} 失败。{error}",
+                if cached.partial {
+                    "缓存保留前 20000 项。"
+                } else {
+                    ""
+                },
+                target.uri()
+            )));
+            session
+                .location
+                .set_text(&format!("{} · 缓存目录", cached.directory.uri()));
+            session.browser_controls.location(&cached.directory);
+            session.preview.set_visible_child_name("text");
+            session.picture.set_paintable(None::<&gdk::Paintable>);
+            session.title.set_text("");
+            session.document.show(
+                "目录来自上次成功读取。恢复连接并刷新后可预览文件。",
+                "目录来自上次成功读取。恢复连接并刷新后可预览文件。",
+                reports::Format::Plain,
+            );
+            session.refresh.set_sensitive(true);
+            session.render_select(None);
         });
     }
 
@@ -1014,16 +1224,20 @@ impl Session {
         self.open_file.set_sensitive(false);
         let needle = self.filter.text().trim().to_lowercase();
         let entries = self.entries.borrow();
-        let matches: Vec<_> = entries
+        let now = std::time::SystemTime::now();
+        let mut matches: Vec<_> = entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                let tracked = self
-                    .current
-                    .borrow()
-                    .as_ref()
-                    .and_then(|dir| dir.child(&entry.name))
-                    .is_some_and(|file| self.git.borrow().contains(&file));
+                let tracked = if self.stale_listing.get() {
+                    self.stale_tracked.borrow().contains(&entry.name)
+                } else {
+                    self.current
+                        .borrow()
+                        .as_ref()
+                        .and_then(|dir| dir.child(&entry.name))
+                        .is_some_and(|file| self.git.borrow().contains(&file))
+                };
                 let allowed = if entry.kind == RemoteEntryKind::Directory {
                     !entry.name.as_encoded_bytes().starts_with(b".") || self.tracked.is_active()
                 } else {
@@ -1031,6 +1245,7 @@ impl Session {
                         && (!entry.name.as_encoded_bytes().starts_with(b".") || tracked)
                 };
                 allowed
+                    && self.browser_controls.matches(entry, now)
                     && entry
                         .name
                         .to_string_lossy()
@@ -1039,6 +1254,7 @@ impl Session {
             })
             .map(|(index, _)| index)
             .collect();
+        self.browser_controls.sort(&entries, &mut matches);
         let target = target.and_then(|name| {
             matches
                 .iter()
@@ -1118,21 +1334,40 @@ impl Session {
             matches.len().div_ceil(PAGE_SIZE).max(1)
         ));
         self.status.set_text(&format!(
-            "{} 项 · {}{} · 双击文件夹进入，单击文件预览",
+            "{} 项 · {}{} · {}",
             matches.len(),
             if self.tracked.is_active() {
                 "Git 跟踪文件"
             } else {
                 "资料产物"
             },
-            if self.git.borrow().partial {
+            if if self.stale_listing.get() {
+                self.stale_git_partial.get()
+            } else {
+                self.git.borrow().partial
+            } {
                 " · Git 分类不完整"
             } else {
                 ""
+            },
+            if self.stale_listing.get() {
+                format!(
+                    "缓存目录未验证，恢复连接后可预览。{}",
+                    self.listing_error
+                        .borrow()
+                        .as_deref()
+                        .unwrap_or("正在重新读取目录。")
+                )
+            } else {
+                "当前目录直接项目 · 双击文件夹进入，单击文件预览".into()
             }
         ));
         drop(entries);
         self.rendering.set(false);
+        if self.stale_listing.get() {
+            self.batch.widget().set_sensitive(false);
+            return;
+        }
         if let Some(row) = self
             .list
             .row_at_index(target.map_or(0, |target| (target - offset) as i32))
@@ -1163,6 +1398,9 @@ impl Session {
     }
 
     fn remember_recent(&self, row: i32) {
+        if self.stale_listing.get() {
+            return;
+        }
         let (Some(view), Some(root), Some(entry)) = (
             self.view.upgrade(),
             self.root.borrow().clone(),
@@ -1188,6 +1426,11 @@ impl Session {
 
     fn select(self: &Rc<Self>, row: i32) {
         let Some(entry) = self.entry(row) else { return };
+        if self.stale_listing.get() {
+            self.status
+                .set_text("当前显示的是上次成功读取的缓存目录。恢复连接并刷新后可预览或标记。");
+            return;
+        }
         self.stop();
         self.selected.replace(Some(entry.clone()));
         if let Some((root, target)) = self.root.borrow().clone().zip(
@@ -1349,6 +1592,9 @@ impl Session {
     }
 
     fn open_selected(self: &Rc<Self>) {
+        if self.stale_listing.get() {
+            return;
+        }
         let Some(entry) = self
             .selected
             .borrow()
@@ -1401,7 +1647,10 @@ fn parse_root(input: &str) -> Result<RemoteLocation, &'static str> {
     }
 }
 
-async fn verify_saved_root(space: SpaceId, root: &RemoteLocation) -> Result<(), String> {
+pub(in crate::knowledge_ui) async fn verify_saved_root(
+    space: SpaceId,
+    root: &RemoteLocation,
+) -> Result<(), String> {
     let uri = root.uri();
     let authorized = gio::spawn_blocking(move || {
         Store::from_environment()?
@@ -1507,6 +1756,171 @@ async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires private SFTP browser-controls fixture with disconnect/reconnect signals"]
+    fn native_sftp_directory_controls_preserve_filters_and_mark_offline_cache() {
+        use std::fs;
+        let root = parse_root(&std::env::var("JWM_KNOWLEDGE_SFTP_FIXTURE").unwrap()).unwrap();
+        assert!(
+            matches!(&root,RemoteLocation::Sftp{server,path} if server.contains("@127.0.0.1:")&&path.starts_with("/tmp"))
+        );
+        let signal = PathBuf::from(std::env::var_os("JWM_NATIVE_BROWSER_CONTROL_SIGNAL").unwrap());
+        assert!(signal.starts_with("/tmp"));
+        gtk::init().unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Remote directory controls").unwrap();
+        store.add_remote_source(space, &root.uri()).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.RemoteDirectoryControlsAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(1100)
+            .default_height(760)
+            .build();
+        let session = create_session(Weak::new(), &window, space, window.upcast_ref());
+        window.set_child(Some(&session.page_widget));
+        window.present();
+        session.open_saved_root(root.clone());
+        wait_browser(
+            || {
+                !session.stale_listing.get()
+                    && session.pending.borrow().is_none()
+                    && session.list.row_at_index(3).is_some()
+            },
+            "fresh saved root directory loaded",
+        );
+        session
+            .browser_controls
+            .kind
+            .set_active_id(Some("markdown"));
+        session.browser_controls.order.set_active_id(Some("name"));
+        let names = || {
+            session
+                .visible
+                .borrow()
+                .iter()
+                .map(|&index| {
+                    session.entries.borrow()[index]
+                        .name
+                        .to_string_lossy()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+        wait_browser(
+            || names() == ["nested", "alpha.md", "zeta.md"],
+            "type filter keeps directory navigation and name order",
+        );
+        session.browser_controls.order.set_active_id(Some("size"));
+        wait_browser(
+            || names() == ["nested", "zeta.md", "alpha.md"],
+            "file-size sort uses remote metadata",
+        );
+        session.browser_controls.age.set_active_id(Some("1"));
+        wait_browser(
+            || names() == ["nested", "alpha.md"],
+            "age filter applies to files and retains directories",
+        );
+        session.browser_controls.path.set_text("nested");
+        session.browser_controls.path.emit_activate();
+        let nested = root.child(std::ffi::OsStr::new("nested")).unwrap();
+        wait_browser(
+            || {
+                session.current.borrow().as_ref() == Some(&nested)
+                    && !session.stale_listing.get()
+                    && session.pending.borrow().is_none()
+            },
+            "relative folder entry navigates within the root",
+        );
+        assert_eq!(
+            session.browser_controls.kind.active_id().as_deref(),
+            Some("markdown")
+        );
+        assert_eq!(
+            session.browser_controls.order.active_id().as_deref(),
+            Some("size")
+        );
+        session.browser_controls.path.set_text("..");
+        session.browser_controls.path.emit_activate();
+        wait_browser(
+            || {
+                session.current.borrow().as_ref() == Some(&root)
+                    && !session.stale_listing.get()
+                    && session.pending.borrow().is_none()
+            },
+            "parent folder entry returns to saved root",
+        );
+        session.browser_controls.path.set_text("..");
+        session.browser_controls.path.emit_activate();
+        assert!(session.status.text().contains("不在当前"));
+        assert_eq!(session.current.borrow().as_ref(), Some(&root));
+        fs::write(signal.join("disconnect.request"), b"disconnect").unwrap();
+        wait_browser(
+            || signal.join("disconnect.ack").exists(),
+            "private SFTP server disconnected",
+        );
+        session.load(root.clone(), false);
+        wait_browser(
+            || {
+                session.stale_listing.get()
+                    && session.pending.borrow().is_none()
+                    && session.status.text().contains("缓存目录未验证")
+            },
+            "failed connection restores the last successful directory as stale",
+        );
+        assert_eq!(names(), ["nested", "alpha.md"]);
+        assert!(!session.batch.widget().is_sensitive());
+        assert!(!session.open_file.is_sensitive());
+        assert!(!find_text(&session.page_widget, "ALPHA_BODY"));
+        session.select(1);
+        assert!(!find_text(&session.page_widget, "ALPHA_BODY"));
+        fs::write(signal.join("reconnect.request"), b"reconnect").unwrap();
+        wait_browser(
+            || signal.join("reconnect.ack").exists(),
+            "private SFTP server restored",
+        );
+        session.load(root.clone(), false);
+        wait_browser(
+            || {
+                !session.stale_listing.get()
+                    && session.pending.borrow().is_none()
+                    && session.batch.widget().is_sensitive()
+            },
+            "fresh reconnect replaces stale inventory",
+        );
+        session.select(1);
+        wait_browser(
+            || find_text(&session.page_widget, "ALPHA_BODY"),
+            "freshly verified file can be previewed again",
+        );
+        store.remove_remote_source(space, &root.uri()).unwrap();
+        session.restore_cached_directory(root.clone(), root, "fixture denied".into());
+        wait_browser(
+            || session.status.text().contains("移除"),
+            "cached inventory checks the exact saved grant again",
+        );
+        assert!(session.entries.borrow().is_empty());
+        window.close();
+    }
+
+    fn wait_browser(check: impl Fn() -> bool, message: &str) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if check() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{message}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
 
     #[test]
     #[ignore = "requires a private loopback SFTP fixture and isolated GTK display"]

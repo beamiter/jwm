@@ -26,6 +26,7 @@ pub(super) struct Batch {
     star: gtk::Button,
     unstar: gtk::Button,
     copy: gtk::Button,
+    compare: gtk::Button,
     label: gtk::ComboBoxText,
     apply_label: gtk::Button,
     selected: RefCell<Vec<model::Target>>,
@@ -54,6 +55,7 @@ impl Batch {
         let star = button("收藏", "batch-star");
         let unstar = button("取消收藏", "batch-unstar");
         let copy = button("复制位置", "batch-copy");
+        let compare = button("对比所选", "batch-compare");
         let label = crate::knowledge_ui::combo("jwm-knowledge-unified-batch-label", "批量跟进状态");
         for choice in AssetLabel::ALL {
             label.append(Some(choice.id()), choice.label());
@@ -61,7 +63,7 @@ impl Batch {
         label.set_active_id(Some(AssetLabel::Important.id()));
         let apply_label = button("应用状态", "batch-apply-label");
         controls.insert(&count, -1);
-        for control in [&select_page, &clear, &star, &unstar, &copy] {
+        for control in [&select_page, &clear, &star, &unstar, &copy, &compare] {
             controls.insert(control, -1);
         }
         controls.insert(&label, -1);
@@ -82,6 +84,7 @@ impl Batch {
             star,
             unstar,
             copy,
+            compare,
             label,
             apply_label,
             selected: RefCell::default(),
@@ -135,6 +138,16 @@ impl Batch {
                     .collect::<Vec<_>>();
                 button.clipboard().set_text(&locations.join("\n"));
                 batch.status.set_text("已复制选中资料的位置。");
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let comparison_pane = Rc::downgrade(pane);
+        self.compare.connect_clicked(move |_| {
+            if let (Some(batch), Some(pane)) = (weak.upgrade(), comparison_pane.upgrade())
+                && let Some(space) = pane.space()
+                && let Some(view) = pane.view.borrow().upgrade()
+            {
+                super::compare::present(&view, space, batch.selected.borrow().clone());
             }
         });
         for (button, value) in [(&self.star, true), (&self.unstar, false)] {
@@ -234,6 +247,7 @@ impl Batch {
             .set_text(&format!("已选 {} / {MAX_SELECTION} 项", selected.len()));
         self.select_page
             .set_sensitive(idle && !self.visible.borrow().is_empty());
+        self.compare.set_sensitive(idle && selected.len() == 2);
         for button in [
             &self.clear,
             &self.star,

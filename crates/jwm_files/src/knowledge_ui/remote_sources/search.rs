@@ -59,6 +59,7 @@ pub(in crate::knowledge_ui) struct Hit {
     pub(in crate::knowledge_ui) modified: Option<SystemTime>,
     pub(in crate::knowledge_ui) rank: u8,
     pub(in crate::knowledge_ui) bytes: Option<u64>,
+    pub(in crate::knowledge_ui) git_tracked: bool,
 }
 
 #[derive(Default)]
@@ -665,19 +666,18 @@ pub(in crate::knowledge_ui) async fn scan(
     request: &Request,
     cancel: &gio::Cancellable,
 ) -> Result<Outcome, String> {
-    scan_with_limit(roots, parent, request, cancel, MAX_HITS).await
+    scan_with_limit(roots, parent, request, cancel, MAX_HITS, false).await
 }
 
-/// Keep the bounded inventory until the caller has merged and sorted all
-/// sources. Truncating to one source's newest hits would lose older/type-scoped
-/// matches before a federated query could apply its requested order.
-pub(in crate::knowledge_ui) async fn scan_inventory(
+/// Unified filename queries need matching tracked files alongside assets. Keep
+/// the original standalone dialog's explicit tracked-only mode unchanged.
+pub(in crate::knowledge_ui) async fn scan_inventory_all(
     roots: Vec<RemoteLocation>,
     parent: &gtk::ApplicationWindow,
     request: &Request,
     cancel: &gio::Cancellable,
 ) -> Result<Outcome, String> {
-    scan_with_limit(roots, parent, request, cancel, MAX_ENTRIES).await
+    scan_with_limit(roots, parent, request, cancel, MAX_ENTRIES, true).await
 }
 
 async fn scan_with_limit(
@@ -686,6 +686,7 @@ async fn scan_with_limit(
     request: &Request,
     cancel: &gio::Cancellable,
     hit_limit: usize,
+    all_git: bool,
 ) -> Result<Outcome, String> {
     let mut outcome = Outcome::default();
     let mut roots_seen = HashSet::new();
@@ -766,6 +767,7 @@ async fn scan_with_limit(
                 };
                 if entry.kind == RemoteEntryKind::Directory {
                     if !request.tracked_only
+                        && !all_git
                         && (entry.name.as_encoded_bytes().starts_with(b".")
                             || SKIP_DIRECTORIES.iter().any(|name| entry.name == *name))
                     {
@@ -782,12 +784,34 @@ async fn scan_with_limit(
                     continue;
                 }
                 let tracked = classifier.contains(&target);
-                if tracked != request.tracked_only
+                if (!all_git && tracked != request.tracked_only)
                     || (!tracked && entry.name.as_encoded_bytes().starts_with(b"."))
                 {
                     continue;
                 }
                 let path = target_path(&target);
+                if all_git
+                    && !tracked
+                    && super::super::source_browser::catalog::FileCategory::of_path(path).is_none()
+                {
+                    continue;
+                }
+                if !tracked
+                    && path
+                        .strip_prefix(target_path(&root))
+                        .ok()
+                        .and_then(Path::parent)
+                        .is_some_and(|parent| {
+                            parent.components().any(|part| {
+                                part.as_os_str().as_encoded_bytes().starts_with(b".")
+                                    || SKIP_DIRECTORIES
+                                        .iter()
+                                        .any(|name| part.as_os_str() == *name)
+                            })
+                        })
+                {
+                    continue;
+                }
                 if !kind_matches(&request.kind, path) {
                     continue;
                 }
@@ -830,6 +854,7 @@ async fn scan_with_limit(
                         line: None,
                         modified: entry.modified,
                         bytes: entry.size,
+                        git_tracked: tracked,
                         rank,
                     });
                 } else {
@@ -855,6 +880,7 @@ async fn scan_with_limit(
                             line: Some(line),
                             modified: entry.modified,
                             bytes: entry.size,
+                            git_tracked: tracked,
                             rank: 0,
                         }),
                         Ok(None) => {}
@@ -877,7 +903,7 @@ async fn scan_with_limit(
     Ok(outcome)
 }
 
-async fn content_hits(
+pub(in crate::knowledge_ui) async fn content_hits(
     target: &RemoteLocation,
     needle: &str,
     case_sensitive: bool,

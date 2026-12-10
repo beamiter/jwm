@@ -60,6 +60,7 @@ pub(super) struct TabState {
     show_collected: bool,
     source_preferences: source_browser::Preferences,
     location: unified_sources::Location,
+    ssh_folder: Option<PathBuf>,
     unified_preferences: unified_sources::Preferences,
     root: Option<PathBuf>,
     document: Option<String>,

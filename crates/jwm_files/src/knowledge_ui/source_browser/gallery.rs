@@ -264,7 +264,7 @@ impl Drop for Pane {
     }
 }
 
-fn icon_name(category: FileCategory) -> &'static str {
+pub(in crate::knowledge_ui) fn icon_name(category: FileCategory) -> &'static str {
     match category {
         FileCategory::Image => "image-x-generic-symbolic",
         FileCategory::Audio => "audio-x-generic-symbolic",
@@ -277,7 +277,7 @@ fn icon_name(category: FileCategory) -> &'static str {
     }
 }
 
-fn thumbnail(
+pub(in crate::knowledge_ui) fn thumbnail(
     space: SpaceId,
     file: &SourceFile,
     cancel: &Cancellation,

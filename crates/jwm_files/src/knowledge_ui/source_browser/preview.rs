@@ -146,6 +146,10 @@ impl Pane {
         &self.page
     }
 
+    pub(super) fn begin_live_edit(&self) {
+        self.web.begin_live_edit();
+    }
+
     pub(in crate::knowledge_ui) fn connect_source_saved(
         &self,
         saved: impl Fn(SpaceId, PathBuf, jwm_file_core::FileIdentity) + 'static,

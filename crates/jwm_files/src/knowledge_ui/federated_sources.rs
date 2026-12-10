@@ -10,9 +10,11 @@ use jwm_file_core::{Cancellation, open_indexed_preview, validate_indexed_regular
 use jwm_knowledge::store::{AssetLabel, RemoteMark, Root, SourceMark, SpaceId, Store};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ffi::OsString,
     io::Read,
-    path::Path,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Component, Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant, SystemTime},
 };
@@ -23,6 +25,7 @@ const MAX_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SCAN_TIME: Duration = Duration::from_secs(180);
 const MAX_CACHED_ROOTS: usize = 20;
 const MAX_CACHED_HITS: usize = 20_000;
+const MAX_NAVIGATION: usize = 4_096;
 
 pub(super) const KINDS: &[(&str, &str)] = &[
     ("all", "全部类型"),
@@ -160,6 +163,7 @@ pub(super) struct Request {
     pub case_sensitive: bool,
     pub sort: Sort,
     pub mark: MarkFilter,
+    pub browse: Browse,
 }
 
 impl Default for Request {
@@ -173,6 +177,7 @@ impl Default for Request {
             case_sensitive: false,
             sort: Sort::Recent,
             mark: MarkFilter::All,
+            browse: Browse::default(),
         }
     }
 }
@@ -210,6 +215,154 @@ impl Source {
             Scope::Source(key) => &self.key() == key,
         }
     }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct Directory {
+    pub source: Source,
+    pub relative: PathBuf,
+}
+
+impl Directory {
+    pub fn key(&self) -> String {
+        format!("{}#dir={}", self.source.key(), encode_path(&self.relative))
+    }
+
+    pub fn label(&self) -> String {
+        if self.relative.as_os_str().is_empty() {
+            self.source.label()
+        } else {
+            format!(
+                "{} · {}",
+                self.source.label(),
+                jwm_file_core::display_native_name(self.relative.as_os_str())
+            )
+        }
+    }
+
+    pub fn from_key(key: &str, grants: &[Source]) -> Option<Self> {
+        let (source, relative) = key.rsplit_once("#dir=")?;
+        let source = grants.iter().find(|grant| grant.key() == source)?.clone();
+        Some(Self {
+            source,
+            relative: decode_path(relative)?,
+        })
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"source":self.source.key(),"path":encode_path(&self.relative)})
+    }
+
+    pub fn from_json(value: &serde_json::Value, grants: &[Source]) -> Option<Self> {
+        let source = value.get("source")?.as_str()?;
+        let relative = value.get("path")?.as_str()?;
+        Self::from_key(&format!("{source}#dir={relative}"), grants)
+    }
+}
+
+fn encode_path(path: &Path) -> String {
+    path.as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn decode_path(path: &str) -> Option<PathBuf> {
+    if path.len() > 8192 || path.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = path
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_vec(bytes));
+    (path.as_os_str().is_empty()
+        || path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_))))
+    .then_some(path)
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+pub(super) struct Browse {
+    pub project: Option<Directory>,
+    pub folder: Option<Directory>,
+    pub direct_only: bool,
+    pub age_days: u32,
+}
+
+impl Browse {
+    fn validate(&self, grants: &[Source]) -> bool {
+        if ![0, 1, 7, 30].contains(&self.age_days) {
+            return false;
+        }
+        for directory in [&self.project, &self.folder].into_iter().flatten() {
+            if !grants.contains(&directory.source)
+                || decode_path(&encode_path(&directory.relative)).as_ref()
+                    != Some(&directory.relative)
+            {
+                return false;
+            }
+        }
+        if let (Some(project), Some(folder)) = (&self.project, &self.folder) {
+            if project.source != folder.source || !folder.relative.starts_with(&project.relative) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn includes_source(&self, source: &Source) -> bool {
+        self.project
+            .as_ref()
+            .or(self.folder.as_ref())
+            .is_none_or(|directory| &directory.source == source)
+    }
+
+    fn matches(
+        &self,
+        source: &Source,
+        relative: &Path,
+        modified: Option<SystemTime>,
+        now: SystemTime,
+    ) -> bool {
+        if !self.includes_source(source) {
+            return false;
+        }
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| !relative.starts_with(&project.relative))
+        {
+            return false;
+        }
+        let folder = self
+            .folder
+            .as_ref()
+            .or(self.project.as_ref())
+            .map_or_else(|| Path::new(""), |directory| directory.relative.as_path());
+        if !relative.starts_with(folder) || self.direct_only && relative.parent() != Some(folder) {
+            return false;
+        }
+        self.age_days == 0
+            || modified.is_some_and(|modified| {
+                now.duration_since(modified).unwrap_or_default()
+                    <= Duration::from_secs(u64::from(self.age_days) * 86_400)
+            })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct DirectorySummary {
+    pub directory: Directory,
+    pub files: usize,
+    pub direct_files: usize,
+    pub project: bool,
 }
 
 #[derive(Clone)]
@@ -259,6 +412,7 @@ pub(super) struct Coverage {
     pub git_partial: bool,
     pub errors: Vec<String>,
     pub stale: bool,
+    navigation: Vec<DirectorySummary>,
 }
 
 impl Coverage {
@@ -271,6 +425,7 @@ impl Coverage {
             git_partial: false,
             errors: Vec::new(),
             stale: false,
+            navigation: Vec::new(),
         }
     }
 }
@@ -280,6 +435,7 @@ pub(super) struct Outcome {
     pub hits: Vec<Hit>,
     pub coverage: Vec<Coverage>,
     pub truncated: bool,
+    pub navigation: Vec<DirectorySummary>,
 }
 
 #[derive(Clone, Default)]
@@ -414,6 +570,9 @@ pub(super) async fn scan_with_cache(
     }
     let mut outcome = Outcome::default();
     let source_list = sources(space).await?;
+    if !request.browse.validate(&source_list) {
+        return Err("所选项目或目录的来源已改变，请重新选择。".into());
+    }
     cache.retain(&source_list);
     let remote_marks = gio::spawn_blocking(move || Store::from_environment()?.remote_marks(space))
         .await
@@ -426,7 +585,7 @@ pub(super) async fn scan_with_cache(
     let mut selected = false;
     for source in source_list
         .into_iter()
-        .filter(|source| source.matches(&request.scope))
+        .filter(|source| source.matches(&request.scope) && request.browse.includes_source(source))
     {
         selected = true;
         if cancel.is_cancelled() {
@@ -480,27 +639,15 @@ pub(super) async fn scan_with_cache(
                     // Filename mode also searches saved notes. Load the bounded
                     // inventory first so a note-only match is not discarded by
                     // the transport's path query before marks are joined.
-                    query: if request.mode == Mode::Filename {
-                        String::new()
-                    } else {
-                        request.query.trim().to_owned()
-                    },
-                    mode: if request.mode == Mode::Content {
-                        remote_search::Mode::Content
-                    } else {
-                        remote_search::Mode::Filename
-                    },
+                    query: String::new(),
+                    mode: remote_search::Mode::Filename,
                     case_sensitive: request.case_sensitive,
-                    kind: if request.mode == Mode::Filename {
-                        "all".into()
-                    } else {
-                        request.kind.clone()
-                    },
+                    kind: "all".into(),
                     tracked_only: request.tracked,
                 };
                 let live = match glib::future_with_timeout(
                     remaining,
-                    remote_search::scan_inventory(
+                    remote_search::scan_inventory_all(
                         vec![root.clone()],
                         parent,
                         &remote,
@@ -515,7 +662,31 @@ pub(super) async fn scan_with_cache(
                 if cancel.is_cancelled() {
                     return Err("已取消统一检索。".into());
                 }
-                remote_with_cache(root, &source, request, live, &remote_marks, cache)
+                if request.mode == Mode::Content {
+                    match live {
+                        Ok(remote) => {
+                            let remaining = MAX_SCAN_TIME.saturating_sub(started.elapsed());
+                            match glib::future_with_timeout(
+                                remaining,
+                                remote_content_result(
+                                    &source,
+                                    request,
+                                    remote,
+                                    &remote_marks,
+                                    &cancellation.child,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err("来源达到本次正文检索时间上限。".into()),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    remote_with_cache(root, &source, request, live, &remote_marks, cache)
+                }
             }
         };
         match result {
@@ -551,6 +722,12 @@ pub(super) async fn scan_with_cache(
             coverage.errors.push("此来源在查询期间已移除。".into());
         }
     }
+    outcome.navigation = outcome
+        .coverage
+        .iter()
+        .filter(|coverage| authorized.contains(&coverage.source))
+        .flat_map(|coverage| coverage.navigation.clone())
+        .collect();
     let mut seen = HashSet::new();
     outcome.hits.retain(|hit| seen.insert(hit.target.key()));
     sort_hits(&mut outcome.hits, request.sort);
@@ -603,6 +780,7 @@ fn remote_result(
     stale: Option<(String, u64)>,
 ) -> (Vec<Hit>, Coverage) {
     let is_stale = stale.is_some();
+    let navigation = remote_navigation(source, request, &remote.hits);
     let mut coverage = Coverage {
         source: source.clone(),
         observed: remote.observed,
@@ -611,6 +789,7 @@ fn remote_result(
         git_partial: remote.git_partial,
         errors: remote.failures,
         stale: is_stale,
+        navigation,
     };
     if let Some((error, age)) = stale {
         coverage.errors.push(format!(
@@ -621,8 +800,18 @@ fn remote_result(
         .hits
         .into_iter()
         .filter_map(|hit| {
+            let relative = remote_path(&hit.target)
+                .strip_prefix(remote_path(&hit.root))
+                .ok()?;
+            if !git_matches(request, hit.git_tracked)
+                || !request
+                    .browse
+                    .matches(source, relative, hit.modified, SystemTime::now())
+            {
+                return None;
+            }
             let kind = FileCategory::of_path(remote_path(&hit.target))
-                .or(request.tracked.then_some(FileCategory::Code))?;
+                .or(hit.git_tracked.then_some(FileCategory::Code))?;
             if !kind_matches(&request.kind, kind, remote_path(&hit.target)) {
                 return None;
             }
@@ -668,7 +857,7 @@ fn remote_result(
                 modified: hit.modified,
                 bytes: hit.bytes,
                 kind,
-                git_tracked: request.tracked,
+                git_tracked: hit.git_tracked,
                 rank,
                 mark,
                 project_mark,
@@ -677,6 +866,141 @@ fn remote_result(
         })
         .collect();
     (hits, coverage)
+}
+
+fn git_matches(request: &Request, tracked: bool) -> bool {
+    request.tracked == tracked
+        || (!request.tracked && request.mode == Mode::Filename && !request.query.trim().is_empty())
+}
+
+fn directory_summaries(
+    source: &Source,
+    files: impl IntoIterator<Item = PathBuf>,
+) -> Vec<DirectorySummary> {
+    let mut counts = BTreeMap::<PathBuf, (usize, usize)>::new();
+    for file in files {
+        let Some(parent) = file.parent() else {
+            continue;
+        };
+        for directory in parent.ancestors() {
+            if counts.len() >= MAX_NAVIGATION && !counts.contains_key(directory) {
+                continue;
+            }
+            let count = counts.entry(directory.to_path_buf()).or_default();
+            count.0 += 1;
+            if directory == parent {
+                count.1 += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(relative, (files, direct_files))| DirectorySummary {
+            project: relative.components().count() == 1,
+            directory: Directory {
+                source: source.clone(),
+                relative,
+            },
+            files,
+            direct_files,
+        })
+        .collect()
+}
+
+fn remote_navigation(
+    source: &Source,
+    request: &Request,
+    files: &[remote_search::Hit],
+) -> Vec<DirectorySummary> {
+    directory_summaries(
+        source,
+        files
+            .iter()
+            .filter(|hit| git_matches(request, hit.git_tracked))
+            .filter_map(|hit| {
+                remote_path(&hit.target)
+                    .strip_prefix(remote_path(&hit.root))
+                    .ok()
+                    .map(Path::to_path_buf)
+            }),
+    )
+}
+
+async fn remote_content_result(
+    source: &Source,
+    request: &Request,
+    mut inventory: remote_search::Outcome,
+    remote_marks: &HashMap<(String, String), RemoteMark>,
+    cancel: &gio::Cancellable,
+) -> Result<(Vec<Hit>, Coverage), String> {
+    let navigation = remote_navigation(source, request, &inventory.hits);
+    let mut matched = Vec::new();
+    let needle = remote_search::fold(request.query.trim(), request.case_sensitive);
+    let start = Instant::now();
+    for mut hit in inventory.hits.drain(..) {
+        if cancel.is_cancelled() {
+            return Err("已取消正文检索。".into());
+        }
+        let path = remote_path(&hit.target);
+        let Some(relative) = path.strip_prefix(remote_path(&hit.root)).ok() else {
+            continue;
+        };
+        let Some(kind) =
+            FileCategory::of_path(path).or(hit.git_tracked.then_some(FileCategory::Code))
+        else {
+            continue;
+        };
+        if !git_matches(request, hit.git_tracked)
+            || !kind_matches(&request.kind, kind, path)
+            || !request
+                .browse
+                .matches(source, relative, hit.modified, SystemTime::now())
+            || !content_path(path)
+            || hit
+                .bytes
+                .is_some_and(|bytes| bytes > MAX_CONTENT_BYTES as u64)
+        {
+            continue;
+        }
+        let mark = remote_marks
+            .get(&(hit.root.uri(), hit.target.uri()))
+            .map(Mark::from)
+            .unwrap_or_default();
+        let project_mark = remote_project(&hit.root, &hit.target)
+            .and_then(|project| remote_marks.get(&(hit.root.uri(), project.uri())))
+            .map(Mark::from)
+            .unwrap_or_default();
+        if !request.mark.matches(&mark, &project_mark) {
+            continue;
+        }
+        if inventory.content_files >= MAX_CONTENT_FILES || start.elapsed() >= MAX_SCAN_TIME {
+            inventory.truncated = true;
+            break;
+        }
+        inventory.content_files += 1;
+        match remote_search::content_hits(&hit.target, &needle, request.case_sensitive, cancel)
+            .await
+        {
+            Ok(Some((line, snippet))) => {
+                hit.line = Some(line);
+                hit.detail = format!("第 {line} 行 · {snippet}");
+                hit.rank = 0;
+                matched.push(hit);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if inventory.failures.len() < 12 {
+                    inventory
+                        .failures
+                        .push(format!("{} · {error}", hit.target.uri()));
+                }
+            }
+        }
+    }
+    inventory.hits = matched;
+    let (hits, mut coverage) = remote_result(source, request, inventory, remote_marks, None);
+    coverage.navigation = navigation;
+    Ok((hits, coverage))
 }
 
 struct LocalCancellation {
@@ -784,6 +1108,14 @@ fn scan_local_with_store(
     coverage.observed = files.files.len();
     coverage.partial = files.truncated;
     coverage.git_partial = files.git_partial;
+    coverage.navigation = directory_summaries(
+        &source,
+        files
+            .files
+            .iter()
+            .filter(|file| git_matches(&request, file.git_tracked))
+            .map(|file| file.relative.clone()),
+    );
     let mut hits = Vec::new();
     let needle = remote_search::fold(request.query.trim(), request.case_sensitive);
     let started = Instant::now();
@@ -796,8 +1128,14 @@ fn scan_local_with_store(
             coverage.errors.push("本地来源达到检索时间上限。".into());
             break;
         }
-        if file.git_tracked != request.tracked
+        if !git_matches(&request, file.git_tracked)
             || !kind_matches(&request.kind, file.category, &file.relative)
+            || !request.browse.matches(
+                &source,
+                &file.relative,
+                Some(file.modified),
+                SystemTime::now(),
+            )
         {
             continue;
         }
@@ -1023,6 +1361,109 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     #[test]
+    fn directory_identity_roundtrips_raw_names_and_rejects_revoked_grants() {
+        let root = Root {
+            path: "/reports".into(),
+            identity: vec![7; 32],
+        };
+        let source = Source::Local(root.clone());
+        let directory = Directory {
+            source: source.clone(),
+            relative: PathBuf::from(OsString::from_vec(b"run-\xff/reports".to_vec())),
+        };
+        assert!(
+            Directory::from_key(&directory.key(), std::slice::from_ref(&source))
+                == Some(directory.clone())
+        );
+        assert!(
+            Directory::from_json(&directory.to_json(), std::slice::from_ref(&source))
+                == Some(directory.clone())
+        );
+        assert!(Directory::from_key(&directory.key(), &[]).is_none());
+        let stale = Browse {
+            folder: Some(directory.clone()),
+            ..Browse::default()
+        };
+        assert!(!stale.validate(&[Source::Local(Root {
+            identity: vec![8; 32],
+            ..root
+        })]));
+        let malformed = serde_json::json!({"source":source.key(),"path":"2e2e2f736563726574"});
+        assert!(Directory::from_json(&malformed, &[source]).is_none());
+    }
+
+    #[test]
+    fn browse_scope_precedes_body_budget_and_time_kind_filters() {
+        let directory = std::env::temp_dir().join(format!(
+            "jwm-scoped-model-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        let path = directory.join("source");
+        fs::create_dir_all(path.join("A")).unwrap();
+        fs::create_dir_all(path.join("Z/reports/deeper")).unwrap();
+        for index in 0..MAX_CONTENT_FILES + 1 {
+            fs::write(path.join(format!("A/outside-{index}.md")), "common needle").unwrap();
+        }
+        fs::write(path.join("Z/reports/current.md"), "common needle").unwrap();
+        fs::write(path.join("Z/reports/old.md"), "common needle").unwrap();
+        fs::write(path.join("Z/reports/deeper/nested.md"), "common needle").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path.join("Z/reports/old.md"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(40 * 86_400))
+            .unwrap();
+        let mut store = Store::at(&directory.join("knowledge")).unwrap();
+        let space = store.create_space("Scoped inventory").unwrap();
+        let identity = jwm_knowledge::local_source::root_identity(&path).unwrap();
+        store
+            .allow_root(space, &path, &identity.key_bytes())
+            .unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        let source = Source::Local(root.clone());
+        let request = Request {
+            query: "common needle".into(),
+            mode: Mode::Content,
+            kind: "markdown".into(),
+            browse: Browse {
+                project: Some(Directory {
+                    source: source.clone(),
+                    relative: "Z".into(),
+                }),
+                folder: Some(Directory {
+                    source,
+                    relative: "Z/reports".into(),
+                }),
+                direct_only: true,
+                age_days: 7,
+            },
+            ..Request::default()
+        };
+        let (hits, coverage) =
+            scan_local_with_store(&store, space, root, request, &Cancellation::default()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "current.md");
+        assert_eq!(
+            coverage.content_files, 1,
+            "out-of-scope/old files never consume body budget"
+        );
+        assert!(
+            coverage
+                .navigation
+                .iter()
+                .any(|entry| entry.project && entry.directory.relative == Path::new("A"))
+        );
+        let folder = coverage
+            .navigation
+            .iter()
+            .find(|entry| entry.directory.relative == Path::new("Z/reports"))
+            .unwrap();
+        assert_eq!(folder.files, 3);
+        assert_eq!(folder.direct_files, 2);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn offline_inventory_is_explicitly_stale_scoped_and_never_reused_for_body_search() {
         let root = RemoteLocation::parse("sftp://alice@host.example/reports")
             .unwrap()
@@ -1042,6 +1483,7 @@ mod tests {
                 modified: None,
                 rank: 0,
                 bytes: Some(12),
+                git_tracked: false,
             }],
             observed: 1,
             ..remote_search::Outcome::default()
@@ -1406,6 +1848,87 @@ mod tests {
                     .await
                     .is_err()
             );
+        });
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires private SFTP fixture with scoped directories and Git index"]
+    fn native_federated_browse_scopes_raw_source_identity_before_queries() {
+        gtk::init().unwrap();
+        let remote = RemoteLocation::parse(&std::env::var("JWM_KNOWLEDGE_SFTP_FIXTURE").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&remote,RemoteLocation::Sftp {server,path} if server.contains("@127.0.0.1:")&&path.starts_with("/tmp"))
+        );
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        assert!(data.starts_with(std::env::temp_dir()));
+        let local = data.join("local-scoped");
+        fs::create_dir_all(local.join("scoped/reports/deeper")).unwrap();
+        for name in ["current.md", "old.md", "tracked.md"] {
+            fs::write(local.join("scoped/reports").join(name), "scope needle").unwrap();
+        }
+        fs::write(
+            local.join("scoped/reports/deeper/nested.md"),
+            "scope needle",
+        )
+        .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(local.join("scoped/reports/old.md"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(40 * 86_400))
+            .unwrap();
+        for args in [vec!["init", "-q"], vec!["add", "scoped/reports/tracked.md"]] {
+            let result = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&local)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Scoped mixed sources").unwrap();
+        let identity = jwm_knowledge::local_source::root_identity(&local).unwrap();
+        store
+            .allow_root(space, &local, &identity.key_bytes())
+            .unwrap();
+        store.add_remote_source(space, &remote.uri()).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.ScopedFederationAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        glib::MainContext::default().block_on(async {
+            let cancel=gio::Cancellable::new();
+            let request=Request {query:"tracked.md".into(),..Request::default()};
+            let tracked=scan(space,&window,&request,&cancel).await.unwrap();
+            assert_eq!(tracked.hits.len(),2,"filename query supplements assets with local and SSH tracked files");
+            assert!(tracked.hits.iter().all(|hit|hit.git_tracked));
+            let inventory=scan(space,&window,&Request::default(),&cancel).await.unwrap();
+            assert!(inventory.hits.iter().all(|hit|!hit.git_tracked));
+            assert!(inventory.navigation.iter().filter(|entry|entry.project&&entry.directory.relative==Path::new("scoped")).count()==2);
+            let source=Source::Sftp(remote.clone());
+            let project=Directory {source:source.clone(),relative:"scoped".into()};
+            let folder=Directory {source,relative:"scoped/reports".into()};
+            let scoped=Request {query:"scope needle".into(),mode:Mode::Content,browse:Browse {
+                project:Some(project),folder:Some(folder.clone()),direct_only:true,age_days:7,
+            },..Request::default()};
+            let result=scan(space,&window,&scoped,&cancel).await.unwrap();
+            assert_eq!(result.coverage.len(),1,"one source identity avoids connecting to unrelated roots");
+            assert_eq!(result.hits.len(),1);
+            assert_eq!(result.hits[0].name,"current.md");
+            assert!(matches!(result.hits[0].target,Target::Sftp {..}));
+            assert_eq!(result.coverage[0].content_files,1,"age/direct/Git filters apply before body reads");
+            let direct=scan(space,&window,&Request {tracked:true,browse:Browse {folder:Some(folder),direct_only:true,..Browse::default()},..Request::default()},&cancel).await.unwrap();
+            assert_eq!(direct.hits.len(),1);assert_eq!(direct.hits[0].name,"tracked.md");
         });
         window.close();
     }

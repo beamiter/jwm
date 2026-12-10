@@ -1,6 +1,6 @@
 //! Portable filter snapshots with explicit source grant validation.
 
-use super::{Location, Preferences, model};
+use super::{Location, Preferences, ResultLayout, model};
 use crate::remote_location::RemoteLocation;
 use gtk4::{gio, prelude::*};
 use jwm_knowledge::store::Root;
@@ -52,19 +52,21 @@ pub(in crate::knowledge_ui) fn snapshot(
         model::Scope::Sftp => json!({"kind":"sftp"}),
         model::Scope::Source(key) => json!({"kind":"source","key":key}),
     };
-    let grant = match saved.scope_grant {
-        Some(Grant::Local(root)) => {
-            json!({"kind":"local","path":root.path.as_os_str().as_bytes(),"identity":root.identity})
-        }
-        Some(Grant::Sftp(uri)) => json!({"kind":"sftp","uri":uri}),
-        None => Value::Null,
-    };
+    let grant = saved.scope_grant.as_ref().map_or(Value::Null, encode_grant);
+    let browse = &saved.preferences.browse;
     Ok(json!({
         "location":location,
         "filters":{
             "query":saved.preferences.query,"kind":saved.preferences.kind,"scope":scope,
             "sort":sort_id(saved.preferences.sort),"mark":saved.preferences.mark.id(),
+            "layout":saved.preferences.layout.id(),
             "content":saved.preferences.content,"case":saved.preferences.exact_case,"tracked":saved.preferences.tracked,
+            "browse": {
+                "project":browse.project.as_ref().map(encode_directory),
+                "folder":browse.folder.as_ref().map(encode_directory),
+                "direct":browse.direct_only,
+                "days":browse.age_days,
+            },
         },
         "scope_grant":grant,
     }))
@@ -123,25 +125,31 @@ impl Saved {
             content: filters.get("content")?.as_bool()?,
             exact_case: filters.get("case")?.as_bool()?,
             tracked: filters.get("tracked")?.as_bool()?,
+            layout: match filters.get("layout") {
+                None => ResultLayout::List,
+                Some(layout) => ResultLayout::from_id(layout.as_str()?)?,
+            },
+            browse: match filters.get("browse") {
+                None => model::Browse::default(),
+                Some(browse) => {
+                    let days = browse.get("days")?.as_u64()?;
+                    if ![0, 1, 7, 30].contains(&days) {
+                        return None;
+                    }
+                    model::Browse {
+                        project: read_optional_directory(browse.get("project")?)?,
+                        folder: read_optional_directory(browse.get("folder")?)?,
+                        direct_only: browse.get("direct")?.as_bool()?,
+                        age_days: days as u32,
+                    }
+                }
+            },
         };
         let grant = value.get("scope_grant")?;
         let scope_grant = if grant.is_null() {
             None
         } else {
-            Some(match grant.get("kind")?.as_str()? {
-                "local" => {
-                    let raw = serde_json::from_value::<Vec<u8>>(grant.get("path")?.clone()).ok()?;
-                    let identity =
-                        serde_json::from_value::<Vec<u8>>(grant.get("identity")?.clone()).ok()?;
-                    let path = PathBuf::from(OsString::from_vec(raw));
-                    if !path.is_absolute() || identity.is_empty() || identity.len() > 256 {
-                        return None;
-                    }
-                    Grant::Local(Root { path, identity })
-                }
-                "sftp" => Grant::Sftp(canonical_remote(grant.get("uri")?.as_str()?)?),
-                _ => return None,
-            })
+            Some(decode_grant(grant)?)
         };
         match (&preferences.scope, &scope_grant) {
             (model::Scope::Source(key), Some(Grant::Local(root)))
@@ -168,6 +176,21 @@ impl Saved {
                 return Err("此视图的 SSH 来源已移除。".into());
             }
         }
+        let browse = &self.preferences.browse;
+        if let (Some(project), Some(folder)) = (&browse.project, &browse.folder)
+            && (project.source != folder.source || !folder.relative.starts_with(&project.relative))
+        {
+            return Err("此视图的资料文件夹与项目不一致。".into());
+        }
+        for directory in [&browse.project, &browse.folder].into_iter().flatten() {
+            let enabled = match &directory.source {
+                model::Source::Local(root) => local.contains(root),
+                model::Source::Sftp(root) => remote.contains(&root.uri()),
+            };
+            if !enabled {
+                return Err("此视图的资料文件夹来源已移除或改变。".into());
+            }
+        }
         match &self.scope_grant {
             Some(Grant::Local(root)) if !local.contains(root) => {
                 Err("此视图的本地查询来源已移除或改变。".into())
@@ -180,7 +203,18 @@ impl Saved {
     }
 
     pub(in crate::knowledge_ui) fn validate_local_filesystem(&self) -> Result<(), String> {
-        if let Some(Grant::Local(root)) = &self.scope_grant {
+        let browse = &self.preferences.browse;
+        let scoped_local = [&browse.project, &browse.folder]
+            .into_iter()
+            .filter_map(|entry| match &entry.as_ref()?.source {
+                model::Source::Local(root) => Some(root),
+                model::Source::Sftp(_) => None,
+            });
+        let exact_scope = match &self.scope_grant {
+            Some(Grant::Local(root)) => Some(root),
+            _ => None,
+        };
+        for root in exact_scope.into_iter().chain(scoped_local) {
             if jwm_knowledge::local_source::root_identity(&root.path)
                 .map_err(|error| error.to_string())?
                 .key_bytes()
@@ -192,6 +226,51 @@ impl Saved {
         }
         Ok(())
     }
+}
+
+fn encode_grant(grant: &Grant) -> Value {
+    match grant {
+        Grant::Local(root) => {
+            json!({"kind":"local","path":root.path.as_os_str().as_bytes(),"identity":root.identity})
+        }
+        Grant::Sftp(uri) => json!({"kind":"sftp","uri":uri}),
+    }
+}
+
+fn decode_grant(grant: &Value) -> Option<Grant> {
+    Some(match grant.get("kind")?.as_str()? {
+        "local" => {
+            let raw = serde_json::from_value::<Vec<u8>>(grant.get("path")?.clone()).ok()?;
+            let identity =
+                serde_json::from_value::<Vec<u8>>(grant.get("identity")?.clone()).ok()?;
+            let path = PathBuf::from(OsString::from_vec(raw));
+            if !path.is_absolute() || identity.is_empty() || identity.len() > 256 {
+                return None;
+            }
+            Grant::Local(Root { path, identity })
+        }
+        "sftp" => Grant::Sftp(canonical_remote(grant.get("uri")?.as_str()?)?),
+        _ => return None,
+    })
+}
+
+fn encode_directory(directory: &model::Directory) -> Value {
+    let grant = match &directory.source {
+        model::Source::Local(root) => Grant::Local(root.clone()),
+        model::Source::Sftp(root) => Grant::Sftp(root.uri()),
+    };
+    json!({"directory":directory.to_json(),"grant":encode_grant(&grant)})
+}
+
+fn read_optional_directory(value: &Value) -> Option<Option<model::Directory>> {
+    if value.is_null() {
+        return Some(None);
+    }
+    let source = match decode_grant(value.get("grant")?)? {
+        Grant::Local(root) => model::Source::Local(root),
+        Grant::Sftp(uri) => model::Source::Sftp(RemoteLocation::parse(&uri)?.ok()?),
+    };
+    model::Directory::from_json(value.get("directory")?, &[source]).map(Some)
 }
 
 fn find_grant(key: &str, local: &[Root], remote: &[String]) -> Option<Grant> {
@@ -241,6 +320,16 @@ mod tests {
             content: true,
             exact_case: true,
             tracked: true,
+            layout: ResultLayout::Gallery,
+            browse: model::Browse {
+                folder: Some(model::Directory {
+                    source: model::Source::Local(root.clone()),
+                    relative: PathBuf::from("nested/reports"),
+                }),
+                direct_only: true,
+                age_days: 7,
+                ..model::Browse::default()
+            },
         };
         let value = snapshot(
             &Location::All,
@@ -311,6 +400,17 @@ impl super::Pane {
             content: self.mode.active_id().as_deref() == Some("content"),
             exact_case: self.exact_case.is_active(),
             tracked: self.tracked.is_active(),
+            layout: self.result_layout(),
+            browse: model::Browse {
+                project: self.directory(&self.projects),
+                folder: self.directory(&self.folders),
+                direct_only: self.direct.is_active(),
+                age_days: self
+                    .since
+                    .active_id()
+                    .and_then(|id| id.parse().ok())
+                    .unwrap_or_default(),
+            },
         }
     }
 }
