@@ -106,6 +106,7 @@ def main():
     def capture(name):
         time.sleep(.6)  # Capture the settled card/selection, not an opening animation frame.
         subprocess.run(["import","-window","root",str(out/(name+".png"))],env=env,check=True,capture_output=True,timeout=5)
+    render_trace=None
     try:
         bus=private/"bus.conf";bus.write_text('<busconfig><type>session</type><listen>unix:tmpdir='+env["XDG_RUNTIME_DIR"]+'</listen><policy context="default"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>')
         bus_log=out/"bus.log";children.spawn(["dbus-daemon","--nofork","--print-address=1","--config-file="+str(bus)],env,bus_log)
@@ -148,7 +149,23 @@ def main():
         if args.probe_scroll_press:
             fixture.command(path,"set_config",{"key":"appearance.ui_theme","value":"glass"})
             wait(lambda:query("get_ui_theme")["theme"]=="glass","glass theme")
-            trace=out/"jwm.log"
+            # flexi_logger sends DEBUG to its PID-scoped file, not the
+            # Info-only stdout captured by Children.spawn.
+            def owned_trace():
+                leaf=f"jwm-logs-{os.geteuid()}"
+                stem=f"jwm_jwm_bar_global_*_p{wm.pid}"
+                for directory in (Path("/var/tmp")/leaf,Path(tempfile.gettempdir())/leaf):
+                    hits=sorted(
+                        (p for pattern in (stem+".log",stem+"_*.log") for p in directory.glob(pattern)
+                         if p.is_file() and not p.is_symlink()),
+                        key=lambda p:p.stat().st_mtime_ns,
+                        reverse=True,
+                    )
+                    if hits:
+                        return hits[0]
+                return None
+            render_trace=wait(owned_trace,"fixture's owned renderer log")
+            trace=render_trace
             fields=re.compile(r"scroll_thumb x=([\d.]+) y=([\d.]+) w=([\d.]+) h=([\d.]+) pressure=([\d.]+) inset=([\d.]+) pressed=(true|false) motion=(true|false)")
             def records(offset):
                 with trace.open() as log:
@@ -272,7 +289,11 @@ def main():
         except Exception:pass
         raise
     finally:
-        children.close();(out/"result.json").write_text(json.dumps(report,indent=2)+"\n");shutil.rmtree(private)
+        children.close()
+        if render_trace is not None and render_trace.is_file():
+            shutil.copyfile(render_trace,out/"render-trace.log")
+        (out/"result.json").write_text(json.dumps(report,indent=2)+"\n")
+        shutil.rmtree(private)
 
 
 if __name__=="__main__":main()

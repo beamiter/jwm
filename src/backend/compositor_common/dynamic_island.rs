@@ -542,7 +542,9 @@ impl ScrollThumbPress {
             .last_tick
             .replace(now)
             .filter(|_| !changed)
-            .map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32());
+            .map_or(0.0, |last| {
+                now.saturating_duration_since(last).as_secs_f32()
+            });
         if !motion {
             self.spring = Spring::at(target);
             return (target / TRAVEL, false);
