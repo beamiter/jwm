@@ -30,21 +30,24 @@ jobs:
           test "$(git rev-parse HEAD^1)" = "18f0f6ea9823efb11e32ecc9d212afa30f5b7616"
           audit="$RUNNER_TEMP/files-clippy-receipt"
           mkdir -p "$audit"
-          { git rev-parse HEAD HEAD^1 HEAD^2; rustc --version --verbose; cargo clippy --version; } >"$audit/source.txt"
+          # Root rust-toolchain.toml overrides installer defaults; pass the
+          # toolchain explicitly and pin its identity before producing evidence.
+          test "$(rustc +1.92.0 --version | awk '{print $2}')" = "1.92.0"
+          { git rev-parse HEAD HEAD^1 HEAD^2; rustc +1.92.0 --version --verbose; cargo +1.92.0 clippy --version; } >"$audit/source.txt"
           test -z "$(git status --porcelain)"
           package=crates/jwm_files/Cargo.toml
           before=0
           fixed=0
           after=0
-          cargo clippy --manifest-path "$package" --locked --all-targets --message-format=json -- -D warnings             >"$audit/before.jsonl" 2>"$audit/before.log" || before=$?
+          cargo +1.92.0 clippy --manifest-path "$package" --locked --all-targets --message-format=json -- -D warnings             >"$audit/before.jsonl" 2>"$audit/before.log" || before=$?
           # This scratch command proposes machine-applicable edits only.
           # The before/after strict runs both retain -D warnings.
-          cargo clippy --fix --manifest-path "$package" --locked --all-targets --no-deps             >"$audit/fix.log" 2>&1 || fixed=$?
+          cargo +1.92.0 clippy --fix --manifest-path "$package" --locked --all-targets --no-deps             >"$audit/fix.log" 2>&1 || fixed=$?
           # An accepted no-op removal can leave whitespace; normalize it
           # before checking the candidate diff. Treat out-of-scope format
           # changes the same way as out-of-scope automatic repairs.
           fmt=0
-          cargo fmt --manifest-path "$package" >"$audit/fmt.log" 2>&1 || fmt=$?
+          cargo +1.92.0 fmt --manifest-path "$package" >"$audit/fmt.log" 2>&1 || fmt=$?
           git diff --name-only >"$audit/changed-files.txt"
           if grep -qv '^crates/jwm_files/src/' "$audit/changed-files.txt"; then
             echo "Unexpected path modified by the diagnostic; refusing to export edits." >&2
@@ -52,7 +55,7 @@ jobs:
           fi
           git diff --check
           git diff -- crates/jwm_files/src >"$audit/suggested.patch"
-          cargo clippy --manifest-path "$package" --locked --all-targets --message-format=json -- -D warnings             >"$audit/after.jsonl" 2>"$audit/after.log" || after=$?
+          cargo +1.92.0 clippy --manifest-path "$package" --locked --all-targets --message-format=json -- -D warnings             >"$audit/after.jsonl" 2>"$audit/after.log" || after=$?
           printf 'strict_before=%s\nautofix=%s\nstrict_after=%s\n' "$before" "$fixed" "$after" | tee "$audit/results.txt"
           test "$fmt" -eq 0 && test "$after" -eq 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
