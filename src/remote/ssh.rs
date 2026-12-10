@@ -781,10 +781,10 @@ fn peer_label_with_jpeg_override(options: &SshOptions, jpeg_only: bool) -> Strin
     };
     use sha2::{Digest, Sha256};
     // Preserve the existing identity for plain grabs and hover-to-grab.
-    let edge_release = if options.seamless_input == Some(SeamlessInput::Click) {
-        ";edge_release=click"
-    } else {
-        ""
+    let edge_release = match options.seamless_input {
+        Some(SeamlessInput::Click) => ";edge_release=click",
+        Some(SeamlessInput::ClickIfAvailable) => ";edge_release=click-if-available",
+        _ => "",
     };
     // Automatic negotiation and its fallback keep the legacy session identity.
     let codec = match (
@@ -1469,15 +1469,21 @@ mod tests {
         seamless.seamless_input = Some(SeamlessInput::Hover);
         let mut click = base.clone();
         click.seamless_input = Some(SeamlessInput::Click);
+        let mut picker_click = base.clone();
+        picker_click.seamless_input = Some(SeamlessInput::ClickIfAvailable);
         assert!(!same_session_policy(
             &peer_label(&seamless),
             &peer_label(&click)
+        ));
+        assert!(!same_session_policy(
+            &peer_label(&click),
+            &peer_label(&picker_click)
         ));
         let mut ungrabbed = base.clone();
         ungrabbed.grab_input = false;
         let mut escape = base.clone();
         escape.escape_key = "F11".into();
-        for changed in [seamless, click, ungrabbed, escape] {
+        for changed in [seamless, click, picker_click, ungrabbed, escape] {
             // Both requesting new behavior and withdrawing old behavior must
             // fail explicitly, even if a monitor change would otherwise close
             // the old viewer. Never silently retain an old escape shortcut.

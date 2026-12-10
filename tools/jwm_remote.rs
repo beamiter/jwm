@@ -2032,6 +2032,16 @@ mod tests {
                     command,
                     "desk",
                     "--grab-input",
+                    "--seamless-input=click-if-available"
+                ])
+                .is_err()
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "jwm-remote",
+                    command,
+                    "desk",
+                    "--grab-input",
                     "--seamless-input",
                     "--view-only"
                 ])

@@ -1774,7 +1774,12 @@ fn run_client_session(
                 "jwm-remote: seamless input: enter remote image to control, leave to release; Ctrl+Super+{} releases until you leave and enter again",
                 options.escape_key
             );
-        } else if options.seamless_input == Some(SeamlessInput::Click) {
+        } else if hello.pointer_enabled
+            && matches!(
+                options.seamless_input,
+                Some(SeamlessInput::Click | SeamlessInput::ClickIfAvailable)
+            )
+        {
             eprintln!(
                 "jwm-remote: click the remote image to control. Move out of the image or press Ctrl+Super+{} to release input",
                 options.escape_key
