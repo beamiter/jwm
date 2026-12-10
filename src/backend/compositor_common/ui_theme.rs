@@ -1101,7 +1101,12 @@ mod tests {
             assert!(palette.control_lens(24.0, f32::INFINITY).is_none());
         }
         assert!(UiTheme::Paper.palette().control_lens(36.0, 1.0).is_none());
-        assert!(UiTheme::Material.palette().control_lens(36.0, 0.0).is_none());
+        assert!(
+            UiTheme::Material
+                .palette()
+                .control_lens(36.0, 0.0)
+                .is_none()
+        );
     }
 
     #[test]
