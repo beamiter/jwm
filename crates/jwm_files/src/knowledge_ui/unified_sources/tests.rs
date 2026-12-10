@@ -77,6 +77,20 @@ fn native_unified_locations_preview_and_batch() {
         || count(&list) == 2,
         "supported body queries merge local and SSH matches",
     );
+    let layout: gtk::ComboBoxText = named(root, "jwm-knowledge-unified-layout");
+    assert!(layout.set_active_id(Some("grouped")));
+    wait(
+        || {
+            list.row_at_index(0)
+                .is_some_and(|row| row.header().is_some())
+                && list
+                    .row_at_index(1)
+                    .is_some_and(|row| row.header().is_some())
+        },
+        "grouped results separate the two exact source projects",
+    );
+    assert!(layout.set_active_id(Some("list")));
+    assert_eq!(query.text(), "mixed needle");
 
     let local_row = row_with(&list, "local-review.md");
     list.select_row(Some(&local_row));

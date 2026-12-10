@@ -38,6 +38,15 @@ pub struct WalkSummary {
     /// Mount boundaries intentionally outside the selected root's search scope.
     pub excluded_mounts: usize,
     pub incomplete: bool,
+    /// A failure or work limit prevented a complete traversal inside the chosen depth.
+    pub incomplete_within_depth: bool,
+}
+
+impl WalkSummary {
+    fn note_incomplete(&mut self) {
+        self.incomplete = true;
+        self.incomplete_within_depth = true;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -381,7 +390,7 @@ fn walk_from(
             Ok(dir) => dir,
             Err(error) if depth == 0 => return Err(root_error(error.into())),
             Err(_) => {
-                summary.incomplete = true;
+                summary.note_incomplete();
                 summary.skipped += 1;
                 continue;
             }
@@ -401,7 +410,7 @@ fn walk_from(
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(_) => {
-                    summary.incomplete = true;
+                    summary.note_incomplete();
                     summary.skipped += 1;
                     break; // bounded even if an underlying readdir repeats an error
                 }
@@ -412,7 +421,7 @@ fn walk_from(
                 continue;
             }
             if summary.observed_names >= options.entries {
-                summary.incomplete = true;
+                summary.note_incomplete();
                 break 'walk;
             }
             summary.observed_names += 1;
@@ -421,7 +430,7 @@ fn walk_from(
             }
             let path = relative.join(OsStr::from_bytes(raw));
             if path.as_os_str().len() > MAX_PATH {
-                summary.incomplete = true;
+                summary.note_incomplete();
                 summary.skipped += 1;
                 continue;
             }
@@ -435,19 +444,19 @@ fn walk_from(
                     continue;
                 }
                 Err(_) => {
-                    summary.incomplete = true;
+                    summary.note_incomplete();
                     summary.skipped += 1;
                     continue;
                 }
             };
             let Ok(stat) = fs::fstat(&candidate) else {
-                summary.incomplete = true;
+                summary.note_incomplete();
                 summary.skipped += 1;
                 continue;
             };
             let id = identity(&stat);
             if id.device != expected_root.device {
-                summary.incomplete = true;
+                summary.note_incomplete();
                 summary.skipped += 1;
                 continue;
             }
@@ -459,10 +468,11 @@ fn walk_from(
                 parent_identity: expected_dir,
             });
             if recursive && file_kind == FileKind::Directory {
-                if depth >= options.depth
-                    || summary.read_directories + pending.len() >= options.directories
-                {
+                if depth >= options.depth {
                     summary.incomplete = true;
+                    summary.skipped += 1;
+                } else if summary.read_directories + pending.len() >= options.directories {
+                    summary.note_incomplete();
                     summary.skipped += 1;
                 } else {
                     pending.push((path, id, depth + 1));
@@ -486,7 +496,7 @@ fn walk_from(
         .and_then(|fd| fs::fstat(&fd))
         .is_ok_and(|stat| identity(&stat) == expected_dir);
         if !still_here {
-            summary.incomplete = true;
+            summary.note_incomplete();
             summary.skipped += 1;
         }
     }

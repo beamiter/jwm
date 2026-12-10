@@ -370,6 +370,39 @@ pub fn update_files_view_preferences(
     Ok(updated)
 }
 
+const MEDIA_LOOP_RECORD: &str = "media-loop-v1";
+const MEDIA_LOOP_MAGIC: &[u8; 8] = b"JWMLOOP1";
+
+/// Read the explicit whole-video loop choice without creating state. The legacy
+/// view/session formats remain independent and byte-for-byte unchanged.
+pub fn read_files_media_loop(base: &DirectoryHandle) -> io::Result<bool> {
+    let dir = open_private(base, false)?;
+    let bytes = read_record(&dir, MEDIA_LOOP_RECORD, 9)?;
+    if bytes.len() != 9 || &bytes[..8] != MEDIA_LOOP_MAGIC || bytes[8] > 1 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Invalid Files media loop preference",
+        ));
+    }
+    Ok(bytes[8] == 1)
+}
+
+/// Persist only an explicit toggle, under the same pinned private-directory
+/// lock and atomic record writer as normal Files view preferences.
+pub fn write_files_media_loop(base: &DirectoryHandle, enabled: bool) -> io::Result<()> {
+    let dir = open_private(base, true)?;
+    fs::flock(&dir, fs::FlockOperation::LockExclusive)?;
+    match read_record(&dir, MEDIA_LOOP_RECORD, 9) {
+        Ok(_) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {}
+        Err(error) => return Err(error),
+    }
+    let mut bytes = [0; 9];
+    bytes[..8].copy_from_slice(MEDIA_LOOP_MAGIC);
+    bytes[8] = u8::from(enabled);
+    write_record(&dir, MEDIA_LOOP_RECORD, &bytes)
+}
+
 struct TempFile<'a> {
     dir: &'a OwnedFd,
     name: String,
@@ -478,6 +511,58 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn media_loop_is_explicit_private_and_independent_of_legacy_records() {
+        let root = Fixture::new();
+        let base = root.base();
+        assert_eq!(
+            read_files_media_loop(&base).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert!(!root.0.join(DIRECTORY).exists());
+        write_files_tab_state(&base, b"exact legacy session").unwrap();
+        let view = update_files_view_preferences(
+            &base,
+            FilesViewPreferencePatch {
+                icons: Some(true),
+                details: Some(true),
+                order: Some(DirectoryOrder::ModifiedDescending),
+            },
+        )
+        .unwrap();
+        let view_bytes = std::fs::read(root.0.join(DIRECTORY).join(VIEW_RECORD)).unwrap();
+        write_files_media_loop(&base, true).unwrap();
+        assert!(read_files_media_loop(&base).unwrap());
+        write_files_media_loop(&base, false).unwrap();
+        assert!(!read_files_media_loop(&base).unwrap());
+        assert_eq!(read_files_view_preferences(&base).unwrap(), view);
+        assert_eq!(
+            std::fs::read(root.0.join(DIRECTORY).join(VIEW_RECORD)).unwrap(),
+            view_bytes
+        );
+        assert_eq!(
+            read_files_tab_state(&base).unwrap(),
+            b"exact legacy session"
+        );
+        let record = root.0.join(DIRECTORY).join(MEDIA_LOOP_RECORD);
+        std::fs::write(&record, b"JWMLOOP1x").unwrap();
+        assert_eq!(
+            read_files_media_loop(&base).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        write_files_media_loop(&base, true).unwrap();
+        assert!(read_files_media_loop(&base).unwrap());
+        std::fs::remove_file(&record).unwrap();
+        let outside = root.0.join("outside");
+        std::fs::write(&outside, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, &record).unwrap();
+        assert_eq!(
+            write_files_media_loop(&base, false).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
     }
 
     #[test]

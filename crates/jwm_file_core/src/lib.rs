@@ -205,8 +205,9 @@ pub use scan_worker::{ScanCommit, ScanId, ScanPreview, ScanReply, ScanWorker};
 #[cfg(target_os = "linux")]
 pub use session_state_file::{
     FILES_TAB_STATE_CAP, FilesViewPreferencePatch, FilesViewPreferences,
-    open_files_operation_state_root, open_files_state_root, read_files_tab_state,
-    read_files_view_preferences, update_files_view_preferences, write_files_tab_state,
+    open_files_operation_state_root, open_files_state_root, read_files_media_loop,
+    read_files_tab_state, read_files_view_preferences, update_files_view_preferences,
+    write_files_media_loop, write_files_tab_state,
 };
 #[cfg(target_os = "linux")]
 pub use terminal_handoff::{TerminalChildSetup, TerminalHandoff, TerminalLocator};

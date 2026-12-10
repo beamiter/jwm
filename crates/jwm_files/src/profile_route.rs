@@ -238,6 +238,24 @@ pub(super) fn list(uri: &str, cancel: &gio::Cancellable) -> Result<Vec<RemoteEnt
     Ok(entries)
 }
 
+/// Stream one checked directory without retaining its entries.
+pub(super) fn visit_directory(
+    uri: &str,
+    cancel: &gio::Cancellable,
+    visitor: impl FnMut(RemoteEntry) -> bool,
+) -> Result<bool, String> {
+    let location = parse(uri)?;
+    let (profile, path) = checked(&location, Access::Data)?.ok_or("SSH 来源无效。")?;
+    let client = connect(&profile, cancel, true, None)?;
+    verify_directories(&client, &path, cancel)?;
+    let complete = client
+        .visit_directory(&path, cancel, visitor)
+        .map_err(message)?;
+    verify_directories(&client, &path, cancel)?;
+    checked(&location, Access::Data)?;
+    Ok(complete)
+}
+
 pub(super) fn lstat(
     uri: &str,
     cancel: &gio::Cancellable,

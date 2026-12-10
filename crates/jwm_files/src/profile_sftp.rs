@@ -53,9 +53,7 @@ impl fmt::Display for Error {
             Self::Disconnected => f.write_str("SSH 连接已断开或认证失败。"),
             Self::Cancelled => f.write_str("操作已取消。"),
             Self::Timeout => f.write_str("SSH 操作超时。"),
-            Self::HostKey => {
-                f.write_str("SSH 主机密钥未获信任或已更改。请核对主机指纹。")
-            }
+            Self::HostKey => f.write_str("SSH 主机密钥未获信任或已更改。请核对主机指纹。"),
             Self::Status(code) => write!(f, "SFTP 操作失败（状态 {code}）。"),
         }
     }
@@ -343,6 +341,88 @@ impl Client {
             Err(e) => Err(e),
         }
     }
+    pub(crate) fn visit_directory(
+        &self,
+        path: &Path,
+        cancel: &gio::Cancellable,
+        mut visitor: impl FnMut(RemoteEntry) -> bool,
+    ) -> Result<bool> {
+        let raw = path_bytes(path)?;
+        let mut s = self.lock(cancel)?;
+        s.ancestors(path, cancel)?;
+        if s.attrs(7, raw, cancel)?.kind != RemoteEntryKind::Directory {
+            return Err(Error::PermissionDenied);
+        }
+        let handle = s.handle(11, |p| p.string(raw), cancel)?;
+        let result = (|| {
+            let mut complete = true;
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let mut pages = 0;
+            loop {
+                pages += 1;
+                if pages > 1_000_000 || Instant::now() >= deadline {
+                    return Err(Error::Timeout);
+                }
+                let bytes = s.request(12, |p| p.string(&handle), cancel)?;
+                let mut v = Values::new(&bytes);
+                let kind = v.byte()?;
+                v.u32()?;
+                if kind == 101 {
+                    match protocol::status(&mut v) {
+                        Err(Error::Eof) => break,
+                        Err(e) => return Err(e),
+                        Ok(()) => return Err(Error::Protocol("SFTP 目录响应缺少条目。")),
+                    }
+                }
+                if kind != 104 {
+                    return Err(Error::Protocol("SFTP 目录响应无效。"));
+                }
+                let count = v.u32()? as usize;
+                if count > 8192 {
+                    return Err(Error::Protocol("远端目录条目过多。"));
+                }
+                for _ in 0..count {
+                    let name = v.string()?;
+                    v.string()?;
+                    let attrs = v.metadata()?;
+                    if name == b"." || name == b".." {
+                        continue;
+                    }
+                    if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
+                        return Err(Error::Protocol("远端文件名无效。"));
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    if !visitor(RemoteEntry {
+                        name: OsStr::from_bytes(name).to_os_string(),
+                        kind: attrs.kind,
+                        size: attrs.size,
+                        modified: attrs.modified,
+                    }) {
+                        complete = false;
+                        break;
+                    }
+                }
+                if !complete {
+                    break;
+                }
+                v.end()?;
+            }
+            if s.attrs(7, raw, cancel)?.kind != RemoteEntryKind::Directory {
+                return Err(Error::PermissionDenied);
+            }
+            Ok(complete)
+        })();
+        let closed = s.close(&handle, cancel);
+        match result {
+            Ok(complete) => {
+                closed?;
+                Ok(complete)
+            }
+            Err(e) => Err(e),
+        }
+    }
     pub(crate) fn open(&self, path: &Path, cancel: &gio::Cancellable) -> Result<Reader> {
         let raw = path_bytes(path)?;
         let mut s = self.lock(cancel)?;
@@ -489,6 +569,58 @@ mod tests {
             Err(Error::Cancelled)
         ));
     }
+    #[test]
+    #[ignore = "private large-directory streaming fixture only"]
+    fn native_profile_sftp_streams_beyond_retained_inventory_and_directory_cap() {
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("JWM_PROFILE_SFTP_TEST_ARGV").unwrap()).unwrap();
+        let root =
+            std::path::PathBuf::from(std::env::var_os("JWM_PROFILE_SFTP_TEST_ROOT").unwrap())
+                .join("history");
+        let cancel = gio::Cancellable::new();
+        let client =
+            Client::connect(args.into_iter().map(Into::into).collect(), None, &cancel).unwrap();
+        let mut count = 0usize;
+        let mut late = false;
+        assert!(
+            client
+                .visit_directory(&root, &cancel, |entry| {
+                    assert_eq!(entry.kind, RemoteEntryKind::File);
+                    count += 1;
+                    late |= entry.name == "file-120049.md";
+                    true
+                })
+                .unwrap()
+        );
+        assert_eq!(count, 120050);
+        assert!(late);
+        assert!(client.is_usable());
+        let mut stopped = 0;
+        assert!(
+            !client
+                .visit_directory(&root, &cancel, |_| {
+                    stopped += 1;
+                    stopped < 11
+                })
+                .unwrap()
+        );
+        assert_eq!(stopped, 11);
+        assert!(client.is_usable());
+        let mut rows = 0;
+        let interrupted = gio::Cancellable::new();
+        assert!(matches!(
+            client.visit_directory(&root, &interrupted, |_| {
+                rows += 1;
+                if rows == 11 {
+                    interrupted.cancel();
+                }
+                true
+            }),
+            Err(Error::Cancelled)
+        ));
+        assert!(!client.is_usable());
+    }
+
     #[test]
     #[ignore = "private first-host trust fixture only"]
     fn native_interactive_first_host_trust() {

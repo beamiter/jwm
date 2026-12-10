@@ -282,6 +282,7 @@ pub use source_marks::{AssetLabel, SourceMark, SourceMarkPatch};
 mod source_views;
 pub use source_views::SourceView;
 
+mod batch_sources;
 mod remote_marks;
 mod remote_sources;
 pub use remote_marks::{

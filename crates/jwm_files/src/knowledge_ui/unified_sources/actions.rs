@@ -9,6 +9,7 @@ pub(super) struct Actions {
     copy: gtk::Button,
     locate: gtk::Button,
     separate: gtk::Button,
+    system: gtk::Button,
 }
 
 impl Actions {
@@ -21,7 +22,8 @@ impl Actions {
         let copy = super::button("复制位置", "copy-location");
         let locate = super::button("在来源中定位", "locate-source");
         let separate = super::button("新窗口预览", "separate-preview");
-        for action in [&copy, &locate, &separate] {
+        let system = super::button("用系统应用打开", "system-open");
+        for action in [&copy, &locate, &separate, &system] {
             contents.append(action);
         }
         popover.set_child(Some(&contents));
@@ -31,6 +33,7 @@ impl Actions {
             copy,
             locate,
             separate,
+            system,
         }
     }
 
@@ -39,6 +42,33 @@ impl Actions {
     }
 
     pub(super) fn connect(&self, pane: &Rc<Pane>) {
+        let weak = Rc::downgrade(pane);
+        self.system.connect_clicked(move |_| {
+            let Some(pane) = weak.upgrade() else { return };
+            pane.actions.menu.popdown();
+            let (Some(space), Some(target), Some(view)) = (
+                pane.space(),
+                selected_target(&pane),
+                pane.view.borrow().upgrade(),
+            ) else {
+                return;
+            };
+            match target {
+                model::Target::Local { file, .. } => {
+                    super::super::source_browser::tools::system_open_file(&view, space, file);
+                }
+                model::Target::Sftp { root, target } => {
+                    if !pane
+                        .remote_preview
+                        .get()
+                        .is_some_and(|preview| preview.open_selected_file(root, target))
+                    {
+                        pane.summary
+                            .set_text("远程文件正在核对，请在预览载入后打开。");
+                    }
+                }
+            }
+        });
         let weak = Rc::downgrade(pane);
         self.copy.connect_clicked(move |button| {
             if let Some(pane) = weak.upgrade()
