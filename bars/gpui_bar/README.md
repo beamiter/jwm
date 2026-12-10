@@ -51,7 +51,7 @@ any resolved dependency sourced from the Zed monorepo. It checks both GPUI
 bars. Upgrade the pinned framework/platform pair together with the component
 bar's compatible toolkit version, then verify both graphs.
 
-CI also launches both bars in isolated Xvfb and headless Weston sessions;
+CI also launches both bars in isolated Xvfb and headless Sway sessions;
 it checks an X11 mapping and a Wayland buffer commit on the bar's own surface.
 Those software-rendered startup checks do not cover physical display output,
 input, four-edge resizing, or composited transparency.

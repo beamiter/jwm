@@ -366,7 +366,7 @@ jobs:
         if: ${{ matrix.name == 'gpui' || matrix.name == 'gpui-component' }}
         run: |
           sudo apt-get install -y --no-install-recommends \
-            xvfb xauth xdotool weston mesa-vulkan-drivers fonts-dejavu-core
+            xvfb xauth xdotool sway wayland-utils mesa-vulkan-drivers fonts-dejavu-core
 
       - name: Run native GPUI tests and smoke
         if: ${{ matrix.name == 'gpui' || matrix.name == 'gpui-component' }}

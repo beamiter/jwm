@@ -30,8 +30,14 @@ echo "No visible X11 window for $2" >&2
 exit 1
 X11
 
-weston --no-config --backend=headless-backend.so --socket=gpui-ci \
-  --width=1280 --height=720 --idle-time=0 --use-pixman >"$scratch/weston.log" 2>&1 &
+# GPUI requires wl_seat even if the smoke test never sends input.
+# The Weston headless backend advertises none. Use an isolated Sway seat.
+cat >"$scratch/sway.conf" <<'SWAY'
+output * mode 1280x720
+seat seat0 fallback true
+SWAY
+WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman \
+  sway --config "$scratch/sway.conf" >"$scratch/sway.log" 2>&1 &
 compositor=$!
 client=""
 cleanup_wayland() {
@@ -41,13 +47,22 @@ cleanup_wayland() {
   rm -rf "$scratch"
 }
 trap cleanup_wayland EXIT
+display=""
 for _ in $(seq 1 100); do
-  [[ -S "$XDG_RUNTIME_DIR/gpui-ci" ]] && break
+  for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+    if [[ -S "$socket" ]]; then display="$(basename "$socket")"; break; fi
+  done
+  [[ -n "$display" ]] && break
   kill -0 "$compositor" 2>/dev/null || break
   sleep .1
 done
-if [[ ! -S "$XDG_RUNTIME_DIR/gpui-ci" ]]; then cat "$scratch/weston.log"; exit 1; fi
-WAYLAND_DISPLAY=gpui-ci WAYLAND_DEBUG=client "$binary" "$scratch/missing-ring" >"$scratch/wayland.log" 2>&1 &
+if [[ -z "$display" ]]; then cat "$scratch/sway.log"; exit 1; fi
+if ! WAYLAND_DISPLAY="$display" timeout 5s wayland-info >"$scratch/globals.log" ||
+   ! grep -Fq "'wl_seat'" "$scratch/globals.log"; then
+  cat "$scratch/sway.log" "$scratch/globals.log"
+  exit 1
+fi
+WAYLAND_DISPLAY="$display" WAYLAND_DEBUG=client "$binary" "$scratch/missing-ring" >"$scratch/wayland.log" 2>&1 &
 client=$!
 for _ in $(seq 1 150); do
   kill -0 "$client" 2>/dev/null || break
@@ -57,6 +72,8 @@ import sys
 from pathlib import Path
 
 log = Path(sys.argv[1]).read_text(errors="replace")
+# libwayland's newer debug logger uses # for wire object IDs.
+log = re.sub(r"\b(wl_\w+|xdg_\w+)#(\d+)", r"\1@\2", log)
 top = re.search(r'xdg_toplevel@(\d+)\.set_app_id\("' + re.escape(sys.argv[2]) + r'"\)', log)
 if not top:
     sys.exit(1)
@@ -75,7 +92,7 @@ PY
   then exit 0; fi
   sleep .2
 done
-cat "$scratch/weston.log"
+cat "$scratch/sway.log"
 tail -n 120 "$scratch/wayland.log"
 exit 1
  <<<"$geometry" || { printf '%s\n' "$geometry"; exit 1; }
@@ -89,7 +106,7 @@ exit 1
 X11
 
 weston --no-config --backend=headless-backend.so --socket=gpui-ci \
-  --width=1280 --height=720 --idle-time=0 --use-pixman >"$scratch/weston.log" 2>&1 &
+  --width=1280 --height=720 --idle-time=0 --use-pixman >"$scratch/sway.log" 2>&1 &
 compositor=$!
 client=""
 cleanup_wayland() {
@@ -104,7 +121,7 @@ for _ in $(seq 1 100); do
   kill -0 "$compositor" 2>/dev/null || break
   sleep .1
 done
-if [[ ! -S "$XDG_RUNTIME_DIR/gpui-ci" ]]; then cat "$scratch/weston.log"; exit 1; fi
+if [[ ! -S "$XDG_RUNTIME_DIR/gpui-ci" ]]; then cat "$scratch/sway.log"; exit 1; fi
 WAYLAND_DISPLAY=gpui-ci WAYLAND_DEBUG=client "$binary" "$scratch/missing-ring" >"$scratch/wayland.log" 2>&1 &
 client=$!
 for _ in $(seq 1 150); do
@@ -133,6 +150,6 @@ PY
   then exit 0; fi
   sleep .2
 done
-cat "$scratch/weston.log"
+cat "$scratch/sway.log"
 tail -n 120 "$scratch/wayland.log"
 exit 1
