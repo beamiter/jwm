@@ -77,9 +77,11 @@ def compare(root, base, render, out):
     fixture.write_text(original.replace(anchor, SAMPLE + "\n" + anchor))
     bins = {"A": base, "B": render}
     labels = {"A": "legacy_brightness", "B": "rounded_brightness"}
+    sequence = os.environ.get("JWM_DUAL_FRAME_ORDER", "ABBA")
+    assert sequence in ("ABBA", "BAAB"), sequence
     sessions = []
     try:
-        for index, arm in enumerate("ABBA"):
+        for index, arm in enumerate(sequence):
             report = out / f"{index}-{labels[arm]}"
             subprocess.run([sys.executable, str(fixture), "--jwm", str(bins[arm]),
                             "--probe-brightness", "--evidence-dir", str(report)],
@@ -94,10 +96,10 @@ def compare(root, base, render, out):
             frames = [frame for s in sessions if s["arm"] == label for frame in s["frames"]]
             totals[label] = {"all": summarize([item["cpu_us"] for item in frames]),
                              "cached": summarize([item["cpu_us"] for item in frames if not item["text_rebuild"]])}
-        result = {"scope": "X11_cpu_submission_only", "sequence": "ABBA",
+        result = {"scope": "X11_cpu_submission_only", "sequence": sequence,
                   "sessions": sessions, "summary": totals}
         (out / "comparison.json").write_text(json.dumps(result, indent=2) + "\n")
-        print(json.dumps(totals))
+        print(json.dumps({"sequence": sequence, "summary": totals}))
     finally:
         fixture.unlink(missing_ok=True)
 
