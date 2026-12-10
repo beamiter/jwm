@@ -105,6 +105,34 @@ def named(nodes, label, atspi, roles, *, require_action=False):
     return matches[0] if matches else None
 
 
+def collected_document_title(observations, basename, parent, atspi):
+    """Find one exact title and parent within the same visible document row."""
+    rows = {}
+    titles = []
+    for path, node, (role, name, eligible) in observations:
+        if not eligible:
+            continue
+        if role == atspi.Role.LIST_ITEM:
+            rows[path] = {"parents": 0, "titles": []}
+        elif role == atspi.Role.LABEL and name in (basename, parent):
+            owner = next((rows[path[:depth]] for depth in range(len(path) - 1, -1, -1)
+                          if path[:depth] in rows), None)
+            if owner is None:
+                continue
+            # The parent route must be from this row, not another basename
+            # collision elsewhere in the tree, nor from the sidebar roots.
+            if name == parent:
+                owner["parents"] += 1
+            else:
+                owner["titles"].append(node)
+    for row in rows.values():
+        if row["parents"] == 1:
+            titles.extend(row["titles"])
+    if len(titles) > 1:
+        raise ValueError("ambiguous visible registered document row")
+    return titles[0] if titles else None
+
+
 def action_index(node):
     action = node.get_action_iface()
     if action is None:
@@ -396,7 +424,20 @@ def main():
         xdotool("windowfocus", "--sync", xwindow)
         # Select the registered Markdown document, not the read-only excerpt.
         # It exists only in the citation's owning knowledge space.
-        click(control(str(note), {roles.LABEL}), Atspi, xwindow)
+        def observed_registered_note():
+            def row_member(node):
+                state = node.get_state_set()
+                return node.get_role(), node.get_name(), (
+                    state.contains(Atspi.StateType.SHOWING)
+                    and state.contains(Atspi.StateType.SENSITIVE)
+                )
+
+            return collected_document_title(
+                stable_observations(files_app, row_member, transient),
+                note.name, str(note.parent), Atspi,
+            )
+
+        click(until("exact registered Markdown row", observed_registered_note, transient), Atspi, xwindow)
         print("Selected the registered Markdown document", flush=True)
         activate(control("在 Notes 中编辑", {roles.PUSH_BUTTON}, require_action=True))
         print("Files accepted the scoped Notes handoff action", flush=True)
