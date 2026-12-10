@@ -258,6 +258,28 @@ def main():
                           audio=audio_state(), brightness_rail=validated_rail(brightness_rect, (.35, .87)),
                           volume_rail=validated_rail(volume_rect, (.13, .65)),
                           physical_backlight=False)
+            # Non-Glass keeps the useful plain-text rows, not a lens with
+            # stale samples. Changing theme must not change either device.
+            key("Escape")
+            wait(lambda: not query("get_system_ui")["active"], "glass panel closed")
+            changed_at = trace.stat().st_size
+            fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "paper"})
+            wait(lambda: query("get_ui_theme")["theme"] == "paper", "paper theme")
+            key("alt+F10")
+            wait(lambda: query("get_system_ui")["kind"] == "control_center", "paper control center")
+            for _ in range(14):
+                key("Down")
+            time.sleep(.5)
+            capture("brightness-paper-fallback")
+            with trace.open() as log:
+                log.seek(changed_at)
+                paper = log.read()
+            assert "draw_end " in paper, "paper panel did not paint"
+            assert not re.search(r"(?:volume_grip|brightness_grip|brightness_track) ", paper), paper[-2000:]
+            assert brightness_state() == before_release and audio_state() == initial_audio
+            assert not (audio / "denied.log").exists(), "fixture attempted a real audio fallback"
+            report["paper"] = {"native_frame": True, "glass_slider_traces": 0,
+                               "device_state_unchanged": True}
             return
         if args.probe_volume_grip:
             render_trace = wait(owned_trace, "fixture's owned renderer log")

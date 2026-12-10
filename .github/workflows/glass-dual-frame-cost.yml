@@ -13,7 +13,6 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_DEV_OPT_LEVEL: '2'
-      JWM_DUAL_FRAME_ORDER: BAAB
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -35,7 +34,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           rail=3018087a3c528f4ba4a2c0264c18f6bbc92e7f2f
           base=d2d384b8921ae79d1fe9b3ed6ca859b4b1f8834a
-          test "$(git rev-parse HEAD^1)" = "$rail"
+          test "$(git rev-parse HEAD^1)" = "a625b6e04a922fef6b544d2e91fc03b27be6b98d"
+          git merge-base --is-ancestor "$rail" HEAD^1
+          git merge-base --is-ancestor "$base" "$rail"
           proof="$RUNNER_TEMP/glass-dual-bench"
           mkdir -p "$proof"
           git worktree add --detach "$RUNNER_TEMP/grip-src" "$base"
@@ -57,7 +58,11 @@ jobs:
             echo "No valid A/B comparison: binaries are identical" >&2
             exit 2
           fi
-          python3 scripts/bench-native-glass-dual.py compare "$PWD" "$RUNNER_TEMP/grip-jwm" "$RUNNER_TEMP/rail-jwm" "$proof"
+          for order in ABBA BAAB; do
+            mkdir -p "$proof/$order"
+            JWM_DUAL_FRAME_ORDER="$order" python3 scripts/bench-native-glass-dual.py compare \
+              "$PWD" "$RUNNER_TEMP/grip-jwm" "$RUNNER_TEMP/rail-jwm" "$proof/$order"
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
