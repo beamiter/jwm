@@ -524,6 +524,64 @@ impl RowHighlight {
     }
 }
 
+/// A visual-only compression for an already captured scrollbar drag.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScrollThumbPress {
+    spring: Spring,
+    pressed: bool,
+    last_tick: Option<Instant>,
+}
+
+impl ScrollThumbPress {
+    pub(crate) fn sample(&mut self, now: Instant, pressed: bool, motion: bool) -> (f32, bool) {
+        const TRAVEL: f32 = 8.0;
+        let target = if pressed { TRAVEL } else { 0.0 };
+        let changed = self.pressed != pressed;
+        self.pressed = pressed;
+        let dt = self
+            .last_tick
+            .replace(now)
+            .filter(|_| !changed)
+            .map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32());
+        if !motion {
+            self.spring = Spring::at(target);
+            return (target / TRAVEL, false);
+        }
+        self.spring.advance(target, dt);
+        let animating = !self.spring.settled(target);
+        if !animating {
+            self.spring = Spring::at(target);
+        }
+        ((self.spring.value / TRAVEL).clamp(0.0, 1.0), animating)
+    }
+}
+
+#[test]
+fn scroll_thumb_press_returns_to_rest_and_honors_reduced_motion() {
+    use std::time::Duration;
+
+    let start = Instant::now();
+    let mut press = ScrollThumbPress::default();
+    assert_eq!(press.sample(start, false, true), (0.0, false));
+    assert_eq!(press.sample(start, true, true), (0.0, true));
+    let (mid, animating) = press.sample(start + Duration::from_millis(48), true, true);
+    assert!(mid > 0.0 && mid < 1.0 && animating);
+    for frame in 4..40 {
+        let now = start + Duration::from_millis(16 * frame);
+        press.sample(now, true, true);
+    }
+    let release = start + Duration::from_millis(640);
+    assert_eq!(press.sample(release, false, true), (1.0, true));
+    for frame in 1..40 {
+        let now = release + Duration::from_millis(16 * frame);
+        press.sample(now, false, true);
+    }
+    let end = release + Duration::from_millis(640);
+    assert_eq!(press.sample(end, false, true), (0.0, false));
+    assert_eq!(press.sample(end, true, false), (1.0, false));
+    assert_eq!(press.sample(end, false, false), (0.0, false));
+}
+
 /// Ease-out curve for the hover envelope: the cue reads immediately and then
 /// settles, rather than creeping up on the pointer.
 fn hover_ease_out(t: f32) -> f32 {
