@@ -1,0 +1,67 @@
+name: Glass on virtual DRM runner feasibility
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/glass-kms-seat-feasibility.yml'
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check isolated VKMS and software rendering prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          work="$RUNNER_TEMP/glass-vkms"
+          mkdir -p "$work"
+          exec > >(tee "$work/preflight.log") 2>&1
+          uname -a
+          cat /etc/os-release
+          printf 'runner=%s candidate=%s\n' "$RUNNER_ENVIRONMENT" "$GITHUB_SHA"
+          if ! modinfo vkms >"$work/vkms-module.txt" 2>&1; then
+            echo 'NO_VKMS_MODULE: this runner cannot exercise a virtual KMS output.'
+            exit 2
+          fi
+          if grep -q '^vkms ' /proc/modules; then
+            echo 'VKMS already in use; leaving existing virtual outputs untouched.'
+            exit 2
+          fi
+          sudo -n modprobe vkms
+          trap 'sudo -n modprobe -r vkms' EXIT
+          udevadm settle --timeout=10
+          shopt -s nullglob
+          count=0
+          for connector in /sys/class/drm/card*-*/status; do
+            parent="${connector%/*}"
+            name="${parent##*/}"
+            card="${name%%-*}"
+            driver=$(readlink -f "/sys/class/drm/$card/device/driver" || true)
+            if [[ ${driver##*/} == vkms && -c /dev/dri/$card ]]; then
+              printf 'vkms card=%s connector=%s state=%s\n' "$card" "$name" "$(cat "$connector")"
+              count=$((count + 1))
+            fi
+          done
+          if ((count == 0)); then
+            echo 'NO_VIRTUAL_CONNECTOR: no VKMS card with a connector was detected.'
+            exit 2
+          fi
+          printf 'render nodes present:\n'
+          printf '  %s\n' /dev/dri/renderD*
+          bash scripts/ci-install-deps.sh libdrm-tests mesa-utils seatd
+          sudo -n modetest -M vkms -c -p >"$work/modetest.txt"
+          EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 eglinfo -B >"$work/eglinfo.txt"
+          echo 'PREFLIGHT_ONLY: virtual connector and software EGL probes completed; JWM output not exercised.'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: glass-vkms-preflight
+          path: ${{ runner.temp }}/glass-vkms
+          if-no-files-found: warn
