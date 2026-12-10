@@ -222,7 +222,22 @@ def main():
             wait(lambda: bounds(80, False), "brightness pointer released")
             assert brightness_state() == before_release
             capture("brightness-x11-released")
-            report.update(status="native_brightness_pointer_verified", backlight=before_release,
+            painted = out / "brightness-x11-released.png"
+            tx, tw, ry, rh = bounds(80, False)
+            center_y = round(ry + rh * .5)
+            def sample(fraction):
+                left = round(tx + tw * fraction)
+                raw = subprocess.check_output(
+                    ["convert", str(painted), "-crop", f"16x1+{left}+{center_y}",
+                     "+repage", "-depth", "8", "rgb:-"], env=env, timeout=5)
+                assert len(raw) == 48, len(raw)
+                return [list(raw[i::3]) for i in range(3)]
+            fill, empty = sample(.35), sample(.87)
+            assert all(max(channel) - min(channel) <= 5 for channel in fill), fill
+            assert all(max(channel) - min(channel) <= 5 for channel in empty), empty
+            assert sum(abs(a[0] - b[0]) for a, b in zip(fill, empty, strict=True)) >= 25
+            report.update(status="native_brightness_rounded_pixels_verified", backlight=before_release,
+                          track_pixel_filled=[c[0] for c in fill], track_pixel_empty=[c[0] for c in empty],
                           physical_backlight=False)
             return
         if args.probe_volume_grip:

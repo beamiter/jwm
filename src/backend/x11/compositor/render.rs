@@ -3506,7 +3506,8 @@ impl<C: CompositorConnection> Compositor<C> {
             } else {
                 self.system_ui_dnd_slide = Default::default();
             }
-            let volume_grip = overlay.volume_slider.and_then(|slider| {
+            let slider_grip = |slider: Option<crate::backend::api::SystemUiVolumeSlider>| {
+                let slider = slider?;
                 if !inset_lenses || ui.glass.is_none() {
                     return None;
                 }
@@ -3523,7 +3524,9 @@ impl<C: CompositorConnection> Compositor<C> {
                 let grip =
                     panel::volume_grip(row, text_x, slider.span, slider.level, slider.pressed)?;
                 Some((grip, slider, text_x + slider.span[0], row))
-            });
+            };
+            let volume_grip = slider_grip(overlay.volume_slider);
+            let brightness_grip = slider_grip(overlay.brightness_slider);
             if log::log_enabled!(target: "ui_frame_trace", log::Level::Debug)
                 && let Some(slider) = overlay.brightness_slider
                 && let Some(row) = panel::contents_scrolled(
@@ -3548,6 +3551,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
             }
             let volume_cutout = volume_grip
+                .and_then(|(_, slider, _, _)| layout.volume_ink_cutout(slider.row, slider.span));
+            let brightness_cutout = brightness_grip
                 .and_then(|(_, slider, _, _)| layout.volume_ink_cutout(slider.row, slider.span));
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
@@ -3642,14 +3647,17 @@ impl<C: CompositorConnection> Compositor<C> {
                     vec![([tx, ty], None)]
                 };
                 for ([px, py], clip) in passes {
-                    let regions = if slot == 2
-                        && let Some(mask) = volume_cutout
-                    {
-                        panel::exclude_ink_rect(clip.unwrap_or([px, py, w as f32, h as f32]), mask)
-                            .map(|region| region.map(Some))
+                    let masks = if slot == 2 {
+                        [volume_cutout, brightness_cutout]
                     } else {
-                        [Some(clip), None, None, None]
+                        [None, None]
                     };
+                    let masked = masks.iter().any(Option::is_some);
+                    let regions = panel::exclude_slider_ink(
+                        clip.unwrap_or([px, py, w as f32, h as f32]),
+                        masks,
+                    )
+                    .map(|region| if masked { Some(region) } else { clip });
                     self.gl.uniform_4_f32(
                         self.hud_text_uniforms.rect.as_ref(),
                         px,
@@ -3658,7 +3666,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         h as f32,
                     );
                     self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    for region in regions.into_iter().flatten() {
+                    for region in regions {
                         self.sysui_apply_list_clip(
                             region,
                             previous_scissor,
@@ -3704,7 +3712,13 @@ impl<C: CompositorConnection> Compositor<C> {
                 }
             }
             self.sysui_apply_list_clip(None, previous_scissor, previous_scissor_enabled);
-            if let Some(([gx, gy, gw, gh], slider, track_x, row)) = volume_grip {
+            for (name, grip, cutout) in [
+                ("volume_grip", volume_grip, volume_cutout),
+                ("brightness_grip", brightness_grip, brightness_cutout),
+            ] {
+                let Some(([gx, gy, gw, gh], slider, track_x, row)) = grip else {
+                    continue;
+                };
                 // This is after the text pass, which leaves the HUD shader
                 // bound. Rounded fills use the separate border uniforms.
                 self.gl.use_program(Some(self.border_program));
@@ -3713,7 +3727,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     false,
                     proj,
                 );
-                if volume_cutout.is_some() {
+                if cutout.is_some() {
                     let track_w = slider.span[1];
                     let track_y = gy + gh * 0.5 - 3.0;
                     self.sysui_fill_rounded(
@@ -3760,7 +3774,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
                 log::debug!(
                     target: "ui_frame_trace",
-                    "volume_grip x={gx} y={gy} w={gw} h={gh} track_x={track_x} track_w={} row_y={} row_h={} level={} pressed={}",
+                    "{name} x={gx} y={gy} w={gw} h={gh} track_x={track_x} track_w={} row_y={} row_h={} level={} pressed={}",
                     slider.span[1],
                     row[1],
                     row[3],
