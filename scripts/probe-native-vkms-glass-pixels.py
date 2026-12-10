@@ -9,6 +9,37 @@ import sys
 import time
 from PIL import Image
 
+def scene():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk
+
+    app = Gtk.Application(application_id="org.jwm.PrivateGlassScene")
+
+    def activate(app):
+        window = Gtk.ApplicationWindow(application=app)
+        window.set_title("Private VKMS Glass Fixture")
+        window.set_default_size(740, 480)
+        area = Gtk.DrawingArea()
+
+        def paint(_area, ctx, width, height):
+            for row, tint in enumerate(((.14, .26, .55), (.68, .22, .44),
+                                        (.21, .58, .49), (.87, .60, .28))):
+                ctx.set_source_rgb(*tint)
+                ctx.rectangle(0, height * row / 4, width, height / 4)
+                ctx.fill()
+
+        area.set_draw_func(paint)
+        window.set_child(area)
+        window.present()
+
+    app.connect("activate", activate)
+    return app.run([sys.argv[0]])
+
+
+if sys.argv[1:] == ["--scene"]:
+    raise SystemExit(scene())
+
 sock, trace, output, info = map(Path, sys.argv[1:])
 pattern = re.compile(r"dnd_switch on=(true|false) x=([0-9.]+) y=([0-9.]+) w=([0-9.]+) h=([0-9.]+) progress=([0-9.]+)")
 
@@ -49,11 +80,30 @@ def settled_rect(enabled, offset):
     return wait("settled DND paint bounds", lambda: latest(enabled, offset))
 
 
-def main():
+def exercise():
     display_info = info.read_text()
     heads = re.findall(r"^\s+name: (Virtual-\d+)$", display_info, re.MULTILINE)
     assert len(set(heads)) == 1, heads
     head = heads[0]
+    # Prove the real Wayland client is mapped and painted rather than
+    # assume that compositor startup means it has produced a scene.
+    def sample_scene():
+        baseline = output / "wayland-scene.png"
+        result = subprocess.run(["grim", "-o", head, str(baseline)], timeout=5,
+                                capture_output=True, text=True)
+        if result.returncode:
+            (output / "screencopy-error.txt").write_text(result.stderr)
+            return None
+        with Image.open(baseline) as png:
+            values = png.convert("RGB").resize((64, 48)).getcolors(64 * 48)
+            assert values is not None
+            reference_bands = [(36, 66, 140), (173, 56, 112), (54, 148, 125)]
+            found = [sum(count for count, rgb in values
+                         if all(abs(a - b) <= 10 for a, b in zip(rgb, ref, strict=True)))
+                     for ref in reference_bands]
+        return found if all(count >= 8 for count in found) else None
+
+    print("private client rendered reference bands:", wait("mapped Wayland GTK scene", sample_scene), flush=True)
     state = ipc("query", "get_dnd")["enabled"]
     assert not state, "fixture must begin with DND off"
     ipc("command", "set_config", {"key": "appearance.ui_theme", "value": "glass"})
@@ -61,6 +111,10 @@ def main():
     offset = trace.stat().st_size
     ipc("command", "control_center")
     wait("native Control Center state", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
+    # Keep a diagnostically useful frame even if the renderer never
+    # publishes actual Glass-switch bounds.
+    subprocess.run(["grim", "-o", head, str(output / "wayland-panel-initial.png")],
+                   timeout=8, check=True)
     before = settled_rect(False, offset)
     off = output / "wayland-dnd-off.png"
     subprocess.run(["grim", "-o", head, str(off)], timeout=8, check=True)
@@ -94,4 +148,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import os
+    with (output / "gtk-scene.log").open("wb") as log:
+        proc = subprocess.Popen([sys.executable, __file__, "--scene"],
+                                env=dict(os.environ, GDK_BACKEND="wayland", GTK_A11Y="none"),
+                                stdout=log, stderr=subprocess.STDOUT)
+        try:
+            exercise()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
