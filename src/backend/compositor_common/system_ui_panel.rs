@@ -572,6 +572,27 @@ fn contains(rect: Rect, x: f32, y: f32) -> bool {
         && y < rect[1] + rect[3]
 }
 
+/// A switch accessory is wholly contained in its already clickable row. If
+/// its text cannot fit beside it, leave the visible on/off text alone.
+pub(crate) fn toggle_track(row: Rect, text_x: f32, text_width: u32) -> Option<Rect> {
+    const WIDTH: f32 = 34.0;
+    const HEIGHT: f32 = 17.0;
+    let x = row[0] + row[2] - WIDTH - 8.0;
+    let y = row[1] + (row[3] - HEIGHT) * 0.5;
+    (row[3] >= HEIGHT && x >= text_x + text_width as f32 + 8.0).then_some([x, y, WIDTH, HEIGHT])
+}
+
+#[test]
+fn toggle_track_stays_inside_the_row_and_out_of_its_text() {
+    let row = [10.0, 20.0, 180.0, 22.0];
+    assert_eq!(
+        toggle_track(row, 16.0, 120),
+        Some([148.0, 22.5, 34.0, 17.0])
+    );
+    assert!(toggle_track(row, 16.0, 144).is_none());
+    assert!(toggle_track([10.0, 20.0, 180.0, 12.0], 16.0, 60).is_none());
+}
+
 /// Fill for the search field. A selected field (click-to-replace) wears the
 /// same accent wash as the list's selection pill so the two states agree.
 #[must_use]

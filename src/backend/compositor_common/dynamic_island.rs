@@ -584,6 +584,21 @@ fn scroll_thumb_press_returns_to_rest_and_honors_reduced_motion() {
     assert_eq!(press.sample(end, false, false), (0.0, false));
 }
 
+/// One two-state thumb, snapped on first paint and reset with the panel.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SwitchSlide {
+    axis: RowHighlight,
+}
+
+impl SwitchSlide {
+    pub(crate) fn sample(&mut self, now: Instant, on: bool, motion: bool) -> (f32, bool) {
+        const TRAVEL: f32 = 16.0;
+        let target = [0.0, if on { TRAVEL } else { 0.0 }, 1.0, 1.0];
+        let frame = self.axis.advance_with_motion(now, target, motion);
+        ((frame[1] / TRAVEL).clamp(0.0, 1.0), self.axis.animating(target))
+    }
+}
+
 /// Ease-out curve for the hover envelope: the cue reads immediately and then
 /// settles, rather than creeping up on the pointer.
 fn hover_ease_out(t: f32) -> f32 {
