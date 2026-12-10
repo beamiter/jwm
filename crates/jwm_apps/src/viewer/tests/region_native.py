@@ -14,13 +14,18 @@ import threading
 import hashlib
 from pathlib import Path
 from PIL import Image
+from region_viewport_pixels import archive_pan, color, inspect_frame
 
 p = argparse.ArgumentParser()
 p.add_argument("--binary", type=Path, required=True)
 p.add_argument("--evidence", type=Path, required=True)
 p.add_argument("--under-bus", action="store_true")
 p.add_argument("--two-windows", action="store_true", help="verify independent Views in one Viewer process")
+p.add_argument("--sample-x11-pan", action="store_true",
+               help="sample the direct X server pixels for the two-window pan")
 a = p.parse_args()
+if a.sample_x11_pan and not a.two_windows:
+    p.error("--sample-x11-pan requires --two-windows")
 if not a.under_bus:
     with tempfile.TemporaryDirectory(
         prefix="jwm-region-bus-", dir="/dev/shm"
@@ -59,10 +64,6 @@ if not a.under_bus:
             )
         )
 a.evidence.mkdir(parents=True, exist_ok=True)
-
-
-def color(x, y, phase=0):
-    return (x % 251, y % 251, (x // 251 + y // 251 + phase) % 251)
 
 
 def write_fixture(path, fmt, w, h, phase=0):
@@ -168,8 +169,7 @@ with tempfile.TemporaryDirectory(
         cmd("xdotool", "key", "--clearmodifiers", *keys)
         time.sleep(0.1)
 
-    def exact(wid, cx, cy, rotation=0, mirror=False, phase=0):
-        frame = shot(wid)
+    def exact_in_frame(frame, cx, cy, rotation=0, mirror=False, phase=0):
         x0, y0 = frame.width // 2, 108 + (frame.height - 108 - 32) // 2
         for dy in range(-24, 24):
             for dx in range(-24, 24):
@@ -182,6 +182,16 @@ with tempfile.TemporaryDirectory(
                 if frame.getpixel((x0 + dx, y0 + dy)) != color(sx, sy, phase):
                     return False
         return True
+
+    def exact(wid, cx, cy, rotation=0, mirror=False, phase=0):
+        return exact_in_frame(shot(wid), cx, cy, rotation, mirror, phase)
+
+    def visible_exact(wid, cx, cy, name, phase=0):
+        # Require the old center check and every tile sample in the same frame.
+        frame = shot(wid)
+        if not exact_in_frame(frame, cx, cy, phase=phase):
+            return None
+        return archive_pan(frame, (cx, cy), phase, a.evidence / (name + ".png"))
 
     report = {
         "binary": str(a.binary.resolve()),
@@ -254,11 +264,57 @@ with tempfile.TemporaryDirectory(
         shot(reference, "reference-before")
         shot(candidate, "candidate-before")
 
-        cmd("xdotool", "mousemove", "--window", candidate, 800, 378, "mousedown", 1,
-            "mousemove", "--window", candidate, 200, 378, "mouseup", 1)
-        wait(lambda: exact(candidate, 8600, 6000, phase=phase), "panned candidate exact patch")
+        def drag():
+            cmd("xdotool", "mousemove", "--window", candidate, 800, 378, "mousedown", 1,
+                "mousemove", "--window", candidate, 200, 378, "mouseup", 1)
+
+        timing = None
+        if a.sample_x11_pan:
+            from region_x11_capture import X11Capture
+
+            with X11Capture(display) as probe:
+                frame, _, _ = probe.frame(right)
+                assert exact_in_frame(frame, 8000, 6000, phase=phase)
+                assert not exact_in_frame(frame, 8600, 6000, phase=phase)
+                started = time.monotonic_ns()
+                drag()
+                drag_returned = time.monotonic_ns()
+                first_center = None
+                polls = 0
+                while time.monotonic_ns() - drag_returned < 15_000_000_000:
+                    frame, capture_start, reply = probe.frame(right)
+                    polls += 1
+                    if exact_in_frame(frame, 8600, 6000, phase=phase):
+                        if first_center is None:
+                            first_center = reply
+                        sample_cells, missing = inspect_frame(frame, (8600, 6000), phase)
+                        if len(sample_cells) == 6 and not missing:
+                            timing = {
+                                "scope": "before xdotool launch to first matching XGetImage reply; not first paint or scanout",
+                                "polls": polls,
+                                "drag_command_ns": drag_returned - started,
+                                "first_matching_center_ns": first_center - started,
+                                "first_all_cells_ns": reply - started,
+                                "accepted_capture_roundtrip_ns": reply - capture_start,
+                            }
+                            cells = archive_pan(frame, (8600, 6000), phase,
+                                                a.evidence / "candidate-pan.png")
+                            break
+                    time.sleep(0.004)
+                if timing is None:
+                    frame.save(a.evidence / "candidate-pan-timeout.png")
+                    sample_cells, missing = inspect_frame(frame, (8600, 6000), phase)
+                    (a.evidence / "candidate-pan-timeout.json").write_text(json.dumps({
+                        "polls": polls, "visible_cells": sample_cells, "missing": missing,
+                        "center_seen": first_center is not None,
+                    }, indent=2) + "\n")
+                    raise AssertionError("all six panned cells did not match within the existing 15s gate")
+            assert rectangle(candidate) == right, "candidate moved during capture"
+        else:
+            drag()
+            cells = wait(lambda: visible_exact(candidate, 8600, 6000, "candidate-pan", phase=phase),
+                         "all visible candidate cells correct in one frame")
         assert exact(reference, 8000, 6000), "candidate pan changed the reference"
-        shot(candidate, "candidate-pan")
 
         focus(candidate)
         keys("ctrl+w")
@@ -275,6 +331,8 @@ with tempfile.TemporaryDirectory(
             "native_xids": [reference, candidate],
             "reference_geometry": left, "candidate_geometry": right,
             "exact_pixels_per_patch": 48 * 48,
+            "candidate_pan_proof": cells,
+            "candidate_pan_timing": timing,
             "candidate_only_pan_and_close": True,
             "reference_still_responds": True,
             "scope": "native X11, independent PPM/BMP windows; not linked zoom, TIFF or budget saturation",
