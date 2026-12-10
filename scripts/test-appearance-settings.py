@@ -258,6 +258,44 @@ def main():
                           audio=audio_state(), brightness_rail=validated_rail(brightness_rect, (.35, .87)),
                           volume_rail=validated_rail(volume_rect, (.13, .65)),
                           physical_backlight=False)
+            # With motion off, keep direct geometry and release semantics.
+            # Fresh trace offsets cannot match an earlier pressed frame.
+            fixture.command(path, "set_config", {"key": "animation.enabled", "value": False})
+            grip_pattern = re.compile(
+                r"brightness_grip x=-?[\d.]+ y=-?[\d.]+ w=([\d.]+) h=([\d.]+) "
+                r"track_x=-?[\d.]+ track_w=[\d.]+ row_y=-?[\d.]+ row_h=[\d.]+ "
+                r"level=(\d+) pressed=(true|false)")
+            def grip_size(offset, level, held):
+                with trace.open() as log:
+                    log.seek(offset)
+                    matches = grip_pattern.findall(log.read())
+                return next(((float(w), float(h)) for w, h, value, pressed in reversed(matches)
+                             if int(value) == level and (pressed == "true") == held), None)
+            reduced_offset = trace.stat().st_size
+            pointer_track(brightness_rect, .54, "mousedown", "1")
+            try:
+                reduced_held = wait(lambda: grip_size(reduced_offset, 53, True),
+                                    "reduced-motion brightness grip pressed")
+                assert reduced_held == (10.0, 10.0), reduced_held
+                target = wait(lambda: bounds(53, True), "reduced-motion brightness track")
+                pointer_track(target, .79)
+                wait(lambda: brightness_state()["raw"] == 12, "reduced-motion brightness reads 12/15")
+                wait(lambda: grip_size(reduced_offset, 80, True), "reduced-motion brightness at 80")
+                reduced_device = brightness_state()
+                assert reduced_device["writes"][len(before_release["writes"]):] == [
+                    {"device": "jwm_fixture_panel", "raw": 8},
+                    {"device": "jwm_fixture_panel", "raw": 12},
+                ], reduced_device
+            finally:
+                released_offset = trace.stat().st_size
+                subprocess.run(["xdotool", "mouseup", "1"], env=env, check=True, timeout=5)
+            reduced_released = wait(lambda: grip_size(released_offset, 80, False),
+                                    "reduced-motion brightness grip released")
+            assert reduced_released == (12.0, 12.0), reduced_released
+            assert brightness_state() == reduced_device and audio_state() == initial_audio
+            report["reduced_motion"] = {"pressed_px": reduced_held, "released_px": reduced_released,
+                                        "release_writes": 0, "device": reduced_device}
+            before_release = reduced_device
             # Non-Glass keeps the useful plain-text rows, not a lens with
             # stale samples. Changing theme must not change either device.
             key("Escape")
