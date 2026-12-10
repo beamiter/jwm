@@ -997,10 +997,13 @@ fn main() {
             ..Default::default()
         };
 
-        cx.open_window(opts, move |_w, cx| {
+        let window = cx.open_window(opts, move |_w, cx| {
             cx.new(move |cx| GpuiBar::new(background, config.background_opacity, translucent, cx))
+        });
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            window.await.expect("failed to open window");
+            cx.update(|cx| cx.activate(true));
         })
-        .expect("failed to open window");
-        cx.activate(true);
+        .detach();
     });
 }
