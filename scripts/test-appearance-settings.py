@@ -46,6 +46,7 @@ def main():
     parser.add_argument("--probe-scroll-press",action="store_true",help="Verify real scrollbar hold and release")
     parser.add_argument("--probe-toolbar-glass",action="store_true",help="Verify screenshot editor toolbar active and hover optics")
     parser.add_argument("--probe-dnd-switch",action="store_true",help="Verify real DND state and glass thumb travel")
+    parser.add_argument("--probe-volume-grip",action="store_true",help="Verify Glass volume gestures with a private audio tool")
     parser.add_argument("--textured-launcher",action="store_true",help="Compare controls over a synthetic wallpaper")
     parser.add_argument("--font-dir",type=Path,action="append",default=[])
     args=parser.parse_args()
@@ -60,7 +61,17 @@ def main():
     for key,leaf in (("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_STATE_HOME","state"),("XDG_DATA_HOME","data"),("XDG_CACHE_HOME","cache"),("XDG_RUNTIME_DIR","runtime")):
         path=private/leaf;path.mkdir(mode=0o700);env[key]=str(path)
     env.update(LIBGL_ALWAYS_SOFTWARE="1",WINIT_UNIX_BACKEND="x11",JWM_COMPOSITOR_API="glx",RUST_LOG="warn",GTK_A11Y="none",GTK_USE_PORTAL="0")
-    if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass or args.probe_dnd_switch:env["RUST_LOG"]="warn,ui_frame_trace=debug"
+    if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass or args.probe_dnd_switch or args.probe_volume_grip:env["RUST_LOG"]="warn,ui_frame_trace=debug"
+    if args.probe_volume_grip:
+        audio = private / "volume-fixture"
+        audio.mkdir(mode=0o700)
+        (audio / "state.json").write_text(json.dumps({"level": 35, "muted": True, "writes": []}))
+        for executable in ("wpctl", "pactl", "amixer"):
+            target = audio / executable
+            shutil.copyfile(ROOT / "scripts/fixtures/private-wpctl-volume.py", target)
+            target.chmod(0o700)
+        env["JWM_VOLUME_FIXTURE_ROOT"] = str(audio)
+        env["PATH"] = str(audio) + os.pathsep + os.defpath
     if args.font_dir:
         from xml.sax.saxutils import escape
         fontconfig=private/"fontconfig.xml"
@@ -161,6 +172,101 @@ def main():
                 if hits:
                     return hits[0]
             return None
+        if args.probe_volume_grip:
+            render_trace = wait(owned_trace, "fixture's owned renderer log")
+            number = r"(-?[0-9.]+)"
+            fields = ("x", "y", "w", "h", "track_x", "track_w", "row_y", "row_h")
+            pattern = re.compile("volume_grip " + " ".join(f"{name}={number}" for name in fields)
+                                 + r" level=(\d+) pressed=(true|false)")
+            def grips(offset=0):
+                with render_trace.open() as log:
+                    log.seek(offset)
+                    return [dict(zip(fields, map(float, parts[:-2]), strict=True),
+                                 level=int(parts[-2]), pressed=parts[-1] == "true")
+                            for parts in pattern.findall(log.read())]
+            def audio_state():
+                return json.loads((audio / "state.json").read_text())
+            def point(grip, ratio):
+                return (round(grip["track_x"] + ratio * grip["track_w"]),
+                        round(grip["row_y"] + 0.5 * grip["row_h"]))
+            def pointer(g, ratio, *event):
+                x, y = point(g, ratio)
+                subprocess.run(["xdotool", "mousemove", str(x), str(y), *event],
+                               env=env, check=True, timeout=5)
+            def current_grip(offset, pressed, level=None):
+                return next((g for g in reversed(grips(offset))
+                             if g["pressed"] == pressed and (level is None or g["level"] == level)), None)
+            def near_state(level, muted):
+                state = audio_state()
+                return state if abs(state["level"] - level) <= 3 and state["muted"] == muted else None
+
+            fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "glass"})
+            wait(lambda: query("get_ui_theme")["theme"] == "glass", "glass theme")
+            opening = render_trace.stat().st_size
+            key("alt+F10")
+            wait(lambda: query("get_system_ui")["kind"] == "control_center", "control center")
+            initial = None
+            for downs in range(40):
+                initial = current_grip(opening, False, 0)
+                if initial:
+                    break
+                key("Down")
+            assert initial, "never drew the muted Volume row"
+            assert audio_state() == {"level": 35, "muted": True, "writes": []}
+            capture("volume-glass-idle")
+
+            onset = render_trace.stat().st_size
+            pointer(initial, 0.24, "mousedown", "1")
+            held = wait(lambda: current_grip(onset, True), "pressed grip")
+            assert held["w"] == 10.0 and initial["w"] == 12.0, (held, initial)
+            wait(lambda: near_state(24, False), "track press seeks and unmutes")
+            capture("volume-glass-held")
+            onset = render_trace.stat().st_size
+            pointer(held, 0.72)
+            applied = wait(lambda: near_state(72, False), "drag reaches final applied level")
+            moved = wait(lambda: current_grip(onset, True, applied["level"]), "drawn drag level")
+            assert moved["x"] > held["x"]
+            onset = render_trace.stat().st_size
+            subprocess.run(["xdotool", "mouseup", "1"], env=env, check=True, timeout=5)
+            released = wait(lambda: current_grip(onset, False, applied["level"]), "released grip")
+            assert released["w"] == 12.0
+            capture("volume-glass-released")
+            assert audio_state() == applied, "release issued an extra audio write"
+
+            pointer(released, 0.48, "click", "2")
+            middle = wait(lambda: near_state(applied["level"], True), "middle click mutes without seek")
+            assert middle["level"] == applied["level"]
+            assert middle["writes"][len(applied["writes"]):] == [["mute", True]], middle
+            pointer(released, -16.0 / released["track_w"], "click", "1")
+            outside = wait(lambda: near_state(applied["level"], False), "outside-track row click unmutes")
+            assert outside["level"] == applied["level"]
+            assert outside["writes"][len(middle["writes"]):] == [["mute", False]], outside
+
+            fixture.command(path, "set_config", {"key": "animation.enabled", "value": False})
+            onset = render_trace.stat().st_size
+            pointer(released, 0.58, "mousedown", "1")
+            reduced = wait(lambda: current_grip(onset, True), "reduced-motion pressed grip")
+            assert reduced["w"] == 10
+            reduced_state = wait(lambda: near_state(58, False), "reduced-motion audio read-back")
+            onset = render_trace.stat().st_size
+            subprocess.run(["xdotool", "mouseup", "1"], env=env, check=True, timeout=5)
+            wait(lambda: current_grip(onset, False, reduced_state["level"]), "reduced-motion released grip")
+            assert audio_state() == reduced_state
+            key("Escape")
+            start = render_trace.stat().st_size
+            fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "paper"})
+            wait(lambda: query("get_ui_theme")["theme"] == "paper", "paper theme")
+            key("alt+F10")
+            wait(lambda: query("get_system_ui")["kind"] == "control_center", "paper control center")
+            for _ in range(downs):
+                key("Down")
+            capture("volume-paper-fallback")
+            assert not grips(start), "flat theme drew a glass grip"
+            assert audio_state() == reduced_state
+            assert not (audio / "denied.log").exists(), "fixture attempted a real audio fallback"
+            report.update(status="native_volume_grip_verified", volume=reduced_state,
+                          initial=initial, held=held, released=released, physical_display=False)
+            return
         if args.probe_dnd_switch:
             render_trace=wait(owned_trace,"fixture's owned renderer log")
             fixture.command(path,"set_config",{"key":"appearance.ui_theme","value":"glass"})

@@ -3874,7 +3874,11 @@ impl SystemUiState {
             font_description,
             pixel_size,
         )?;
-        let level = if entry.enabled { 0 } else { entry.percent.min(100) };
+        let level = if entry.enabled {
+            0
+        } else {
+            entry.percent.min(100)
+        };
         Some(([start, span], level))
     }
 
@@ -9541,9 +9545,8 @@ mod tests {
             let (start, span) =
                 slider_track_span(ControlKind::Volume, 45, enabled, &font, 18.0).unwrap();
             assert_eq!((start, span), (190.0, 236.0));
-            let at = |x| {
-                slider_value_from_x(ControlKind::Volume, 45, enabled, x, &font, 18.0, false)
-            };
+            let at =
+                |x| slider_value_from_x(ControlKind::Volume, 45, enabled, x, &font, 18.0, false);
             assert_eq!(at(start - 0.5), None);
             assert_eq!(at(start), Some(0));
             assert_eq!(at(start + span), Some(100));
