@@ -306,7 +306,11 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn parse_index(bytes: &[u8], hash: usize, cancel: &Cancellation) -> Option<BTreeSet<PathBuf>> {
+pub(in crate::knowledge_ui) fn parse_index(
+    bytes: &[u8],
+    hash: usize,
+    cancel: &Cancellation,
+) -> Option<BTreeSet<PathBuf>> {
     if bytes.get(..4)? != b"DIRC" {
         return None;
     }

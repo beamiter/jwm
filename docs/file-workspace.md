@@ -1222,7 +1222,9 @@ The source browser groups files by project and can narrow the list to a folder.
 **仅当前目录** excludes nested folders. The filename filter also accepts
 `dir:reports`, and the time filter uses the files' modification dates. Use the
 layout control to switch between the list, compact rows, project groups, and
-the gallery. The gallery loads image thumbnails for the current page.
+the gallery. The gallery fetches thumbnails for visible cards. Pause the pointer
+over a local video to play a muted preview. Moving away stops playback. **大图**
+shows larger cards on the same page.
 
 The local source list separates files tracked by Git from other eligible
 assets, including generated files that Git ignores. Use **查看 Git 跟踪文件** to
@@ -1233,7 +1235,10 @@ available.
 Use the star, follow-up status, and note controls on a file or project folder
 to track reviews. The source filters can show starred or marked files, and
 **资料智能视图…** saves the active source and filter settings for reuse. These
-records belong to the current Knowledge space.
+records belong to the current Knowledge space. **查找项目** searches project
+names, notes and statuses. **仅重点项目** includes marked projects and projects
+with marked files. The smart view dialog includes presets for the last 24 hours,
+important files and Canvas/TSX.
 
 **批量管理** adds checkboxes to the active layout. You can select the current
 page and keep individual checks across pagination, layout changes and filtering.
@@ -1267,13 +1272,18 @@ scrolling, a shared media timeline and screenshot export. **差异** can show
 only changed lines and jump between them. For images it supports adjustable
 pixel difference, wipe and transparency. The preview toolbar also opens
 fullscreen reading, steps through the filtered list, and copies Markdown file
-links. **资料操作** exports the current file list and review notes as a Markdown
-summary.
+links. **资料操作** opens the original with its system application, previews it
+in a separate window, or exports the current list and notes as a Markdown summary.
 
 Use the preview toolbar's comparison basket control to pin two files while
 changing filters. **开始对比** opens the pinned pair. **编辑 Markdown** opens the
 source alongside the rendered text and uses the same verified save and revision
 checks as the HTML and TSX editor.
+
+The PNG and JPEG preview provides fit-to-window and pixel zoom, 90-degree
+rotation, panning, optional pixel grid, and three backgrounds. Copy places the
+verified original raster on the clipboard. The display settings are local to
+the preview.
 
 For audio and video, select a file and use **播放** in the preview pane. The
 player provides pause, seeking, volume, and 0.5×, 1×, 1.5× and 2× playback.
@@ -1289,6 +1299,11 @@ The search window shows scan limits and partial results. Activate a result to
 reopen its directory and select the exact file. Connect a source successfully
 to keep it in the current space's remote locations. The connection backend
 handles credentials.
+
+The SFTP browser separates Git-tracked files using index metadata. **查看 Git
+跟踪文件** shows them in the current directory. **仅 Git 跟踪文件** limits the
+remote search to tracked files. Git-ignored generated files stay in the regular
+views. The browser reports partial coverage for unsupported metadata.
 
 Remote audio and video use the right-hand **播放** controls. Playback reads
 requested ranges over the verified SFTP connection, so it can start and seek

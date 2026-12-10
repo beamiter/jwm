@@ -1,5 +1,7 @@
 //! A page-scoped gallery with verified image thumbnails and shared row selection.
 
+mod video;
+
 use super::{
     View,
     catalog::{FileCategory, SourceFile},
@@ -28,6 +30,8 @@ pub(super) struct Pane {
     updating: Cell<bool>,
     epoch: Cell<u64>,
     cancel: RefCell<Option<Cancellation>>,
+    videos: Rc<video::Controller>,
+    large: Cell<bool>,
 }
 
 impl Pane {
@@ -49,6 +53,8 @@ impl Pane {
             .child(&grid)
             .build();
         Rc::new(Self {
+            videos: video::Controller::new(&page),
+            large: Cell::default(),
             page,
             grid,
             updating: Cell::default(),
@@ -59,6 +65,26 @@ impl Pane {
 
     pub(super) fn widget(&self) -> &gtk::ScrolledWindow {
         &self.page
+    }
+
+    pub(super) fn set_large(&self, large: bool) {
+        self.large.set(large);
+        self.grid
+            .set_max_children_per_line(if large { 2 } else { 4 });
+        let mut row = self.grid.first_child();
+        while let Some(child) = row {
+            row = child.next_sibling();
+            let Some(body) = child.first_child() else {
+                continue;
+            };
+            let mut content = body.first_child();
+            while let Some(widget) = content {
+                content = widget.next_sibling();
+                if let Ok(visual) = widget.downcast::<gtk::Stack>() {
+                    visual.set_height_request(if large { 220 } else { 105 });
+                }
+            }
+        }
     }
 
     pub(super) fn connect(&self, view: &Rc<View>) {
@@ -98,6 +124,7 @@ impl Pane {
     }
 
     pub(super) fn cancel(&self) {
+        self.videos.clear();
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
@@ -131,7 +158,7 @@ impl Pane {
             body.set_margin_end(7);
             body.append(&batch.check(&file));
             let visual = gtk::Stack::builder()
-                .height_request(105)
+                .height_request(if self.large.get() { 220 } else { 105 })
                 .hexpand(true)
                 .hhomogeneous(true)
                 .vhomogeneous(true)
@@ -174,12 +201,16 @@ impl Pane {
             body.append(&detail);
             body.set_tooltip_text(Some(&display_path(&file.full)));
             self.grid.insert(&body, -1);
+            if file.category == FileCategory::Video {
+                self.videos.add(space, file.clone(), &visual, &picture);
+            }
             if file.category == FileCategory::Image {
                 pending.push_back((index, file, visual.downgrade(), picture.downgrade()));
             }
         }
         self.updating.set(false);
         self.select(selected);
+        self.videos.begin();
         let cancel = Cancellation::default();
         self.cancel.replace(Some(cancel.clone()));
         let epoch = self.epoch.get();

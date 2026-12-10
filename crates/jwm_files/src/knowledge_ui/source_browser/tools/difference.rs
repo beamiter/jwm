@@ -12,6 +12,7 @@ use std::{
 };
 
 const MAX_LINES: usize = 400;
+const MAX_COMPARE_PIXELS: u64 = 8 * 1024 * 1024;
 
 pub(super) struct Pane {
     stack: gtk::Stack,
@@ -24,6 +25,7 @@ pub(super) struct Pane {
     mode: gtk::ComboBoxText,
     amount: gtk::Scale,
     caption: gtk::Label,
+    scale_info: gtk::Label,
     values: [gtk::Adjustment; 3],
     lines: RefCell<Option<LineChanges>>,
     hunks: RefCell<Vec<i32>>,
@@ -144,6 +146,13 @@ impl Pane {
         settings.append(&amount);
         let image_page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         image_page.append(&settings);
+        let scale_info = gtk::Label::builder()
+            .label("图像尺寸差异较大，比较画布已等比缩小。")
+            .xalign(0.0)
+            .visible(false)
+            .build();
+        scale_info.add_css_class("dim-label");
+        image_page.append(&scale_info);
         image_page.append(&image);
         stack.add_named(&image_page, Some("image"));
         let pane = Rc::new(Self {
@@ -157,6 +166,7 @@ impl Pane {
             mode,
             amount,
             caption,
+            scale_info,
             values,
             lines: RefCell::default(),
             hunks: RefCell::default(),
@@ -274,6 +284,7 @@ impl Pane {
                     pane.render_lines();
                 }
                 Ok(Ok(Comparison::Images(images))) => {
+                    pane.scale_info.set_visible(images.scaled);
                     pane.images.replace(Some(Arc::new(images)));
                     pane.stack.set_visible_child_name("image");
                     pane.request_image();
@@ -386,6 +397,7 @@ fn compare(left: &preview::Loaded, right: &preview::Loaded) -> Result<Comparison
 struct ImagePair {
     width: u32,
     height: u32,
+    scaled: bool,
     left: Vec<[u8; 3]>,
     right: Vec<[u8; 3]>,
 }
@@ -394,11 +406,20 @@ impl ImagePair {
     fn new(left: &ImagePreview, right: &ImagePreview) -> Self {
         let width = left.width.max(right.width);
         let height = left.height.max(right.height);
+        let area = u64::from(width) * u64::from(height);
+        let scale = (MAX_COMPARE_PIXELS as f64 / area.max(1) as f64)
+            .sqrt()
+            .min(1.0);
+        let (width, height) = (
+            scaled_dimension(width, scale),
+            scaled_dimension(height, scale),
+        );
         Self {
             width,
             height,
-            left: center(left, width, height),
-            right: center(right, width, height),
+            scaled: scale < 1.0,
+            left: center(left, width, height, scale),
+            right: center(right, width, height, scale),
         }
     }
 
@@ -438,18 +459,24 @@ impl ImagePair {
     }
 }
 
-fn center(image: &ImagePreview, width: u32, height: u32) -> Vec<[u8; 3]> {
-    let (left, top) = ((width - image.width) / 2, (height - image.height) / 2);
+fn scaled_dimension(size: u32, scale: f64) -> u32 {
+    (f64::from(size) * scale).floor().max(1.0) as u32
+}
+
+fn center(image: &ImagePreview, width: u32, height: u32, scale: f64) -> Vec<[u8; 3]> {
+    let image_width = scaled_dimension(image.width, scale);
+    let image_height = scaled_dimension(image.height, scale);
+    let (left, top) = ((width - image_width) / 2, (height - image_height) / 2);
     let mut flat = vec![[255; 3]; (width * height) as usize];
-    for (row, pixels) in image
-        .rgba
-        .chunks_exact(image.width as usize * 4)
-        .enumerate()
-    {
-        let row_start = (row + top as usize) * width as usize + left as usize;
-        for (col, pixel) in pixels.chunks_exact(4).enumerate() {
+    for row in 0..image_height {
+        let row_start = ((row + top) * width + left) as usize;
+        let source_row = row * image.height / image_height;
+        for col in 0..image_width {
+            let source_col = col * image.width / image_width;
+            let offset = ((source_row * image.width + source_col) * 4) as usize;
+            let pixel = &image.rgba[offset..offset + 4];
             let alpha = u16::from(pixel[3]);
-            flat[row_start + col] = std::array::from_fn(|channel| {
+            flat[row_start + col as usize] = std::array::from_fn(|channel| {
                 ((u16::from(pixel[channel]) * alpha + 255 * (255 - alpha)) / 255) as u8
             });
         }

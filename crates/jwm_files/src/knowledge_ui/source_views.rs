@@ -6,12 +6,63 @@ use jwm_knowledge::store::{SourceView, SpaceId};
 use std::{
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
 const SAVE: gtk::ResponseType = gtk::ResponseType::Other(1);
 const REMOVE: gtk::ResponseType = gtk::ResponseType::Other(2);
+const PRESET_BASE: u16 = 10;
+
+struct Preset {
+    id: &'static str,
+    name: &'static str,
+    kind: &'static str,
+    mark: &'static str,
+    order: &'static str,
+    age_days: u32,
+}
+
+const PRESETS: &[Preset] = &[
+    Preset {
+        id: "24h",
+        name: "近 24 小时",
+        kind: "all",
+        mark: "",
+        order: "recently-modified",
+        age_days: 1,
+    },
+    Preset {
+        id: "important",
+        name: "重点跟进",
+        kind: "all",
+        mark: "important",
+        order: "priority",
+        age_days: 0,
+    },
+    Preset {
+        id: "canvas",
+        name: "Canvas / TSX",
+        kind: "canvas",
+        mark: "",
+        order: "recently-modified",
+        age_days: 0,
+    },
+];
+
+impl Preset {
+    fn for_root(&self, root: Option<&Path>) -> SourceView {
+        let mut preferences = Preferences::default().to_json();
+        preferences["kind"] = self.kind.into();
+        preferences["mark"] = self.mark.into();
+        preferences["order"] = self.order.into();
+        preferences["age_days"] = self.age_days.into();
+        SourceView {
+            name: self.name.into(),
+            settings: settings(root, preferences).to_string(),
+        }
+    }
+}
 
 impl View {
     pub(super) fn open_source_views(self: &Rc<Self>) {
@@ -46,6 +97,19 @@ impl View {
         body.set_margin_bottom(12);
         body.set_margin_start(12);
         body.set_margin_end(12);
+        let presets = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        for (index, preset) in PRESETS.iter().enumerate() {
+            let button = gtk::Button::with_label(preset.name);
+            button.set_widget_name(&format!("jwm-knowledge-view-preset-{}", preset.id));
+            let weak = dialog.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(dialog) = weak.upgrade() {
+                    dialog.response(gtk::ResponseType::Other(PRESET_BASE + index as u16));
+                }
+            });
+            presets.append(&button);
+        }
+        body.append(&presets);
         let list = gtk::ComboBoxText::new();
         list.set_widget_name("jwm-knowledge-source-saved-views-picker");
         crate::browser_chrome::accessible_text(&list, "已保存的资料视图", None);
@@ -83,6 +147,14 @@ impl View {
             let Some(state) = view.current().filter(|tab| tab.space == Some(space)) else {
                 return;
             };
+            if let gtk::ResponseType::Other(value) = response
+                && let Some(preset) = value
+                    .checked_sub(PRESET_BASE)
+                    .and_then(|index| PRESETS.get(index as usize))
+            {
+                view.apply_source_view(&preset.for_root(state.root.as_deref()));
+                return;
+            }
             let selected = list.active().and_then(|index| views.get(index as usize));
             if response == SAVE {
                 let name = entry.text().trim().to_owned();
@@ -158,10 +230,14 @@ impl View {
 }
 
 fn pack(state: &TabState) -> serde_json::Value {
+    settings(state.root.as_deref(), state.source_preferences.to_json())
+}
+
+fn settings(root: Option<&Path>, preferences: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "version": 1,
-        "root": state.root.as_ref().map(|root| root.as_os_str().as_bytes()),
-        "preferences": state.source_preferences.to_json(),
+        "root": root.map(|root| root.as_os_str().as_bytes()),
+        "preferences": preferences,
     })
 }
 

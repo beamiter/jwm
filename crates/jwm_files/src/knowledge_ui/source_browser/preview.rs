@@ -1,12 +1,13 @@
 //! Read-only previews of authorized source files before collection.
 
 mod canvas;
+mod image_tools;
 mod media;
 pub(in crate::knowledge_ui) mod reports;
 pub(in crate::knowledge_ui) mod web;
 
 use super::catalog::{FileCategory, SourceFile};
-use gtk4::{self as gtk, gdk, glib, prelude::*};
+use gtk4::{self as gtk, prelude::*};
 use jwm_file_core::{
     Cancellation, ImagePreview, PreviewFormat, PreviewSize, PreviewSource, decode_preview_image,
     open_indexed_preview, validate_indexed_regular,
@@ -27,7 +28,7 @@ pub(super) struct Pane {
     detail: gtk::Label,
     stack: gtk::Stack,
     text: gtk::TextView,
-    picture: gtk::Picture,
+    image: std::rc::Rc<image_tools::Pane>,
     media: media::Pane,
     media_path: RefCell<Option<PathBuf>>,
     document: std::rc::Rc<reports::Pane>,
@@ -103,13 +104,7 @@ impl Pane {
             .bottom_margin(12)
             .build();
         text.set_widget_name("jwm-knowledge-source-preview-text");
-        let picture = gtk::Picture::builder()
-            .can_shrink(true)
-            .hexpand(true)
-            .vexpand(true)
-            .build();
-        picture.set_widget_name("jwm-knowledge-source-preview-image");
-        picture.set_alternative_text(Some("来源文件预览"));
+        let image = image_tools::Pane::new();
         let stack = gtk::Stack::builder()
             .vexpand(true)
             .hexpand(true)
@@ -118,7 +113,7 @@ impl Pane {
             .build();
         let document = std::rc::Rc::new(reports::Pane::new(&text));
         stack.add_named(document.widget(), Some("text"));
-        stack.add_named(&super::super::scroll(&picture), Some("image"));
+        stack.add_named(image.widget(), Some("image"));
         let media = media::Pane::new();
         stack.add_named(media.widget(), Some("media"));
         let web = web::Pane::new(&stack);
@@ -137,7 +132,7 @@ impl Pane {
             detail,
             stack,
             text,
-            picture,
+            image,
             media,
             media_path: RefCell::default(),
             document,
@@ -164,7 +159,7 @@ impl Pane {
         self.title.set_text("来源预览");
         self.detail.set_text("");
         self.show_text("选择一个文件以预览内容。", false);
-        self.picture.set_paintable(None::<&gdk::Paintable>);
+        self.image.clear();
     }
 
     pub(super) fn show_loading(&self, path: &Path) {
@@ -174,10 +169,11 @@ impl Pane {
             .set_text(&jwm_file_core::display_native_name(path.as_os_str()));
         self.detail.set_text("正在读取预览…");
         self.show_text("", false);
-        self.picture.set_paintable(None::<&gdk::Paintable>);
+        self.image.clear();
     }
 
     pub(super) fn show_error(&self, error: &str) {
+        self.image.clear();
         self.web.set_source(None);
         self.clear_media();
         self.detail.set_text("暂时无法预览此文件");
@@ -185,6 +181,7 @@ impl Pane {
     }
 
     pub(super) fn show(&self, loaded: Loaded) {
+        self.image.clear();
         self.web.set_source(loaded.interactive);
         self.title.set_text(&loaded.title);
         self.detail.set_text(&loaded.detail);
@@ -198,15 +195,8 @@ impl Pane {
                 self.stack.set_visible_child_name("text");
             }
             Body::Image(raster) => {
-                let texture = gdk::MemoryTexture::new(
-                    raster.width as i32,
-                    raster.height as i32,
-                    gdk::MemoryFormat::R8g8b8a8,
-                    &glib::Bytes::from_owned(raster.rgba),
-                    raster.width as usize * 4,
-                );
                 self.text.buffer().set_text("");
-                self.picture.set_paintable(Some(&texture));
+                self.image.show(raster);
                 self.stack.set_visible_child_name("image");
             }
             Body::Media { input, path, video } => {
@@ -331,6 +321,21 @@ fn authorized_root(
     Ok(root)
 }
 
+pub(super) fn verify_original(space: SpaceId, file: &SourceFile) -> Result<(), String> {
+    let cancel = Cancellation::default();
+    let store = Store::from_environment().map_err(message)?;
+    authorized_root(&store, space, file, &cancel)?;
+    validate_indexed_regular(
+        &file.root,
+        file.root_identity,
+        &file.relative,
+        file.parent_identity,
+        file.identity,
+        &cancel,
+    )
+    .map_err(message)
+}
+
 fn load_body(
     source: &PreviewSource,
     file: &SourceFile,
@@ -366,16 +371,8 @@ fn load_body(
     if let Some(format) = image_format {
         let image_source = source.clone_input().map_err(message)?;
         let bytes = read_image(image_source, cancel)?;
-        let raster = decode_preview_image(
-            &bytes,
-            format,
-            PreviewSize::Fit {
-                width: 1200,
-                height: 1200,
-            },
-            cancel,
-        )
-        .map_err(message)?;
+        let raster =
+            decode_preview_image(&bytes, format, PreviewSize::Original, cancel).map_err(message)?;
         let coverage = format!("图片 {} × {}", raster.source_width, raster.source_height);
         return Ok((Body::Image(raster.image), coverage));
     }

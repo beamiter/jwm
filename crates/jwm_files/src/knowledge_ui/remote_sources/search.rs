@@ -1,6 +1,6 @@
 //! Explicit bounded search across saved SFTP sources.
 
-use super::{Content, Session, parse_root, read, verify_route, within};
+use super::{Content, Session, parse_root, read, tracked, verify_route, within};
 use crate::{
     remote_location::{RemoteEntryKind, RemoteLocation},
     remote_ssh,
@@ -45,6 +45,7 @@ struct Request {
     mode: Mode,
     case_sensitive: bool,
     kind: String,
+    tracked_only: bool,
 }
 
 #[derive(Clone)]
@@ -66,6 +67,7 @@ struct Outcome {
     content_files: usize,
     truncated: bool,
     failures: Vec<String>,
+    git_partial: bool,
 }
 
 pub(super) fn present(source: &Rc<Session>) {
@@ -127,12 +129,15 @@ pub(super) fn present(source: &Rc<Session>) {
         kind.append(Some(id), label);
     }
     kind.set_active_id(Some("all"));
+    let tracked_only = gtk::CheckButton::with_label("仅 Git 跟踪文件");
+    tracked_only.set_widget_name("jwm-knowledge-remote-search-tracked");
     let case_sensitive = gtk::CheckButton::with_label("区分大小写");
     let options = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     options.append(&scope);
     options.append(&mode);
     options.append(&kind);
     options.append(&case_sensitive);
+    options.append(&tracked_only);
     body.append(&options);
     let status = gtk::Label::builder()
         .xalign(0.0)
@@ -207,6 +212,7 @@ pub(super) fn present(source: &Rc<Session>) {
         mode,
         kind,
         case_sensitive,
+        tracked_only,
         status,
         results,
         previous,
@@ -241,6 +247,7 @@ struct SearchWindow {
     mode: gtk::ComboBoxText,
     kind: gtk::ComboBoxText,
     case_sensitive: gtk::CheckButton,
+    tracked_only: gtk::CheckButton,
     status: gtk::Label,
     results: gtk::ListBox,
     previous: gtk::Button,
@@ -367,6 +374,7 @@ impl SearchWindow {
             query,
             mode,
             case_sensitive: self.case_sensitive.is_active(),
+            tracked_only: self.tracked_only.is_active(),
             kind: self
                 .kind
                 .active_id()
@@ -513,6 +521,9 @@ impl SearchWindow {
                 result.observed,
                 result.content_files
             );
+            if result.git_partial {
+                status.push_str(" · Git 分类不完整");
+            }
             if !result.failures.is_empty() {
                 status.push_str(&format!(" · {} 个位置读取失败", result.failures.len()));
                 self.status.set_tooltip_text(Some(&format!(
@@ -666,6 +677,7 @@ async fn scan(
             return Err("已取消远程查询。".into());
         }
         let mut pending = VecDeque::from([(root.clone(), 0usize)]);
+        let mut git = None;
         while let Some((directory, depth)) = pending.pop_front() {
             if cancel.is_cancelled() {
                 return Err("已取消远程查询。".into());
@@ -702,6 +714,14 @@ async fn scan(
                     .push(format!("{} · {error}", directory.uri()));
                 continue;
             }
+            let classifier = match git.as_mut() {
+                Some(classifier) => classifier,
+                None => git.insert(tracked::Classifier::new(&root, cancel).await),
+            };
+            if entries.iter().any(|entry| entry.name == ".git") {
+                classifier.inspect(&directory, cancel).await;
+            }
+            outcome.git_partial |= classifier.partial;
             entries.sort_by(|left, right| left.name.cmp(&right.name));
             for entry in entries {
                 if cancel.is_cancelled() {
@@ -712,7 +732,7 @@ async fn scan(
                     break 'sources;
                 }
                 outcome.observed += 1;
-                if entry.name.as_encoded_bytes().starts_with(b".") {
+                if entry.name == ".git" {
                     continue;
                 }
                 let Some(target) = directory
@@ -722,7 +742,10 @@ async fn scan(
                     continue;
                 };
                 if entry.kind == RemoteEntryKind::Directory {
-                    if SKIP_DIRECTORIES.iter().any(|name| entry.name == *name) {
+                    if !request.tracked_only
+                        && (entry.name.as_encoded_bytes().starts_with(b".")
+                            || SKIP_DIRECTORIES.iter().any(|name| entry.name == *name))
+                    {
                         continue;
                     }
                     if depth < MAX_DEPTH {
@@ -733,6 +756,12 @@ async fn scan(
                     continue;
                 }
                 if entry.kind != RemoteEntryKind::File {
+                    continue;
+                }
+                let tracked = classifier.contains(&target);
+                if tracked != request.tracked_only
+                    || (!tracked && entry.name.as_encoded_bytes().starts_with(b"."))
+                {
                     continue;
                 }
                 let path = target_path(&target);
@@ -764,7 +793,11 @@ async fn scan(
                         target,
                         name,
                         relative,
-                        detail: "文件名或路径匹配".into(),
+                        detail: if tracked {
+                            "Git 跟踪 · 文件名或路径匹配".into()
+                        } else {
+                            "文件名或路径匹配".into()
+                        },
                         line: None,
                         modified: entry.modified,
                         rank,
@@ -972,6 +1005,7 @@ mod tests {
                 query: "report".into(),
                 mode: Mode::Filename,
                 case_sensitive: false,
+                tracked_only: false,
                 kind: "all".into(),
             };
             let outcome = scan(vec![root.clone()], &window, &request, &cancel)
@@ -984,6 +1018,7 @@ mod tests {
                 query: "Loopback knowledge report".into(),
                 mode: Mode::Content,
                 case_sensitive: true,
+                tracked_only: false,
                 kind: "document".into(),
             };
             let outcome = scan(vec![root.clone()], &window, &request, &cancel)
@@ -1000,6 +1035,7 @@ mod tests {
                 query: "loopback knowledge report".into(),
                 mode: Mode::Content,
                 case_sensitive: true,
+                tracked_only: false,
                 kind: "document".into(),
             };
             assert!(
@@ -1126,5 +1162,179 @@ mod tests {
         assert!(store.documents(space, None).unwrap().is_empty());
         remote.close();
         main.close();
+    }
+    #[test]
+    #[ignore = "requires the private loopback SFTP fixture and isolated GTK display"]
+    fn native_sftp_tracked_search_classifies_and_reveals_exact_working_file() {
+        let root = parse_root(&std::env::var("JWM_KNOWLEDGE_SFTP_FIXTURE").unwrap()).unwrap();
+        assert!(
+            matches!(&root, RemoteLocation::Sftp { server, path } if server.contains("@127.0.0.1:") && path.starts_with("/tmp"))
+        );
+        gtk::init().unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Remote search acceptance").unwrap();
+        store.add_remote_source(space, &root.uri()).unwrap();
+        let local = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.RemoteSearchUiFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(
+            &app,
+            &local,
+            &local,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let main = app.active_window().unwrap();
+        gtk::prelude::WidgetExt::activate_action(&main, "win.knowledge", None).unwrap();
+        let button =
+            find::<gtk::Button>(main.upcast_ref(), "jwm-knowledge-remote-sources").unwrap();
+        wait(
+            || button.is_mapped() && button.is_sensitive(),
+            "remote source button ready",
+        );
+        button.emit_clicked();
+        let remote_window = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                .find(|window| {
+                    window.widget_name() == "jwm-knowledge-remote-window" && window.is_mapped()
+                })
+        };
+        wait(|| remote_window().is_some(), "remote source window opens");
+        let remote = remote_window().unwrap();
+        let address =
+            find::<gtk::Entry>(remote.upcast_ref(), "jwm-knowledge-remote-address").unwrap();
+        address.set_text(&root.uri());
+        find::<gtk::Button>(remote.upcast_ref(), "jwm-knowledge-remote-connect")
+            .unwrap()
+            .emit_clicked();
+        let list = find::<gtk::ListBox>(remote.upcast_ref(), "jwm-knowledge-remote-files").unwrap();
+        wait(|| list.row_at_index(0).is_some(), "remote directory loaded");
+        find::<gtk::Button>(remote.upcast_ref(), "jwm-knowledge-remote-search")
+            .unwrap()
+            .emit_clicked();
+        let search_window = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                .find(|window| {
+                    window.widget_name() == "jwm-knowledge-remote-search-window"
+                        && window.is_mapped()
+                })
+        };
+        wait(|| search_window().is_some(), "remote search window opens");
+        let search = search_window().unwrap();
+        let query =
+            find::<gtk::Entry>(search.upcast_ref(), "jwm-knowledge-remote-search-query").unwrap();
+        let scope =
+            find::<gtk::ComboBoxText>(search.upcast_ref(), "jwm-knowledge-remote-search-scope")
+                .unwrap();
+        let mode =
+            find::<gtk::ComboBoxText>(search.upcast_ref(), "jwm-knowledge-remote-search-mode")
+                .unwrap();
+        scope.set_active_id(Some("all"));
+        mode.set_active_id(Some("content"));
+        find::<gtk::CheckButton>(search.upcast_ref(), "jwm-knowledge-remote-search-tracked")
+            .unwrap()
+            .set_active(true);
+        query.set_text("Tracked remote report");
+        find::<gtk::Button>(search.upcast_ref(), "jwm-knowledge-remote-search-submit")
+            .unwrap()
+            .emit_clicked();
+        let results =
+            find::<gtk::ListBox>(search.upcast_ref(), "jwm-knowledge-remote-search-results")
+                .unwrap();
+        let preview = find::<gtk::TextView>(
+            search.upcast_ref(),
+            "jwm-knowledge-remote-search-preview-text",
+        )
+        .unwrap();
+        wait(
+            || results.row_at_index(0).is_some(),
+            "saved-source content query returns hit",
+        );
+        wait(
+            || {
+                let buffer = preview.buffer();
+                buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                    .contains("Tracked remote report")
+            },
+            "search hit shows body preview",
+        );
+        let row = results.row_at_index(0).unwrap();
+        results.emit_by_name::<()>("row-activated", &[&row]);
+        let filter =
+            find::<gtk::Entry>(remote.upcast_ref(), "jwm-knowledge-remote-filter").unwrap();
+        let title =
+            find::<gtk::Label>(remote.upcast_ref(), "jwm-knowledge-remote-preview-title").unwrap();
+        wait(
+            || !search.is_visible() && filter.text().is_empty() && title.text() == "tracked.md",
+            "search result reveals exact source file",
+        );
+        assert!(
+            find::<gtk::ToggleButton>(remote.upcast_ref(), "jwm-knowledge-remote-tracked-toggle")
+                .unwrap()
+                .is_active()
+        );
+        assert!(store.documents(space, None).unwrap().is_empty());
+        remote.close();
+        main.close();
+    }
+    #[test]
+    #[ignore = "requires private loopback SFTP Git fixture and isolated display"]
+    fn native_sftp_git_keeps_generated_assets_and_finds_hidden_nested_tracked_files() {
+        let root = parse_root(&std::env::var("JWM_KNOWLEDGE_SFTP_FIXTURE").unwrap()).unwrap();
+        assert!(
+            matches!(&root, RemoteLocation::Sftp { server,.. } if server.contains("@127.0.0.1:"))
+        );
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.RemoteGitFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        let cancel = gio::Cancellable::new();
+        glib::MainContext::default().block_on(async {
+            let mut request = Request {
+                query: String::new(),
+                mode: Mode::Filename,
+                case_sensitive: false,
+                kind: "all".into(),
+                tracked_only: false,
+            };
+            let assets = scan(vec![root.clone()], &window, &request, &cancel)
+                .await
+                .unwrap();
+            assert!(!assets.git_partial);
+            assert!(assets.hits.iter().any(|hit| hit.name == "generated.md"));
+            assert!(!assets.hits.iter().any(|hit| hit.name == "tracked.md"));
+            request.tracked_only = true;
+            let tracked = scan(vec![root.clone()], &window, &request, &cancel)
+                .await
+                .unwrap();
+            assert!(tracked.hits.iter().any(|hit| hit.name == "tracked.md"));
+            assert!(tracked.hits.iter().any(|hit| hit.name == ".hidden.md"));
+            assert!(
+                tracked
+                    .hits
+                    .iter()
+                    .any(|hit| hit.relative == "nested/nested.md")
+            );
+            assert!(
+                tracked
+                    .hits
+                    .iter()
+                    .any(|hit| hit.relative == "worktree/tracked.md")
+            );
+            assert!(!tracked.hits.iter().any(|hit| hit.name == "generated.md"));
+            assert!(!tracked.hits.iter().any(|hit| hit.name == "linked.md"));
+        });
+        window.close();
     }
 }

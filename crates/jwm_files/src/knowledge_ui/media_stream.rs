@@ -141,6 +141,14 @@ glib::wrapper! {
 
 impl Stream {
     pub(crate) fn for_uri(uri: &str) -> Result<Self, String> {
+        Self::for_bounded_uri(uri, 1920, 1080)
+    }
+
+    pub(crate) fn for_thumbnail_uri(uri: &str) -> Result<Self, String> {
+        Self::for_bounded_uri(uri, 320, 240)
+    }
+
+    fn for_bounded_uri(uri: &str, width: i32, height: i32) -> Result<Self, String> {
         gst::init().map_err(|error| error.to_string())?;
         let stream: Self = glib::Object::new();
         let pipeline = gst::ElementFactory::make("playbin")
@@ -156,8 +164,8 @@ impl Stream {
             .caps(
                 &gst::Caps::builder("video/x-raw")
                     .field("format", "RGBA")
-                    .field("width", gst::IntRange::<i32>::new(1, 1920))
-                    .field("height", gst::IntRange::<i32>::new(1, 1080))
+                    .field("width", gst::IntRange::<i32>::new(1, width))
+                    .field("height", gst::IntRange::<i32>::new(1, height))
                     .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
                     .build(),
             )

@@ -30,6 +30,8 @@ pub(super) struct Pane {
     copy_path: gtk::Button,
     copy_link: gtk::Button,
     reveal: gtk::Button,
+    system_open: gtk::Button,
+    new_preview: gtk::Button,
     export: gtk::Button,
     basket: basket::Basket,
     windows: RefCell<Vec<Weak<Session>>>,
@@ -57,8 +59,19 @@ impl Pane {
         let copy_path = gtk::Button::with_label("复制文件路径");
         let copy_link = gtk::Button::with_label("复制 Markdown 引用");
         let reveal = gtk::Button::with_label("在 Files 中定位");
+        let system_open = gtk::Button::with_label("用系统应用打开");
+        system_open.set_widget_name("jwm-knowledge-source-system-open");
+        let new_preview = gtk::Button::with_label("在新窗口预览");
+        new_preview.set_widget_name("jwm-knowledge-source-new-preview");
         let export = gtk::Button::with_label("导出当前资料清单…");
-        for button in [&copy_path, &copy_link, &reveal, &export] {
+        for button in [
+            &copy_path,
+            &copy_link,
+            &reveal,
+            &system_open,
+            &new_preview,
+            &export,
+        ] {
             actions.append(button);
         }
         menu.set_child(Some(&actions));
@@ -87,6 +100,8 @@ impl Pane {
             copy_path,
             copy_link,
             reveal,
+            system_open,
+            new_preview,
             export,
             basket: basket::Basket::new(),
             windows: RefCell::default(),
@@ -135,6 +150,8 @@ impl Pane {
             (&self.copy_path, copy_path),
             (&self.copy_link, copy_link),
             (&self.reveal, reveal),
+            (&self.system_open, system_open),
+            (&self.new_preview, new_preview),
             (&self.export, export),
         ] {
             let weak = Rc::downgrade(view);
@@ -249,6 +266,60 @@ fn reveal(view: &Rc<View>) {
         Ok(process) => process.wait_async(gio::Cancellable::NONE, |_| {}),
         Err(error) => view.status.set_text(&format!("无法定位文件：{error}")),
     }
+}
+
+fn new_preview(view: &Rc<View>) {
+    if let (Some(space), Some(file)) = (
+        view.current().and_then(|state| state.space),
+        view.source_browser.selected_file(),
+    ) {
+        preview_file(view, space, file);
+    }
+}
+
+fn system_open(view: &Rc<View>) {
+    let (Some(space), Some(file)) = (
+        view.current().and_then(|state| state.space),
+        view.source_browser.selected_file(),
+    ) else {
+        return;
+    };
+    let hold = match crate::device_release::hold_transfer(&[&file.full]) {
+        Ok(hold) => hold,
+        Err(error) => {
+            view.status.set_text(error);
+            return;
+        }
+    };
+    let uri = gio::File::for_path(&file.full).uri();
+    let weak = Rc::downgrade(view);
+    glib::spawn_future_local(async move {
+        let _hold = hold;
+        let verify = file.clone();
+        let checked = gio::spawn_blocking(move || preview::verify_original(space, &verify)).await;
+        let Some(view) = weak
+            .upgrade()
+            .filter(|view| view.current().and_then(|state| state.space) == Some(space))
+        else {
+            return;
+        };
+        match checked {
+            Ok(Ok(())) => match gio::AppInfo::launch_default_for_uri_future(
+                &uri,
+                None::<&gio::AppLaunchContext>,
+            )
+            .await
+            {
+                Ok(()) => {
+                    remember(&view, space, &file);
+                    view.status.set_text("已用系统应用打开原文件。");
+                }
+                Err(error) => view.status.set_text(&format!("无法打开原文件。{error}")),
+            },
+            Ok(Err(error)) => view.status.set_text(&format!("无法打开原文件。{error}")),
+            Err(_) => view.status.set_text("无法核对原文件。"),
+        }
+    });
 }
 
 fn export(view: &Rc<View>) {

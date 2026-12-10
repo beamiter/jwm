@@ -3,6 +3,7 @@
 mod media;
 mod pdf;
 mod search;
+mod tracked;
 
 use super::{
     View, clear_rows,
@@ -57,6 +58,8 @@ struct Session {
     open_file: gtk::Button,
     filter: gtk::Entry,
     search: gtk::Button,
+    tracked: gtk::ToggleButton,
+    git: RefCell<tracked::Classifier>,
     list: gtk::ListBox,
     status: gtk::Label,
     title: gtk::Label,
@@ -167,6 +170,9 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
     list.set_activate_on_single_click(false);
     let left = gtk::Box::new(gtk::Orientation::Vertical, 6);
     left.append(&search);
+    let tracked = gtk::ToggleButton::with_label("查看 Git 跟踪文件");
+    tracked.set_widget_name("jwm-knowledge-remote-tracked-toggle");
+    left.append(&tracked);
     left.append(&filter);
     left.append(&super::scroll(&list));
     let previous = gtk::Button::with_label("上一页");
@@ -262,6 +268,8 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
         open_file,
         filter,
         search,
+        tracked,
+        git: RefCell::default(),
         list,
         status,
         title,
@@ -375,6 +383,13 @@ impl Session {
         self.search.connect_clicked(move |_| {
             if let Some(session) = weak.upgrade() {
                 search::present(&session);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.tracked.connect_toggled(move |_| {
+            if let Some(session) = weak.upgrade().filter(|session| !session.rendering.get()) {
+                session.offset.set(0);
+                session.render();
             }
         });
         let weak = Rc::downgrade(self);
@@ -529,9 +544,13 @@ impl Session {
         let current_root = self.root.borrow().clone();
         let requested_root = reveal
             .as_ref()
-            .map(|(root, _)| root)
-            .or(current_root.as_ref());
-        if !new_root && !requested_root.is_some_and(|root| within(root, &target)) {
+            .map(|(root, _)| root.clone())
+            .or(current_root.clone());
+        if !new_root
+            && !requested_root
+                .as_ref()
+                .is_some_and(|root| within(root, &target))
+        {
             return;
         }
         let Some(parent) = self.parent.upgrade() else {
@@ -575,7 +594,16 @@ impl Session {
                 }
                 let entries = remote_ssh::list(&target.uri(), &parent, &cancel).await?;
                 verify_route(&target, &cancel).await?;
-                Ok::<_, String>(entries)
+                let scope = if new_root {
+                    target.clone()
+                } else {
+                    requested_root.clone().unwrap_or(target.clone())
+                };
+                let mut git = tracked::Classifier::new(&scope, &cancel).await;
+                if entries.iter().any(|entry| entry.name == ".git") {
+                    git.inspect(&target, &cancel).await;
+                }
+                Ok::<_, String>((entries, git))
             })
             .await;
             let result = match result {
@@ -594,9 +622,10 @@ impl Session {
             session.pending.take();
             session.cancel.set_sensitive(false);
             match result {
-                Ok(mut entries) => {
+                Ok((mut entries, git)) => {
+                    session.git.replace(git);
                     entries.retain(|entry| {
-                        !entry.name.as_encoded_bytes().starts_with(b".")
+                        entry.name != ".git"
                             && matches!(
                                 entry.kind,
                                 RemoteEntryKind::Directory | RemoteEntryKind::File
@@ -623,6 +652,12 @@ impl Session {
                         session.address.set_text(&root.uri());
                         session.rendering.set(true);
                         session.filter.set_text("");
+                        session.rendering.set(false);
+                        let tracked = target
+                            .child(name)
+                            .is_some_and(|file| session.git.borrow().contains(&file));
+                        session.rendering.set(true);
+                        session.tracked.set_active(tracked);
                         session.rendering.set(false);
                         name.as_os_str()
                     });
@@ -666,11 +701,24 @@ impl Session {
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                entry
-                    .name
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains(&needle)
+                let tracked = self
+                    .current
+                    .borrow()
+                    .as_ref()
+                    .and_then(|dir| dir.child(&entry.name))
+                    .is_some_and(|file| self.git.borrow().contains(&file));
+                let allowed = if entry.kind == RemoteEntryKind::Directory {
+                    !entry.name.as_encoded_bytes().starts_with(b".") || self.tracked.is_active()
+                } else {
+                    tracked == self.tracked.is_active()
+                        && (!entry.name.as_encoded_bytes().starts_with(b".") || tracked)
+                };
+                allowed
+                    && entry
+                        .name
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&needle)
             })
             .map(|(index, _)| index)
             .collect();
@@ -726,8 +774,18 @@ impl Session {
             matches.len().div_ceil(PAGE_SIZE).max(1)
         ));
         self.status.set_text(&format!(
-            "{} 项 · 双击文件夹进入，单击文件预览",
-            matches.len()
+            "{} 项 · {}{} · 双击文件夹进入，单击文件预览",
+            matches.len(),
+            if self.tracked.is_active() {
+                "Git 跟踪文件"
+            } else {
+                "资料产物"
+            },
+            if self.git.borrow().partial {
+                " · Git 分类不完整"
+            } else {
+                ""
+            }
         ));
         drop(entries);
         self.rendering.set(false);

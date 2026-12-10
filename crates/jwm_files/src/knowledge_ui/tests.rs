@@ -3795,3 +3795,162 @@ fn native_compare_basket_keeps_pinned_sources_across_filters() {
     assert!(store.documents(space, None).unwrap().is_empty());
     window.close();
 }
+
+#[test]
+#[ignore = "requires an isolated native display and XDG profile"]
+fn native_project_picker_matches_notes_and_opens_builtin_view() {
+    use jwm_knowledge::store::{AssetLabel, SourceMarkPatch};
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG data"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let root = data.join(format!("jwm-project-picker-{}", std::process::id()));
+    for project in ["Alpha", "Beta", "Gamma"] {
+        fs::create_dir_all(root.join(project)).unwrap();
+        fs::write(
+            root.join(project).join("summary.md"),
+            format!("# {project}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("Gamma/chart.canvas.tsx"),
+        "export default () => <p>Chart</p>;",
+    )
+    .unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Project search").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&root).unwrap();
+    store
+        .allow_root(space, &root, &identity.key_bytes())
+        .unwrap();
+    let saved_root = store.roots(space).unwrap().remove(0);
+    store
+        .set_source_mark(
+            space,
+            &saved_root,
+            &root.join("Alpha"),
+            SourceMarkPatch {
+                starred: Some(true),
+                note: Some("Torque sweep phase".into()),
+                ..SourceMarkPatch::default()
+            },
+        )
+        .unwrap();
+    store
+        .set_source_mark(
+            space,
+            &saved_root,
+            &root.join("Beta/summary.md"),
+            SourceMarkPatch {
+                label: Some(AssetLabel::Important),
+                ..SourceMarkPatch::default()
+            },
+        )
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeProjectPickerAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &root,
+        &root,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1280, 850);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let picker_button = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-find-project"
+    })
+    .unwrap();
+    let project = find(window.upcast_ref(), &|combo: &gtk::ComboBoxText| {
+        combo.widget_name() == "jwm-knowledge-source-project"
+    })
+    .unwrap();
+    until(
+        || {
+            project
+                .model()
+                .is_some_and(|model| model.iter_n_children(None) >= 4)
+        },
+        "projects populated from the source catalog",
+    );
+    let dialog = |name: &str| {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|item| item.downcast::<gtk::Dialog>().ok())
+            .find(|item| item.widget_name() == name && item.is_mapped())
+    };
+    picker_button.emit_clicked();
+    until(
+        || dialog("jwm-knowledge-project-dialog").is_some(),
+        "project finder mapped",
+    );
+    let picker = dialog("jwm-knowledge-project-dialog").unwrap();
+    let rows = find(picker.upcast_ref(), &|list: &gtk::ListBox| {
+        list.widget_name() == "jwm-knowledge-project-results"
+    })
+    .unwrap();
+    let focused = find(picker.upcast_ref(), &|button: &gtk::CheckButton| {
+        button.widget_name() == "jwm-knowledge-project-focused"
+    })
+    .unwrap();
+    focused.set_active(true);
+    until(
+        || rows.row_at_index(1).is_some() && rows.row_at_index(2).is_none(),
+        "project flag and marked child count toward focus",
+    );
+    let query = find(picker.upcast_ref(), &|entry: &gtk::SearchEntry| {
+        entry.widget_name() == "jwm-knowledge-project-search"
+    })
+    .unwrap();
+    query.set_text("sweep torque");
+    until(
+        || rows.row_at_index(0).is_some() && rows.row_at_index(1).is_none(),
+        "note terms narrow the project choices",
+    );
+    picker.response(gtk::ResponseType::Accept);
+    until(
+        || {
+            project
+                .active_text()
+                .is_some_and(|name| name.starts_with("Alpha"))
+        },
+        "note match opens the exact project",
+    );
+    let views = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-source-views"
+    })
+    .unwrap();
+    views.emit_clicked();
+    until(
+        || dialog("jwm-knowledge-source-saved-views").is_some(),
+        "source views opened without saved views",
+    );
+    let presets = dialog("jwm-knowledge-source-saved-views").unwrap();
+    let canvas = find(presets.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-view-preset-canvas"
+    })
+    .unwrap();
+    canvas.emit_clicked();
+    let rows = find(window.upcast_ref(), &|list: &gtk::ListBox| {
+        list.widget_name() == "jwm-knowledge-source-files"
+    })
+    .unwrap();
+    until(
+        || {
+            rows.row_at_index(0).is_some_and(|row| {
+                find(row.upcast_ref(), &|label: &gtk::Label| {
+                    label.text() == "chart.canvas.tsx"
+                })
+                .is_some()
+            }) && rows.row_at_index(1).is_none()
+        },
+        "preset restores all projects and filters Canvas",
+    );
+    assert!(store.source_views(space).unwrap().is_empty());
+    window.close();
+}

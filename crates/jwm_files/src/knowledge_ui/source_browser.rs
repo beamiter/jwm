@@ -4,8 +4,9 @@ mod batch;
 mod catalog;
 mod gallery;
 pub(in crate::knowledge_ui) mod preview;
+mod projects;
 mod tools;
-mod tracked;
+pub(in crate::knowledge_ui) mod tracked;
 
 use super::{
     Job, TabState, View, asset_marks, clear_rows, display_path, error_text, image, media, pdf,
@@ -43,6 +44,7 @@ pub(super) struct Preferences {
     scope: BrowseScope,
     mark_filter: String,
     layout: String,
+    gallery_large: bool,
     dismissed: bool,
     git_tracked: bool,
 }
@@ -57,6 +59,7 @@ impl Default for Preferences {
             scope: BrowseScope::default(),
             mark_filter: String::new(),
             layout: "list".into(),
+            gallery_large: false,
             dismissed: false,
             git_tracked: false,
         }
@@ -79,6 +82,7 @@ impl Preferences {
             "project": encode(&self.scope.project), "folder": encode(&self.scope.folder),
             "direct_only": self.scope.direct_only, "age_days": self.scope.age_days,
             "mark": self.mark_filter, "layout": self.layout,
+            "gallery_large": self.gallery_large,
             "git_tracked": self.git_tracked,
         })
     }
@@ -133,6 +137,10 @@ impl Preferences {
             filter,
             mark_filter,
             layout,
+            gallery_large: value
+                .get("gallery_large")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
             git_tracked: value
                 .get("git_tracked")
                 .and_then(serde_json::Value::as_bool)
@@ -159,6 +167,7 @@ pub(super) struct Pane {
     kind: gtk::ComboBoxText,
     sort: gtk::ComboBoxText,
     project: gtk::ComboBoxText,
+    project_picker: gtk::Button,
     folder: gtk::ComboBoxText,
     folder_path: gtk::Entry,
     folder_completion: gtk::ListStore,
@@ -168,6 +177,7 @@ pub(super) struct Pane {
     time: gtk::ComboBoxText,
     mark_filter: gtk::ComboBoxText,
     layout: gtk::ComboBoxText,
+    gallery_large: gtk::CheckButton,
     filter: gtk::Entry,
     summary: gtk::Label,
     tracked: tracked::Pane,
@@ -236,7 +246,11 @@ impl Pane {
         crate::browser_chrome::accessible_text(&project, "项目", None);
         project.append_text("全部项目");
         project.set_active(Some(0));
-        page.append(&project);
+        let project_picker = projects::button();
+        let project_controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        project_controls.append(&project);
+        project_controls.append(&project_picker);
+        page.append(&project_controls);
 
         let folder = gtk::ComboBoxText::new();
         folder.set_widget_name("jwm-knowledge-source-folder");
@@ -323,6 +337,10 @@ impl Pane {
         let view_controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         view_controls.append(&mark_filter);
         view_controls.append(&layout);
+        let gallery_large = gtk::CheckButton::with_label("大图");
+        gallery_large.set_widget_name("jwm-knowledge-gallery-large");
+        gallery_large.set_visible(false);
+        view_controls.append(&gallery_large);
         page.append(&view_controls);
 
         let filter = gtk::Entry::builder()
@@ -404,6 +422,7 @@ impl Pane {
             kind,
             sort,
             project,
+            project_picker,
             folder,
             folder_path,
             folder_completion,
@@ -413,6 +432,7 @@ impl Pane {
             time,
             mark_filter,
             layout,
+            gallery_large,
             filter,
             summary,
             tracked,
@@ -469,8 +489,21 @@ impl Pane {
                 }
             });
         self.tools.connect(view);
+        projects::connect(view, &self.project_picker);
         self.batch.connect(view);
         self.gallery.connect(view);
+        let weak = Rc::downgrade(view);
+        self.gallery_large.connect_toggled(move |control| {
+            let Some(view) = weak
+                .upgrade()
+                .filter(|view| !view.source_browser.updating.get())
+            else {
+                return;
+            };
+            let enabled = control.is_active();
+            view.update(|state| state.source_preferences.gallery_large = enabled);
+            view.source_browser.gallery.set_large(enabled);
+        });
         let weak = Rc::downgrade(view);
         self.tracked.toggle.connect_toggled(move |toggle| {
             let Some(view) = weak
@@ -802,6 +835,9 @@ impl Pane {
             .set_active_id(Some(&settings.scope.age_days.to_string()));
         self.mark_filter.set_active_id(Some(&settings.mark_filter));
         self.layout.set_active_id(Some(&settings.layout));
+        self.gallery_large.set_active(settings.gallery_large);
+        self.gallery_large.set_visible(settings.layout == "gallery");
+        self.gallery.set_large(settings.gallery_large);
         self.tracked.toggle.set_active(settings.git_tracked);
         self.updating.set(false);
     }
@@ -1485,6 +1521,7 @@ impl View {
             .map_or(0, |index| index - offset);
         let selected_row = pane.list.row_at_index(row as i32);
         pane.list.select_row(selected_row.as_ref());
+        pane.gallery_large.set_visible(settings.layout == "gallery");
         if settings.layout == "gallery" {
             let page_files = matches[offset..end]
                 .iter()
