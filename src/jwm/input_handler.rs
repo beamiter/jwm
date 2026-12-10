@@ -296,7 +296,33 @@ fn use_control_center_title_fallback(title: &mut String, has_glyph: impl FnOnce(
     }
 }
 
-#[cfg(test)]
+fn use_quick_setting_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    let (decoration, fallback) = if row.starts_with("\u{f186}  Night Light") {
+        ('\u{f186}', "*")
+    } else if row.starts_with("\u{f1f6}  Do Not Disturb") {
+        ('\u{f1f6}', "-")
+    } else if row.starts_with("\u{f0f4}  Caffeine") {
+        ('\u{f0f4}', "+")
+    } else {
+        return;
+    };
+    if !has_glyph(decoration) {
+        row.replace_range(..decoration.len_utf8(), fallback);
+    }
+}
+
+#[test]
+fn quick_setting_icon_fallback_preserves_the_state_and_unrelated_rows() {
+    let mut dnd = "\u{f1f6}  Do Not Disturb  [ off ]".to_owned();
+    use_quick_setting_icon_fallback(&mut dnd, |ch| ch == '\u{f1f6}');
+    assert_eq!(dnd, "\u{f1f6}  Do Not Disturb  [ off ]");
+    use_quick_setting_icon_fallback(&mut dnd, |_| false);
+    assert_eq!(dnd, "-  Do Not Disturb  [ off ]");
+    let mut user = "\u{f1f6}  脚本 ?".to_owned();
+    use_quick_setting_icon_fallback(&mut user, |_| panic!("unexpected lookup"));
+    assert_eq!(user, "\u{f1f6}  脚本 ?");
+}
+
 #[test]
 fn control_center_title_fallback_preserves_supported_and_user_text() {
     let mut shell = "\u{f1de}  JWM SHELL".to_owned();
@@ -571,12 +597,16 @@ impl Jwm {
             let mut parts = self.features.system_ui.overlay_parts();
             // This title prefix is ours. Preserve the icon when supported;
             // otherwise use an ASCII mark rather than displaying a missing
-            // glyph as a question mark. Dynamic names and rows are untouched.
+            // glyph as a question mark. Only built-in chrome is rewritten;
+            // dynamic names and all unrelated rows are untouched.
             if self.features.system_ui.is_control_center() {
                 let config = CONFIG.load();
-                use_control_center_title_fallback(&mut parts.title, |ch| {
-                    crate::backend::compositor_font::ui_has_glyph(config.system_ui_font(), ch)
-                });
+                let font = config.system_ui_font();
+                let has_glyph = |ch| crate::backend::compositor_font::ui_has_glyph(font, ch);
+                use_control_center_title_fallback(&mut parts.title, has_glyph);
+                for item in &mut parts.items {
+                    use_quick_setting_icon_fallback(item, has_glyph);
+                }
             }
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
