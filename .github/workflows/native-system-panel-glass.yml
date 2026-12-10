@@ -79,3 +79,5 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           cargo test --locked --no-default-features --features backend-wayland-udev --lib control_lenses_follow_theme_and_stay_bounded -- --nocapture
+          JWM_REQUIRE_HEADLESS_GL=1 EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 \
+            cargo test --locked --no-default-features --features backend-wayland-udev --lib wayland_control_lens_shifts_the_backdrop -- --nocapture

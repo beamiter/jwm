@@ -8285,6 +8285,80 @@ fn assert_glass_text_contrast(
 }
 
 #[test]
+fn wayland_control_lens_shifts_the_backdrop_in_opposite_directions_at_its_edges() {
+    use super::shaders as s;
+    use crate::backend::compositor_common::ui_theme::UiTheme;
+
+    const W: i32 = 64;
+    const H: i32 = 48;
+    let Some(context) = HeadlessGl::new(GlApi::Gles3) else {
+        eprintln!("headless GL unavailable - skipping control lens pixel test");
+        return;
+    };
+    let gl = &context.gl;
+    let program = link(gl, s::VERTEX_SHADER, s::GLASS_FRAGMENT_SHADER)
+        .expect("control lens uses the production Wayland program");
+    let mut ramp = Vec::with_capacity((W * H * 4) as usize);
+    for _ in 0..H {
+        for x in 0..W {
+            let v = (x * 4) as u8;
+            ramp.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+
+    let lens = UiTheme::Glass
+        .palette()
+        .control_lens(24.0, 0.0)
+        .unwrap()
+        .glass
+        .unwrap();
+    let draw = |refraction| {
+        render_quad_frame(gl, program, [0; 4], W, H, |gl| unsafe {
+            // The fixture has already bound the input texture to unit zero.
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                W,
+                H,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&ramp)),
+            );
+            let u = |name: &str| gl.get_uniform_location(program, name);
+            gl.uniform_matrix_4_f32_slice(
+                u("u_projection").as_ref(),
+                false,
+                &ortho(W as f32, H as f32),
+            );
+            gl.uniform_4_f32(u("u_rect").as_ref(), 8.0, 10.0, 48.0, 24.0);
+            gl.uniform_2_f32(u("u_size").as_ref(), 48.0, 24.0);
+            gl.uniform_2_f32(u("u_screen_size").as_ref(), W as f32, H as f32);
+            gl.uniform_1_i32(u("u_backdrop").as_ref(), 0);
+            gl.uniform_4_f32(u("u_tint").as_ref(), 0.0, 0.0, 0.0, 0.0);
+            gl.uniform_1_f32(u("u_radius").as_ref(), 5.0);
+            gl.uniform_1_f32(u("u_radius_top").as_ref(), 5.0);
+            gl.uniform_1_f32(u("u_corner_exp").as_ref(), lens.corner_exponent);
+            gl.uniform_1_f32(u("u_saturation").as_ref(), 1.0);
+            gl.uniform_1_f32(u("u_luminance").as_ref(), 1.0);
+            gl.uniform_1_f32(u("u_bevel_width").as_ref(), lens.bevel_width);
+            gl.uniform_1_f32(u("u_refraction").as_ref(), refraction);
+            gl.uniform_1_f32(u("u_alpha").as_ref(), 1.0);
+        })
+    };
+    let flat = draw(0.0);
+    let bent = draw(lens.refraction);
+    let pixel = |frame: &[u8], x| frame_pixel(frame, W as usize, H as usize, x, 22);
+    let delta = |x| i32::from(pixel(&bent, x)[0]) - i32::from(pixel(&flat, x)[0]);
+    assert!(delta(9) <= -4, "left bevel must move toward the darker ramp");
+    assert!(delta(54) >= 4, "right bevel must move toward the brighter ramp");
+    assert_eq!(pixel(&flat, 6), pixel(&bent, 6));
+    assert_eq!(pixel(&flat, 57), pixel(&bent, 57));
+    unsafe { gl.delete_program(program) };
+}
+
+#[test]
 fn wayland_glass_small_text_is_readable_in_encoded_and_linear_frames() {
     use super::shaders as s;
     assert_glass_text_contrast(

@@ -1378,6 +1378,8 @@ The SFTP browser separates Git-tracked files using index metadata. **查看 Git
 跟踪文件** shows them in the current directory. **仅 Git 跟踪文件** limits the
 remote search to tracked files. Git-ignored generated files stay in the regular
 views. The browser reports partial coverage for unsupported metadata.
+An SSH source inside a Git working tree uses the containing repository's
+index to classify files under the attached directory.
 
 Remote audio and video use the right-hand **播放** controls. Playback reads
 requested ranges over the verified SFTP connection, so it can start and seek
