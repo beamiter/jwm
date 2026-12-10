@@ -41,7 +41,7 @@ jobs:
           toolchain: '1.92.0'
           components: rustfmt, clippy
       - name: Install private display and build dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth dbus-x11
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth dbus-x11 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - name: Check format and lint the affected crates
         run: |
           bash scripts/files-rust-preflight.sh 1.92.0 jwm_file_core
