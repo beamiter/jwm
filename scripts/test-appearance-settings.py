@@ -40,6 +40,7 @@ def main():
     parser.add_argument("--startup-settle-ms",type=int,default=0)
     parser.add_argument("--probe-capture-first",action="store_true")
     parser.add_argument("--probe-dnd-row-refresh",action="store_true")
+    parser.add_argument("--expect-stale-dnd-row",action="store_true")
     parser.add_argument("--probe-target-seconds",type=float)
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
@@ -139,13 +140,16 @@ def main():
             try:
                 fixture.command(path, "toggle_dnd", {})
                 wait(dnd_state, "authoritative DND on")
-                on = visible_row("dnd-on", "on")
+                expected = "off" if args.expect_stale_dnd_row else "on"
+                on = visible_row("dnd-on", expected)
             finally:
                 if dnd_state():
                     fixture.command(path, "toggle_dnd", {})
                 wait(lambda: not dnd_state(), "authoritative DND restored")
             restored = visible_row("dnd-restored", "off")
-            report.update(status="native_dnd_row_refreshed", before=off, on=on, restored=restored)
+            status = ("baseline_dnd_row_still_off" if args.expect_stale_dnd_row
+                      else "native_dnd_row_refreshed")
+            report.update(status=status, before=off, on=on, restored=restored)
             return
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         if args.probe_initial:
