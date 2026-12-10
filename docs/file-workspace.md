@@ -1293,7 +1293,8 @@ filename or path in all saved locations or one location. Choose **最早修改**
 **最近修改** and move through pages of 24 results. The search reads up to eight
 levels of subdirectories and opens the selected file beside the results.
 When a location cannot be scanned completely, the coverage details show why.
-Start a new query after a source grant changes.
+If source access changes, the history window clears the expired page and keeps
+the query ready to run again.
 
 Markdown and HTML reports open in a native reading view with in-preview find
 and source copy. TSX and Canvas files initially open as source. **交互预览**
@@ -1310,8 +1311,10 @@ control. A new Canvas opens directly in its split editor and interactive
 preview.
 
 In **交互预览**, use **分屏编辑** to change the source alongside a live preview.
+Press **Ctrl+Enter** in the editor to refresh the preview from the current draft.
 HTML reports offer full width, 1440, 1024 and 768 pixel viewports and a reload
-action.
+action. With the interactive HTML preview focused, press **Ctrl+F** to find
+text in the report. **Escape** closes the search bar.
 Switching sources retains drafts in the open window. **保存** and `Ctrl+S`
 write a local draft after checking the source revision. If the source changed
 elsewhere, review the conflict before using **重新读取文件**. Remote drafts can
@@ -1378,6 +1381,8 @@ The SFTP browser separates Git-tracked files using index metadata. **查看 Git
 跟踪文件** shows them in the current directory. **仅 Git 跟踪文件** limits the
 remote search to tracked files. Git-ignored generated files stay in the regular
 views. The browser reports partial coverage for unsupported metadata.
+An SSH source inside a Git working tree uses the containing repository's
+index to classify files under the attached directory.
 
 Remote audio and video use the right-hand **播放** controls. Playback reads
 requested ranges over the verified SFTP connection, so it can start and seek
