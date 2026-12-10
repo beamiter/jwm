@@ -5497,10 +5497,10 @@ impl SystemUiState {
                         ControlKind::BarPosition | ControlKind::BarThickness | ControlKind::BarPadding)) {
                         "Left/Right or wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
                     } else if *shell_hub {
-                        "U music  V video  A apps  N notices  C clipboard  D calendar  W wallpaper  T theme    \u{f062}/\u{f063}  Enter  Esc"
+                        "U music  V video  A apps  N notices  C clipboard  D calendar  W wallpaper  T theme  Up/Down  Enter  Esc"
                             .into()
                     } else {
-                        "\u{f060}/\u{f061}  adjust    Click/Enter  toggle    Esc  close".into()
+                        "Left/Right  adjust    Click/Enter  toggle    Esc  close".into()
                     },
                     scroll,
                 }
