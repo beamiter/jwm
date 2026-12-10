@@ -24,11 +24,15 @@ trap cleanup EXIT
 target=$scratch/vkms-card
 touch "$target"
 mount --bind "$card" "$target"
-mount -t tmpfs -o mode=0755,nodev tmpfs /dev/input
+if [[ -d /dev/input ]]; then
+    mount -t tmpfs -o mode=0755,nodev tmpfs /dev/input
+fi
 mount -t tmpfs -o mode=0755 tmpfs /dev/dri
 touch "$card"
 mount --bind "$target" "$card"
 shopt -s nullglob
+input_nodes=(/dev/input/*)
+(("${#input_nodes[@]}" == 0))
 visible=(/dev/dri/*)
 (("${#visible[@]}" == 1))
 [[ ${visible[0]} == "$card" && -c "$card" ]]
