@@ -8320,8 +8320,9 @@ impl WaylandCompositor {
             let brightness_grip = slider_grip(overlay.brightness_slider);
             let volume_cutout = volume_grip
                 .and_then(|(_, slider, _, _)| layout.volume_ink_cutout(slider.row, slider.span));
-            let brightness_cutout = brightness_grip
-                .and_then(|(_, slider, _, _)| layout.brightness_ink_cutout(slider.row, slider.span));
+            let brightness_cutout = brightness_grip.and_then(|(_, slider, _, _)| {
+                layout.brightness_ink_cutout(slider.row, slider.span)
+            });
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
             let hint_pos = layout.hint.map(|[hx, hy]| (hx, hy));
