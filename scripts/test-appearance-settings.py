@@ -67,10 +67,10 @@ def main():
         path=private/leaf;path.mkdir(mode=0o700);env[key]=str(path)
     env.update(LIBGL_ALWAYS_SOFTWARE="1",WINIT_UNIX_BACKEND="x11",JWM_COMPOSITOR_API="glx",RUST_LOG="warn",GTK_A11Y="none",GTK_USE_PORTAL="0")
     if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass or args.probe_dnd_switch or args.probe_volume_grip or args.probe_brightness:env["RUST_LOG"]="warn,ui_frame_trace=debug"
-    if args.probe_volume_grip:
+    if args.probe_volume_grip or args.probe_brightness:
         audio = private / "volume-fixture"
         audio.mkdir(mode=0o700)
-        (audio / "state.json").write_text(json.dumps({"level": 35, "muted": True, "writes": []}))
+        (audio / "state.json").write_text(json.dumps({"level": 35, "muted": not args.probe_brightness, "writes": []}))
         for executable in ("wpctl", "pactl", "amixer"):
             target = audio / executable
             shutil.copyfile(ROOT / "scripts/fixtures/private-wpctl-volume.py", target)
@@ -85,7 +85,7 @@ def main():
         shutil.copyfile(ROOT / "scripts/fixtures/private-brightnessctl.py", target)
         target.chmod(0o700)
         env["JWM_BRIGHTNESS_FIXTURE_ROOT"] = str(brightness)
-        env["PATH"] = str(brightness) + os.pathsep + os.defpath
+        env["PATH"] = str(brightness) + os.pathsep + env["PATH"]
     if args.font_dir:
         from xml.sax.saxutils import escape
         fontconfig=private/"fontconfig.xml"
@@ -193,8 +193,17 @@ def main():
                 candidates = [p for p in pattern.findall(trace.read_text())
                               if int(p[4]) == level and (p[5] == "true") == pressed]
                 return tuple(map(float, candidates[-1][:4])) if candidates else None
+            volume_pattern = re.compile(
+                r"volume_grip .*?track_x=([0-9.]+) track_w=([0-9.]+) row_y=([0-9.]+) row_h=([0-9.]+) level=35 pressed=false")
+            def volume_bounds(offset):
+                with trace.open() as log:
+                    log.seek(offset)
+                    matches = volume_pattern.findall(log.read())
+                return tuple(map(float, matches[-1])) if matches else None
             def brightness_state():
                 return json.loads((brightness / "state.json").read_text())
+            def audio_state():
+                return json.loads((audio / "state.json").read_text())
             def pointer_track(rect, fraction, *args):
                 x, w, y, h = rect
                 subprocess.run(["xdotool", "mousemove", str(round(x + w * fraction)),
@@ -210,7 +219,9 @@ def main():
             wait(lambda: bounds(20, False), "painted native brightness row")
             time.sleep(.6)
             untouched = brightness_state()
+            initial_audio = audio_state()
             assert untouched == {"raw": 3, "writes": []}, untouched
+            assert initial_audio == {"level": 35, "muted": False, "writes": []}, initial_audio
             pointer_track(bounds(20, False), .54, "mousedown", "1")
             wait(lambda: brightness_state()["raw"] == 8, "brightness press wrote raw 8/15")
             held = wait(lambda: bounds(53, True), "53 percent receipt after quantized press")
@@ -218,26 +229,34 @@ def main():
             wait(lambda: brightness_state()["raw"] == 12, "brightness drag wrote raw 12/15")
             wait(lambda: bounds(80, True), "80 percent receipt after quantized drag")
             before_release = brightness_state()
+            release_offset = trace.stat().st_size
             subprocess.run(["xdotool", "mouseup", "1"], env=env, check=True, timeout=5)
             wait(lambda: bounds(80, False), "brightness pointer released")
             assert brightness_state() == before_release
+            assert audio_state() == initial_audio, audio_state()
+            volume_rect = wait(lambda: volume_bounds(release_offset), "volume visible during brightness release")
             capture("brightness-x11-released")
             painted = out / "brightness-x11-released.png"
-            tx, tw, ry, rh = bounds(80, False)
-            center_y = round(ry + rh * .5)
-            def sample(fraction):
+            brightness_rect = bounds(80, False)
+            assert volume_rect[2] + volume_rect[3] * .5 < brightness_rect[2] + brightness_rect[3] * .5
+            def sample(rect, fraction):
+                tx, tw, ry, rh = rect
+                center_y = round(ry + rh * .5)
                 left = round(tx + tw * fraction)
                 raw = subprocess.check_output(
                     ["convert", str(painted), "-crop", f"16x1+{left}+{center_y}",
                      "+repage", "-depth", "8", "rgb:-"], env=env, timeout=5)
                 assert len(raw) == 48, len(raw)
                 return [list(raw[i::3]) for i in range(3)]
-            fill, empty = sample(.35), sample(.87)
-            assert all(max(channel) - min(channel) <= 5 for channel in fill), fill
-            assert all(max(channel) - min(channel) <= 5 for channel in empty), empty
-            assert sum(abs(a[0] - b[0]) for a, b in zip(fill, empty, strict=True)) >= 25
-            report.update(status="native_brightness_rounded_pixels_verified", backlight=before_release,
-                          track_pixel_filled=[c[0] for c in fill], track_pixel_empty=[c[0] for c in empty],
+            def validated_rail(rect, fractions):
+                fill, empty = (sample(rect, part) for part in fractions)
+                assert all(max(channel) - min(channel) <= 5 for channel in fill), fill
+                assert all(max(channel) - min(channel) <= 5 for channel in empty), empty
+                assert sum(abs(a[0] - b[0]) for a, b in zip(fill, empty, strict=True)) >= 25
+                return {"filled": [c[0] for c in fill], "empty": [c[0] for c in empty]}
+            report.update(status="native_dual_glass_sliders_verified", backlight=before_release,
+                          audio=audio_state(), brightness_rail=validated_rail(brightness_rect, (.35, .87)),
+                          volume_rail=validated_rail(volume_rect, (.13, .65)),
                           physical_backlight=False)
             return
         if args.probe_volume_grip:
