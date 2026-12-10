@@ -1255,18 +1255,26 @@ space.
 Use **资料位置** to switch between the local browser, a saved SSH directory,
 and **全部位置**. The combined list opens with a recent inventory. Search
 filenames and paths or select **支持的正文** to match supported text. Filter
-by file type, location, review mark, or Git tracking. **来源覆盖与状态**
+by file type, location, project, folder, modification time, review mark, or Git
+tracking. **仅当前目录** limits results to direct files. Choose **画廊** to see
+thumbnails for visible local and SSH images, or **紧凑** to show more filenames
+at once. **来源覆盖与状态**
 shows which locations were scanned, along with any scan limits or connection
 errors. If an SSH location disconnects, filename queries can use the last
 successful inventory from this Files window, marked **离线索引**. Selecting a
 result opens its preview beside the list.
-**资料智能视图…** saves the combined query and filters or a selected SSH
-location. Applying a saved view checks that its source is still attached.
+**资料智能视图…** saves the combined query, filters and layout, or the active
+folder of a selected SSH location. Applying a saved view checks that its source
+is still attached.
+The preview toolbar moves through the filtered results, copies a Markdown
+reference, or enters full-screen reading. Escape exits full-screen reading or
+closes the active preview.
 
 In **全部位置**, **批量管理** lets you keep explicit local and SSH selections
 across pages. Apply stars or follow-up status to the selected records together,
-or copy their locations. Each update checks that the selected entries still
-belong to their authorized sources.
+or copy their locations. Select two files and choose **对比所选** to read them
+side by side. Each update checks that the selected entries still belong to
+their authorized sources.
 
 Markdown and HTML reports open in a native reading view with in-preview find
 and source copy. TSX and Canvas files initially open as source. **交互预览**
@@ -1277,6 +1285,10 @@ network connections, browser storage shared with other pages, or native Files
 actions. Canvas components compile in the browser from the selected source and
 use the bundled Canvas runtime. On Debian and Ubuntu this view requires
 `libwebkitgtk-6.0-4`.
+
+Choose **Markdown 复盘笔记** or **Canvas 交互报告** in the new-file template
+control. A new Canvas opens directly in its split editor and interactive
+preview.
 
 In **交互预览**, use **分屏编辑** to change the source alongside a live preview.
 Switching sources retains drafts in the open window. **保存** and `Ctrl+S`
@@ -1320,7 +1332,10 @@ handles credentials.
 
 Saved SSH directories also appear under **资料位置**. The remote browser
 supports stars, follow-up status, and notes on both files and folders. The
-current space stores these marks locally.
+current space stores these marks locally. Enter a folder relative to the SSH
+root to navigate directly. Type, date, and sort controls apply to the current
+directory. If the connection drops, the directory can display its last
+successful listing with an offline indicator.
 
 The SFTP browser separates Git-tracked files using index metadata. **查看 Git
 跟踪文件** shows them in the current directory. **仅 Git 跟踪文件** limits the

@@ -650,6 +650,15 @@
     color: @theme_text_color;
     box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .32);
 }
+.jwm-browser .jwm-knowledge-gallery-card {
+    background-color: @theme_base_color;
+    border-radius: 8px;
+    padding: 7px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .12);
+}
+.jwm-browser flowboxchild:selected .jwm-knowledge-gallery-card {
+    box-shadow: inset 0 0 0 2px alpha(@theme_selected_bg_color, .55);
+}
 .jwm-browser .jwm-knowledge-row-title {
     font-weight: 600;
 }

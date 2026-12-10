@@ -495,6 +495,10 @@ impl Slot {
     }
 
     fn open(self: &Rc<Self>, space: SpaceId, file: SourceFile) {
+        self.open_mode(space, file, false);
+    }
+
+    fn open_mode(self: &Rc<Self>, space: SpaceId, file: SourceFile, edit: bool) {
         self.cancel();
         self.preview.show_loading(&file.full);
         self.notify_changed();
@@ -517,7 +521,12 @@ impl Slot {
             };
             slot.cancel.take();
             match result {
-                Ok(Ok(loaded)) => slot.preview.show(loaded),
+                Ok(Ok(loaded)) => {
+                    slot.preview.show(loaded);
+                    if edit {
+                        slot.preview.begin_live_edit();
+                    }
+                }
                 Ok(Err(error)) => slot.preview.show_error(&error),
                 Err(_) => slot.preview.show_error("无法读取资料预览。"),
             }
@@ -588,14 +597,24 @@ fn fullscreen(view: &Rc<View>) {
     ) else {
         return;
     };
-    show_single(view, space, file, true);
+    show_single(view, space, file, true, false);
 }
 
 pub(super) fn preview_file(view: &Rc<View>, space: SpaceId, file: SourceFile) {
-    show_single(view, space, file, false);
+    show_single(view, space, file, false, false);
 }
 
-fn show_single(view: &Rc<View>, space: SpaceId, file: SourceFile, fullscreen: bool) {
+impl View {
+    pub(in crate::knowledge_ui) fn open_created_canvas(
+        self: &Rc<Self>,
+        space: SpaceId,
+        file: SourceFile,
+    ) {
+        show_single(self, space, file, false, true);
+    }
+}
+
+fn show_single(view: &Rc<View>, space: SpaceId, file: SourceFile, fullscreen: bool, edit: bool) {
     let slot = Slot::new();
     let title = if fullscreen {
         "全屏资料预览"
@@ -626,7 +645,7 @@ fn show_single(view: &Rc<View>, space: SpaceId, file: SourceFile, fullscreen: bo
         window.fullscreen();
     }
     window.present();
-    slot.open(space, file);
+    slot.open_mode(space, file, edit);
 }
 
 fn compare(view: &Rc<View>) {
@@ -841,5 +860,11 @@ fn remember(view: &Rc<View>, space: SpaceId, file: &SourceFile) {
         .find(|root| root.path == file.root)
     {
         view.remember_recent_local(space, root.clone(), file.full.clone(), file.identity);
+    }
+}
+
+impl View {
+    pub(in crate::knowledge_ui) fn compare_local_files(self: &Rc<Self>, files: &[SourceFile]) {
+        compare_files(self, files);
     }
 }

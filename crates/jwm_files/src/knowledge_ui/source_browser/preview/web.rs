@@ -698,6 +698,13 @@ impl Pane {
         self.source.replace(source);
     }
 
+    pub(super) fn begin_live_edit(self: &Rc<Self>) {
+        if self.source.borrow().is_some() {
+            self.button.set_active(true);
+            self.editor.toggle().set_active(true);
+        }
+    }
+
     fn stop(&self) {
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();

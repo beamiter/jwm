@@ -1,10 +1,11 @@
 //! Save and restore the source browser's filters under the active space.
 
 use super::{
-    Job, TabState, View, error_text, search,
+    Job, TabState, View, error_text, federated_sources, search,
     source_browser::Preferences,
     unified_sources::{self, preferences as unified_preferences},
 };
+use crate::remote_location::RemoteLocation;
 use gtk4::{self as gtk, prelude::*};
 use jwm_knowledge::store::{SourceView, SpaceId};
 use std::{
@@ -229,6 +230,7 @@ impl View {
                     state.inbox = false;
                     state.document = None;
                     state.pdf_page = None;
+                    state.ssh_folder = None;
                     match saved {
                         Saved::Local { root, preferences } => {
                             state.root = root;
@@ -239,18 +241,19 @@ impl View {
                             local_root,
                             local_preferences,
                             saved,
+                            ssh_folder,
                         } => {
                             state.root = local_root;
                             state.source_preferences = local_preferences;
                             state.location = saved.location;
+                            state.ssh_folder = ssh_folder;
                             state.unified_preferences = saved.preferences;
                         }
                     }
                 }) else {
                     return;
                 };
-                // Applying a saved view is an explicit navigation. Clear the old
-                // displayed root so the same saved SSH URI reconnects at its root.
+                // Reload the saved directory even when its SSH root was already open.
                 view.unified_sources.stop();
                 view.rebuilding.set(true);
                 view.source_browser.restore(&state.source_preferences);
@@ -276,7 +279,11 @@ fn pack(view: &View, state: &TabState) -> Result<serde_json::Value, String> {
         &catalog.roots,
         &catalog.remote_roots,
     )?;
-    Ok(serde_json::json!({"version":2,"local":local,"unified":unified}))
+    let ssh_directory = view.unified_sources.saved_ssh_directory(&state.location);
+    Ok(serde_json::json!({
+        "version":2,"local":local,"unified":unified,
+        "ssh_directory":ssh_directory.map(|directory| directory.to_json()),
+    }))
 }
 
 fn settings(root: Option<&Path>, preferences: serde_json::Value) -> serde_json::Value {
@@ -314,6 +321,7 @@ enum Saved {
         local_root: Option<PathBuf>,
         local_preferences: Preferences,
         saved: unified_preferences::Saved,
+        ssh_folder: Option<PathBuf>,
     },
 }
 
@@ -328,10 +336,24 @@ impl Saved {
             2 => {
                 let (local_root, local_preferences) = unpack(value.get("local")?)?;
                 let saved = unified_preferences::Saved::parse(value.get("unified")?)?;
+                let ssh_folder = match value.get("ssh_directory").filter(|value| !value.is_null()) {
+                    None => None,
+                    Some(directory) => {
+                        let unified_sources::Location::Sftp(uri) = &saved.location else {
+                            return None;
+                        };
+                        let source =
+                            federated_sources::Source::Sftp(RemoteLocation::parse(uri)?.ok()?);
+                        Some(
+                            federated_sources::Directory::from_json(directory, &[source])?.relative,
+                        )
+                    }
+                };
                 Some(Self::Unified {
                     local_root,
                     local_preferences,
                     saved,
+                    ssh_folder,
                 })
             }
             _ => None,

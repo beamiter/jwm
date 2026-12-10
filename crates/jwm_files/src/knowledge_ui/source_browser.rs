@@ -2,7 +2,7 @@
 
 mod batch;
 pub(in crate::knowledge_ui) mod catalog;
-mod gallery;
+pub(in crate::knowledge_ui) mod gallery;
 pub(in crate::knowledge_ui) mod preview;
 mod projects;
 mod tools;

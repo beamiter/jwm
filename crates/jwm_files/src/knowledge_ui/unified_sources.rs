@@ -1,6 +1,8 @@
 //! In-window browsing and search across the space's local and SFTP grants.
 
 mod batch;
+mod compare;
+mod gallery;
 pub(in crate::knowledge_ui) mod preferences;
 
 use super::{
@@ -37,6 +39,39 @@ pub(super) struct Preferences {
     content: bool,
     exact_case: bool,
     tracked: bool,
+    layout: ResultLayout,
+    browse: model::Browse,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum ResultLayout {
+    #[default]
+    List,
+    Compact,
+    Gallery,
+}
+
+impl ResultLayout {
+    const OPTIONS: [(Self, &'static str); 3] = [
+        (Self::List, "列表"),
+        (Self::Compact, "紧凑"),
+        (Self::Gallery, "画廊"),
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Compact => "compact",
+            Self::Gallery => "gallery",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::OPTIONS
+            .into_iter()
+            .map(|(layout, _)| layout)
+            .find(|layout| layout.id() == id)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,17 +97,35 @@ pub(super) struct Pane {
     scope: gtk::ComboBoxText,
     sort: gtk::ComboBoxText,
     mark: gtk::ComboBoxText,
+    list_layout: gtk::ComboBoxText,
+    projects: gtk::ComboBoxText,
+    folders: gtk::ComboBoxText,
+    direct: gtk::CheckButton,
+    since: gtk::ComboBoxText,
+    navigation: RefCell<Vec<model::DirectorySummary>>,
     exact_case: gtk::CheckButton,
     tracked: gtk::CheckButton,
     submit: gtk::Button,
     cancel: gtk::Button,
     rows: gtk::ListBox,
+    results: gtk::Stack,
+    gallery: Rc<gallery::Gallery>,
     summary: gtk::Label,
     coverage: gtk::Label,
     previous: gtk::Button,
     next: gtk::Button,
     page_number: gtk::Label,
     batch: Rc<batch::Batch>,
+    preview_tools: gtk::Box,
+    earlier: gtk::Button,
+    later: gtk::Button,
+    expand: gtk::ToggleButton,
+    dismiss: gtk::Button,
+    preview_link: gtk::Button,
+    header: gtk::Box,
+    browse_column: gtk::Box,
+    dismissed: Cell<bool>,
+    fullscreen_acquired: Cell<bool>,
     details: gtk::Stack,
     local: preview::Pane,
     local_marks: Rc<asset_marks::Pane>,
@@ -102,6 +155,8 @@ impl Pane {
         let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
         page.set_widget_name("jwm-knowledge-unified");
         page.add_css_class("jwm-knowledge-doc-column");
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        page.append(&header);
         let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let query = gtk::Entry::builder()
             .placeholder_text("搜索文件名、路径或正文")
@@ -117,7 +172,7 @@ impl Pane {
         search_row.append(&query);
         search_row.append(&submit);
         search_row.append(&cancel);
-        page.append(&search_row);
+        header.append(&search_row);
 
         let filters = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
@@ -154,23 +209,48 @@ impl Pane {
             mark.append(Some(id), label);
         }
         filters.insert(&mark, -1);
+        let list_layout = super::combo("jwm-knowledge-unified-layout", "资料视图");
+        for (layout, label) in ResultLayout::OPTIONS {
+            list_layout.append(Some(layout.id()), label);
+        }
+        list_layout.set_active_id(Some(ResultLayout::List.id()));
+        filters.insert(&list_layout, -1);
+        let projects = super::combo("jwm-knowledge-unified-project", "项目");
+        let folders = super::combo("jwm-knowledge-unified-folder", "资料文件夹");
+        let since = super::combo("jwm-knowledge-unified-period", "修改时间");
+        for (id, label) in [
+            ("0", "不限时间"),
+            ("1", "近 24 小时"),
+            ("7", "近 7 天"),
+            ("30", "近 30 天"),
+        ] {
+            since.append(Some(id), label);
+        }
+        let direct = gtk::CheckButton::with_label("仅当前目录");
+        direct.set_widget_name("jwm-knowledge-unified-direct");
+        for picker in [&projects, &folders] {
+            limit_location_width(picker);
+            filters.insert(picker, -1);
+        }
+        filters.insert(&since, -1);
+        filters.insert(&direct, -1);
         let exact_case = gtk::CheckButton::with_label("区分大小写");
         let tracked = gtk::CheckButton::with_label("仅 Git 已跟踪");
         tracked.set_widget_name("jwm-knowledge-unified-tracked");
         filters.insert(&exact_case, -1);
         filters.insert(&tracked, -1);
-        page.append(&filters);
+        header.append(&filters);
 
         let summary = caption("jwm-knowledge-unified-summary");
         let coverage = caption("jwm-knowledge-unified-coverage");
-        page.append(&summary);
+        header.append(&summary);
         let scope_details = gtk::Expander::builder()
             .label("来源覆盖与状态")
             .child(&coverage)
             .build();
-        page.append(&scope_details);
+        header.append(&scope_details);
         let batch = batch::Batch::new();
-        page.append(batch.widget());
+        header.append(batch.widget());
 
         let rows = gtk::ListBox::new();
         rows.set_widget_name("jwm-knowledge-unified-list");
@@ -184,7 +264,15 @@ impl Pane {
         list_scroll.set_vexpand(true);
         list_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
         list_scroll.set_min_content_width(190);
-        list.append(&list_scroll);
+        let gallery = gallery::Gallery::new();
+        let results = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .vhomogeneous(false)
+            .vexpand(true)
+            .build();
+        results.add_named(&list_scroll, Some("list"));
+        results.add_named(gallery.widget(), Some("gallery"));
+        list.append(&results);
         let paging = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let previous = button("上一页", "previous");
         let next = button("下一页", "next");
@@ -207,10 +295,27 @@ impl Pane {
         local_page.append(local_marks.widget());
         local_page.append(local.widget());
         details.add_named(&local_page, Some("local"));
+        let preview_tools = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        preview_tools.set_widget_name("jwm-knowledge-unified-preview-tools");
+        let earlier = button("上一项", "preview-previous");
+        let later = button("下一项", "preview-next");
+        let expand = gtk::ToggleButton::with_label("全屏阅读");
+        expand.set_widget_name("jwm-knowledge-unified-fullscreen");
+        let preview_link = button("复制引用", "preview-reference");
+        let dismiss = button("关闭预览", "preview-close");
+        preview_tools.append(&earlier);
+        preview_tools.append(&later);
+        preview_tools.append(&expand);
+        preview_tools.append(&preview_link);
+        preview_tools.append(&dismiss);
+        preview_tools.set_visible(false);
+        let reading = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        reading.append(&preview_tools);
+        reading.append(&details);
         let split = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .start_child(&list)
-            .end_child(&details)
+            .end_child(&reading)
             .position(310)
             .resize_start_child(false)
             .shrink_end_child(true)
@@ -229,17 +334,35 @@ impl Pane {
             scope,
             sort,
             mark,
+            list_layout,
+            projects,
+            folders,
+            direct,
+            since,
+            navigation: RefCell::default(),
             exact_case,
             tracked,
             submit,
             cancel,
             rows,
+            results,
+            gallery,
             summary,
             coverage,
             previous,
             next,
             page_number,
             batch,
+            preview_tools,
+            earlier,
+            later,
+            expand,
+            dismiss,
+            preview_link,
+            header,
+            browse_column: list,
+            dismissed: Cell::default(),
+            fullscreen_acquired: Cell::default(),
             details,
             local,
             local_marks,
@@ -264,6 +387,8 @@ impl Pane {
     pub(super) fn connect(self: &Rc<Self>, view: &Rc<View>) {
         self.view.replace(Rc::downgrade(view));
         self.batch.connect(self);
+        self.gallery.connect(self);
+        self.connect_preview_tools();
         let remote = remote_sources::Embedded::new(view);
         self.pages.add_named(remote.widget(), Some("sftp"));
         let _ = self.remote.set(remote);
@@ -288,7 +413,10 @@ impl Pane {
                 "all" => Location::All,
                 uri => Location::Sftp(uri.to_owned()),
             };
-            let Some(state) = view.update(|state| state.location = location) else {
+            let Some(state) = view.update(|state| {
+                state.location = location;
+                state.ssh_folder = None;
+            }) else {
                 return;
             };
             pane.apply_location(&view, &state);
@@ -309,7 +437,14 @@ impl Pane {
                 pane.submit();
             }
         });
-        for control in [&self.kind, &self.mode, &self.scope, &self.sort, &self.mark] {
+        for control in [
+            &self.kind,
+            &self.mode,
+            &self.sort,
+            &self.mark,
+            &self.since,
+            &self.folders,
+        ] {
             let weak = Rc::downgrade(self);
             control.connect_changed(move |_| {
                 if let Some(pane) = weak.upgrade().filter(|pane| !pane.rebuilding.get()) {
@@ -317,7 +452,7 @@ impl Pane {
                 }
             });
         }
-        for control in [&self.exact_case, &self.tracked] {
+        for control in [&self.exact_case, &self.tracked, &self.direct] {
             let weak = Rc::downgrade(self);
             control.connect_toggled(move |_| {
                 if let Some(pane) = weak.upgrade().filter(|pane| !pane.rebuilding.get()) {
@@ -325,6 +460,29 @@ impl Pane {
                 }
             });
         }
+        let weak = Rc::downgrade(self);
+        self.scope.connect_changed(move |_| {
+            if let Some(pane) = weak.upgrade().filter(|pane| !pane.rebuilding.get()) {
+                pane.render_navigation(&model::Browse::default());
+                pane.submit();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.projects.connect_changed(move |_| {
+            if let Some(pane) = weak.upgrade().filter(|pane| !pane.rebuilding.get()) {
+                pane.render_navigation(&model::Browse {
+                    project: pane.directory(&pane.projects),
+                    ..model::Browse::default()
+                });
+                pane.submit();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.list_layout.connect_changed(move |_| {
+            if let Some(pane) = weak.upgrade().filter(|pane| !pane.rebuilding.get()) {
+                pane.change_layout();
+            }
+        });
         let weak = Rc::downgrade(self);
         self.cancel.connect_clicked(move |_| {
             if let Some(pane) = weak.upgrade() {
@@ -423,18 +581,76 @@ impl Pane {
         self.scope.append(Some("all"), "查询全部位置");
         self.scope.append(Some("local"), "仅本地");
         self.scope.append(Some("sftp"), "仅 SSH");
-        if let Some(grants) = grants {
-            let local = grants.local.iter().cloned().map(model::Source::Local);
-            let sftp = grants
-                .sftp
-                .iter()
-                .filter_map(|uri| RemoteLocation::parse(uri)?.ok().map(model::Source::Sftp));
-            for source in local.chain(sftp) {
+        if grants.is_some() {
+            for source in self.source_grants() {
                 self.scope.append(Some(&source.key()), &source.label());
             }
         }
         self.scope.set_active_id(Some("all"));
         self.rebuilding.set(false);
+    }
+
+    fn source_grants(&self) -> Vec<model::Source> {
+        self.grants
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |grants| {
+                let local = grants.local.iter().cloned().map(model::Source::Local);
+                let ssh = grants
+                    .sftp
+                    .iter()
+                    .filter_map(|uri| RemoteLocation::parse(uri)?.ok().map(model::Source::Sftp));
+                local.chain(ssh).collect()
+            })
+    }
+
+    fn directory(&self, picker: &gtk::ComboBoxText) -> Option<model::Directory> {
+        model::Directory::from_key(&picker.active_id()?, &self.source_grants())
+    }
+
+    fn render_navigation(&self, browse: &model::Browse) {
+        let rebuilding = self.rebuilding.replace(true);
+        self.projects.remove_all();
+        self.folders.remove_all();
+        self.projects.append(Some("all"), "全部项目");
+        self.folders.append(Some("all"), "所有文件夹");
+        let nav = self.navigation.borrow();
+        for entry in nav.iter() {
+            let directory = &entry.directory;
+            let key = directory.key();
+            if entry.project {
+                self.projects.append(
+                    Some(&key),
+                    &format!("{} · {}", directory.label(), entry.files),
+                );
+            }
+            if browse.project.as_ref().is_none_or(|project| {
+                project.source == directory.source
+                    && directory.relative.starts_with(&project.relative)
+            }) {
+                let count = if browse.direct_only {
+                    entry.direct_files
+                } else {
+                    entry.files
+                };
+                self.folders
+                    .append(Some(&key), &format!("{} · {count}", directory.label()));
+            }
+        }
+        for (picker, directory) in [
+            (&self.projects, &browse.project),
+            (&self.folders, &browse.folder),
+        ] {
+            picker.set_active_id(Some("all"));
+            if let Some(directory) = directory {
+                let key = directory.key();
+                if !picker.set_active_id(Some(&key)) {
+                    picker.append(Some(&key), &directory.label());
+                    picker.set_active_id(Some(&key));
+                }
+            }
+        }
+        self.rebuilding.set(rebuilding);
     }
 
     fn apply_location(self: &Rc<Self>, view: &Rc<View>, state: &TabState) {
@@ -460,6 +676,8 @@ impl Pane {
                 self.requested.take();
             }
             self.cancel_scan();
+            self.gallery.clear();
+            self.exit_fullscreen();
             self.clear_preview();
             if let Some(remote) = self.remote.get() {
                 remote.stop();
@@ -489,7 +707,11 @@ impl Pane {
                     && let Some(Ok(root @ RemoteLocation::Sftp { .. })) =
                         RemoteLocation::parse(&uri)
                 {
-                    remote.open_saved_root(root);
+                    if let Some(folder) = state.ssh_folder.as_deref() {
+                        remote.open_saved_directory(root, folder);
+                    } else {
+                        remote.open_saved_root(root);
+                    }
                 }
             }
         }
@@ -522,6 +744,8 @@ impl Pane {
             model::Sort::Priority => "priority",
         }));
         self.mark.set_active_id(Some(preferences.mark.id()));
+        self.list_layout
+            .set_active_id(Some(preferences.layout.id()));
         self.mode.set_active_id(Some(if preferences.content {
             "content"
         } else {
@@ -529,6 +753,10 @@ impl Pane {
         }));
         self.exact_case.set_active(preferences.exact_case);
         self.tracked.set_active(preferences.tracked);
+        self.direct.set_active(preferences.browse.direct_only);
+        self.since
+            .set_active_id(Some(&preferences.browse.age_days.to_string()));
+        self.render_navigation(&preferences.browse);
         self.rebuilding.set(false);
     }
 
@@ -540,36 +768,159 @@ impl Pane {
         let Some(view) = self.view.borrow().upgrade() else {
             return;
         };
-        let preferences = Preferences {
-            query: self.query.text().trim().to_owned(),
-            kind: self
-                .kind
-                .active_id()
-                .map_or_else(|| "all".into(), |kind| kind.to_string()),
-            scope: match self.scope.active_id().as_deref() {
-                None | Some("all") => model::Scope::All,
-                Some("local") => model::Scope::Local,
-                Some("sftp") => model::Scope::Sftp,
-                Some(key) => model::Scope::Source(key.to_owned()),
-            },
-            sort: match self.sort.active_id().as_deref() {
-                Some("oldest") => model::Sort::Oldest,
-                Some("name") => model::Sort::Name,
-                Some("size") => model::Sort::Size,
-                Some("priority") => model::Sort::Priority,
-                _ => model::Sort::Recent,
-            },
-            mark: model::MarkFilter::from_id(self.mark.active_id().as_deref().unwrap_or("all")),
-            content: self.mode.active_id().as_deref() == Some("content"),
-            exact_case: self.exact_case.is_active(),
-            tracked: self.tracked.is_active(),
-        };
+        let preferences = self.saved_preferences();
         if view
             .update(|state| state.unified_preferences = preferences.clone())
             .is_some()
         {
             self.scan(preferences, false);
         }
+    }
+
+    fn result_layout(&self) -> ResultLayout {
+        self.list_layout
+            .active_id()
+            .and_then(|id| ResultLayout::from_id(&id))
+            .unwrap_or_default()
+    }
+
+    fn connect_preview_tools(self: &Rc<Self>) {
+        for (control, step) in [(&self.earlier, -1), (&self.later, 1)] {
+            let weak = Rc::downgrade(self);
+            control.connect_clicked(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.step_preview(step);
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        self.dismiss.connect_clicked(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                pane.dismiss_preview();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.expand.connect_toggled(move |button| {
+            if let Some(pane) = weak.upgrade() {
+                pane.expand_preview(button.is_active());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.preview_link.connect_clicked(move |button| {
+            if let Some(pane) = weak.upgrade()
+                && let Some(index) = pane.preview_index()
+                && let Some(hit) = pane.hits.borrow().get(index)
+            {
+                let name = hit
+                    .name
+                    .replace('\\', "\\\\")
+                    .replace(['\r', '\n'], " ")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]");
+                button
+                    .clipboard()
+                    .set_text(&format!("[{name}](<{}>)", hit.target.key()));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape
+                && let Some(pane) = weak.upgrade()
+                && pane.preview_index().is_some()
+            {
+                if pane.expand.is_active() {
+                    pane.exit_fullscreen();
+                } else {
+                    pane.dismiss_preview();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        if let Some(reading) = self.details.parent() {
+            reading.add_controller(keys);
+        }
+    }
+
+    fn preview_index(&self) -> Option<usize> {
+        let selected = self.selected.borrow();
+        let key = selected.as_ref()?;
+        self.hits
+            .borrow()
+            .iter()
+            .position(|hit| key_of(&hit.target) == *key)
+    }
+
+    fn sync_preview_tools(&self) {
+        let index = self.preview_index();
+        self.preview_tools.set_visible(index.is_some());
+        self.earlier
+            .set_sensitive(index.is_some_and(|index| index > 0));
+        self.later
+            .set_sensitive(index.is_some_and(|index| index + 1 < self.hits.borrow().len()));
+    }
+
+    fn step_preview(self: &Rc<Self>, step: isize) {
+        let Some(index) = self
+            .preview_index()
+            .and_then(|index| index.checked_add_signed(step))
+            .filter(|&index| index < self.hits.borrow().len())
+        else {
+            return;
+        };
+        let offset = index / PAGE_SIZE * PAGE_SIZE;
+        if self.offset.replace(offset) != offset {
+            self.draw_hits(false, false);
+        }
+        if let Some(row) = self.rows.row_at_index((index - offset) as i32) {
+            self.rows.select_row(Some(&row));
+        }
+    }
+
+    fn dismiss_preview(&self) {
+        self.exit_fullscreen();
+        self.clear_preview();
+        self.dismissed.set(true);
+        self.selected.take();
+        self.rows.unselect_all();
+        self.gallery.select(None);
+        self.sync_preview_tools();
+    }
+
+    fn expand_preview(&self, expand: bool) {
+        self.header.set_visible(!expand);
+        self.browse_column.set_visible(!expand);
+        self.expand.set_label(if expand {
+            "退出全屏"
+        } else {
+            "全屏阅读"
+        });
+        if let Some(parent) = self.parent.upgrade() {
+            if expand && !parent.is_fullscreen() {
+                self.fullscreen_acquired.set(true);
+                parent.fullscreen();
+            } else if !expand && self.fullscreen_acquired.replace(false) {
+                parent.unfullscreen();
+            }
+        }
+    }
+
+    fn exit_fullscreen(&self) {
+        if self.expand.is_active() {
+            self.expand.set_active(false);
+        }
+    }
+
+    fn change_layout(self: &Rc<Self>) {
+        let layout = self.result_layout();
+        if let Some(view) = self.view.borrow().upgrade() {
+            view.update(|state| state.unified_preferences.layout = layout);
+        }
+        if let Some(requested) = self.requested.borrow_mut().as_mut() {
+            requested.layout = layout;
+        }
+        self.draw_hits(true, false);
     }
 
     pub(super) fn refresh(self: &Rc<Self>) {
@@ -615,12 +966,29 @@ impl Pane {
             view.status.set_text("该 SSH 目录已从当前空间移除。");
             return;
         }
-        if let Some(state) = view.update(|state| state.location = Location::Sftp(uri)) {
+        if let Some(state) = view.update(|state| {
+            state.location = Location::Sftp(uri);
+            state.ssh_folder = None;
+        }) {
             self.render_locations(view, &state);
             if let Some(remote) = self.remote.get() {
                 remote.reveal_hit(root, target);
             }
         }
+    }
+
+    pub(super) fn saved_ssh_directory(&self, location: &Location) -> Option<model::Directory> {
+        let Location::Sftp(expected) = location else {
+            return None;
+        };
+        let (uri, relative) = self.remote.get()?.current_directory()?;
+        if &uri != expected {
+            return None;
+        }
+        Some(model::Directory {
+            source: model::Source::Sftp(RemoteLocation::parse(&uri)?.ok()?),
+            relative,
+        })
     }
 
     pub(super) fn focus_query(&self, page: Option<&str>) -> bool {
@@ -656,9 +1024,13 @@ impl Pane {
     }
 
     pub(super) fn invalidate(&self) {
+        self.exit_fullscreen();
         self.cancel_scan();
         self.clear_preview();
         self.batch.reset();
+        self.gallery.clear();
+        self.navigation.borrow_mut().clear();
+        self.dismissed.set(false);
         self.requested.take();
         self.hits.borrow_mut().clear();
         self.selected.take();
@@ -709,6 +1081,7 @@ impl Pane {
             tracked: settings.tracked,
             sort: settings.sort,
             mark: settings.mark,
+            browse: settings.browse,
         };
         let weak = Rc::downgrade(self);
         let cache = self.cache.borrow().clone();
@@ -737,6 +1110,7 @@ impl Pane {
         self.clear_preview();
         if !preserve_selection {
             self.selected.take();
+            self.dismissed.set(false);
             self.offset.set(0);
         }
         self.hits.borrow_mut().clear();
@@ -744,7 +1118,8 @@ impl Pane {
     }
 
     fn show_outcome(self: &Rc<Self>, outcome: model::Outcome) {
-        if self.selected.borrow().is_none()
+        if !self.dismissed.get()
+            && self.selected.borrow().is_none()
             && self
                 .requested
                 .borrow()
@@ -784,11 +1159,20 @@ impl Pane {
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
+        self.navigation.replace(outcome.navigation);
+        if let Some(settings) = self.requested.borrow().as_ref() {
+            self.render_navigation(&settings.browse);
+        }
         self.hits.replace(outcome.hits);
         self.render_hits(true);
     }
 
     fn render_hits(self: &Rc<Self>, reselect: bool) {
+        self.draw_hits(reselect, true);
+    }
+
+    fn draw_hits(self: &Rc<Self>, reselect: bool, open_preview: bool) {
+        let layout = self.result_layout();
         self.rebuilding.set(true);
         clear_rows(&self.rows);
         let hits = self.hits.borrow();
@@ -804,17 +1188,13 @@ impl Pane {
             .get()
             .min(hits.len().saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
         self.offset.set(offset);
-        self.batch.set_page(
-            hits.iter()
-                .skip(offset)
-                .take(PAGE_SIZE)
-                .map(|hit| hit.target.clone())
-                .collect(),
-        );
+        let page = &hits[offset..(offset + PAGE_SIZE).min(hits.len())];
+        self.batch
+            .set_page(page.iter().map(|hit| hit.target.clone()).collect());
         let mut row_to_select = None;
-        for (index, hit) in hits.iter().skip(offset).take(PAGE_SIZE).enumerate() {
+        for (index, hit) in page.iter().enumerate() {
             let check = self.batch.check(hit.target.clone(), &hit.name);
-            let row = hit_row(hit, &check);
+            let row = hit_row(hit, &check, layout == ResultLayout::Compact);
             self.rows.append(&row);
             if reselect
                 && selected
@@ -824,6 +1204,15 @@ impl Pane {
                 self.rows.select_row(Some(&row));
                 row_to_select = Some(index);
             }
+        }
+        if layout == ResultLayout::Gallery
+            && let Some(space) = self.space()
+        {
+            self.results.set_visible_child_name("gallery");
+            self.gallery.render(space, page, &self.batch, row_to_select);
+        } else {
+            self.gallery.clear();
+            self.results.set_visible_child_name("list");
         }
         self.previous.set_sensitive(offset > 0);
         self.next.set_sensitive(offset + PAGE_SIZE < hits.len());
@@ -835,9 +1224,10 @@ impl Pane {
         drop(selected);
         drop(hits);
         self.rebuilding.set(false);
-        if let Some(row) = row_to_select {
+        if open_preview && let Some(row) = row_to_select {
             self.select(row, false);
         }
+        self.sync_preview_tools();
     }
 
     fn select(self: &Rc<Self>, row: usize, remember: bool) {
@@ -846,7 +1236,10 @@ impl Pane {
         };
         let Some(space) = self.space() else { return };
         self.clear_preview();
+        self.dismissed.set(false);
+        self.gallery.select(Some(row));
         self.selected.replace(Some(key_of(&hit.target)));
+        self.sync_preview_tools();
         if hit.stale && !remember {
             self.local.show_loading(std::path::Path::new(&hit.name));
             self.local
@@ -903,15 +1296,15 @@ fn key_of(target: &model::Target) -> FileKey {
     }
 }
 
-fn hit_row(hit: &model::Hit, check: &gtk::CheckButton) -> gtk::ListBoxRow {
+fn hit_row(hit: &model::Hit, check: &gtk::CheckButton, compact: bool) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.set_widget_name("jwm-knowledge-unified-file");
     let body = gtk::Box::new(gtk::Orientation::Vertical, 3);
     body.set_hexpand(true);
     body.set_margin_start(8);
     body.set_margin_end(8);
-    body.set_margin_top(7);
-    body.set_margin_bottom(7);
+    body.set_margin_top(if compact { 4 } else { 7 });
+    body.set_margin_bottom(if compact { 4 } else { 7 });
     let title = caption("jwm-knowledge-unified-file-name");
     title.set_text(&if hit.mark.starred || hit.project_mark.starred {
         format!("★ {}", hit.name)
@@ -920,6 +1313,11 @@ fn hit_row(hit: &model::Hit, check: &gtk::CheckButton) -> gtk::ListBoxRow {
     });
     title.remove_css_class("dim-label");
     title.add_css_class("jwm-knowledge-row-title");
+    if compact {
+        title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        title.set_lines(1);
+        title.set_tooltip_text(Some(&format!("{}\n{}", hit.source.label(), hit.relative)));
+    }
     body.append(&title);
     let origin = hit.source.label();
     let git = if hit.git_tracked {
@@ -938,6 +1336,7 @@ fn hit_row(hit: &model::Hit, check: &gtk::CheckButton) -> gtk::ListBoxRow {
     description.set_lines(2);
     description.set_tooltip_text(Some(&format!("{origin}\n{}", hit.relative)));
     body.append(&description);
+    description.set_visible(!compact);
     let label = if hit.mark.label != AssetLabel::None {
         hit.mark.label
     } else {
@@ -948,7 +1347,7 @@ fn hit_row(hit: &model::Hit, check: &gtk::CheckButton) -> gtk::ListBoxRow {
     } else {
         &hit.mark.note
     };
-    if label != AssetLabel::None || !note.is_empty() {
+    if !compact && (label != AssetLabel::None || !note.is_empty()) {
         let annotation = caption("jwm-knowledge-unified-annotation");
         annotation.set_text(&match (label, note.is_empty()) {
             (AssetLabel::None, _) => note.clone(),
@@ -959,7 +1358,7 @@ fn hit_row(hit: &model::Hit, check: &gtk::CheckButton) -> gtk::ListBoxRow {
         annotation.set_lines(2);
         body.append(&annotation);
     }
-    if let Some(line) = hit.line {
+    if !compact && let Some(line) = hit.line {
         let snippet = caption("jwm-knowledge-unified-snippet");
         snippet.set_text(&format!("第 {line} 行  {}", hit.detail));
         snippet.set_ellipsize(gtk::pango::EllipsizeMode::End);

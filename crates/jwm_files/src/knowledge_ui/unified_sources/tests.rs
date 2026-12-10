@@ -93,6 +93,32 @@ fn native_unified_locations_preview_and_batch() {
     assert_eq!(query.text(), "mixed needle");
     assert_eq!(count(&list), 2);
     assert_eq!(gtk::Window::list_toplevels().len(), toplevels);
+    let earlier: gtk::Button = named(root, "jwm-knowledge-unified-preview-previous");
+    let later: gtk::Button = named(root, "jwm-knowledge-unified-preview-next");
+    if earlier.is_sensitive() {
+        earlier.emit_clicked();
+    } else {
+        later.emit_clicked();
+    }
+    wait(
+        || visible_text(root, "mixed needle local preview"),
+        "preview navigation selects the other result",
+    );
+    let expand: gtk::ToggleButton = named(root, "jwm-knowledge-unified-fullscreen");
+    expand.set_active(true);
+    wait(
+        || !list.is_mapped() && expand.is_mapped(),
+        "full-screen reading hides the list",
+    );
+    expand.set_active(false);
+    wait(
+        || list.is_mapped() && count(&list) == 2,
+        "the filtered list returns after reading",
+    );
+    let close: gtk::Button = named(root, "jwm-knowledge-unified-preview-close");
+    close.emit_clicked();
+    assert!(list.selected_row().is_none());
+    assert_eq!(query.text(), "mixed needle");
 
     let batch: gtk::ToggleButton = named(root, "jwm-knowledge-unified-batch");
     batch.set_active(true);
@@ -121,6 +147,29 @@ fn native_unified_locations_preview_and_batch() {
             .unwrap()
             .is_none()
     );
+    let compare: gtk::Button = named(root, "jwm-knowledge-unified-batch-compare");
+    assert!(compare.is_sensitive());
+    compare.emit_clicked();
+    let comparison = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .find(|window| window.widget_name() == "jwm-knowledge-unified-comparison")
+    };
+    wait(
+        || comparison().is_some(),
+        "exact mixed selection opens comparison",
+    );
+    let comparison = comparison().unwrap().downcast::<gtk::Window>().unwrap();
+    wait(
+        || {
+            let comparable = comparison.upcast_ref::<gtk::Widget>();
+            visible_text(comparable, "mixed needle local preview")
+                && visible_text(comparable, "mixed needle remote preview")
+        },
+        "both authorized files are readable side by side",
+    );
+    comparison.close();
+    assert_eq!(query.text(), "mixed needle");
 
     let marks: gtk::ComboBoxText = named(root, "jwm-knowledge-unified-marks");
     assert!(marks.set_active_id(Some("starred")));
@@ -298,4 +347,100 @@ fn until(check: impl Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
     false
+}
+
+#[test]
+#[ignore = "requires a private loopback SFTP image fixture and isolated GTK display"]
+fn native_unified_gallery_thumbnails_follow_visible_local_and_ssh_results() {
+    let remote = RemoteLocation::parse(&std::env::var("JWM_NATIVE_UNIFIED_SFTP").unwrap())
+        .unwrap()
+        .unwrap();
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    let RemoteLocation::Sftp { server, path } = &remote else {
+        unreachable!()
+    };
+    assert!(server.contains("@127.0.0.1:") && path.starts_with("/tmp"));
+    assert_eq!(path.parent(), data.parent());
+    let local = data.join("gallery-local");
+    fs::create_dir(&local).unwrap();
+    fs::copy(path.join("image.png"), local.join("local-image.png")).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Mixed galleries").unwrap();
+    let witness = jwm_knowledge::local_source::root_identity(&local).unwrap();
+    store
+        .allow_root(space, &local, &witness.key_bytes())
+        .unwrap();
+    store.add_remote_source(space, &remote.uri()).unwrap();
+    gtk::init().unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.UnifiedGalleryAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &local,
+        &local,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1240, 900);
+    window.activate_action("win.knowledge", None).unwrap();
+    let root = window.upcast_ref::<gtk::Widget>();
+    let locations: gtk::ComboBoxText = named(root, "jwm-knowledge-locations");
+    wait(|| locations.is_sensitive(), "knowledge location reached");
+    assert!(locations.set_active_id(Some("all")));
+    let kind: gtk::ComboBoxText = named(root, "jwm-knowledge-unified-kind");
+    assert!(kind.set_active_id(Some("image")));
+    let layout: gtk::ComboBoxText = named(root, "jwm-knowledge-unified-layout");
+    assert!(layout.set_active_id(Some("gallery")));
+    let cards: gtk::FlowBox = named(root, "jwm-knowledge-unified-gallery");
+    wait(
+        || {
+            cards.is_mapped()
+                && (0..).map_while(|index| cards.child_at_index(index)).count() == 2
+                && descendants(cards.upcast_ref())
+                    .into_iter()
+                    .filter(|widget| {
+                        widget.widget_name() == "jwm-knowledge-unified-thumbnail"
+                            && widget.is_mapped()
+                            && widget
+                                .clone()
+                                .downcast::<gtk::Picture>()
+                                .is_ok_and(|picture| picture.paintable().is_some())
+                    })
+                    .count()
+                    == 2
+        },
+        "one local and one SFTP image rendered as real thumbnails",
+    );
+    let selected = (0..)
+        .map_while(|index| cards.child_at_index(index))
+        .find(|child| {
+            let name: gtk::Label = named(child.upcast_ref(), "jwm-knowledge-unified-gallery-name");
+            name.text() == "image.png"
+        })
+        .unwrap();
+    cards.select_child(&selected);
+    let previous: gtk::Label = named(root, "jwm-knowledge-unified-page");
+    assert_eq!(previous.text(), "1 / 1");
+    wait(
+        || {
+            descendants(root).into_iter().any(|widget| {
+                widget.widget_name() == "jwm-knowledge-remote-preview-title"
+                    && widget.is_mapped()
+                    && widget
+                        .downcast::<gtk::Label>()
+                        .is_ok_and(|name| name.text() == "image.png")
+            })
+        },
+        "gallery selection uses the normal verified remote reader",
+    );
+    assert!(layout.set_active_id(Some("compact")));
+    let list: gtk::ListBox = named(root, "jwm-knowledge-unified-list");
+    assert!(list.is_mapped());
+    assert_eq!(count(&list), 2);
+    assert_eq!(kind.active_id().as_deref(), Some("image"));
+    window.close();
 }
