@@ -8472,6 +8472,10 @@ impl WaylandCompositor {
             }
             self.sysui_apply_list_clip(gl, None, previous_scissor, previous_scissor_enabled);
             if let Some(([gx, gy, gw, gh], slider, track_x, row)) = volume_grip {
+                // Rebind after the text pass before writing border uniforms.
+                gl.UseProgram(self.border_program);
+                self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+                gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));
                 if volume_cutout.is_some() {
                     let track_w = slider.span[1];
                     let track_y = gy + gh * 0.5 - 3.0;

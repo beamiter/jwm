@@ -3682,6 +3682,14 @@ impl<C: CompositorConnection> Compositor<C> {
             }
             self.sysui_apply_list_clip(None, previous_scissor, previous_scissor_enabled);
             if let Some(([gx, gy, gw, gh], slider, track_x, row)) = volume_grip {
+                // This is after the text pass, which leaves the HUD shader
+                // bound. Rounded fills use the separate border uniforms.
+                self.gl.use_program(Some(self.border_program));
+                self.gl.uniform_matrix_4_f32_slice(
+                    self.border_uniforms.projection.as_ref(),
+                    false,
+                    proj,
+                );
                 if volume_cutout.is_some() {
                     let track_w = slider.span[1];
                     let track_y = gy + gh * 0.5 - 3.0;

@@ -47,9 +47,13 @@ def main():
     parser.add_argument("--probe-toolbar-glass",action="store_true",help="Verify screenshot editor toolbar active and hover optics")
     parser.add_argument("--probe-dnd-switch",action="store_true",help="Verify real DND state and glass thumb travel")
     parser.add_argument("--probe-volume-grip",action="store_true",help="Verify Glass volume gestures with a private audio tool")
+    parser.add_argument("--require-volume-rail-pixels", action="store_true",
+                        help="Require visible filled and empty rounded rail segments")
     parser.add_argument("--textured-launcher",action="store_true",help="Compare controls over a synthetic wallpaper")
     parser.add_argument("--font-dir",type=Path,action="append",default=[])
     args=parser.parse_args()
+    if args.require_volume_rail_pixels and not args.probe_volume_grip:
+        parser.error("--require-volume-rail-pixels requires --probe-volume-grip")
     if args.textured_launcher and not args.probe_launcher_glass:
         parser.error("--textured-launcher requires --probe-launcher-glass")
     binary=args.jwm.resolve(strict=True);out=args.evidence_dir.resolve();out.mkdir(parents=True,exist_ok=False)
@@ -231,6 +235,27 @@ def main():
             released = wait(lambda: current_grip(onset, False, applied["level"]), "released grip")
             assert released["w"] == 12.0
             capture("volume-glass-released")
+            if args.require_volume_rail_pixels:
+                target = out / "volume-glass-released.png"
+                width = 32
+                y = round(released["row_y"] + released["row_h"] * 0.5)
+                def rail_strip(ratio):
+                    x = round(released["track_x"] + ratio * released["track_w"])
+                    raw = subprocess.check_output(
+                        ["convert", str(target), "-crop", f"{width}x1+{x}+{y}",
+                         "+repage", "-depth", "8", "rgb:-"], env=env, timeout=5)
+                    assert len(raw) == 3 * width, len(raw)
+                    channels = [raw[i::3] for i in range(3)]
+                    center = [sorted(channel)[width // 2] for channel in channels]
+                    # The solid central segment should not contain the old
+                    # block/dither ink or stray samples from the HUD texture.
+                    span = [max(channel) - min(channel) for channel in channels]
+                    return {"median_rgb": center, "channel_spread": span}
+                filled = rail_strip(.30)
+                empty = rail_strip(.82)
+                report["rail_pixels"] = {"filled": filled, "empty": empty}
+                assert max(filled["channel_spread"] + empty["channel_spread"]) <= 22, report["rail_pixels"]
+                assert sum(abs(x-y) for x, y in zip(filled["median_rgb"], empty["median_rgb"])) >= 18
             assert audio_state() == applied, "release issued an extra audio write"
 
             pointer(released, 0.48, "click", "2")

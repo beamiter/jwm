@@ -52,7 +52,7 @@ jobs:
           cargo test --locked --no-default-features --features backend-x11rb --lib volume_ink_cutout_preserves_other_text_bands -- --nocapture
           cargo test --locked --no-default-features --features backend-x11rb --lib shared_track_span_matches_muted_and_unmuted_pointer_edges -- --nocapture
           python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-dnd-switch --evidence-dir "$RUNNER_TEMP/glass-launcher/dnd-switch"
-          python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-volume-grip --evidence-dir "$RUNNER_TEMP/glass-launcher/volume-grip"
+          python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-volume-grip --require-volume-rail-pixels --evidence-dir "$RUNNER_TEMP/glass-launcher/volume-grip"
       - name: Capture same-theme before and after over fixed high-contrast bands
         shell: bash
         run: |
