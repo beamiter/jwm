@@ -8031,7 +8031,26 @@ impl WaylandCompositor {
                     .with_side_preview(preview_frame),
             );
 
+            // The controls share the panel's existing capture. Keep the
+            // existing fills on top so focus/selection contrast and lock
+            // rendering do not depend on backdrop availability.
+            let inset_lenses = !overlay.locked && self.glass_backdrop.is_some();
             if let Some([fx, fy, fw, fh]) = layout.query_field {
+                if inset_lenses && let Some(lens) = ui.control_lens(fw.min(fh), 0.0) {
+                    self.ui_fill_surface(
+                        gl,
+                        projection,
+                        &lens,
+                        fx,
+                        fy,
+                        fw,
+                        fh,
+                        panel::query_radius(fh),
+                        ui.panel,
+                        content_a * 0.32,
+                        scene_linear,
+                    );
+                }
                 self.sysui_fill_rounded(
                     gl,
                     fx,
@@ -8103,8 +8122,31 @@ impl WaylandCompositor {
                             .list_viewport
                             .is_none_or(|view| view.fraction == 0.0),
                 );
-                if self.system_ui_highlight.animating(target) {
+                let traveling = self.system_ui_highlight.animating(target);
+                if traveling {
                     self.needs_render = true;
+                }
+                let lens_motion = if traveling && motion_enabled {
+                    (pill[1] - target[1]).abs() / pill[3].max(1.0)
+                } else {
+                    0.0
+                };
+                if inset_lenses
+                    && let Some(lens) = ui.control_lens(pill[2].min(pill[3]), lens_motion)
+                {
+                    self.ui_fill_surface(
+                        gl,
+                        projection,
+                        &lens,
+                        pill[0],
+                        pill[1],
+                        pill[2],
+                        pill[3],
+                        panel::selection_radius(pill[3]),
+                        ui.panel,
+                        content_a * 0.44,
+                        scene_linear,
+                    );
                 }
                 self.sysui_fill_rounded(
                     gl,

@@ -75,6 +75,15 @@ enrich the desktop it shows — and the shadow carries a violet cast.
 The lock card is the one exception in all three glass themes. It hides the
 desktop on purpose, so it draws solid.
 
+### Glass controls inside system panels
+
+The launcher and other modal lists use a shallower lens inside their search
+field and moving selection. The lenses sample the panel's existing captured
+backdrop; their rims bend nearby colors, and the row lens deepens slightly while
+the existing selection spring moves. The accent fill and focus geometry stay the
+same. Flat themes, lock screens, and sessions without a usable capture keep the
+existing fills. Disabling animation leaves the optics static.
+
 ### Clear or frosted status bars
 
 All bundled bars follow one JWM setting:
