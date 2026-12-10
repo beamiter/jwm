@@ -1,7 +1,7 @@
 //! Browse and preview files directly inside authorized Knowledge source roots.
 
 mod batch;
-mod catalog;
+pub(in crate::knowledge_ui) mod catalog;
 mod gallery;
 pub(in crate::knowledge_ui) mod preview;
 mod projects;

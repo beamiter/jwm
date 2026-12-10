@@ -1247,8 +1247,26 @@ comparison, or export just the selected review summary. Exiting batch management
 clears the checks.
 
 **最近打开…** lists up to eight files explicitly opened in the current space,
-including files from saved SFTP sources. Reopening an entry keeps the current
-list and filters. The dialog also lets you clear the list for that space.
+including files from saved SFTP sources. SSH entries reopen in their source
+directory within the Knowledge window. Returning to **全部位置** keeps the
+combined query and filters. The dialog also lets you clear the list for that
+space.
+
+Use **资料位置** to switch between the local browser, a saved SSH directory,
+and **全部位置**. The combined list opens with a recent inventory. Search
+filenames and paths or select **支持的正文** to match supported text. Filter
+by file type, location, review mark, or Git tracking. **来源覆盖与状态**
+shows which locations were scanned, along with any scan limits or connection
+errors. If an SSH location disconnects, filename queries can use the last
+successful inventory from this Files window, marked **离线索引**. Selecting a
+result opens its preview beside the list.
+**资料智能视图…** saves the combined query and filters or a selected SSH
+location. Applying a saved view checks that its source is still attached.
+
+In **全部位置**, **批量管理** lets you keep explicit local and SSH selections
+across pages. Apply stars or follow-up status to the selected records together,
+or copy their locations. Each update checks that the selected entries still
+belong to their authorized sources.
 
 Markdown and HTML reports open in a native reading view with in-preview find
 and source copy. TSX and Canvas files initially open as source. **交互预览**
@@ -1299,6 +1317,10 @@ The search window shows scan limits and partial results. Activate a result to
 reopen its directory and select the exact file. Connect a source successfully
 to keep it in the current space's remote locations. The connection backend
 handles credentials.
+
+Saved SSH directories also appear under **资料位置**. The remote browser
+supports stars, follow-up status, and notes on both files and folders. The
+current space stores these marks locally.
 
 The SFTP browser separates Git-tracked files using index metadata. **查看 Git
 跟踪文件** shows them in the current directory. **仅 Git 跟踪文件** limits the

@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) struct Pane {
+pub(in crate::knowledge_ui) struct Pane {
     page: gtk::Box,
     title: gtk::Label,
     detail: gtk::Label,
@@ -35,7 +35,7 @@ pub(super) struct Pane {
     web: std::rc::Rc<web::Pane>,
 }
 
-pub(super) struct Loaded {
+pub(in crate::knowledge_ui) struct Loaded {
     title: String,
     detail: String,
     body: Body,
@@ -73,7 +73,7 @@ enum Body {
 }
 
 impl Pane {
-    pub(super) fn new() -> Self {
+    pub(in crate::knowledge_ui) fn new() -> Self {
         let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
         page.set_widget_name("jwm-knowledge-source-preview");
         let title = gtk::Label::builder()
@@ -142,18 +142,18 @@ impl Pane {
         pane
     }
 
-    pub(super) fn widget(&self) -> &gtk::Box {
+    pub(in crate::knowledge_ui) fn widget(&self) -> &gtk::Box {
         &self.page
     }
 
-    pub(super) fn connect_source_saved(
+    pub(in crate::knowledge_ui) fn connect_source_saved(
         &self,
         saved: impl Fn(SpaceId, PathBuf, jwm_file_core::FileIdentity) + 'static,
     ) {
         self.web.connect_source_saved(saved);
     }
 
-    pub(super) fn clear(&self) {
+    pub(in crate::knowledge_ui) fn clear(&self) {
         self.web.set_source(None);
         self.clear_media();
         self.title.set_text("来源预览");
@@ -162,7 +162,7 @@ impl Pane {
         self.image.clear();
     }
 
-    pub(super) fn show_loading(&self, path: &Path) {
+    pub(in crate::knowledge_ui) fn show_loading(&self, path: &Path) {
         self.web.set_source(None);
         self.clear_media();
         self.title
@@ -172,7 +172,7 @@ impl Pane {
         self.image.clear();
     }
 
-    pub(super) fn show_error(&self, error: &str) {
+    pub(in crate::knowledge_ui) fn show_error(&self, error: &str) {
         self.image.clear();
         self.web.set_source(None);
         self.clear_media();
@@ -180,7 +180,7 @@ impl Pane {
         self.show_text(error, false);
     }
 
-    pub(super) fn show(&self, loaded: Loaded) {
+    pub(in crate::knowledge_ui) fn show(&self, loaded: Loaded) {
         self.image.clear();
         self.web.set_source(loaded.interactive);
         self.title.set_text(&loaded.title);
@@ -251,7 +251,7 @@ impl Pane {
 }
 
 /// Run on a worker. Reading a preview never writes Knowledge membership or versions.
-pub(super) fn load(
+pub(in crate::knowledge_ui) fn load(
     space: SpaceId,
     file: &SourceFile,
     cancel: &Cancellation,

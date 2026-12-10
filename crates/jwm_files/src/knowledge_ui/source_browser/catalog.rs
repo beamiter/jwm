@@ -20,7 +20,7 @@ const MAX_FILES: usize = 120_000;
 const GENERATED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "dist", "build"];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum FileCategory {
+pub(in crate::knowledge_ui) enum FileCategory {
     #[default]
     All,
     Html,
@@ -37,7 +37,7 @@ pub(super) enum FileCategory {
 }
 
 impl FileCategory {
-    pub(super) const ALL: [Self; 12] = [
+    pub(in crate::knowledge_ui) const ALL: [Self; 12] = [
         Self::All,
         Self::Html,
         Self::Canvas,
@@ -52,7 +52,7 @@ impl FileCategory {
         Self::Table,
     ];
 
-    pub(super) fn id(self) -> &'static str {
+    pub(in crate::knowledge_ui) fn id(self) -> &'static str {
         match self {
             Self::All => "all",
             Self::Html => "html",
@@ -69,7 +69,7 @@ impl FileCategory {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub(in crate::knowledge_ui) fn label(self) -> &'static str {
         match self {
             Self::All => "全部类型",
             Self::Html => "HTML 报告",
@@ -86,11 +86,11 @@ impl FileCategory {
         }
     }
 
-    pub(super) fn matches(self, file: &SourceFile) -> bool {
+    pub(in crate::knowledge_ui) fn matches(self, file: &SourceFile) -> bool {
         self == Self::All || self == file.category
     }
 
-    pub(super) fn of_path(path: &Path) -> Option<Self> {
+    pub(in crate::knowledge_ui) fn of_path(path: &Path) -> Option<Self> {
         let extension = |names: &[&str]| {
             path.extension()
                 .is_some_and(|ext| names.iter().any(|name| ext.eq_ignore_ascii_case(name)))
@@ -128,7 +128,7 @@ impl FileCategory {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum SortOrder {
+pub(in crate::knowledge_ui) enum SortOrder {
     #[default]
     RecentlyAdded,
     RecentlyModified,
@@ -138,7 +138,7 @@ pub(super) enum SortOrder {
 }
 
 impl SortOrder {
-    pub(super) const ALL: [Self; 5] = [
+    pub(in crate::knowledge_ui) const ALL: [Self; 5] = [
         Self::RecentlyAdded,
         Self::RecentlyModified,
         Self::Name,
@@ -146,7 +146,7 @@ impl SortOrder {
         Self::CollectedFirst,
     ];
 
-    pub(super) fn id(self) -> &'static str {
+    pub(in crate::knowledge_ui) fn id(self) -> &'static str {
         match self {
             Self::RecentlyAdded => "recently-added",
             Self::RecentlyModified => "recently-modified",
@@ -156,7 +156,7 @@ impl SortOrder {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub(in crate::knowledge_ui) fn label(self) -> &'static str {
         match self {
             Self::RecentlyAdded => "最近加入",
             Self::RecentlyModified => "最近修改",
@@ -168,42 +168,42 @@ impl SortOrder {
 }
 
 #[derive(Clone)]
-pub(super) struct SourceFile {
-    pub(super) root: PathBuf,
-    pub(super) root_identity: FileIdentity,
-    pub(super) relative: PathBuf,
-    pub(super) full: PathBuf,
-    pub(super) identity: FileIdentity,
-    pub(super) parent_identity: FileIdentity,
-    pub(super) category: FileCategory,
-    pub(super) git_tracked: bool,
-    pub(super) collected_id: Option<String>,
+pub(in crate::knowledge_ui) struct SourceFile {
+    pub(in crate::knowledge_ui) root: PathBuf,
+    pub(in crate::knowledge_ui) root_identity: FileIdentity,
+    pub(in crate::knowledge_ui) relative: PathBuf,
+    pub(in crate::knowledge_ui) full: PathBuf,
+    pub(in crate::knowledge_ui) identity: FileIdentity,
+    pub(in crate::knowledge_ui) parent_identity: FileIdentity,
+    pub(in crate::knowledge_ui) category: FileCategory,
+    pub(in crate::knowledge_ui) git_tracked: bool,
+    pub(in crate::knowledge_ui) collected_id: Option<String>,
     /// Filesystem creation time, falling back to modification time when unavailable.
-    pub(super) added: SystemTime,
-    pub(super) modified: SystemTime,
-    pub(super) bytes: u64,
-    pub(super) mark: SourceMark,
-    pub(super) project_mark: SourceMark,
-    pub(super) search_key: String,
+    pub(in crate::knowledge_ui) added: SystemTime,
+    pub(in crate::knowledge_ui) modified: SystemTime,
+    pub(in crate::knowledge_ui) bytes: u64,
+    pub(in crate::knowledge_ui) mark: SourceMark,
+    pub(in crate::knowledge_ui) project_mark: SourceMark,
+    pub(in crate::knowledge_ui) search_key: String,
     name_key: String,
 }
 
-pub(super) struct ScanOutcome {
-    pub(super) files: Vec<SourceFile>,
-    pub(super) truncated: bool,
-    pub(super) git_partial: bool,
+pub(in crate::knowledge_ui) struct ScanOutcome {
+    pub(in crate::knowledge_ui) files: Vec<SourceFile>,
+    pub(in crate::knowledge_ui) truncated: bool,
+    pub(in crate::knowledge_ui) git_partial: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct BrowseScope {
-    pub(super) project: Option<PathBuf>,
-    pub(super) folder: Option<PathBuf>,
-    pub(super) direct_only: bool,
-    pub(super) age_days: u32,
+pub(in crate::knowledge_ui) struct BrowseScope {
+    pub(in crate::knowledge_ui) project: Option<PathBuf>,
+    pub(in crate::knowledge_ui) folder: Option<PathBuf>,
+    pub(in crate::knowledge_ui) direct_only: bool,
+    pub(in crate::knowledge_ui) age_days: u32,
 }
 
 impl BrowseScope {
-    pub(super) fn matches(&self, file: &SourceFile, now: SystemTime) -> bool {
+    pub(in crate::knowledge_ui) fn matches(&self, file: &SourceFile, now: SystemTime) -> bool {
         if self
             .project
             .as_ref()
@@ -223,13 +223,13 @@ impl BrowseScope {
     }
 }
 
-pub(super) struct FilenameQuery {
+pub(in crate::knowledge_ui) struct FilenameQuery {
     terms: Vec<String>,
     directories: Vec<String>,
 }
 
 impl FilenameQuery {
-    pub(super) fn new(query: &str) -> Self {
+    pub(in crate::knowledge_ui) fn new(query: &str) -> Self {
         let mut terms = Vec::new();
         let mut directories = Vec::new();
         for word in query.split_whitespace() {
@@ -248,7 +248,7 @@ impl FilenameQuery {
         Self { terms, directories }
     }
 
-    pub(super) fn matches(&self, file: &SourceFile) -> bool {
+    pub(in crate::knowledge_ui) fn matches(&self, file: &SourceFile) -> bool {
         let directory = file
             .full
             .parent()
@@ -263,13 +263,13 @@ impl FilenameQuery {
     }
 }
 
-pub(super) fn project_path(file: &SourceFile) -> Option<PathBuf> {
+pub(in crate::knowledge_ui) fn project_path(file: &SourceFile) -> Option<PathBuf> {
     let mut parts = file.relative.components();
     let first = parts.next()?;
     parts.next().map(|_| file.root.join(first.as_os_str()))
 }
 
-pub(super) fn sort_files(files: &mut [SourceFile], order: SortOrder) {
+pub(in crate::knowledge_ui) fn sort_files(files: &mut [SourceFile], order: SortOrder) {
     files.sort_by(|left, right| {
         let date_order = match order {
             SortOrder::RecentlyAdded => right.added.cmp(&left.added),
@@ -292,7 +292,7 @@ pub(super) fn sort_files(files: &mut [SourceFile], order: SortOrder) {
     });
 }
 
-pub(super) fn scan_roots(
+pub(in crate::knowledge_ui) fn scan_roots(
     roots: &[Root],
     collected: &[(PathBuf, String)],
     cancel: &Cancellation,
@@ -464,7 +464,7 @@ pub(super) fn scan_roots(
     })
 }
 
-pub(super) fn observe_path(
+pub(in crate::knowledge_ui) fn observe_path(
     root: &Root,
     path: &Path,
     expected: FileIdentity,

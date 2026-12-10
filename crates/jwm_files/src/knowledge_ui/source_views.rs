@@ -1,6 +1,10 @@
 //! Save and restore the source browser's filters under the active space.
 
-use super::{Job, TabState, View, error_text, search, source_browser::Preferences};
+use super::{
+    Job, TabState, View, error_text, search,
+    source_browser::Preferences,
+    unified_sources::{self, preferences as unified_preferences},
+};
 use gtk4::{self as gtk, prelude::*};
 use jwm_knowledge::store::{SourceView, SpaceId};
 use std::{
@@ -161,7 +165,13 @@ impl View {
                 if name.is_empty() {
                     return;
                 }
-                let settings = pack(&state).to_string();
+                let settings = match pack(&view, &state) {
+                    Ok(settings) => settings.to_string(),
+                    Err(error) => {
+                        view.status.set_text(&error);
+                        return;
+                    }
+                };
                 view.run(
                     Job::Write,
                     None,
@@ -192,45 +202,81 @@ impl View {
     }
 
     fn apply_source_view(self: &Rc<Self>, saved: &SourceView) {
-        let Some((root, preferences)) = unpack(&saved.settings) else {
+        let Some(space) = self.current().and_then(|state| state.space) else {
+            return;
+        };
+        let Some(snapshot) = Saved::parse(&saved.settings) else {
             self.status.set_text("无法读取保存的视图筛选。");
             return;
         };
-        if root.as_ref().is_some_and(|path| {
-            !self
-                .catalog
-                .borrow()
-                .roots
-                .iter()
-                .any(|root| &root.path == path)
-        }) {
-            self.status.set_text("此视图的来源目录已移除。");
-            return;
-        }
-        let Some(state) = self.update(|state| {
-            state.root = root;
-            state.query = search::Query::default();
-            state.show_collected = false;
-            state.inbox = false;
-            state.document = None;
-            state.pdf_page = None;
-            state.source_preferences = preferences;
-        }) else {
-            return;
-        };
-        self.rebuilding.set(true);
-        self.source_browser.restore(&state.source_preferences);
-        self.search.restore(&state.query);
-        self.rebuilding.set(false);
-        self.clear_reader();
-        self.status
-            .set_text(&format!("已应用资料视图 {}。", saved.name));
-        self.refresh(state);
+        let name = saved.name.clone();
+        self.run(
+            Job::Read,
+            None,
+            move |store, _| {
+                let roots = store.roots(space).map_err(error_text)?;
+                let remotes = store.remote_sources(space).map_err(error_text)?;
+                snapshot.validate(&roots, &remotes)?;
+                Ok(snapshot)
+            },
+            move |view, saved| {
+                if view.current().and_then(|state| state.space) != Some(space) {
+                    return;
+                }
+                let Some(state) = view.update(|state| {
+                    state.query = search::Query::default();
+                    state.show_collected = false;
+                    state.inbox = false;
+                    state.document = None;
+                    state.pdf_page = None;
+                    match saved {
+                        Saved::Local { root, preferences } => {
+                            state.root = root;
+                            state.source_preferences = preferences;
+                            state.location = unified_sources::Location::Local;
+                        }
+                        Saved::Unified {
+                            local_root,
+                            local_preferences,
+                            saved,
+                        } => {
+                            state.root = local_root;
+                            state.source_preferences = local_preferences;
+                            state.location = saved.location;
+                            state.unified_preferences = saved.preferences;
+                        }
+                    }
+                }) else {
+                    return;
+                };
+                // Applying a saved view is an explicit navigation. Clear the old
+                // displayed root so the same saved SSH URI reconnects at its root.
+                view.unified_sources.stop();
+                view.rebuilding.set(true);
+                view.source_browser.restore(&state.source_preferences);
+                view.search.restore(&state.query);
+                view.rebuilding.set(false);
+                view.clear_reader();
+                view.status.set_text(&format!("已应用资料视图 {name}。"));
+                view.refresh(state);
+            },
+        );
     }
 }
 
-fn pack(state: &TabState) -> serde_json::Value {
-    settings(state.root.as_deref(), state.source_preferences.to_json())
+fn pack(view: &View, state: &TabState) -> Result<serde_json::Value, String> {
+    let local = settings(state.root.as_deref(), state.source_preferences.to_json());
+    if state.location == unified_sources::Location::Local {
+        return Ok(local);
+    }
+    let catalog = view.catalog.borrow();
+    let unified = unified_preferences::snapshot(
+        &state.location,
+        &view.unified_sources.saved_preferences(),
+        &catalog.roots,
+        &catalog.remote_roots,
+    )?;
+    Ok(serde_json::json!({"version":2,"local":local,"unified":unified}))
 }
 
 fn settings(root: Option<&Path>, preferences: serde_json::Value) -> serde_json::Value {
@@ -241,16 +287,265 @@ fn settings(root: Option<&Path>, preferences: serde_json::Value) -> serde_json::
     })
 }
 
-fn unpack(settings: &str) -> Option<(Option<PathBuf>, Preferences)> {
-    let value: serde_json::Value = serde_json::from_str(settings).ok()?;
+fn unpack(value: &serde_json::Value) -> Option<(Option<PathBuf>, Preferences)> {
     if value["version"].as_u64() != Some(1) {
         return None;
     }
     let raw: Option<Vec<u8>> = serde_json::from_value(value["root"].clone()).ok()?;
     let root = raw.map(|raw| PathBuf::from(OsString::from_vec(raw)));
-    if root.as_ref().is_some_and(|path| !path.is_absolute()) {
+    if root.as_ref().is_some_and(|path| {
+        !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+    }) {
         return None;
     }
     let preferences = Preferences::from_json(value.get("preferences")?)?;
     Some((root, preferences))
+}
+
+enum Saved {
+    Local {
+        root: Option<PathBuf>,
+        preferences: Preferences,
+    },
+    Unified {
+        local_root: Option<PathBuf>,
+        local_preferences: Preferences,
+        saved: unified_preferences::Saved,
+    },
+}
+
+impl Saved {
+    fn parse(settings: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(settings).ok()?;
+        match value["version"].as_u64()? {
+            1 => {
+                let (root, preferences) = unpack(&value)?;
+                Some(Self::Local { root, preferences })
+            }
+            2 => {
+                let (local_root, local_preferences) = unpack(value.get("local")?)?;
+                let saved = unified_preferences::Saved::parse(value.get("unified")?)?;
+                Some(Self::Unified {
+                    local_root,
+                    local_preferences,
+                    saved,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn validate(
+        &self,
+        roots: &[jwm_knowledge::store::Root],
+        remote: &[String],
+    ) -> Result<(), String> {
+        let local_root = match self {
+            Self::Local { root, .. } => root,
+            Self::Unified {
+                local_root, saved, ..
+            } => {
+                saved.validate(roots, remote)?;
+                saved.validate_local_filesystem()?;
+                local_root
+            }
+        };
+        // A previously selected local directory remains scoped on return from
+        // unified browsing; do not silently replace a removed grant by all roots.
+        if let Some(path) = local_root {
+            let root = roots
+                .iter()
+                .find(|root| &root.path == path)
+                .ok_or("此视图的本地来源目录已移除。")?;
+            if jwm_knowledge::local_source::root_identity(&root.path)
+                .map_err(|error| error.to_string())?
+                .key_bytes()
+                .as_slice()
+                != root.identity
+            {
+                return Err("此视图的本地来源目录已改变。".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saved_view_versions_keep_local_presets_and_scope_unified_filters() {
+        let local = settings(None, Preferences::default().to_json());
+        assert!(matches!(
+            Saved::parse(&local.to_string()),
+            Some(Saved::Local { .. })
+        ));
+        let remote = "sftp://alice@host.example/reports".to_owned();
+        let unified = unified_preferences::snapshot(
+            &unified_sources::Location::Sftp(remote.clone()),
+            &unified_sources::Preferences::default(),
+            &[],
+            std::slice::from_ref(&remote),
+        )
+        .unwrap();
+        let view = serde_json::json!({"version":2,"local":local,"unified":unified});
+        let saved = Saved::parse(&view.to_string()).unwrap();
+        assert!(saved.validate(&[], std::slice::from_ref(&remote)).is_ok());
+        assert!(saved.validate(&[], &[]).is_err());
+        assert!(Saved::parse(r#"{"version":99}"#).is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    fn find<T: IsA<gtk::Widget> + Clone + 'static>(widget: &gtk::Widget, name: &str) -> Option<T> {
+        if widget.widget_name() == name
+            && let Ok(value) = widget.clone().downcast::<T>()
+        {
+            return Some(value);
+        }
+        let mut child = widget.first_child();
+        while let Some(item) = child {
+            if let Some(found) = find(&item, name) {
+                return Some(found);
+            }
+            child = item.next_sibling();
+        }
+        None
+    }
+    fn until(check: impl Fn() -> bool, message: &str) {
+        let context = gtk::glib::MainContext::default();
+        let end = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < end {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if check() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{message}");
+    }
+
+    #[test]
+    #[ignore = "requires isolated GTK and XDG profile"]
+    fn native_saved_unified_view_restores_draft_filters_and_rejects_revoked_scope() {
+        gtk::init().unwrap();
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated data"));
+        assert!(data.starts_with(std::env::temp_dir()));
+        let folder = data.join("unified-saved-view");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("known.txt"), "measured needle").unwrap();
+        let mut store = jwm_knowledge::store::Store::from_environment().unwrap();
+        let space = store.create_space("Saved filters").unwrap();
+        let identity = jwm_knowledge::local_source::root_identity(&folder).unwrap();
+        store
+            .allow_root(space, &folder, &identity.key_bytes())
+            .unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.UnifiedSavedViewAcceptance")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        crate::open_window(
+            &app,
+            &folder,
+            &folder,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let window = app.active_window().unwrap();
+        window.set_default_size(1280, 850);
+        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+        let widget = window.upcast_ref::<gtk::Widget>();
+        let locations = find::<gtk::ComboBoxText>(widget, "jwm-knowledge-locations")
+            .or_else(|| find::<gtk::ComboBoxText>(widget, "jwm-knowledge-source-locations"))
+            .expect("location selector");
+        let views = find::<gtk::Button>(widget, "jwm-knowledge-source-views").unwrap();
+        until(
+            || views.is_sensitive() && locations.is_sensitive(),
+            "source catalog not ready",
+        );
+        locations.set_active_id(Some("all"));
+        let query = find::<gtk::Entry>(widget, "jwm-knowledge-unified-query").unwrap();
+        let kind = find::<gtk::ComboBoxText>(widget, "jwm-knowledge-unified-kind").unwrap();
+        let scope = find::<gtk::ComboBoxText>(widget, "jwm-knowledge-unified-scope").unwrap();
+        let sort = find::<gtk::ComboBoxText>(widget, "jwm-knowledge-unified-sort").unwrap();
+        let tracked = find::<gtk::CheckButton>(widget, "jwm-knowledge-unified-tracked").unwrap();
+        let source_key = gtk::gio::File::for_path(&folder).uri().to_string();
+        until(
+            || query.is_mapped() && scope.set_active_id(Some(&source_key)),
+            "unified scope not available",
+        );
+        query.set_text("needle");
+        kind.set_active_id(Some("text"));
+        sort.set_active_id(Some("oldest"));
+        tracked.set_active(true);
+        let dialog = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+                .find(|window| {
+                    window.widget_name() == "jwm-knowledge-source-saved-views" && window.is_mapped()
+                })
+        };
+        views.emit_clicked();
+        until(|| dialog().is_some(), "saved view dialog missing");
+        let current = dialog().unwrap();
+        find::<gtk::Entry>(current.upcast_ref(), "jwm-knowledge-source-saved-view-name")
+            .unwrap()
+            .set_text("Unified needle");
+        current.response(SAVE);
+        until(
+            || store.source_views(space).unwrap().len() == 1 && views.is_sensitive(),
+            "unified filters were not saved",
+        );
+        let saved = store.source_views(space).unwrap().remove(0);
+        let json: serde_json::Value = serde_json::from_str(&saved.settings).unwrap();
+        assert_eq!(json["version"], 2);
+        query.set_text("changed");
+        kind.set_active_id(Some("image"));
+        sort.set_active_id(Some("recent"));
+        scope.set_active_id(Some("all"));
+        tracked.set_active(false);
+        views.emit_clicked();
+        until(|| dialog().is_some(), "saved view dialog reopen failed");
+        dialog().unwrap().response(gtk::ResponseType::Apply);
+        until(
+            || {
+                query.text() == "needle"
+                    && kind.active_id().as_deref() == Some("text")
+                    && sort.active_id().as_deref() == Some("oldest")
+                    && scope.active_id().as_deref() == Some(source_key.as_str())
+                    && tracked.is_active()
+                    && views.is_sensitive()
+            },
+            "unified draft filters did not roundtrip",
+        );
+        store.revoke_root(space, &folder).unwrap();
+        query.set_text("keep current");
+        views.emit_clicked();
+        until(
+            || dialog().is_some(),
+            "saved view dialog missing after revoke",
+        );
+        dialog().unwrap().response(gtk::ResponseType::Apply);
+        let status = find::<gtk::Label>(widget, "jwm-knowledge-status").unwrap();
+        until(
+            || status.text().contains("查询来源已移除"),
+            "revoked exact scope was not rejected",
+        );
+        assert_eq!(query.text(), "keep current");
+        window.close();
+    }
 }

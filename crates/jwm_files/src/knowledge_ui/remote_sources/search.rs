@@ -34,40 +34,41 @@ const SKIP_DIRECTORIES: &[&str] = &[
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub(in crate::knowledge_ui) enum Mode {
     Filename,
     Content,
 }
 
 #[derive(Clone)]
-struct Request {
-    query: String,
-    mode: Mode,
-    case_sensitive: bool,
-    kind: String,
-    tracked_only: bool,
+pub(in crate::knowledge_ui) struct Request {
+    pub(in crate::knowledge_ui) query: String,
+    pub(in crate::knowledge_ui) mode: Mode,
+    pub(in crate::knowledge_ui) case_sensitive: bool,
+    pub(in crate::knowledge_ui) kind: String,
+    pub(in crate::knowledge_ui) tracked_only: bool,
 }
 
 #[derive(Clone)]
-struct Hit {
-    root: RemoteLocation,
-    target: RemoteLocation,
-    name: String,
-    relative: String,
-    detail: String,
-    line: Option<usize>,
-    modified: Option<SystemTime>,
-    rank: u8,
+pub(in crate::knowledge_ui) struct Hit {
+    pub(in crate::knowledge_ui) root: RemoteLocation,
+    pub(in crate::knowledge_ui) target: RemoteLocation,
+    pub(in crate::knowledge_ui) name: String,
+    pub(in crate::knowledge_ui) relative: String,
+    pub(in crate::knowledge_ui) detail: String,
+    pub(in crate::knowledge_ui) line: Option<usize>,
+    pub(in crate::knowledge_ui) modified: Option<SystemTime>,
+    pub(in crate::knowledge_ui) rank: u8,
+    pub(in crate::knowledge_ui) bytes: Option<u64>,
 }
 
 #[derive(Default)]
-struct Outcome {
-    hits: Vec<Hit>,
-    observed: usize,
-    content_files: usize,
-    truncated: bool,
-    failures: Vec<String>,
-    git_partial: bool,
+pub(in crate::knowledge_ui) struct Outcome {
+    pub(in crate::knowledge_ui) hits: Vec<Hit>,
+    pub(in crate::knowledge_ui) observed: usize,
+    pub(in crate::knowledge_ui) content_files: usize,
+    pub(in crate::knowledge_ui) truncated: bool,
+    pub(in crate::knowledge_ui) failures: Vec<String>,
+    pub(in crate::knowledge_ui) git_partial: bool,
 }
 
 pub(super) fn present(source: &Rc<Session>) {
@@ -658,11 +659,33 @@ impl SearchWindow {
     }
 }
 
-async fn scan(
+pub(in crate::knowledge_ui) async fn scan(
     roots: Vec<RemoteLocation>,
     parent: &gtk::ApplicationWindow,
     request: &Request,
     cancel: &gio::Cancellable,
+) -> Result<Outcome, String> {
+    scan_with_limit(roots, parent, request, cancel, MAX_HITS).await
+}
+
+/// Keep the bounded inventory until the caller has merged and sorted all
+/// sources. Truncating to one source's newest hits would lose older/type-scoped
+/// matches before a federated query could apply its requested order.
+pub(in crate::knowledge_ui) async fn scan_inventory(
+    roots: Vec<RemoteLocation>,
+    parent: &gtk::ApplicationWindow,
+    request: &Request,
+    cancel: &gio::Cancellable,
+) -> Result<Outcome, String> {
+    scan_with_limit(roots, parent, request, cancel, MAX_ENTRIES).await
+}
+
+async fn scan_with_limit(
+    roots: Vec<RemoteLocation>,
+    parent: &gtk::ApplicationWindow,
+    request: &Request,
+    cancel: &gio::Cancellable,
+    hit_limit: usize,
 ) -> Result<Outcome, String> {
     let mut outcome = Outcome::default();
     let mut roots_seen = HashSet::new();
@@ -775,7 +798,13 @@ async fn scan(
                     .into_owned();
                 let name = jwm_file_core::display_native_name(&entry.name);
                 if request.mode == Mode::Filename {
-                    let haystack = fold(&relative, request.case_sensitive);
+                    let haystack = fold(
+                        &format!(
+                            "{relative}\n{}",
+                            jwm_file_core::display_native_name(path.as_os_str())
+                        ),
+                        request.case_sensitive,
+                    );
                     let name_key = fold(&name, request.case_sensitive);
                     let path_needle = needle.trim_start_matches("dir:").replace('\\', "/");
                     if !haystack.contains(&path_needle) {
@@ -800,6 +829,7 @@ async fn scan(
                         },
                         line: None,
                         modified: entry.modified,
+                        bytes: entry.size,
                         rank,
                     });
                 } else {
@@ -824,6 +854,7 @@ async fn scan(
                             detail: format!("第 {line} 行 · {snippet}"),
                             line: Some(line),
                             modified: entry.modified,
+                            bytes: entry.size,
                             rank: 0,
                         }),
                         Ok(None) => {}
@@ -839,8 +870,8 @@ async fn scan(
             .then_with(|| right.modified.cmp(&left.modified))
             .then_with(|| left.target.uri().cmp(&right.target.uri()))
     });
-    if outcome.hits.len() > MAX_HITS {
-        outcome.hits.truncate(MAX_HITS);
+    if outcome.hits.len() > hit_limit {
+        outcome.hits.truncate(hit_limit);
         outcome.truncated = true;
     }
     Ok(outcome)
@@ -874,7 +905,7 @@ async fn content_hits(
     Ok(None)
 }
 
-fn snippet(line: &str, needle: &str, case_sensitive: bool) -> String {
+pub(in crate::knowledge_ui) fn snippet(line: &str, needle: &str, case_sensitive: bool) -> String {
     let chars: Vec<_> = line.trim().chars().collect();
     if chars.len() <= 240 {
         return chars.into_iter().collect();
@@ -892,7 +923,7 @@ fn snippet(line: &str, needle: &str, case_sensitive: bool) -> String {
         if end < chars.len() { "…" } else { "" }
     )
 }
-fn fold(text: &str, case_sensitive: bool) -> String {
+pub(in crate::knowledge_ui) fn fold(text: &str, case_sensitive: bool) -> String {
     if case_sensitive {
         text.to_owned()
     } else {
@@ -905,7 +936,7 @@ fn target_path(location: &RemoteLocation) -> &Path {
         RemoteLocation::Docker(location) => &location.path,
     }
 }
-fn kind_matches(kind: &str, path: &Path) -> bool {
+pub(in crate::knowledge_ui) fn kind_matches(kind: &str, path: &Path) -> bool {
     if kind == "all" {
         return true;
     }
@@ -926,10 +957,11 @@ fn kind_matches(kind: &str, path: &Path) -> bool {
             "wav" | "mp3" | "flac" | "ogg" | "opus" | "m4a" | "aac"
         ),
         "video" => super::is_media(path) && !kind_matches("audio", path),
-        _ => false,
+        _ => super::super::source_browser::catalog::FileCategory::of_path(path)
+            .is_some_and(|category| category.id() == kind),
     }
 }
-fn is_content_path(path: &Path) -> bool {
+pub(in crate::knowledge_ui) fn is_content_path(path: &Path) -> bool {
     jwm_knowledge::text_workspace::supports_text(path)
         || jwm_knowledge::code_workspace::supports_code(path)
         || path

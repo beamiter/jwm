@@ -73,6 +73,9 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
     let viewport = document_pane
         .ancestor(gtk::ScrolledWindow::static_type())
         .and_downcast::<gtk::ScrolledWindow>();
+    let pages = document_pane
+        .ancestor(gtk::Stack::static_type())
+        .and_downcast::<gtk::Stack>();
     until(
         || {
             let state = (
@@ -82,16 +85,18 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
                 navigation.is_mapped(),
                 reader_pane.is_mapped(),
                 switch.is_visible(),
+                list.selected_row().is_some(),
+                pages.as_ref().and_then(gtk::Stack::visible_child_name),
             );
-            let (width, page_size, list_mapped, nav_mapped, reader_mapped, switch_visible) = state;
-            if last_compact.replace(Some(state)) != Some(state) {
+            let (width, page_size, list_mapped, nav_mapped, reader_mapped, switch_visible, selected, page) = &state;
+            if last_compact.replace(Some(state.clone())) != Some(state.clone()) {
                 eprintln!(
                     "knowledge_compact_window width={width} viewport_page={page_size:?} \
                      list_mapped={list_mapped} nav_mapped={nav_mapped} \
-                     reader_mapped={reader_mapped} switch_visible={switch_visible}"
+                     reader_mapped={reader_mapped} switch_visible={switch_visible} selected={selected} page={page:?}"
                 );
             }
-            width < 800 && list_mapped && nav_mapped && !reader_mapped && !switch_visible
+            *width < 800 && *list_mapped && *nav_mapped && !*reader_mapped && !*switch_visible
         },
         "unselected compact window starts on its list",
     );
