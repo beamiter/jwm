@@ -49,27 +49,17 @@ jobs:
           if [[ -r /sys/module/vkms/parameters/create_default_dev ]]; then
             cat /sys/module/vkms/parameters/create_default_dev >"$work/vkms-default-instance.txt"
           fi
-          shopt -s nullglob
-          count=0
-          for connector in /sys/class/drm/card*-*/status; do
-            parent="${connector%/*}"
-            name="${parent##*/}"
-            card="${name%%-*}"
-            driver=$(readlink -f "/sys/class/drm/$card/device/driver" || true)
-            state=$(cat "$connector")
-            printf 'card=%s driver=%s connector=%s state=%s\n' "$card" "$driver" "$name" "$state"
-            if [[ ${driver##*/} == vkms && -c /dev/dri/$card && $state == connected ]]; then
-              count=$((count + 1))
-            fi
-          done
-          if ((count == 0)); then
-            echo 'NO_VIRTUAL_CONNECTOR: no VKMS card with a connector was detected.'
+          bash scripts/ci-install-deps.sh libdrm-tests mesa-utils seatd
+          # The new VKMS platform uses a generic faux bus driver name. Ask
+          # libdrm for DRM driver "vkms" instead of guessing from that symlink.
+          sudo -n modetest -M vkms -c -p | tee "$work/modetest.txt"
+          if ! grep -Eq '[[:space:]]connected[[:space:]]+Virtual-[0-9]+' "$work/modetest.txt"; then
+            echo 'NO_VIRTUAL_CONNECTOR: libdrm did not report a connected VKMS output.'
             exit 2
           fi
+          shopt -s nullglob
           printf 'render nodes present:\n'
           printf '  %s\n' /dev/dri/renderD*
-          bash scripts/ci-install-deps.sh libdrm-tests mesa-utils seatd
-          sudo -n modetest -M vkms -c -p >"$work/modetest.txt"
           EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 eglinfo -B >"$work/eglinfo.txt"
           echo 'PREFLIGHT_ONLY: virtual connector and software EGL probes completed; JWM output not exercised.'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
