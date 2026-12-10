@@ -495,14 +495,29 @@ impl Pane {
                     pane.render(page.hits, page.coverage, page.partial);
                 }
                 Err(error) => {
-                    pane.summary.set_text(&error);
-                    if let Some(index) = pane.selected_index() {
+                    if matches!(error, model::PageError::CursorInvalidated) {
+                        pane.invalidate_navigation();
+                    } else if let Some(index) = pane.selected_index() {
                         pane.open_preview(index, false);
                     }
+                    pane.summary.set_text(&error.to_string());
                 }
             }
             pane.sync();
         });
+    }
+
+    fn invalidate_navigation(&self) {
+        self.clear_preview();
+        self.position.take();
+        self.rendering.set(true);
+        self.hits.borrow_mut().clear();
+        clear_rows(&self.results);
+        self.rendering.set(false);
+        self.page.set_text("");
+        self.coverage.set_text("");
+        self.coverage_details.set_expanded(false);
+        self.coverage_details.set_visible(false);
     }
 
     fn render(
