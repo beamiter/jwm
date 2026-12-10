@@ -115,7 +115,6 @@ struct Api {
     javascript_string: unsafe extern "C" fn(Pointer) -> *mut c_char,
 }
 
-#[cfg(test)]
 type SchemeHandler3 = unsafe extern "C" fn(Pointer, Pointer, Pointer);
 
 fn api() -> Option<&'static Api> {
