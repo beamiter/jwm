@@ -87,7 +87,8 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
             Some((LaunchRequest::Open(Path::new(path)), &arguments[1..]))
         }
         [verb, path, device, inode, _, _, _]
-            if verb == OsStr::new("--knowledge") && Path::new(path).is_absolute() =>
+            if (verb == "--knowledge" || verb == "--knowledge-preview")
+                && Path::new(path).is_absolute() =>
         {
             Some((
                 LaunchRequest::Knowledge {
@@ -225,7 +226,9 @@ pub(super) fn run(
                     return glib::ExitCode::FAILURE;
                 };
                 args.extend([
-                    "--knowledge".into(),
+                    // Receivers from before the source landing page reject the
+                    // new verb, so a freshly installed Files opens it locally.
+                    "--knowledge-preview".into(),
                     path.unwrap_or_else(|| home.to_path_buf()).into_os_string(),
                     device.to_string().into(),
                     inode.to_string().into(),
@@ -493,6 +496,11 @@ mod tests {
         assert_eq!(native, path);
         assert_eq!(profile, (17, 63));
         assert_eq!(scope, &arguments[4..]);
+        arguments[0] = "--knowledge-preview".into();
+        assert!(matches!(
+            request(&arguments),
+            Some((LaunchRequest::Knowledge { .. }, _))
+        ));
         arguments[1] = relative;
         assert!(request(&arguments).is_none());
         arguments[1] = path.into_os_string();

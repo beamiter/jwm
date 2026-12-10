@@ -2162,7 +2162,7 @@ fn open_window_for_tabs(
         reload_due: None,
         dialog_open: false,
     }));
-    tabs.set_knowledge(knowledge_ui::View::install(
+    let knowledge = knowledge_ui::View::install(
         &window,
         &modes,
         &state,
@@ -2173,7 +2173,8 @@ fn open_window_for_tabs(
             views: &views,
             selection: &selection,
         },
-    ));
+    );
+    tabs.set_knowledge(knowledge.clone());
     app.set_accels_for_action("win.toggle-knowledge", &["<Alt>k"]);
     selection_summary::install(&summary, &state, &selection, &model, &status);
     let open_report_destination: batch_copy_result::OpenDestination = {
@@ -2341,6 +2342,7 @@ fn open_window_for_tabs(
             selection: &selection,
             comparison,
             copy_buffer,
+            knowledge: &knowledge,
         },
     );
     let reveal_pending = Rc::new(RefCell::new(None::<(ScanId, RevealRequest)>));

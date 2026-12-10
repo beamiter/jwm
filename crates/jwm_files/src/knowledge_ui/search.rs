@@ -211,11 +211,11 @@ impl Pane {
         let mode_collected = gtk::ToggleButton::with_label("已收藏");
         mode_collected.set_widget_name("jwm-knowledge-mode-collected");
         mode_collected.set_hexpand(true);
-        mode_collected.set_active(true);
         let mode_browse = gtk::ToggleButton::with_label("来源文件");
         mode_browse.set_widget_name("jwm-knowledge-mode-browse");
         mode_browse.set_hexpand(true);
         mode_browse.set_group(Some(&mode_collected));
+        mode_browse.set_active(true);
         mode_bar.append(&mode_collected);
         mode_bar.append(&mode_browse);
         document_column.append(&mode_bar);
@@ -340,6 +340,7 @@ impl Pane {
                     view.cancel();
                 }
                 view.search.prepare(&state.query);
+                view.resume_source_preview(&state);
                 view.sync_controls();
             }
         });
@@ -378,6 +379,19 @@ impl Pane {
                 view.set_browse_mode(true);
             }
         });
+        // A result page keeps the underlying browsing choice. Clicking that
+        // already-active toggle should still return to its page.
+        for (toggle, browse) in [(&self.mode_browse, true), (&self.mode_collected, false)] {
+            let weak = Rc::downgrade(view);
+            toggle.connect_clicked(move |toggle| {
+                if toggle.is_active()
+                    && let Some(view) = weak.upgrade()
+                    && view.current().is_some_and(|state| state.query.submitted)
+                {
+                    view.set_browse_mode(browse);
+                }
+            });
+        }
         let weak = Rc::downgrade(view);
         self.entry.connect_activate(move |_| {
             if let Some(view) = weak.upgrade() {
@@ -824,6 +838,7 @@ impl View {
     }
 
     pub(super) fn search_documents(self: &Rc<Self>, state: TabState) {
+        self.leave_source_preview(&state);
         let Some(space) = state.space else {
             self.search.prepare(&state.query);
             self.search.set_summary("先选择一个知识空间。");

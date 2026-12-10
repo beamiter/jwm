@@ -500,7 +500,7 @@ fn parse_delimited_row(line: &str, delimiter: char) -> Vec<String> {
     cells
 }
 
-fn format_delimited_table(text: &str, delimiter: char) -> Option<String> {
+pub(crate) fn format_delimited_table(text: &str, delimiter: char) -> Option<String> {
     const MAX_ROWS: usize = 200;
     const MAX_COLS: usize = 24;
     const MAX_CELL_CHARS: usize = 32;

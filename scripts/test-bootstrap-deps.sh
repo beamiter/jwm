@@ -56,7 +56,7 @@ grep -Fxq mpv "$TEST_ROOT/apt.log" || fail 'player runtime omitted from bootstra
 grep -Fxq ffmpeg "$TEST_ROOT/apt.log" || fail 'recording runtime omitted from bootstrap'
 grep -Fxq libgtk-4-dev "$TEST_ROOT/apt.log" || fail 'native application build dependency omitted from bootstrap'
 grep -Fxq libjpeg-dev "$TEST_ROOT/apt.log" || fail 'JPEG preview build dependency omitted from bootstrap'
-for package in libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
+for package in libgtk-4-media-gstreamer libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl poppler-utils qpdf; do
     grep -Fxq "$package" "$TEST_ROOT/apt.log" || fail "Files or native Video dependency omitted from bootstrap: $package"
 done

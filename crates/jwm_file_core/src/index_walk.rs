@@ -15,7 +15,7 @@ pub(crate) use child::is_index_basename;
 pub use child::{IndexChildKey, IndexChildState, observe_index_child};
 
 const MAX_ENTRIES: usize = 160_000;
-const MAX_DIRS: usize = 8_192;
+const MAX_DIRS: usize = 16_384;
 const MAX_DEPTH: usize = 48;
 const MAX_PATH: usize = 4_096;
 const WITHIN_ROOT: ResolveFlags = ResolveFlags::BENEATH
