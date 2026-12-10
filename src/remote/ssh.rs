@@ -31,7 +31,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsFd, AsRawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, mpsc};
@@ -53,6 +53,7 @@ const HEVC444_HELPER_READY: &str = "hardware HEVC 4:4:4 negotiation available";
 
 #[derive(Clone, Debug)]
 pub struct SshOptions {
+    pub quality: super::quality::StreamQuality,
     pub stats_json: bool,
     /// Explicit local client-area startup size; None preserves automatic sizing.
     pub window_size: Option<super::window_size::WindowSize>,
@@ -71,6 +72,8 @@ pub struct SshOptions {
     pub fps: Option<u16>,
     pub jpeg_quality: Option<u8>,
     pub max_width: Option<u16>,
+    /// Request a lower bitrate for hardware video on the SSH host.
+    pub low_bandwidth: bool,
     pub frame_limits: FrameLimits,
     /// Local X11 display for the viewer window.
     pub display: Option<String>,
@@ -91,23 +94,53 @@ pub fn run_ssh(options: SshOptions) -> RemoteResult<()> {
 }
 
 pub fn run_ssh_with_jpeg_override(options: SshOptions, jpeg_only: bool) -> RemoteResult<()> {
-    let jpeg_only = jpeg_only || options.jpeg_quality.is_some();
-    if jpeg_only || !cfg!(feature = "remote-h264") {
-        return run_ssh_session(options, false, jpeg_only);
+    run_ssh_with_prompt(options, jpeg_only, None)
+}
+
+/// Use JWM's native askpass helper for SSH confirmation and authentication.
+/// The helper is the current executable and receives prompts through OpenSSH.
+pub fn run_ssh_with_gui_prompt(
+    options: SshOptions,
+    jpeg_only: bool,
+    askpass: &Path,
+) -> RemoteResult<()> {
+    if !askpass.is_absolute() || !askpass.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH prompt helper must be an existing absolute executable path",
+        )
+        .into());
     }
-    let result = run_ssh_session(options.clone(), true, false);
+    run_ssh_with_prompt(options, jpeg_only, Some(askpass))
+}
+
+fn run_ssh_with_prompt(
+    options: SshOptions,
+    jpeg_only: bool,
+    askpass: Option<&Path>,
+) -> RemoteResult<()> {
+    let jpeg_only = jpeg_only || (options.quality.is_auto() && options.jpeg_quality.is_some());
+    if jpeg_only || !cfg!(feature = "remote-h264") {
+        return run_ssh_session(options, false, jpeg_only, askpass);
+    }
+    let result = run_ssh_session(options.clone(), true, false, askpass);
     if result
         .as_ref()
         .err()
         .is_some_and(|error| super::client::hardware_decode_failure_clean(error.as_ref()))
     {
         eprintln!("jwm-remote: hardware decoding stopped; reopening the SSH session with JPEG");
-        return run_ssh_session(options, false, false);
+        return run_ssh_session(options, false, false, askpass);
     }
     result
 }
 
-fn run_ssh_session(options: SshOptions, offer_hardware: bool, jpeg_only: bool) -> RemoteResult<()> {
+fn run_ssh_session(
+    options: SshOptions,
+    offer_hardware: bool,
+    jpeg_only: bool,
+    askpass: Option<&Path>,
+) -> RemoteResult<()> {
     if options
         .shared_sources
         .iter()
@@ -150,7 +183,8 @@ fn run_ssh_session(options: SshOptions, offer_hardware: bool, jpeg_only: bool) -
         "jwm-remote: starting a host on {} over SSH",
         options.destination
     );
-    let mut child = Command::new("ssh")
+    let mut command = Command::new("ssh");
+    command
         .args(ssh_arguments(
             &options,
             local_port,
@@ -159,18 +193,20 @@ fn run_ssh_session(options: SshOptions, offer_hardware: bool, jpeg_only: bool) -
         ))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                io::Error::new(
-                    error.kind(),
-                    "the ssh command was not found; install an OpenSSH client",
-                )
-            } else {
-                error
-            }
-        })?;
+        .stderr(Stdio::piped());
+    if let Some(helper) = askpass {
+        configure_gui_prompt(&mut command, helper);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                error.kind(),
+                "the ssh command was not found; install an OpenSSH client",
+            )
+        } else {
+            error
+        }
+    })?;
     let mut stdin = child.stdin.take();
     let stderr = child
         .stderr
@@ -241,6 +277,7 @@ fn run_ssh_session(options: SshOptions, offer_hardware: bool, jpeg_only: bool) -
                     follow_source_size: false,
                     window_size: options.window_size,
                     window_position: options.window_position,
+                    quality: options.quality,
                     x11_parent_window: None,
                     address: format!("127.0.0.1:{local_port}"),
                     peer_label: label.clone(),
@@ -273,6 +310,30 @@ fn run_ssh_session(options: SshOptions, offer_hardware: bool, jpeg_only: bool) -
         let _ = relay.join();
     }
     result
+}
+
+fn configure_gui_prompt(command: &mut Command, helper: &Path) {
+    use std::os::unix::process::CommandExt;
+
+    command
+        .env("SSH_ASKPASS", helper)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env_remove("SSH_ASKPASS_PROMPT")
+        .env("JWM_REMOTE_ASKPASS", "1")
+        .process_group(0);
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: only async-signal-safe libc calls run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Hand the host its key, then wait until it listens or SSH gives up.
@@ -726,10 +787,22 @@ fn peer_label_with_jpeg_override(options: &SshOptions, jpeg_only: bool) -> Strin
         ""
     };
     // Automatic negotiation and its fallback keep the legacy session identity.
-    let codec = if jpeg_only { ";codec=jpeg" } else { "" };
+    let codec = match (
+        jpeg_only,
+        options.low_bandwidth && options.quality.is_auto(),
+    ) {
+        (true, _) => ";codec=jpeg",
+        (false, true) => ";video_bitrate=3800kbps",
+        (false, false) => "",
+    };
+    let quality = if options.quality.is_auto() {
+        String::new()
+    } else {
+        format!(";quality={:?}", options.quality)
+    };
     let digest = Sha256::digest(
         format!(
-            "session-v2;connection={:?};{:?};clipboard={content},{direction},{file_limit};view_only={};frames={:?};local_input={:?}{edge_release}{codec}",
+            "session-v2;connection={:?};{:?};clipboard={content},{direction},{file_limit};view_only={};frames={:?};local_input={:?}{edge_release}{codec}{quality}",
             (&options.destination, &options.ssh_options, &options.remote_command),
             options.shared_sources,
             options.view_only,
@@ -879,9 +952,17 @@ fn remote_host_script_with_hardware(
             }
         }
     }
+    let preset = options.quality.encoder_settings();
+    let jpeg_ceiling = preset
+        .map(|settings| settings.jpeg_ceiling)
+        .or(options.jpeg_quality);
     for (flag, value) in [
         ("--fps", options.fps.map(u64::from)),
-        ("--jpeg-quality", options.jpeg_quality.map(u64::from)),
+        ("--jpeg-quality", jpeg_ceiling.map(u64::from)),
+        (
+            "--jpeg-quality-floor",
+            preset.map(|settings| u64::from(settings.jpeg_floor)),
+        ),
         ("--max-width", options.max_width.map(u64::from)),
         (
             "--frame-max-width",
@@ -901,12 +982,17 @@ fn remote_host_script_with_hardware(
         host.push_str(&format!(" --scaling {}", options.scaling));
     }
     let hardware_branch = if hardware_video {
+        let bitrate = preset
+            .map(|settings| settings.bitrate_kbps)
+            .or_else(|| options.low_bandwidth.then_some(3800))
+            .map(|kbps| format!("JWM_REMOTE_NVENC_BITRATE_KBPS={kbps} "))
+            .unwrap_or_default();
         format!(
             "if helper_help=$(\"$candidate\" host --help </dev/null 2>/dev/null) && \
              printf '%s\\n' \"$helper_help\" | grep -Eq -- '^[[:space:]]+--allow-h264([[:space:]]|$)'; then \
              if printf '%s\\n' \"$helper_help\" | grep -Eq -- '^[[:space:]]+--allow-hevc444([[:space:]]|$)'; then \
-             echo 'jwm-remote: {HEVC444_HELPER_READY}' >&2; exec \"$candidate\" {host} --allow-h264 --allow-hevc444; fi; \
-             echo 'jwm-remote: {H264_HELPER_READY}' >&2; exec \"$candidate\" {host} --allow-h264; fi; "
+             echo 'jwm-remote: {HEVC444_HELPER_READY}' >&2; {bitrate}exec \"$candidate\" {host} --allow-h264 --allow-hevc444; fi; \
+             echo 'jwm-remote: {H264_HELPER_READY}' >&2; {bitrate}exec \"$candidate\" {host} --allow-h264; fi; "
         )
     } else {
         String::new()
@@ -930,8 +1016,34 @@ fn shell_quote(value: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_prompt_configuration_is_scoped_to_the_ssh_child() {
+        let helper = Path::new("/private/jwm-remote");
+        let mut command = Command::new("ssh");
+        configure_gui_prompt(&mut command, helper);
+        let environment: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(std::ffi::OsStr::to_owned)))
+            .collect();
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new("SSH_ASKPASS")),
+            Some(&Some(helper.as_os_str().to_owned()))
+        );
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new("SSH_ASKPASS_REQUIRE")),
+            Some(&Some("force".into()))
+        );
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new("JWM_REMOTE_ASKPASS")),
+            Some(&Some("1".into()))
+        );
+        assert!(Command::new("ssh").get_envs().next().is_none());
+        assert!(command.get_args().next().is_none());
+    }
+
     fn options() -> SshOptions {
         SshOptions {
+            quality: Default::default(),
             stats_json: false,
             window_position: None,
             window_size: None,
@@ -943,6 +1055,7 @@ mod tests {
             fps: None,
             jpeg_quality: None,
             max_width: None,
+            low_bandwidth: false,
             frame_limits: FrameLimits::default(),
             display: None,
             view_only: false,
@@ -955,6 +1068,55 @@ mod tests {
             escape_key: "F12".into(),
             scaling: ScalingPolicy::Auto,
         }
+    }
+
+    #[test]
+    fn image_quality_overrides_saved_low_bandwidth_for_video_and_jpeg_fallback() {
+        use super::super::quality::StreamQuality;
+        let mut custom = options();
+        custom.low_bandwidth = true;
+        let mut native = custom.clone();
+        native.quality = StreamQuality::Native;
+        let hardware =
+            remote_host_script_with_hardware(&native, 50000, MANAGED_REMOTE_COMMAND, true);
+        assert_eq!(
+            hardware
+                .matches("JWM_REMOTE_NVENC_BITRATE_KBPS=20000 exec")
+                .count(),
+            2
+        );
+        assert!(!hardware.contains("BITRATE_KBPS=3800"));
+        for script in [hardware, remote_host_script(&native, 50000)] {
+            assert!(script.contains("--jpeg-quality 97 --jpeg-quality-floor 82"));
+        }
+        assert!(!same_session_policy(
+            &peer_label(&native),
+            &peer_label(&custom)
+        ));
+    }
+
+    #[test]
+    fn low_bandwidth_limits_both_hardware_paths_and_keeps_a_distinct_session_policy() {
+        let normal = options();
+        let mut limited = normal.clone();
+        limited.low_bandwidth = true;
+        let script = remote_host_script_with_hardware(&limited, 50000, "/unused", true);
+        assert_eq!(
+            script
+                .matches("JWM_REMOTE_NVENC_BITRATE_KBPS=3800 exec")
+                .count(),
+            2
+        );
+        assert!(script.contains("--allow-h264 --allow-hevc444"));
+        assert!(
+            !remote_host_script_with_hardware(&normal, 50000, "/unused", true)
+                .contains("JWM_REMOTE_NVENC_BITRATE_KBPS")
+        );
+        assert!(!remote_host_script(&limited, 50000).contains("JWM_REMOTE_NVENC_BITRATE_KBPS"));
+        assert!(!same_session_policy(
+            &peer_label(&normal),
+            &peer_label(&limited)
+        ));
     }
 
     #[test]

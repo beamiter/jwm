@@ -204,7 +204,8 @@ const CACHE_MAX_ENTRIES: usize = 24;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WallpaperCacheKey {
     path: PathBuf,
-    format: image::ImageFormat,
+    format: Option<image::ImageFormat>,
+    heif_frame: Option<usize>,
     device: u64,
     inode: u64,
     bytes: u64,
@@ -218,7 +219,11 @@ impl WallpaperCacheKey {
     fn for_path(path: &Path, width: u32, height: u32, mode: WallpaperMode) -> Option<Self> {
         // The original spelling selects the decoder, just like image_source.
         // Canonical paths then allow symlink aliases to reuse the same result.
-        let format = image::ImageFormat::from_path(path).ok()?;
+        let (format, heif_frame) = if super::dynamic_wallpaper::is_heif(path) {
+            (None, super::dynamic_wallpaper::current_frame(path))
+        } else {
+            (Some(image::ImageFormat::from_path(path).ok()?), None)
+        };
         let path = path.canonicalize().ok()?;
         let metadata = path.metadata().ok()?;
         if !metadata.is_file() {
@@ -227,6 +232,7 @@ impl WallpaperCacheKey {
         Some(Self {
             path,
             format,
+            heif_frame,
             device: metadata.dev(),
             inode: metadata.ino(),
             bytes: metadata.len(),

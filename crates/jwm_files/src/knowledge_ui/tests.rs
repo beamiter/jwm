@@ -708,7 +708,7 @@ fn native_image_knowledge_captures_oriented_region_and_reopens_a_citation() {
 #[test]
 #[ignore = "requires Poppler, qpdf, an isolated native display and XDG data directory"]
 fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
     fn named<T: IsA<gtk::Widget> + Clone + 'static>(window: &gtk::Window, name: &str) -> T {
         find(window.upcast_ref(), &|widget: &T| {
@@ -744,9 +744,15 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
         "run with a private temporary XDG_DATA_HOME"
     );
     gtk::init().unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&isolated)
+        .unwrap();
     let fixture = isolated.join(format!("jwm-anchor-acceptance-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&fixture).unwrap();
     let source = fixture.join("source");
-    fs::create_dir_all(&source).unwrap();
+    fs::create_dir(&source).unwrap();
     let mut store = Store::from_environment().unwrap();
     store.create_space("A Default space").unwrap();
     let owner = store.create_space("B Anchor owner").unwrap();
@@ -1951,7 +1957,7 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
     );
     add.emit_clicked();
     until(
-        || status.text().as_str() == "已加入来源目录。" && !add.is_visible(),
+        || status.text().starts_with("已加入来源目录。") && !add.is_visible(),
         "attached source root",
     );
     let collection_name = "Evidence";
@@ -2183,9 +2189,10 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
         gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&entry))
     );
     assert!(
-        !rebuild.is_sensitive(),
-        "rebuilding requires an explicit source"
+        rebuild.is_sensitive(),
+        "all sources can explicitly be indexed"
     );
+    assert_eq!(rebuild.label().as_deref(), Some("更新全部来源索引"));
 
     collections.set_active(Some(1));
     until(
@@ -2861,4 +2868,1089 @@ fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
         "plain text reader restored",
     );
     window.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_first_use_from_view_adds_only_confirmed_directory() {
+    first_use_from_view(false);
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_first_use_combines_confirmed_source_and_index() {
+    first_use_from_view(true);
+}
+
+fn first_use_from_view(index_on_attach: bool) {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let source = data.join(format!("jwm-knowledge-first-use-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let payload = "Opening workspace evidence: cedarcheckpoint\n";
+    fs::write(source.join("evidence.txt"), payload).unwrap();
+    assert!(
+        Store::from_environment()
+            .unwrap()
+            .spaces()
+            .unwrap()
+            .is_empty()
+    );
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeFirstUseAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
+    let file_view: gtk::ListView = named("jwm-files-list").downcast().unwrap();
+    until(
+        || file_view.model().is_some_and(|model| model.n_items() == 1),
+        "local Files directory ready",
+    );
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    action("win.knowledge");
+    let hint: gtk::Label = named("jwm-knowledge-setup-hint").downcast().unwrap();
+    let name: gtk::Entry = named("jwm-knowledge-space-name").downcast().unwrap();
+    let create: gtk::Button = named("jwm-knowledge-create-space").downcast().unwrap();
+    let pick: gtk::Button = named("jwm-knowledge-use-current-folder")
+        .downcast()
+        .unwrap();
+    let confirm: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let confirm_index: gtk::Button = named("jwm-knowledge-add-index").downcast().unwrap();
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
+    let rebuild: gtk::Button = named("jwm-knowledge-index-rebuild").downcast().unwrap();
+    let query: gtk::Entry = named("jwm-knowledge-query").downcast().unwrap();
+    let submit: gtk::Button = named("jwm-knowledge-search").downcast().unwrap();
+    let hits: gtk::ListBox = named("jwm-knowledge-search-results").downcast().unwrap();
+    until(
+        || hint.is_mapped() && hint.text().contains("新建知识空间") && create.is_sensitive(),
+        "fresh Knowledge gives the first step",
+    );
+    assert!(!pick.is_sensitive());
+    assert!(!confirm.is_visible());
+    assert!(!confirm_index.is_visible());
+
+    name.set_text("First library");
+    create.emit_clicked();
+    until(
+        || {
+            spaces.active_text().as_deref() == Some("First library")
+                && pick.is_sensitive()
+                && hint.text().contains("还没有来源")
+        },
+        "empty space gives an actionable source step",
+    );
+    pick.emit_clicked();
+    until(
+        || confirm.is_visible() && confirm.is_sensitive() && confirm_index.is_visible(),
+        "current directory is staged for explicit confirmation",
+    );
+    assert!(!rebuild.is_sensitive());
+    let space = Store::from_environment().unwrap().spaces().unwrap()[0].0;
+    assert!(
+        Store::from_environment()
+            .unwrap()
+            .roots(space)
+            .unwrap()
+            .is_empty()
+    );
+
+    let status: gtk::Label = named("jwm-knowledge-index-status").downcast().unwrap();
+    if index_on_attach {
+        confirm_index.emit_clicked();
+        until(
+            || !confirm_index.is_visible() && roots.active() == Some(1) && rebuild.is_sensitive(),
+            "fresh source was explicitly attached and indexed",
+        );
+    } else {
+        confirm.emit_clicked();
+        until(
+            || hint.text().contains("尚未索引") && !confirm.is_visible() && roots.is_sensitive(),
+            "attached-only source retains actionable indexing guidance",
+        );
+        assert_eq!(roots.active(), Some(1));
+        assert!(rebuild.is_sensitive());
+        assert_eq!(rebuild.label().as_deref(), Some("更新所选来源索引"));
+        roots.set_active(Some(0));
+        until(
+            || rebuild.is_sensitive() && rebuild.label().as_deref() == Some("更新全部来源索引"),
+            "all sources can explicitly be indexed without a hidden selection step",
+        );
+        rebuild.emit_clicked();
+    }
+    until(
+        || status.text().contains("已索引 1 项"),
+        "index published for the confirmed source",
+    );
+    let stored = Store::from_environment().unwrap().roots(space).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].path, source);
+    assert!(hint.text().contains("搜索正文"));
+    query.set_text("cedarcheckpoint");
+    until(|| submit.is_sensitive(), "local lexical search enabled");
+    submit.emit_clicked();
+    until(
+        || hits.row_at_index(0).is_some(),
+        "newly indexed document appeared in Knowledge",
+    );
+    assert!(hits.row_at_index(1).is_none());
+    assert_eq!(
+        fs::read_to_string(source.join("evidence.txt")).unwrap(),
+        payload
+    );
+    action("win.files-mode");
+    until(
+        || file_view.is_mapped(),
+        "returned to the original file tab",
+    );
+    window.close();
+    println!(
+        "Native Knowledge first use: explicit folder confirmation, local index, exact hit and return verified"
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+
+    let source = data.join(format!("jwm-knowledge-browse-{}", std::process::id()));
+    let nested = source.join("guides");
+    let ignored = source.join("node_modules");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&ignored).unwrap();
+    let note_body = "# Architecture Guide\n\nKnowledge source browser opens this note directly.\n";
+    fs::write(nested.join("arch.md"), note_body).unwrap();
+    fs::write(source.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(ignored.join("skip.md"), "ignored dependency\n").unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    let recent_body = "Most recently added source opens before any search.\n";
+    fs::write(source.join("recent.txt"), recent_body).unwrap();
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeBrowseAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+
+    let panel = named("jwm-files-knowledge");
+    let kb_button: gtk::Button = named("jwm-files-knowledge-button").downcast().unwrap();
+    assert!(kb_button.is_visible());
+
+    // Toggle into Knowledge mode via win.toggle-knowledge (Alt+K).
+    action("win.toggle-knowledge");
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let space_name: gtk::Entry = named("jwm-knowledge-space-name").downcast().unwrap();
+    let collection_name: gtk::Entry = named("jwm-knowledge-collection-name").downcast().unwrap();
+    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
+    let pick: gtk::Button = named("jwm-knowledge-use-current-folder")
+        .downcast()
+        .unwrap();
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
+    let remove_root: gtk::Button = named("jwm-knowledge-remove-root").downcast().unwrap();
+    let browse_toggle: gtk::ToggleButton = named("jwm-knowledge-mode-browse").downcast().unwrap();
+    let source_filter: gtk::Entry = named("jwm-knowledge-source-filter").downcast().unwrap();
+    let source_files: gtk::ListBox = named("jwm-knowledge-source-files").downcast().unwrap();
+    let source_kind: gtk::ComboBoxText = named("jwm-knowledge-source-kind").downcast().unwrap();
+    let source_sort: gtk::ComboBoxText = named("jwm-knowledge-source-sort").downcast().unwrap();
+    let source_preview = named("jwm-knowledge-source-preview");
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+
+    let create_space: gtk::Button = named("jwm-knowledge-create-space").downcast().unwrap();
+    until(
+        || panel.is_mapped() && create_space.is_sensitive(),
+        "Knowledge workspace mapped and idle",
+    );
+    // Empty submit shows validation hint instead of failing silently.
+    space_name.emit_activate();
+    until(
+        || status.text().contains("请输入知识空间名称"),
+        "empty space name hint shown",
+    );
+
+    // Pressing Enter creates a space and a collection.
+    space_name.set_text("Workspace KB");
+    space_name.emit_activate();
+    until(
+        || spaces.active_text().as_deref() == Some("Workspace KB") && pick.is_sensitive(),
+        "space created via Enter key",
+    );
+    collection_name.set_text("Design");
+    collection_name.emit_activate();
+    until(
+        || collections.active_text().as_deref() == Some("Design"),
+        "collection created via Enter key",
+    );
+
+    // Attach current folder (works even if background file scan is still in progress).
+    pick.emit_clicked();
+    until(|| add.is_visible() && add.is_sensitive(), "folder staged");
+    add.emit_clicked();
+    until(
+        || roots.active() == Some(1) && remove_root.is_sensitive(),
+        "source root attached and removable",
+    );
+
+    // The source landing page opens populated, with the newest source previewed.
+    until(
+        || {
+            browse_toggle.is_active()
+                && source_files.row_at_index(2).is_some()
+                && source_files.row_at_index(3).is_none()
+        },
+        "default source browser lists files and skips node_modules without a search",
+    );
+    assert_eq!(source_kind.active_id().as_deref(), Some("all"));
+    assert_eq!(source_sort.active_id().as_deref(), Some("recently-added"));
+    let first = source_files.row_at_index(0).unwrap();
+    assert!(
+        find(first.upcast_ref(), &|label: &gtk::Label| label.text()
+            == "recent.txt")
+        .is_some()
+    );
+    let preview_has = |expected: &str| {
+        find(&source_preview, &|text: &gtk::TextView| {
+            let buffer = text.buffer();
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .contains(expected)
+        })
+        .is_some()
+    };
+    until(
+        || preview_has(recent_body.trim()),
+        "newest file has a read-only preview before collection",
+    );
+    let store = Store::from_environment().unwrap();
+    let space = store.spaces().unwrap()[0].0;
+    assert!(store.documents(space, None).unwrap().is_empty());
+
+    source_kind.set_active_id(Some("markdown"));
+    until(
+        || {
+            source_files.row_at_index(0).is_some()
+                && source_files.row_at_index(1).is_none()
+                && preview_has("Knowledge source browser opens this note directly.")
+        },
+        "Markdown category narrows files and updates the automatic preview",
+    );
+    assert!(store.documents(space, None).unwrap().is_empty());
+
+    source_kind.set_active_id(Some("all"));
+    source_filter.set_text("arch");
+    until(
+        || source_files.row_at_index(0).is_some() && source_files.row_at_index(1).is_none(),
+        "source browser filters by filename",
+    );
+    action("win.files-mode");
+    until(
+        || !panel.is_mapped(),
+        "file browser opens from the source landing page",
+    );
+    action("win.knowledge");
+    until(
+        || {
+            panel.is_mapped()
+                && browse_toggle.is_active()
+                && source_filter.text() == "arch"
+                && source_kind.active_id().as_deref() == Some("all")
+                && source_sort.active_id().as_deref() == Some("recently-added")
+                && source_files.selected_row().is_some()
+                && preview_has("Knowledge source browser opens this note directly.")
+        },
+        "source filters, selection, and preview survive a return from Files mode",
+    );
+    let row = source_files.row_at_index(0).unwrap();
+    assert_eq!(source_files.selected_row(), Some(row.clone()));
+    source_files.emit_by_name::<()>("row-activated", &[&row]);
+    let buffer = reader.buffer();
+    until(
+        || {
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == note_body
+                && documents.row_at_index(0).is_some()
+        },
+        "clicking source file collects and opens it in reader",
+    );
+
+    // Remove the selected source root and confirm original files remain untouched.
+    remove_root.emit_clicked();
+    let confirm_dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|win| win.downcast::<gtk::Dialog>().ok())
+            .find(|dialog| {
+                dialog.widget_name() == "jwm-knowledge-confirm-root-removal" && dialog.is_mapped()
+            })
+    };
+    until(
+        || confirm_dialog().is_some(),
+        "root removal confirmation dialog mapped",
+    );
+    confirm_dialog()
+        .unwrap()
+        .response(gtk::ResponseType::Accept);
+    until(
+        || {
+            roots.active() == Some(0)
+                && !remove_root.is_sensitive()
+                && status.text().contains("已从当前知识空间移除来源目录")
+        },
+        "source root revoked",
+    );
+    assert!(nested.join("arch.md").exists());
+
+    // Toggle back to Files mode via win.toggle-knowledge.
+    action("win.toggle-knowledge");
+    until(|| !panel.is_mapped(), "returned to Files mode via toggle");
+    window.close();
+}
+
+#[test]
+#[ignore = "requires an isolated native display, GTK media backend, XDG profile, and ffmpeg"]
+fn native_knowledge_media_preview_plays_without_collection_and_stops_on_selection() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    let source = data.join(format!("jwm-media-preview-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    let note_body = "Switching to this text releases the active media preview.\n";
+    fs::write(source.join("readme.txt"), note_body).unwrap();
+    const SAMPLE_RATE: u32 = 48_000;
+    const CHANNELS: u16 = 2;
+    const FRAME_BYTES: u16 = CHANNELS * 2;
+    const PCM_BYTES: u32 = 8 * SAMPLE_RATE * FRAME_BYTES as u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + PCM_BYTES).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(CHANNELS.to_le_bytes());
+    wav.extend(SAMPLE_RATE.to_le_bytes());
+    wav.extend((SAMPLE_RATE * FRAME_BYTES as u32).to_le_bytes());
+    wav.extend(FRAME_BYTES.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(PCM_BYTES.to_le_bytes());
+    wav.resize(44 + PCM_BYTES as usize, 0);
+    fs::write(source.join("sample.wav"), wav).unwrap();
+    let video = source.join("sample.mp4");
+    let encoded = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=96x64:r=10",
+            "-t",
+            "4",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&video)
+        .output()
+        .expect("ffmpeg media fixture encoder");
+    assert!(
+        encoded.status.success(),
+        "video fixture encoding failed: {}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Inline media preview").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&source).unwrap();
+    store
+        .allow_root(space, &source, &identity.key_bytes())
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeMediaPreviewAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    action("win.knowledge");
+    let kind: gtk::ComboBoxText = named("jwm-knowledge-source-kind").downcast().unwrap();
+    let preview = named("jwm-knowledge-source-preview");
+    let media = find(&preview, &|_: &gtk::Video| true).expect("inline media preview surface");
+    let play: gtk::Button = named("jwm-knowledge-source-preview-media-play")
+        .downcast()
+        .unwrap();
+    until(
+        || kind.is_sensitive() && kind.is_mapped(),
+        "source landing page ready",
+    );
+    kind.set_active_id(Some("audio"));
+    until(
+        || media.media_stream().is_some(),
+        "audio source connected without collection",
+    );
+    let audio = media.media_stream().unwrap();
+    assert!(!audio.is_playing());
+    assert!(store.documents(space, None).unwrap().is_empty());
+    audio.set_muted(true);
+    assert!(play.is_sensitive());
+    play.emit_clicked();
+    until(
+        || {
+            assert!(
+                audio.error().is_none(),
+                "audio media error: {:?}",
+                audio.error()
+            );
+            audio.is_prepared() && audio.is_playing() && audio.timestamp() > 100_000
+        },
+        "audio decoder prepares and plays inside preview",
+    );
+    assert!(audio.has_audio());
+    assert!(!audio.has_video());
+    assert!(audio.duration() >= 7_000_000);
+    play.emit_clicked();
+    until(|| !audio.is_playing(), "audio preview pauses");
+    assert!(audio.is_seekable());
+    audio.seek(3_000_000);
+    until(
+        || !audio.is_seeking() && (audio.timestamp() - 3_000_000).abs() < 250_000,
+        "audio preview seeks to the requested position",
+    );
+    play.emit_clicked();
+    until(|| audio.is_playing(), "audio resumes before source change");
+
+    kind.set_active_id(Some("text"));
+    until(
+        || {
+            let text_ready = find(&preview, &|text: &gtk::TextView| {
+                let buffer = text.buffer();
+                buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == note_body
+            })
+            .is_some();
+            text_ready && !audio.is_playing() && media.media_stream().is_none()
+        },
+        "selecting a text file stops and detaches the previous audio stream",
+    );
+    assert!(store.documents(space, None).unwrap().is_empty());
+    kind.set_active_id(Some("video"));
+    until(
+        || media.media_stream().is_some(),
+        "video source connected without collection",
+    );
+    let video = media.media_stream().unwrap();
+    assert!(!video.is_playing());
+    video.set_muted(true);
+    assert!(play.is_sensitive());
+    play.emit_clicked();
+    until(
+        || {
+            assert!(
+                video.error().is_none(),
+                "video media error: {:?}",
+                video.error()
+            );
+            video.is_prepared()
+                && video.has_video()
+                && video.is_playing()
+                && video.timestamp() > 100_000
+        },
+        "video decoder prepares and plays inside preview",
+    );
+    assert_eq!(video.intrinsic_width(), 96);
+    assert_eq!(video.intrinsic_height(), 64);
+    until(
+        || {
+            let snapshot = gtk::Snapshot::new();
+            video.snapshot(&snapshot, 96.0, 64.0);
+            let Some(node) = snapshot.to_node() else {
+                return false;
+            };
+            let texture = window.renderer().unwrap().render_texture(&node, None);
+            let mut pixels = vec![0; texture.width() as usize * texture.height() as usize * 4];
+            texture.download(&mut pixels, texture.width() as usize * 4);
+            pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80)
+        },
+        "decoded blue video frame renders through the GTK preview surface",
+    );
+    assert!(store.documents(space, None).unwrap().is_empty());
+    action("win.files-mode");
+    until(
+        || !video.is_playing() && media.media_stream().is_none(),
+        "leaving Knowledge stops and detaches video playback",
+    );
+    window.close();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_source_saved_view_restores_filter_and_opens_comparison() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let source = data.join(format!("jwm-native-source-views-{}", std::process::id()));
+    let reports = source.join("runs/reports");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(
+        reports.join("report-a.md"),
+        "# Summary\n\nprevious metric\n",
+    )
+    .unwrap();
+    fs::write(reports.join("report-b.md"), "# Summary\n\nnext metric\n").unwrap();
+    fs::write(source.join("decoy.txt"), "Outside active filters\n").unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Runs").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&source).unwrap();
+    store
+        .allow_root(space, &source, &identity.key_bytes())
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.NativeSourceViewsAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1280, 850);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|child: &gtk::Widget| {
+            child.widget_name() == name
+        })
+        .unwrap()
+    };
+    let kind: gtk::ComboBoxText = named("jwm-knowledge-source-kind").downcast().unwrap();
+    let input: gtk::Entry = named("jwm-knowledge-source-filter").downcast().unwrap();
+    let views: gtk::Button = named("jwm-knowledge-source-views").downcast().unwrap();
+    let rows: gtk::ListBox = named("jwm-knowledge-source-files").downcast().unwrap();
+    until(
+        || views.is_sensitive() && rows.row_at_index(2).is_some(),
+        "loaded source catalog",
+    );
+    kind.set_active_id(Some("markdown"));
+    input.set_text("dir:reports");
+    let ready = || rows.row_at_index(1).is_some() && rows.row_at_index(2).is_none();
+    until(ready, "directory term and format filters agree");
+
+    let views_dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+            .find(|dialog| {
+                dialog.widget_name() == "jwm-knowledge-source-saved-views" && dialog.is_mapped()
+            })
+    };
+    views.emit_clicked();
+    until(|| views_dialog().is_some(), "saved view dialog opened");
+    let dialog = views_dialog().unwrap();
+    let name = find(dialog.upcast_ref(), &|entry: &gtk::Entry| {
+        entry.widget_name() == "jwm-knowledge-source-saved-view-name"
+    })
+    .unwrap();
+    name.set_text("Reports only");
+    dialog.response(gtk::ResponseType::Other(1));
+    until(
+        || {
+            store
+                .source_views(space)
+                .is_ok_and(|views| views.len() == 1)
+        },
+        "view persisted in the active space",
+    );
+
+    kind.set_active_id(Some("text"));
+    input.set_text("decoy");
+    until(
+        || views.is_sensitive() && rows.row_at_index(0).is_some() && rows.row_at_index(1).is_none(),
+        "changed current filters",
+    );
+    views.emit_clicked();
+    until(|| views_dialog().is_some(), "saved view reopened");
+    views_dialog().unwrap().response(gtk::ResponseType::Apply);
+    until(
+        || {
+            kind.active_id().as_deref() == Some("markdown")
+                && input.text() == "dir:reports"
+                && ready()
+        },
+        "restored saved filters",
+    );
+
+    let compare: gtk::Button = named("jwm-knowledge-source-compare").downcast().unwrap();
+    until(|| compare.is_mapped(), "source preview toolbar ready");
+    compare.emit_clicked();
+    let comparison = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Window>().ok())
+            .find(|window| window.title().as_deref() == Some("同屏对比") && window.is_mapped())
+    };
+    until(|| comparison().is_some(), "two-pane comparison opened");
+    let compare = comparison().unwrap();
+    let diff = find(compare.upcast_ref(), &|button: &gtk::ToggleButton| {
+        button.widget_name() == "jwm-knowledge-comparison-difference"
+    })
+    .unwrap();
+    diff.set_active(true);
+    until(
+        || {
+            find(compare.upcast_ref(), &|text: &gtk::TextView| {
+                let buffer = text.buffer();
+                let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                text.contains("− ")
+                    && text.contains("+ ")
+                    && text.contains("previous metric")
+                    && text.contains("next metric")
+            })
+            .is_some()
+        },
+        "verified source texts are compared line by line",
+    );
+    assert!(store.documents(space, None).unwrap().is_empty());
+    compare.close();
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GTK, FFmpeg, and the GTK media backend"]
+fn native_comparison_timelines_play_seek_and_lock_together() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let source = data.join(format!("jwm-comparison-timeline-{}", std::process::id()));
+    fs::create_dir_all(&source).unwrap();
+    for (name, color) in [("left.mp4", "red"), ("right.mp4", "blue")] {
+        let input = format!("color={color}:s=96x64:r=25");
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-f", "lavfi", "-i", &input, "-t", "5", "-an", "-c:v", "libx264",
+                "-pix_fmt", "yuv420p",
+            ])
+            .arg(source.join(name))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Media review").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&source).unwrap();
+    store
+        .allow_root(space, &source, &identity.key_bytes())
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeTimelineAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &source,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1280, 820);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let compare = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-source-compare"
+    })
+    .unwrap();
+    until(|| compare.is_mapped(), "source comparison control ready");
+    compare.emit_clicked();
+    let dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Window>().ok())
+            .find(|window| window.title().as_deref() == Some("同屏对比") && window.is_mapped())
+    };
+    until(|| dialog().is_some(), "comparison window mapped");
+    let dialog = dialog().unwrap();
+    let play = find(dialog.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-compare-sync-play"
+    })
+    .unwrap();
+    let scale = find(dialog.upcast_ref(), &|scale: &gtk::Scale| {
+        scale.widget_name() == "jwm-knowledge-compare-timeline"
+    })
+    .unwrap();
+    let panes = find(dialog.upcast_ref(), &|pane: &gtk::Paned| {
+        pane.start_child()
+            .is_some_and(|child| child.widget_name() == "jwm-knowledge-source-preview")
+    })
+    .unwrap();
+    let left = find(&panes.start_child().unwrap(), &|_: &gtk::Video| true).unwrap();
+    let right = find(&panes.end_child().unwrap(), &|_: &gtk::Video| true).unwrap();
+    until(
+        || play.is_mapped() && play.is_sensitive(),
+        "two media streams connected",
+    );
+    let left = left.media_stream().unwrap();
+    let right = right.media_stream().unwrap();
+    play.emit_clicked();
+    until(
+        || left.timestamp() > 200_000 && right.timestamp() > 200_000 && scale.is_sensitive(),
+        "both timelines decode and advance",
+    );
+    let rate = find(dialog.upcast_ref(), &|choice: &gtk::ComboBoxText| {
+        choice.widget_name() == "jwm-knowledge-compare-rate"
+    })
+    .unwrap();
+    rate.set_active_id(Some("2"));
+    until(
+        || {
+            [left.clone(), right.clone()]
+                .iter()
+                .all(|stream| stream.property::<f64>("playback-rate") == 2.0)
+        },
+        "comparison speed control changes both media segments",
+    );
+    rate.set_active_id(Some("1"));
+    until(
+        || {
+            [left.clone(), right.clone()]
+                .iter()
+                .all(|stream| stream.property::<f64>("playback-rate") == 1.0)
+        },
+        "comparison speed returns to one times on both streams",
+    );
+    play.emit_clicked();
+    until(
+        || !left.is_playing() && !right.is_playing(),
+        "both streams paused",
+    );
+    scale.set_value(1.50);
+    until(
+        || {
+            [left.clone(), right.clone()].iter().all(|stream| {
+                !stream.is_seeking() && (stream.timestamp() - 1_500_000).abs() <= 120_000
+            })
+        },
+        "shared timeline jumps both streams",
+    );
+    left.seek(2_750_000);
+    until(
+        || {
+            [left.clone(), right.clone()].iter().all(|stream| {
+                !stream.is_seeking() && (stream.timestamp() - 2_750_000).abs() <= 120_000
+            })
+        },
+        "a manual seek mirrors to the second stream",
+    );
+    let capture = find(dialog.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-compare-capture"
+    })
+    .unwrap();
+    assert!(capture.is_sensitive());
+    assert!(store.documents(space, None).unwrap().is_empty());
+    dialog.close();
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated XDG data and a native display"]
+fn native_compare_basket_keeps_pinned_sources_across_filters() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let root = data.join(format!("jwm-compare-basket-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("first.txt"), "First pinned text").unwrap();
+    fs::write(root.join("second.txt"), "Second pinned text").unwrap();
+    fs::write(root.join("other.txt"), "Unrelated visible file").unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Pinned comparison").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&root).unwrap();
+    store
+        .allow_root(space, &root, &identity.key_bytes())
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.CompareBasketAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &root,
+        &root,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1280, 820);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let filter = find(window.upcast_ref(), &|entry: &gtk::Entry| {
+        entry.widget_name() == "jwm-knowledge-source-filter"
+    })
+    .unwrap();
+    let pin = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-source-compare-pin"
+    })
+    .unwrap();
+    let compare = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-compare-basket-open"
+    })
+    .unwrap();
+    let title = find(window.upcast_ref(), &|label: &gtk::Label| {
+        label.widget_name() == "jwm-knowledge-source-preview-title"
+    })
+    .unwrap();
+    for name in ["first.txt", "second.txt"] {
+        filter.set_text(name);
+        until(
+            || pin.is_mapped() && title.text() == name,
+            "requested source is in preview",
+        );
+        pin.emit_clicked();
+    }
+    filter.set_text("other.txt");
+    until(
+        || title.text() == "other.txt" && compare.is_sensitive(),
+        "unrelated filter leaves both pins available",
+    );
+    compare.emit_clicked();
+    let compare_window = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|item| item.downcast::<gtk::Window>().ok())
+            .find(|item| item.is_mapped() && item.title().as_deref() == Some("同屏对比"))
+    };
+    until(
+        || compare_window().is_some(),
+        "pinned comparison window opened",
+    );
+    let compare_window = compare_window().unwrap();
+    until(
+        || {
+            ["first.txt", "second.txt"].iter().all(|name| {
+                find(compare_window.upcast_ref(), &|label: &gtk::Label| {
+                    label.widget_name() == "jwm-knowledge-source-preview-title"
+                        && label.text() == *name
+                })
+                .is_some()
+            })
+        },
+        "comparison shows the pinned pair rather than the current filter",
+    );
+    compare_window.close();
+    assert!(store.documents(space, None).unwrap().is_empty());
+    window.close();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG profile"]
+fn native_project_picker_matches_notes_and_opens_builtin_view() {
+    use jwm_knowledge::store::{AssetLabel, SourceMarkPatch};
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG data"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    let root = data.join(format!("jwm-project-picker-{}", std::process::id()));
+    for project in ["Alpha", "Beta", "Gamma"] {
+        fs::create_dir_all(root.join(project)).unwrap();
+        fs::write(
+            root.join(project).join("summary.md"),
+            format!("# {project}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("Gamma/chart.canvas.tsx"),
+        "export default () => <p>Chart</p>;",
+    )
+    .unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Project search").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&root).unwrap();
+    store
+        .allow_root(space, &root, &identity.key_bytes())
+        .unwrap();
+    let saved_root = store.roots(space).unwrap().remove(0);
+    store
+        .set_source_mark(
+            space,
+            &saved_root,
+            &root.join("Alpha"),
+            SourceMarkPatch {
+                starred: Some(true),
+                note: Some("Torque sweep phase".into()),
+                ..SourceMarkPatch::default()
+            },
+        )
+        .unwrap();
+    store
+        .set_source_mark(
+            space,
+            &saved_root,
+            &root.join("Beta/summary.md"),
+            SourceMarkPatch {
+                label: Some(AssetLabel::Important),
+                ..SourceMarkPatch::default()
+            },
+        )
+        .unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeProjectPickerAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &root,
+        &root,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1280, 850);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let picker_button = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-find-project"
+    })
+    .unwrap();
+    let project = find(window.upcast_ref(), &|combo: &gtk::ComboBoxText| {
+        combo.widget_name() == "jwm-knowledge-source-project"
+    })
+    .unwrap();
+    until(
+        || {
+            project
+                .model()
+                .is_some_and(|model| model.iter_n_children(None) >= 4)
+        },
+        "projects populated from the source catalog",
+    );
+    let dialog = |name: &str| {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|item| item.downcast::<gtk::Dialog>().ok())
+            .find(|item| item.widget_name() == name && item.is_mapped())
+    };
+    picker_button.emit_clicked();
+    until(
+        || dialog("jwm-knowledge-project-dialog").is_some(),
+        "project finder mapped",
+    );
+    let picker = dialog("jwm-knowledge-project-dialog").unwrap();
+    let rows = find(picker.upcast_ref(), &|list: &gtk::ListBox| {
+        list.widget_name() == "jwm-knowledge-project-results"
+    })
+    .unwrap();
+    let focused = find(picker.upcast_ref(), &|button: &gtk::CheckButton| {
+        button.widget_name() == "jwm-knowledge-project-focused"
+    })
+    .unwrap();
+    focused.set_active(true);
+    until(
+        || rows.row_at_index(1).is_some() && rows.row_at_index(2).is_none(),
+        "project flag and marked child count toward focus",
+    );
+    let query = find(picker.upcast_ref(), &|entry: &gtk::SearchEntry| {
+        entry.widget_name() == "jwm-knowledge-project-search"
+    })
+    .unwrap();
+    query.set_text("sweep torque");
+    until(
+        || rows.row_at_index(0).is_some() && rows.row_at_index(1).is_none(),
+        "note terms narrow the project choices",
+    );
+    picker.response(gtk::ResponseType::Accept);
+    until(
+        || {
+            project
+                .active_text()
+                .is_some_and(|name| name.starts_with("Alpha"))
+        },
+        "note match opens the exact project",
+    );
+    let views = find(window.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-source-views"
+    })
+    .unwrap();
+    views.emit_clicked();
+    until(
+        || dialog("jwm-knowledge-source-saved-views").is_some(),
+        "source views opened without saved views",
+    );
+    let presets = dialog("jwm-knowledge-source-saved-views").unwrap();
+    let canvas = find(presets.upcast_ref(), &|button: &gtk::Button| {
+        button.widget_name() == "jwm-knowledge-view-preset-canvas"
+    })
+    .unwrap();
+    canvas.emit_clicked();
+    let rows = find(window.upcast_ref(), &|list: &gtk::ListBox| {
+        list.widget_name() == "jwm-knowledge-source-files"
+    })
+    .unwrap();
+    until(
+        || {
+            rows.row_at_index(0).is_some_and(|row| {
+                find(row.upcast_ref(), &|label: &gtk::Label| {
+                    label.text() == "chart.canvas.tsx"
+                })
+                .is_some()
+            }) && rows.row_at_index(1).is_none()
+        },
+        "preset restores all projects and filters Canvas",
+    );
+    assert!(store.source_views(space).unwrap().is_empty());
+    window.close();
 }

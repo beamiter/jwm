@@ -1,4 +1,4 @@
-//! Daily wallpaper refresh, sharing the existing one-second maintenance tick.
+//! Daily rotation and time-based Dynamic Desktop refresh, sharing the existing one-second maintenance tick.
 
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,9 @@ impl Jwm {
     }
 
     pub(crate) fn poll_wallpaper_rotation(&mut self, backend: &mut dyn Backend, now: Instant) {
+        if self.features.dynamic_wallpaper.poll(now) {
+            self.refresh_wallpaper_images(backend);
+        }
         if !self.features.wallpaper_rotation.due(now) {
             return;
         }

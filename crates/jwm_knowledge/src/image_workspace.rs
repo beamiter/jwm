@@ -17,6 +17,7 @@ use jwm_file_core::{
     Cancellation, FileIdentity, IMAGE_PREVIEW_BYTE_LIMIT, ImagePreview, PreviewError,
     PreviewFormat, decode_preview_image,
 };
+use jwm_markdown::references::{ExcerptDraftEdit, plan_excerpt_draft_edit};
 use sha2::{Digest, Sha256};
 use std::{
     fmt, io,
@@ -346,6 +347,111 @@ pub fn capture_registered_selection(
     };
     store.capture_image_authorized(prepared.space, &excerpt, prepared.root_revision)?;
     Ok(excerpt)
+}
+
+/// The requesting note's position is a byte offset, not a screen column.
+#[derive(Clone, Copy)]
+pub struct PictureDraft<'a> {
+    pub text: &'a str,
+    pub cursor: usize,
+    pub anchor: usize,
+}
+
+/// A Picture-to-Notes request owns both the registered source and the exact
+/// Markdown edit. It cannot authorize opening or writing any Notes file.
+pub struct PreparedPictureNote {
+    image: PreparedImageCapture,
+    request_id: String,
+    draft_hash: [u8; 32],
+    cursor: usize,
+    insertion: String,
+}
+
+#[derive(Debug)]
+pub enum PictureNoteError {
+    Image(ImageWorkspaceError),
+    InvalidDraft,
+    StaleDraft,
+}
+
+impl fmt::Display for PictureNoteError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Image(error) => error.fmt(out),
+            Self::InvalidDraft => out.write_str("Place the caret outside code or existing links"),
+            Self::StaleDraft => out.write_str("The requesting draft or caret changed"),
+        }
+    }
+}
+
+impl std::error::Error for PictureNoteError {}
+
+impl PreparedPictureNote {
+    pub fn prepare(
+        store: &Store,
+        path: &Path,
+        draft: PictureDraft<'_>,
+        request_id: &str,
+        cancel: &Cancellation,
+    ) -> std::result::Result<Self, PictureNoteError> {
+        let Ok(ExcerptDraftEdit::Insert { at, text }) =
+            plan_excerpt_draft_edit(draft.text, draft.cursor, draft.anchor, request_id)
+        else {
+            return Err(PictureNoteError::InvalidDraft);
+        };
+        let image =
+            prepare_registered_capture(store, path, cancel).map_err(PictureNoteError::Image)?;
+        Ok(Self {
+            image,
+            request_id: request_id.to_owned(),
+            draft_hash: Sha256::digest(draft.text.as_bytes()).into(),
+            cursor: at,
+            insertion: text,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.image.path()
+    }
+
+    /// The caller additionally pins the Notes window, document and revision.
+    /// Verify that ownership again when applying the returned edit on its UI thread.
+    pub fn commit(
+        self,
+        store: &mut Store,
+        draft: PictureDraft<'_>,
+        source_version: [u8; METADATA_BYTES],
+        frame: ImageFrame,
+        selection: ImageSelection,
+        cancel: &Cancellation,
+    ) -> std::result::Result<ExcerptDraftEdit, PictureNoteError> {
+        let draft_hash: [u8; 32] = Sha256::digest(draft.text.as_bytes()).into();
+        if draft.cursor != self.cursor
+            || draft.anchor != self.cursor
+            || draft_hash != self.draft_hash
+        {
+            return Err(PictureNoteError::StaleDraft);
+        }
+        capture_registered_selection(
+            store,
+            &self.image,
+            DisplayedImageCapture {
+                source_version,
+                frame,
+                capture: ImageCapture {
+                    request_id: &self.request_id,
+                    selection,
+                    comment: "",
+                },
+            },
+            cancel,
+        )
+        .map_err(PictureNoteError::Image)?;
+        Ok(ExcerptDraftEdit::Insert {
+            at: self.cursor,
+            text: self.insertion,
+        })
+    }
 }
 
 /// Capture the selection against the already displayed revision.
@@ -767,6 +873,154 @@ mod tests {
             store.image_excerpts(space, original.document_id()).unwrap(),
             [record]
         );
+    }
+
+    #[test]
+    fn picture_note_checks_draft_before_committing_exact_crop_and_reference() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("source");
+        fs::create_dir(&root).unwrap();
+        let name = Path::new("study.jpg");
+        let path = root.join(name);
+        fs::write(&path, JPEG).unwrap();
+        let profile = fixture.0.join("profile");
+        let mut store = Store::at(&profile).unwrap();
+        let space = store.create_space("Study").unwrap();
+        text_workspace::attach_root(&mut store, space, &root).unwrap();
+        let cancel = Cancellation::default();
+        let original = register_expected_image(
+            &mut store,
+            space,
+            &root,
+            name,
+            identity(&path),
+            CollectImage {
+                collection: None,
+                size: PreviewSize::Fit {
+                    width: 16,
+                    height: 16,
+                },
+            },
+            &cancel,
+        )
+        .unwrap();
+        let draft = PictureDraft {
+            text: "看图： \n",
+            cursor: "看图： ".len(),
+            anchor: "看图： ".len(),
+        };
+        let source_version =
+            jwm_content_core::FileVersion::from(&fs::metadata(&path).unwrap()).cache_key_bytes();
+        let frame = ImageFrame::new(32, 64).unwrap();
+
+        for invalid in [
+            PictureDraft { anchor: 0, ..draft },
+            PictureDraft {
+                text: "```\ninside\n```\n",
+                cursor: 4,
+                anchor: 4,
+            },
+        ] {
+            assert!(matches!(
+                PreparedPictureNote::prepare(&store, &path, invalid, REGION, &cancel),
+                Err(PictureNoteError::InvalidDraft)
+            ));
+        }
+        for stale in [
+            PictureDraft {
+                text: "新草稿 ",
+                ..draft
+            },
+            PictureDraft {
+                cursor: 0,
+                anchor: 0,
+                ..draft
+            },
+        ] {
+            let request =
+                PreparedPictureNote::prepare(&store, &path, draft, REGION, &cancel).unwrap();
+            assert!(matches!(
+                request.commit(&mut store, stale, source_version, frame, region(), &cancel),
+                Err(PictureNoteError::StaleDraft)
+            ));
+        }
+        assert!(
+            store
+                .image_excerpts(space, original.document_id())
+                .unwrap()
+                .is_empty()
+        );
+
+        let request = PreparedPictureNote::prepare(&store, &path, draft, REGION, &cancel).unwrap();
+        assert_eq!(request.path(), path);
+        let ExcerptDraftEdit::Insert { at, text } = request
+            .commit(&mut store, draft, source_version, frame, region(), &cancel)
+            .unwrap()
+        else {
+            panic!("expected image reference insertion");
+        };
+        assert_eq!(at, draft.cursor);
+        assert_eq!(
+            text,
+            jwm_markdown::references::excerpt_reference(REGION).unwrap()
+        );
+        let records = store.image_excerpts(space, original.document_id()).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, REGION);
+        assert_eq!(records[0].version, original.version());
+        assert_eq!(records[0].anchor.selection(), region());
+
+        // Reload the Markdown and database, and follow the emitted citation,
+        // not a separately supplied excerpt ID or a path cached by the picker.
+        let note = fixture.0.join("notes.md");
+        let mut saved = draft.text.to_owned();
+        saved.insert_str(at, &text);
+        fs::write(&note, &saved).unwrap();
+        drop(store);
+        let store = Store::at(&profile).unwrap();
+        let saved = fs::read_to_string(&note).unwrap();
+        let links = jwm_markdown::references::links(&saved);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].kind, jwm_markdown::references::Kind::Excerpt);
+        assert_eq!(links[0].range, at..at + text.len());
+        let located = store.locate_excerpt(links[0].id).unwrap().unwrap();
+        assert_eq!(located.space, space);
+        assert_eq!(located.path, path);
+        let SavedExcerpt::Image(excerpt) = located.excerpt else {
+            panic!("the citation must route to its saved image selection");
+        };
+        assert_eq!(excerpt, records[0]);
+        let reopened = reopen_excerpt(
+            &store,
+            located.space,
+            &excerpt,
+            PreviewSize::Original,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(reopened.resolution, ImageResolution::Exact(region()));
+        let source = reopened.source.unwrap();
+        assert_eq!(source.frame(), frame);
+        assert_eq!(source.version(), original.version());
+        assert!(source.raster().rgba[(12 * 32 + 8) * 4 + 2] > 240);
+
+        fs::rename(&path, fixture.0.join("held-original.jpg")).unwrap();
+        fs::write(&path, JPEG).unwrap();
+        let replacement = reopen_excerpt(
+            &store,
+            located.space,
+            &excerpt,
+            PreviewSize::Original,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            replacement.resolution,
+            ImageResolution::Unavailable(ImageAnchorUnavailable::Source(
+                SourceUnavailable::Replaced
+            ))
+        );
+        assert!(replacement.source.is_none());
     }
 
     #[test]

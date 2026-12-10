@@ -20,15 +20,20 @@ The first section routes to the shell's pages:
 | `D` | Calendar | current month |
 | `W` | Wallpaper | current image name |
 | `T` | Theme | current `appearance.ui_theme` |
+| `R` | [Remote Control](remote-control.md#remote-control-hub) | saved and recently seen computers |
 
 Shell section order is Applications → Notifications → Clipboard (optional) →
-Calendar → Wallpaper → Theme. Theme lists the seven known
+Calendar → Wallpaper → Theme → Remote Control. Theme lists the seven known
 `appearance.ui_theme` values; `Enter` / left-click / middle click applies
 through the same in-memory `set_config` path Wallpaper uses, then surgically
 writes `appearance.ui_theme` into the live TOML (comments and other keys
 preserved). IPC `set_config` for the same key remains session-only. There is
 no standalone Theme keybind. The other Shell rows open their pages the same
 way: `Enter` / left-click / middle click.
+
+Remote Control opens its own JWM panel on the active X11 monitor. It is also
+available from launcher settings search (`settings: remote` or `settings: 远控`).
+`Esc` closes the Remote Control panel.
 
 `Up`/`Down` and `Tab`/`Shift+Tab` move between selectable rows,
 `Page Up`/`Page Down` move through a long page, `Home`/`End` jump to its edges,

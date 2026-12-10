@@ -865,6 +865,9 @@ pub fn rank_rows(
                     super::shell_hub::ShellHubRoute::AgentSessions => {
                         "agents sessions 会话 终端 智能体"
                     }
+                    super::shell_hub::ShellHubRoute::RemoteControl => {
+                        "remote control desktop ssh 远程 远控 控制 桌面"
+                    }
                     super::shell_hub::ShellHubRoute::Applications => unreachable!(),
                 };
                 keywords
@@ -1394,6 +1397,10 @@ mod tests {
         assert_eq!(
             rank_rows(&parse_query("settings: 主题"), &[], &[]),
             vec![LauncherRow::Setting(ShellHubRoute::Theme)]
+        );
+        assert_eq!(
+            rank_rows(&parse_query("settings: 远控"), &[], &[]),
+            vec![LauncherRow::Setting(ShellHubRoute::RemoteControl)]
         );
         assert!(
             rank_rows(&parse_query("settings:"), &[], &[])

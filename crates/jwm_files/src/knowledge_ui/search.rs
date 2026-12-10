@@ -93,6 +93,10 @@ impl Query {
             self.session = None;
         }
     }
+
+    pub(super) fn clear_session(&mut self) {
+        self.session = None;
+    }
 }
 
 enum OpenedHit {
@@ -150,6 +154,8 @@ impl Session {
 pub(super) struct Pane {
     entry: gtk::Entry,
     submit: gtk::Button,
+    mode_collected: gtk::ToggleButton,
+    mode_browse: gtk::ToggleButton,
     display: gtk::Stack,
     results: gtk::ListBox,
     results_scroll: gtk::ScrolledWindow,
@@ -177,11 +183,12 @@ impl Pane {
         document_column: &gtk::Box,
         navigation: &gtk::Box,
         documents: &gtk::ListBox,
+        source_browser: &gtk::Box,
     ) -> Self {
         let entry = gtk::Entry::builder()
             .placeholder_text("搜索笔记、PDF、代码和日志")
             .hexpand(true)
-            .width_chars(10)
+            .width_chars(6)
             .build();
         entry.set_widget_name("jwm-knowledge-query");
         crate::browser_chrome::accessible_text(&entry, "搜索知识空间中的资料", None);
@@ -198,8 +205,24 @@ impl Pane {
         let semantic = semantic::Controls::new();
         document_column.append(semantic.widget());
 
+        let mode_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        mode_bar.add_css_class("linked");
+        mode_bar.add_css_class("jwm-knowledge-mode-bar");
+        let mode_collected = gtk::ToggleButton::with_label("已收藏");
+        mode_collected.set_widget_name("jwm-knowledge-mode-collected");
+        mode_collected.set_hexpand(true);
+        let mode_browse = gtk::ToggleButton::with_label("来源文件");
+        mode_browse.set_widget_name("jwm-knowledge-mode-browse");
+        mode_browse.set_hexpand(true);
+        mode_browse.set_group(Some(&mode_collected));
+        mode_browse.set_active(true);
+        mode_bar.append(&mode_collected);
+        mode_bar.append(&mode_browse);
+        document_column.append(&mode_bar);
+
         let results = gtk::ListBox::new();
         results.set_widget_name("jwm-knowledge-search-results");
+        results.add_css_class("jwm-knowledge-list");
         results.set_activate_on_single_click(false);
         // The unallocated pane measures this column at the initial divider
         // width. Keep the summary's minimum height independent of width.
@@ -256,6 +279,7 @@ impl Pane {
             .vexpand(true)
             .build();
         display.add_named(&scroll(documents), Some("documents"));
+        display.add_named(source_browser, Some("browse"));
         display.add_named(&search_page, Some("results"));
         document_column.append(&display);
 
@@ -265,10 +289,13 @@ impl Pane {
         navigation.append(&rebuild);
         let index_status = gtk::Label::builder().wrap(true).xalign(0.0).build();
         index_status.set_widget_name("jwm-knowledge-index-status");
+        index_status.add_css_class("dim-label");
         navigation.append(&index_status);
         Self {
             entry,
             submit,
+            mode_collected,
+            mode_browse,
             display,
             results,
             results_scroll,
@@ -296,6 +323,11 @@ impl Pane {
         self.semantic.connect(view);
         let weak = Rc::downgrade(view);
         self.entry.connect_changed(move |entry| {
+            let has_text = !entry.text().is_empty();
+            entry.set_icon_from_icon_name(
+                gtk::EntryIconPosition::Secondary,
+                has_text.then_some("edit-clear-symbolic"),
+            );
             if let Some(view) = weak.upgrade().filter(|view| !view.rebuilding.get())
                 && let Some(state) = view.update(|state| {
                     state.query.draft = entry.text().to_string();
@@ -308,9 +340,58 @@ impl Pane {
                     view.cancel();
                 }
                 view.search.prepare(&state.query);
+                view.resume_source_preview(&state);
                 view.sync_controls();
             }
         });
+        self.entry.connect_icon_release(|entry, pos| {
+            if pos == gtk::EntryIconPosition::Secondary {
+                entry.set_text("");
+            }
+        });
+        let entry_keys = gtk::EventControllerKey::new();
+        let entry_weak = self.entry.downgrade();
+        entry_keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape
+                && let Some(entry) = entry_weak.upgrade()
+                && !entry.text().is_empty()
+            {
+                entry.set_text("");
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        self.entry.add_controller(entry_keys);
+
+        let weak = Rc::downgrade(view);
+        self.mode_collected.connect_toggled(move |toggle| {
+            if toggle.is_active()
+                && let Some(view) = weak.upgrade().filter(|view| !view.rebuilding.get())
+            {
+                view.set_browse_mode(false);
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.mode_browse.connect_toggled(move |toggle| {
+            if toggle.is_active()
+                && let Some(view) = weak.upgrade().filter(|view| !view.rebuilding.get())
+            {
+                view.set_browse_mode(true);
+            }
+        });
+        // A result page keeps the underlying browsing choice. Clicking that
+        // already-active toggle should still return to its page.
+        for (toggle, browse) in [(&self.mode_browse, true), (&self.mode_collected, false)] {
+            let weak = Rc::downgrade(view);
+            toggle.connect_clicked(move |toggle| {
+                if toggle.is_active()
+                    && let Some(view) = weak.upgrade()
+                    && view.current().is_some_and(|state| state.query.submitted)
+                {
+                    view.set_browse_mode(browse);
+                }
+            });
+        }
         let weak = Rc::downgrade(view);
         self.entry.connect_activate(move |_| {
             if let Some(view) = weak.upgrade() {
@@ -390,6 +471,10 @@ impl Pane {
 
     pub(super) fn restore(&self, query: &Query) {
         self.entry.set_text(&query.draft);
+        self.entry.set_icon_from_icon_name(
+            gtk::EntryIconPosition::Secondary,
+            (!query.draft.is_empty()).then_some("edit-clear-symbolic"),
+        );
         self.index_status.set_text("");
         self.prepare(query);
     }
@@ -404,14 +489,44 @@ impl Pane {
         } else {
             ""
         });
-        self.display.set_visible_child_name(if query.submitted {
+        let target = if query.submitted {
             "results"
+        } else if self.mode_browse.is_active() {
+            "browse"
         } else {
             "documents"
+        };
+        self.display.set_visible_child_name(target);
+    }
+
+    pub(super) fn set_browse_active(&self, browse: bool, submitted: bool) {
+        if browse {
+            self.mode_browse.set_active(true);
+        } else {
+            self.mode_collected.set_active(true);
+        }
+        if !submitted {
+            self.display
+                .set_visible_child_name(if browse { "browse" } else { "documents" });
+        }
+    }
+
+    pub(super) fn update_counts(&self, collected: usize) {
+        self.mode_collected.set_label(&if collected > 0 {
+            format!("已收藏 ({collected})")
+        } else {
+            "已收藏".to_owned()
         });
     }
 
-    pub(super) fn sync_controls(&self, space: bool, selected_root: bool) {
+    pub(super) fn focus_query(&self) {
+        self.entry.grab_focus();
+        self.entry.select_region(0, -1);
+    }
+
+    pub(super) fn sync_controls(&self, space: bool, has_roots: bool, selected_root: bool) {
+        self.mode_collected.set_sensitive(space);
+        self.mode_browse.set_sensitive(space);
         self.submit
             .set_sensitive(space && !self.entry.text().trim().is_empty());
         let selected = self.results.selected_row();
@@ -431,8 +546,13 @@ impl Pane {
         });
         self.pdf_matches.set_visible(pdf_has_text);
         self.pdf_matches.set_sensitive(space && pdf_has_text);
+        self.rebuild.set_label(if selected_root {
+            "更新所选来源索引"
+        } else {
+            "更新全部来源索引"
+        });
         self.rebuild
-            .set_sensitive(space && selected_root && self.index_refreshes.idle());
+            .set_sensitive(space && has_roots && self.index_refreshes.idle());
         let session = self.session.borrow();
         let available = session
             .as_ref()
@@ -458,6 +578,14 @@ impl Pane {
         );
         self.refresh
             .set_sensitive(space && session.as_ref().is_some_and(|session| session.expired));
+    }
+
+    pub(super) fn index_idle(&self) -> bool {
+        self.index_refreshes.idle()
+    }
+
+    pub(super) fn reset_index_attempt(&self) {
+        self.index_refreshes.reset_attempt();
     }
 
     pub(super) fn clear_index_status(&self) {
@@ -710,6 +838,7 @@ impl View {
     }
 
     pub(super) fn search_documents(self: &Rc<Self>, state: TabState) {
+        self.leave_source_preview(&state);
         let Some(space) = state.space else {
             self.search.prepare(&state.query);
             self.search.set_summary("先选择一个知识空间。");

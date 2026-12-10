@@ -11,3 +11,9 @@ MimeType=inode/directory;
 Terminal=false
 Categories=System;FileTools;FileManager;
 StartupNotify=true
+Actions=Knowledge;
+
+[Desktop Action Knowledge]
+Name=Knowledge Workspace
+Name[zh_CN]=知识库
+Exec=jwm-files --knowledge

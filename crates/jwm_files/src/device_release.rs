@@ -1,7 +1,7 @@
 //! Release this process's idle handles before handing a mount back to GIO.
 use crate::{
     Browser, Shared, checksum_ui, comparison, copy_ui, directory_usage_ui, grid_thumbnails,
-    index_search_ui, permissions_ui, preview_ui, row_model::FileRowModel, trash_ui,
+    index_search_ui, knowledge_ui, permissions_ui, preview_ui, row_model::FileRowModel, trash_ui,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
@@ -57,6 +57,7 @@ pub(super) struct View<'a> {
     pub(super) selection: &'a gtk::MultiSelection,
     pub(super) comparison: comparison::Controller,
     pub(super) copy_buffer: &'a copy_ui::CopyBuffer,
+    pub(super) knowledge: &'a Rc<knowledge_ui::View>,
 }
 
 struct Registered {
@@ -69,6 +70,7 @@ struct Registered {
     selection: glib::WeakRef<gtk::MultiSelection>,
     comparison: comparison::Controller,
     copy_buffer: Weak<copy_ui::ClipboardState>,
+    knowledge: Weak<knowledge_ui::View>,
     closed: Cell<bool>,
 }
 
@@ -83,6 +85,7 @@ pub(super) fn register(window: &gtk::ApplicationWindow, state: &Shared, view: Vi
         selection: view.selection.downgrade(),
         comparison: view.comparison,
         copy_buffer: Rc::downgrade(view.copy_buffer),
+        knowledge: Rc::downgrade(view.knowledge),
         closed: Cell::new(false),
     });
     WINDOWS.with_borrow_mut(|windows| {
@@ -123,6 +126,9 @@ impl Registered {
             paths.extend(copy_ui::clipboard_source_paths(&buffer));
         }
         paths.extend(self.comparison.paths());
+        if let Some(knowledge) = self.knowledge.upgrade() {
+            paths.extend(knowledge.preview_media_paths());
+        }
         if let Some(window) = self.window.upgrade() {
             paths.extend(grid_thumbnails::paths(&window));
             paths.extend(preview_ui::paths(&window));
@@ -164,6 +170,9 @@ impl Registered {
         releases.extend(self.comparison.release_on_mount(&under));
         releases.extend(grid_thumbnails::release_for_mount(&window, &under));
         releases.extend(preview_ui::release_for_mount(&window, &under));
+        if let Some(knowledge) = self.knowledge.upgrade() {
+            knowledge.release_media_preview(&under);
+        }
 
         let (Some(state), Some(address), Some(status), Some(model), Some(selection)) = (
             self.state.upgrade(),

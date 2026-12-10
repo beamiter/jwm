@@ -934,16 +934,25 @@ trees and exceeded directory-walk limits.
 
 The local Linux provider validates the planned source and selected destination,
 stages the whole tree privately, and publishes it with one no-replace rename.
-The destination directory must be owned by the effective user and unwritable
-by other users or groups. It refuses an existing same-name entry or a
-destination inside the source. Files and directories keep modes and timestamps
-where the destination filesystem supports them. A destination without symlink
-support refuses a tree containing links.
+Files can stage inside an owner-writable private destination or a sticky
+directory owned by you or the system administrator. For a group-writable
+destination you own, Files can stage under a protected ancestor on the same
+mount. This path records publication in History. If interrupted during staging,
+start a fresh copy after checking the reported operation. Files refuses an
+existing same-name entry or a destination inside the source. Files and
+directories keep modes and timestamps where the destination filesystem supports
+them. A destination without symlink support refuses a tree containing links.
 
-Use **Ctrl+C** and **Ctrl+V** on a selected directory. Use **操作 → 传输与记录 → 取消正在进行的文件传输**
-to cancel before publication. A process interruption can leave staging for
-inspection. A completed copy with a destination staging directory still counts
-as successful in a batch, with the staging path in its details.
+Use **Ctrl+C** and **Ctrl+V** to copy a selected directory. In list and icon
+views, right-click any item and choose **粘贴到当前目录** to paste into the open
+directory. Opening the menu preserves the current selection. For items cut in
+Files, the menu shows **移动到当前目录**. Item actions like Rename use the clicked
+item, or the current group when the clicked item is part of the selection.
+
+Use **操作 → 传输与记录 → 取消正在进行的文件传输** to cancel before
+publication. A process interruption can leave staging for inspection. A
+completed copy with a destination staging directory still counts as successful
+in a batch, with the staging path in its details.
 
 ### Move files and folders
 
@@ -954,11 +963,12 @@ retain the observed source identities for validation. A dispatched local cut
 is consumed once. Use **Ctrl+Shift+V** to keep the original and copy a single
 cut regular file under a new sibling name.
 
-The provider uses a no-replace rename on the same mount. Across mounts it
-publishes the destination, verifies the published object's identity and
-contents, and syncs the destination before retiring the source. The source
-and destination parents must be owned by the effective user and unwritable
-by other users or groups.
+The provider uses a no-replace rename on the same mount. The source parent
+must be owned by the effective user and writable only by its owner. The
+destination parent must be owned by the effective user and can allow group
+writes. Across mounts the provider checks destination protection, publishes
+the destination, verifies its identity and contents, and syncs it before
+retiring the source.
 
 Across mounts, Files also syncs the private source hold and original parent
 before deleting the held item, then syncs both directories again before
@@ -975,7 +985,8 @@ Paths use the same native-byte escapes as the file list. A recovery folder may
 contain a partial tree. Copy, verification, and retirement are separate
 filesystem steps. If the destination-side staging directory could not be
 removed, the status or batch details show its path. A completed move counts
-as successful and the batch can continue. Move undo is unavailable.
+as successful and the batch can continue. Undo requires a verified same-mount
+move into a destination parent writable only by its owner.
 
 The local provider's read-only content check can compare exact regular-file selections
 without changing either name. It rejects changed selections and file
@@ -1046,11 +1057,11 @@ native Wayland Files processes and verified the URI and resulting bytes.
 ### Move an ordinary directory
 
 On the same mount, the provider moves an observed directory with one
-no-replace rename. Both parents and the moved directory must be owned by
-the effective user and unwritable by other users or groups. A bounded
-metadata walk rejects nested mounts, special entries, incomplete trees and a
-target inside the source. Across mounts, contents are copied, verified and
-synced before guarded source retirement begins.
+no-replace rename. The same parent rules apply as for files, and the moved
+directory must be owned by the effective user and writable only by its owner.
+A bounded metadata walk rejects nested mounts, special entries, incomplete
+trees and a target inside the source. Across mounts, contents are copied,
+verified and synced before guarded source retirement begins.
 
 For a linked Git worktree, use Git's own
 [`git worktree move`](https://git-scm.com/docs/git-worktree) when supported,
@@ -1193,12 +1204,178 @@ both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot
 
 Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
 returns to the tab's directory view and selection.
+The **知识库** action in the desktop launcher opens the workspace directly.
+From a terminal, use `jwm-files --knowledge [directory]`. Without a directory,
+it uses your home folder as the starting location.
 In a narrow window, the toolbar switches between reading and the source list.
 The selected source, text selection, and scroll positions stay available when
 you return. Widen the window to see all three panes.
 
-1. Choose **加入知识空间…** in a local directory's context menu. Select a
-   space or enter a name and choose **新建空间**, then confirm with **加入空间**.
+With a source attached, the workspace opens on **来源文件** and previews the
+first file. Use **文件类型** to choose a category or filter by filename or path.
+**最近加入** sorts by filesystem creation time, falling back to modification
+time when creation time is unavailable. You can also sort by modification time
+or filename. Select a row to preview it and choose **收藏并阅读** to add a
+supported source to the space. **已收藏** opens the collected documents.
+
+The source browser groups files by project and can narrow the list to a folder.
+**仅当前目录** excludes nested folders. The filename filter also accepts
+`dir:reports`, and the time filter uses the files' modification dates. Use the
+layout control to switch between the list, compact rows, project groups, and
+the gallery. The gallery fetches thumbnails for visible cards. Pause the pointer
+over a local video to play a muted preview. Moving away stops playback. **大图**
+shows larger cards on the same page.
+
+The local source list separates files tracked by Git from other eligible
+assets, including generated files that Git ignores. Use **查看 Git 跟踪文件** to
+browse or filter the tracked files by filename or path. If Git metadata cannot
+be read, Files marks the classification as partial and keeps those files
+available.
+
+Use the star, follow-up status, and note controls on a file or project folder
+to track reviews. The source filters can show starred or marked files, and
+**资料智能视图…** saves the active source and filter settings for reuse. These
+records belong to the current Knowledge space. **查找项目** searches project
+names, notes and statuses. **仅重点项目** includes marked projects and projects
+with marked files. The smart view dialog includes presets for the last 24 hours,
+important files and Canvas/TSX.
+
+**批量管理** adds checkboxes to the active layout. You can select the current
+page and keep individual checks across pagination, layout changes and filtering.
+Apply stars or review statuses to the selection, open two selected files in
+comparison, or export just the selected review summary. Exiting batch management
+clears the checks.
+
+**最近打开…** lists up to eight files explicitly opened in the current space,
+including files from saved SFTP sources. SSH entries reopen in their source
+directory within the Knowledge window. Returning to **全部位置** keeps the
+combined query and filters. The dialog also lets you clear the list for that
+space.
+
+Use **资料位置** to switch between the local browser, a saved SSH directory,
+and **全部位置**. The combined list opens with a recent inventory. Search
+filenames and paths or select **支持的正文** to match supported text. Filter
+by file type, location, project, folder, modification time, review mark, or Git
+tracking. **仅当前目录** limits results to direct files. Choose **画廊** to see
+thumbnails for visible local and SSH images, or **紧凑** to show more filenames
+at once. Hover over a video card to start its muted preview.
+Each space supports up to 20 saved locations. Combined discovery covers eight
+levels of subdirectories and shares up to 20,000 results across locations.
+**来源覆盖与状态**
+shows which locations were scanned, along with any scan limits or connection
+errors. If an SSH location disconnects, filename queries can use the last
+successful inventory from this Files window, marked **离线索引**. Selecting a
+result opens its preview beside the list.
+**资料智能视图…** saves the combined query, filters and layout, or the active
+folder of a selected SSH location. Applying a saved view checks that its source
+is still attached.
+The preview toolbar moves through the filtered results, copies a Markdown
+reference, locates a file in its source, opens a separate preview, or enters
+full-screen reading. Escape exits full-screen reading or closes the active
+preview. Use **导出列表摘要…** to save a Markdown review summary of the
+filtered results, including review status and notes.
+
+In **全部位置**, **批量管理** lets you keep explicit local and SSH selections
+across pages. Apply stars or follow-up status to the selected records together,
+or copy their locations. Select two files and choose **对比所选** to read them
+side by side. Mixed local and SSH comparisons can link document scrolling,
+show changed lines, compare raster images, and play or seek both media streams
+together. **导出所选摘要…** limits the Markdown report to the selection. Each
+update checks that the selected entries still belong to their authorized
+sources.
+
+Markdown and HTML reports open in a native reading view with in-preview find
+and source copy. TSX and Canvas files initially open as source. **交互预览**
+opens HTML, TSX or Canvas in a separate WebKitGTK 6 frame, and the same control
+returns to text. Reports can load supported sibling resources under the
+authorized source. The frame has an opaque origin and cannot use external
+network connections, browser storage shared with other pages, or native Files
+actions. Canvas components compile in the browser from the selected source and
+use the bundled Canvas runtime. On Debian and Ubuntu this view requires
+`libwebkitgtk-6.0-4`.
+
+Choose **Markdown 复盘笔记** or **Canvas 交互报告** in the new-file template
+control. A new Canvas opens directly in its split editor and interactive
+preview.
+
+In **交互预览**, use **分屏编辑** to change the source alongside a live preview.
+HTML reports offer full width, 1440, 1024 and 768 pixel viewports and a reload
+action.
+Switching sources retains drafts in the open window. **保存** and `Ctrl+S`
+write a local draft after checking the source revision. If the source changed
+elsewhere, review the conflict before using **重新读取文件**. Remote drafts can
+be previewed and exported locally. **导出 HTML** saves a single document with
+the verified relative assets needed for offline viewing.
+
+**对比** opens two filtered files side by side. It offers linked document
+scrolling, a shared media timeline and screenshot export. **差异** can show
+only changed lines and jump between them. For images it supports adjustable
+pixel difference, wipe and transparency. The preview toolbar also opens
+fullscreen reading, steps through the filtered list, and copies Markdown file
+links. **资料操作** opens the original with its system application, previews it
+in a separate window, or exports the current list and notes as a Markdown summary.
+
+Use the preview toolbar's comparison basket control to pin two files while
+changing filters. **开始对比** opens the pinned pair. **编辑 Markdown** opens the
+source alongside the rendered text and uses the same verified save and revision
+checks as the HTML and TSX editor.
+
+The PNG and JPEG preview provides fit-to-window and pixel zoom, 90-degree
+rotation, panning, optional pixel grid, and three backgrounds. Copy places the
+verified original raster on the clipboard. The display settings are local to
+the preview.
+
+For audio and video, select a file and use **播放** in the preview pane. The
+player provides pause, seeking, volume, and 0.5×, 1×, 1.5× and 2× playback.
+Loop the entire file or set A and B on the timeline to review a section.
+Use **复制当前帧 PNG** to copy the decoded video frame. When the decoder
+reports a frame rate, the frame-interval controls pause playback and jump by
+one or five nominal frame intervals.
+The comparison window can set the same speed on both streams. Selecting a
+different file or leaving Knowledge stops the preview. Inline playback uses
+the installed GStreamer codecs.
+
+**远程资料…** opens an SSH/SFTP source using the Files connection backend.
+Enter an `ssh://` or `sftp://` directory to browse its folders, filter the
+current listing, and preview supported documents and images. **远程全库检索…**
+can search filenames and text across the current or all saved SFTP sources.
+The search window shows scan limits and partial results. Activate a result to
+reopen its directory and select the exact file. Connect a source successfully
+to keep it in the current space's remote locations. The connection backend
+handles credentials.
+
+Choose **SSH 命令…** to add a remote directory using an OpenSSH command.
+Enter a command such as `ssh -p 2222 -i ~/.ssh/research -J gateway user@host`
+and the remote directory, then choose **保存并扫描**. Existing OpenSSH host
+aliases are supported. On a first connection, compare the displayed host key
+fingerprint with the server's fingerprint before choosing **确认信任**.
+Enter a password or key passphrase for the current Files session when needed.
+Reopen **SSH 命令…** for a saved location to enter its password again.
+
+Saved SSH directories also appear under **资料位置**. The remote browser
+supports stars, follow-up status, and notes on both files and folders. The
+current space stores these marks locally. Enter a folder relative to the SSH
+root to navigate directly. Type, date, and sort controls apply to the current
+directory. If the connection drops, the directory can display its last
+successful listing with an offline indicator.
+
+The SFTP browser separates Git-tracked files using index metadata. **查看 Git
+跟踪文件** shows them in the current directory. **仅 Git 跟踪文件** limits the
+remote search to tracked files. Git-ignored generated files stay in the regular
+views. The browser reports partial coverage for unsupported metadata.
+
+Remote audio and video use the right-hand **播放** controls. Playback reads
+requested ranges over the verified SFTP connection, so it can start and seek
+before all bytes arrive. A remote PDF of up to 64 MiB loads into a temporary
+read-only snapshot for page navigation and text copy. HTML and Canvas can also
+use **交互预览** from the remote reader.
+
+1. In a new workspace, enter a name and choose **新建空间**. To use the
+   directory already open in the file tab, choose **选择当前目录作为来源…**
+   and check the displayed path. Choose **加入空间并建立索引** to make its
+   contents searchable, or **加入空间** to attach it and index it later. Files
+   selects the newly attached source. You can also choose **加入知识空间…**
+   in a local directory's context menu.
 2. Select a Markdown or plain-text file under an attached directory in Files.
    Choose **加入集合…**, select the destination space, and choose **收藏文件**.
    Select or create a collection before confirming to include the file there.
@@ -1229,11 +1406,11 @@ Spaces, source references, collections, and excerpts are stored in
 `$XDG_DATA_HOME/jwm/knowledge/knowledge.sqlite`, or in
 `~/.local/share/jwm/knowledge/knowledge.sqlite` when the data directory is unset.
 
-Select a source directory and choose **更新所选来源索引** to make its text
-searchable. Enter a query and choose **搜索** to search the indexed sources
-within the active space. The results show which sources are unindexed or
-unavailable. The index covers the first 64 KiB of Markdown and plain-text
-documents. PDF results report how many pages were checked and whether their
+Choose **更新所选来源索引** for an individual source, or select **全部来源**
+and choose **更新全部来源索引**. Enter a query and choose **搜索** to search
+the indexed sources within the active space. The results show which sources are
+unindexed or unavailable. The index covers the first 64 KiB of Markdown and
+plain-text documents. PDF results report how many pages were checked and whether their
 text was available. Each PDF is scanned up to 128 pages or 2 MiB of text,
 subject to an extraction time limit. A PDF appears once even when several
 pages match. Enclose a phrase in quotation marks to match it literally.
@@ -1527,6 +1704,9 @@ Use **在播放器中打开** to preview the file or the selected time. Choose
 citation starts a player at the saved point or range after verifying the file
 version and the media timeline. The saved citation stays available if the
 source changed or is offline.
+The graphical mpv player requires a build that supports `--drag-and-drop=no`.
+Citations that restore a specific audio or subtitle track use the native
+`jwm-video` executable from the content suite.
 
 ### Save and restore tabs (opt-in)
 

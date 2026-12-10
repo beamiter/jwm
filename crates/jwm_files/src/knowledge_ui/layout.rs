@@ -7,13 +7,20 @@ use std::{
 };
 
 const COMPACT_WIDTH: f64 = 800.0;
+const WIDE_NAV_WIDTH: i32 = 250;
+const WIDE_DOC_WIDTH: i32 = 290;
+const COMPACT_NAV_WIDTH: i32 = 225;
 
 pub(super) struct Layout {
     viewport: gtk::ScrolledWindow,
+    split: gtk::Paned,
     navigation: gtk::ScrolledWindow,
+    pages: gtk::Stack,
     documents: gtk::Box,
     reader: gtk::Box,
     switch: gtk::Button,
+    source_sidebar: gtk::ToggleButton,
+    source_sidebar_open: Cell<bool>,
     compact: Cell<bool>,
     reading: Cell<bool>,
     has_document: Cell<bool>,
@@ -27,8 +34,10 @@ impl Layout {
         navigation: gtk::ScrolledWindow,
         documents: gtk::Box,
         reader: gtk::Box,
+        pages: &gtk::Stack,
     ) -> Rc<Self> {
         navigation.set_widget_name("jwm-knowledge-navigation");
+        navigation.set_hscrollbar_policy(gtk::PolicyType::Never);
         documents.set_widget_name("jwm-knowledge-document-pane");
         reader.set_widget_name("jwm-knowledge-reader-pane");
         let content = gtk::Paned::builder()
@@ -37,14 +46,16 @@ impl Layout {
             .end_child(&reader)
             .shrink_start_child(false)
             .shrink_end_child(false)
-            .position(200)
+            .position(WIDE_DOC_WIDTH)
             .build();
+        pages.add_named(&content, Some("local"));
         let split = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .start_child(&navigation)
-            .end_child(&content)
+            .end_child(pages)
             .resize_start_child(false)
-            .position(180)
+            .shrink_start_child(true)
+            .position(WIDE_NAV_WIDTH)
             .build();
         // As with the Files breadcrumb, observe the allocated viewport instead
         // of deriving a breakpoint from its children's natural widths.
@@ -58,13 +69,23 @@ impl Layout {
         switch.set_widget_name("jwm-knowledge-switch-pane");
         switch.set_visible(false);
         toolbar.append(&switch);
+        let source_sidebar = gtk::ToggleButton::with_label("来源侧栏");
+        source_sidebar.set_widget_name("jwm-knowledge-source-sidebar-toggle");
+        source_sidebar.set_tooltip_text(Some("显示知识空间与来源导航"));
+        crate::browser_chrome::accessible_text(&source_sidebar, "切换来源侧栏", None);
+        source_sidebar.set_visible(false);
+        toolbar.append(&source_sidebar);
 
         let layout = Rc::new(Self {
             viewport,
+            split,
             navigation,
+            pages: pages.clone(),
             documents,
             reader,
             switch,
+            source_sidebar,
+            source_sidebar_open: Cell::new(false),
             compact: Cell::new(false),
             reading: Cell::new(false),
             has_document: Cell::new(false),
@@ -99,11 +120,55 @@ impl Layout {
                 layout.show_reader(!layout.reading.get());
             }
         });
+        let weak = Rc::downgrade(&layout);
+        layout.source_sidebar.connect_toggled(move |button| {
+            if let Some(layout) = weak.upgrade() {
+                layout.source_sidebar_open.set(button.is_active());
+                layout.render();
+            }
+        });
+        let keys = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(&layout);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape
+                && let Some(layout) = weak.upgrade().filter(|layout| {
+                    layout.compact.get()
+                        && layout.sources_page().as_deref() != Some("local")
+                        && layout.source_sidebar_open.get()
+                })
+            {
+                layout.hide_source_sidebar();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        layout.navigation.add_controller(keys);
         layout
     }
 
     pub fn widget(&self) -> &gtk::ScrolledWindow {
         &self.viewport
+    }
+
+    pub fn show_sources_page(self: &Rc<Self>, name: &str) {
+        if self.pages.visible_child_name().as_deref() != Some(name) {
+            self.source_sidebar_open.set(false);
+            self.source_sidebar.set_active(false);
+            self.pages.set_visible_child_name(name);
+            self.render();
+        }
+    }
+
+    /// Give a selected source the content area after compact navigation.
+    pub fn hide_source_sidebar(self: &Rc<Self>) {
+        if self.source_sidebar_open.replace(false) {
+            self.source_sidebar.set_active(false);
+            self.render();
+        }
+    }
+
+    pub fn sources_page(&self) -> Option<gtk::glib::GString> {
+        self.pages.visible_child_name()
     }
 
     pub fn set_document(self: &Rc<Self>, present: bool) {
@@ -126,8 +191,27 @@ impl Layout {
     }
 
     fn render(self: &Rc<Self>) {
+        if self.sources_page().as_deref() != Some("local") {
+            let compact = self.compact.get();
+            let showing_sidebar = compact && self.source_sidebar_open.get();
+            self.navigation.set_visible(!compact || showing_sidebar);
+            self.pages.set_visible(!showing_sidebar);
+            self.source_sidebar.set_visible(compact);
+            self.source_sidebar.set_label(if showing_sidebar {
+                "返回资料"
+            } else {
+                "来源侧栏"
+            });
+            self.switch.set_visible(false);
+            return;
+        }
+        self.pages.set_visible(true);
+        self.source_sidebar.set_visible(false);
         let compact = self.compact.get();
         let reading = self.reading.get() && self.has_document.get();
+        if compact && !reading && self.split.position() > COMPACT_NAV_WIDTH {
+            self.split.set_position(COMPACT_NAV_WIDTH);
+        }
         self.navigation.set_visible(!compact || !reading);
         self.documents.set_visible(!compact || !reading);
         let show_reader = !compact || reading;
@@ -192,5 +276,128 @@ fn reader_scroll_positions(widget: &gtk::Widget, positions: &mut Vec<(gtk::Adjus
     while let Some(widget) = child {
         child = widget.next_sibling();
         reader_scroll_positions(&widget, positions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires an isolated native GTK display"]
+    fn native_compact_remote_pages_switch_source_sidebar_without_losing_content() {
+        gtk::init().unwrap();
+        gtk::Settings::default()
+            .unwrap()
+            .set_property("gtk-enable-animations", false);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        root.append(&toolbar);
+        let navigation = gtk::ScrolledWindow::builder()
+            .child(&gtk::Label::new(Some(
+                "Knowledge space and source locations",
+            )))
+            .build();
+        let documents = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        documents.append(&gtk::Label::new(Some("Local file list")));
+        let reader = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        reader.append(&gtk::Label::new(Some("Local reader")));
+        let pages = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .vhomogeneous(false)
+            .build();
+        let unified = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let query = gtk::Entry::builder().text("retained unified query").build();
+        unified.append(&query);
+        let remote = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        remote.append(&gtk::Label::new(Some("SFTP content")));
+        pages.add_named(&unified, Some("all"));
+        pages.add_named(&remote, Some("sftp"));
+        let layout = Layout::new(&toolbar, navigation, documents, reader, &pages);
+        root.append(layout.widget());
+        let window = gtk::Window::builder()
+            .default_width(1100)
+            .default_height(640)
+            .child(&root)
+            .build();
+        layout.show_sources_page("all");
+        window.present();
+        wait(
+            || window.width() >= 1000 && layout.navigation.is_mapped() && unified.is_mapped(),
+            "wide unified page shows navigation and content",
+        );
+        assert!(!layout.source_sidebar.is_visible());
+        window.set_default_size(700, 640);
+        wait(
+            || {
+                window.width() < 800
+                    && layout.source_sidebar.is_mapped()
+                    && unified.is_mapped()
+                    && !layout.navigation.is_mapped()
+            },
+            "compact unified page uses the content area",
+        );
+        assert!(!layout.switch.is_visible());
+        layout.source_sidebar.set_active(true);
+        wait(
+            || layout.navigation.is_mapped() && !pages.is_mapped(),
+            "compact sidebar toggle reveals source navigation",
+        );
+        assert_eq!(layout.source_sidebar.label().as_deref(), Some("返回资料"));
+        layout.hide_source_sidebar();
+        wait(
+            || unified.is_mapped() && !layout.navigation.is_mapped(),
+            "source selection returns to content",
+        );
+        assert_eq!(query.text(), "retained unified query");
+        layout.source_sidebar.set_active(true);
+        layout.show_sources_page("sftp");
+        wait(
+            || {
+                remote.is_mapped()
+                    && !layout.navigation.is_mapped()
+                    && !layout.source_sidebar.is_active()
+            },
+            "new remote source closes compact navigation",
+        );
+        window.set_default_size(1100, 640);
+        wait(
+            || {
+                window.width() >= 1000
+                    && remote.is_mapped()
+                    && layout.navigation.is_mapped()
+                    && !layout.source_sidebar.is_visible()
+            },
+            "wide remote page keeps its sidebar",
+        );
+        layout.show_sources_page("local");
+        window.set_default_size(700, 640);
+        wait(
+            || {
+                window.width() < 800
+                    && layout.navigation.is_mapped()
+                    && layout.documents.is_mapped()
+                    && !layout.reader.is_mapped()
+            },
+            "existing compact local list behavior is retained",
+        );
+        assert!(!layout.source_sidebar.is_visible());
+        window.close();
+    }
+
+    fn wait(check: impl Fn() -> bool, message: &str) {
+        let context = glib::MainContext::default();
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if check() {
+                return;
+            }
+            assert!(Instant::now() < until, "{message}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 }

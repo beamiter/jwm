@@ -191,7 +191,7 @@ impl PdfDocument {
         } else {
             let labels = match self.command(
                 Tool::Labels,
-                &["--json=2", "--json-key=pagelabels", INPUT],
+                &["--json=latest", "--json-key=pagelabels", INPUT],
                 MAX_LABEL_DATA_BYTES,
                 cancel,
             ) {

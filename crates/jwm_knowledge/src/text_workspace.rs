@@ -19,6 +19,7 @@ use crate::{
         VersionId,
     },
 };
+use jwm_content_core::FileVersion;
 pub use jwm_content_core::text_formats::supports_log;
 use jwm_file_core::{Cancellation, FileIdentity};
 use sha2::{Digest, Sha256};
@@ -94,6 +95,77 @@ impl From<StoreError> for TextWorkspaceError {
 }
 
 type Result<T> = std::result::Result<T, TextWorkspaceError>;
+
+/// Save a local interactive source after checking the editor's exact baseline.
+/// If it was collected, update the live binding while preserving its document ID,
+/// collections and previously captured versions.
+pub fn save_edited_text(
+    store: &mut Store,
+    space: SpaceId,
+    root: &Root,
+    relative: &Path,
+    expected: FileVersion,
+    original: &str,
+    edited: &str,
+    max_bytes: usize,
+    cancel: &Cancellation,
+) -> Result<LocalText> {
+    require_readable(relative)?;
+    let root_identity = verify_root(root)?;
+    let (authorization, roots) = store.root_authorization(space)?;
+    if !roots.contains(root) {
+        return Err(StoreError::RootNotAuthorized.into());
+    }
+    let root_key = root_identity.key_bytes();
+    Ok(local_source::editor::save_text_with_publish(
+        &root.path,
+        root_identity,
+        relative,
+        expected,
+        original,
+        edited,
+        max_bytes,
+        cancel,
+        |before, after| {
+            let (old_key, _) = text_binding(before);
+            let (new_key, fingerprint) = text_binding(after);
+            let notes_id = source_notes_id(relative, &after.text)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            store
+                .rebind_edited_source(
+                    space,
+                    authorization,
+                    &old_key,
+                    FileObservation {
+                        root_path: &root.path,
+                        root_identity: &root_key,
+                        relative_path: relative,
+                        source_identity: &new_key,
+                        version_fingerprint: &fingerprint,
+                        notes_id: notes_id.as_deref(),
+                    },
+                    || {
+                        let current = local_source::read_text(
+                            &root.path,
+                            root_identity,
+                            relative,
+                            max_bytes,
+                            &Cancellation::default(),
+                        )
+                        .map_err(|error| StoreError::Io(io::Error::other(error.to_string())))?;
+                        if current.version != after.version
+                            || current.identity != after.identity
+                            || current.text != after.text
+                        {
+                            return Err(StoreError::SourceChanged);
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(|error| LocalSourceError::Io(io::Error::other(error.to_string())))
+        },
+    )?)
+}
 
 /// A specific version of a registered document, ready for display and capture.
 #[derive(Debug)]
@@ -605,6 +677,26 @@ struct VerifiedText<'a> {
     text: String,
 }
 
+fn source_notes_id(relative: &Path, text: &str) -> Result<Option<String>> {
+    if is_markdown(relative) {
+        markdown::document_id(text)
+            .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::IdentityConflict))
+    } else {
+        Ok(None)
+    }
+}
+
+fn text_binding(source: &LocalText) -> (Vec<u8>, [u8; FINGERPRINT_BYTES]) {
+    let fingerprint = local_source::source_fingerprint(
+        source.version,
+        Sha256::digest(source.text.as_bytes()).into(),
+    );
+    (
+        local_source::source_key(source.identity, &fingerprint),
+        fingerprint,
+    )
+}
+
 impl<'a> VerifiedText<'a> {
     fn new(
         root: &'a Path,
@@ -612,17 +704,8 @@ impl<'a> VerifiedText<'a> {
         relative: &'a Path,
         source: LocalText,
     ) -> Result<Self> {
-        let notes_id = if is_markdown(relative) {
-            markdown::document_id(&source.text)
-                .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::IdentityConflict))?
-        } else {
-            None
-        };
-        let fingerprint = local_source::source_fingerprint(
-            source.version,
-            Sha256::digest(source.text.as_bytes()).into(),
-        );
-        let source_key = local_source::source_key(source.identity, &fingerprint);
+        let notes_id = source_notes_id(relative, &source.text)?;
+        let (source_key, fingerprint) = text_binding(&source);
         Ok(Self {
             root,
             relative,
@@ -681,6 +764,71 @@ mod tests {
     const NOTE_ID: &str = "0123456789abcdef0123456789abcdef";
     const BLOCK_ID: &str = "fedcba9876543210fedcba9876543210";
     const CAPTURE_ID: &str = "0123456789abcdeffedcba9876543210";
+
+    #[test]
+    fn editor_save_keeps_the_collected_source_and_its_prior_version() {
+        let fixture = Fixture::new();
+        let root_path = fixture.source_dir();
+        let relative = Path::new("report.canvas.tsx");
+        let file = root_path.join(relative);
+        let before = "export default () => <p>Initial</p>;\n";
+        let after = "export default () => <p>Updated</p>;\n";
+        fs::write(&file, before).unwrap();
+        let cancel = Cancellation::default();
+        let mut store = fixture.store();
+        let space = store.create_space("Review").unwrap();
+        attach_root(&mut store, space, &root_path).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        let baseline = local_source::read_text(
+            &root.path,
+            verify_root(&root).unwrap(),
+            relative,
+            4096,
+            &cancel,
+        )
+        .unwrap();
+        let collected = crate::code_workspace::register_expected_code(
+            &mut store,
+            space,
+            &root_path,
+            relative,
+            FileIdentity {
+                device: baseline.identity.device,
+                inode: baseline.identity.inode,
+            },
+            None,
+            &cancel,
+        )
+        .unwrap();
+        let saved = save_edited_text(
+            &mut store,
+            space,
+            &root,
+            relative,
+            baseline.version,
+            before,
+            after,
+            4096,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(saved.text, after);
+        let reopened =
+            crate::code_workspace::open_code(&mut store, space, collected.document_id(), &cancel)
+                .unwrap();
+        assert_eq!(reopened.document_id(), collected.document_id());
+        assert_eq!(reopened.text(), after);
+        assert_ne!(reopened.version(), collected.version());
+        assert_eq!(store.documents(space, None).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .version(collected.version())
+                .unwrap()
+                .unwrap()
+                .captured_path,
+            file
+        );
+    }
 
     struct Fixture(PathBuf);
 

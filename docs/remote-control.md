@@ -149,6 +149,11 @@ thin lines. Its NVENC target is 10 Mbit/s, with a larger rate-control buffer
 to preserve more detail on static desktop keyframes. The viewer prefers
 NVIDIA hardware decoding. H.264 4:2:0 uses a 6 Mbit/s target and tries VA-API
 first. Negotiation falls back from HEVC to H.264 and then to JPEG as needed.
+For a lower video rate, use `jwm-remote ssh user@desktop --low-bandwidth`.
+This sets a 3.8 Mbit/s target for either negotiated hardware codec, retaining
+the HEVC 4:4:4 preference. A peer without hardware video can still fall back
+to JPEG. The option can be saved in an SSH profile for the Remote Control Hub.
+Install updated, hardware-enabled helpers on both sides for the bitrate target.
 Native Wayland control and presentation-proof modes use JPEG. A fixed native
 Wayland source can instead opt into H.264 for view-only use when both endpoints
 support it and the compositor allows compatible DMA-BUF capture. See the
@@ -305,11 +310,12 @@ rejection are unchanged; this is not a timeout for slow filesystem/device I/O.
 Start with viewing only:
 
 ```bash
-# Host: sharing this machine's desktop on your trusted LAN
-jwm-remote host --listen 0.0.0.0 --allow-lan
+# Replace the example address with the host machine's actual LAN IP.
+# Host
+jwm-remote host --listen 192.168.1.50 --allow-lan
 
-# Viewer: replace HOST with that machine's actual LAN hostname or IP
-jwm-remote connect HOST --view-only
+# Viewer
+jwm-remote connect 192.168.1.50 --view-only
 ```
 
 The default port is 48221: `HOST`, `HOST:48221`, `[::1]`, and `[::1]:48221`
@@ -828,8 +834,13 @@ keycode keeps the session, remapping a real key ends it.
 
 ## First LAN connection
 
-Create the key once on either machine. The command refuses to overwrite an
-existing path:
+Direct TCP needs the viewer to reach the host's private address; there is no
+relay or automatic NAT traversal. Sharing a company network does not guarantee
+reachability between devices or VLANs. If direct TCP is unavailable but SSH is
+authorized, use [SSH mode](#quickest-over-ssh).
+
+Start in view-only mode. Create the key once on either machine. The command
+refuses to overwrite an existing path:
 
 ```bash
 install -d -m 700 ~/.config/jwm
@@ -849,25 +860,32 @@ On the machine being controlled:
 
 ```bash
 jwm-remote host \
-  --listen 0.0.0.0:48221 \
+  --listen 192.168.1.50:48221 \
   --allow-lan \
-  --allow-input \
   --key-file ~/.config/jwm/remote.key
 ```
 
-Restrict TCP port `48221` to the intended local subnet in the host firewall.
-On the controlling JWM machine, replace the address with the host's LAN IP:
+Replace the example with the host's own LAN address, rather than binding all
+interfaces. Restrict TCP port `48221` to the intended viewer or trusted subnet
+as permitted by your network administrator. Connect to the same address from
+the viewer:
 
 ```bash
 jwm-remote connect 192.168.1.50:48221 \
   --key-file ~/.config/jwm/remote.key \
-  --grab-input
+  --view-only
 ```
+
+Use brackets for an IPv6 address with an explicit port, for example
+`'[fd00::50]:48221'` in both commands.
 
 With a hardware-enabled build on both machines, this connection can select
 HEVC 4:4:4 or H.264 automatically. [Automatic hardware video](#automatic-hardware-video)
 
-With `--grab-input`, click inside the viewer before using JWM shortcuts. Press
+Once you verify the expected desktop, restart the host with `--allow-input`
+and reconnect with `--grab-input` instead of `--view-only` if you need
+keyboard and pointer control. Click inside the viewer before using JWM
+shortcuts. Press
 **Ctrl+Super+F12** (Super is the Win key) to release the local keyboard/pointer
 grab and every remotely held key/button. This matches JWM's default shortcut
 for third-party remote desktop passthrough. Caps Lock, Num Lock and held mouse
@@ -877,23 +895,18 @@ For example, `--escape-key Pause` uses Ctrl+Super+Pause.
 
 Without Ctrl+Super, F12 is forwarded to the remote machine like any other key,
 including repeated presses and double taps. The release shortcut itself is
-handled locally. Closing the viewer also releases input. Without
-`--grab-input`, ordinary pointer and key events are forwarded while the viewer
-has focus, but local JWM global shortcuts may win their passive grabs.
-
-For view-only use, omit host `--allow-input` or pass client `--view-only`:
-
-```bash
-jwm-remote connect 192.168.1.50:48221 \
-  --key-file ~/.config/jwm/remote.key \
-  --view-only
-```
+handled locally. Closing the viewer also releases input. If the host allows control and the viewer is not view-only, ordinary pointer
+and key events can still be forwarded without `--grab-input` while the viewer
+has focus. Local JWM shortcuts may intercept some keys.
 
 ### Super+R for bidirectional LAN control
 
 Run a `jwm-remote host` and configure a viewer shortcut on each X11 machine.
 The example pairs `alice@192.0.2.10` with `bob@192.0.2.20`. Use your own LAN
 addresses, login names, home directories, and monitor names.
+
+For several targets or a peer whose address changes, use the
+[Remote Control Hub](#remote-control-hub) for `Super+R`.
 
 On each machine, generate its own inbound key once.
 
@@ -2400,6 +2413,68 @@ quality reduction remain unchanged. These are controller/scheduling bounds,
 not measured two-machine LAN results. Actual latency, text clarity and bandwidth
 still require separate acceptance evidence.
 
+## Remote Control Hub
+
+Press **Alt+R**, type **Remote Control** and open the application. You can also
+open it from JWM's Shell Hub (`Alt+F10`, then `R`) or run
+`jwm-remote pick` in an X11 graphical session. Search or select a saved or recently
+seen destination. Choose **Add connection…** to save a LAN endpoint or SSH
+destination, and use `jwm-remote profile remove NAME` to remove a saved profile.
+For LAN, the selected host must already be listening and you need its shared key.
+
+On the **Remote Control** panel, click the arrows in a computer’s **Image
+quality** column or highlight the computer and press **Left/Right**. Each step
+updates the displayed preset. Saved connections remember it immediately.
+Recently seen computers use the displayed choice for this launch. Press
+**Enter** to connect. Reconnect an existing session to use a new setting.
+**Image quality…** also edits saved connections. New connections start on High,
+and existing profiles without a preset start on Auto.
+
+| Image quality | Requested stream size | SSH hardware video target | SSH adaptive JPEG quality |
+| --- | --- | --- | --- |
+| Auto | Fit the viewer window | Saved settings | Saved settings |
+| Economy | Up to 1280 × 720 | 3.8 Mbit/s | 40–72 |
+| Balanced | Up to 1920 × 1080 | 8 Mbit/s | 55–85 |
+| High | Up to 2560 × 1440 | 14 Mbit/s | 72–93 |
+| Native | Source resolution | 20 Mbit/s | 82–97 |
+
+Fixed presets keep their stream size when the viewer window changes. All
+sizes preserve the source aspect ratio and respect host width and frame
+limits. LAN hosts control their own encoder settings. For SSH, selecting a
+preset supersedes saved low-bandwidth and JPEG-quality settings for that
+session. Switching back to Auto restores them. The same presets are available
+with `--quality auto|economy|balanced|high|native` on `connect` and `ssh`.
+
+The Hub launches the viewer directly. If OpenSSH asks for a host key decision,
+password or key passphrase, JWM shows a temporary graphical prompt. Review the
+host fingerprint before accepting an unfamiliar key. OpenSSH applies its usual
+host key policy and uses your existing SSH configuration and agent.
+
+To open the Remote Control Hub from `Super+R`, replace any existing `Mod4+r` entry in
+your X11 configuration and run `jwm-tool msg reload_config`:
+
+```toml
+[[keybindings.keys]]
+modifier = ["Mod4"]
+key = "r"
+function = "spawn"
+argument = ["/usr/local/bin/jwm-remote", "--notify", "pick"]
+```
+
+Opening the picker checks known TCP endpoints in parallel. **Refresh
+reachability** repeats the check, and `jwm-remote pick --list` prints the
+same results without a dialog. A reachable port still requires desktop or
+SSH authentication. SSH configurations that need a proxy or dynamic match
+are shown as unchecked. Selecting an entry starts the connection.
+
+Successful outgoing sessions move their target to the top after the viewer
+presents a frame. A running JWM host remembers the source IP of incoming
+authenticated sessions after their first frame acknowledgement. The picker
+offers LAN and SSH for those IPs, which can be addresses translated by the
+network. Loopback sessions and TCP probes do not add incoming candidates.
+History is private under `$XDG_STATE_HOME/jwm/remote-peers` (default
+`~/.local/state/jwm/remote-peers`). Existing saved profiles are also shown.
+
 ## Saved connection profiles
 
 Profiles save connection settings, not a running session. Nothing reconnects at
@@ -2424,7 +2499,8 @@ before `run`. The saved `connect`/`ssh` defaults match those commands: input is
 permitted unless `--view-only` is present; clipboard is off unless `--clipboard`
 was explicitly saved. Use `--view-only` when saving a viewing-only profile.
 
-Saved direct X11 and SSH profiles use automatic codec selection. The `--jpeg`
+Saved direct X11 and SSH profiles use automatic codec selection. An SSH profile
+can opt into `--low-bandwidth`. The `--jpeg`
 override is for a single `connect` or `ssh` command. Saving a profile with
 `--jpeg` is rejected.
 

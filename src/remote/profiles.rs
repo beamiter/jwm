@@ -36,12 +36,19 @@ pub enum Connection {
         fps: Option<u16>,
         jpeg_quality: Option<u8>,
         max_width: Option<u16>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        low_bandwidth: bool,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Viewer {
+    #[serde(
+        default,
+        skip_serializing_if = "super::quality::StreamQuality::is_auto"
+    )]
+    pub quality: super::quality::StreamQuality,
     /// Explicit local startup size only; no observed geometry is persisted.
     pub window_size: Option<super::window_size::WindowSize>,
     /// Explicit local best-effort startup position; coordinates are bounded by i16.
@@ -316,8 +323,10 @@ mod tests {
                 fps: Some(30),
                 jpeg_quality: Some(85),
                 max_width: Some(0),
+                low_bandwidth: false,
             },
             viewer: Viewer {
+                quality: Default::default(),
                 window_position: None,
                 window_size: None,
                 display: None,

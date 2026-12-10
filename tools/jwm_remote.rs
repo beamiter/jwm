@@ -1,9 +1,11 @@
 //! JWM-to-JWM remote desktop helper for trusted X11 LANs.
 
+use clap::ValueEnum as _;
 use clap::{Args, Parser, Subcommand};
 use jwm::remote::capabilities;
 use jwm::remote::client::{
     ClientOptions, run_client_reconnecting_with_video_codec, run_client_toggling_with_video_codec,
+    with_outbound_history,
 };
 use jwm::remote::clipboard_files::{parse_size, staging_root};
 use jwm::remote::clipboard_policy::{ClipboardDirection, ClipboardMode};
@@ -12,9 +14,10 @@ use jwm::remote::host::{HostOptions, run_host_with_video_codecs};
 use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
+use jwm::remote::quality::StreamQuality;
 use jwm::remote::resumable_control::ControlDuration;
 use jwm::remote::session_env;
-use jwm::remote::ssh::{SshOptions, run_ssh_with_jpeg_override};
+use jwm::remote::ssh::{SshOptions, run_ssh_with_gui_prompt, run_ssh_with_jpeg_override};
 use jwm::remote::usability::{
     default_key_path, key_metadata, normalize_address, normalize_listen_address,
 };
@@ -26,8 +29,14 @@ use jwm::remote::x11_viewer::DEFAULT_ESCAPE_KEY;
 use jwm::remote::{RemoteResult, messages::APPLICATION_VERSION, protocol::TRANSPORT_VERSION};
 use std::path::{Path, PathBuf};
 
+#[path = "jwm_remote_askpass.rs"]
+mod askpass;
 #[path = "jwm_remote_session.rs"]
 mod managed_session;
+#[path = "jwm_remote_picker.rs"]
+mod picker;
+#[path = "jwm_remote_picker_ui.rs"]
+mod picker_ui;
 
 const DEFAULT_JPEG_QUALITY_FLOOR: u8 = 40;
 /// Default `--clipboard-file-limit`; matches `clipboard_sync::DEFAULT_FILE_LIMIT`.
@@ -142,6 +151,8 @@ struct Cli {
 enum Command {
     /// Start a viewer controlled by versioned JSON lines on standard input and output.
     Session(managed_session::SessionArgs),
+    /// Choose a saved or recently seen desktop and check its TCP reachability.
+    Pick(picker::PickerArgs),
     /// Inspect or explicitly cap received-file staging on this machine only.
     #[command(
         after_help = "No cap is enabled by default. SIZE is a positive byte count or binary K/M/G/T size, such as 512M or 1.5G.\nThis is a logical archive-byte admission cap shared by cooperating processes using the same private cache root, not a disk quota.\nstatus never creates or deletes files; set-limit never evicts copies; disable preserves accounting and files.\nNo setting is forwarded over SSH or saved in a connection profile."
@@ -442,6 +453,9 @@ enum Command {
     /// session, with a fresh key handed over the SSH channel -- and opens it
     /// here through an SSH tunnel. Needs `jwm-remote` installed on both.
     Ssh {
+        /// Stream quality preset. Auto fits the viewer and keeps existing encoder settings.
+        #[arg(long, value_enum, default_value = "auto")]
+        quality: StreamQuality,
         /// Emit local viewer and remote host telemetry as JSON lines on stderr.
         #[arg(long)]
         stats_json: bool,
@@ -457,6 +471,9 @@ enum Command {
         /// Use JPEG for this session. SSH otherwise tries hardware HEVC 4:4:4 and H.264 in order.
         #[arg(long)]
         jpeg: bool,
+        /// Use a 3.8 Mbit/s target for hardware HEVC or H.264; JPEG is the fallback.
+        #[arg(long, conflicts_with_all = ["jpeg", "jpeg_quality"])]
+        low_bandwidth: bool,
         /// Host adaptive JPEG quality ceiling (same range as host).
         #[arg(long, value_parser = parse_quality)]
         jpeg_quality: Option<u8>,
@@ -543,6 +560,9 @@ enum Command {
     #[command(group(clap::ArgGroup::new("viewer_scroll_lease").args(["wayland_pointer", "wayland_control"]).multiple(false)))]
     #[command(group(clap::ArgGroup::new("lossless_session_mode").args(["view_only", "wayland_keyboard", "wayland_pointer", "wayland_control"]).multiple(false)))]
     Connect {
+        /// Stream quality preset. Auto fits the viewer and keeps existing encoder settings.
+        #[arg(long, value_enum, default_value = "auto")]
+        quality: StreamQuality,
         /// Emit viewer telemetry as JSON lines on stderr.
         #[arg(long)]
         stats_json: bool,
@@ -746,6 +766,9 @@ enum ProfileAction {
 }
 
 fn main() -> std::process::ExitCode {
+    if let Some(result) = askpass::maybe_run() {
+        return result;
+    }
     let cli = Cli::parse();
     let command = diagnostic_command(&cli.command);
     let result = run(cli.command);
@@ -770,6 +793,7 @@ fn diagnostic_command(command: &Command) -> &'static str {
         Command::Host { .. } => "host",
         Command::Connect { .. } => "connect",
         Command::Session(_) => "session",
+        Command::Pick(_) => "pick",
         Command::Ssh { .. } => "ssh",
         Command::Keygen { .. } => "keygen",
         Command::Doctor { .. } => "doctor",
@@ -836,6 +860,7 @@ fn profile_error(message: &str) -> std::io::Error {
 fn profile_from_command(command: Command) -> RemoteResult<Profile> {
     let (connection, viewer) = match command {
         Command::Connect {
+            quality,
             stats_json,
             viewer_backend,
             viewer_wayland_display,
@@ -939,6 +964,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             (
                 Connection::Connect { address, key_file },
                 Viewer {
+                    quality,
                     display,
                     window_size,
                     window_position,
@@ -956,12 +982,14 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             )
         }
         Command::Ssh {
+            quality,
             stats_json,
             destination,
             monitor,
             shares,
             fps,
             jpeg,
+            low_bandwidth,
             jpeg_quality,
             max_width,
             display,
@@ -1009,8 +1037,10 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                     fps,
                     jpeg_quality,
                     max_width,
+                    low_bandwidth,
                 },
                 Viewer {
+                    quality,
                     display,
                     window_size,
                     window_position,
@@ -1077,8 +1107,12 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
             fps,
             jpeg_quality,
             max_width,
+            low_bandwidth,
         } => {
             args.extend(["ssh".to_owned(), destination.clone()]);
+            if *low_bandwidth {
+                args.push("--low-bandwidth".to_owned());
+            }
             if let Some(monitor) = monitor {
                 args.extend(["--monitor".to_owned(), monitor.clone()]);
             }
@@ -1094,6 +1128,17 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
         }
     }
     let viewer = &profile.viewer;
+    if !viewer.quality.is_auto() {
+        args.extend([
+            "--quality".into(),
+            viewer
+                .quality
+                .to_possible_value()
+                .unwrap()
+                .get_name()
+                .into(),
+        ]);
+    }
     if let Some(position) = viewer.window_position {
         args.extend(["--window-position".to_owned(), position.to_string()]);
     }
@@ -1160,14 +1205,18 @@ fn validated_profile(profile: Profile) -> RemoteResult<Profile> {
     Ok(validated)
 }
 
-fn run_profile(directory: Option<PathBuf>, action: ProfileAction) -> RemoteResult<()> {
-    let directory = match directory {
+fn profile_directory(directory: Option<PathBuf>) -> RemoteResult<PathBuf> {
+    Ok(match directory {
         Some(path) => path,
         None => resolve_key_path(None)?
             .parent()
             .ok_or_else(|| profile_error("missing config directory"))?
             .join("remote-profiles"),
-    };
+    })
+}
+
+fn run_profile(directory: Option<PathBuf>, action: ProfileAction) -> RemoteResult<()> {
+    let directory = profile_directory(directory)?;
     if matches!(action, ProfileAction::Init) {
         Store::init(&directory)?;
         println!("Initialized private profile directory: {directory:?}");
@@ -1378,7 +1427,12 @@ fn validate_follow_source_cli(
 }
 
 fn run(command: Command) -> RemoteResult<()> {
+    run_with_ssh_prompt(command, None)
+}
+
+fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
     match command {
+        Command::Pick(args) => picker::run_picker(args),
         Command::Session(args) => managed_session::run(args),
         Command::ClipboardStaging { action } => {
             run_clipboard_staging(action, &staging_root()?, &mut std::io::stdout().lock())?;
@@ -1576,10 +1630,12 @@ fn run(command: Command) -> RemoteResult<()> {
             )
         }
         Command::Ssh {
+            quality,
             stats_json,
             destination,
             fps,
             jpeg,
+            low_bandwidth,
             jpeg_quality,
             max_width,
             monitor,
@@ -1604,33 +1660,37 @@ fn run(command: Command) -> RemoteResult<()> {
                 .clone()
                 .map_or(CaptureArea::Root, CaptureArea::Monitor);
             let shared_sources = shares.areas(&initial)?;
-            run_ssh_with_jpeg_override(
-                SshOptions {
-                    stats_json,
-                    destination,
-                    fps,
-                    jpeg_quality,
-                    max_width,
-                    ssh_options,
-                    remote_command,
-                    monitor,
-                    shared_sources,
-                    display,
-                    window_size,
-                    window_position,
-                    view_only,
-                    grab_input,
-                    seamless_input,
-                    clipboard,
-                    clipboard_mode,
-                    clipboard_direction,
-                    clipboard_file_limit,
-                    frame_limits: frame_limits.limits(),
-                    escape_key,
-                    scaling,
-                },
-                jpeg,
-            )
+            let history_target = format!("ssh:{destination}");
+            let options = SshOptions {
+                quality,
+                stats_json,
+                destination,
+                fps,
+                jpeg_quality,
+                max_width,
+                low_bandwidth,
+                ssh_options,
+                remote_command,
+                monitor,
+                shared_sources,
+                display,
+                window_size,
+                window_position,
+                view_only,
+                grab_input,
+                seamless_input,
+                clipboard,
+                clipboard_mode,
+                clipboard_direction,
+                clipboard_file_limit,
+                frame_limits: frame_limits.limits(),
+                escape_key,
+                scaling,
+            };
+            with_outbound_history(history_target, || match askpass {
+                Some(helper) => run_ssh_with_gui_prompt(options, jpeg, helper),
+                None => run_ssh_with_jpeg_override(options, jpeg),
+            })
         }
         command @ Command::Connect {
             jpeg,
@@ -1639,21 +1699,24 @@ fn run(command: Command) -> RemoteResult<()> {
             ..
         } => {
             let (options, reconnect_attempts) = connect_options(command)?;
+            let history_target = format!("lan:{}", options.address);
             let preferred = if jpeg || !cfg!(feature = "remote-h264") {
                 FrameCodec::JpegTiles
             } else {
                 FrameCodec::Hevc444
             };
-            if toggle {
-                run_client_toggling_with_video_codec(
-                    options,
-                    reconnect_attempts,
-                    preferred,
-                    next_source,
-                )
-            } else {
-                run_client_reconnecting_with_video_codec(options, reconnect_attempts, preferred)
-            }
+            with_outbound_history(history_target, || {
+                if toggle {
+                    run_client_toggling_with_video_codec(
+                        options,
+                        reconnect_attempts,
+                        preferred,
+                        next_source,
+                    )
+                } else {
+                    run_client_reconnecting_with_video_codec(options, reconnect_attempts, preferred)
+                }
+            })
         }
     }
 }
@@ -3108,6 +3171,21 @@ mod tests {
     }
 
     #[test]
+    fn low_bandwidth_ssh_option_survives_saved_profile_selection() {
+        let args = ["jwm-remote", "ssh", "desk", "--low-bandwidth"];
+        let profile = profile_from_command(Cli::try_parse_from(args).unwrap().command).unwrap();
+        let profile = Profile::decode(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert!(matches!(
+            command_from_profile(&profile).unwrap(),
+            Command::Ssh {
+                low_bandwidth: true,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--jpeg"])).is_err());
+    }
+
+    #[test]
     fn profile_cli_roundtrips_settings_without_starting_a_session() {
         for args in [
             vec![
@@ -3375,6 +3453,7 @@ mod tests {
                 fps,
                 jpeg_quality: quality,
                 max_width: width,
+                low_bandwidth: false,
             };
             assert!(validated_profile(bad).is_err());
         }
@@ -5053,6 +5132,7 @@ fn validate_wayland_seamless_cli(enabled: bool, backend: ViewerBackend) -> Remot
 /// Shared parser-to-runtime boundary, used by run and CLI regression tests.
 fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
     let Command::Connect {
+        quality,
         stats_json,
         viewer_backend,
         viewer_wayland_display,
@@ -5114,6 +5194,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
     )?;
     Ok((
         ClientOptions {
+            quality,
             stats_json,
             control_duration: wayland_control_duration.unwrap_or_default(),
             viewer_backend,

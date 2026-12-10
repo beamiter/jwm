@@ -67,7 +67,7 @@ pub(crate) struct FileIcon {
 }
 
 impl FileIcon {
-    fn for_entry(kind: FileKind, filename: &OsStr) -> Self {
+    pub(crate) fn for_entry(kind: FileKind, filename: &OsStr) -> Self {
         let (name, class) = match kind {
             FileKind::Directory => ("folder-symbolic", "jwm-kind-folder"),
             FileKind::Symlink => ("insert-link-symbolic", "jwm-kind-link"),

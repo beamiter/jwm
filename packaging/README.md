@@ -49,9 +49,11 @@ and their `org.jwm.Notes.desktop` / `org.jwm.ImageViewer.desktop` entries.
 See [native applications](../docs/native-apps.md) for storage and shortcuts.
 
 Both installation paths include the independent GTK4 `jwm-files` application,
-`org.jwm.Files.desktop`, and `jwm-files-default`. Building
-Files needs GTK4 and libjpeg development libraries. The default-association helper
-uses Python 3 and the GIO command. The shared Shell's Files
+`org.jwm.Files.desktop`, `jwm-files-default`, and the `jwm-contentd` index service.
+Building Files needs GTK4 and libjpeg development libraries. The source
+installer also builds and installs native `jwm-video` for track-specific
+Knowledge citations. Building Video needs GTK4 and GStreamer 1.20 or later.
+The default-association helper uses Python 3 and the GIO command. The shared Shell's Files
 button opens JWM Files when available, with the system directory handler as a
 fallback on older installations. On login, JWM may initialize its local-folder
 default in the current user's `jwm-mimeapps.list`, respecting existing user

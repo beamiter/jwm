@@ -4,7 +4,7 @@ use std::process::Command;
 
 const WHEEL_STEPS: usize = 12;
 
-fn xdotool(display: &str, args: &[&str]) -> String {
+pub(crate) fn xdotool(display: &str, args: &[&str]) -> String {
     let result = Command::new("timeout")
         .env("DISPLAY", display)
         .args(["4s", "xdotool"])
@@ -19,7 +19,11 @@ fn xdotool(display: &str, args: &[&str]) -> String {
     String::from_utf8(result.stdout).unwrap().trim().to_owned()
 }
 
-fn native_target(window: &gtk::Window, display: &str, nested: bool) -> (String, i32, i32) {
+pub(crate) fn native_target(
+    window: &gtk::Window,
+    display: &str,
+    nested: bool,
+) -> (String, i32, i32) {
     let title = window.title().unwrap();
     let pid = std::process::id().to_string();
     if !nested {

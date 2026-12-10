@@ -108,6 +108,28 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
         include_bytes!("../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"),
     )
     .unwrap();
+    let photo: Vec<u8> = (0..240 * 120)
+        .flat_map(|i| {
+            if i % 240 < 120 {
+                [255, 0, 0]
+            } else {
+                [0, 0, 255]
+            }
+        })
+        .collect();
+    let pixels = glib::Bytes::from_owned(photo);
+    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_bytes(
+        &pixels,
+        gtk::gdk_pixbuf::Colorspace::Rgb,
+        false,
+        8,
+        240,
+        120,
+        720,
+    );
+    pixbuf
+        .savev(first.join("zoom-detail.png"), "png", &[])
+        .unwrap();
     fs::write(first.join("交付文件.zip"), b"archive fixture").unwrap();
     let long_name = "a-long-document-name-that-needs-two-lines-in-the-icon-grid.txt";
     fs::write(first.join(long_name), b"ordinary document").unwrap();
@@ -143,7 +165,7 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
         window.title().as_deref() == Some(crate::browser_title(path.as_os_str()).as_str())
     };
     until(
-        || current_path(&first) && rows.n_items() == 5,
+        || current_path(&first) && rows.n_items() == 6,
         "initial listing",
     );
     assert!(
@@ -197,6 +219,42 @@ fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
     assert!(raw_image.icon_name().is_none());
     let jpeg = texture(&image_named(&grid, "landscape.jpg").unwrap()).unwrap();
     assert!(jpeg.width() <= 256 && jpeg.height() <= 256);
+    let zoom_dimensions = |width, height| {
+        image_named(&grid, "zoom-detail.png")
+            .and_then(|image| texture(&image))
+            .is_some_and(|image| image.width() == width && image.height() == height)
+    };
+    until(|| zoom_dimensions(56, 28), "normal photo resolution");
+    action("win.zoom-in");
+    until(
+        || zoom_dimensions(84, 42),
+        "150% redecodes an 84-pixel photo",
+    );
+    action("win.zoom-in");
+    until(
+        || zoom_dimensions(120, 60),
+        "200% redecodes a 120-pixel photo",
+    );
+    after_paint(&window);
+    let detailed = texture(&image_named(&grid, "zoom-detail.png").unwrap()).unwrap();
+    let mut rgba = vec![0_u8; 120 * 60 * 4];
+    detailed.download(&mut rgba, 120 * 4);
+    let at = |x: usize, y: usize| {
+        let offset = (y * 120 + x) * 4;
+        u32::from_ne_bytes(rgba[offset..offset + 4].try_into().unwrap())
+    };
+    assert_eq!(at(8, 30), 0xffff0000);
+    assert_eq!(at(110, 30), 0xff0000ff);
+    action("win.zoom-reset");
+    action("win.zoom-in");
+    action("win.zoom-reset");
+    until(
+        || zoom_dimensions(56, 28),
+        "rapid zoom leaves the last requested resolution",
+    );
+    assert_eq!(selection.selected(), raw_position);
+    println!("Native Files photo zoom: 56/84/120 pixels, exact color and final zoom verified");
+
     for (name, lines) in [("交付文件.zip", 1), (long_name, 2), ("linked.png", 1)] {
         let image = image_named(&grid, name).unwrap();
         assert!(texture(&image).is_none(), "{name} has a generic icon");

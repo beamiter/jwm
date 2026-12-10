@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 16;
 const APPLICATION_ID: i64 = 0x4a574d4b;
 const EXCERPTS_SCHEMA: &str = include_str!("excerpts.sql");
 // Every local profile supports migration and export of saved link records.
@@ -251,6 +251,7 @@ pub struct Store(Connection);
 mod rename;
 pub(crate) use rename::RenameBinding;
 
+mod source_edit;
 mod source_move;
 pub use source_move::SourceMove;
 
@@ -274,6 +275,21 @@ pub use tags::normalize_search_tag;
 
 mod smart_collections;
 pub use smart_collections::SmartCollection;
+
+mod source_marks;
+pub use source_marks::{AssetLabel, SourceMark, SourceMarkPatch};
+
+mod source_views;
+pub use source_views::SourceView;
+
+mod remote_marks;
+mod remote_sources;
+pub use remote_marks::{
+    AssetMark, AssetMarkTarget, RemoteMark, RemoteMarkTarget, remote_mark_within,
+};
+
+mod recent_sources;
+pub use recent_sources::{RecentSource, recent_source_time};
 
 #[cfg(feature = "web-links")]
 mod web_links;
@@ -421,6 +437,20 @@ impl Store {
         if version < 12 {
             tx.execute_batch(draft::SCHEMA_V12)?;
         }
+        if version < 13 {
+            tx.execute_batch(source_marks::SCHEMA_V13)?;
+            tx.execute_batch(source_views::SCHEMA_V13)?;
+            tx.execute_batch(remote_sources::SCHEMA_V13)?;
+        }
+        if version < 14 {
+            tx.execute_batch(recent_sources::SCHEMA_V14)?;
+        }
+        if version < 15 {
+            tx.execute_batch(remote_marks::SCHEMA_V15)?;
+        }
+        if version < 16 {
+            tx.execute_batch(remote_sources::SCHEMA_V16)?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -481,6 +511,13 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let already_granted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM space_roots sr JOIN roots r ON r.id=sr.root_id
+             WHERE sr.space_id=? AND r.path=?)",
+            params![space.0, path],
+            |row| row.get(0),
+        )?;
+        ensure_source_slot(&tx, space, already_granted)?;
         tx.execute(
             "INSERT INTO roots(path, identity) VALUES (?, ?) ON CONFLICT DO NOTHING",
             params![path, identity],
@@ -1275,6 +1312,40 @@ fn normal_components(path: &[u8]) -> bool {
         && path
             .split(|byte| *byte == b'/')
             .all(|part| !part.is_empty() && part != b"." && part != b"..")
+}
+
+fn ensure_source_slot(db: &Connection, space: SpaceId, already_granted: bool) -> Result<()> {
+    if !already_granted
+        && db.query_row(
+            "SELECT (SELECT count(*) FROM space_roots WHERE space_id=?1) +
+                (SELECT count(*) FROM remote_sources WHERE space_id=?1)",
+            [space.0],
+            |row| row.get::<_, u32>(0),
+        )? >= 20
+    {
+        return Err(StoreError::Invalid(
+            "A knowledge space can have up to 20 source directories",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn insert_legacy_source(store: &Store, space: SpaceId, path: &Path, identity: &[u8]) {
+    store
+        .0
+        .execute(
+            "INSERT INTO roots(path, identity) VALUES (?, ?)",
+            params![absolute_path(path).unwrap(), identity],
+        )
+        .unwrap();
+    store
+        .0
+        .execute(
+            "INSERT INTO space_roots(space_id,root_id) VALUES (?,?)",
+            params![space.0, store.0.last_insert_rowid()],
+        )
+        .unwrap();
 }
 
 fn absolute_path(path: &Path) -> Result<&[u8]> {

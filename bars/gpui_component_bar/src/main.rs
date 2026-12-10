@@ -905,14 +905,19 @@ fn main() {
             ..Default::default()
         };
 
-        cx.open_window(options, move |window, cx| {
+        let window = cx.open_window(options, move |window, cx| {
             let view = cx.new(move |cx| {
                 GpuiComponentBar::new(panel_background, config.background_opacity, translucent, cx)
             });
             cx.new(|cx| Root::new(view, window, cx))
+        });
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            window
+                .await
+                .expect("failed to open gpui_component_bar window");
+            cx.update(|cx| cx.activate(true));
         })
-        .expect("failed to open gpui_component_bar window");
-        cx.activate(true);
+        .detach();
     });
 }
 

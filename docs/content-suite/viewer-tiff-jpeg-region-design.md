@@ -425,6 +425,8 @@ libtiff 按 LibTIFF license 分发；libjpeg-turbo 包含 IJG/BSD 类许可条�
 
 推荐使用 `reserved_native + decoder_scratch + conversion + output + cached + pinned + presentation + margin` 的联合预算。额度授予在分配之前；执行中按实际消耗回补。独立的最大值不能被所有并发任务同时无条件占满。libtiff 内部限额不覆盖调用方缓冲或所有外部 codec 分配；进程限制仍是最后防线。[T14]
 
+P0 实现切片：共享图像库的 `region_credit::ByteBudget` 已提供整项原子预留、分离输出额度、所有权释放和并发上限回归。Viewer 尚未接入该账本；worker、图块缓存和显示内存仍需分别接线并通过真实像素及资源验收。此切片不改变已发布的图像限制，也未启用 TIFF/JPEG 区域解码。
+
 128 MiB batch 存在额度不意味着立即分配全部。4K 双份 RGBA backing surface 本身约 63.28 MiB；再加 96 MiB display cache 后，256 MiB parent 目标中的余量必须留给 native cache、runtime 和转换。压测未闭合前，不开启全部预取额度。
 
 I/O 预算独立于内存：初始 batch/scan 读取最多 512 MiB、单输入缓存至多 1 MiB；这是累计 read bytes，重复读取也收费。超大 BigTIFF 可以只读远端小块，因此不把文件长度直接当读取额度。需要更长顺序转换时采用单独的、有累计 CPU/I/O/写盘上限的 preparation job，不循环创建短任务以绕过总限额。

@@ -68,6 +68,17 @@ jobs:
           bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$out/build.json")
           printf '%s\n' "$bin" > "$out/executable.txt"
           sha256sum target/release/jwm target/release/jwm-tool "$bin" > "$out/executables.sha256"
+      - name: Verify Ctrl-wheel changes Files grid icons in native JWM Wayland
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/files-native-jwm-wheel"
+          grid="$out/grid"
+          mkdir -p "$grid"
+          python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
+            --grid-wheel-test "$(cat "$out/executable.txt")" --evidence "$grid"
+          grep -F 'Native JWM Wayland grid wheel: 75/100/150%, exact selection, bounds, normal scroll and list isolation verified' \
+            "$grid/jwm-session.log"
       - name: Feed wheel through private Xvfb and nested JWM into native GTK Wayland
         timeout-minutes: 16
         run: |
@@ -86,5 +97,6 @@ jobs:
             ${{ runner.temp }}/files-native-jwm-wheel/*.txt
             ${{ runner.temp }}/files-native-jwm-wheel/*.sha256
             ${{ runner.temp }}/files-native-jwm-wheel/*.log
+            ${{ runner.temp }}/files-native-jwm-wheel/grid/*.log
           if-no-files-found: ignore
           retention-days: 14

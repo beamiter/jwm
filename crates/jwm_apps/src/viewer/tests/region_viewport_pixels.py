@@ -1,0 +1,66 @@
+"""One captured frame, one exact patch per visible source cell at unrotated 1:1."""
+
+import hashlib
+
+
+TILE = 512
+HEADER = 108
+STATUS = 32
+
+
+def color(x, y, phase=0):
+    return (x % 251, y % 251, (x // 251 + y // 251 + phase) % 251)
+
+
+def patches(window, center, source=(16000, 12000)):
+    """Return cell key and exact source/display center for each clipped patch.
+
+    Deliberately limited to the runner's fixed, undecorated, integer 1x capture.
+    Rotation/mirroring retain their independent center oracles.
+    """
+    width, height = window
+    if width <= 0 or height <= HEADER + STATUS or width % 2 or height % 2:
+        raise ValueError("expected even dimensions of the unrotated 1:1 frame")
+    screen_x, screen_y = width // 2, (HEADER + height - STATUS) // 2
+    left, top = center[0] - screen_x, center[1] + HEADER - screen_y
+    right, bottom = left + width, top + height - STATUS - HEADER
+    if not (0 <= left < right <= source[0] and 0 <= top < bottom <= source[1]):
+        raise ValueError("visible source area falls outside the fixture")
+    for ty in range(top // TILE, (bottom - 1) // TILE + 1):
+        y0, y1 = max(top, ty*TILE), min(bottom, (ty+1)*TILE)
+        for tx in range(left // TILE, (right - 1) // TILE + 1):
+            x0, x1 = max(left, tx*TILE), min(right, (tx+1)*TILE)
+            # 16x16 interior, or the full slice if a boundary exposes less.
+            count_x, count_y = min(16, x1-x0), min(16, y1-y0)
+            sx, sy = (x0+x1-count_x)//2, (y0+y1-count_y)//2
+            yield ((tx, ty), (sx, sy), (sx-left, sy-top+HEADER), (count_x, count_y))
+
+
+def inspect_frame(frame, center, phase=0):
+    """Return (expected tile keys, mismatches) for one immutable capture."""
+    keys, mismatches = [], []
+    if frame.mode != "RGB":
+        raise ValueError("expected RGB screenshot")
+    for key, (sx, sy), (dx, dy), (w, h) in patches(frame.size, center):
+        keys.append(key)
+        actual = frame.crop((dx, dy, dx+w, dy+h)).tobytes()
+        expected = bytes(ch for y in range(sy, sy+h) for x in range(sx, sx+w)
+                         for ch in color(x, y, phase))
+        if actual != expected:
+            mismatches.append(key)
+    return keys, mismatches
+
+def archive_pan(frame, center, phase, path):
+    """Persist the same frame that passed the pan oracle, not a fresh grab."""
+    cells, missing = inspect_frame(frame, center, phase)
+    assert len(cells) >= 4, "pan fixture no longer spans several tiles"
+    if missing:
+        return None
+    frame.save(path)
+    return {
+        "cells": cells,
+        "frame_size": frame.size,
+        "source_center": center,
+        "phase": phase,
+        "png_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }

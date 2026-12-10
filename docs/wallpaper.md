@@ -48,6 +48,44 @@ the file cannot be decoded — the picker looks unchanged. A left-click or
 middle click on the preview applies the highlighted wallpaper — the pointer
 twin of `Enter` — and closes the picker the same way a list-row click does.
 
+## 24-hour Dynamic Desktop
+
+Open **Alt+Ctrl+W → Import 24-hour wallpaper folder…** and choose your image
+folder. When packing finishes, open the picker again and select the new
+`.heic` file. The importer writes to the same JWM wallpaper library the picker
+already lists. The graphical folder dialog uses Zenity. From a terminal, the
+equivalent command for the alpine lake example is
+
+```sh
+jwm-tool wallpaper-pack ~/Pictures/gemini_alpine_lake_24h
+```
+
+The default output is `~/.config/jwm/wallpapers/gemini_alpine_lake_24h.heic`
+(or the corresponding absolute `XDG_CONFIG_HOME`). Use `-o /path/name.heic` to
+choose a destination. The importer reads a token such as `00-00` or `23-00`
+in the filename, with spaces or underscores around it. It requires one image
+per hour and skips an untimed cover such as `00_base_wallpaper.jpg`. If none
+of the images have timestamps, provide exactly 24 images in filename order
+(e.g. `00.jpg` through `23.jpg`). Existing output files are protected.
+
+Each HEIC contains its images and an Apple `h24` time table. JWM reads that
+table from the primary image, including schedules from other tools with uneven
+transition times. It selects the active frame on open and follows local civil
+time across midnight, clock changes and sleep. The existing wallpaper scaling,
+transitions, previews, monitor/tag overrides and accent settings apply. A HEIC
+without a time table displays its primary image. Playback uses the system
+`libheif.so.1` with an HEVC decoder. Packing also requires an HEVC encoder
+(such as the libheif x265 plugin). Bundle size is limited to 256 MiB. [Apple h24 metadata format](https://github.com/qligier/HeicOfAWallpaper/wiki/The-format#time)
+
+For a persistent selection, set these keys in the existing `[behavior]` section
+of the X11 or native Wayland config.
+
+```toml
+wallpaper = "~/.config/jwm/wallpapers/gemini_alpine_lake_24h.heic"
+wallpaper_effect = "off"
+wallpaper_rotation = "off"
+```
+
 ## Controls in the picker
 
 Image controls stay open after applying and show
@@ -85,7 +123,7 @@ An explicit `wallpaper_dir` remains the primary directory, but the installed
 JWM collection is also included in the picker, so choosing a custom folder does
 not make the bundled wallpapers disappear.
 
-`png`, `jpg`, `jpeg`, `webp`, `bmp`, and `gif` are listed, sorted
+`png`, `jpg`, `jpeg`, `webp`, `bmp`, `gif`, `heic`, and `heif` are listed, sorted
 case-insensitively by name (names that differ only in case keep a fixed
 order), and capped at 200 entries. Selection keeps at most 400 candidates
 in memory while reading the directory, retaining the first 200 names in
