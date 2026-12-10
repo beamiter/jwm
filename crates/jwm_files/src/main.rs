@@ -77,6 +77,8 @@ mod popup_list;
 mod preview_race;
 mod preview_ui;
 mod primary_list;
+mod profile_route;
+mod profile_sftp;
 mod properties_ui;
 mod recent_content_ui;
 #[cfg(all(test, target_os = "linux"))]
@@ -4740,6 +4742,13 @@ fn export_notebook(mut arguments: impl Iterator<Item = OsString>) -> glib::ExitC
 }
 
 fn main() -> glib::ExitCode {
+    if let Some(result) = profile_sftp::run_askpass_if_requested() {
+        return if result == std::process::ExitCode::SUCCESS {
+            glib::ExitCode::SUCCESS
+        } else {
+            glib::ExitCode::FAILURE
+        };
+    }
     let mut worker_args = std::env::args_os().skip(1);
     let first = worker_args.next();
     if first.as_deref()

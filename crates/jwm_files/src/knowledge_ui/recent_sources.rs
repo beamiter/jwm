@@ -77,21 +77,8 @@ impl View {
             };
             let verified = glib::future_with_timeout(std::time::Duration::from_secs(30), async {
                 super::remote_sources::verify_route(&parent, &cancel).await?;
-                let file = gio::File::for_uri(&uri);
-                let verification_cancel = cancel.clone();
-                let ordinary = gio::spawn_blocking(move || {
-                    file.query_info(
-                        "standard::type,standard::is-symlink",
-                        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-                        Some(&verification_cancel),
-                    )
-                    .is_ok_and(|info| {
-                        info.file_type() == gio::FileType::Regular && !info.is_symlink()
-                    })
-                })
-                .await
-                .map_err(|_| "无法核对远程资料。".to_owned())?;
-                if !ordinary {
+                let kind = crate::remote_ssh::nofollow_kind(&uri, &cancel).await?;
+                if kind != Some(crate::remote_location::RemoteEntryKind::File) {
                     return Err("远程资料不是普通文件。".to_owned());
                 }
                 super::remote_sources::verify_route(&parent, &cancel).await

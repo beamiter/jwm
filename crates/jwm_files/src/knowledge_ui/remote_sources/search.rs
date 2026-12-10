@@ -20,6 +20,8 @@ const PAGE_SIZE: usize = 80;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_DIRECTORIES: usize = 4_096;
 const MAX_DEPTH: usize = 24;
+// Unified discovery matches the reference index horizon; standalone stays unchanged.
+const INVENTORY_MAX_DEPTH: usize = 8;
 const MAX_HITS: usize = 2_000;
 const MAX_CONTENT_FILES: usize = 1_500;
 const MAX_CONTENT_BYTES: usize = 2 * 1024 * 1024;
@@ -773,7 +775,13 @@ async fn scan_with_limit(
                     {
                         continue;
                     }
-                    if depth < MAX_DEPTH {
+                    if depth
+                        < if all_git {
+                            INVENTORY_MAX_DEPTH
+                        } else {
+                            MAX_DEPTH
+                        }
+                    {
                         pending.push_back((target, depth + 1));
                     } else {
                         outcome.truncated = true;

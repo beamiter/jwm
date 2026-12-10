@@ -32,6 +32,7 @@ mod image;
 mod incoming_anchor;
 mod layout;
 mod media;
+mod media_review;
 mod media_stream;
 #[cfg(test)]
 mod media_tests;
@@ -2047,6 +2048,9 @@ fn read_catalog(
     catalog.smart_collections = store.smart_collections(space).map_err(error_text)?;
     catalog.roots = store.roots(space).map_err(error_text)?;
     catalog.remote_roots = store.remote_sources(space).map_err(error_text)?;
+    for (_, profile) in store.ssh_profiles(space).map_err(error_text)? {
+        crate::profile_route::remember_label(&profile);
+    }
     if !catalog.roots.is_empty() {
         match jwm_knowledge::text_index::TextIndex::from_environment() {
             Ok(index) => {

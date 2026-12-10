@@ -177,7 +177,8 @@ impl RemoteLocation {
 
     pub(super) fn label(&self) -> String {
         let endpoint = match self {
-            Self::Sftp { server, .. } => Cow::Borrowed(server.as_str()),
+            Self::Sftp { server, .. } => crate::profile_route::label(self)
+                .map_or_else(|| Cow::Borrowed(server.as_str()), Cow::Owned),
             Self::Docker(location) => location.authority(),
         };
         match self.path().file_name() {

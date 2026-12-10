@@ -1,6 +1,7 @@
 //! SFTP access through the desktop's GIO backend.
 
 use crate::{
+    profile_route,
     remote_copy::{Input, RelayWriter},
     remote_download::{self, Target},
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
@@ -244,6 +245,10 @@ pub(super) async fn list(
     parent: &gtk::ApplicationWindow,
     cancel: &gio::Cancellable,
 ) -> Result<Vec<RemoteEntry>, String> {
+    if profile_route::is_profile_uri(uri) {
+        let uri = uri.to_owned();
+        return worker(cancel, move |cancel| profile_route::list(&uri, cancel)).await;
+    }
     let file = gio::File::for_uri(uri);
     // GVfs can keep a disconnected backend registered while it unmounts.
     // Retry the read-only listing on NotMounted. Partial rows are discarded;
@@ -253,6 +258,38 @@ pub(super) async fn list(
     })
     .await
     .map_err(error_message)
+}
+
+pub(super) async fn nofollow_kind(
+    uri: &str,
+    cancel: &gio::Cancellable,
+) -> Result<Option<RemoteEntryKind>, String> {
+    let uri = uri.to_owned();
+    worker(cancel, move |cancel| {
+        if profile_route::is_profile_uri(&uri) {
+            return profile_route::lstat(&uri, cancel);
+        }
+        let file = gio::File::for_uri(&uri);
+        match file.query_info(
+            "standard::type,standard::is-symlink",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            Some(cancel),
+        ) {
+            Ok(info) => Ok(Some(if info.is_symlink() {
+                RemoteEntryKind::Symlink
+            } else {
+                match info.file_type() {
+                    gio::FileType::Directory => RemoteEntryKind::Directory,
+                    gio::FileType::Regular => RemoteEntryKind::File,
+                    gio::FileType::SymbolicLink => RemoteEntryKind::Symlink,
+                    _ => RemoteEntryKind::Other,
+                }
+            })),
+            Err(error) if error.matches(gio::IOErrorEnum::NotFound) => Ok(None),
+            Err(error) => Err(error_message(error)),
+        }
+    })
+    .await
 }
 
 fn read_preview_on_worker(
@@ -427,14 +464,80 @@ impl ReadWitness {
 }
 
 struct RegularReader<'a> {
-    stream: &'a gio::FileInputStream,
+    stream: ReadInput<'a>,
     cancel: &'a gio::Cancellable,
     size: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+enum ReadInput<'a> {
+    Desktop(&'a gio::FileInputStream),
+    Profile(&'a profile_route::Reader),
+}
+
+impl ReadInput<'_> {
+    fn read(
+        self,
+        offset: u64,
+        buffer: &mut [u8],
+        cancel: &gio::Cancellable,
+    ) -> Result<usize, String> {
+        match self {
+            Self::Desktop(stream) => stream.read(buffer, Some(cancel)).map_err(error_message),
+            Self::Profile(stream) => stream.read_at(offset, buffer),
+        }
+    }
+}
+
 /// A pinned SFTP input used by a single media relay worker. Its path and open
 /// handle retain the same witnesses for the lifetime of the relay.
-pub(crate) struct MediaReader {
+pub(crate) struct MediaReader(MediaInput);
+
+enum MediaInput {
+    Desktop(DesktopMediaReader),
+    Profile(profile_route::Reader),
+}
+
+impl MediaReader {
+    pub(crate) fn open(uri: &str, cancel: &gio::Cancellable) -> Result<Self, String> {
+        if profile_route::is_profile_uri(uri) {
+            // A media relay can be stopped independently while another preview
+            // is still reading the same SSH profile.
+            let input = profile_route::Reader::open(uri, cancel, false)?;
+            if input.len()? == 0 {
+                return Err("远程媒体文件为空。".into());
+            }
+            Ok(Self(MediaInput::Profile(input)))
+        } else {
+            Ok(Self(MediaInput::Desktop(DesktopMediaReader::open(
+                uri, cancel,
+            )?)))
+        }
+    }
+
+    pub(crate) fn len(&self) -> Result<u64, String> {
+        match &self.0 {
+            MediaInput::Desktop(input) => input.len(),
+            MediaInput::Profile(input) => input.len(),
+        }
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        match &self.0 {
+            MediaInput::Desktop(input) => input.verify(),
+            MediaInput::Profile(input) => input.verify(),
+        }
+    }
+
+    pub(crate) fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, String> {
+        match &self.0 {
+            MediaInput::Desktop(input) => input.read_at(offset, buffer),
+            MediaInput::Profile(input) => input.read_at(offset, buffer),
+        }
+    }
+}
+
+struct DesktopMediaReader {
     source: gio::File,
     stream: gio::FileInputStream,
     before: ReadWitness,
@@ -443,7 +546,7 @@ pub(crate) struct MediaReader {
     attributes: String,
 }
 
-impl MediaReader {
+impl DesktopMediaReader {
     pub(crate) fn open(uri: &str, cancel: &gio::Cancellable) -> Result<Self, String> {
         check_cancel(cancel)?;
         let source = gio::File::for_uri(uri);
@@ -552,7 +655,7 @@ fn verify_media_route(source: &gio::File, cancel: &gio::Cancellable) -> Result<(
     Ok(())
 }
 
-impl Drop for MediaReader {
+impl Drop for DesktopMediaReader {
     fn drop(&mut self) {
         let _ = self.stream.close(gio::Cancellable::NONE);
     }
@@ -586,8 +689,7 @@ impl RegularReader<'_> {
             });
             let read = self
                 .stream
-                .read(&mut buffer[..chunk], Some(self.cancel))
-                .map_err(error_message)?;
+                .read(transferred, &mut buffer[..chunk], self.cancel)?;
             if read == 0 {
                 return if self.size.is_some() {
                     Err(READ_FILE_CHANGED.into())
@@ -602,8 +704,7 @@ impl RegularReader<'_> {
         if prefix.is_none()
             && self
                 .stream
-                .read(&mut buffer[..1], Some(self.cancel))
-                .map_err(error_message)?
+                .read(transferred, &mut buffer[..1], self.cancel)?
                 != 0
         {
             return Err(READ_FILE_CHANGED.into());
@@ -618,6 +719,18 @@ fn with_regular_reader<T>(
     consume: impl FnOnce(&RegularReader<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     check_cancel(cancel)?;
+    if profile_route::is_profile_uri(uri) {
+        let stream = profile_route::Reader::open(uri, cancel, true)?;
+        let result = consume(&RegularReader {
+            stream: ReadInput::Profile(&stream),
+            cancel,
+            size: Some(stream.len()?),
+        })?;
+        stream.verify()?;
+        stream.close()?;
+        check_cancel(cancel)?;
+        return Ok(result);
+    }
     let source = gio::File::for_uri(uri);
     let attributes = format!(
         "{WITNESS_ATTRIBUTES},standard::is-symlink,{}",
@@ -651,7 +764,7 @@ fn with_regular_reader<T>(
             return Err(READ_FILE_CHANGED.into());
         }
         let result = consume(&RegularReader {
-            stream: &stream,
+            stream: ReadInput::Desktop(&stream),
             cancel,
             size: opened.size.or(before.size),
         })?;
@@ -799,6 +912,9 @@ fn upload_input_on_worker(
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
+    if profile_route::is_profile_uri(destination_uri) {
+        return Err("SSH 命令来源以只读方式打开。".into());
+    }
     check_cancel(cancel)?;
     let length = input.length();
     progress.set_total(length);
@@ -888,6 +1004,9 @@ pub(super) async fn upload_stream(
 }
 
 pub(super) async fn make_directory(uri: &str, cancel: &gio::Cancellable) -> Result<(), String> {
+    if profile_route::is_profile_uri(uri) {
+        return Err("SSH 命令来源以只读方式打开。".into());
+    }
     let uri = uri.to_owned();
     worker(cancel, move |cancel| {
         check_cancel(cancel)?;
@@ -1303,6 +1422,9 @@ pub(super) async fn rename(
     expected: &RemoteEntry,
     cancel: &gio::Cancellable,
 ) -> Outcome {
+    if profile_route::is_profile_uri(source) || profile_route::is_profile_uri(target) {
+        return Outcome::Rejected("SSH 命令来源以只读方式打开。".into());
+    }
     let (source, target, expected) = (source.to_owned(), target.to_owned(), expected.clone());
     worker(cancel, move |cancel| {
         Ok(rename_on_worker(&source, &target, &expected, cancel).unwrap_or_else(Outcome::Rejected))
@@ -1743,7 +1865,7 @@ mod tests {
             ] {
                 let stream = file.read(Some(&cancel)).unwrap();
                 let reader = RegularReader {
-                    stream: &stream,
+                    stream: ReadInput::Desktop(&stream),
                     cancel: &cancel,
                     size,
                 };
@@ -1763,7 +1885,7 @@ mod tests {
 
         let stream = file.read(Some(&cancel)).unwrap();
         let reader = RegularReader {
-            stream: &stream,
+            stream: ReadInput::Desktop(&stream),
             cancel: &cancel,
             size: Some(0),
         };

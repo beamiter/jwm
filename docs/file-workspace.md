@@ -1258,7 +1258,10 @@ filenames and paths or select **支持的正文** to match supported text. Filte
 by file type, location, project, folder, modification time, review mark, or Git
 tracking. **仅当前目录** limits results to direct files. Choose **画廊** to see
 thumbnails for visible local and SSH images, or **紧凑** to show more filenames
-at once. **来源覆盖与状态**
+at once. Hover over a video card to start its muted preview.
+Each space supports up to 20 saved locations. Combined discovery covers eight
+levels of subdirectories and shares up to 20,000 results across locations.
+**来源覆盖与状态**
 shows which locations were scanned, along with any scan limits or connection
 errors. If an SSH location disconnects, filename queries can use the last
 successful inventory from this Files window, marked **离线索引**. Selecting a
@@ -1267,14 +1270,19 @@ result opens its preview beside the list.
 folder of a selected SSH location. Applying a saved view checks that its source
 is still attached.
 The preview toolbar moves through the filtered results, copies a Markdown
-reference, or enters full-screen reading. Escape exits full-screen reading or
-closes the active preview.
+reference, locates a file in its source, opens a separate preview, or enters
+full-screen reading. Escape exits full-screen reading or closes the active
+preview. Use **导出列表摘要…** to save a Markdown review summary of the
+filtered results, including review status and notes.
 
 In **全部位置**, **批量管理** lets you keep explicit local and SSH selections
 across pages. Apply stars or follow-up status to the selected records together,
 or copy their locations. Select two files and choose **对比所选** to read them
-side by side. Each update checks that the selected entries still belong to
-their authorized sources.
+side by side. Mixed local and SSH comparisons can link document scrolling,
+show changed lines, compare raster images, and play or seek both media streams
+together. **导出所选摘要…** limits the Markdown report to the selection. Each
+update checks that the selected entries still belong to their authorized
+sources.
 
 Markdown and HTML reports open in a native reading view with in-preview find
 and source copy. TSX and Canvas files initially open as source. **交互预览**
@@ -1291,6 +1299,8 @@ control. A new Canvas opens directly in its split editor and interactive
 preview.
 
 In **交互预览**, use **分屏编辑** to change the source alongside a live preview.
+HTML reports offer full width, 1440, 1024 and 768 pixel viewports and a reload
+action.
 Switching sources retains drafts in the open window. **保存** and `Ctrl+S`
 write a local draft after checking the source revision. If the source changed
 elsewhere, review the conflict before using **重新读取文件**. Remote drafts can
@@ -1317,6 +1327,10 @@ the preview.
 
 For audio and video, select a file and use **播放** in the preview pane. The
 player provides pause, seeking, volume, and 0.5×, 1×, 1.5× and 2× playback.
+Loop the entire file or set A and B on the timeline to review a section.
+Use **复制当前帧 PNG** to copy the decoded video frame. When the decoder
+reports a frame rate, the frame-interval controls pause playback and jump by
+one or five nominal frame intervals.
 The comparison window can set the same speed on both streams. Selecting a
 different file or leaving Knowledge stops the preview. Inline playback uses
 the installed GStreamer codecs.
@@ -1329,6 +1343,14 @@ The search window shows scan limits and partial results. Activate a result to
 reopen its directory and select the exact file. Connect a source successfully
 to keep it in the current space's remote locations. The connection backend
 handles credentials.
+
+Choose **SSH 命令…** to add a remote directory using an OpenSSH command.
+Enter a command such as `ssh -p 2222 -i ~/.ssh/research -J gateway user@host`
+and the remote directory, then choose **保存并扫描**. Existing OpenSSH host
+aliases are supported. On a first connection, compare the displayed host key
+fingerprint with the server's fingerprint before choosing **确认信任**.
+Enter a password or key passphrase for the current Files session when needed.
+Reopen **SSH 命令…** for a saved location to enter its password again.
 
 Saved SSH directories also appear under **资料位置**. The remote browser
 supports stars, follow-up status, and notes on both files and folders. The

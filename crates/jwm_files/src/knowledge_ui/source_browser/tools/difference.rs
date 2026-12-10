@@ -14,7 +14,7 @@ use std::{
 const MAX_LINES: usize = 400;
 const MAX_COMPARE_PIXELS: u64 = 8 * 1024 * 1024;
 
-pub(super) struct Pane {
+pub(in crate::knowledge_ui) struct Pane {
     stack: gtk::Stack,
     text_tools: gtk::Box,
     text: gtk::TextView,
@@ -75,7 +75,7 @@ impl ImageMode {
 }
 
 impl Pane {
-    pub(super) fn new() -> Rc<Self> {
+    pub(in crate::knowledge_ui) fn new() -> Rc<Self> {
         let stack = gtk::Stack::builder()
             .vexpand(true)
             .vhomogeneous(false)
@@ -237,11 +237,11 @@ impl Pane {
         });
     }
 
-    pub(super) fn widget(&self) -> &gtk::Stack {
+    pub(in crate::knowledge_ui) fn widget(&self) -> &gtk::Stack {
         &self.stack
     }
 
-    pub(super) fn cancel(&self) {
+    pub(in crate::knowledge_ui) fn cancel(&self) {
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
@@ -635,5 +635,87 @@ mod tests {
             images.compose(ImageMode::Difference, 2.0).rgba,
             [80, 80, 0, 255, 255, 255, 255, 255]
         );
+    }
+}
+
+impl Pane {
+    pub(in crate::knowledge_ui) fn show_texts(&self, left: &str, right: &str) {
+        self.cancel();
+        self.lines.replace(Some(LineChanges::new(left, right)));
+        self.render_lines();
+    }
+}
+
+impl Pane {
+    /// Compare the already-decoded original preview textures, without reopening
+    /// either backend. Download format is GDK's native premultiplied ARGB32.
+    pub(in crate::knowledge_ui) fn show_textures(
+        self: &Rc<Self>,
+        left: &gdk::Texture,
+        right: &gdk::Texture,
+    ) {
+        self.cancel();
+        let snapshots = [left, right].map(texture_snapshot);
+        let [Ok(left), Ok(right)] = snapshots else {
+            self.render_text("图片预览超过差异比较的安全大小上限。");
+            return;
+        };
+        self.render_text("正在计算已验证图片的差异…");
+        let epoch = self.epoch.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let images = gio::spawn_blocking(move || {
+                ImagePair::new(&snapshot_image(left), &snapshot_image(right))
+            })
+            .await;
+            let Some(pane) = weak.upgrade().filter(|pane| pane.epoch.get() == epoch) else {
+                return;
+            };
+            match images {
+                Ok(images) => {
+                    pane.scale_info.set_visible(images.scaled);
+                    pane.images.replace(Some(Arc::new(images)));
+                    pane.stack.set_visible_child_name("image");
+                    pane.request_image();
+                }
+                Err(_) => pane.render_text("无法计算图片差异。"),
+            }
+        });
+    }
+}
+fn texture_snapshot(texture: &gdk::Texture) -> Result<(u32, u32, Vec<u8>), ()> {
+    let width = u32::try_from(texture.width()).map_err(|_| ())?;
+    let height = u32::try_from(texture.height()).map_err(|_| ())?;
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || u64::from(width) * u64::from(height) > MAX_COMPARE_PIXELS
+    {
+        return Err(());
+    }
+    let mut bytes = vec![0; width as usize * height as usize * 4];
+    texture.download(&mut bytes, width as usize * 4);
+    Ok((width, height, bytes))
+}
+fn snapshot_image((width, height, mut pixels): (u32, u32, Vec<u8>)) -> ImagePreview {
+    for pixel in pixels.chunks_exact_mut(4) {
+        #[cfg(target_endian = "little")]
+        let (r, g, b, a) = (pixel[2], pixel[1], pixel[0], pixel[3]);
+        #[cfg(target_endian = "big")]
+        let (r, g, b, a) = (pixel[1], pixel[2], pixel[3], pixel[0]);
+        // Existing image comparison uses a white matte. Composite directly from
+        // premultiplied channels, retaining exactly the displayed alpha result.
+        pixel.copy_from_slice(&[
+            r.saturating_add(255 - a),
+            g.saturating_add(255 - a),
+            b.saturating_add(255 - a),
+            255,
+        ]);
+    }
+    ImagePreview {
+        width,
+        height,
+        rgba: pixels,
     }
 }

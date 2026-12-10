@@ -1,8 +1,9 @@
 //! Explicit SFTP source browsing through Files' existing desktop connection.
 
 mod browser_controls;
+mod command_profile;
 pub(in crate::knowledge_ui) mod marks;
-mod media;
+pub(in crate::knowledge_ui) mod media;
 mod pdf;
 pub(in crate::knowledge_ui) mod search;
 mod tracked;
@@ -12,12 +13,16 @@ use super::{
     source_browser::preview::{reports, web},
 };
 use crate::{
+    profile_route,
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
     remote_ssh,
 };
-use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{Cancellation, ImagePreview, PreviewFormat, PreviewSize};
-use jwm_knowledge::store::{SpaceId, Store};
+use jwm_knowledge::{
+    ssh_profile::Profile,
+    store::{SpaceId, Store},
+};
 use std::{
     cell::{Cell, RefCell},
     path::{Component, Path, PathBuf},
@@ -195,6 +200,9 @@ struct Session {
     navigation_bar: gtk::Box,
     file_column: gtk::Box,
     address: gtk::Entry,
+    ssh_command: gtk::Button,
+    ssh_profiles: RefCell<std::collections::HashMap<String, Profile>>,
+    saved_epoch: Cell<u64>,
     saved: gtk::ComboBoxText,
     remove: gtk::Button,
     location: gtk::Label,
@@ -214,7 +222,7 @@ struct Session {
     title: gtk::Label,
     preview: gtk::Stack,
     document: reports::Pane,
-    picture: gtk::Picture,
+    image: Rc<super::source_browser::preview::image_tools::Pane>,
     media: Rc<media::Pane>,
     pdf: Rc<pdf::Pane>,
     web: Rc<web::Pane>,
@@ -294,6 +302,8 @@ fn create_session(
     let connection = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     connection.append(&address);
     connection.append(&connect);
+    let ssh_command = command_profile::button();
+    connection.append(&ssh_command);
     page.append(&connection);
     let saved = gtk::ComboBoxText::new();
     saved.set_widget_name("jwm-knowledge-remote-saved");
@@ -375,18 +385,14 @@ fn create_session(
         .build();
     text.set_widget_name("jwm-knowledge-remote-preview-text");
     let document = reports::Pane::new(&text);
-    let picture = gtk::Picture::builder()
-        .can_shrink(true)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
+    let image = super::source_browser::preview::image_tools::Pane::new();
     let preview = gtk::Stack::builder()
         .vexpand(true)
         .hhomogeneous(false)
         .vhomogeneous(false)
         .build();
     preview.add_named(document.widget(), Some("text"));
-    preview.add_named(&super::scroll(&picture), Some("image"));
+    preview.add_named(image.widget(), Some("image"));
     let media = media::Pane::new();
     preview.add_named(media.widget(), Some("media"));
     let pdf = pdf::Pane::new();
@@ -438,6 +444,9 @@ fn create_session(
         navigation_bar: navigation,
         file_column: left,
         address,
+        ssh_command,
+        ssh_profiles: RefCell::default(),
+        saved_epoch: Cell::default(),
         saved,
         remove,
         location,
@@ -457,7 +466,7 @@ fn create_session(
         title,
         preview,
         document,
-        picture,
+        image,
         media,
         pdf,
         web,
@@ -508,7 +517,6 @@ impl Session {
         self.open_directory.set_visible(visible);
     }
 
-    #[cfg(test)]
     fn open_saved_root(self: &Rc<Self>, root: RemoteLocation) {
         self.open_saved_directory(root.clone(), root);
     }
@@ -662,9 +670,8 @@ impl Session {
             if let Some(session) = weak.upgrade().filter(|session| !session.rendering.get()) {
                 let uri = saved.active_id();
                 session.remove.set_sensitive(uri.is_some());
-                if let Some(uri) = uri {
-                    session.address.set_text(&uri);
-                    session.submit();
+                if let Some(Ok(root)) = uri.as_deref().map(parse_root) {
+                    session.open_saved_root(root);
                 }
             }
         });
@@ -678,7 +685,9 @@ impl Session {
                 glib::spawn_future_local(async move {
                     let removed = uri.clone();
                     let result = gio::spawn_blocking(move || {
-                        Store::from_environment()?.remove_remote_source(space, &uri)
+                        Store::from_environment()?.remove_remote_source(space, &uri)?;
+                        let _ = profile_route::forget_if_removed(&uri);
+                        Ok::<_, jwm_knowledge::store::StoreError>(())
                     })
                     .await;
                     if let Some(session) = weak.upgrade() {
@@ -714,6 +723,12 @@ impl Session {
         self.connect.connect_clicked(move |_| {
             if let Some(session) = weak.upgrade() {
                 session.submit();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.ssh_command.connect_clicked(move |_| {
+            if let Some(session) = weak.upgrade() {
+                command_profile::present(&session);
             }
         });
         let weak = Rc::downgrade(self);
@@ -824,15 +839,30 @@ impl Session {
 
     fn load_saved(self: &Rc<Self>, selected: Option<String>) {
         let space = self.space;
+        let epoch = self.saved_epoch.get().wrapping_add(1);
+        self.saved_epoch.set(epoch);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result =
-                gio::spawn_blocking(move || Store::from_environment()?.remote_sources(space)).await;
-            let Some(session) = weak.upgrade() else {
+            let result = gio::spawn_blocking(move || {
+                let store = Store::from_environment()?;
+                Ok::<_, jwm_knowledge::store::StoreError>((
+                    store.remote_sources(space)?,
+                    store.ssh_profiles(space)?,
+                ))
+            })
+            .await;
+            let Some(session) = weak
+                .upgrade()
+                .filter(|session| session.saved_epoch.get() == epoch)
+            else {
                 return;
             };
             match result {
-                Ok(Ok(roots)) => {
+                Ok(Ok((roots, profiles))) => {
+                    for (_, profile) in &profiles {
+                        profile_route::remember_label(profile);
+                    }
+                    session.ssh_profiles.replace(profiles.into_iter().collect());
                     session.directory_cache.borrow_mut().retain_roots(&roots);
                     let attached = session
                         .root
@@ -858,7 +888,11 @@ impl Session {
                     session.rendering.set(true);
                     session.saved.remove_all();
                     for root in &roots {
-                        session.saved.append(Some(root), root);
+                        let profiles = session.ssh_profiles.borrow();
+                        let label = profiles
+                            .get(root)
+                            .map_or_else(|| root.clone(), Profile::display);
+                        session.saved.append(Some(root), &label);
                     }
                     session.saved.set_active_id(
                         selected
@@ -905,6 +939,7 @@ impl Session {
     }
 
     fn stop(&self) {
+        self.image.clear();
         self.marks.clear();
         self.media.clear();
         self.pdf.clear();
@@ -918,6 +953,7 @@ impl Session {
 
     fn submit(self: &Rc<Self>) {
         match parse_root(self.address.text().trim()) {
+            Ok(root) if profile_route::alias(&root).is_some() => self.open_saved_root(root),
             Ok(root) => {
                 self.saved_scope.set(false);
                 self.load(root, true);
@@ -993,7 +1029,7 @@ impl Session {
             self.stale_tracked.replace(tracked);
             self.stale_git_partial.set(self.git.borrow().partial);
         }
-        self.picture.set_paintable(None::<&gdk::Paintable>);
+        self.image.clear();
         self.preview.set_visible_child_name("text");
         self.document.show(
             "正在读取远程目录…",
@@ -1201,7 +1237,7 @@ impl Session {
                 .set_text(&format!("{} · 缓存目录", cached.directory.uri()));
             session.browser_controls.location(&cached.directory);
             session.preview.set_visible_child_name("text");
-            session.picture.set_paintable(None::<&gdk::Paintable>);
+            session.image.clear();
             session.title.set_text("");
             session.document.show(
                 "目录来自上次成功读取。恢复连接并刷新后可预览文件。",
@@ -1383,7 +1419,7 @@ impl Session {
             self.stop();
             self.title.set_text("");
             self.preview.set_visible_child_name("text");
-            self.picture.set_paintable(None::<&gdk::Paintable>);
+            self.image.clear();
             self.document.show(
                 "当前目录没有匹配的文件。",
                 "当前目录没有匹配的文件。",
@@ -1443,7 +1479,7 @@ impl Session {
         }
         self.title
             .set_text(&jwm_file_core::display_native_name(&entry.name));
-        self.picture.set_paintable(None::<&gdk::Paintable>);
+        self.image.clear();
         self.preview.set_visible_child_name("text");
         if entry.kind == RemoteEntryKind::Directory {
             self.document.show(
@@ -1526,14 +1562,7 @@ impl Session {
             session.cancel.set_sensitive(false);
             match result {
                 Ok(Content::Image(image)) => {
-                    let texture = gdk::MemoryTexture::new(
-                        image.width as i32,
-                        image.height as i32,
-                        gdk::MemoryFormat::R8g8b8a8,
-                        &glib::Bytes::from_owned(image.rgba),
-                        image.width as usize * 4,
-                    );
-                    session.picture.set_paintable(Some(&texture));
+                    session.image.show(image);
                     session.preview.set_visible_child_name("image");
                     session.status.set_text("远程图片预览已就绪。");
                 }
@@ -1694,6 +1723,10 @@ pub(in crate::knowledge_ui) async fn verify_route(
     let location = location.clone();
     let cancel = cancel.clone();
     gio::spawn_blocking(move || {
+        let uri = location.uri();
+        if profile_route::is_profile_uri(&uri) {
+            return profile_route::verify_directory(&uri, &cancel);
+        }
         let RemoteLocation::Sftp { server, path } = location else {
             return Err("远程来源类型无效。".into());
         };
@@ -1920,6 +1953,115 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "{message}");
             std::thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    #[test]
+    #[ignore = "requires private loopback PNG and isolated GTK display"]
+    fn native_remote_png_inspector_controls_preserve_original() {
+        let root = parse_root(&std::env::var("JWM_KNOWLEDGE_SFTP_FIXTURE").unwrap()).unwrap();
+        assert!(
+            matches!(&root, RemoteLocation::Sftp { server, path } if server.contains("@127.0.0.1:") && path.starts_with("/tmp"))
+        );
+        gtk::init().unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Embedded SFTP").unwrap();
+        store.add_remote_source(space, &root.uri()).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.EmbeddedSftpAcceptance")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .default_width(1080)
+            .default_height(720)
+            .build();
+        let session = create_session(Weak::new(), &window, space, window.upcast_ref());
+        let query = gtk::Entry::builder()
+            .text("host unified search stays here")
+            .build();
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        body.append(&query);
+        body.append(&session.page_widget);
+        window.set_child(Some(&body));
+        window.present();
+        session.set_browser_visible(false);
+        session.preview_result(
+            root.clone(),
+            root.child(std::ffi::OsStr::new("image.png")).unwrap(),
+            false,
+        );
+        wait_embedded(
+            || {
+                session.image.comparison_texture().is_some()
+                    && session.preview.visible_child_name().as_deref() == Some("image")
+            },
+            "verified PNG inspector loads inline",
+        );
+        let original = session.image.comparison_texture().unwrap();
+        assert_eq!((original.width(), original.height()), (640, 360));
+        let widget = session.image.widget().upcast_ref::<gtk::Widget>();
+        let canvas =
+            find_named::<gtk::DrawingArea>(widget, "jwm-knowledge-source-preview-image").unwrap();
+        let zoom = find_named::<gtk::ComboBoxText>(widget, "jwm-knowledge-image-zoom").unwrap();
+        let rotate = find_named::<gtk::Button>(widget, "jwm-knowledge-image-rotate").unwrap();
+        let grid = find_named::<gtk::CheckButton>(widget, "jwm-knowledge-image-grid").unwrap();
+        let background =
+            find_named::<gtk::ComboBoxText>(widget, "jwm-knowledge-image-background").unwrap();
+        zoom.set_active_id(Some("200"));
+        wait_embedded(
+            || {
+                canvas.content_width() == 1280
+                    && canvas.content_height() == 720
+                    && canvas.is_mapped()
+            },
+            "remote PNG zooms to200percent",
+        );
+        let scroll = canvas
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .unwrap()
+            .downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        wait_embedded(
+            || scroll.hadjustment().upper() > scroll.hadjustment().page_size(),
+            "zoomed remote image scrolls",
+        );
+        let controllers = canvas.observe_controllers();
+        let drag = (0..controllers.n_items())
+            .find_map(|i| controllers.item(i)?.downcast::<gtk::GestureDrag>().ok())
+            .unwrap();
+        drag.emit_by_name::<()>("drag-begin", &[&0.0f64, &0.0f64]);
+        drag.emit_by_name::<()>("drag-update", &[&-100.0f64, &-40.0f64]);
+        assert!(scroll.hadjustment().value() > 0.0);
+        drag.emit_by_name::<()>("drag-end", &[&-100.0f64, &-40.0f64]);
+        rotate.emit_clicked();
+        wait_embedded(
+            || canvas.content_width() == 720 && canvas.content_height() == 1280,
+            "remote PNG rotates without modifying source",
+        );
+        grid.set_active(true);
+        background.set_active_id(Some("dark"));
+        assert!(grid.is_active());
+        assert_eq!(background.active_id().as_deref(), Some("dark"));
+        let original = session.image.comparison_texture().unwrap();
+        assert_eq!((original.width(), original.height()), (640, 360));
+        zoom.set_active_id(Some("fit"));
+        wait_embedded(
+            || canvas.content_width() == 1 && canvas.content_height() == 1,
+            "remote PNG fits window",
+        );
+        assert_eq!(query.text(), "host unified search stays here");
+        session.preview_result(
+            root.clone(),
+            root.child(std::ffi::OsStr::new("report.md")).unwrap(),
+            false,
+        );
+        wait_embedded(
+            || find_text(&session.page_widget, "Loopback knowledge report"),
+            "changing files replaces image preview",
+        );
+        assert!(session.image.comparison_texture().is_none());
+        window.close();
     }
 
     #[test]

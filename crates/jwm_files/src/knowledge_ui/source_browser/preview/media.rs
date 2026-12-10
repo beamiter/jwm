@@ -19,6 +19,7 @@ pub(super) struct Pane {
     status: gtk::Label,
     rate: gtk::ComboBoxText,
     active: Rc<RefCell<Option<Active>>>,
+    review: Rc<crate::knowledge_ui::media_review::Pane>,
 }
 
 impl Pane {
@@ -65,6 +66,8 @@ impl Pane {
         page.append(&video);
         page.append(&audio);
         page.append(&controls);
+        let review = crate::knowledge_ui::media_review::Pane::new();
+        page.append(review.widget());
         let active: Rc<RefCell<Option<Active>>> = Rc::new(RefCell::new(None));
         let weak = Rc::downgrade(&active);
         play.connect_clicked(move |_| {
@@ -108,6 +111,7 @@ impl Pane {
             status,
             rate,
             active,
+            review,
         }
     }
 
@@ -172,6 +176,7 @@ impl Pane {
             stream: stream.clone(),
             _input: input,
         }));
+        self.review.set_stream(Some(&stream));
         self.video.set_media_stream(Some(&stream));
         self.controls.set_media_stream(Some(&stream));
         update_status(
@@ -195,6 +200,7 @@ impl Pane {
     }
 
     pub(super) fn clear(&self) {
+        self.review.clear();
         self.pause();
         self.controls.set_media_stream(None::<&gtk::MediaStream>);
         self.video.set_media_stream(None::<&gtk::MediaStream>);

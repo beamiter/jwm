@@ -1,7 +1,7 @@
 //! Read-only previews of authorized source files before collection.
 
 mod canvas;
-mod image_tools;
+pub(in crate::knowledge_ui) mod image_tools;
 mod media;
 pub(in crate::knowledge_ui) mod reports;
 pub(in crate::knowledge_ui) mod web;
@@ -215,7 +215,7 @@ impl Pane {
         self.media_path.borrow().clone()
     }
 
-    pub(super) fn media_stream(&self) -> Option<gtk::MediaStream> {
+    pub(in crate::knowledge_ui) fn media_stream(&self) -> Option<gtk::MediaStream> {
         self.media.stream()
     }
 
@@ -223,7 +223,7 @@ impl Pane {
         self.media.pause();
     }
 
-    pub(super) fn text_scroll(&self) -> Option<gtk::Adjustment> {
+    pub(in crate::knowledge_ui) fn text_scroll(&self) -> Option<gtk::Adjustment> {
         Some(
             self.text
                 .ancestor(gtk::ScrolledWindow::static_type())?
@@ -498,4 +498,33 @@ fn byte_label(bytes: u64) -> String {
 
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+impl Pane {
+    pub(in crate::knowledge_ui) fn comparison_web(&self) -> std::rc::Rc<web::Pane> {
+        self.web.clone()
+    }
+}
+
+impl Pane {
+    pub(in crate::knowledge_ui) fn comparison_text(&self) -> Option<String> {
+        if self
+            .stack
+            .visible_child_name()
+            .as_deref()
+            .is_some_and(|name| name == "text" || name == "interactive")
+        {
+            self.document.comparison_text()
+        } else {
+            None
+        }
+    }
+}
+
+impl Pane {
+    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gtk::gdk::Texture> {
+        (self.stack.visible_child_name().as_deref() == Some("image"))
+            .then(|| self.image.comparison_texture())
+            .flatten()
+    }
 }

@@ -462,3 +462,21 @@ mod tests {
         );
     }
 }
+
+impl Pane {
+    pub(in crate::knowledge_ui) fn comparison_text(&self) -> Option<String> {
+        self.document
+            .borrow()
+            .as_ref()
+            .map(|doc| doc.source.clone())
+    }
+    pub(in crate::knowledge_ui) fn comparison_scroll(&self) -> Option<gtk::Adjustment> {
+        Some(
+            self.text
+                .ancestor(gtk::ScrolledWindow::static_type())?
+                .downcast::<gtk::ScrolledWindow>()
+                .ok()?
+                .vadjustment(),
+        )
+    }
+}

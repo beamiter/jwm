@@ -48,29 +48,11 @@ pub(in crate::knowledge_ui) async fn verify(
         target.location.parent().ok_or("文件所在目录无效。")?
     };
     verify_route(&directory, cancel).await?;
-    let (send, receive) = futures_channel::oneshot::channel();
-    gio::File::for_uri(&target.location.uri()).query_info_async(
-        "standard::type,standard::is-symlink",
-        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-        glib::Priority::DEFAULT,
-        Some(cancel),
-        move |result| {
-            let _ = send.send(result);
-        },
-    );
-    let info = receive
-        .await
-        .map_err(|_| "无法核对远程文件。".to_owned())?
-        .map_err(|error| error.to_string())?;
+    let kind = crate::remote_ssh::nofollow_kind(&target.location.uri(), cancel).await?;
     if cancel.is_cancelled() {
         return Err("已取消远程资料核对。".into());
     }
-    let expected = if target.kind == RemoteEntryKind::Directory {
-        gio::FileType::Directory
-    } else {
-        gio::FileType::Regular
-    };
-    if info.is_symlink() || info.file_type() != expected {
+    if kind != Some(target.kind) {
         return Err("原文件或目录已改变，请刷新后重试。".into());
     }
     verify_route(&directory, cancel).await

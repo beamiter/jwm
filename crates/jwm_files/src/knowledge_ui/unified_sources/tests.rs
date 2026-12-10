@@ -115,6 +115,42 @@ fn native_unified_locations_preview_and_batch() {
         || list.is_mapped() && count(&list) == 2,
         "the filtered list returns after reading",
     );
+    let more: gtk::MenuButton = named(root, "jwm-knowledge-unified-more");
+    let popover = more.popover().unwrap();
+    let locate: gtk::Button = named(popover.upcast_ref(), "jwm-knowledge-unified-locate-source");
+    locate.emit_clicked();
+    let local_listing: gtk::ListBox = named(root, "jwm-knowledge-source-files");
+    wait(
+        || local_listing.is_mapped() && visible_text(root, "mixed needle local preview"),
+        "locate opens the verified local containing directory",
+    );
+    assert!(locations.set_active_id(Some("all")));
+    wait(
+        || list.is_mapped() && count(&list) == 2,
+        "returning to combined keeps both hits",
+    );
+    assert_eq!(query.text(), "mixed needle");
+    list.select_row(Some(&row_with(&list, "report.md")));
+    let separate: gtk::Button = named(
+        popover.upcast_ref(),
+        "jwm-knowledge-unified-separate-preview",
+    );
+    separate.emit_clicked();
+    let other_window = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .find(|window| window.widget_name() == "jwm-knowledge-unified-separate-preview")
+    };
+    wait(
+        || other_window().is_some(),
+        "SSH preview opens in its own window",
+    );
+    let opened = other_window().unwrap().downcast::<gtk::Window>().unwrap();
+    wait(
+        || visible_text(opened.upcast_ref(), "mixed needle remote preview"),
+        "new window verifies and renders the SSH file",
+    );
+    opened.close();
     let close: gtk::Button = named(root, "jwm-knowledge-unified-preview-close");
     close.emit_clicked();
     assert!(list.selected_row().is_none());

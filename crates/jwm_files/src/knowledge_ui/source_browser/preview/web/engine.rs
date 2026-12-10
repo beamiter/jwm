@@ -44,7 +44,6 @@ struct Api {
     response_headers: unsafe extern "C" fn(Pointer, Pointer),
     headers_new: unsafe extern "C" fn(c_int) -> Pointer,
     header_add: unsafe extern "C" fn(Pointer, *const c_char, *const c_char),
-    #[cfg(test)]
     evaluate: unsafe extern "C" fn(
         Pointer,
         *const c_char,
@@ -55,13 +54,10 @@ struct Api {
         SchemeHandler3,
         Pointer,
     ),
-    #[cfg(test)]
     evaluate_finish: unsafe extern "C" fn(Pointer, Pointer, *mut *mut glib::ffi::GError) -> Pointer,
-    #[cfg(test)]
     javascript_string: unsafe extern "C" fn(Pointer) -> *mut c_char,
 }
 
-#[cfg(test)]
 type SchemeHandler3 = unsafe extern "C" fn(Pointer, Pointer, Pointer);
 
 fn api() -> Option<&'static Api> {
@@ -118,11 +114,8 @@ fn api() -> Option<&'static Api> {
             response_headers: symbol!("webkit_uri_scheme_response_set_http_headers"),
             headers_new: symbol!("soup_message_headers_new"),
             header_add: symbol!("soup_message_headers_append"),
-            #[cfg(test)]
             evaluate: symbol!("webkit_web_view_evaluate_javascript"),
-            #[cfg(test)]
             evaluate_finish: symbol!("webkit_web_view_evaluate_javascript_finish"),
-            #[cfg(test)]
             javascript_string: symbol!("jsc_value_to_string"),
         })
     })
@@ -131,6 +124,7 @@ fn api() -> Option<&'static Api> {
 
 pub(super) struct Engine {
     widget: gtk::Widget,
+    stop_on_drop: bool,
 }
 
 impl Engine {
@@ -236,14 +230,24 @@ impl Engine {
         widget.set_hexpand(true);
         widget.set_vexpand(true);
         unsafe { (api.load_html)(widget.as_ptr().cast(), html.as_ptr(), std::ptr::null()) };
-        Ok(Self { widget })
+        Ok(Self {
+            widget,
+            stop_on_drop: true,
+        })
     }
 
     pub(super) fn widget(&self) -> &gtk::Widget {
         &self.widget
     }
 
-    #[cfg(test)]
+    // An asynchronous read handle must not stop the owner's WebKit load on drop.
+    pub(super) fn evaluation_handle(&self) -> Self {
+        Self {
+            widget: self.widget.clone(),
+            stop_on_drop: false,
+        }
+    }
+
     pub(super) async fn evaluate(&self, javascript: &str) -> Result<String, String> {
         use futures_channel::oneshot;
         type Reply = oneshot::Sender<Result<String, String>>;
@@ -287,8 +291,10 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(api) = api() {
-            unsafe { (api.stop)(self.widget.as_ptr().cast()) };
+        if self.stop_on_drop {
+            if let Some(api) = api() {
+                unsafe { (api.stop)(self.widget.as_ptr().cast()) };
+            }
         }
     }
 }

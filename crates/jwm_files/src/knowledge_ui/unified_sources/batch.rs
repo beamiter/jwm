@@ -27,6 +27,7 @@ pub(super) struct Batch {
     unstar: gtk::Button,
     copy: gtk::Button,
     compare: gtk::Button,
+    export: gtk::Button,
     label: gtk::ComboBoxText,
     apply_label: gtk::Button,
     selected: RefCell<Vec<model::Target>>,
@@ -56,6 +57,7 @@ impl Batch {
         let unstar = button("取消收藏", "batch-unstar");
         let copy = button("复制位置", "batch-copy");
         let compare = button("对比所选", "batch-compare");
+        let export = button("导出所选摘要…", "batch-export");
         let label = crate::knowledge_ui::combo("jwm-knowledge-unified-batch-label", "批量跟进状态");
         for choice in AssetLabel::ALL {
             label.append(Some(choice.id()), choice.label());
@@ -63,7 +65,15 @@ impl Batch {
         label.set_active_id(Some(AssetLabel::Important.id()));
         let apply_label = button("应用状态", "batch-apply-label");
         controls.insert(&count, -1);
-        for control in [&select_page, &clear, &star, &unstar, &copy, &compare] {
+        for control in [
+            &select_page,
+            &clear,
+            &star,
+            &unstar,
+            &copy,
+            &compare,
+            &export,
+        ] {
             controls.insert(control, -1);
         }
         controls.insert(&label, -1);
@@ -85,6 +95,7 @@ impl Batch {
             unstar,
             copy,
             compare,
+            export,
             label,
             apply_label,
             selected: RefCell::default(),
@@ -141,6 +152,13 @@ impl Batch {
             }
         });
         let weak = Rc::downgrade(self);
+        let export_pane = Rc::downgrade(pane);
+        let export_batch = Rc::downgrade(self);
+        self.export.connect_clicked(move |_| {
+            if let (Some(pane), Some(batch)) = (export_pane.upgrade(), export_batch.upgrade()) {
+                super::export::picked(&pane, batch.selected.borrow().clone());
+            }
+        });
         let comparison_pane = Rc::downgrade(pane);
         self.compare.connect_clicked(move |_| {
             if let (Some(batch), Some(pane)) = (weak.upgrade(), comparison_pane.upgrade())
@@ -253,6 +271,7 @@ impl Batch {
             &self.star,
             &self.unstar,
             &self.copy,
+            &self.export,
             &self.apply_label,
         ] {
             button.set_sensitive(idle && !selected.is_empty());

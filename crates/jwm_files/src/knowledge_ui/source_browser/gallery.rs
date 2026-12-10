@@ -1,6 +1,6 @@
 //! A page-scoped gallery with verified image thumbnails and shared row selection.
 
-mod video;
+pub(in crate::knowledge_ui) mod video;
 
 use super::{
     View,

@@ -4,6 +4,7 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::Cancellation;
 use jwm_knowledge::store::{SpaceId, Store};
 use std::{cell::RefCell, rc::Rc};
+mod controls;
 
 struct LocalSlot {
     pane: preview::Pane,
@@ -60,10 +61,15 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
     columns.set_hexpand(true);
     columns.set_vexpand(true);
     columns.set_position(600);
-    body.append(&columns);
+    let stage = gtk::Overlay::new();
+    stage.set_hexpand(true);
+    stage.set_vexpand(true);
+    stage.set_child(Some(&columns));
+    body.append(&stage);
     window.set_child(Some(&body));
     let mut locals = Vec::new();
     let mut remotes = Vec::new();
+    let mut sides = Vec::new();
     for (index, target) in files.into_iter().enumerate() {
         let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
         column.set_widget_name(if index == 0 {
@@ -82,6 +88,13 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
                     pane: preview::Pane::new(),
                     cancel: RefCell::default(),
                 });
+                let weak = Rc::downgrade(view);
+                slot.pane
+                    .connect_source_saved(move |space, path, identity| {
+                        if let Some(view) = weak.upgrade() {
+                            view.comparison_source_saved(space, &path, identity);
+                        }
+                    });
                 column.append(slot.pane.widget());
                 slot.pane.show_loading(&file.full);
                 match crate::device_release::hold_transfer(&[&file.full]) {
@@ -112,13 +125,16 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
                             };
                             slot.cancel.take();
                             match result {
-                                Ok(Ok(loaded)) => slot.pane.show(loaded),
+                                Ok(Ok(loaded)) => {
+                                    slot.pane.show(loaded);
+                                }
                                 Ok(Err(error)) => slot.pane.show_error(&error),
                                 Err(_) => slot.pane.show_error("无法读取资料预览。"),
                             }
                         });
                     }
                 }
+                sides.push(Side::Local(slot.clone()));
                 locals.push(slot);
             }
             model::Target::Sftp { root, target } => {
@@ -126,6 +142,7 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
                 column.append(remote.widget());
                 remote.set_space(Some(space));
                 remote.preview_result(root, target, false);
+                sides.push(Side::Remote(remote.clone()));
                 remotes.push(remote);
             }
         }
@@ -135,6 +152,22 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
             columns.set_end_child(Some(&column));
         }
     }
+    let controls = controls::Controls::new(sides.try_into().ok().unwrap(), &columns);
+    body.insert_child_after(controls.widget(), Some(&heading));
+    let difference = controls.difference_widget();
+    difference.set_widget_name("jwm-knowledge-mixed-difference-stage");
+    difference.set_halign(gtk::Align::Fill);
+    difference.set_valign(gtk::Align::Fill);
+    // Cover the live previews without unmapping their verified snapshots. Real
+    // page unmaps still stop remote loaders and clear the image inspector.
+    let css = gtk::CssProvider::new();
+    css.load_from_data(
+        "#jwm-knowledge-mixed-difference-stage { background-color: @theme_bg_color; }",
+    );
+    difference
+        .style_context()
+        .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    stage.add_overlay(difference);
     let weak = window.downgrade();
     close.connect_clicked(move |_| {
         if let Some(window) = weak.upgrade() {
@@ -155,6 +188,7 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
     });
     window.add_controller(keys);
     window.connect_destroy(move |_| {
+        controls.close();
         for slot in &locals {
             slot.stop();
         }
@@ -164,3 +198,44 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
     });
     window.present();
 }
+
+#[derive(Clone)]
+enum Side {
+    Local(Rc<LocalSlot>),
+    Remote(Rc<remote_sources::Embedded>),
+}
+impl Side {
+    fn stream(&self) -> Option<gtk::MediaStream> {
+        match self {
+            Self::Local(slot) => slot.pane.media_stream(),
+            Self::Remote(remote) => remote.comparison_media(),
+        }
+    }
+    fn text(&self) -> Option<String> {
+        match self {
+            Self::Local(slot) => slot.pane.comparison_text(),
+            Self::Remote(remote) => remote.comparison_text(),
+        }
+    }
+    fn adjustment(&self) -> Option<gtk::Adjustment> {
+        match self {
+            Self::Local(slot) => slot.pane.text_scroll(),
+            Self::Remote(remote) => remote.comparison_scroll(),
+        }
+    }
+    fn texture(&self) -> Option<gtk::gdk::Texture> {
+        match self {
+            Self::Local(slot) => slot.pane.comparison_texture(),
+            Self::Remote(remote) => remote.comparison_texture(),
+        }
+    }
+    fn web(&self) -> Option<Rc<crate::knowledge_ui::source_browser::preview::web::Pane>> {
+        match self {
+            Self::Local(slot) => Some(slot.pane.comparison_web()),
+            Self::Remote(remote) => remote.comparison_web(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

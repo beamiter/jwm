@@ -51,7 +51,7 @@ impl Geometry {
     }
 }
 
-pub(super) struct Pane {
+pub(in crate::knowledge_ui) struct Pane {
     page: gtk::Box,
     canvas: gtk::DrawingArea,
     scroll: gtk::ScrolledWindow,
@@ -69,7 +69,7 @@ pub(super) struct Pane {
 }
 
 impl Pane {
-    pub(super) fn new() -> Rc<Self> {
+    pub(in crate::knowledge_ui) fn new() -> Rc<Self> {
         let page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         page.set_widget_name("jwm-knowledge-image-inspector");
         page.set_vexpand(true);
@@ -160,11 +160,11 @@ impl Pane {
         pane
     }
 
-    pub(super) fn widget(&self) -> &gtk::Box {
+    pub(in crate::knowledge_ui) fn widget(&self) -> &gtk::Box {
         &self.page
     }
 
-    pub(super) fn clear(&self) {
+    pub(in crate::knowledge_ui) fn clear(&self) {
         self.raster.take();
         self.pan_start.set(None);
         self.rotation.set(0);
@@ -180,7 +180,7 @@ impl Pane {
         self.canvas.queue_draw();
     }
 
-    pub(super) fn show(&self, image: ImagePreview) {
+    pub(in crate::knowledge_ui) fn show(&self, image: ImagePreview) {
         self.clear();
         let surface = match surface(&image) {
             Ok(surface) => surface,
@@ -671,5 +671,14 @@ mod tests {
         pane.clear();
         assert!(pane.raster.borrow().is_none());
         window.close();
+    }
+}
+
+impl Pane {
+    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gdk::Texture> {
+        self.raster
+            .borrow()
+            .as_ref()
+            .map(|raster| raster.texture.clone())
     }
 }

@@ -297,6 +297,15 @@ pub(in crate::knowledge_ui) fn scan_roots(
     collected: &[(PathBuf, String)],
     cancel: &Cancellation,
 ) -> Result<ScanOutcome, ()> {
+    scan_roots_with_depth(roots, collected, None, cancel)
+}
+
+pub(in crate::knowledge_ui) fn scan_roots_with_depth(
+    roots: &[Root],
+    collected: &[(PathBuf, String)],
+    depth: Option<usize>,
+    cancel: &Cancellation,
+) -> Result<ScanOutcome, ()> {
     cancel.check().map_err(|_| ())?;
     let collected: HashMap<_, _> = collected.iter().map(|(path, id)| (path, id)).collect();
     let mut files = Vec::new();
@@ -321,7 +330,10 @@ pub(in crate::knowledge_ui) fn scan_roots(
         let result = visit_local_index(
             &root.path,
             root_identity,
-            RESEARCH_WALK_OPTIONS,
+            jwm_file_core::WalkOptions {
+                depth: depth.unwrap_or(RESEARCH_WALK_OPTIONS.depth),
+                ..RESEARCH_WALK_OPTIONS
+            },
             cancel,
             |entry| {
                 if entry.kind == FileKind::Directory {
@@ -397,6 +409,10 @@ pub(in crate::knowledge_ui) fn scan_roots(
             let Ok(relative) = full.strip_prefix(&root.path) else {
                 continue;
             };
+            if depth.is_some_and(|depth| relative.components().count() > depth + 1) {
+                truncated = true;
+                continue;
+            }
             let Some(parent) = relative.parent() else {
                 continue;
             };
@@ -560,6 +576,35 @@ fn observe_file(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink, time::Duration};
+
+    #[test]
+    fn scoped_discovery_stops_at_its_directory_horizon() {
+        let folder = std::env::temp_dir().join(format!(
+            "jwm-catalog-depth-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        let at_limit: PathBuf = std::iter::repeat_n("nested", 8).collect();
+        let at_limit = folder.join(at_limit);
+        let deeper = at_limit.join("deeper");
+        fs::create_dir_all(&deeper).unwrap();
+        fs::write(at_limit.join("included.md"), "eligible report").unwrap();
+        fs::write(deeper.join("outside.md"), "deep report").unwrap();
+        let root = Root {
+            identity: local_source::root_identity(&folder)
+                .unwrap()
+                .key_bytes()
+                .to_vec(),
+            path: folder.clone(),
+        };
+        let cancel = Cancellation::default();
+        let scoped =
+            scan_roots_with_depth(std::slice::from_ref(&root), &[], Some(8), &cancel).unwrap();
+        assert_eq!(scoped.files.len(), 1);
+        assert!(scoped.truncated);
+        assert_eq!(scoped.files[0].full, at_limit.join("included.md"));
+        assert_eq!(scan_roots(&[root], &[], &cancel).unwrap().files.len(), 2);
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn discovers_recent_files_past_the_old_limit_and_checks_root_identity() {

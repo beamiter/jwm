@@ -19,6 +19,8 @@ use std::{
     time::Duration,
 };
 
+mod video;
+
 const WORKERS: usize = 3;
 const REMOTE_BYTES: usize = 8 * 1024 * 1024;
 const THUMBNAIL_SIZE: PreviewSize = PreviewSize::Fit {
@@ -34,6 +36,8 @@ struct Pending {
 }
 
 pub(super) struct Gallery {
+    videos: Rc<video::Controller>,
+    local_videos: Rc<local::video::Controller>,
     page: gtk::ScrolledWindow,
     cards: gtk::FlowBox,
     active: Cell<usize>,
@@ -64,6 +68,8 @@ impl Gallery {
             .child(&cards)
             .build();
         Rc::new(Self {
+            videos: video::Controller::new(&page),
+            local_videos: local::video::Controller::new(&page),
             page,
             cards,
             active: Cell::default(),
@@ -134,6 +140,8 @@ impl Gallery {
     }
 
     fn cancel(&self) {
+        self.videos.clear();
+        self.local_videos.clear();
         let (remote, local) = self
             .operation
             .replace((gio::Cancellable::new(), Cancellation::default()));
@@ -184,6 +192,18 @@ impl Gallery {
             detail.add_css_class("dim-label");
             content.append(&detail);
             self.cards.insert(&content, -1);
+            if hit.kind == FileCategory::Video && !hit.stale {
+                match &hit.target {
+                    model::Target::Local { file, .. } => {
+                        self.local_videos
+                            .add(space, file.clone(), &visual, &picture)
+                    }
+                    model::Target::Sftp { root, target } => {
+                        self.videos
+                            .add(space, root.clone(), target.clone(), &visual, &picture)
+                    }
+                }
+            }
             if hit.kind == FileCategory::Image && !hit.stale {
                 pending.push(Pending {
                     card: content.upcast_ref::<gtk::Widget>().downgrade(),
@@ -196,6 +216,8 @@ impl Gallery {
         drop(pending);
         self.selecting.set(false);
         self.select(selected);
+        self.videos.begin();
+        self.local_videos.begin();
         self.schedule();
     }
 

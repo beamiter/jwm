@@ -5,7 +5,7 @@ pub(in crate::knowledge_ui) mod catalog;
 pub(in crate::knowledge_ui) mod gallery;
 pub(in crate::knowledge_ui) mod preview;
 mod projects;
-mod tools;
+pub(in crate::knowledge_ui) mod tools;
 pub(in crate::knowledge_ui) mod tracked;
 
 use super::{
@@ -1038,6 +1038,53 @@ impl Drop for Pane {
 }
 
 impl View {
+    pub(super) fn locate_unified_local(self: &Rc<Self>, space: SpaceId, file: SourceFile) {
+        if self.current().and_then(|state| state.space) != Some(space) {
+            return;
+        }
+        let Some(hold) = self.hold(&file.full) else {
+            return;
+        };
+        self.run(
+            Job::Read,
+            Some(hold),
+            move |_, cancel| {
+                cancel.check().map_err(error_text)?;
+                preview::verify_original(space, &file)?;
+                Ok(file)
+            },
+            move |view, file| {
+                let Some(state) = view.update(|state| {
+                    state.location = super::unified_sources::Location::Local;
+                    state.root = Some(file.root);
+                    state.show_collected = false;
+                    state.document = None;
+                    state.pdf_page = None;
+                    state.query = super::search::Query::default();
+                    let preferences = &mut state.source_preferences;
+                    preferences.scope = BrowseScope {
+                        folder: file.full.parent().map(Path::to_path_buf),
+                        direct_only: true,
+                        ..BrowseScope::default()
+                    };
+                    preferences.selected = Some(file.full);
+                    preferences.dismissed = false;
+                    preferences.filter.clear();
+                    preferences.mark_filter.clear();
+                    preferences.kind = FileCategory::All;
+                    preferences.git_tracked = file.git_tracked;
+                }) else {
+                    return;
+                };
+                view.rebuilding.set(true);
+                view.search.restore(&state.query);
+                view.source_browser.restore(&state.source_preferences);
+                view.rebuilding.set(false);
+                view.refresh(state);
+            },
+        );
+    }
+
     fn apply_source_replacement(
         &self,
         space: SpaceId,

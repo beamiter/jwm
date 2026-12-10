@@ -868,3 +868,16 @@ impl View {
         compare_files(self, files);
     }
 }
+
+pub(in crate::knowledge_ui) use difference::Pane as DifferencePane;
+
+impl View {
+    pub(in crate::knowledge_ui) fn comparison_source_saved(
+        self: &Rc<Self>,
+        space: SpaceId,
+        path: &Path,
+        identity: jwm_file_core::FileIdentity,
+    ) {
+        self.apply_source_replacement(space, path, identity);
+    }
+}

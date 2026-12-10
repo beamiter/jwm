@@ -2,7 +2,9 @@
 
 use super::verify_route;
 use crate::{
-    knowledge_ui::source_browser::tracked::parse_index, remote_location::RemoteLocation, remote_ssh,
+    knowledge_ui::source_browser::tracked::parse_index,
+    remote_location::{RemoteEntryKind, RemoteLocation},
+    remote_ssh,
 };
 use gtk4::{gio, prelude::*};
 use jwm_file_core::Cancellation;
@@ -28,12 +30,13 @@ pub(super) struct Classifier {
 impl Classifier {
     pub(super) async fn new(root: &RemoteLocation, cancel: &gio::Cancellable) -> Self {
         let mut classifier = Self::default();
+        let scoped = crate::profile_route::alias(root).is_some();
         let mut ancestor = Some(root.clone());
         while let Some(directory) = ancestor {
             if classifier.inspect(&directory, cancel).await {
                 break;
             }
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || scoped {
                 break;
             }
             ancestor = directory.parent();
@@ -53,28 +56,9 @@ impl Classifier {
         let Some(marker) = directory.child(std::ffi::OsStr::new(".git")) else {
             return false;
         };
-        let uri = marker.uri();
-        let operation = cancel.clone();
-        let info = gio::spawn_blocking(move || {
-            gio::File::for_uri(&uri)
-                .query_info(
-                    "standard::type,standard::is-symlink",
-                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-                    Some(&operation),
-                )
-                .map(|info| (info.file_type(), info.is_symlink()))
-        })
-        .await;
-        let info = match info {
-            Ok(result) => result,
-            Err(_) => {
-                self.partial = true;
-                return false;
-            }
-        };
-        let info = match info {
-            Ok(info) => info,
-            Err(error) if error.matches(gio::IOErrorEnum::NotFound) => return false,
+        let kind = match remote_ssh::nofollow_kind(&marker.uri(), cancel).await {
+            Ok(Some(kind)) => kind,
+            Ok(None) => return false,
             Err(_) => {
                 self.partial = true;
                 return false;
@@ -88,9 +72,9 @@ impl Classifier {
             self.repositories.insert(path.to_path_buf(), None);
             return true;
         }
-        let result = if info.0 == gio::FileType::Directory && !info.1 {
+        let result = if kind == RemoteEntryKind::Directory {
             self.read(&marker, cancel).await
-        } else if info.0 == gio::FileType::Regular && !info.1 {
+        } else if kind == RemoteEntryKind::File {
             self.read_gitfile(directory, &marker, cancel).await
         } else {
             Err("远程 Git 元数据需要普通目录或已验证工作树地址".to_owned())

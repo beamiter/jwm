@@ -277,7 +277,7 @@ impl Card {
     }
 }
 
-pub(super) struct Controller {
+pub(in crate::knowledge_ui) struct Controller {
     viewport: gtk::ScrolledWindow,
     cards: RefCell<Vec<Rc<Card>>>,
     timer: RefCell<Option<glib::SourceId>>,
@@ -285,7 +285,7 @@ pub(super) struct Controller {
 }
 
 impl Controller {
-    pub(super) fn new(viewport: &gtk::ScrolledWindow) -> Rc<Self> {
+    pub(in crate::knowledge_ui) fn new(viewport: &gtk::ScrolledWindow) -> Rc<Self> {
         let value = Rc::new(Self {
             viewport: viewport.clone(),
             cards: RefCell::default(),
@@ -301,7 +301,7 @@ impl Controller {
         value
     }
 
-    pub(super) fn add(
+    pub(in crate::knowledge_ui) fn add(
         self: &Rc<Self>,
         space: SpaceId,
         file: SourceFile,
@@ -362,7 +362,7 @@ impl Controller {
         self.cards.borrow_mut().push(card);
     }
 
-    pub(super) fn begin(self: &Rc<Self>) {
+    pub(in crate::knowledge_ui) fn begin(self: &Rc<Self>) {
         if self.timer.borrow().is_some() {
             return;
         }
@@ -379,7 +379,7 @@ impl Controller {
         )));
     }
 
-    pub(super) fn clear(&self) {
+    pub(in crate::knowledge_ui) fn clear(&self) {
         if let Some(timer) = self.timer.take() {
             timer.remove();
         }
@@ -563,7 +563,10 @@ impl Drop for Controller {
     }
 }
 
-fn poster(viewport: &gtk::ScrolledWindow, stream: &media_stream::Stream) -> Option<gdk::Texture> {
+pub(in crate::knowledge_ui) fn poster(
+    viewport: &gtk::ScrolledWindow,
+    stream: &media_stream::Stream,
+) -> Option<gdk::Texture> {
     let renderer = viewport.native()?.renderer()?;
     let image = stream.current_image();
     let (width, height) = (

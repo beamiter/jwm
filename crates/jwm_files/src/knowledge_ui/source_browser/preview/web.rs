@@ -424,6 +424,7 @@ fn build(
         }
         DocumentFormat::Markdown => None,
     };
+    let html = html.map(comparison_document);
     Ok(Prepared {
         html,
         assets,
@@ -525,6 +526,9 @@ pub(in crate::knowledge_ui) struct Pane {
     stage: gtk::Box,
     markdown: reports::Pane,
     export: gtk::Button,
+    html_controls: gtk::Box,
+    viewport: gtk::ComboBoxText,
+    reload: gtk::Button,
     editor: Rc<editor::Pane>,
     prepared: RefCell<Option<Prepared>>,
     saved: RefCell<Vec<SourceSaved>>,
@@ -558,6 +562,28 @@ impl Pane {
         export.set_widget_name("jwm-knowledge-interactive-export");
         toolbar.append(&export);
         page.append(&toolbar);
+        let html_controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        html_controls.set_widget_name("jwm-knowledge-html-controls");
+        html_controls.set_visible(false);
+        html_controls.append(&gtk::Label::new(Some("报告视口：")));
+        let viewport = gtk::ComboBoxText::new();
+        viewport.set_widget_name("jwm-knowledge-html-viewport");
+        crate::browser_chrome::accessible_text(&viewport, "HTML 报告视口宽度", None);
+        for (value, label) in [
+            ("100%", "100% 铺满"),
+            ("1440", "1440px 宽屏"),
+            ("1024", "1024px 标准"),
+            ("768", "768px 平板"),
+        ] {
+            viewport.append(Some(value), label);
+        }
+        viewport.set_active_id(Some("100%"));
+        html_controls.append(&viewport);
+        let reload = gtk::Button::with_label("重新加载报告");
+        reload.set_widget_name("jwm-knowledge-html-reload");
+        reload.set_tooltip_text(Some("重新验证并加载报告，保留未保存的编辑草稿"));
+        html_controls.append(&reload);
+        page.append(&html_controls);
         let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
         stage.set_vexpand(true);
         let markdown_text = gtk::TextView::builder()
@@ -583,6 +609,9 @@ impl Pane {
             stage,
             markdown,
             export: export.clone(),
+            html_controls,
+            viewport,
+            reload,
             editor,
             prepared: RefCell::default(),
             saved: RefCell::default(),
@@ -591,6 +620,21 @@ impl Pane {
             presentation: RefCell::default(),
             epoch: Cell::default(),
             cancel: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.viewport.connect_changed(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                pane.apply_viewport();
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        pane.reload.connect_clicked(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                let source = pane.source.borrow().clone();
+                if let Some(source) = source.filter(|s| s.format == DocumentFormat::Html) {
+                    pane.run(source);
+                }
+            }
         });
         let weak = Rc::downgrade(&pane);
         export.connect_clicked(move |_| {
@@ -686,6 +730,11 @@ impl Pane {
         self.prepared.take();
         self.button.set_active(false);
         self.button.set_visible(source.is_some());
+        self.html_controls.set_visible(
+            source
+                .as_ref()
+                .is_some_and(|s| s.format == DocumentFormat::Html),
+        );
         self.export.set_visible(
             source
                 .as_ref()
@@ -706,6 +755,7 @@ impl Pane {
     }
 
     fn stop(&self) {
+        self.reload.set_sensitive(true);
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
@@ -759,6 +809,16 @@ impl Pane {
         }
         let resources = Resources::new(work.assets);
         let Some(html) = work.html else { return };
+        let html = if self
+            .source
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.format == DocumentFormat::Html)
+        {
+            viewport_document(html, self.viewport.active_id().as_deref())
+        } else {
+            html
+        };
         match engine::Engine::new(&html, resources.clone()) {
             Ok(engine) => {
                 self.status.set_visible(false);
@@ -776,6 +836,7 @@ impl Pane {
         self.stop();
         self.status.set_visible(true);
         self.status.set_text("正在读取并验证交互报告…");
+        self.reload.set_sensitive(false);
         let cancel = PreviewCancel::default();
         self.cancel.replace(Some(cancel.clone()));
         let epoch = self.epoch.get();
@@ -853,6 +914,7 @@ impl Pane {
                 return;
             };
             pane.cancel.take();
+            pane.reload.set_sensitive(true);
             match result {
                 Ok(work) => {
                     let markdown = original_source.format == DocumentFormat::Markdown;
@@ -1100,3 +1162,137 @@ mod tests {
         window.close();
     }
 }
+
+impl Pane {
+    pub(in crate::knowledge_ui) async fn comparison_scroll_fraction(&self) -> Option<f64> {
+        if !self.page.is_mapped() {
+            return None;
+        }
+        let engine = self.presentation.borrow().as_ref()?.0.evaluation_handle();
+        glib::future_with_timeout(std::time::Duration::from_millis(500), engine.evaluate("(() => { const f=document.querySelector('iframe'); if(f){f.contentWindow.postMessage({tag:'jwm-comparison-scroll',action:'read'},'*'); return String(window.__jwmComparisonScroll || 0);} return String(window.scrollY/Math.max(1,document.documentElement.scrollHeight-window.innerHeight)); })()")).await.ok()?.ok()?.parse::<f64>().ok().map(|v| v.clamp(0.0,1.0))
+    }
+    pub(in crate::knowledge_ui) async fn comparison_scroll_to(&self, fraction: f64) {
+        if !self.page.is_mapped() {
+            return;
+        }
+        let engine = self
+            .presentation
+            .borrow()
+            .as_ref()
+            .map(|p| p.0.evaluation_handle());
+        if let Some(engine) = engine {
+            let script = format!(
+                "(() => {{ const fraction={}; const f=document.querySelector('iframe'); if(f){{f.contentWindow.postMessage({{tag:'jwm-comparison-scroll',action:'write',fraction}},'*'); window.__jwmComparisonScroll=fraction;}}else{{window.scrollTo(0,fraction*Math.max(0,document.documentElement.scrollHeight-window.innerHeight));}} return 'ok'; }})()",
+                fraction.clamp(0.0, 1.0)
+            );
+            let _ = glib::future_with_timeout(
+                std::time::Duration::from_millis(500),
+                engine.evaluate(&script),
+            )
+            .await;
+        }
+    }
+}
+
+// Opaque report frames expose only a normalized display position, never file or
+// native capabilities. The outer receiver accepts messages from its own frame.
+fn comparison_document(mut html: String) -> String {
+    const INNER: &str = r#"<script>(()=>{const send=()=>parent.postMessage({tag:'jwm-comparison-scroll',fraction:window.scrollY/Math.max(1,document.documentElement.scrollHeight-innerHeight)},'*');addEventListener('scroll',send,{passive:true});addEventListener('message',e=>{if(e.source!==parent||e.data?.tag!=='jwm-comparison-scroll')return;if(e.data.action==='write'&&Number.isFinite(e.data.fraction))scrollTo(0,Math.max(0,Math.min(1,e.data.fraction))*Math.max(0,document.documentElement.scrollHeight-innerHeight));send();});})();</script>"#;
+    if let Some(start) = html.find("srcdoc=\"").map(|start| start + 8) {
+        if let Some(end) = html[start..].find('"').map(|end| start + end) {
+            html.insert_str(end, &glib::markup_escape_text(INNER));
+            html.push_str(r#"<script>addEventListener('message',e=>{const f=document.querySelector('iframe');if(f&&e.source===f.contentWindow&&e.data?.tag==='jwm-comparison-scroll'&&Number.isFinite(e.data.fraction))window.__jwmComparisonScroll=Math.max(0,Math.min(1,e.data.fraction));});</script>"#);
+        }
+    }
+    html
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires isolated GTK display and WebKitGTK 6"]
+    fn native_opaque_report_scroll_bridge_preserves_sandbox() {
+        gtk::init().unwrap();
+        let root = RemoteLocation::parse("sftp://localhost/tmp/unused-comparison-assets")
+            .unwrap()
+            .unwrap();
+        let html = comparison_document(report_document(
+            "<div style='height:4000px'>long verified report</div>",
+            ASSET_BASE,
+        ));
+        assert!(html.contains("sandbox=\"allow-scripts\""));
+        assert!(!html.contains("allow-same-origin"));
+        let engine = engine::Engine::new(&html, Resources::new(Scope::Remote(root))).unwrap();
+        let window = gtk::Window::builder()
+            .default_width(640)
+            .default_height(400)
+            .child(engine.widget())
+            .build();
+        window.present();
+        glib::MainContext::default().block_on(async {
+            glib::future_with_timeout(Duration::from_secs(12), async {
+                loop {
+                    if engine.evaluate("!!document.querySelector('iframe') && document.readyState==='complete'").await.unwrap()=="true" {break;}
+                    glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                // Do not assign the outer cache: only the opaque child's actual
+                // scroll handler can report this position back to the parent.
+                loop {
+                    engine.evaluate("document.querySelector('iframe').contentWindow.postMessage({tag:'jwm-comparison-scroll',action:'write',fraction:0.6},'*'); 'ok'").await.unwrap();
+                    glib::timeout_future(Duration::from_millis(50)).await;
+                    let position=engine.evaluate("String(window.__jwmComparisonScroll || 0)").await.unwrap().parse::<f64>().unwrap();
+                    if (position-0.6).abs()<0.02 {break;}
+                }
+                let observer=engine.evaluation_handle();
+                drop(observer);
+                assert_eq!(engine.evaluate("document.readyState").await.unwrap(),"complete");
+            }).await.expect("opaque report did not report its real scroll position");
+        });
+        window.close();
+    }
+}
+
+fn viewport_width(value: Option<&str>) -> &'static str {
+    match value {
+        Some("1440") => "1440px",
+        Some("1024") => "1024px",
+        Some("768") => "768px",
+        _ => "none",
+    }
+}
+fn viewport_document(mut html: String, value: Option<&str>) -> String {
+    html.push_str(&format!("<style>:root{{--jwm-report-viewport:{}}}iframe{{max-width:var(--jwm-report-viewport);margin:0 auto}}</style>",viewport_width(value)));
+    html
+}
+impl Pane {
+    fn apply_viewport(self: &Rc<Self>) {
+        if !self
+            .source
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.format == DocumentFormat::Html)
+        {
+            return;
+        }
+        let engine = self
+            .presentation
+            .borrow()
+            .as_ref()
+            .map(|p| p.0.evaluation_handle());
+        let Some(engine) = engine else {
+            return;
+        };
+        let width = viewport_width(self.viewport.active_id().as_deref());
+        glib::spawn_future_local(async move {
+            let script = format!(
+                "document.documentElement.style.setProperty('--jwm-report-viewport','{width}'); 'ok'"
+            );
+            let _ = glib::future_with_timeout(Duration::from_millis(500), engine.evaluate(&script))
+                .await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests;

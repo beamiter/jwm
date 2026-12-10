@@ -489,10 +489,26 @@ impl Cache {
             git_partial: outcome.git_partial,
             saved: Instant::now(),
         });
-        while entries.len() > MAX_CACHED_ROOTS
-            || entries.iter().map(|entry| entry.hits.len()).sum::<usize>() > MAX_CACHED_HITS
-        {
+        while entries.len() > MAX_CACHED_ROOTS {
             entries.pop_front();
+        }
+        let shares = fair_shares(
+            &entries
+                .iter()
+                .map(|entry| entry.hits.len())
+                .collect::<Vec<_>>(),
+            MAX_CACHED_HITS,
+        );
+        for (entry, share) in entries.iter_mut().zip(shares) {
+            if entry.hits.len() > share {
+                entry.hits.sort_by(|a, b| {
+                    b.modified
+                        .cmp(&a.modified)
+                        .then_with(|| a.target.uri().cmp(&b.target.uri()))
+                });
+                entry.hits.truncate(share);
+                entry.partial = true;
+            }
         }
     }
 
@@ -583,10 +599,12 @@ pub(super) async fn scan_with_cache(
         .collect::<HashMap<_, _>>();
     let started = Instant::now();
     let mut selected = false;
-    for source in source_list
+    let selected_sources = source_list
         .into_iter()
         .filter(|source| source.matches(&request.scope) && request.browse.includes_source(source))
-    {
+        .collect::<Vec<_>>();
+    let source_count = selected_sources.len();
+    for (position, source) in selected_sources.into_iter().enumerate() {
         selected = true;
         if cancel.is_cancelled() {
             return Err("已取消统一检索。".into());
@@ -614,6 +632,10 @@ pub(super) async fn scan_with_cache(
             outcome.truncated = true;
             continue;
         };
+        // A slow/offline earlier root must not consume every later root's
+        // opportunity. Unused time naturally flows into the remaining shares.
+        let remaining = remaining / (source_count - position).max(1) as u32;
+        let source_started = Instant::now();
         let result = match &source {
             Source::Local(root) => {
                 let root = root.clone();
@@ -665,7 +687,7 @@ pub(super) async fn scan_with_cache(
                 if request.mode == Mode::Content {
                     match live {
                         Ok(remote) => {
-                            let remaining = MAX_SCAN_TIME.saturating_sub(started.elapsed());
+                            let remaining = remaining.saturating_sub(source_started.elapsed());
                             match glib::future_with_timeout(
                                 remaining,
                                 remote_content_result(
@@ -694,17 +716,13 @@ pub(super) async fn scan_with_cache(
                 outcome.hits.extend(hits);
                 outcome.truncated |= coverage.partial || coverage.git_partial;
                 outcome.coverage.push(coverage);
-                if outcome.hits.len() > MAX_HITS {
-                    sort_hits(&mut outcome.hits, request.sort);
-                    outcome.hits.truncate(MAX_HITS);
-                    outcome.truncated = true;
-                }
             }
             Err(error) if cancel.is_cancelled() => return Err(error),
             Err(error) => {
                 let mut coverage = Coverage::new(source);
                 coverage.partial = true;
                 coverage.errors.push(error);
+                outcome.truncated = true;
                 outcome.coverage.push(coverage);
             }
         }
@@ -730,12 +748,68 @@ pub(super) async fn scan_with_cache(
         .collect();
     let mut seen = HashSet::new();
     outcome.hits.retain(|hit| seen.insert(hit.target.key()));
+    retain_fair_inventory(&mut outcome, MAX_HITS);
     sort_hits(&mut outcome.hits, request.sort);
-    if outcome.hits.len() > MAX_HITS {
-        outcome.hits.truncate(MAX_HITS);
-        outcome.truncated = true;
-    }
     Ok(outcome)
+}
+
+/// Water-fill a shared budget. Small sources return unused space to larger ones.
+fn fair_shares(counts: &[usize], budget: usize) -> Vec<usize> {
+    let mut shares = vec![0; counts.len()];
+    let mut remaining = budget;
+    let mut active = (0..counts.len())
+        .filter(|&i| counts[i] > 0)
+        .collect::<Vec<_>>();
+    while remaining > 0 && !active.is_empty() {
+        let base = remaining / active.len();
+        let extra = remaining % active.len();
+        for (position, &i) in active.iter().enumerate() {
+            let add = (base + usize::from(position < extra)).min(counts[i] - shares[i]);
+            shares[i] += add;
+            remaining -= add;
+        }
+        active.retain(|&i| shares[i] < counts[i]);
+    }
+    shares
+}
+
+/// Retention uses newest verified candidates per location, independently of the
+/// requested presentation sort. Oldest therefore means oldest *retained* item.
+fn retain_fair_inventory(outcome: &mut Outcome, budget: usize) {
+    let mut groups = outcome
+        .coverage
+        .iter()
+        .map(|c| (c.source.clone(), Vec::<Hit>::new()))
+        .collect::<Vec<_>>();
+    for hit in outcome.hits.drain(..) {
+        if let Some((_, hits)) = groups.iter_mut().find(|(source, _)| *source == hit.source) {
+            hits.push(hit);
+        }
+    }
+    let shares = fair_shares(
+        &groups
+            .iter()
+            .map(|(_, hits)| hits.len())
+            .collect::<Vec<_>>(),
+        budget,
+    );
+    for ((source, mut hits), share) in groups.into_iter().zip(shares) {
+        if hits.len() > share {
+            hits.sort_by(|a, b| {
+                b.modified
+                    .cmp(&a.modified)
+                    .then_with(|| a.target.key().cmp(&b.target.key()))
+            });
+            let total = hits.len();
+            hits.truncate(share);
+            outcome.truncated = true;
+            if let Some(coverage) = outcome.coverage.iter_mut().find(|c| c.source == source) {
+                coverage.partial = true;
+                coverage.errors.push(format!("共享 {budget} 项保留上限：此来源保留最新 {share}/{total} 个已验证候选；最早/名称排序仅覆盖保留候选，历史并非完整。"));
+            }
+        }
+        outcome.hits.extend(hits);
+    }
 }
 
 fn remote_with_cache(
@@ -1101,8 +1175,9 @@ fn scan_local_with_store(
         .into_iter()
         .map(|mark| (mark.path.clone(), mark))
         .collect::<HashMap<_, _>>();
-    let files = catalog::scan_roots(std::slice::from_ref(&root), &collected, cancel)
-        .map_err(|_| "已取消本地来源检索。".to_owned())?;
+    let files =
+        catalog::scan_roots_with_depth(std::slice::from_ref(&root), &collected, Some(8), cancel)
+            .map_err(|_| "已取消本地来源检索。".to_owned())?;
     let source = Source::Local(root.clone());
     let mut coverage = Coverage::new(source.clone());
     coverage.observed = files.files.len();
@@ -1361,6 +1436,19 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     #[test]
+    fn fair_budget_redistributes_small_sources_and_preserves_large_ones() {
+        assert_eq!(fair_shares(&[2, 100_000], 20_000), [2, 19_998]);
+        assert_eq!(fair_shares(&[100_000, 2], 20_000), [19_998, 2]);
+        assert_eq!(
+            fair_shares(&[100_000, 100_000, 1], 20_000),
+            [10_000, 9_999, 1]
+        );
+        assert_eq!(fair_shares(&[0, 4, 0], 20_000), [0, 4, 0]);
+        assert_eq!(fair_shares(&[4, 4, 4], 2), [1, 1, 0]);
+        assert!(fair_shares(&[], 20_000).is_empty());
+    }
+
+    #[test]
     fn directory_identity_roundtrips_raw_names_and_rejects_revoked_grants() {
         let root = Root {
             path: "/reports".into(),
@@ -1543,6 +1631,67 @@ mod tests {
             "revoked source cache is discarded"
         );
         cache.clear();
+    }
+
+    #[test]
+    fn shared_retention_keeps_latest_per_location_before_oldest_sort() {
+        let mut outcome = Outcome::default();
+        for (label, count) in [("large", 8), ("small", 1)] {
+            let root = RemoteLocation::parse(&format!("sftp://alice@host.example/{label}"))
+                .unwrap()
+                .unwrap();
+            let source = Source::Sftp(root.clone());
+            let inventory = remote_search::Outcome {
+                hits: (0..count)
+                    .map(|i| remote_search::Hit {
+                        root: root.clone(),
+                        target: root
+                            .child(std::ffi::OsStr::new(&format!("{i}.md")))
+                            .unwrap(),
+                        name: format!("{i}.md"),
+                        relative: format!("{i}.md"),
+                        detail: String::new(),
+                        line: None,
+                        modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64)),
+                        rank: 0,
+                        bytes: Some(1),
+                        git_tracked: false,
+                    })
+                    .collect(),
+                observed: count,
+                ..remote_search::Outcome::default()
+            };
+            let (hits, coverage) = remote_result(
+                &source,
+                &Request::default(),
+                inventory,
+                &HashMap::new(),
+                None,
+            );
+            outcome.hits.extend(hits);
+            outcome.coverage.push(coverage);
+        }
+        retain_fair_inventory(&mut outcome, 4);
+        sort_hits(&mut outcome.hits, Sort::Oldest);
+        assert_eq!(outcome.hits.len(), 4);
+        assert_eq!(
+            outcome.hits[0].name, "0.md",
+            "small source survives, then requested order applies"
+        );
+        let large = outcome
+            .hits
+            .iter()
+            .filter(|h| h.source == outcome.coverage[0].source)
+            .map(|h| h.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(large, ["5.md", "6.md", "7.md"]);
+        assert!(outcome.truncated && outcome.coverage[0].partial);
+        assert!(
+            outcome.coverage[0]
+                .errors
+                .iter()
+                .any(|e| e.contains("历史并非完整"))
+        );
     }
 
     #[test]

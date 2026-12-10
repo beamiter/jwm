@@ -398,7 +398,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            15
+            super::super::SCHEMA_VERSION
         );
         let root = "sftp://alice@host.example/reports";
         store.add_remote_source(space, root).unwrap();

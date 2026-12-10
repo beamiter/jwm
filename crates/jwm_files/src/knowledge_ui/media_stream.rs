@@ -12,6 +12,7 @@ use std::{
 };
 
 struct Frame {
+    timing: Option<(i64, i64)>,
     width: i32,
     height: i32,
     stride: usize,
@@ -32,6 +33,7 @@ mod imp {
         pub(super) timer: RefCell<Option<glib::SourceId>>,
         pub(super) rate: Cell<f64>,
         pub(super) pending_rate: Cell<bool>,
+        pub(super) frame_timing: Cell<Option<(i64, i64)>>,
     }
     impl Default for Stream {
         fn default() -> Self {
@@ -41,6 +43,7 @@ mod imp {
                 timer: RefCell::default(),
                 rate: Cell::new(1.0),
                 pending_rate: Cell::default(),
+                frame_timing: Cell::new(None),
             }
         }
     }
@@ -312,6 +315,7 @@ impl Stream {
                 frame.stride,
             );
             self.imp().texture.replace(Some(texture.upcast()));
+            self.imp().frame_timing.set(frame.timing);
             if resized {
                 self.invalidate_size();
             }
@@ -343,6 +347,11 @@ impl Stream {
         }
     }
 
+    /// Actual displayed sample PTS mapped to stream time and caps nominal interval.
+    /// A nominal caps rate does not guarantee constant-frame-rate source timestamps.
+    pub(in crate::knowledge_ui) fn displayed_frame_timing(&self) -> Option<(i64, i64)> {
+        self.imp().frame_timing.get()
+    }
     pub(crate) fn clear(&self) {
         if let Some(timer) = self.imp().timer.take() {
             timer.remove();
@@ -354,6 +363,7 @@ impl Stream {
             self.unprepared();
         }
         self.imp().texture.take();
+        self.imp().frame_timing.set(None);
         self.invalidate_contents();
     }
 }
@@ -372,7 +382,23 @@ fn publish(
     if bytes.len() > 16 * 1024 * 1024 {
         return Err(gst::FlowError::Error);
     }
+    let fps = info.fps();
+    let timing = buffer.pts().and_then(|pts| {
+        // Container edit lists can offset raw buffer PTS (e.g. H264 B frames).
+        // Seek positions use stream time, so map the displayed sample through
+        // its actual segment rather than adding the raw timestamp offset.
+        let pts = sample
+            .segment()?
+            .downcast_ref::<gst::ClockTime>()?
+            .to_stream_time(pts)?;
+        if fps.numer() <= 0 || fps.denom() <= 0 {
+            return None;
+        }
+        let interval = (1_000_000i64.checked_mul(i64::from(fps.denom()))?) / i64::from(fps.numer());
+        (interval > 0).then_some((i64::try_from(pts.useconds()).ok()?, interval))
+    });
     *output.lock().map_err(|_| gst::FlowError::Error)? = Some(Frame {
+        timing,
         width: info.width() as i32,
         height: info.height() as i32,
         stride,

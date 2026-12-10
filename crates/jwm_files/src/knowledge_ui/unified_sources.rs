@@ -1,7 +1,9 @@
 //! In-window browsing and search across the space's local and SFTP grants.
 
+mod actions;
 mod batch;
 mod compare;
+mod export;
 mod gallery;
 pub(in crate::knowledge_ui) mod preferences;
 
@@ -15,11 +17,14 @@ use jwm_file_core::Cancellation;
 use jwm_knowledge::store::{AssetLabel, Root, SpaceId};
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     rc::{Rc, Weak},
+    time::{Duration, Instant},
 };
 
 const PAGE_SIZE: usize = 80;
+const REFRESH_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) enum Location {
@@ -87,6 +92,13 @@ struct Grants {
     sftp: Vec<String>,
 }
 
+struct SourceStatus {
+    observed: usize,
+    stale: bool,
+    partial: bool,
+    failed: bool,
+}
+
 pub(super) struct Pane {
     parent: glib::WeakRef<gtk::ApplicationWindow>,
     pages: gtk::Stack,
@@ -111,7 +123,9 @@ pub(super) struct Pane {
     results: gtk::Stack,
     gallery: Rc<gallery::Gallery>,
     summary: gtk::Label,
+    export_current: gtk::Button,
     coverage: gtk::Label,
+    source_status: RefCell<HashMap<String, SourceStatus>>,
     previous: gtk::Button,
     next: gtk::Button,
     page_number: gtk::Label,
@@ -122,6 +136,7 @@ pub(super) struct Pane {
     expand: gtk::ToggleButton,
     dismiss: gtk::Button,
     preview_link: gtk::Button,
+    actions: actions::Actions,
     header: gtk::Box,
     browse_column: gtk::Box,
     dismissed: Cell<bool>,
@@ -139,6 +154,7 @@ pub(super) struct Pane {
     cached_space: Cell<Option<SpaceId>>,
     rebuilding: Cell<bool>,
     requested: RefCell<Option<Preferences>>,
+    last_scan: Cell<Option<Instant>>,
     scan: RefCell<Option<gio::Cancellable>>,
     reading: RefCell<Option<Cancellation>>,
     hits: RefCell<Vec<model::Hit>>,
@@ -242,8 +258,14 @@ impl Pane {
         header.append(&filters);
 
         let summary = caption("jwm-knowledge-unified-summary");
+        summary.set_hexpand(true);
         let coverage = caption("jwm-knowledge-unified-coverage");
-        header.append(&summary);
+        let summary_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let export_current = button("导出列表摘要…", "export-review");
+        export_current.set_sensitive(false);
+        summary_bar.append(&summary);
+        summary_bar.append(&export_current);
+        header.append(&summary_bar);
         let scope_details = gtk::Expander::builder()
             .label("来源覆盖与状态")
             .child(&coverage)
@@ -302,11 +324,13 @@ impl Pane {
         let expand = gtk::ToggleButton::with_label("全屏阅读");
         expand.set_widget_name("jwm-knowledge-unified-fullscreen");
         let preview_link = button("复制引用", "preview-reference");
+        let actions = actions::Actions::new();
         let dismiss = button("关闭预览", "preview-close");
         preview_tools.append(&earlier);
         preview_tools.append(&later);
         preview_tools.append(&expand);
         preview_tools.append(&preview_link);
+        preview_tools.append(actions.widget());
         preview_tools.append(&dismiss);
         preview_tools.set_visible(false);
         let reading = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -348,7 +372,9 @@ impl Pane {
             results,
             gallery,
             summary,
+            export_current,
             coverage,
+            source_status: RefCell::default(),
             previous,
             next,
             page_number,
@@ -359,6 +385,7 @@ impl Pane {
             expand,
             dismiss,
             preview_link,
+            actions,
             header,
             browse_column: list,
             dismissed: Cell::default(),
@@ -376,6 +403,7 @@ impl Pane {
             cached_space: Cell::default(),
             rebuilding: Cell::default(),
             requested: RefCell::default(),
+            last_scan: Cell::default(),
             scan: RefCell::default(),
             reading: RefCell::default(),
             hits: RefCell::default(),
@@ -389,6 +417,25 @@ impl Pane {
         self.batch.connect(self);
         self.gallery.connect(self);
         self.connect_preview_tools();
+        self.actions.connect(self);
+        let weak = Rc::downgrade(self);
+        self.export_current.connect_clicked(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                export::current(&pane);
+            }
+        });
+        if let Some(parent) = self.parent.upgrade() {
+            let weak = Rc::downgrade(self);
+            parent.connect_is_active_notify(move |window| {
+                if window.is_active()
+                    && let Some(pane) = weak.upgrade().filter(|pane| {
+                        *pane.location.borrow() == Location::All && pane.results.is_mapped()
+                    })
+                {
+                    pane.refresh_if_stale();
+                }
+            });
+        }
         let remote = remote_sources::Embedded::new(view);
         self.pages.add_named(remote.widget(), Some("sftp"));
         let _ = self.remote.set(remote);
@@ -547,47 +594,75 @@ impl Pane {
                 self.cache.replace(model::Cache::default());
             }
             self.grants.replace(grants.clone());
-            self.render_scope_options(grants.as_ref());
+            self.render_scope_options();
             if let Some(remote) = self.remote.get() {
                 remote.refresh_saved_sources();
             }
         }
-        self.rebuilding.set(true);
+        self.render_location_options(&state.location);
+        self.apply_location(view, state);
+    }
+
+    fn render_location_options(&self, location: &Location) {
+        let rebuilding = self.rebuilding.replace(true);
+        let grants = self.grants.borrow();
         self.locations.remove_all();
         self.locations.append(Some("local"), "本地来源");
         self.locations.append(Some("all"), "全部位置");
-        if let Some(grants) = &grants {
+        if let Some(grants) = grants.as_ref() {
             for uri in &grants.sftp {
                 if let Some(Ok(root)) = RemoteLocation::parse(uri) {
                     self.locations
-                        .append(Some(uri), &model::Source::Sftp(root).label());
+                        .append(Some(uri), &self.source_title(&model::Source::Sftp(root)));
                 }
             }
         }
         self.locations.set_sensitive(grants.is_some());
-        self.locations.set_active_id(Some(match &state.location {
+        self.locations.set_active_id(Some(match location {
             Location::Local => "local",
             Location::All => "all",
             Location::Sftp(uri) if grants.is_some() => uri,
             Location::Sftp(_) => "local",
         }));
-        self.rebuilding.set(false);
-        self.apply_location(view, state);
+        self.rebuilding.set(rebuilding);
     }
 
-    fn render_scope_options(&self, grants: Option<&Grants>) {
-        self.rebuilding.set(true);
+    fn render_scope_options(&self) {
+        let rebuilding = self.rebuilding.replace(true);
+        let selection = self.scope.active_id();
         self.scope.remove_all();
         self.scope.append(Some("all"), "查询全部位置");
         self.scope.append(Some("local"), "仅本地");
         self.scope.append(Some("sftp"), "仅 SSH");
-        if grants.is_some() {
-            for source in self.source_grants() {
-                self.scope.append(Some(&source.key()), &source.label());
-            }
+        for source in self.source_grants() {
+            self.scope
+                .append(Some(&source.key()), &self.source_title(&source));
         }
         self.scope.set_active_id(Some("all"));
-        self.rebuilding.set(false);
+        if let Some(selection) = selection.as_deref()
+            && !self.scope.set_active_id(Some(selection))
+        {
+            self.scope.append(Some(selection), "已移除的来源");
+            self.scope.set_active_id(Some(selection));
+        }
+        self.rebuilding.set(rebuilding);
+    }
+
+    fn source_title(&self, source: &model::Source) -> String {
+        let label = source.label();
+        let status = self.source_status.borrow();
+        let Some(status) = status.get(&source.key()) else {
+            return label;
+        };
+        if status.stale {
+            format!("{label} · {} · 缓存", status.observed)
+        } else if status.failed && status.observed == 0 {
+            format!("{label} · 不可用")
+        } else if status.partial {
+            format!("{label} · {} · 部分", status.observed)
+        } else {
+            format!("{label} · {}", status.observed)
+        }
     }
 
     fn source_grants(&self) -> Vec<model::Source> {
@@ -691,7 +766,7 @@ impl Pane {
                 if self.requested.borrow().as_ref() != Some(&state.unified_preferences) {
                     self.restore(&state.unified_preferences);
                     self.scan(state.unified_preferences.clone(), true);
-                } else if changed {
+                } else if changed && !self.refresh_if_stale() {
                     self.render_hits(true);
                 }
             }
@@ -942,6 +1017,22 @@ impl Pane {
         }
     }
 
+    fn refresh_if_stale(self: &Rc<Self>) -> bool {
+        if self.scan.borrow().is_some()
+            || self
+                .last_scan
+                .get()
+                .is_some_and(|checked| checked.elapsed() < REFRESH_AFTER)
+        {
+            return false;
+        }
+        let Some(settings) = self.requested.borrow().clone() else {
+            return false;
+        };
+        self.scan(settings, true);
+        true
+    }
+
     pub(super) fn marks_changed(self: &Rc<Self>, space: Option<SpaceId>) {
         if space.is_some() && self.space() == space && *self.location.borrow() == Location::All {
             let weak = Rc::downgrade(self);
@@ -1030,9 +1121,12 @@ impl Pane {
         self.batch.reset();
         self.gallery.clear();
         self.navigation.borrow_mut().clear();
+        self.source_status.borrow_mut().clear();
         self.dismissed.set(false);
         self.requested.take();
+        self.last_scan.set(None);
         self.hits.borrow_mut().clear();
+        self.export_current.set_sensitive(false);
         self.selected.take();
         self.offset.set(0);
         self.rebuilding.set(true);
@@ -1118,6 +1212,7 @@ impl Pane {
     }
 
     fn show_outcome(self: &Rc<Self>, outcome: model::Outcome) {
+        self.last_scan.set(Some(Instant::now()));
         if !self.dismissed.get()
             && self.selected.borrow().is_none()
             && self
@@ -1151,6 +1246,22 @@ impl Pane {
             summary.push_str(" · 结果已截断");
         }
         self.summary.set_text(&summary);
+        {
+            let mut status = self.source_status.borrow_mut();
+            for entry in &outcome.coverage {
+                status.insert(
+                    entry.source.key(),
+                    SourceStatus {
+                        observed: entry.observed,
+                        stale: entry.stale,
+                        partial: entry.partial || entry.git_partial,
+                        failed: !entry.errors.is_empty(),
+                    },
+                );
+            }
+        }
+        self.render_location_options(&self.location.borrow());
+        self.render_scope_options();
         self.coverage.set_text(
             &outcome
                 .coverage
@@ -1176,6 +1287,7 @@ impl Pane {
         self.rebuilding.set(true);
         clear_rows(&self.rows);
         let hits = self.hits.borrow();
+        self.export_current.set_sensitive(!hits.is_empty());
         let selected = self.selected.borrow();
         if reselect
             && let Some(key) = selected.as_ref()

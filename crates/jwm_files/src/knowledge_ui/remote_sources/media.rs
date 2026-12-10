@@ -344,6 +344,7 @@ pub(super) struct Pane {
     play: gtk::Button,
     rate: gtk::ComboBoxText,
     status: gtk::Label,
+    review: Rc<crate::knowledge_ui::media_review::Pane>,
     stream: RefCell<Option<Stream>>,
     bridge: RefCell<Option<Bridge>>,
     cancel: RefCell<Option<gio::Cancellable>>,
@@ -385,6 +386,8 @@ impl Pane {
         page.append(&icon);
         let controls = gtk::MediaControls::new(None::<&gtk::MediaStream>);
         page.append(&controls);
+        let review = crate::knowledge_ui::media_review::Pane::new();
+        page.append(review.widget());
         let pane = Rc::new(Self {
             page,
             video,
@@ -393,6 +396,7 @@ impl Pane {
             play,
             rate,
             status,
+            review,
             stream: RefCell::default(),
             bridge: RefCell::default(),
             cancel: RefCell::default(),
@@ -486,6 +490,7 @@ impl Pane {
                             pane.sync();
                         }
                     });
+                    pane.review.set_stream(Some(&stream));
                     pane.stream.replace(Some(stream.clone()));
                     pane.video.set_media_stream(Some(&stream));
                     pane.controls.set_media_stream(Some(&stream));
@@ -535,6 +540,7 @@ impl Pane {
     }
 
     pub(super) fn clear(&self) {
+        self.review.clear();
         self.epoch.set(self.epoch.get().wrapping_add(1));
         if let Some(stream) = self.stream.take() {
             stream.pause();
@@ -789,4 +795,79 @@ mod tests {
         assert!(pane.bridge.borrow().is_none());
         window.close();
     }
+}
+
+// Read-only access to the exact authenticated preview already mounted in a comparison.
+impl super::Embedded {
+    pub(in crate::knowledge_ui) fn comparison_media(&self) -> Option<gtk::MediaStream> {
+        self.session
+            .borrow()
+            .as_ref()?
+            .media
+            .stream
+            .borrow()
+            .as_ref()
+            .map(|stream| stream.clone().upcast())
+    }
+    pub(in crate::knowledge_ui) fn comparison_text(&self) -> Option<String> {
+        let session = self.session.borrow();
+        let session = session.as_ref()?;
+        if session.pending.borrow().is_some()
+            || session.preview.visible_child_name().as_deref() != Some("text")
+        {
+            return None;
+        }
+        session.document.comparison_text()
+    }
+    pub(in crate::knowledge_ui) fn comparison_scroll(&self) -> Option<gtk::Adjustment> {
+        self.session.borrow().as_ref()?.document.comparison_scroll()
+    }
+    pub(in crate::knowledge_ui) fn comparison_web(
+        &self,
+    ) -> Option<Rc<crate::knowledge_ui::source_browser::preview::web::Pane>> {
+        Some(self.session.borrow().as_ref()?.web.clone())
+    }
+}
+
+impl super::Embedded {
+    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gtk::gdk::Texture> {
+        let session = self.session.borrow();
+        let session = session.as_ref()?;
+        if session.pending.borrow().is_some()
+            || session.preview.visible_child_name().as_deref() != Some("image")
+        {
+            return None;
+        }
+        session.image.comparison_texture()
+    }
+}
+
+/// Owns one verified seekable relay; dropping it cancels sockets and remote reads.
+pub(in crate::knowledge_ui) struct GalleryRelay {
+    _bridge: Bridge,
+}
+
+pub(in crate::knowledge_ui) async fn gallery_relay(
+    space: jwm_knowledge::store::SpaceId,
+    root: &RemoteLocation,
+    target: &RemoteLocation,
+    cancel: &gio::Cancellable,
+) -> Result<(GalleryRelay, String), String> {
+    if !super::within(root, target) {
+        return Err("视频不在已授权的远程来源中。".into());
+    }
+    let witness = super::marks::Target {
+        root: root.clone(),
+        location: target.clone(),
+        kind: crate::remote_location::RemoteEntryKind::File,
+    };
+    super::verify_saved_root(space, root).await?;
+    super::marks::verify(&witness, cancel).await?;
+    let (bridge, url, _) = start(target, cancel).await?;
+    super::marks::verify(&witness, cancel).await?;
+    super::verify_saved_root(space, root).await?;
+    if cancel.is_cancelled() {
+        return Err("视频预览已取消。".into());
+    }
+    Ok((GalleryRelay { _bridge: bridge }, url))
 }

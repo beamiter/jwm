@@ -44,6 +44,7 @@ const TABLES: &[(&str, &str)] = &[
     ("smart_collection", "SELECT space_id, name, query FROM smart_collections ORDER BY space_id, name"),
     ("remote_mark", "SELECT space_id,root,uri,starred,label,note,updated_at FROM remote_marks ORDER BY space_id,root,uri"),
     ("remote_source", "SELECT space_id, uri FROM remote_sources ORDER BY space_id, uri"),
+    ("remote_ssh_profile", "SELECT space_id, uri, alias, profile FROM remote_ssh_profiles ORDER BY space_id, uri"),
     ("recent_source", "SELECT space_id, kind, root AS root_hex, root_identity AS root_identity_hex, target AS target_hex, file_identity AS file_identity_hex, opened FROM recent_sources ORDER BY space_id, opened DESC"),
     ("source_view", "SELECT space_id, name, settings FROM source_views ORDER BY space_id, name"),
     ("source_mark", "SELECT space_id, root_id, path AS path_hex, starred, label, note, updated_at FROM source_marks ORDER BY space_id, path"),
