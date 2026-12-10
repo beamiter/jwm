@@ -3524,6 +3524,29 @@ impl<C: CompositorConnection> Compositor<C> {
                     panel::volume_grip(row, text_x, slider.span, slider.level, slider.pressed)?;
                 Some((grip, slider, text_x + slider.span[0], row))
             });
+            if log::log_enabled!(target: "ui_frame_trace", log::Level::Debug)
+                && let Some(slider) = overlay.brightness_slider
+                && let Some(row) = panel::contents_scrolled(
+                    [x, y, panel_w, panel_h],
+                    &raw_sizes,
+                    overlay.items.len(),
+                    Some(slider.row),
+                    None,
+                    overlay.list_viewport,
+                )
+                .selection
+                && let Some([text_x, _]) = layout.items
+            {
+                let track_x = text_x + slider.span[0];
+                let [_, row_y, _, row_h] = row;
+                log::debug!(
+                    target: "ui_frame_trace",
+                    "brightness_track x={track_x} w={} y={row_y} h={row_h} level={} pressed={}",
+                    slider.span[1],
+                    slider.level,
+                    slider.pressed,
+                );
+            }
             let volume_cutout = volume_grip
                 .and_then(|(_, slider, _, _)| layout.volume_ink_cutout(slider.row, slider.span));
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));

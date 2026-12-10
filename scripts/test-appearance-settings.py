@@ -46,6 +46,7 @@ def main():
     parser.add_argument("--probe-scroll-press",action="store_true",help="Verify real scrollbar hold and release")
     parser.add_argument("--probe-toolbar-glass",action="store_true",help="Verify screenshot editor toolbar active and hover optics")
     parser.add_argument("--probe-dnd-switch",action="store_true",help="Verify real DND state and glass thumb travel")
+    parser.add_argument("--probe-brightness",action="store_true",help="Exercise the real brightness slider without hardware")
     parser.add_argument("--probe-volume-grip",action="store_true",help="Verify Glass volume gestures with a private audio tool")
     parser.add_argument("--require-volume-rail-pixels", action="store_true",
                         help="Require visible filled and empty rounded rail segments")
@@ -65,7 +66,7 @@ def main():
     for key,leaf in (("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_STATE_HOME","state"),("XDG_DATA_HOME","data"),("XDG_CACHE_HOME","cache"),("XDG_RUNTIME_DIR","runtime")):
         path=private/leaf;path.mkdir(mode=0o700);env[key]=str(path)
     env.update(LIBGL_ALWAYS_SOFTWARE="1",WINIT_UNIX_BACKEND="x11",JWM_COMPOSITOR_API="glx",RUST_LOG="warn",GTK_A11Y="none",GTK_USE_PORTAL="0")
-    if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass or args.probe_dnd_switch or args.probe_volume_grip:env["RUST_LOG"]="warn,ui_frame_trace=debug"
+    if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass or args.probe_dnd_switch or args.probe_volume_grip or args.probe_brightness:env["RUST_LOG"]="warn,ui_frame_trace=debug"
     if args.probe_volume_grip:
         audio = private / "volume-fixture"
         audio.mkdir(mode=0o700)
@@ -76,6 +77,15 @@ def main():
             target.chmod(0o700)
         env["JWM_VOLUME_FIXTURE_ROOT"] = str(audio)
         env["PATH"] = str(audio) + os.pathsep + os.defpath
+    if args.probe_brightness:
+        brightness = private / "brightness-fixture"
+        brightness.mkdir(mode=0o700)
+        (brightness / "state.json").write_text(json.dumps({"raw": 3, "writes": []}))
+        target = brightness / "brightnessctl"
+        shutil.copyfile(ROOT / "scripts/fixtures/private-brightnessctl.py", target)
+        target.chmod(0o700)
+        env["JWM_BRIGHTNESS_FIXTURE_ROOT"] = str(brightness)
+        env["PATH"] = str(brightness) + os.pathsep + os.defpath
     if args.font_dir:
         from xml.sax.saxutils import escape
         fontconfig=private/"fontconfig.xml"
@@ -176,6 +186,45 @@ def main():
                 if hits:
                     return hits[0]
             return None
+        if args.probe_brightness:
+            trace = wait(owned_trace, "owned renderer log for brightness")
+            pattern = re.compile(r"brightness_track x=([0-9.]+) w=([0-9.]+) y=([0-9.]+) h=([0-9.]+) level=(\d+) pressed=(true|false)")
+            def bounds(level, pressed):
+                candidates = [p for p in pattern.findall(trace.read_text())
+                              if int(p[4]) == level and (p[5] == "true") == pressed]
+                return tuple(map(float, candidates[-1][:4])) if candidates else None
+            def brightness_state():
+                return json.loads((brightness / "state.json").read_text())
+            def pointer_track(rect, fraction, *args):
+                x, w, y, h = rect
+                subprocess.run(["xdotool", "mousemove", str(round(x + w * fraction)),
+                                str(round(y + h * .5)), *args], env=env, check=True, timeout=5)
+            fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "glass"})
+            wait(lambda: query("get_ui_theme")["theme"] == "glass", "glass theme")
+            key("alt+F10")
+            wait(lambda: query("get_system_ui")["kind"] == "control_center", "control center")
+            for _ in range(15):
+                if bounds(20, False):
+                    break
+                key("Down")
+            wait(lambda: bounds(20, False), "painted native brightness row")
+            time.sleep(.6)
+            untouched = brightness_state()
+            assert untouched == {"raw": 3, "writes": []}, untouched
+            pointer_track(bounds(20, False), .54, "mousedown", "1")
+            wait(lambda: brightness_state()["raw"] == 8, "brightness press wrote raw 8/15")
+            held = wait(lambda: bounds(53, True), "53 percent receipt after quantized press")
+            pointer_track(held, .79)
+            wait(lambda: brightness_state()["raw"] == 12, "brightness drag wrote raw 12/15")
+            wait(lambda: bounds(80, True), "80 percent receipt after quantized drag")
+            before_release = brightness_state()
+            subprocess.run(["xdotool", "mouseup", "1"], env=env, check=True, timeout=5)
+            wait(lambda: bounds(80, False), "brightness pointer released")
+            assert brightness_state() == before_release
+            capture("brightness-x11-released")
+            report.update(status="native_brightness_pointer_verified", backlight=before_release,
+                          physical_backlight=False)
+            return
         if args.probe_volume_grip:
             render_trace = wait(owned_trace, "fixture's owned renderer log")
             number = r"(-?[0-9.]+)"

@@ -3853,10 +3853,11 @@ impl SystemUiState {
         )
     }
 
-    /// Carry the visible volume track and displayed level to the compositor.
-    pub(crate) fn volume_track_at_visible_row(
+    /// Carry one visible slider track and displayed level to the compositor.
+    pub(crate) fn control_track_at_visible_row(
         &self,
         row: usize,
+        kind: ControlKind,
         font_description: &str,
         pixel_size: f32,
     ) -> Option<([f32; 2], u8)> {
@@ -3864,7 +3865,7 @@ impl SystemUiState {
             return None;
         };
         let entry = entries.get(self.visible_row_target(row)?)?;
-        if entry.kind != ControlKind::Volume {
+        if entry.kind != kind || !matches!(kind, ControlKind::Volume | ControlKind::Brightness) {
             return None;
         }
         let (start, span) = slider_track_span(
@@ -3874,7 +3875,7 @@ impl SystemUiState {
             font_description,
             pixel_size,
         )?;
-        let level = if entry.enabled {
+        let level = if kind == ControlKind::Volume && entry.enabled {
             0
         } else {
             entry.percent.min(100)

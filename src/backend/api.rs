@@ -1223,6 +1223,7 @@ pub struct SystemUiOverlay {
     pub dnd_switch: Option<(usize, bool, u32)>,
     /// Existing volume track only; no new input target.
     pub volume_slider: Option<SystemUiVolumeSlider>,
+    pub brightness_slider: Option<SystemUiVolumeSlider>,
     /// A fractional first row plus one guard row for continuous list scrolling.
     /// Appended status/prompt rows stay below this scrolling region.
     pub list_viewport: Option<SystemUiListViewport>,
