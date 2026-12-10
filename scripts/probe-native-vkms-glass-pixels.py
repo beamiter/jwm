@@ -141,6 +141,7 @@ def exercise():
     report = {"status": "native_vkms_glass_dnd_pixels_verified",
               "scope": "actual_wayland_udev_vkms_wlr_screencopy",
               "interaction": "ipc", "physical_display": False,
+              "drm_metadata_access": "direct_private_vkms_inode",
               "output": head, "switch_rect": first, "changed_pixels": changed}
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
     assert changed >= 100, report

@@ -28,15 +28,22 @@ if [[ -d /dev/input ]]; then
     mount -t tmpfs -o mode=0755,nodev tmpfs /dev/input
 fi
 mount -t tmpfs -o mode=0755 tmpfs /dev/dri
-touch "$card"
-mount --bind "$target" "$card"
+# Same VKMS dev_t, but a fresh inode inside this mount namespace only.
+# This control compares normal direct DRM access with the prior seatd-only
+# run, without chmod/chown of the bound host device or exposing any other card.
+read -r major_hex minor_hex < <(stat -c '%t %T' "$target")
+[[ $major_hex =~ ^[[:xdigit:]]+$ && $minor_hex =~ ^[[:xdigit:]]+$ ]]
+mknod -m 0600 "$card" c "$((16#$major_hex))" "$((16#$minor_hex))"
+chown "$runner" "$card"
+[[ $(stat -c '%d:%i' "$card") != "$(stat -c '%d:%i' "$target")" ]]
+[[ $(stat -c '%t:%T' "$card") == "$(stat -c '%t:%T' "$target")" ]]
 shopt -s nullglob
 input_nodes=(/dev/input/*)
 (("${#input_nodes[@]}" == 0))
 visible=(/dev/dri/*)
 (("${#visible[@]}" == 1))
 [[ ${visible[0]} == "$card" && -c "$card" ]]
-printf 'isolated device: %s\n' "$card" | tee "$proof/isolated-device.txt"
+printf 'isolated device: %s (private inode with direct fixture owner access)\n' "$card" | tee "$proof/isolated-device.txt"
 
 runtime=$scratch/runtime
 home=$scratch/home
