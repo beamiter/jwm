@@ -990,10 +990,10 @@ mod tests {
     fn find<T: IsA<gtk::Widget> + Clone + 'static>(root: &gtk::Widget, name: &str) -> Option<T> {
         let mut pending = vec![root.clone()];
         while let Some(widget) = pending.pop() {
-            if widget.widget_name() == name {
-                if let Ok(typed) = widget.clone().downcast::<T>() {
-                    return Some(typed);
-                }
+            if widget.widget_name() == name
+                && let Ok(typed) = widget.clone().downcast::<T>()
+            {
+                return Some(typed);
             }
             let mut child = widget.first_child();
             while let Some(widget) = child {
