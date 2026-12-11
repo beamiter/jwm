@@ -116,10 +116,40 @@ def main():
                 capture(theme + "-down")
                 key("Up")
                 capture(theme + "-up")
+
+                # Fixed private shell, with Applications focused again. Verify
+                # the actual selected row and only then send an adjusting key.
+                for _ in range(14):
+                    key("Down")
+                bar_snapshot = theme + "-bar-margin"
+                capture(bar_snapshot)
+                row_image = out / (bar_snapshot + "-row.png")
+                subprocess.run(["convert", str(out / (bar_snapshot + ".png")),
+                                "-crop", "245x18+55+373", "+repage", str(row_image)],
+                               env=env, check=True, timeout=5)
+                label = subprocess.check_output(
+                    ["tesseract", str(row_image), "stdout", "--psm", "7"],
+                    env=env, text=True, stderr=subprocess.DEVNULL, timeout=12)
+                assert "bar margin" in label.lower(), label
+                def padding():
+                    import tomllib
+                    return tomllib.loads(config.read_text())["appearance"].get("status_bar_padding", 5)
+
+                original = padding()
+                assert 2 <= original <= 30, original
+                key("Right")
+                wait(lambda: padding() == original + 2, "Right saved private bar margin")
+                try:
+                    capture(theme + "-bar-margin-increased")
+                finally:
+                    key("Left")
+                    wait(lambda: padding() == original, "Left restored private bar margin")
+                capture(theme + "-bar-margin-restored")
                 key("Escape")
                 wait(lambda: not query("get_system_ui")["active"], "Esc closed compact Hub")
             report.update(status="compact_hint_frames_captured", viewport=[800, 600],
-                          themes=["glass", "paper"], input="xdotool native X11")
+                          themes=["glass", "paper"], input="xdotool native X11",
+                          private_bar_margin="increased and restored")
             return
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         if args.probe_initial:

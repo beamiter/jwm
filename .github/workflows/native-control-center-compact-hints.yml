@@ -24,7 +24,7 @@ jobs:
             libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
             libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libegl1-mesa-dev libgl1-mesa-dri libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            xvfb xauth xserver-xephyr dbus-x11 xdotool x11-utils imagemagick fonts-dejavu-core xdg-terminal-exec
+            xvfb xauth xserver-xephyr dbus-x11 xdotool x11-utils imagemagick fonts-dejavu-core xdg-terminal-exec tesseract-ocr tesseract-ocr-eng
       - name: Capture both themes at 800x600 after real arrow keys
         shell: bash
         run: |
