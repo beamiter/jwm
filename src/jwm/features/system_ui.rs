@@ -1171,6 +1171,28 @@ fn slider_row_text(kind: ControlKind, percent: u8, enabled: bool) -> String {
     format!("{prefix}{bar}{suffix}")
 }
 
+/// Return the exact font-measured rail span shared by pointer math and
+/// later optional Glass presentation. Keep this valid without icon fonts.
+fn slider_track_span(
+    kind: ControlKind,
+    percent: u8,
+    enabled: bool,
+    font_description: &str,
+    pixel_size: f32,
+) -> Option<(f32, f32)> {
+    let (mut prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
+    if kind == ControlKind::Brightness {
+        use_brightness_icon_fallback(&mut prefix, font_description);
+    }
+    let measure = |text: &str| {
+        crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
+            as f32
+    };
+    let bar_start = measure(&prefix) - TEXT_PAD;
+    let bar_span = measure(&bar) - 2.0 * TEXT_PAD;
+    (bar_span > 0.0).then_some((bar_start, bar_span))
+}
+
 /// The percent a pointer at `text_x` sets on a slider.
 ///
 /// `text_x` is the pointer's offset into the row's text texture. The bar's
@@ -1191,19 +1213,8 @@ fn slider_value_from_x(
     pixel_size: f32,
     clamp: bool,
 ) -> Option<u8> {
-    let (mut prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
-    if kind == ControlKind::Brightness {
-        use_brightness_icon_fallback(&mut prefix, font_description);
-    }
-    let measure = |text: &str| {
-        crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
-            as f32
-    };
-    let bar_start = measure(&prefix) - TEXT_PAD;
-    let bar_span = measure(&bar) - 2.0 * TEXT_PAD;
-    if bar_span <= 0.0 {
-        return None;
-    }
+    let (bar_start, bar_span) =
+        slider_track_span(kind, percent, enabled, font_description, pixel_size)?;
     let offset = text_x - bar_start;
     if !clamp && !(0.0..=bar_span).contains(&offset) {
         return None;
@@ -9536,6 +9547,25 @@ mod tests {
     /// 192 − TEXT_PAD = 190 px, spanning 240 − 2·TEXT_PAD = 236 px.
     fn fallback_font() -> String {
         "x".repeat(1100)
+    }
+
+    #[test]
+    fn shared_slider_spans_match_painted_boundaries_without_icon_fonts() {
+        let font = fallback_font();
+        for (kind, enabled) in [
+            (ControlKind::Volume, false),
+            (ControlKind::Volume, true),
+            (ControlKind::Brightness, false),
+        ] {
+            let (start, span) = slider_track_span(kind, 45, enabled, &font, 18.0).unwrap();
+            let at = |x| slider_value_from_x(kind, 45, enabled, x, &font, 18.0, false);
+            assert_eq!(at(start - 0.5), None);
+            assert_eq!(at(start), Some(0));
+            assert_eq!(at(start + span / 2.0), Some(50));
+            assert_eq!(at(start + span), Some(100));
+            assert_eq!(at(start + span + 0.5), None);
+        }
+        assert!(slider_track_span(ControlKind::NightLight, 0, true, &font, 18.0).is_none());
     }
 
     #[test]
