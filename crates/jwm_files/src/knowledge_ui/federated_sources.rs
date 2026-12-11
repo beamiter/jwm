@@ -19,6 +19,7 @@ use std::{
     path::{Component, Path, PathBuf},
     pin::Pin,
     rc::Rc,
+    sync::Arc,
     task::Poll,
     time::{Duration, Instant, SystemTime},
 };
@@ -373,7 +374,8 @@ pub(super) struct DirectorySummary {
 pub(super) enum Target {
     Local {
         root: Root,
-        file: SourceFile,
+        // Search results are shared by the cache and read-only views.
+        file: Arc<SourceFile>,
     },
     Sftp {
         root: RemoteLocation,
@@ -1372,7 +1374,7 @@ fn scan_local_with_store(
             stale: false,
             target: Target::Local {
                 root: root.clone(),
-                file,
+                file: Arc::new(file),
             },
         });
     }
