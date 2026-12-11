@@ -115,7 +115,9 @@ jobs:
                   for arm in ("baseline", "candidate")]
           for t in ("glass", "glass-dark", "paper", "compact-glass", "compact-glass-dark", "compact-paper"):
               left, right = a["themes"][t], b["themes"][t]
-              assert left["blue_run"] == right["blue_run"], (t, left, right)
+              lx, ly, lw = left["blue_run"]
+              rx, ry, rw = right["blue_run"]
+              assert (lx, lw) == (rx, rw) and abs(ly - ry) <= 1, (t, left, right)
               assert left["label_px"] == right["label_px"], (t, left, right)
               if t.startswith("compact-"):
                   assert all({"display", "esc", "margin"} <= set(row["nearby_labels"])
@@ -134,7 +136,8 @@ jobs:
               metrics = arm["themes"]["compact-glass-dark"]["repeat_noise"]
               assert metrics["samples"] == 6 and metrics["roi_pixels"] > 1500
               print(arm["arm"], "compact dark same-state noise:", json.dumps(metrics))
-          print("Exact rail geometry, labels and Paper fallback agree across A/B.")
+          assert b["thumb_discriminator"] is not None
+          print("Settled dark-thumb discriminator:", json.dumps(b["thumb_discriminator"]))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

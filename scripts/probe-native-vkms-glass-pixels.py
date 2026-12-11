@@ -223,6 +223,54 @@ def exercise():
                 "persistent_dark_ink": sorted(stable), "ever_dark_ink": len(any_hit),
                 "pixel_drift_vs_first": drift,
             }
+    thumb_discriminator = None
+    if os.environ["JWM_COMPACT_RAIL_ARM"] == "candidate":
+        ipc("command", "control_center")
+        wait("closed before dark thumb test", lambda: not ipc("query", "get_system_ui")["active"])
+        ipc("command", "set_config", {"key": "appearance.ui_theme", "value": "glass-dark"})
+        wait("dark thumb theme", lambda: ipc("query", "get_ui_theme")["theme"] == "glass-dark")
+        # The private fixture itself refuses all device destinations except
+        # its own JSON bound in the isolated mount namespace. Never invoke a
+        # real mixer; use the explicitly pinned fake executable.
+        mock_root = Path(os.environ["JWM_VOLUME_FIXTURE_ROOT"]).resolve(strict=True)
+        assert mock_root.name == "volume-fixture" and mock_root.parent.name.startswith("jwm-appearance-")
+        assert audio.resolve() == mock_root / "state.json"
+        original_audio_text = audio.read_text()
+        subprocess.run([str(mock_root / "wpctl"), "set-volume", "@DEFAULT_AUDIO_SINK@", "60%"],
+                       check=True, timeout=4)
+        shifted = json.loads(audio.read_text())
+        assert shifted["level"] == 60 and shifted["writes"] == [["volume", 60]]
+        try:
+            ipc("command", "control_center")
+            wait("panel after isolated mock volume change",
+                 lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
+            def shifted_rail():
+                image, label = capture("compact-dark-level-60")
+                extent = inspect(image, label)["blue_run"]
+                base_extent = themes["compact-glass-dark"]["blue_run"]
+                if extent[0] != base_extent[0] or not 20 <= base_extent[2] - extent[2] <= 42:
+                    return None
+                return image, extent
+            shifted_image, shifted_blue = wait("mock volume 60 drawn at a different thumb position", shifted_rail)
+            bx, by, bw = themes["compact-glass-dark"]["blue_run"]
+            sx, sy, sw = shifted_blue
+            original = themes["compact-glass-dark"]["repeat_noise"]["persistent_dark_ink"]
+            def strong_dark(x, y):
+                return sum(shifted_image.getpixel((x,y))) + 28 < min(
+                    sum(shifted_image.getpixel((x,y-1))), sum(shifted_image.getpixel((x,y+1))))
+            still_fixed = [point for point in original if strong_dark(*point)]
+            moved = [(x,y) for x in range(sx + sw - 12, sx + sw + 15)
+                     for y in range(sy + 5, sy + 13) if strong_dark(x,y)]
+            thumb_discriminator = {
+                "level_75_blue": [bx,by,bw], "level_60_blue": shifted_blue,
+                "level_75_persistent_dark": original, "still_at_old_coordinates": still_fixed,
+                "dark_near_level_60_thumb": moved,
+                "fixture_write": shifted["writes"],
+            }
+        finally:
+            pending = audio.with_name("state-restore.json")
+            pending.write_text(original_audio_text)
+            pending.replace(audio)
     end_state = json.loads(fixture.read_text())
     audio_unchanged = json.loads(audio.read_text()) == original_audio
     report = {
@@ -233,6 +281,7 @@ def exercise():
         "drm_metadata_access": "seatd_only_fixed_geometry",
         "fixture_state_unchanged": end_state == state and audio_unchanged,
         "themes": themes,
+        "thumb_discriminator": thumb_discriminator,
     }
     light, dark, paper = (themes[t] for t in ("glass", "glass-dark", "paper"))
     ok = (end_state == state and audio_unchanged and light["blue_run"][2] >= 110
