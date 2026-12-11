@@ -26,7 +26,7 @@ jobs:
             libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev libseat-dev libinput-dev \
             libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev wayland-utils seatd xwayland grim python3-pil python3-gi python3-gi-cairo tesseract-ocr fonts-dejavu-core
-          revision=361954ee1d52c887ecc8271146c7151e8624ef3b
+          revision=3cb91452f66e66ff330dee4399473cbd92293cdc
           root="$RUNNER_TEMP/exact-dnd-product"
           git worktree add --detach "$root" "$revision"
           test "$(git -C "$root" rev-parse HEAD)" = "$revision"
@@ -93,7 +93,7 @@ jobs:
           host_mnt=$(readlink /proc/self/ns/mnt)
           test "$(git diff --name-only 392345d9e69a591e337cdc7a8591790c366b0ba3 HEAD | sort)" = "$(printf '%s\n' .github/workflows/exact-native-wayland-glass-dnd.yml scripts/probe-native-vkms-dnd-switch.py)"
           binary="$RUNNER_TEMP/exact-dnd-product/target/debug/jwm"
-          printf '%s\n' 361954ee1d52c887ecc8271146c7151e8624ef3b >"$work/source-revision.txt"
+          printf '%s\n' 3cb91452f66e66ff330dee4399473cbd92293cdc >"$work/source-revision.txt"
           sha256sum "$binary" >"$work/binary.sha256"
           python3 -m py_compile scripts/probe-native-vkms-dnd-switch.py
           cp scripts/probe-native-vkms-dnd-switch.py scripts/probe-native-vkms-glass-pixels.py

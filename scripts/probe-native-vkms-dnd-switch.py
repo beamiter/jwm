@@ -142,6 +142,22 @@ def exercise():
         with Image.open(png) as image:
             assert image.size == (1024, 768), image.size
             return image.convert("RGB")
+    def label_gap(image, geom, name):
+        _, x, y, _, h, _ = geom
+        left = max(0, round(x) - 400)
+        crop = image.crop((left, int(y)-3, round(x)-4, int(y+h)+3))
+        image_path = output / f"{name}-label-ocr.png"
+        crop.resize((crop.width*3, crop.height*3)).save(image_path)
+        tsv = subprocess.check_output(["tesseract", str(image_path), "stdout", "--psm", "7", "tsv"],
+                                      stderr=subprocess.DEVNULL, text=True, timeout=8)
+        words = [r for r in csv.DictReader(io.StringIO(tsv), delimiter="\t") if r["text"]]
+        line = " ".join(r["text"] for r in words)
+        assert re.search(r"\bDo\s+Not\s+Disturb\b", line, re.I), (name, line)
+        right = left + max(int(r["left"]) + int(r["width"]) for r in words) / 3
+        gap = x - right
+        assert 6 <= gap <= 32, (name, gap, line)
+        return gap
+
     def diff(a, b, box):
         return sum(max(abs(x-y) for x,y in zip(p,q)) >= 30
                    for p,q in zip(a.crop(box).getdata(), b.crop(box).getdata()))
@@ -201,8 +217,13 @@ def exercise():
         neighbor_changed = diff(off, on, adjacent)
         neighbor_repeat = diff(off, off_repeat, adjacent)
         assert neighbor_changed <= max(8, neighbor_repeat * 2), (adjacent, neighbor_changed, neighbor_repeat)
-        return {"track": box, "on_changed": activated, "repeat": repeated, "restored": reset,
-                "adjacent_changed": neighbor_changed, "progress": observed}
+        report["themes"][label] = {"track": box, "on_changed": activated, "repeat": repeated,
+                                   "restored": reset, "adjacent_changed": neighbor_changed, "progress": observed}
+        report["themes"][label]["label_gaps"] = [
+            label_gap(off, initial, label+"-off"),
+            label_gap(on, enabled, label+"-on"),
+        ]
+        return report["themes"][label]
     try:
         for name, motion in (("glass", True), ("glass-dark", True), ("glass-dark", False), ("paper", False)):
             key = name if motion else name + "-reduced"
