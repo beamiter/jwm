@@ -632,7 +632,8 @@ mod tests {
             path: folder.clone(),
             identity: identity.key_bytes().to_vec(),
         };
-        let mut outcome = scan_roots(&[root.clone()], &[], &Cancellation::default()).unwrap();
+        let mut outcome =
+            scan_roots(std::slice::from_ref(&root), &[], &Cancellation::default()).unwrap();
         assert!(!outcome.truncated);
         assert_eq!(outcome.files.len(), 2_011);
         assert_eq!(
