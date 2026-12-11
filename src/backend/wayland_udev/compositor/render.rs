@@ -8230,7 +8230,8 @@ impl WaylandCompositor {
                 if overlay.locked || self.glass_backdrop.is_none() {
                     return None;
                 }
-                let geom = layout.brightness_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                let geom =
+                    layout.brightness_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
                 let lens = ui.control_lens(geom.thumb[2], pressure)?;
                 Some((geom, lens))

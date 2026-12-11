@@ -367,7 +367,11 @@ impl PanelContents {
         let level = f32::from(rail.percent.min(100)) / 100.0;
         let center_y = (row_y + self.row_height * 0.5).round();
         let fill = width * level;
-        let size = if rail.pressed && motion_enabled { 12.0 } else { 14.0 };
+        let size = if rail.pressed && motion_enabled {
+            12.0
+        } else {
+            14.0
+        };
         let thumb_x = (x + fill - size * 0.5).clamp(x, x + width - size);
         Some(BrightnessGlass {
             track: [x, center_y - 3.0, width, 6.0],
