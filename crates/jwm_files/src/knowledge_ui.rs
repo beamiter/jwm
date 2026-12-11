@@ -26,6 +26,7 @@ mod asset_marks;
 mod backlinks;
 mod batch_sources;
 mod code;
+mod content_passage;
 mod draft;
 mod excerpt_clipboard;
 mod federated_sources;

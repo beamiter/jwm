@@ -2,9 +2,15 @@
 //! Version-checked PDF page extraction and rendering through Poppler utilities.
 //! Call these functions on a worker with an already authorized file descriptor.
 
+mod category_tables;
+mod columns;
 mod labels;
 mod layout;
+mod tables;
 mod worker;
+
+pub use category_tables::{CategoryRow, CategoryTable, CategoryTablePart};
+pub use columns::{ColumnText, ColumnWord};
 
 use jwm_content_core::FileVersion;
 use std::{fmt, fs::File, io, ops::Range, os::fd::AsRawFd, sync::OnceLock};
@@ -113,6 +119,98 @@ pub struct PageText {
     /// An empty string means the page has no extractable visible text.
     pub text: String,
     pub words: Vec<TextWord>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct TableText {
+    /// Number printed in the caption.
+    pub number: u32,
+    /// Caption and words read across physical rows, with spaces marking column gaps.
+    pub text: String,
+    /// The table and caption on the visible, rotated physical page.
+    pub bounds: PdfRect,
+    /// Conservatively aligned cells, with UTF-8 ranges in this table's `text`.
+    pub grid: Option<TableGrid>,
+    /// No unaccounted aligned rows were observed in this caption's physical
+    /// page lane, and the recovered body is clear of page-end/continuation
+    /// ambiguity. This is a conservative page-local geometry witness, not
+    /// proof of document/catalog scope or availability of every numeric cell.
+    pub row_extent_complete: bool,
+    /// The same page-local row accounting without requiring a standalone
+    /// table: an explicit continuation or proximity to the page bottom alone
+    /// does not invalidate this part. It does not attest part ordering/count,
+    /// document scope, or complete numeric values. Callers must assemble and
+    /// independently verify every declared physical part before global use.
+    pub part_row_extent_complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableRowGroup {
+    /// Exact divider label in the table text.
+    pub label: Range<usize>,
+    /// Data rows governed by this visible label.
+    pub rows: Range<usize>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct TableGrid {
+    /// Exact visible labels from outer bands to the innermost label per column.
+    /// Column zero is the row label. Empty vectors denote unproven labels.
+    pub headers: Vec<Vec<String>>,
+    /// Data rows in visible order. Ranges index `TableText::text`, and column
+    /// zero contains the complete row label. Explicit N/A or dash cells retain
+    /// their literal spans; None denotes a geometrically missing cell.
+    pub rows: Vec<Vec<Option<Range<usize>>>>,
+    /// Numbered groups proven by the same physically aligned numeric lanes.
+    pub row_groups: Vec<TableRowGroup>,
+    /// Each numeric column has a unique proven label path. This permits a
+    /// single band, a shared upper metric, or contiguous nonoverlapping groups
+    /// with unique leaf paths. Incomplete/ambiguous headers remain false.
+    pub numeric_headers_unambiguous: bool,
+}
+
+impl PageText {
+    /// A second, row-ordered view of confidently aligned captioned tables.
+    /// The ordinary page text and its existing quote ranges are unchanged.
+    pub fn tables(&self) -> Vec<TableText> {
+        tables::extract(self)
+    }
+
+    /// Read a complete labeled category in a typed descriptive table.
+    /// Names and column labels are projected from native word positions.
+    pub fn table_category(&self, category: &str, table: Option<u32>) -> Option<CategoryTable> {
+        category_tables::extract(self, category, table)
+    }
+
+    /// Prove all category rows between an exact table-part caption and footer.
+    /// Completeness across physical parts remains the caller's responsibility.
+    pub fn categorical_table_part(
+        &self,
+        table: u32,
+        caption: &str,
+        footer: Option<&str>,
+    ) -> Option<CategoryTablePart> {
+        category_tables::extract_part(self, table, caption, footer)
+    }
+}
+
+/// A visible category label can identify a page whose table geometry is worth checking.
+pub fn has_table_category_label(text: &str, category: &str) -> bool {
+    category_tables::has_label(text, category)
+}
+
+/// The number printed in an original visible table caption.
+pub fn table_caption_number(line: &str) -> Option<u32> {
+    tables::caption_number(line.trim())
+}
+
+/// A visible caption can identify a page worth checking for structured rows.
+/// A caption alone does not establish the presence of a recoverable table.
+pub fn has_table_caption(text: &str, number: Option<u32>) -> bool {
+    text.lines().any(|line| {
+        tables::caption_number(line.trim())
+            .is_some_and(|found| number.is_none_or(|expected| expected == found))
+    })
 }
 
 #[derive(Debug)]
