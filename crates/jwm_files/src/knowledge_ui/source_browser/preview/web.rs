@@ -394,7 +394,10 @@ fn concurrent_web_asset_reservations_do_not_exceed_the_byte_ceiling() {
                 })
             })
             .collect::<Vec<_>>();
-        let reserved = jobs.into_iter().map(|job| job.join().unwrap()).sum::<usize>();
+        let reserved = jobs
+            .into_iter()
+            .map(|job| job.join().unwrap())
+            .sum::<usize>();
         assert_eq!(reserved, 25);
     });
     assert_eq!(counter.load(Ordering::Relaxed), 75);
