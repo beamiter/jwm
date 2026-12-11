@@ -19,7 +19,7 @@ use std::{
 
 // Advance when the checkpoint payload changes. Root-wide extractor revisions
 // independently invalidate the baseline.
-const EXTRACTOR_REVISION: i64 = 5;
+const EXTRACTOR_REVISION: i64 = 6;
 const MAX_PENDING: i64 = 8192;
 const BATCH_FILES: i64 = 32;
 const BATCH_BYTES: i64 = 8 * 1024 * 1024;

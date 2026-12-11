@@ -1,0 +1,103 @@
+{
+  "schema": 1,
+  "scope": "Separate version diagnosis. Frozen33 untouched. v1 downloaded once and fullphysicalp5 visually reviewed; originalQASPER question retained unchanged.",
+  "sources": {
+    "1911.10049v1.pdf": {
+      "url": "https://arxiv.org/pdf/1911.10049v1",
+      "sha256": "8c45157610a09cf0f7326e3fd00d9ef880e01c94da737451aacbe28e9e91ac87"
+    },
+    "1911.10049v2.pdf": {
+      "url": "https://arxiv.org/pdf/1911.10049v2",
+      "sha256": "918efff56afba1d0e61fe51a64b64b975992eca15a08f659db417f98be510c0c"
+    }
+  },
+  "cases": [
+    {
+      "id": "V01",
+      "cohort": "original_qasper_version_matched",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "What is the improvement in performance for Estonian in the NER task?",
+      "original_id": "09a1173e971e0fcdbf2fbecb1b077158ab08f497",
+      "expected": {
+        "kind": "expert_annotations",
+        "annotations": [
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "5 percent points.",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1911.10049/caption-0038.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 4: The results of NER evaluation task, averaged over 5 training and evaluation runs. The scores are average F1 score of the three named entity classes. The columns show FastText, ELMo, and the difference between them (∆(E − FT )).",
+                "kind": "figure_or_table"
+              }
+            ],
+            "highlighted_evidence": [
+              "FLOAT SELECTED: Table 4: The results of NER evaluation task, averaged over 5 training and evaluation runs. The scores are average F1 score of the three named entity classes. The columns show FastText, ELMo, and the difference between them (∆(E − FT ))."
+            ],
+            "annotation_id": "9b9f69d60dce80720c71b47a59c916c399a0deb9"
+          },
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "0.05 F1",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1911.10049/caption-0038.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 4: The results of NER evaluation task, averaged over 5 training and evaluation runs. The scores are average F1 score of the three named entity classes. The columns show FastText, ELMo, and the difference between them (∆(E − FT )).",
+                "kind": "figure_or_table"
+              }
+            ],
+            "highlighted_evidence": [
+              "FLOAT SELECTED: Table 4: The results of NER evaluation task, averaged over 5 training and evaluation runs. The scores are average F1 score of the three named entity classes. The columns show FastText, ELMo, and the difference between them (∆(E − FT ))."
+            ],
+            "annotation_id": "fe73363409db3dbb5b6af42b1c2b4e7e60cf118c"
+          }
+        ],
+        "physical_page": 5,
+        "table_number": 4,
+        "manual_reference_attestation": "Estonian FastText.26 ELMo.31 delta.05, matches original expert5percentagepoint answer"
+      }
+    },
+    {
+      "id": "V02",
+      "cohort": "human_adjudicated_revision_diagnostic",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what NER F1 score is reported for Estonian using ELMo?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 4,
+        "row_label": "Estonian",
+        "column_path": [
+          "ELMo"
+        ],
+        "value": "0.31"
+      }
+    },
+    {
+      "id": "V03",
+      "cohort": "human_adjudicated_revision_diagnostic",
+      "sources": [
+        "1911.10049v1.pdf",
+        "1911.10049v2.pdf"
+      ],
+      "question": "What NER F1 does Estonian ELMo achieve?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "multiple_revision_model_and_setting_ambiguity",
+        "note": "Experiments and model columns changed across revisions. This is ambiguity, not necessarily genuine contradiction."
+      }
+    }
+  ]
+}

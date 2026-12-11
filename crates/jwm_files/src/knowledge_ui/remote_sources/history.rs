@@ -134,12 +134,7 @@ pub(in crate::knowledge_ui) async fn visit(
                         },
                         name: jwm_file_core::display_native_name(&entry.name),
                         relative: jwm_file_core::display_native_name(relative.as_os_str()),
-                        detail: if git_tracked {
-                            "Git 跟踪文件".into()
-                        } else {
-                            "远程来源文件".into()
-                        },
-                        line: None,
+                        passage: None,
                         modified: entry.modified,
                         bytes: entry.size,
                         kind,

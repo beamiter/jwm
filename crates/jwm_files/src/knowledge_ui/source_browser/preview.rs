@@ -7,6 +7,7 @@ pub(in crate::knowledge_ui) mod reports;
 pub(in crate::knowledge_ui) mod web;
 
 use super::catalog::{FileCategory, SourceFile};
+use crate::knowledge_ui::content_passage;
 use gtk4::{self as gtk, prelude::*};
 use jwm_file_core::{
     Cancellation, ImagePreview, PreviewFormat, PreviewSize, PreviewSource, decode_preview_image,
@@ -63,6 +64,7 @@ enum Body {
         text: String,
         original: String,
         format: reports::Format,
+        passage: Option<content_passage::Preview>,
     },
     Image(ImagePreview),
     Media {
@@ -197,9 +199,13 @@ impl Pane {
                 text,
                 original,
                 format,
+                passage,
             } => {
                 self.document.show(&text, &original, format);
                 self.stack.set_visible_child_name("text");
+                if let Some(passage) = passage {
+                    self.document.reveal_passage(passage);
+                }
             }
             Body::Image(raster) => {
                 self.text.buffer().set_text("");
@@ -270,6 +276,15 @@ pub(in crate::knowledge_ui) fn load(
     file: &SourceFile,
     cancel: &Cancellation,
 ) -> Result<Loaded, String> {
+    load_with_passage(space, file, None, cancel)
+}
+
+pub(in crate::knowledge_ui) fn load_with_passage(
+    space: SpaceId,
+    file: &SourceFile,
+    passage: Option<&content_passage::Match>,
+    cancel: &Cancellation,
+) -> Result<Loaded, String> {
     let store = Store::from_environment().map_err(message)?;
     let root = authorized_root(&store, space, file, cancel)?;
     let source = open_indexed_preview(
@@ -282,7 +297,7 @@ pub(in crate::knowledge_ui) fn load(
     )
     .map_err(message)?;
     let bytes = source.version().byte_len();
-    let (body, coverage) = load_body(space, &source, file, cancel)?;
+    let (body, coverage) = load_body(space, &source, file, passage, cancel)?;
     source.verify(cancel).map_err(message)?;
     validate_indexed_regular(
         &file.root,
@@ -354,6 +369,7 @@ fn load_body(
     space: SpaceId,
     source: &PreviewSource,
     file: &SourceFile,
+    passage: Option<&content_passage::Match>,
     cancel: &Cancellation,
 ) -> Result<(Body, String), String> {
     let coverage = match file.category {
@@ -420,17 +436,23 @@ fn load_body(
     }
     let mut input = source.clone_input().map_err(message)?;
     use std::io::Read;
+    let limit = if passage.is_some() {
+        content_passage::MAX_BYTES
+    } else {
+        jwm_file_core::TEXT_PREVIEW_LIMIT
+    };
     let mut bytes = Vec::with_capacity(jwm_file_core::TEXT_PREVIEW_LIMIT + 1);
     let mut chunk = [0; 8192];
-    while bytes.len() <= jwm_file_core::TEXT_PREVIEW_LIMIT {
+    while bytes.len() <= limit {
         cancel.check().map_err(message)?;
-        let remaining = (jwm_file_core::TEXT_PREVIEW_LIMIT + 1 - bytes.len()).min(chunk.len());
+        let remaining = (limit + 1 - bytes.len()).min(chunk.len());
         let count = input.read(&mut chunk[..remaining]).map_err(message)?;
         if count == 0 {
             break;
         }
         bytes.extend_from_slice(&chunk[..count]);
     }
+    let passage = passage.map(|hit| hit.preview(&bytes));
     let preview = jwm_file_core::decode_preview_text(bytes).map_err(message)?;
     let coverage = if preview.truncated {
         "预览前 128 KiB"
@@ -468,6 +490,7 @@ fn load_body(
             text,
             original,
             format,
+            passage,
         },
         coverage,
     ))

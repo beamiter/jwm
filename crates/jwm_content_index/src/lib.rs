@@ -2,13 +2,23 @@
 //! Journaled local content catalogs, scoped to roots the user has enabled.
 
 mod extract;
+mod question_english;
+mod question_scoring;
+mod question_tokens;
 mod research_relevance;
 mod research_work;
 pub use extract::{PHOTO_WORKER_ARGUMENT, photo_worker};
 pub use jwm_markdown::references::Kind as ReferenceKind;
+pub use question_english::{
+    EnglishQuestionMatch, english_question_evidence, english_question_evidence_batch,
+    english_question_matches,
+};
+pub use question_scoring::{QuestionRanking, QuestionStatistics};
+pub use question_tokens::cjk_question_terms;
 pub use research_relevance::{
-    MatchField, MatchFields, RankedResearchHit, RankedResearchPage, RankedResearchRequest,
-    ResearchRank, literal_search_tag,
+    MatchField, MatchFields, QuestionAfter, QuestionPage, QuestionRequest, QuestionTokenizer,
+    RankedResearchHit, RankedResearchPage, RankedResearchRequest, ResearchRank, ScoredResearchHit,
+    literal_search_tag,
 };
 pub use research_work::ResearchWork;
 
@@ -37,6 +47,8 @@ use std::{
 };
 
 const SCHEMA: &str = include_str!("schema.sql");
+// Advance when the catalog or queued-work schema changes.
+const SCHEMA_REVISION: i64 = 3;
 const MAX_ROOTS: i64 = 8;
 const MAX_DOCS: usize = 2048;
 const MAX_ROOT_BYTES: usize = 8 * 1024 * 1024;
@@ -50,14 +62,16 @@ const HIT_COLUMNS: &str = "r.id,r.incarnation,r.generation,r.path,r.identity,d.r
     p.page_count,p.examined_pages,p.text_pages,p.truncated";
 pub const SEARCH_RESULT_LIMIT: usize = 120;
 pub const SEARCH_QUERY_MAX_BYTES: usize = 256;
-pub const TEXT_BODY_INDEX_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 body prefix indexed for each research text document.
+pub const TEXT_BODY_INDEX_BYTES: usize = 2 * 1024 * 1024;
 /// Authored tags are read from a complete UTF-8 note up to the Notes limit.
 pub const RESEARCH_TAG_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 pub const REFERENCE_SEARCH_LIMIT: usize = 256;
 pub const REFERENCE_TARGET_LIMIT: usize = 1024;
 // This version covers the authored references and tags published in one set.
 const REFERENCE_EXTRACTOR_REVISION: i64 = 2;
-const RELEVANCE_EXTRACTOR_REVISION: i64 = 1;
+// Includes the lexical body coverage used alongside name relevance.
+const RELEVANCE_EXTRACTOR_REVISION: i64 = 3;
 const INDEX_LIMIT: WalkOptions = WalkOptions {
     entries: 8192,
     directories: 512,
@@ -85,6 +99,87 @@ fn limit_database(db: &Connection, schema: &str, bytes: i64) -> Result<i64> {
     }
     db.pragma_update(Some(schema), "max_page_count", limit)?;
     Ok(original)
+}
+
+fn english_question_available(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='question_en')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn sqlite_full(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error.downcast_ref::<rusqlite::Error>().is_some_and(|error| {
+        matches!(error,rusqlite::Error::SqliteFailure(code,_) if code.code == rusqlite::ErrorCode::DiskFull)
+    })
+}
+
+fn upgrade_schema(db: &mut Connection, budget: i64) -> Result<()> {
+    limit_database(db, "main", budget)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(include_str!("research-work.sql"))?;
+    tx.execute_batch("INSERT INTO question_en(question_en) VALUES('rebuild');")?;
+    tx.pragma_update(None, "user_version", SCHEMA_REVISION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn initialize_schema(db: &mut Connection, budget: i64) -> Result<()> {
+    let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    if version >= SCHEMA_REVISION {
+        return Ok(());
+    }
+    let legacy = version == 2
+        && !english_question_available(db)?
+        && db.query_row(
+            "SELECT count(*)=8 FROM sqlite_schema WHERE type='table' AND name IN
+         ('roots','docs','content_terms','question_cjk','research_work','research_ready',
+          'research_catalog_size','research_relevance_roots')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    match upgrade_schema(db, budget) {
+        Err(error) if legacy && sqlite_full(error.as_ref()) => {
+            // The failed transaction has rolled back the optional Porter DDL.
+            // Mark this capability decision in an existing header page so reads
+            // do not repeatedly attempt a large migration on a full catalog.
+            if let Err(marker) = db.pragma_update(None, "user_version", SCHEMA_REVISION)
+                && !sqlite_full(&marker)
+            {
+                return Err(marker.into());
+            }
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn retry_english_question_index(
+    db: &mut Connection,
+    budget: i64,
+    cancel: &Cancellation,
+) -> Result<bool> {
+    cancel.check()?;
+    if english_question_available(db)? {
+        return Ok(true);
+    }
+    let page_size = db.pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))?;
+    let pages = db.pragma_query_value(None, "page_count", |row| row.get::<_, i64>(0))?;
+    let free = db.pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0))?;
+    let maximum = db.pragma_query_value(None, "max_page_count", |row| row.get::<_, i64>(0))?;
+    if pages - free >= maximum.min(budget / page_size) {
+        return Ok(false);
+    }
+    let upgraded = upgrade_schema(db, budget);
+    cancel.check()?;
+    match upgraded {
+        Ok(()) => Ok(true),
+        Err(error) if sqlite_full(error.as_ref()) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Fold literal research terms and complete, boundary-quoted phrases.
@@ -497,7 +592,11 @@ impl ResearchPayload {
             tags = authored_tags;
             (fields, None, Vec::new())
         } else {
-            let fields = extract::extract(kind, source, cancel);
+            let fields = if matches!(kind, Kind::Note | Kind::Code | Kind::Log) {
+                extract::research_text(kind, source, cancel)?
+            } else {
+                extract::extract(kind, source, cancel)
+            };
             if !fields.enriched {
                 return None;
             }
@@ -753,6 +852,7 @@ enum SearchMode<'a> {
         filter: TagFilter<'a>,
         exclude_exact_key: Option<&'a str>,
         exclude_exact_tag: Option<&'a str>,
+        phrase: Option<PhraseFilter<'a>>,
     },
 }
 
@@ -781,6 +881,19 @@ impl<'a> SearchMode<'a> {
             } => exclude_exact_tag,
         }
     }
+
+    fn phrase_filter(self) -> Option<PhraseFilter<'a>> {
+        match self {
+            Self::Ordinary => None,
+            Self::Research { phrase, .. } => phrase,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PhraseFilter<'a> {
+    Only(&'a str),
+    Exclude(&'a str),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -851,7 +964,7 @@ impl Store {
         {
             return Err("Content index database is not private".into());
         }
-        let conn = if create {
+        let mut conn = if create {
             Connection::open(path)?
         } else {
             Connection::open_with_flags(
@@ -860,10 +973,16 @@ impl Store {
             )?
         };
         conn.busy_timeout(Duration::from_millis(750))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(include_str!("research-work.sql"))?;
+        question_tokens::register(&conn)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        initialize_schema(&mut conn, MAX_RESEARCH_CATALOG_BYTES)?;
         Ok(Self(conn))
+    }
+
+    /// A bounded upgrade can leave Porter disabled on a valid older catalog.
+    /// The prior literal index remains available until an explicit rebuild retries.
+    pub fn english_question_available(&self) -> Result<bool> {
+        english_question_available(&self.0)
     }
 
     /// Read the exact authorization and published generation for a stored root.
@@ -1010,7 +1129,11 @@ impl Store {
              DROP TABLE temp.research_stage;
              DROP TABLE temp.research_stage_root;",
         );
-        result
+        let summary = result?;
+        // Publication already succeeded. An optional postings retry must not
+        // turn that committed source refresh into a reported failure.
+        let _ = retry_english_question_index(&mut self.0, MAX_RESEARCH_CATALOG_BYTES, cancel);
+        Ok(summary)
     }
 
     fn stage_research(&mut self, snapshot: &Scope, cancel: &Cancellation) -> Result<(Scan, usize)> {
@@ -1405,6 +1528,7 @@ impl Store {
                 },
                 exclude_exact_key: None,
                 exclude_exact_tag: None,
+                phrase: None,
             },
         )
     }
@@ -1412,32 +1536,80 @@ impl Store {
     /// Locate a candidate from another derived index by its exact raw relative path.
     /// The caller still has to confirm its descriptor and indexed version.
     pub fn research_hit_at(&self, scope: &Scope, relative: &Path) -> Result<Option<Hit>> {
-        if !self.scope_current(scope)? {
+        self.research_hit_at_with_tags(scope, relative, &[])
+    }
+
+    /// Require authored Markdown tags when resolving a derived-index candidate.
+    /// Tag metadata must belong to the same published research generation.
+    pub fn research_hit_at_with_tags(
+        &self,
+        scope: &Scope,
+        relative: &Path,
+        tags: &[String],
+    ) -> Result<Option<Hit>> {
+        self.research_hit_at_with_constraints(scope, relative, tags, &[])
+    }
+
+    /// Require exact case-folded quoted spans in the same published file.
+    /// The caller still verifies source authorization and the returned version.
+    pub fn research_hit_at_with_constraints(
+        &self,
+        scope: &Scope,
+        relative: &Path,
+        tags: &[String],
+        required_phrases: &[String],
+    ) -> Result<Option<Hit>> {
+        if required_phrases.iter().any(|phrase| phrase.is_empty())
+            || required_phrases.iter().map(String::len).sum::<usize>() > SEARCH_QUERY_MAX_BYTES * 3
+        {
+            return Err("Invalid required phrase query".into());
+        }
+        if !self.scope_current(scope)?
+            || (!tags.is_empty()
+                && (!is_markdown(relative) || !self.authored_metadata_current(scope)?))
+        {
             return Ok(None);
         }
         let [note, pdf, code, log] = Kind::RESEARCH;
-        let hit = self
-            .0
-            .query_row(
-                &format!(
-                    "SELECT {HIT_COLUMNS} FROM docs d JOIN roots r ON r.id=d.root_id
+        let mut sql = format!(
+            "SELECT {HIT_COLUMNS} FROM docs d JOIN roots r ON r.id=d.root_id
                      LEFT JOIN research_pdf p ON p.document_id=d.id
                      WHERE d.root_id=? AND r.incarnation=? AND r.generation=? AND d.relative=?
                        AND d.kind IN (?,?,?,?) AND NOT EXISTS (SELECT 1 FROM research_work w
                            WHERE w.root_id=d.root_id AND w.relative=d.relative)"
-                ),
-                params![
-                    scope.id,
-                    scope.incarnation.as_slice(),
-                    scope.generation,
-                    relative.as_os_str().as_bytes(),
-                    note,
-                    pdf,
-                    code,
-                    log,
-                ],
-                hit,
-            )
+        );
+        let filter = TagFilter {
+            tags,
+            include_non_markdown: false,
+        };
+        let tags = normalized_tags(None, filter)?;
+        let mut args = vec![
+            Value::Integer(scope.id),
+            Value::Blob(scope.incarnation.to_vec()),
+            Value::Integer(scope.generation),
+            Value::Blob(relative.as_os_str().as_bytes().into()),
+            Value::Integer(note),
+            Value::Integer(pdf),
+            Value::Integer(code),
+            Value::Integer(log),
+        ];
+        append_tag_checks(
+            &mut sql,
+            &mut args,
+            TagFilter {
+                tags: &tags,
+                ..filter
+            },
+            false,
+        );
+        for phrase in required_phrases {
+            sql.push_str(" AND instr(d.folded,?)>0");
+            args.push(Value::Text(phrase.to_lowercase()));
+        }
+        let hit = self
+            .0
+            .prepare(&sql)?
+            .query_row(params_from_iter(args), hit)
             .optional()?;
         if self.scope_current(scope)? {
             Ok(hit)
@@ -1623,7 +1795,9 @@ impl Store {
         }
         let research = matches!(mode, SearchMode::Research { .. });
         let filter = mode.tag_filter();
-        let terms = if research {
+        let terms = if let Some(PhraseFilter::Only(phrase)) = mode.phrase_filter() {
+            vec![phrase.to_owned()]
+        } else if research {
             research_terms(query)
         } else {
             query
@@ -1638,9 +1812,16 @@ impl Store {
         };
         let tag_prefilter =
             terms.is_empty() && !filter.include_non_markdown && !filter.tags.is_empty();
+        // Small catalogs fit entirely in the nearby window. Sparse matches
+        // would scan those bodies once here and again in the indexed fallback.
         if let Some(scope) = research_scope
             && (tag_prefilter
                 || (!query.contains('\0') && terms.iter().any(|term| term.chars().count() >= 3)))
+            && self.0.query_row(
+                "SELECT coalesce((SELECT documents FROM research_catalog_size WHERE root_id=?),0) > ?",
+                params![scope.id, RESEARCH_NEARBY_DOCS],
+                |row| row.get::<_, bool>(0),
+            )?
         {
             let mut nearby = self.search_research_nearby(
                 scope,
@@ -1689,6 +1870,7 @@ impl Store {
         append_tag_checks(&mut sql, &mut args, filter, tag_prefilter);
         research_relevance::append_name_exclusion(&mut sql, &mut args, mode.excluded_name());
         research_relevance::append_exact_tag_exclusion(&mut sql, &mut args, mode.excluded_tag());
+        research_relevance::append_phrase_filter(&mut sql, &mut args, mode.phrase_filter());
         for term in short {
             sql.push_str(" AND instr(d.folded,?) > 0");
             args.push(Value::Text(term));
@@ -1791,6 +1973,7 @@ impl Store {
         append_tag_checks(&mut sql, &mut args, mode.tag_filter(), false);
         research_relevance::append_name_exclusion(&mut sql, &mut args, mode.excluded_name());
         research_relevance::append_exact_tag_exclusion(&mut sql, &mut args, mode.excluded_tag());
+        research_relevance::append_phrase_filter(&mut sql, &mut args, mode.phrase_filter());
         for term in terms {
             sql.push_str(" AND instr(d.folded,?) > 0");
             args.push(Value::Text(term.clone()));
@@ -1807,6 +1990,16 @@ impl Store {
     /// Read bounded, cached PDF page text for the selected hit's catalog generation.
     /// Use `confirm` and then current PDF extraction before displaying or capturing evidence.
     pub fn indexed_pdf_pages(&self, hit: &Hit) -> Result<Vec<IndexedPdfPage>> {
+        self.indexed_pdf_text(hit, None)
+    }
+
+    /// Read the canonical text of one physical PDF page at the hit's catalog generation.
+    /// Use `confirm` before relying on these cached bytes as source evidence.
+    pub fn indexed_pdf_page(&self, hit: &Hit, page: u32) -> Result<Option<IndexedPdfPage>> {
+        Ok(self.indexed_pdf_text(hit, Some(page))?.pop())
+    }
+
+    fn indexed_pdf_text(&self, hit: &Hit, page: Option<u32>) -> Result<Vec<IndexedPdfPage>> {
         if hit.kind != Kind::Pdf {
             return Ok(Vec::new());
         }
@@ -1825,14 +2018,16 @@ impl Store {
             .0
             .prepare(
                 "SELECT p.page,p.plain FROM research_pdf_pages p JOIN docs d ON d.id=p.document_id
-             WHERE d.id=? AND d.root_id=? AND d.relative=? AND d.version=? ORDER BY p.page",
+             WHERE d.id=? AND d.root_id=? AND d.relative=? AND d.version=?
+             AND (?5 IS NULL OR p.page=?5) ORDER BY p.page",
             )?
             .query_map(
                 params![
                     hit.document_id,
                     hit.scope.id,
                     hit.relative.as_os_str().as_bytes(),
-                    hit.version.as_slice()
+                    hit.version.as_slice(),
+                    page,
                 ],
                 |row| {
                     Ok(IndexedPdfPage {
@@ -1994,6 +2189,9 @@ fn validate_root(root: &Root) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs::{self, DirBuilder};
+    use std::sync::Mutex;
+
+    static INDEX_FIXTURE: Mutex<()> = Mutex::new(());
 
     fn owned(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -2016,7 +2214,205 @@ mod tests {
     }
 
     #[test]
+    fn full_porter_upgrade_preserves_legacy_reads_and_retries_after_reclamation() {
+        let _worker = INDEX_FIXTURE.lock().unwrap();
+        let work = owned("porter-full");
+        let source = work.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("report.md"),
+            format!(
+                "# Retained\n{}",
+                "Repeatable source witness.\n".repeat(8_000)
+            ),
+        )
+        .unwrap();
+        let root = root(source);
+        let directory = work.join("catalog");
+        let mut index = Store::at(&directory).unwrap();
+        let cancel = Cancellation::default();
+        index.enable(&root).unwrap();
+        index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        index
+            .0
+            .execute_batch(
+                "DROP TRIGGER docs_question_en_insert;
+            DROP TRIGGER docs_question_en_delete; DROP TRIGGER docs_question_en_update;
+            DROP TABLE question_en; PRAGMA user_version=2; VACUUM;",
+            )
+            .unwrap();
+        let size = index
+            .0
+            .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+            .unwrap();
+        let pages = index
+            .0
+            .pragma_query_value(None, "page_count", |row| row.get::<_, i64>(0))
+            .unwrap();
+        let budget = size * pages;
+        let scope = index.scope_at(&root.path).unwrap();
+        initialize_schema(&mut index.0, budget).unwrap();
+        assert!(!index.english_question_available().unwrap());
+        assert_eq!(index.scope_at(&root.path).unwrap(), scope);
+        assert_eq!(index.search("repeatable", None).unwrap().hits.len(), 1);
+        assert_eq!(
+            index
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_REVISION
+        );
+        assert!(!retry_english_question_index(&mut index.0, budget, &cancel).unwrap());
+        drop(index);
+        // A read open with ample new connection limits still honors the
+        // persistent fallback decision instead of repeating the migration.
+        let mut index = Store::open_existing(&directory).unwrap().unwrap();
+        assert!(!index.english_question_available().unwrap());
+        assert_eq!(index.search("repeatable", None).unwrap().hits.len(), 1);
+        limit_database(&index.0, "main", budget).unwrap();
+        index
+            .0
+            .execute_batch("DELETE FROM docs; UPDATE roots SET generation=generation+1;")
+            .unwrap();
+        assert!(retry_english_question_index(&mut index.0, budget, &cancel).unwrap());
+        assert!(index.english_question_available().unwrap());
+        assert!(
+            index
+                .0
+                .pragma_query_value(None, "page_count", |row| row.get::<_, i64>(0))
+                .unwrap()
+                <= pages
+        );
+        drop(index);
+        fs::remove_dir_all(work).unwrap();
+
+        let mut fresh = Connection::open_in_memory().unwrap();
+        let error = initialize_schema(&mut fresh, 4096).unwrap_err();
+        assert!(sqlite_full(error.as_ref()));
+        assert_eq!(
+            fresh
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "an incomplete new profile cannot claim the legacy fallback"
+        );
+    }
+
+    #[test]
+    fn porter_migration_indexes_published_bytes_without_reextracting_sources() {
+        let _worker = INDEX_FIXTURE.lock().unwrap();
+        let work = owned("porter-migration");
+        let source = work.join("source");
+        fs::create_dir(&source).unwrap();
+        let path = source.join("report.md");
+        fs::write(
+            &path,
+            "# Mechanics\nThe oscillations of wings were studied.\n",
+        )
+        .unwrap();
+        let root = root(source);
+        let directory = work.join("catalog");
+        let mut index = Store::at(&directory).unwrap();
+        let cancel = Cancellation::default();
+        index.enable(&root).unwrap();
+        index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        let scope = index.scope_at(&root.path).unwrap().unwrap();
+        let source_version = fs::metadata(&path).unwrap();
+        index
+            .0
+            .execute_batch("DROP TABLE question_en; PRAGMA user_version = 2;")
+            .unwrap();
+        drop(index);
+        let mut index = Store::open_existing(&directory).unwrap().unwrap();
+        assert_eq!(index.scope_at(&root.path).unwrap().unwrap(), scope);
+        assert_eq!(
+            fs::metadata(&path).unwrap().ctime_nsec(),
+            source_version.ctime_nsec()
+        );
+        let search = |index: &Store, scope: &Scope, terms: &[String]| {
+            index
+                .search_research_question_page(
+                    scope,
+                    QuestionRequest {
+                        terms,
+                        tokenizer: QuestionTokenizer::EnglishPorter,
+                        kind: None,
+                        tags: &[],
+                        include_non_markdown: true,
+                        ranking: None,
+                        required_phrases: &[],
+                        after: None,
+                        limit: 10,
+                        cancel: &cancel,
+                    },
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let hits = search(&index, &scope, &["oscillating".into(), "study".into()]);
+        assert_eq!(hits.hits.len(), 1);
+        assert!(hits.hits[0].ranked.fields.contains(MatchField::Body));
+        fs::write(&path, "# Updated\nThe quiet chamber is empty.\n").unwrap();
+        index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        let current = index.scope_at(&root.path).unwrap().unwrap();
+        assert!(
+            search(&index, &current, &["oscillating".into(), "study".into()])
+                .hits
+                .is_empty()
+        );
+        assert_eq!(search(&index, &current, &["quiet".into()]).hits.len(), 1);
+        fs::remove_file(&path).unwrap();
+        index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        let current = index.scope_at(&root.path).unwrap().unwrap();
+        assert!(search(&index, &current, &["quiet".into()]).hits.is_empty());
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn legacy_catalog_open_restores_schema_without_rebuilding_content() {
+        let _worker = INDEX_FIXTURE.lock().unwrap();
+        let work = owned("schema-upgrade");
+        let source = work.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("report.md"),
+            "# Existing review\nrepeatable source witness\n",
+        )
+        .unwrap();
+        let root = root(source);
+        let directory = work.join("catalog");
+        let mut index = Store::at(&directory).unwrap();
+        index.enable(&root).unwrap();
+        index
+            .rebuild_research(&root, &Cancellation::default(), || Ok(()))
+            .unwrap();
+        let scope = index.scope_at(&root.path).unwrap();
+        index
+            .0
+            .execute_batch("DROP TABLE research_ready_names; PRAGMA user_version = 0;")
+            .unwrap();
+        drop(index);
+
+        let index = Store::open_existing(&directory).unwrap().unwrap();
+        assert_eq!(index.scope_at(&root.path).unwrap(), scope);
+        assert_eq!(index.search("source witness", None).unwrap().hits.len(), 1);
+        assert_eq!(
+            index
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_REVISION
+        );
+        index
+            .0
+            .prepare("SELECT * FROM research_ready_names")
+            .unwrap();
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
     fn explicit_roots_incremental_text_fts_revocation_and_identity_checks() {
+        let _worker = INDEX_FIXTURE.lock().unwrap();
         let work = owned("incremental");
         let first = work.join("one");
         let second = work.join("two");
@@ -2090,6 +2486,7 @@ mod tests {
 
     #[test]
     fn scoped_text_retrieval_keeps_the_selected_root_visible_past_global_limit() {
+        let _worker = INDEX_FIXTURE.lock().unwrap();
         let work = owned("scoped");
         let archive = work.join("a-archive");
         let live = work.join("b-live");

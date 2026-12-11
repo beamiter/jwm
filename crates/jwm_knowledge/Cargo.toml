@@ -11,7 +11,7 @@ publish = false
 [features]
 local = ["dep:jwm_content_core", "dep:jwm_file_core", "dep:libc", "dep:rusqlite", "dep:rustix", "dep:serde_json", "dep:sha2"]
 text-index = ["local", "dep:jwm_content_index"]
-semantic-index = ["text-index", "dep:ureq"]
+semantic-index = ["text-index", "dep:jwm_pdf", "dep:ureq"]
 pdf-reader = ["local", "dep:jwm_pdf"]
 image-reader = ["local"]
 media-reader = ["local"]
