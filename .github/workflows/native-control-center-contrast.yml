@@ -30,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = "d8d64c888d41867cdc8e90f884dba3c16253bc48"
+          test "$(git rev-parse HEAD^1)" = "b1c2d2f53f98ab4e70e1deef699132f399e4cf3d"
           cargo test --locked --no-default-features --features backend-x11rb --lib icon_fallback
           cargo test --locked --no-default-features --features backend-x11rb --lib control_center_title_fallback_preserves_supported_and_user_text
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
