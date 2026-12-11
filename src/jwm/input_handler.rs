@@ -285,6 +285,152 @@ fn choose_system_ui_viewport(
         .unwrap_or(fullscreen)
 }
 
+fn use_control_center_title_fallback(title: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    const DECORATION: char = '\u{f1de}';
+    if matches!(
+        title.as_str(),
+        "\u{f1de}  JWM SHELL" | "\u{f1de}  CONTROL CENTER"
+    ) && !has_glyph(DECORATION)
+    {
+        title.replace_range(..DECORATION.len_utf8(), "=");
+    }
+}
+
+fn use_control_center_setting_icon_fallback(
+    row: &mut String,
+    has_glyph: impl FnOnce(char) -> bool,
+) {
+    let (decoration, fallback) = if row.starts_with("\u{f186}  Night Light") {
+        ('\u{f186}', "*")
+    } else if row.starts_with("\u{f1f6}  Do Not Disturb") {
+        ('\u{f1f6}', "-")
+    } else if row.starts_with("\u{f0f4}  Caffeine") {
+        ('\u{f0f4}', "+")
+    } else if row.starts_with("\u{f108}  Bar edge · screen ") {
+        ('\u{f108}', "=")
+    } else if row.starts_with("\u{f07d}  Bar size · all screens ") {
+        ('\u{f07d}', "|")
+    } else if row.starts_with("\u{f065}  Bar margin · all screens ") {
+        ('\u{f065}', "#")
+    } else {
+        return;
+    };
+    if !has_glyph(decoration) {
+        row.replace_range(..decoration.len_utf8(), fallback);
+    }
+}
+
+/// Replace only decorations of shell-owned status/session rows. The read-only
+/// measurements and the accessibility labels keep their original strings.
+fn use_control_center_system_icon_fallback(
+    row: &mut String,
+    mut has_glyph: impl FnMut(char) -> bool,
+) {
+    let (prefix, fallback) = if row.starts_with("\u{f2db}  CPU ") {
+        ('\u{f2db}', "#")
+    } else if row.starts_with("\u{f1c0}  Memory ") {
+        ('\u{f1c0}', "=")
+    } else if row.starts_with("\u{f0ec}  Network I/O ") {
+        for (arrow, fallback) in [('\u{f063}', "v"), ('\u{f062}', "^")] {
+            if let Some(offset) = row.find(arrow)
+                && !has_glyph(arrow)
+            {
+                row.replace_range(offset..offset + arrow.len_utf8(), fallback);
+            }
+        }
+        ('\u{f0ec}', "~")
+    } else if row == "\u{f023}  Lock Screen" {
+        ('\u{f023}', "*")
+    } else if row == "\u{f011}  Session\u{2026}" {
+        ('\u{f011}', ">")
+    } else {
+        return;
+    };
+    if !has_glyph(prefix) {
+        row.replace_range(..prefix.len_utf8(), fallback);
+    }
+}
+
+#[test]
+fn system_icon_fallback_keeps_measurements_session_labels_and_unknown_values() {
+    for (given, expected) in [
+        ("\u{f2db}  CPU  73%", "#  CPU  73%"),
+        ("\u{f1c0}  Memory  4 GiB", "=  Memory  4 GiB"),
+        ("\u{f0ec}  Network I/O  unknown", "~  Network I/O  unknown"),
+        ("\u{f023}  Lock Screen", "*  Lock Screen"),
+        ("\u{f011}  Session\u{2026}", ">  Session\u{2026}"),
+    ] {
+        let mut row = given.to_owned();
+        use_control_center_system_icon_fallback(&mut row, |_| true);
+        assert_eq!(row, given);
+        use_control_center_system_icon_fallback(&mut row, |_| false);
+        assert_eq!(row, expected);
+    }
+
+    let mut row = "\u{f0ec}  Network I/O  \u{f063} 8 KiB/s  \u{f062} 2 KiB/s".to_owned();
+    use_control_center_system_icon_fallback(&mut row, |ch| ch == '\u{f062}');
+    assert_eq!(row, "~  Network I/O  v 8 KiB/s  \u{f062} 2 KiB/s");
+
+    let mut row = "\u{f023}  User note?".to_owned();
+    use_control_center_system_icon_fallback(&mut row, |_| panic!("not a system row"));
+    assert_eq!(row, "\u{f023}  User note?");
+}
+
+#[test]
+fn quick_setting_icon_fallback_preserves_the_state_and_unrelated_rows() {
+    let mut dnd = "\u{f1f6}  Do Not Disturb  [ off ]".to_owned();
+    use_control_center_setting_icon_fallback(&mut dnd, |ch| ch == '\u{f1f6}');
+    assert_eq!(dnd, "\u{f1f6}  Do Not Disturb  [ off ]");
+    use_control_center_setting_icon_fallback(&mut dnd, |_| false);
+    assert_eq!(dnd, "-  Do Not Disturb  [ off ]");
+    let mut user = "\u{f1f6}  脚本 ?".to_owned();
+    use_control_center_setting_icon_fallback(&mut user, |_| panic!("unexpected lookup"));
+    assert_eq!(user, "\u{f1f6}  脚本 ?");
+}
+
+#[test]
+fn setting_icon_fallback_preserves_bar_geometry_labels_and_values() {
+    for (row, expected) in [
+        (
+            "\u{f108}  Bar edge · screen 1     [ left ]",
+            "=  Bar edge · screen 1     [ left ]",
+        ),
+        (
+            "\u{f07d}  Bar size · all screens    42 px",
+            "|  Bar size · all screens    42 px",
+        ),
+        (
+            "\u{f065}  Bar margin · all screens  5 px",
+            "#  Bar margin · all screens  5 px",
+        ),
+    ] {
+        let mut rendered = row.to_owned();
+        use_control_center_setting_icon_fallback(&mut rendered, |_| true);
+        assert_eq!(rendered, row);
+        use_control_center_setting_icon_fallback(&mut rendered, |_| false);
+        assert_eq!(rendered, expected);
+    }
+    let remote = "\u{f108}  Remote Control  choose a computer  [R]  \u{f054}";
+    let mut rendered = remote.to_owned();
+    use_control_center_setting_icon_fallback(&mut rendered, |_| panic!("not a bar control"));
+    assert_eq!(rendered, remote);
+}
+
+#[test]
+fn control_center_title_fallback_preserves_supported_and_user_text() {
+    let mut shell = "\u{f1de}  JWM SHELL".to_owned();
+    use_control_center_title_fallback(&mut shell, |_| true);
+    assert_eq!(shell, "\u{f1de}  JWM SHELL");
+    use_control_center_title_fallback(&mut shell, |_| false);
+    assert_eq!(shell, "=  JWM SHELL");
+    let mut center = "\u{f1de}  CONTROL CENTER".to_owned();
+    use_control_center_title_fallback(&mut center, |_| false);
+    assert_eq!(center, "=  CONTROL CENTER");
+    let mut unrelated = "\u{f1de}  项目?".to_owned();
+    use_control_center_title_fallback(&mut unrelated, |_| panic!("unexpected lookup"));
+    assert_eq!(unrelated, "\u{f1de}  项目?");
+}
+
 fn eva_action_binding(action: EvaLocalAction) -> (Mods, u32) {
     (
         Mods::ALT | Mods::CONTROL,
@@ -542,6 +688,28 @@ impl Jwm {
         }
         backend.compositor_set_system_ui(active.then(|| {
             let mut parts = self.features.system_ui.overlay_parts();
+            if self.features.system_ui.is_control_center() {
+                let config = CONFIG.load();
+                let mut has_glyph =
+                    crate::backend::compositor_font::ui_glyph_coverage(config.system_ui_font());
+                use_control_center_title_fallback(&mut parts.title, &mut has_glyph);
+                for item in &mut parts.items {
+                    use_control_center_setting_icon_fallback(item, &mut has_glyph);
+                    use_control_center_system_icon_fallback(item, &mut has_glyph);
+                    crate::jwm::features::system_ui::use_control_center_audio_fallback(
+                        item,
+                        config.system_ui_font(),
+                    );
+                    crate::jwm::features::system_ui::use_brightness_icon_fallback(
+                        item,
+                        config.system_ui_font(),
+                    );
+                    crate::jwm::features::shell_hub::use_shell_hub_route_icon_fallback(
+                        item,
+                        &mut has_glyph,
+                    );
+                }
+            }
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
             }
@@ -560,6 +728,24 @@ impl Jwm {
                 // launcher was scrolled to no longer describes what is drawn.
                 parts.scroll = None;
             }
+            let [brightness_rail, volume_rail] = if self.features.system_ui.is_control_center() {
+                use crate::jwm::features::ControlKind;
+                let config = CONFIG.load();
+                let font = config.system_ui_font();
+                let pixels = crate::backend::compositor_font::ui_font_pixel_size(font);
+                [ControlKind::Brightness, ControlKind::Volume].map(|kind| {
+                    self.features.system_ui.control_rail(
+                        kind,
+                        parts.items.len(),
+                        font,
+                        pixels,
+                        self.control_slider_drag
+                            .is_some_and(|drag| drag.kind == kind),
+                    )
+                })
+            } else {
+                [None; 2]
+            };
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,
@@ -615,6 +801,8 @@ impl Jwm {
                 touchpad_swipe_id: self.touchpad_switcher_id(),
                 query_selected: self.system_ui_query_replace,
                 scroll_drag_t: self.system_ui_scroll_drag_t,
+                brightness_rail,
+                volume_rail,
                 list_viewport: parts
                     .scroll
                     .and_then(|_| self.features.system_ui.list_viewport()),
@@ -2273,9 +2461,12 @@ impl Jwm {
                         pixel_size,
                     ) as f32
                 };
-                if crate::jwm::features::system_ui::audio_input_click_action(
-                    text_x, measure, mic_muted,
-                ) == AudioInputClick::ToggleMute
+                let icon = crate::jwm::features::system_ui::control_center_mic_icon(
+                    mic_muted,
+                    description,
+                );
+                if crate::jwm::features::system_ui::audio_input_click_action(text_x, measure, icon)
+                    == AudioInputClick::ToggleMute
                 {
                     if let Err(error) = self.toggle_mic_mute(backend, &WMArgEnum::Int(0)) {
                         log::debug!("control center mic mute: {error}");

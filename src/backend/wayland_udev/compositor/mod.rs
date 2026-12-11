@@ -388,6 +388,8 @@ pub(crate) struct GlassUniforms {
     /// `u_backdrop_encoded`: the bound backdrop holds encoded sRGB, which a
     /// sheet drawn into the linear target decodes before using it.
     pub backdrop_encoded: i32,
+    /// `u_backdrop_upright`: a raw scene blit has not passed through the Kawase flip.
+    pub backdrop_upright: i32,
 }
 
 pub(crate) struct PostprocessUniforms {
@@ -2447,6 +2449,7 @@ impl WaylandCompositor {
                 alpha: get_uniform_loc(gl, glass_program, "u_alpha"),
                 scene_linear: get_uniform_loc(gl, glass_program, "u_scene_linear"),
                 backdrop_encoded: get_uniform_loc(gl, glass_program, "u_backdrop_encoded"),
+                backdrop_upright: get_uniform_loc(gl, glass_program, "u_backdrop_upright"),
             };
 
             let postprocess_uniforms = PostprocessUniforms {
