@@ -291,9 +291,9 @@ def main():
             wait(lambda: audio_state()["muted"], "Volume row label toggled mute")
             muted = wait(lambda: collect(start, "volume", level=0, pressed=False), "muted trace has no filled rail")
             capture("dual-glass-volume-muted")
+            unmuted_offset = trace.stat().st_size
             position(muted, -.1, "click", "1")
             wait(lambda: not audio_state()["muted"], "second label click unmuted")
-            unmuted_offset = trace.stat().st_size
             wait(lambda: collect(unmuted_offset, "volume", before_release["level"], False),
                  "unmuted Volume rail painted before keyboard scrolling")
             assert [a for a, _ in audio_state()["writes"]] == ["volume", "volume", "mute", "mute"]
