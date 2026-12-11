@@ -8362,8 +8362,10 @@ impl WaylandCompositor {
                 // other controls, locked UI, linear/HDR and reduced motion
                 // continue to use their existing materials.
                 let theme = ui_theme::theme();
-                let wants_sharp =
-                    matches!(theme, ui_theme::UiTheme::Glass | ui_theme::UiTheme::GlassDark);
+                let wants_sharp = matches!(
+                    theme,
+                    ui_theme::UiTheme::Glass | ui_theme::UiTheme::GlassDark
+                );
                 let sharp = (index == 1 && motion_enabled && !scene_linear && wants_sharp)
                     .then_some(self.scene_texture)
                     .and_then(std::num::NonZeroU32::new);

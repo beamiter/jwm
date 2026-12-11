@@ -761,7 +761,9 @@ impl Jwm {
                         let font = config.system_ui_font();
                         let size = crate::backend::compositor_font::ui_font_pixel_size(font);
                         let width = crate::backend::compositor_font::measure_ui_text_width(
-                            &parts.items[row], font, size,
+                            &parts.items[row],
+                            font,
+                            size,
                         );
                         (row, self.do_not_disturb, width)
                     })
