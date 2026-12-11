@@ -1069,27 +1069,67 @@ pub enum AudioInputClick {
 /// `measure` is the panel font's advance in px (same probe as the slider and
 /// media hit-tests); `TEXT_PAD` cancels the texture margin baked into those
 /// measurements so the zone starts where the drawn glyph starts. The icon is
-/// the same `f130` / `f131` [`control_center`] paints from `mic_muted`.
+/// the same resolved glyph that the control center paints.
 #[must_use]
 pub fn audio_input_click_action(
     text_x_px: f32,
     measure: impl Fn(&str) -> f32,
-    mic_muted: Option<bool>,
+    icon: &str,
 ) -> AudioInputClick {
     if !text_x_px.is_finite() {
         return AudioInputClick::OpenPicker;
     }
-    let icon = if mic_muted == Some(true) {
-        "\u{f131}" // fa-microphone-slash
-    } else {
-        "\u{f130}" // fa-microphone
-    };
     let icon_start = measure("") - TEXT_PAD;
     let icon_end = measure(icon) - TEXT_PAD;
     if text_x_px >= icon_start && text_x_px < icon_end {
         AudioInputClick::ToggleMute
     } else {
         AudioInputClick::OpenPicker
+    }
+}
+
+/// Resolve hit-tested decorations against the configured primary font only.
+/// A time-bounded system-font probe must not move an input boundary.
+fn audio_icon_for_font(
+    icon: &'static str,
+    fallback: &'static str,
+    font_description: &str,
+) -> &'static str {
+    if icon.chars().next().is_some_and(|ch| {
+        crate::backend::compositor_font::configured_ui_font_covers(font_description, ch)
+    }) {
+        icon
+    } else {
+        fallback
+    }
+}
+
+pub(crate) fn control_center_mic_icon(muted: Option<bool>, font_description: &str) -> &'static str {
+    let (icon, fallback) = if muted == Some(true) {
+        ("\u{f131}", "x")
+    } else {
+        ("\u{f130}", "M")
+    };
+    audio_icon_for_font(icon, fallback, font_description)
+}
+
+/// Only replace decorations on known control-center audio row prefixes.
+pub(crate) fn use_control_center_audio_fallback(row: &mut String, font_description: &str) {
+    let (icon, resolved) = if row.starts_with("\u{f028}  Volume ") {
+        ("\u{f028}", audio_icon_for_font("\u{f028}", "+", font_description))
+    } else if row.starts_with("\u{f026}  Volume ") {
+        ("\u{f026}", audio_icon_for_font("\u{f026}", "x", font_description))
+    } else if row.starts_with("\u{f028}  Output ") {
+        ("\u{f028}", audio_icon_for_font("\u{f028}", ">", font_description))
+    } else if row.starts_with("\u{f130}  Input ") {
+        ("\u{f130}", control_center_mic_icon(None, font_description))
+    } else if row.starts_with("\u{f131}  Input ") {
+        ("\u{f131}", control_center_mic_icon(Some(true), font_description))
+    } else {
+        return;
+    };
+    if icon != resolved {
+        row.replace_range(..icon.len(), resolved);
     }
 }
 
@@ -1183,6 +1223,8 @@ fn slider_track_span(
     let (mut prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
     if kind == ControlKind::Brightness {
         use_brightness_icon_fallback(&mut prefix, font_description);
+    } else if kind == ControlKind::Volume {
+        use_control_center_audio_fallback(&mut prefix, font_description);
     }
     let measure = |text: &str| {
         crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
@@ -7293,42 +7335,42 @@ mod tests {
         let muted_end = mono("\u{f131}") - 2.0;
 
         assert_eq!(
-            audio_input_click_action(icon_start, mono, Some(false)),
+            audio_input_click_action(icon_start, mono, "\u{f130}"),
             AudioInputClick::ToggleMute,
             "the first pixel of the microphone glyph mutes"
         );
         assert_eq!(
-            audio_input_click_action((icon_start + unmuted_end) * 0.5, mono, None),
+            audio_input_click_action((icon_start + unmuted_end) * 0.5, mono, "\u{f130}"),
             AudioInputClick::ToggleMute,
             "never-read draws f130 and still mutes on the glyph"
         );
         assert_eq!(
-            audio_input_click_action(icon_start, mono, Some(true)),
+            audio_input_click_action(icon_start, mono, "\u{f131}"),
             AudioInputClick::ToggleMute,
             "the muted glyph is still the mute zone"
         );
         assert_eq!(
-            audio_input_click_action(unmuted_end, mono, Some(false)),
+            audio_input_click_action(unmuted_end, mono, "\u{f130}"),
             AudioInputClick::OpenPicker,
             "past the glyph opens the picker (exclusive end)"
         );
         assert_eq!(
-            audio_input_click_action(muted_end, mono, Some(true)),
+            audio_input_click_action(muted_end, mono, "\u{f131}"),
             AudioInputClick::OpenPicker
         );
         assert_eq!(
-            audio_input_click_action(0.0, mono, Some(false)),
+            audio_input_click_action(0.0, mono, "\u{f130}"),
             AudioInputClick::OpenPicker,
             "the texture's left pad is not the glyph"
         );
         assert_eq!(
-            audio_input_click_action(80.0, mono, Some(false)),
+            audio_input_click_action(80.0, mono, "\u{f130}"),
             AudioInputClick::OpenPicker,
             "the label and device name open the picker"
         );
         for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(
-                audio_input_click_action(x, mono, Some(true)),
+                audio_input_click_action(x, mono, "\u{f131}"),
                 AudioInputClick::OpenPicker,
                 "non-finite x={x}"
             );
@@ -9609,6 +9651,35 @@ mod tests {
             state.slider_press_at_visible_row(rail.row, start + width * 0.5, &font, 18.0),
             Some((ControlKind::Volume, 50))
         );
+    }
+
+    #[test]
+    fn audio_fallback_uses_the_same_icon_for_painting_and_input() {
+        let font = fallback_font();
+        let mut output = "\u{f028}  Output      Dummy output ?".to_owned();
+        use_control_center_audio_fallback(&mut output, &font);
+        assert_eq!(output, ">  Output      Dummy output ?");
+        let mut mic = "\u{f131}  Input       Dummy input ?".to_owned();
+        use_control_center_audio_fallback(&mut mic, &font);
+        let resolved = control_center_mic_icon(Some(true), &font);
+        assert_eq!(mic, format!("{resolved}  Input       Dummy input ?"));
+        assert_eq!(resolved, "x");
+        let measure = |text: &str| text.chars().count() as f32 * 12.0;
+        assert_eq!(
+            audio_input_click_action(2.0, measure, resolved),
+            AudioInputClick::ToggleMute
+        );
+        assert_eq!(
+            audio_input_click_action(10.0, measure, resolved),
+            AudioInputClick::OpenPicker
+        );
+
+        let (mut prefix, bar, suffix) = slider_row_parts(ControlKind::Volume, 42, false).unwrap();
+        let painted = format!("{prefix}{bar}{suffix}");
+        use_control_center_audio_fallback(&mut prefix, &font);
+        let mut painted = painted;
+        use_control_center_audio_fallback(&mut painted, &font);
+        assert_eq!(painted, format!("{prefix}{bar}{suffix}"));
     }
 
     #[test]

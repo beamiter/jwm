@@ -696,6 +696,10 @@ impl Jwm {
                 for item in &mut parts.items {
                     use_control_center_setting_icon_fallback(item, &mut has_glyph);
                     use_control_center_system_icon_fallback(item, &mut has_glyph);
+                    crate::jwm::features::system_ui::use_control_center_audio_fallback(
+                        item,
+                        config.system_ui_font(),
+                    );
                     crate::jwm::features::system_ui::use_brightness_icon_fallback(
                         item,
                         config.system_ui_font(),
@@ -2457,9 +2461,10 @@ impl Jwm {
                         pixel_size,
                     ) as f32
                 };
-                if crate::jwm::features::system_ui::audio_input_click_action(
-                    text_x, measure, mic_muted,
-                ) == AudioInputClick::ToggleMute
+                let icon =
+                    crate::jwm::features::system_ui::control_center_mic_icon(mic_muted, description);
+                if crate::jwm::features::system_ui::audio_input_click_action(text_x, measure, icon)
+                    == AudioInputClick::ToggleMute
                 {
                     if let Err(error) = self.toggle_mic_mute(backend, &WMArgEnum::Int(0)) {
                         log::debug!("control center mic mute: {error}");
