@@ -1445,11 +1445,16 @@ mod tests {
             &format!("unsafe fn {}(", "glass_fill_rounded"),
         ));
         assert!(
-            fill.contains(&format!(
-                "gl.Uniform1i(u.{},i32::from(!self.{}));",
-                "backdrop_encoded", "glass_backdrop_linear"
-            )),
-            "glass_fill_rounded must tell the program when its backdrop is encoded"
+            fill.contains("(texture,false,!self.glass_backdrop_linear)")
+                && fill.contains("gl.Uniform1i(u.backdrop_encoded,i32::from(encoded));")
+                && fill.contains("gl.Uniform1i(u.backdrop_upright,i32::from(upright));"),
+            "cached glass must still derive encoding from its captured domain"
+        );
+        assert!(
+            fill.contains("ChromeBackdrop::FreshEncodedScene(texture)if!scene_linear")
+                && fill.contains("(texture.get(),true,true)")
+                && fill.contains("ChromeBackdrop::FreshEncodedScene(_)=>return"),
+            "only encoded output can reuse the upright unfiltered scene copy"
         );
 
         let source = include_str!("render.rs");
@@ -1465,6 +1470,10 @@ mod tests {
         assert!(
             frame.contains(&gate),
             "the status bar must check the backdrop domain before the glass sheet"
+        );
+        assert!(
+            frame.contains("&params,scene_linear_active,ChromeBackdrop::CachedGlass,"),
+            "the status bar must keep the existing cached-glass source"
         );
     }
 
