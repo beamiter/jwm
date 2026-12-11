@@ -1069,27 +1069,79 @@ pub enum AudioInputClick {
 /// `measure` is the panel font's advance in px (same probe as the slider and
 /// media hit-tests); `TEXT_PAD` cancels the texture margin baked into those
 /// measurements so the zone starts where the drawn glyph starts. The icon is
-/// the same `f130` / `f131` [`control_center`] paints from `mic_muted`.
+/// the same resolved glyph that the control center paints.
 #[must_use]
 pub fn audio_input_click_action(
     text_x_px: f32,
     measure: impl Fn(&str) -> f32,
-    mic_muted: Option<bool>,
+    icon: &str,
 ) -> AudioInputClick {
     if !text_x_px.is_finite() {
         return AudioInputClick::OpenPicker;
     }
-    let icon = if mic_muted == Some(true) {
-        "\u{f131}" // fa-microphone-slash
-    } else {
-        "\u{f130}" // fa-microphone
-    };
     let icon_start = measure("") - TEXT_PAD;
     let icon_end = measure(icon) - TEXT_PAD;
     if text_x_px >= icon_start && text_x_px < icon_end {
         AudioInputClick::ToggleMute
     } else {
         AudioInputClick::OpenPicker
+    }
+}
+
+/// Resolve hit-tested decorations against the configured primary font only.
+/// A time-bounded system-font probe must not move an input boundary.
+fn audio_icon_for_font(
+    icon: &'static str,
+    fallback: &'static str,
+    font_description: &str,
+) -> &'static str {
+    if icon.chars().next().is_some_and(|ch| {
+        crate::backend::compositor_font::configured_ui_font_covers(font_description, ch)
+    }) {
+        icon
+    } else {
+        fallback
+    }
+}
+
+pub(crate) fn control_center_mic_icon(muted: Option<bool>, font_description: &str) -> &'static str {
+    let (icon, fallback) = if muted == Some(true) {
+        ("\u{f131}", "x")
+    } else {
+        ("\u{f130}", "M")
+    };
+    audio_icon_for_font(icon, fallback, font_description)
+}
+
+/// Only replace decorations on known control-center audio row prefixes.
+pub(crate) fn use_control_center_audio_fallback(row: &mut String, font_description: &str) {
+    let (icon, resolved) = if row.starts_with("\u{f028}  Volume ") {
+        (
+            "\u{f028}",
+            audio_icon_for_font("\u{f028}", "+", font_description),
+        )
+    } else if row.starts_with("\u{f026}  Volume ") {
+        (
+            "\u{f026}",
+            audio_icon_for_font("\u{f026}", "x", font_description),
+        )
+    } else if row.starts_with("\u{f028}  Output ") {
+        (
+            "\u{f028}",
+            audio_icon_for_font("\u{f028}", ">", font_description),
+        )
+    } else if row.starts_with("\u{f130}  Input ") {
+        ("\u{f130}", control_center_mic_icon(None, font_description))
+    } else if row.starts_with("\u{f131}  Input ") {
+        (
+            "\u{f131}",
+            control_center_mic_icon(Some(true), font_description),
+        )
+    } else {
+        return;
+    };
+    if icon != resolved {
+        row.replace_range(..icon.len(), resolved);
     }
 }
 
@@ -1128,6 +1180,40 @@ fn slider_row_parts(
     }
 }
 
+/// Use the same brightness prefix for drawing and hit testing. Substituting
+/// only the visible glyph moves the painted start relative to pointer mapping.
+pub(crate) fn use_brightness_icon_fallback(row: &mut String, font_description: &str) {
+    apply_brightness_icon_fallback(row, |ch| {
+        crate::backend::compositor_font::configured_ui_font_covers(font_description, ch)
+    });
+}
+
+fn apply_brightness_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    const ICON: char = '\u{f185}';
+    if row.starts_with("\u{f185}  Brightness   ") && !has_glyph(ICON) {
+        row.replace_range(..ICON.len_utf8(), "*");
+    }
+}
+
+#[test]
+fn brightness_icon_fallback_only_rewrites_owned_prefix() {
+    let mut full = slider_row_text(ControlKind::Brightness, 80, false);
+    let (mut prefix, bar, suffix) = slider_row_parts(ControlKind::Brightness, 80, false).unwrap();
+    apply_brightness_icon_fallback(&mut full, |_| false);
+    apply_brightness_icon_fallback(&mut prefix, |_| false);
+    assert!(full.starts_with("*  Brightness   "));
+    assert_eq!(full, format!("{prefix}{bar}{suffix}"));
+
+    let mut supported = slider_row_text(ControlKind::Brightness, 20, false);
+    let original = supported.clone();
+    apply_brightness_icon_fallback(&mut supported, |ch| ch == '\u{f185}');
+    assert_eq!(supported, original);
+
+    let mut other = "\u{f185}  user filename?".to_owned();
+    apply_brightness_icon_fallback(&mut other, |_| panic!("unexpected lookup"));
+    assert_eq!(other, "\u{f185}  user filename?");
+}
+
 /// The row a slider draws: prefix, bar and suffix joined. Empty for
 /// non-slider kinds, which [`SystemUiState::control_row_text`] never asks.
 fn slider_row_text(kind: ControlKind, percent: u8, enabled: bool) -> String {
@@ -1135,6 +1221,30 @@ fn slider_row_text(kind: ControlKind, percent: u8, enabled: bool) -> String {
         return String::new();
     };
     format!("{prefix}{bar}{suffix}")
+}
+
+/// Return the exact font-measured rail span shared by pointer math and
+/// later optional Glass presentation. Keep this valid without icon fonts.
+fn slider_track_span(
+    kind: ControlKind,
+    percent: u8,
+    enabled: bool,
+    font_description: &str,
+    pixel_size: f32,
+) -> Option<(f32, f32)> {
+    let (mut prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
+    if kind == ControlKind::Brightness {
+        use_brightness_icon_fallback(&mut prefix, font_description);
+    } else if kind == ControlKind::Volume {
+        use_control_center_audio_fallback(&mut prefix, font_description);
+    }
+    let measure = |text: &str| {
+        crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
+            as f32
+    };
+    let bar_start = measure(&prefix) - TEXT_PAD;
+    let bar_span = measure(&bar) - 2.0 * TEXT_PAD;
+    (bar_span > 0.0).then_some((bar_start, bar_span))
 }
 
 /// The percent a pointer at `text_x` sets on a slider.
@@ -1157,16 +1267,8 @@ fn slider_value_from_x(
     pixel_size: f32,
     clamp: bool,
 ) -> Option<u8> {
-    let (prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
-    let measure = |text: &str| {
-        crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
-            as f32
-    };
-    let bar_start = measure(&prefix) - TEXT_PAD;
-    let bar_span = measure(&bar) - 2.0 * TEXT_PAD;
-    if bar_span <= 0.0 {
-        return None;
-    }
+    let (bar_start, bar_span) =
+        slider_track_span(kind, percent, enabled, font_description, pixel_size)?;
     let offset = text_x - bar_start;
     if !clamp && !(0.0..=bar_span).contains(&offset) {
         return None;
@@ -3816,6 +3918,43 @@ impl SystemUiState {
             false,
         )?;
         Some((entry.kind, value))
+    }
+
+    /// Measure the same span the selected kind accepts for a pointer press.
+    pub(crate) fn control_rail(
+        &self,
+        kind: ControlKind,
+        rows: usize,
+        font_description: &str,
+        pixel_size: f32,
+        pressed: bool,
+    ) -> Option<crate::backend::api::SystemUiControlRail> {
+        let Self::ControlCenter { entries, .. } = self else {
+            return None;
+        };
+        (0..rows).find_map(|row| {
+            let entry = entries.get(self.visible_row_target(row)?)?;
+            if entry.kind != kind {
+                return None;
+            }
+            let (start, span) = slider_track_span(
+                entry.kind,
+                entry.percent,
+                entry.enabled,
+                font_description,
+                pixel_size,
+            )?;
+            Some(crate::backend::api::SystemUiControlRail {
+                row,
+                span: [start, span],
+                percent: if kind == ControlKind::Volume && entry.enabled {
+                    0
+                } else {
+                    entry.percent
+                },
+                pressed,
+            })
+        })
     }
 
     /// The value a drag's `text_x` implies for `kind`'s slider, pegged to the
@@ -7208,42 +7347,42 @@ mod tests {
         let muted_end = mono("\u{f131}") - 2.0;
 
         assert_eq!(
-            audio_input_click_action(icon_start, mono, Some(false)),
+            audio_input_click_action(icon_start, mono, "\u{f130}"),
             AudioInputClick::ToggleMute,
             "the first pixel of the microphone glyph mutes"
         );
         assert_eq!(
-            audio_input_click_action((icon_start + unmuted_end) * 0.5, mono, None),
+            audio_input_click_action((icon_start + unmuted_end) * 0.5, mono, "\u{f130}"),
             AudioInputClick::ToggleMute,
             "never-read draws f130 and still mutes on the glyph"
         );
         assert_eq!(
-            audio_input_click_action(icon_start, mono, Some(true)),
+            audio_input_click_action(icon_start, mono, "\u{f131}"),
             AudioInputClick::ToggleMute,
             "the muted glyph is still the mute zone"
         );
         assert_eq!(
-            audio_input_click_action(unmuted_end, mono, Some(false)),
+            audio_input_click_action(unmuted_end, mono, "\u{f130}"),
             AudioInputClick::OpenPicker,
             "past the glyph opens the picker (exclusive end)"
         );
         assert_eq!(
-            audio_input_click_action(muted_end, mono, Some(true)),
+            audio_input_click_action(muted_end, mono, "\u{f131}"),
             AudioInputClick::OpenPicker
         );
         assert_eq!(
-            audio_input_click_action(0.0, mono, Some(false)),
+            audio_input_click_action(0.0, mono, "\u{f130}"),
             AudioInputClick::OpenPicker,
             "the texture's left pad is not the glyph"
         );
         assert_eq!(
-            audio_input_click_action(80.0, mono, Some(false)),
+            audio_input_click_action(80.0, mono, "\u{f130}"),
             AudioInputClick::OpenPicker,
             "the label and device name open the picker"
         );
         for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(
-                audio_input_click_action(x, mono, Some(true)),
+                audio_input_click_action(x, mono, "\u{f131}"),
                 AudioInputClick::OpenPicker,
                 "non-finite x={x}"
             );
@@ -9499,6 +9638,79 @@ mod tests {
     /// 192 − TEXT_PAD = 190 px, spanning 240 − 2·TEXT_PAD = 236 px.
     fn fallback_font() -> String {
         "x".repeat(1100)
+    }
+
+    #[test]
+    fn muted_glass_volume_rail_has_zero_fill_but_keeps_its_hit_span() {
+        let font = fallback_font();
+        let state = SystemUiState::control_center(&ControlCenterInputs {
+            volume: Some((45, true)),
+            ..Default::default()
+        });
+        let rail = state
+            .control_rail(
+                ControlKind::Volume,
+                state.overlay_parts().items.len(),
+                &font,
+                18.0,
+                true,
+            )
+            .unwrap();
+        assert!(rail.pressed);
+        assert_eq!(rail.percent, 0);
+        let [start, width] = rail.span;
+        assert_eq!(
+            state.slider_press_at_visible_row(rail.row, start + width * 0.5, &font, 18.0),
+            Some((ControlKind::Volume, 50))
+        );
+    }
+
+    #[test]
+    fn audio_fallback_uses_the_same_icon_for_painting_and_input() {
+        let font = fallback_font();
+        let mut output = "\u{f028}  Output      Dummy output ?".to_owned();
+        use_control_center_audio_fallback(&mut output, &font);
+        assert_eq!(output, ">  Output      Dummy output ?");
+        let mut mic = "\u{f131}  Input       Dummy input ?".to_owned();
+        use_control_center_audio_fallback(&mut mic, &font);
+        let resolved = control_center_mic_icon(Some(true), &font);
+        assert_eq!(mic, format!("{resolved}  Input       Dummy input ?"));
+        assert_eq!(resolved, "x");
+        let measure = |text: &str| text.chars().count() as f32 * 12.0;
+        assert_eq!(
+            audio_input_click_action(2.0, measure, resolved),
+            AudioInputClick::ToggleMute
+        );
+        assert_eq!(
+            audio_input_click_action(10.0, measure, resolved),
+            AudioInputClick::OpenPicker
+        );
+
+        let (mut prefix, bar, suffix) = slider_row_parts(ControlKind::Volume, 42, false).unwrap();
+        let painted = format!("{prefix}{bar}{suffix}");
+        use_control_center_audio_fallback(&mut prefix, &font);
+        let mut painted = painted;
+        use_control_center_audio_fallback(&mut painted, &font);
+        assert_eq!(painted, format!("{prefix}{bar}{suffix}"));
+    }
+
+    #[test]
+    fn shared_slider_spans_match_painted_boundaries_without_icon_fonts() {
+        let font = fallback_font();
+        for (kind, enabled) in [
+            (ControlKind::Volume, false),
+            (ControlKind::Volume, true),
+            (ControlKind::Brightness, false),
+        ] {
+            let (start, span) = slider_track_span(kind, 45, enabled, &font, 18.0).unwrap();
+            let at = |x| slider_value_from_x(kind, 45, enabled, x, &font, 18.0, false);
+            assert_eq!(at(start - 0.5), None);
+            assert_eq!(at(start), Some(0));
+            assert_eq!(at(start + span / 2.0), Some(50));
+            assert_eq!(at(start + span), Some(100));
+            assert_eq!(at(start + span + 0.5), None);
+        }
+        assert!(slider_track_span(ControlKind::NightLight, 0, true, &font, 18.0).is_none());
     }
 
     #[test]
