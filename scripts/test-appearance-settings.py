@@ -39,6 +39,7 @@ def main():
     parser.add_argument("--probe-entry",choices=("rpc","hotkey"),default="rpc")
     parser.add_argument("--startup-settle-ms",type=int,default=0)
     parser.add_argument("--probe-capture-first",action="store_true")
+    parser.add_argument("--probe-narrow-hints",action="store_true")
     parser.add_argument("--probe-target-seconds",type=float)
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
@@ -62,7 +63,8 @@ def main():
         report["explicit_fixture_font_dirs"]=[str(path.resolve())for path in args.font_dir]
     (private/"config/jwm").mkdir(mode=0o700)
     subprocess.run([str(binary),"--backend","x11rb","--gen-config"],env=env,check=True,capture_output=True,timeout=30)
-    config=next((private/"config/jwm").glob("config_*.toml"))
+    config = private / "config/jwm/config_x11.toml"
+    assert config.is_file(), "X11 appearance fixture must edit the active backend config"
     text=fixture.edit_setting(config.read_text(),"status_bar","show_bar","false")
     text=fixture.edit_setting(text,"desktop_shell","enabled","false",required=False)
     text=fixture.edit_setting(text,"behavior","compositor","true")
@@ -91,7 +93,9 @@ def main():
         bus=private/"bus.conf";bus.write_text('<busconfig><type>session</type><listen>unix:tmpdir='+env["XDG_RUNTIME_DIR"]+'</listen><policy context="default"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>')
         bus_log=out/"bus.log";children.spawn(["dbus-daemon","--nofork","--print-address=1","--config-file="+str(bus)],env,bus_log)
         env["DBUS_SESSION_BUS_ADDRESS"]=wait(lambda:bus_log.read_text().splitlines()[0] if bus_log.exists() and bus_log.read_text().strip() else None,"private bus")
-        env["DISPLAY"]=children.display("Xvfb",env,out);env["DISPLAY"]=children.display("Xephyr",env,out)
+        screen = "800x600" if args.probe_narrow_hints else "1280x800"
+        env["DISPLAY"] = children.display("Xvfb", env, out, screen)
+        env["DISPLAY"] = children.display("Xephyr", env, out, screen)
         env["JWM_SOCKET"]=str(path);wm=children.spawn([str(binary),"--backend","x11rb"],env,out/"jwm.log");report["wm_pid"]=wm.pid
         wait(lambda:query("get_execution_context").get("monitors"),"private JWM")
         client=children.spawn(["xmessage","-title","Appearance fixture","-buttons","OK:0","Private appearance settings test"],env,out/"client.log")
@@ -102,6 +106,91 @@ def main():
         subprocess.run(["xdotool","windowactivate","--sync",window],env=env,check=True,timeout=5)
         wait(lambda:query("get_execution_context")["focus_token"],"native input focus")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
+        if args.probe_narrow_hints:
+            for theme in ("glass", "paper"):
+                fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": theme})
+                wait(lambda: query("get_ui_theme")["theme"] == theme, theme + " theme")
+                key("alt+F10")
+                wait(lambda: query("get_system_ui")["kind"] == "control_center", "open compact Hub")
+                capture(theme + "-initial")
+                key("Down")
+                capture(theme + "-down")
+                key("Up")
+                capture(theme + "-up")
+
+                # Fixed private shell, with Applications focused again. Verify
+                # the actual selected row and only then send an adjusting key.
+                for _ in range(14):
+                    key("Down")
+                bar_snapshot = theme + "-bar-margin"
+                capture(bar_snapshot)
+                row_image = out / (bar_snapshot + "-row.png")
+                native = out / (bar_snapshot + ".png")
+                strip = subprocess.check_output(
+                    ["convert", str(native), "-crop", "1x325+700+65", "+repage",
+                     "-depth", "8", "rgb:-"], env=env, timeout=5)
+                assert len(strip) == 325 * 3, len(strip)
+                highlighted = [i + 65 for i, (r, g, b) in enumerate(zip(
+                    strip[0::3], strip[1::3], strip[2::3], strict=True))
+                    if b - r > 35 and g - r > 15]
+                runs = []
+                for y in highlighted:
+                    if runs and runs[-1][-1] == y - 1:
+                        runs[-1].append(y)
+                    else:
+                        runs.append([y])
+                selected = [run for run in runs if 12 <= len(run) <= 30]
+                assert len(selected) == 1, selected
+                y = selected[0][len(selected[0]) // 2]
+                subprocess.run(["convert", str(native), "-crop", f"245x18+55+{y - 9}",
+                                "+repage", str(row_image)], env=env, check=True, timeout=5)
+                label = subprocess.check_output(
+                    ["tesseract", str(row_image), "stdout", "--psm", "7"],
+                    env=env, text=True, stderr=subprocess.DEVNULL, timeout=12)
+                assert "bar margin" in label.lower(), (y, label)
+                def padding():
+                    import tomllib
+                    return tomllib.loads(config.read_text())["appearance"].get("status_bar_padding", 5)
+
+                original = padding()
+                assert 2 <= original <= 30, original
+                def bar_receipt(stage):
+                    state = query("get_config")
+                    details = {
+                        "padding_on_disk": padding(),
+                        "padding_in_runtime": state["status_bar_padding"],
+                        "ui": query("get_system_ui"),
+                        "fixture_file": config.name,
+                    }
+                    (out / (theme + "-" + stage + ".json")).write_text(
+                        json.dumps(details, indent=2) + "\n")
+                    return details
+
+                before = bar_receipt("before-right")
+                assert before["padding_in_runtime"] == original, before
+                key("Right")
+                try:
+                    # Capture immediately rather than discarding evidence when
+                    # the save does not produce the expected disk value.
+                    capture(theme + "-after-right")
+                    bar_receipt("after-right")
+                    wait(lambda: padding() == original + 2, "Right saved private bar margin")
+                    changed = bar_receipt("after-save")
+                    assert changed["padding_in_runtime"] == original + 2, changed
+                    capture(theme + "-bar-margin-increased")
+                finally:
+                    if padding() != original:
+                        key("Left")
+                        wait(lambda: padding() == original, "Left restored private bar margin")
+                    restored = bar_receipt("after-left")
+                    assert restored["padding_in_runtime"] == original, restored
+                capture(theme + "-bar-margin-restored")
+                key("Escape")
+                wait(lambda: not query("get_system_ui")["active"], "Esc closed compact Hub")
+            report.update(status="compact_hint_frames_captured", viewport=[800, 600],
+                          themes=["glass", "paper"], input="xdotool native X11",
+                          private_bar_margin="increased and restored")
+            return
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         if args.probe_initial:
             before=query("get_metrics")
