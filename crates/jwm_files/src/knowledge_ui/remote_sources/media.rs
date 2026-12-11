@@ -767,6 +767,81 @@ fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+// Read-only access to the exact authenticated preview already mounted in a comparison.
+impl super::Embedded {
+    pub(in crate::knowledge_ui) fn comparison_media(&self) -> Option<gtk::MediaStream> {
+        self.session
+            .borrow()
+            .as_ref()?
+            .media
+            .stream
+            .borrow()
+            .as_ref()
+            .map(|stream| stream.clone().upcast())
+    }
+    pub(in crate::knowledge_ui) fn comparison_text(&self) -> Option<String> {
+        let session = self.session.borrow();
+        let session = session.as_ref()?;
+        if session.pending.borrow().is_some()
+            || session.preview.visible_child_name().as_deref() != Some("text")
+        {
+            return None;
+        }
+        session.document.comparison_text()
+    }
+    pub(in crate::knowledge_ui) fn comparison_scroll(&self) -> Option<gtk::Adjustment> {
+        self.session.borrow().as_ref()?.document.comparison_scroll()
+    }
+    pub(in crate::knowledge_ui) fn comparison_web(
+        &self,
+    ) -> Option<Rc<crate::knowledge_ui::source_browser::preview::web::Pane>> {
+        Some(self.session.borrow().as_ref()?.web.clone())
+    }
+}
+
+impl super::Embedded {
+    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gtk::gdk::Texture> {
+        let session = self.session.borrow();
+        let session = session.as_ref()?;
+        if session.pending.borrow().is_some()
+            || session.preview.visible_child_name().as_deref() != Some("image")
+        {
+            return None;
+        }
+        session.image.comparison_texture()
+    }
+}
+
+/// Owns one verified seekable relay; dropping it cancels sockets and remote reads.
+pub(in crate::knowledge_ui) struct GalleryRelay {
+    _bridge: Bridge,
+}
+
+pub(in crate::knowledge_ui) async fn gallery_relay(
+    space: jwm_knowledge::store::SpaceId,
+    root: &RemoteLocation,
+    target: &RemoteLocation,
+    cancel: &gio::Cancellable,
+) -> Result<(GalleryRelay, String), String> {
+    if !super::within(root, target) {
+        return Err("视频不在已授权的远程来源中。".into());
+    }
+    let witness = super::marks::Target {
+        root: root.clone(),
+        location: target.clone(),
+        kind: crate::remote_location::RemoteEntryKind::File,
+    };
+    super::verify_saved_root(space, root).await?;
+    super::marks::verify(&witness, cancel).await?;
+    let (bridge, url, _) = start(target, cancel).await?;
+    super::marks::verify(&witness, cancel).await?;
+    super::verify_saved_root(space, root).await?;
+    if cancel.is_cancelled() {
+        return Err("视频预览已取消。".into());
+    }
+    Ok((GalleryRelay { _bridge: bridge }, url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,79 +1204,4 @@ mod tests {
         assert!(pane.bridge.borrow().is_none());
         window.close();
     }
-}
-
-// Read-only access to the exact authenticated preview already mounted in a comparison.
-impl super::Embedded {
-    pub(in crate::knowledge_ui) fn comparison_media(&self) -> Option<gtk::MediaStream> {
-        self.session
-            .borrow()
-            .as_ref()?
-            .media
-            .stream
-            .borrow()
-            .as_ref()
-            .map(|stream| stream.clone().upcast())
-    }
-    pub(in crate::knowledge_ui) fn comparison_text(&self) -> Option<String> {
-        let session = self.session.borrow();
-        let session = session.as_ref()?;
-        if session.pending.borrow().is_some()
-            || session.preview.visible_child_name().as_deref() != Some("text")
-        {
-            return None;
-        }
-        session.document.comparison_text()
-    }
-    pub(in crate::knowledge_ui) fn comparison_scroll(&self) -> Option<gtk::Adjustment> {
-        self.session.borrow().as_ref()?.document.comparison_scroll()
-    }
-    pub(in crate::knowledge_ui) fn comparison_web(
-        &self,
-    ) -> Option<Rc<crate::knowledge_ui::source_browser::preview::web::Pane>> {
-        Some(self.session.borrow().as_ref()?.web.clone())
-    }
-}
-
-impl super::Embedded {
-    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gtk::gdk::Texture> {
-        let session = self.session.borrow();
-        let session = session.as_ref()?;
-        if session.pending.borrow().is_some()
-            || session.preview.visible_child_name().as_deref() != Some("image")
-        {
-            return None;
-        }
-        session.image.comparison_texture()
-    }
-}
-
-/// Owns one verified seekable relay; dropping it cancels sockets and remote reads.
-pub(in crate::knowledge_ui) struct GalleryRelay {
-    _bridge: Bridge,
-}
-
-pub(in crate::knowledge_ui) async fn gallery_relay(
-    space: jwm_knowledge::store::SpaceId,
-    root: &RemoteLocation,
-    target: &RemoteLocation,
-    cancel: &gio::Cancellable,
-) -> Result<(GalleryRelay, String), String> {
-    if !super::within(root, target) {
-        return Err("视频不在已授权的远程来源中。".into());
-    }
-    let witness = super::marks::Target {
-        root: root.clone(),
-        location: target.clone(),
-        kind: crate::remote_location::RemoteEntryKind::File,
-    };
-    super::verify_saved_root(space, root).await?;
-    super::marks::verify(&witness, cancel).await?;
-    let (bridge, url, _) = start(target, cancel).await?;
-    super::marks::verify(&witness, cancel).await?;
-    super::verify_saved_root(space, root).await?;
-    if cancel.is_cancelled() {
-        return Err("视频预览已取消。".into());
-    }
-    Ok((GalleryRelay { _bridge: bridge }, url))
 }

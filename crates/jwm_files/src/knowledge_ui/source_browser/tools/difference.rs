@@ -595,49 +595,6 @@ impl LineChanges {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn line_diff_reports_insertions_and_removals() {
-        let changes = LineChanges::new("heading\nold\nend", "heading\nnew\nend");
-        assert!(changes.unified().ends_with(" heading\n-old\n+new\n end\n"));
-        assert!(
-            LineChanges::new("", "added")
-                .unified()
-                .contains("@@ -0,0 +1,1 @@\n+added\n")
-        );
-    }
-
-    #[test]
-    fn image_modes_align_sizes_and_render_wipe_blend_and_gain() {
-        let left = ImagePreview {
-            width: 2,
-            height: 1,
-            rgba: vec![0, 80, 0, 255, 10, 0, 0, 255],
-        };
-        let right = ImagePreview {
-            width: 1,
-            height: 1,
-            rgba: vec![40, 120, 0, 255],
-        };
-        let images = ImagePair::new(&left, &right);
-        assert_eq!(
-            images.compose(ImageMode::Wipe, 50.0).rgba,
-            [0, 80, 0, 255, 255, 255, 255, 255]
-        );
-        assert_eq!(
-            &images.compose(ImageMode::Blend, 50.0).rgba[..4],
-            &[20, 100, 0, 255]
-        );
-        assert_eq!(
-            images.compose(ImageMode::Difference, 2.0).rgba,
-            [80, 80, 0, 255, 255, 255, 255, 255]
-        );
-    }
-}
-
 impl Pane {
     pub(in crate::knowledge_ui) fn show_texts(&self, left: &str, right: &str) {
         self.cancel();
@@ -717,5 +674,48 @@ fn snapshot_image((width, height, mut pixels): (u32, u32, Vec<u8>)) -> ImagePrev
         width,
         height,
         rgba: pixels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_diff_reports_insertions_and_removals() {
+        let changes = LineChanges::new("heading\nold\nend", "heading\nnew\nend");
+        assert!(changes.unified().ends_with(" heading\n-old\n+new\n end\n"));
+        assert!(
+            LineChanges::new("", "added")
+                .unified()
+                .contains("@@ -0,0 +1,1 @@\n+added\n")
+        );
+    }
+
+    #[test]
+    fn image_modes_align_sizes_and_render_wipe_blend_and_gain() {
+        let left = ImagePreview {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 80, 0, 255, 10, 0, 0, 255],
+        };
+        let right = ImagePreview {
+            width: 1,
+            height: 1,
+            rgba: vec![40, 120, 0, 255],
+        };
+        let images = ImagePair::new(&left, &right);
+        assert_eq!(
+            images.compose(ImageMode::Wipe, 50.0).rgba,
+            [0, 80, 0, 255, 255, 255, 255, 255]
+        );
+        assert_eq!(
+            &images.compose(ImageMode::Blend, 50.0).rgba[..4],
+            &[20, 100, 0, 255]
+        );
+        assert_eq!(
+            images.compose(ImageMode::Difference, 2.0).rgba,
+            [80, 80, 0, 255, 255, 255, 255, 255]
+        );
     }
 }
