@@ -5459,7 +5459,7 @@ impl SystemUiState {
                         ControlKind::BarPosition | ControlKind::BarThickness | ControlKind::BarPadding)) {
                         "Left/Right or wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
                     } else if *shell_hub {
-                        "U music  V video  A apps  N notices  C clipboard  D calendar  W wallpaper  T theme  Up/Down  Enter  Esc"
+                        "Up/Down  Enter  Esc    A apps  N notices  C clip  D cal  W wall  T theme  U music  V video"
                             .into()
                     } else {
                         "Left/Right  adjust    Click/Enter  toggle    Esc  close".into()
@@ -9119,7 +9119,7 @@ mod tests {
             Some(ControlKind::Shell(ShellHubRoute::Applications))
         );
         let parts = state.overlay_parts();
-        assert!(parts.hint.contains("Up/Down  Enter  Esc"));
+        assert!(parts.hint.starts_with("Up/Down  Enter  Esc"));
         assert!(parts.hint.is_ascii());
         assert_eq!(parts.title, "\u{f1de}  JWM SHELL");
         let selected = parts.selected.expect("hub selection");
