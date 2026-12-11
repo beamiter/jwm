@@ -533,6 +533,19 @@ mod tests {
         store.receipt(&created).unwrap();
         assert!(!store.usage.records.contains_key("pending-turn"));
         assert!(store.usage.records["late-response"].unknown);
+        let incomplete = serde_json::json!({
+            "type": "response.done",
+            "response": {"id": "late-response", "status": "cancelled",
+                         "usage": {"input_token_details": {"text_tokens": 0},
+                                   "output_token_details": {"text_tokens": 0}}}
+        });
+        store.receipt(&incomplete).unwrap();
+        assert!(store.usage.records["late-response"].unknown);
+        assert!(
+            store.usage.records["late-response"]
+                .settled_microusd
+                .is_none()
+        );
         let done = serde_json::json!({"type":"response.done","response":{"id":"late-response","metadata":{"eva_request_id":"pending-turn"},"status":"cancelled","usage":{"input_tokens":0,"output_tokens":1,"input_token_details":{"text_tokens":0,"audio_tokens":0,"cached_tokens":0},"output_token_details":{"text_tokens":1,"audio_tokens":0}}}});
         store.receipt(&done).unwrap();
         store.receipt(&done).unwrap();

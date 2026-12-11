@@ -27,33 +27,38 @@ impl TokenUsage {
         if !value.is_object() {
             return Err("usage_missing".into());
         }
-        fn count(v: &Value, key: &str) -> Result<u64, String> {
-            match v.get(key) {
-                None => Ok(0),
-                Some(v) => v.as_u64().ok_or_else(|| format!("invalid_usage:{key}")),
+        fn count(v: &Value, key: &str) -> Result<Option<u64>, String> {
+            v.get(key)
+                .map(|v| v.as_u64().ok_or_else(|| format!("invalid_usage:{key}")))
+                .transpose()
+        }
+        fn priced_tokens(details: &Value, total: Option<u64>) -> Result<(u64, u64), String> {
+            if !details.is_object() {
+                return Err("usage_breakdown_missing".into());
             }
+            let audio = count(details, "audio_tokens")?;
+            let text = count(details, "text_tokens")?;
+            let (audio_tokens, text_tokens) = (audio.unwrap_or_default(), text.unwrap_or_default());
+            let sum = audio_tokens
+                .checked_add(text_tokens)
+                .ok_or("usage_breakdown_overflow")?;
+            // Legacy receipts may omit the unused modality when reporting positive usage.
+            let complete = match total {
+                Some(total) => sum == total,
+                None => sum > 0 || (audio.is_some() && text.is_some()),
+            };
+            if !complete {
+                return Err("usage_breakdown_incomplete".into());
+            }
+            Ok((audio_tokens, text_tokens))
         }
         let input = &value["input_token_details"];
         let output = &value["output_token_details"];
-        if !input.is_object() || !output.is_object() {
-            return Err("usage_breakdown_missing".into());
-        }
+        let (input_audio, input_text) = priced_tokens(input, count(value, "input_tokens")?)?;
+        let (output_audio, output_text) = priced_tokens(output, count(value, "output_tokens")?)?;
         let cached = &input["cached_tokens_details"];
-        let input_audio = count(input, "audio_tokens")?;
-        let input_text = count(input, "text_tokens")?;
-        let cached_audio = count(cached, "audio_tokens")?;
-        let cached_text = count(cached, "text_tokens")?;
-        if value["input_tokens"]
-            .as_u64()
-            .is_some_and(|n| n > input_audio.saturating_add(input_text))
-            || value["output_tokens"].as_u64().is_some_and(|n| {
-                n > count(output, "audio_tokens")
-                    .unwrap_or(0)
-                    .saturating_add(count(output, "text_tokens").unwrap_or(0))
-            })
-        {
-            return Err("usage_breakdown_incomplete".into());
-        }
+        let cached_audio = count(cached, "audio_tokens")?.unwrap_or_default();
+        let cached_text = count(cached, "text_tokens")?.unwrap_or_default();
         if cached_audio > input_audio || cached_text > input_text {
             return Err("cached_usage_exceeds_input".into());
         }
@@ -62,8 +67,8 @@ impl TokenUsage {
             input_audio: input_audio - cached_audio,
             cached_text,
             cached_audio,
-            output_text: count(output, "text_tokens")?,
-            output_audio: count(output, "audio_tokens")?,
+            output_text,
+            output_audio,
         })
     }
     pub fn cost_microusd(&self, rates: Rates) -> u64 {
@@ -390,6 +395,49 @@ mod tests {
     fn absent_or_incomplete_usage_is_unknown_not_free() {
         assert!(TokenUsage::from_realtime(&serde_json::json!({"input_tokens":100})).is_err());
         assert!(TokenUsage::from_realtime(&serde_json::json!({"input_tokens":100,"input_token_details":{"text_tokens":10},"output_token_details":{}})).is_err());
+        assert!(
+            TokenUsage::from_realtime(&serde_json::json!({
+                "input_token_details": {}, "output_token_details": {}
+            }))
+            .is_err()
+        );
+        assert!(
+            TokenUsage::from_realtime(&serde_json::json!({
+                "input_token_details": {"text_tokens": 0},
+                "output_token_details": {"text_tokens": 0}
+            }))
+            .is_err()
+        );
+        assert!(
+            TokenUsage::from_realtime(&serde_json::json!({
+                "input_tokens": 0, "input_token_details": {"text_tokens": 1},
+                "output_token_details": {"text_tokens": 1}
+            }))
+            .is_err()
+        );
+        assert!(
+            TokenUsage::from_realtime(&serde_json::json!({
+                "input_tokens": "5", "input_token_details": {"text_tokens": 5},
+                "output_token_details": {"text_tokens": 1}
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            TokenUsage::from_realtime(&serde_json::json!({
+                "input_tokens": 0, "output_tokens": 0,
+                "input_token_details": {}, "output_token_details": {}
+            }))
+            .unwrap(),
+            TokenUsage::default()
+        );
+        assert_eq!(
+            TokenUsage::from_realtime(&serde_json::json!({
+                "input_token_details": {"text_tokens": 0, "audio_tokens": 0},
+                "output_token_details": {"text_tokens": 0, "audio_tokens": 0}
+            }))
+            .unwrap(),
+            TokenUsage::default()
+        );
     }
     #[test]
     fn transcription_duration_uses_separate_item_record_and_deduplicates() {
