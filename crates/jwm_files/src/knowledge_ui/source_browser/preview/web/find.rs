@@ -93,7 +93,9 @@ impl Bar {
         });
         let weak = Rc::downgrade(&pane);
         pane.bar.connect_search_mode_enabled_notify(move |bar| {
-            if !bar.is_search_mode() && let Some(pane) = weak.upgrade() {
+            if !bar.is_search_mode()
+                && let Some(pane) = weak.upgrade()
+            {
                 pane.finish();
             }
         });
