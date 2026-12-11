@@ -418,6 +418,29 @@ impl UiPalette {
         surface
     }
 
+    /// Reuse the card's captured backdrop for an inset control, with a
+    /// shallow bevel sized to the shorter side. Movement adds bounded lens
+    /// depth but does not ask the compositor to capture or animate anything.
+    pub(crate) fn control_lens(&self, short_side: f32, motion: f32) -> Option<Self> {
+        if !short_side.is_finite() || short_side < 12.0 || !motion.is_finite() {
+            return None;
+        }
+        let material = self.glass?;
+        let bevel = (short_side * 0.2).clamp(2.0, 8.0).min(material.bevel_width);
+        let bend = (bevel * (0.85 + 0.35 * motion.clamp(0.0, 1.0))).min(material.refraction);
+        Some(Self {
+            glass: Some(GlassParams {
+                bevel_width: bevel,
+                refraction: bend,
+                rim_width: material.rim_width.min(bevel * 0.4),
+                rim_intensity: material.rim_intensity * 1.18,
+                sheen: material.sheen * 0.82,
+                ..material
+            }),
+            ..*self
+        })
+    }
+
     /// Shadow spread for a surface whose Material spread is `base`.
     pub(crate) fn spread(&self, base: f32) -> f32 {
         base * self.shadow_spread_scale
@@ -1057,6 +1080,33 @@ mod tests {
         assert!(!UiTheme::Nord.needs_backdrop());
         assert!(!UiTheme::TokyoNight.needs_backdrop());
         assert!(!UiTheme::Paper.needs_backdrop());
+    }
+
+    #[test]
+    fn control_lenses_follow_theme_and_stay_bounded() {
+        for theme in [UiTheme::Glass, UiTheme::GlassDark, UiTheme::Aurora] {
+            let palette = theme.palette();
+            let base = palette.glass.unwrap();
+            let still = palette.control_lens(24.0, 0.0).unwrap().glass.unwrap();
+            let moving = palette.control_lens(24.0, 1.0).unwrap().glass.unwrap();
+            let clamped = palette.control_lens(24.0, 100.0).unwrap().glass.unwrap();
+            assert!(0.0 < still.refraction && still.refraction < moving.refraction);
+            assert!(moving.refraction <= base.refraction);
+            assert!(moving.bevel_width <= 8.0 && moving.rim_width < moving.bevel_width);
+            assert_eq!(moving.refraction.to_bits(), clamped.refraction.to_bits());
+            assert_eq!(moving.rim_tint, base.rim_tint);
+            assert_eq!(moving.blur_levels, base.blur_levels);
+            assert!(palette.control_lens(11.0, 0.0).is_none());
+            assert!(palette.control_lens(f32::NAN, 0.0).is_none());
+            assert!(palette.control_lens(24.0, f32::INFINITY).is_none());
+        }
+        assert!(UiTheme::Paper.palette().control_lens(36.0, 1.0).is_none());
+        assert!(
+            UiTheme::Material
+                .palette()
+                .control_lens(36.0, 0.0)
+                .is_none()
+        );
     }
 
     #[test]
