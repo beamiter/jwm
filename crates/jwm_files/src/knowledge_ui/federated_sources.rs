@@ -273,12 +273,12 @@ fn encode_path(path: &Path) -> String {
 }
 
 fn decode_path(path: &str) -> Option<PathBuf> {
-    if path.len() > 8192 || path.len() % 2 != 0 {
+    let (pairs, remainder) = path.as_bytes().as_chunks::<2>();
+    if path.len() > 8192 || !remainder.is_empty() {
         return None;
     }
-    let bytes = path
-        .as_bytes()
-        .chunks_exact(2)
+    let bytes = pairs
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect::<Option<Vec<_>>>()?;
     if bytes.contains(&0) {
@@ -313,10 +313,10 @@ impl Browse {
                 return false;
             }
         }
-        if let (Some(project), Some(folder)) = (&self.project, &self.folder) {
-            if project.source != folder.source || !folder.relative.starts_with(&project.relative) {
-                return false;
-            }
+        if let (Some(project), Some(folder)) = (&self.project, &self.folder)
+            && (project.source != folder.source || !folder.relative.starts_with(&project.relative))
+        {
+            return false;
         }
         true
     }
@@ -807,7 +807,7 @@ impl ScanContext<'_> {
                         Err(error) => Err(error),
                     }
                 } else {
-                    remote_with_cache(root, source, request, live, &remote_marks, cache)
+                    remote_with_cache(root, source, request, live, remote_marks, cache)
                 }
             }
         }

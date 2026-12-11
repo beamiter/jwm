@@ -94,12 +94,12 @@ impl Preferences {
                 return Some(None);
             }
             let hex = value.as_str()?;
-            if hex.len() % 2 != 0 || hex.len() > 8192 {
+            let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+            if !remainder.is_empty() || hex.len() > 8192 {
                 return None;
             }
-            let bytes = hex
-                .as_bytes()
-                .chunks_exact(2)
+            let bytes = pairs
+                .iter()
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
                 .collect::<Option<Vec<_>>>()?;
             let path = PathBuf::from(OsString::from_vec(bytes));
@@ -162,6 +162,8 @@ struct Scope {
     roots: Vec<Root>,
 }
 
+type PendingNavigation = (u64, Option<PathBuf>, Option<PathBuf>);
+
 pub(super) struct Pane {
     page: gtk::Box,
     kind: gtk::ComboBoxText,
@@ -196,7 +198,7 @@ pub(super) struct Pane {
     filtered: RefCell<Vec<usize>>,
     projects: RefCell<Vec<PathBuf>>,
     folders: RefCell<Vec<PathBuf>>,
-    navigation: RefCell<Option<(u64, Option<PathBuf>, Option<PathBuf>)>>,
+    navigation: RefCell<Option<PendingNavigation>>,
     truncated: Cell<bool>,
     git_partial: Cell<bool>,
     rendered: Cell<bool>,
@@ -1911,21 +1913,23 @@ mod tests {
 
     #[test]
     fn saved_browse_preferences_keep_raw_folders_and_clear_selection() {
-        let mut settings = Preferences::default();
-        settings.kind = FileCategory::Html;
-        settings.order = SortOrder::Size;
-        settings.filter = "dir:reports robot".into();
-        settings.scope = BrowseScope {
-            project: Some(PathBuf::from("/tmp/project")),
-            folder: Some(PathBuf::from(OsString::from_vec(
-                b"/tmp/project/reports-\xff".to_vec(),
-            ))),
-            direct_only: true,
-            age_days: 7,
+        let settings = Preferences {
+            kind: FileCategory::Html,
+            order: SortOrder::Size,
+            filter: "dir:reports robot".into(),
+            scope: BrowseScope {
+                project: Some(PathBuf::from("/tmp/project")),
+                folder: Some(PathBuf::from(OsString::from_vec(
+                    b"/tmp/project/reports-\xff".to_vec(),
+                ))),
+                direct_only: true,
+                age_days: 7,
+            },
+            mark_filter: "important".into(),
+            layout: "grouped".into(),
+            selected: Some(PathBuf::from("/tmp/previous.html")),
+            ..Preferences::default()
         };
-        settings.mark_filter = "important".into();
-        settings.layout = "grouped".into();
-        settings.selected = Some(PathBuf::from("/tmp/previous.html"));
         let saved = settings.to_json();
         let restored = Preferences::from_json(&saved).unwrap();
         assert_eq!(restored.to_json(), saved);
