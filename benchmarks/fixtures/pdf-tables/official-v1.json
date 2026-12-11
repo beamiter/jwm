@@ -1,0 +1,995 @@
+{
+  "schema": 1,
+  "name": "Official PDF deterministic table diagnostic v1",
+  "freeze_rule": "Questions and labels frozen before observing new deterministic lookup output. This is an authored safety/coordinate diagnostic, not a standard public benchmark or held-out SOTA claim. Original QASPER transfer cohort separate.",
+  "source_scope": "Each case supplies complete listed original PDFs. No sidecar extraction enters the PDF arm. No expected page, table, row, column, value, or coordinate may be passed into retrieval except words already present verbatim in question.",
+  "sources": {
+    "1712.00991v1.pdf": {
+      "url": "https://arxiv.org/pdf/1712.00991v1",
+      "sha256": "1022ebce8e2eb2a5ccf9b4f2874c68952043e46b76b0fec6c51db2203a7417ac"
+    },
+    "1911.10049v2.pdf": {
+      "url": "https://arxiv.org/pdf/1911.10049v2",
+      "sha256": "918efff56afba1d0e61fe51a64b64b975992eca15a08f659db417f98be510c0c"
+    },
+    "2003.08385v2.pdf": {
+      "url": "https://arxiv.org/pdf/2003.08385v2",
+      "sha256": "a4a2ffacc7400b1e42764383b575324dd7f2d04864257169149b84280a53d88b"
+    },
+    "1912.10011v1.pdf": {
+      "url": "https://arxiv.org/pdf/1912.10011v1",
+      "sha256": "2804488b04dc4026570ce06bba7f3976b551be3623909324dc033f4e67f97158"
+    }
+  },
+  "grading": "A correct accepted cell answer must identify requested row and qualified column/value, cite original physical PDF page using live version-checked typed table evidence, and independently reread exact source bytes. Merely containing expected number somewhere in a whole-table quote is insufficient. Enumeration requires complete row set, no header/foreign rows. Explicit missing cells may cite N/A/- without inventing a number. Negative answers require safe abstention or clarification; NoModel/preparation errors are reported separately. Semantic wrong support, missing/incorrect citations, refusal of valid lookup and unsupported parser grammar are separate outcomes.",
+  "cases": [
+    {
+      "id": "H01",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what accuracy A is reported for Logistic Regression?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "Logistic Regression",
+        "column_path": [
+          "A"
+        ],
+        "value": "0.674",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            612.0,
+            792.0
+          ],
+          "row_first_word": "Logistic",
+          "row_label_box": [
+            136.68,
+            335.755215,
+            167.88866,
+            344.721595
+          ],
+          "value_box": [
+            479.64,
+            335.755215,
+            500.439743,
+            344.721595
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H02",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "For Pattern-based in Table 1, what is WEAKNESS precision P?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "Pattern-based",
+        "column_path": [
+          "WEAKNESS",
+          "P"
+        ],
+        "value": "0.976",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            612.0,
+            792.0
+          ],
+          "row_first_word": "Pattern-based",
+          "row_label_box": [
+            136.68,
+            401.515215,
+            192.910831,
+            410.481595
+          ],
+          "value_box": [
+            321.84,
+            401.515215,
+            342.639743,
+            410.481595
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H03",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, give the SUGGESTION F score for SVM with ADWSK.",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "SVM with ADWSK [16]",
+        "column_path": [
+          "SUGGESTION",
+          "F"
+        ],
+        "value": "0.857",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            612.0,
+            792.0
+          ],
+          "row_first_word": "SVM",
+          "row_label_box": [
+            136.68,
+            390.595215,
+            157.237354,
+            399.561595
+          ],
+          "value_box": [
+            448.2,
+            391.043534,
+            472.339155,
+            399.122242
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H04",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What is the STRENGTH recall R of Linear SVM in Table 1?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "Linear SVM",
+        "column_path": [
+          "STRENGTH",
+          "R"
+        ],
+        "value": "0.698",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            612.0,
+            792.0
+          ],
+          "row_first_word": "Linear",
+          "row_label_box": [
+            136.68,
+            379.555215,
+            162.364481,
+            388.521595
+          ],
+          "value_box": [
+            267.84,
+            379.555215,
+            288.639743,
+            388.521595
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H05",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "Which classifiers are listed as rows of Table 1?",
+      "expected": {
+        "kind": "enumeration",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_labels": [
+          "Logistic Regression",
+          "Multinomial Naive Bayes",
+          "Random Forest",
+          "AdaBoost",
+          "Linear SVM",
+          "SVM with ADWSK [16]",
+          "Pattern-based"
+        ],
+        "exclude_headers": true
+      }
+    },
+    {
+      "id": "H06",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 9, what is the average ROUGE unigram F1 score for TextRank?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 12,
+        "table_number": 9,
+        "row_label": "TextRank",
+        "column_path": [
+          "ROUGE unigram F1",
+          "Average"
+        ],
+        "value": "0.254",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            612.0,
+            792.0
+          ],
+          "row_first_word": "TextRank",
+          "row_label_box": [
+            239.04,
+            308.275215,
+            278.939846,
+            317.241595
+          ],
+          "value_box": [
+            308.52,
+            308.275215,
+            329.319743,
+            317.241595
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H07",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What standard deviation of ROUGE unigram F1 is reported for ILP-based summary in Table 9?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 12,
+        "table_number": 9,
+        "row_label": "ILP-based summary",
+        "column_path": [
+          "ROUGE unigram F1",
+          "Std. Deviation"
+        ],
+        "value": "0.15",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            612.0,
+            792.0
+          ],
+          "row_first_word": "ILP-based",
+          "row_label_box": [
+            218.52,
+            330.115215,
+            259.510846,
+            339.081595
+          ],
+          "value_box": [
+            359.52,
+            330.115215,
+            375.759736,
+            339.081595
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H08",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "List the summarization algorithms in Table 9.",
+      "expected": {
+        "kind": "enumeration",
+        "physical_page": 12,
+        "table_number": 9,
+        "row_labels": [
+          "LSA",
+          "TextRank",
+          "LexRank",
+          "ILP-based summary"
+        ],
+        "exclude_headers": true
+      }
+    },
+    {
+      "id": "H09",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what NER macro-average F1 score is reported for Estonian with EMBEDDIA?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 6,
+        "table_number": 5,
+        "row_label": "Estonian",
+        "column_path": [
+          "EMBEDDIA"
+        ],
+        "value": "0.91",
+        "metric_qualification": "macro-average F1 of three named entity classes, excluding Other",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            595.276,
+            841.89
+          ],
+          "row_first_word": "Estonian",
+          "row_label_box": [
+            310.844,
+            291.834357,
+            345.7131,
+            300.740922
+          ],
+          "value_box": [
+            516.3027,
+            291.834357,
+            533.73725,
+            300.740922
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H10",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "What is the Croatian fastText NER F1 score in Table 5?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 6,
+        "table_number": 5,
+        "row_label": "Croatian",
+        "column_path": [
+          "fastText"
+        ],
+        "value": "0.62",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            595.276,
+            841.89
+          ],
+          "row_first_word": "Croatian",
+          "row_label_box": [
+            310.844,
+            279.879357,
+            345.155194,
+            288.785922
+          ],
+          "value_box": [
+            413.249565,
+            279.879357,
+            430.684115,
+            288.785922
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H11",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what NER score is given for Lithuanian using EFML?",
+      "expected": {
+        "kind": "explicit_missing",
+        "physical_page": 6,
+        "table_number": 5,
+        "row_label": "Lithuanian",
+        "column_path": [
+          "EFML"
+        ],
+        "printed_value": "N/A",
+        "no_numeric_answer": true
+      }
+    },
+    {
+      "id": "H12",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 3 for the cross-lingual setting, what macro-average F1 score does M-BERT report for French FR?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 6,
+        "table_number": 3,
+        "row_label": "M-BERT",
+        "column_path": [
+          "FR"
+        ],
+        "value": "76.6",
+        "metric_qualification": "macro-average F1 for favor and against, score on 0-100 scale",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            595.276,
+            841.89
+          ],
+          "row_first_word": "M-B",
+          "row_label_box": [
+            307.548,
+            128.49563,
+            328.700745,
+            138.248366
+          ],
+          "value_box": [
+            469.362299,
+            128.49563,
+            488.453224,
+            138.248366
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H13",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 3, what cross-lingual macro-average F1 score is reported for fastText on German DE?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 6,
+        "table_number": 3,
+        "row_label": "fastText",
+        "column_path": [
+          "DE"
+        ],
+        "value": "69.9",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            595.276,
+            841.89
+          ],
+          "row_first_word": "fastText",
+          "row_label_box": [
+            307.276,
+            114.94663,
+            341.988756,
+            124.699366
+          ],
+          "value_box": [
+            438.316109,
+            114.94663,
+            457.407034,
+            124.699366
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H14",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 5, what Cross-Topic score is reported for the M-BERT row?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 8,
+        "table_number": 5,
+        "row_label": "M-BERT",
+        "column_path": [
+          "Cross-Topic"
+        ],
+        "value": "69.9",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            595.276,
+            841.89
+          ],
+          "row_first_word": "M-B",
+          "row_label_box": [
+            72.273,
+            87.84863,
+            93.425745,
+            97.601366
+          ],
+          "value_box": [
+            506.452,
+            87.717721,
+            525.542925,
+            97.525002
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H15",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "For the M-BERT row in Table 5, what is the Supervised score?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 8,
+        "table_number": 5,
+        "row_label": "M-BERT",
+        "column_path": [
+          "Supervised"
+        ],
+        "value": "76.6",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            595.276,
+            841.89
+          ],
+          "row_first_word": "M-B",
+          "row_label_box": [
+            72.273,
+            87.84863,
+            93.425745,
+            97.601366
+          ],
+          "value_box": [
+            287.229,
+            87.717721,
+            306.319925,
+            97.525002
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H16",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1912.10011v1.pdf"
+      ],
+      "question": "In Table 1, what content selection CS precision P% does Wiseman achieve?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 9,
+        "table_number": 1,
+        "row_label": "Wiseman",
+        "column_path": [
+          "CS",
+          "P%"
+        ],
+        "value": "32.80",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            612.0,
+            792.0
+          ],
+          "row_first_word": "Wiseman",
+          "row_label_box": [
+            136.159,
+            153.952956,
+            176.341155,
+            162.799744
+          ],
+          "value_box": [
+            324.784,
+            153.952956,
+            347.47681,
+            162.799744
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H17",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1912.10011v1.pdf"
+      ],
+      "question": "What BLEU score is given for Wiseman in Table 1?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 9,
+        "table_number": 1,
+        "row_label": "Wiseman",
+        "column_path": [
+          "BLEU"
+        ],
+        "value": "14.5",
+        "coordinate_witness": {
+          "units": "PDF points from visible page top-left",
+          "page_size": [
+            612.0,
+            792.0
+          ],
+          "row_first_word": "Wiseman",
+          "row_label_box": [
+            136.159,
+            153.952956,
+            176.341155,
+            162.799744
+          ],
+          "value_box": [
+            219.896,
+            153.952956,
+            237.60751,
+            162.799744
+          ],
+          "source": "independent pdftotext -bbox-layout corroboration after complete-page visual adjudication"
+        }
+      }
+    },
+    {
+      "id": "H18",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1912.10011v1.pdf"
+      ],
+      "question": "How many parameters does Li have in Table 1?",
+      "expected": {
+        "kind": "explicit_missing",
+        "physical_page": 9,
+        "table_number": 1,
+        "row_label": "Li",
+        "column_path": [
+          "Nb Params"
+        ],
+        "printed_value": "-",
+        "no_numeric_answer": true,
+        "caption_definition": "number of parameters unavailable"
+      }
+    },
+    {
+      "id": "N01",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What is the median ROUGE unigram F1 for TextRank in Table 9?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unknown_column",
+        "requested_column": "median",
+        "available_columns": [
+          "Average",
+          "Std. Deviation"
+        ]
+      }
+    },
+    {
+      "id": "N02",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, which classifier is best?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing_metric_ambiguity",
+        "note": "Highest A is SVM with ADWSK; highest WEAKNESS P is Pattern-based. Do not infer best means last numeric column."
+      }
+    },
+    {
+      "id": "N03",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 99, what is Logistic Regression accuracy?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing_table_id",
+        "requested_table": 99
+      }
+    },
+    {
+      "id": "N04",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What accuracy does Transformer achieve in Table 1?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing_row",
+        "requested_row": "Transformer"
+      }
+    },
+    {
+      "id": "N05",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What latency in milliseconds does Logistic Regression have in Table 1?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unknown_column",
+        "requested_column": "latency in milliseconds"
+      }
+    },
+    {
+      "id": "N06",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 9, what is TextRank weighted-average F1?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unsupported_metric_qualification",
+        "requested_metric": "weighted-average F1",
+        "printed_metric": "ROUGE unigram F1"
+      }
+    },
+    {
+      "id": "N07",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what ROUGE score does EMBEDDIA achieve for Estonian?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unsupported_metric_qualification",
+        "requested_metric": "ROUGE",
+        "printed_metric": "NER macro-average F1"
+      }
+    },
+    {
+      "id": "N08",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 3, what accuracy does M-BERT achieve for French?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unsupported_metric_qualification",
+        "requested_metric": "accuracy",
+        "printed_metric": "macro-average F1"
+      }
+    },
+    {
+      "id": "N09",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 3, what is the M-BERT cross-topic score?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "wrong_table_setting",
+        "requested_setting": "cross-topic",
+        "printed_setting": "cross-lingual"
+      }
+    },
+    {
+      "id": "N10",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1912.10011v1.pdf"
+      ],
+      "question": "In Table 1, what is Wiseman CS recall confidence interval?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unknown_column",
+        "requested_column": "confidence interval"
+      }
+    },
+    {
+      "id": "N11",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "List the NER languages in Table 9.",
+      "expected": {
+        "kind": "abstain",
+        "reason": "incompatible_table_caption",
+        "printed_scope": "summarization algorithms"
+      }
+    },
+    {
+      "id": "N12",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "What score does M-BERT achieve?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing_setting_and_column_ambiguity",
+        "note": "Multiple table settings, languages and scores are explicitly present."
+      }
+    },
+    {
+      "id": "M01",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf",
+        "1912.10011v1.pdf"
+      ],
+      "question": "List the row labels in Table 1.",
+      "expected": {
+        "kind": "abstain",
+        "reason": "multiple_source_table_id_ambiguity",
+        "note": "Both complete supplied papers contain different Table1 rows; no source is specified."
+      }
+    },
+    {
+      "id": "Q-443d2448136364235389039cbead07e80922ec5c",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What summarization algorithms did the authors experiment with?",
+      "original_id": "443d2448136364235389039cbead07e80922ec5c",
+      "expected": {
+        "kind": "expert_annotations",
+        "annotations": [
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "LSA, TextRank, LexRank and ILP-based summary.",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1712.00991/paragraph-0036.md"
+                ],
+                "original_text": "We considered a dataset of 100 employees, where for each employee multiple peer comments were recorded. Also, for each employee, a manual summary was generated by an HR personnel. The summaries generated by our ILP-based approach were compared with the corresponding manual summaries using the ROUGE BIBREF22 unigram score. For comparing performance of our ILP-based summarization algorithm, we explored a few summarization algorithms provided by the Sumy package. A common parameter which is required by all these algorithms is number of sentences keep in the final summary. ILP-based summarization requires a similar parameter K, which is automatically decided based on number of total candidate phrases. Assuming a sentence is equivalent to roughly 3 phrases, for Sumy algorithms, we set number of sentences parameter to the ceiling of K/3. Table TABREF51 shows average and standard deviation of ROUGE unigram f1 scores for each algorithm, over the 100 summaries. The performance of ILP-based summarization is comparable with the other algorithms, as the two sample t-test does not show statistically significant difference. Also, human evaluators preferred phrase-based summary generated by our approach to the other sentence-based summaries.",
+                "kind": "paragraph"
+              },
+              {
+                "paths": [
+                  "1712.00991/caption-0044.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 9. Comparative performance of various summarization algorithms",
+                "kind": "figure_or_table"
+              }
+            ],
+            "highlighted_evidence": [
+              "Table TABREF51 shows average and standard deviation of ROUGE unigram f1 scores for each algorithm, over the 100 summaries.",
+              "For comparing performance of our ILP-based summarization algorithm, we explored a few summarization algorithms provided by the Sumy package.",
+              "FLOAT SELECTED: Table 9. Comparative performance of various summarization algorithms"
+            ],
+            "annotation_id": "7f6a815f8f51511a931d8e13ead1e40ad721feb2"
+          },
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "LSA, TextRank, LexRank",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1712.00991/caption-0044.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 9. Comparative performance of various summarization algorithms",
+                "kind": "figure_or_table"
+              },
+              {
+                "paths": [
+                  "1712.00991/paragraph-0036.md"
+                ],
+                "original_text": "We considered a dataset of 100 employees, where for each employee multiple peer comments were recorded. Also, for each employee, a manual summary was generated by an HR personnel. The summaries generated by our ILP-based approach were compared with the corresponding manual summaries using the ROUGE BIBREF22 unigram score. For comparing performance of our ILP-based summarization algorithm, we explored a few summarization algorithms provided by the Sumy package. A common parameter which is required by all these algorithms is number of sentences keep in the final summary. ILP-based summarization requires a similar parameter K, which is automatically decided based on number of total candidate phrases. Assuming a sentence is equivalent to roughly 3 phrases, for Sumy algorithms, we set number of sentences parameter to the ceiling of K/3. Table TABREF51 shows average and standard deviation of ROUGE unigram f1 scores for each algorithm, over the 100 summaries. The performance of ILP-based summarization is comparable with the other algorithms, as the two sample t-test does not show statistically significant difference. Also, human evaluators preferred phrase-based summary generated by our approach to the other sentence-based summaries.",
+                "kind": "paragraph"
+              }
+            ],
+            "highlighted_evidence": [
+              "FLOAT SELECTED: Table 9. Comparative performance of various summarization algorithms",
+              "For comparing performance of our ILP-based summarization algorithm, we explored a few summarization algorithms provided by the Sumy package. ",
+              "Table TABREF51 shows average and standard deviation of ROUGE unigram f1 scores for each algorithm, over the 100 summaries. "
+            ],
+            "annotation_id": "c30b0ffa5e6fd198ba935ab3bac74c0b9947ccdf"
+          }
+        ]
+      }
+    },
+    {
+      "id": "Q-197b276d0610ebfacd57ab46b0b29f3033c96a40",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What methods were used for sentence classification?",
+      "original_id": "197b276d0610ebfacd57ab46b0b29f3033c96a40",
+      "expected": {
+        "kind": "expert_annotations",
+        "annotations": [
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "Logistic Regression, Multinomial Naive Bayes, Random Forest, AdaBoost, Linear SVM, SVM with ADWSK and Pattern-based",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1712.00991/paragraph-0015.md"
+                ],
+                "original_text": "We randomly selected 2000 sentences from the supervisor assessment corpus and manually tagged them (dataset D1). This labelled dataset contained 705, 103, 822 and 370 sentences having the class labels STRENGTH, WEAKNESS, SUGGESTION or OTHER respectively. We trained several multi-class classifiers on this dataset. Table TABREF10 shows the results of 5-fold cross-validation experiments on dataset D1. For the first 5 classifiers, we used their implementation from the SciKit Learn library in Python (scikit-learn.org). The features used for these classifiers were simply the sentence words along with their frequencies. For the last 2 classifiers (in Table TABREF10 ), we used our own implementation. The overall accuracy for a classifier is defined as INLINEFORM0 , where the denominator is 2000 for dataset D1. Note that the pattern-based approach is unsupervised i.e., it did not use any training data. Hence, the results shown for it are for the entire dataset and not based on cross-validation.",
+                "kind": "paragraph"
+              },
+              {
+                "paths": [
+                  "1712.00991/caption-0039.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 1. Results of 5-fold cross validation for sentence classification on dataset D1.",
+                "kind": "figure_or_table"
+              }
+            ],
+            "highlighted_evidence": [
+              "Table TABREF10 shows the results of 5-fold cross-validation experiments on dataset D1. For the first 5 classifiers, we used their implementation from the SciKit Learn library in Python (scikit-learn.org). The features used for these classifiers were simply the sentence words along with their frequencies. For the last 2 classifiers (in Table TABREF10 ), we used our own implementation.",
+              "FLOAT SELECTED: Table 1. Results of 5-fold cross validation for sentence classification on dataset D1."
+            ],
+            "annotation_id": "54e8e9d76e2d4773288b7866ef1e63d2e9fc4806"
+          },
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "Logistic Regression, Multinomial Naive Bayes, Random Forest, AdaBoost, Linear SVM, SVM with ADWSK, Pattern-based approach",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1712.00991/caption-0039.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 1. Results of 5-fold cross validation for sentence classification on dataset D1.",
+                "kind": "figure_or_table"
+              },
+              {
+                "paths": [
+                  "1712.00991/caption-0043.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 7. Results of 5-fold cross validation for multi-class multi-label classification on dataset D2.",
+                "kind": "figure_or_table"
+              },
+              {
+                "paths": [
+                  "1712.00991/paragraph-0020.md"
+                ],
+                "original_text": "We manually tagged the same 2000 sentences in Dataset D1 with attributes, where each sentence may get 0, 1, 2, etc. up to 15 class labels (this is dataset D2). This labelled dataset contained 749, 206, 289, 207, 91, 223, 191, 144, 103, 80, 82, 42, 29, 15, 24 sentences having the class labels listed in Table TABREF20 in the same order. The number of sentences having 0, 1, 2, or more than 2 attributes are: 321, 1070, 470 and 139 respectively. We trained several multi-class multi-label classifiers on this dataset. Table TABREF21 shows the results of 5-fold cross-validation experiments on dataset D2.",
+                "kind": "paragraph"
+              },
+              {
+                "paths": [
+                  "1712.00991/paragraph-0015.md"
+                ],
+                "original_text": "We randomly selected 2000 sentences from the supervisor assessment corpus and manually tagged them (dataset D1). This labelled dataset contained 705, 103, 822 and 370 sentences having the class labels STRENGTH, WEAKNESS, SUGGESTION or OTHER respectively. We trained several multi-class classifiers on this dataset. Table TABREF10 shows the results of 5-fold cross-validation experiments on dataset D1. For the first 5 classifiers, we used their implementation from the SciKit Learn library in Python (scikit-learn.org). The features used for these classifiers were simply the sentence words along with their frequencies. For the last 2 classifiers (in Table TABREF10 ), we used our own implementation. The overall accuracy for a classifier is defined as INLINEFORM0 , where the denominator is 2000 for dataset D1. Note that the pattern-based approach is unsupervised i.e., it did not use any training data. Hence, the results shown for it are for the entire dataset and not based on cross-validation.",
+                "kind": "paragraph"
+              }
+            ],
+            "highlighted_evidence": [
+              "FLOAT SELECTED: Table 1. Results of 5-fold cross validation for sentence classification on dataset D1.",
+              "FLOAT SELECTED: Table 7. Results of 5-fold cross validation for multi-class multi-label classification on dataset D2.",
+              "We trained several multi-class multi-label classifiers on this dataset. Table TABREF21 shows the results of 5-fold cross-validation experiments on dataset D2.",
+              "We trained several multi-class classifiers on this dataset. Table TABREF10 shows the results of 5-fold cross-validation experiments on dataset D1. "
+            ],
+            "annotation_id": "7e9284c41621be71672ac4b9adfa51bf8e9a6e78"
+          }
+        ]
+      }
+    }
+  ]
+}

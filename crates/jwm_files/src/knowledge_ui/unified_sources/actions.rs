@@ -126,7 +126,7 @@ impl Actions {
                     let preview = remote_sources::Embedded::new(&view);
                     window.set_child(Some(preview.widget()));
                     preview.set_space(Some(space));
-                    preview.preview_result(root, target, true);
+                    preview.preview_result(root, target, true, None);
                     window.connect_destroy(move |_| preview.stop());
                     let keys = gtk::EventControllerKey::new();
                     let weak = window.downgrade();

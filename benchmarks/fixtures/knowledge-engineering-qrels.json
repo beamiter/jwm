@@ -1,0 +1,151 @@
+{
+  "description": "Agent-authored, source-grounded engineering information needs and document judgments, specified separately from retrieval implementations. Documents are unmodified MIT-licensed JWM repository reports. A relevant document contains the specified evidence passage. Shared relevance queries use dispersed terms. Judgments cover only the listed documents and have not received independent human review.",
+  "documents": [
+    "docs/file-workspace.md",
+    "docs/file-workspace-search-benchmark.md",
+    "docs/file-workspace-preview-pilot.md",
+    "docs/remote-control.md",
+    "docs/remote-control-optimization.md",
+    "docs/remote-input-response-benchmark.md",
+    "docs/remote-region-priority-benchmark.md",
+    "docs/remote-scroll-band-benchmark.md",
+    "docs/remote-benchmark-metadata.md",
+    "docs/remote-workload-benchmark.md"
+  ],
+  "queries": [
+    {
+      "id": "journal-cleanup",
+      "query": "retired directory",
+      "relevant": [
+        "docs/file-workspace.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/file-workspace.md": "discard only preflighted journal artifacts in the exact retired directory"
+      }
+    },
+    {
+      "id": "same-host-comparison",
+      "query": "interleaved fresh search comparison",
+      "relevant": [
+        "docs/file-workspace-search-benchmark.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/file-workspace-search-benchmark.md": "interleaved fresh search comparison"
+      }
+    },
+    {
+      "id": "preview-pixels",
+      "query": "central color and marker bars",
+      "relevant": [
+        "docs/file-workspace-preview-pilot.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/file-workspace-preview-pilot.md": "central color and marker bars"
+      }
+    },
+    {
+      "id": "static-pointer-mode",
+      "query": "pointer-only plus static lossless",
+      "relevant": [
+        "docs/remote-control.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/remote-control.md": "pointer-only plus static lossless"
+      }
+    },
+    {
+      "id": "allocation-bounds",
+      "query": "Viewer allocation ceilings",
+      "relevant": [
+        "docs/remote-control-optimization.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/remote-control-optimization.md": "Viewer allocation ceilings"
+      }
+    },
+    {
+      "id": "response-oracle",
+      "query": "unique run/sample marker",
+      "relevant": [
+        "docs/remote-input-response-benchmark.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/remote-input-response-benchmark.md": "unique run/sample marker"
+      }
+    },
+    {
+      "id": "capture-priority",
+      "query": "static_lossless_region_priority_continuous_tcp_ab",
+      "relevant": [
+        "docs/remote-region-priority-benchmark.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/remote-region-priority-benchmark.md": "static_lossless_region_priority_continuous_tcp_ab"
+      }
+    },
+    {
+      "id": "scroll-cpu-cost",
+      "query": "6199.3",
+      "relevant": [
+        "docs/remote-scroll-band-benchmark.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/remote-scroll-band-benchmark.md": "random-change planning took 6199.3"
+      }
+    },
+    {
+      "id": "context-schema",
+      "query": "benchmark_context_not_performance",
+      "relevant": [
+        "docs/remote-benchmark-metadata.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/remote-benchmark-metadata.md": "benchmark_context_not_performance"
+      }
+    },
+    {
+      "id": "steady-state",
+      "query": "steady-state records",
+      "relevant": [
+        "docs/remote-workload-benchmark.md"
+      ],
+      "category": "shared literal",
+      "evidence": {
+        "docs/remote-workload-benchmark.md": "steady-state records offline"
+      }
+    },
+    {
+      "id": "cursor-epoch-task",
+      "query": "cursor shape geometry epoch",
+      "relevant": [
+        "docs/remote-control.md",
+        "docs/remote-control-optimization.md"
+      ],
+      "category": "shared relevance",
+      "evidence": {
+        "docs/remote-control.md": "sequence, geometry epoch and shape ID",
+        "docs/remote-control-optimization.md": "Tile video and cursor state carry a geometry epoch."
+      }
+    },
+    {
+      "id": "second-open-task",
+      "query": "query return second open",
+      "relevant": [
+        "docs/file-workspace-search-benchmark.md"
+      ],
+      "category": "shared relevance",
+      "evidence": {
+        "docs/file-workspace-search-benchmark.md": "Same-query return and second-open pilots"
+      }
+    }
+  ]
+}

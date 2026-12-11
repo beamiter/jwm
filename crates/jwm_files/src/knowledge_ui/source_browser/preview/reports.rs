@@ -1,5 +1,6 @@
 //! Native read-only document presentation over already verified source text.
 
+use crate::knowledge_ui::content_passage;
 use gtk4::{self as gtk, gdk, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -19,6 +20,7 @@ struct Document {
     display: String,
     markup: Option<String>,
     monospace: bool,
+    passage: Option<content_passage::Excerpt>,
 }
 
 pub(in crate::knowledge_ui) struct Pane {
@@ -72,15 +74,25 @@ impl Pane {
         let weak_status = matches.downgrade();
         source.connect_toggled(move |toggle| {
             if let Some(text) = weak.upgrade() {
-                render(&text, data.borrow().as_ref(), toggle.is_active());
-                toggle.set_label(if toggle.is_active() {
+                let data = data.borrow();
+                let passage = data.as_ref().and_then(|document| document.passage.as_ref());
+                let raw = toggle.is_active();
+                render(&text, data.as_ref(), raw);
+                toggle.set_label(if raw {
                     "阅读预览"
+                } else if passage.is_some() {
+                    "查看搜索命中"
                 } else {
                     "查看源码"
                 });
                 active_match.set(None);
                 if let (Some(query), Some(status)) = (weak_query.upgrade(), weak_status.upgrade()) {
-                    find(&text, &query.text(), &status, &active_match, false);
+                    if raw && let Some(passage) = passage.filter(|_| query.text().is_empty()) {
+                        select_passage(&text, passage, &active_match);
+                        status.set_text(&format!("已定位原文 · 第 {} 行", passage.line));
+                    } else {
+                        find(&text, &query.text(), &status, &active_match, false);
+                    }
                 }
             }
         });
@@ -158,8 +170,10 @@ impl Pane {
             display: content.to_owned(),
             markup,
             monospace: matches!(format, Format::Code),
+            passage: None,
         }));
         self.source.set_active(false);
+        self.source.set_label("查看源码");
         self.source.set_visible(
             self.document
                 .borrow()
@@ -170,6 +184,18 @@ impl Pane {
         self.current.set(None);
         self.matches.set_text("");
         render(&self.text, self.document.borrow().as_ref(), false);
+    }
+
+    pub(in crate::knowledge_ui) fn reveal_passage(&self, passage: content_passage::Preview) {
+        let content_passage::Preview::Verified(excerpt) = passage else {
+            self.matches.set_text("原文已更新。请重新搜索以定位匹配。");
+            return;
+        };
+        if let Some(document) = self.document.borrow_mut().as_mut() {
+            document.passage = Some(excerpt);
+        }
+        self.source.set_visible(true);
+        self.source.set_active(true);
     }
 
     pub(super) fn clear(&self) {
@@ -185,6 +211,12 @@ fn render(text: &gtk::TextView, document: Option<&Document>, raw: bool) {
     let Some(document) = document else { return };
     let buffer = text.buffer();
     buffer.set_text("");
+    if raw && let Some(passage) = &document.passage {
+        text.set_monospace(true);
+        text.set_wrap_mode(gtk::WrapMode::Char);
+        buffer.set_text(&passage.context);
+        return;
+    }
     let markup = document.markup.as_ref().filter(|_| !raw);
     text.set_monospace(markup.is_none() && document.monospace || raw);
     text.set_wrap_mode(if markup.is_none() && (document.monospace || raw) {
@@ -204,6 +236,19 @@ fn render(text: &gtk::TextView, document: Option<&Document>, raw: bool) {
     let mut start = buffer.start_iter();
     buffer.place_cursor(&start);
     text.scroll_to_iter(&mut start, 0.0, false, 0.0, 0.0);
+}
+
+fn select_passage(
+    text: &gtk::TextView,
+    excerpt: &content_passage::Excerpt,
+    current: &Cell<Option<(i32, i32)>>,
+) {
+    let buffer = text.buffer();
+    let mut start = buffer.iter_at_offset(excerpt.selection.start);
+    let end = buffer.iter_at_offset(excerpt.selection.end);
+    buffer.select_range(&start, &end);
+    current.set(Some((start.offset(), end.offset())));
+    text.scroll_to_iter(&mut start, 0.12, false, 0.0, 0.0);
 }
 
 fn find(

@@ -360,6 +360,7 @@ mod tests {
 
     #[test]
     fn background_worker_coalesces_shared_jobs_and_observes_authorized_edits() {
+        let _worker = super::super::INDEX_TEST.lock().unwrap();
         let fixture = Fixture::new();
         let mut store = Store::at(&fixture.0.join("data")).unwrap();
         let index = TextIndex::at(&fixture.0.join("state")).unwrap();

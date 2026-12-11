@@ -1,6 +1,7 @@
 //! Authorized inventory and queries over local and saved SFTP knowledge sources.
 
 use super::{
+    content_passage,
     remote_sources::search as remote_search,
     source_browser::catalog::{self, FileCategory, SourceFile},
 };
@@ -12,17 +13,20 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
+    future::{Future, poll_fn},
     io::Read,
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
+    pin::Pin,
     rc::Rc,
+    task::Poll,
     time::{Duration, Instant, SystemTime},
 };
 
 const MAX_HITS: usize = 20_000;
 const MAX_CONTENT_FILES: usize = 1_500;
-const MAX_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SCAN_TIME: Duration = Duration::from_secs(180);
+const MAX_CONCURRENT_SOURCES: usize = 4;
 const MAX_CACHED_ROOTS: usize = 20;
 const MAX_CACHED_HITS: usize = 20_000;
 const MAX_NAVIGATION: usize = 4_096;
@@ -392,8 +396,7 @@ pub(super) struct Hit {
     pub target: Target,
     pub name: String,
     pub relative: String,
-    pub detail: String,
-    pub line: Option<usize>,
+    pub passage: Option<content_passage::Match>,
     pub modified: Option<SystemTime>,
     pub bytes: Option<u64>,
     pub kind: FileCategory,
@@ -404,6 +407,7 @@ pub(super) struct Hit {
     pub stale: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Coverage {
     pub source: Source,
     pub observed: usize,
@@ -436,6 +440,7 @@ pub(super) struct Outcome {
     pub coverage: Vec<Coverage>,
     pub truncated: bool,
     pub navigation: Vec<DirectorySummary>,
+    pub authorized: Vec<Source>,
 }
 
 #[derive(Clone, Default)]
@@ -571,12 +576,26 @@ pub(super) async fn scan(
     scan_with_cache(space, parent, request, cancel, &Cache::default()).await
 }
 
+#[cfg(test)]
 pub(super) async fn scan_with_cache(
     space: SpaceId,
     parent: &gtk::ApplicationWindow,
     request: &Request,
     cancel: &gio::Cancellable,
     cache: &Cache,
+) -> Result<Outcome, String> {
+    scan_with_progress(space, parent, request, cancel, cache, |_, _| {}).await
+}
+
+/// Publish each completed location while slower locations are still being read.
+/// Every snapshot checks current grants and applies the same global quota.
+pub(super) async fn scan_with_progress(
+    space: SpaceId,
+    parent: &gtk::ApplicationWindow,
+    request: &Request,
+    cancel: &gio::Cancellable,
+    cache: &Cache,
+    mut progress: impl FnMut(Outcome, usize),
 ) -> Result<Outcome, String> {
     if request.query.len() > 4096 || !KINDS.iter().any(|(kind, _)| *kind == request.kind) {
         return Err("统一检索条件无效。".into());
@@ -598,45 +617,126 @@ pub(super) async fn scan_with_cache(
         .map(|mark| ((mark.root.clone(), mark.uri.clone()), mark))
         .collect::<HashMap<_, _>>();
     let started = Instant::now();
-    let mut selected = false;
+    let context = ScanContext {
+        space,
+        parent,
+        request,
+        cancel,
+        cache,
+        remote_marks: &remote_marks,
+    };
     let selected_sources = source_list
         .into_iter()
         .filter(|source| source.matches(&request.scope) && request.browse.includes_source(source))
         .collect::<Vec<_>>();
-    let source_count = selected_sources.len();
-    for (position, source) in selected_sources.into_iter().enumerate() {
-        selected = true;
+    if selected_sources.is_empty() && matches!(request.scope, Scope::Source(_)) {
+        return Err("所选来源已从当前空间移除。".into());
+    }
+    let mut pending = VecDeque::from(selected_sources);
+    let mut active: Vec<SourceTask<'_>> = Vec::new();
+    while !pending.is_empty() || !active.is_empty() {
         if cancel.is_cancelled() {
             return Err("已取消统一检索。".into());
         }
-        let Some(remaining) = MAX_SCAN_TIME.checked_sub(started.elapsed()) else {
-            if let Source::Sftp(root) = &source
-                && let Ok((hits, coverage)) = remote_with_cache(
+        while active.len() < MAX_CONCURRENT_SOURCES
+            && let Some(source) = pending.pop_front()
+        {
+            let waves = (pending.len() + active.len() + 1).div_ceil(MAX_CONCURRENT_SOURCES);
+            let remaining = MAX_SCAN_TIME.saturating_sub(started.elapsed()) / waves.max(1) as u32;
+            let context = &context;
+            active.push(Box::pin(async move {
+                let result = context.scan_source(&source, remaining).await;
+                (source, result)
+            }));
+        }
+        let (source, result) = completed(&mut active).await;
+        if cancel.is_cancelled() {
+            return Err("已取消统一检索。".into());
+        }
+        match result {
+            Ok((hits, coverage)) => {
+                outcome.hits.extend(hits);
+                outcome.truncated |= coverage.partial || coverage.git_partial;
+                outcome.coverage.push(coverage);
+            }
+            Err(error) => {
+                let mut coverage = Coverage::new(source);
+                coverage.partial = true;
+                coverage.errors.push(error);
+                outcome.truncated = true;
+                outcome.coverage.push(coverage);
+            }
+        }
+        let authorized = sources(space).await?;
+        if cancel.is_cancelled() {
+            return Err("已取消统一检索。".into());
+        }
+        let snapshot = visible_outcome(&outcome, &authorized, request.sort);
+        let remaining = pending.len() + active.len();
+        if remaining == 0 {
+            return Ok(snapshot);
+        }
+        progress(snapshot, remaining);
+    }
+    Ok(visible_outcome(
+        &outcome,
+        &sources(space).await?,
+        request.sort,
+    ))
+}
+
+async fn completed<T>(active: &mut Vec<PendingTask<'_, T>>) -> T {
+    let (index, result) = poll_fn(|context| {
+        for (index, task) in active.iter_mut().enumerate() {
+            if let Poll::Ready(result) = task.as_mut().poll(context) {
+                return Poll::Ready((index, result));
+            }
+        }
+        Poll::Pending
+    })
+    .await;
+    drop(active.swap_remove(index));
+    result
+}
+
+type SourceResult = Result<(Vec<Hit>, Coverage), String>;
+type PendingTask<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+type SourceTask<'a> = PendingTask<'a, (Source, SourceResult)>;
+
+struct ScanContext<'a> {
+    space: SpaceId,
+    parent: &'a gtk::ApplicationWindow,
+    request: &'a Request,
+    cancel: &'a gio::Cancellable,
+    cache: &'a Cache,
+    remote_marks: &'a HashMap<(String, String), RemoteMark>,
+}
+
+impl ScanContext<'_> {
+    async fn scan_source(&self, source: &Source, remaining: Duration) -> SourceResult {
+        let Self {
+            space,
+            parent,
+            request,
+            cancel,
+            cache,
+            remote_marks,
+        } = *self;
+        if remaining.is_zero() {
+            if let Source::Sftp(root) = source {
+                return remote_with_cache(
                     root,
-                    &source,
+                    source,
                     request,
                     Err("统一检索达到本次时间上限。".into()),
-                    &remote_marks,
+                    remote_marks,
                     cache,
-                )
-            {
-                outcome.hits.extend(hits);
-                outcome.coverage.push(coverage);
-                outcome.truncated = true;
-                continue;
+                );
             }
-            let mut coverage = Coverage::new(source);
-            coverage.partial = true;
-            coverage.errors.push("统一检索达到本次时间上限。".into());
-            outcome.coverage.push(coverage);
-            outcome.truncated = true;
-            continue;
-        };
-        // A slow/offline earlier root must not consume every later root's
-        // opportunity. Unused time naturally flows into the remaining shares.
-        let remaining = remaining / (source_count - position).max(1) as u32;
+            return Err("统一检索达到本次时间上限。".into());
+        }
         let source_started = Instant::now();
-        let result = match &source {
+        match source {
             Source::Local(root) => {
                 let root = root.clone();
                 let request = request.clone();
@@ -691,10 +791,10 @@ pub(super) async fn scan_with_cache(
                             match glib::future_with_timeout(
                                 remaining,
                                 remote_content_result(
-                                    &source,
+                                    source,
                                     request,
                                     remote,
-                                    &remote_marks,
+                                    remote_marks,
                                     &cancellation.child,
                                 ),
                             )
@@ -707,50 +807,46 @@ pub(super) async fn scan_with_cache(
                         Err(error) => Err(error),
                     }
                 } else {
-                    remote_with_cache(root, &source, request, live, &remote_marks, cache)
+                    remote_with_cache(root, source, request, live, &remote_marks, cache)
                 }
-            }
-        };
-        match result {
-            Ok((hits, coverage)) => {
-                outcome.hits.extend(hits);
-                outcome.truncated |= coverage.partial || coverage.git_partial;
-                outcome.coverage.push(coverage);
-            }
-            Err(error) if cancel.is_cancelled() => return Err(error),
-            Err(error) => {
-                let mut coverage = Coverage::new(source);
-                coverage.partial = true;
-                coverage.errors.push(error);
-                outcome.truncated = true;
-                outcome.coverage.push(coverage);
             }
         }
     }
-    if !selected && matches!(request.scope, Scope::Source(_)) {
-        return Err("所选来源已从当前空间移除。".into());
-    }
-    // Grants can be removed while a long remote read is in flight. Drop hits
-    // from removed sources before publication, even though preview also checks.
-    let authorized = sources(space).await?;
-    outcome.hits.retain(|hit| authorized.contains(&hit.source));
-    for coverage in &mut outcome.coverage {
+}
+
+fn visible_outcome(outcome: &Outcome, authorized: &[Source], order: Sort) -> Outcome {
+    let mut visible = Outcome {
+        coverage: outcome.coverage.clone(),
+        truncated: outcome.truncated,
+        authorized: authorized.to_vec(),
+        ..Outcome::default()
+    };
+    visible.coverage.sort_by_key(|coverage| {
+        authorized
+            .iter()
+            .position(|source| source == &coverage.source)
+    });
+    // Grants can disappear while another location is being read. Every interim
+    // publication uses the current grant set as well as the preview's checks.
+    for coverage in &mut visible.coverage {
         if !authorized.contains(&coverage.source) {
             coverage.partial = true;
             coverage.errors.push("此来源在查询期间已移除。".into());
         }
     }
-    outcome.navigation = outcome
+    visible.navigation = visible
         .coverage
         .iter()
         .filter(|coverage| authorized.contains(&coverage.source))
         .flat_map(|coverage| coverage.navigation.clone())
         .collect();
-    let mut seen = HashSet::new();
-    outcome.hits.retain(|hit| seen.insert(hit.target.key()));
-    retain_fair_inventory(&mut outcome, MAX_HITS);
-    sort_hits(&mut outcome.hits, request.sort);
-    Ok(outcome)
+    let eligible = outcome
+        .hits
+        .iter()
+        .filter(|hit| authorized.contains(&hit.source));
+    retain_fair_inventory(&mut visible, eligible, MAX_HITS);
+    sort_hits(&mut visible.hits, order);
+    visible
 }
 
 /// Water-fill a shared budget. Small sources return unused space to larger ones.
@@ -775,25 +871,29 @@ fn fair_shares(counts: &[usize], budget: usize) -> Vec<usize> {
 
 /// Retention uses newest verified candidates per location, independently of the
 /// requested presentation sort. Oldest therefore means oldest *retained* item.
-fn retain_fair_inventory(outcome: &mut Outcome, budget: usize) {
-    let mut groups = outcome
-        .coverage
-        .iter()
-        .map(|c| (c.source.clone(), Vec::<Hit>::new()))
-        .collect::<Vec<_>>();
-    for hit in outcome.hits.drain(..) {
-        if let Some((_, hits)) = groups.iter_mut().find(|(source, _)| *source == hit.source) {
-            hits.push(hit);
+fn retain_fair_inventory<'a>(
+    outcome: &mut Outcome,
+    eligible: impl IntoIterator<Item = &'a Hit>,
+    budget: usize,
+) {
+    let mut groups = vec![Vec::<&Hit>::new(); outcome.coverage.len()];
+    for hit in eligible {
+        if let Some(index) = outcome
+            .coverage
+            .iter()
+            .position(|coverage| coverage.source == hit.source)
+        {
+            groups[index].push(hit);
         }
     }
-    let shares = fair_shares(
-        &groups
-            .iter()
-            .map(|(_, hits)| hits.len())
-            .collect::<Vec<_>>(),
-        budget,
-    );
-    for ((source, mut hits), share) in groups.into_iter().zip(shares) {
+    // Deduplicate in source order before sharing the budget. Copy only the
+    // retained hits so a partial snapshot never doubles the full scan pool.
+    let mut seen = HashSet::new();
+    for hits in &mut groups {
+        hits.retain(|hit| seen.insert(hit.target.key()));
+    }
+    let shares = fair_shares(&groups.iter().map(Vec::len).collect::<Vec<_>>(), budget);
+    for ((coverage, mut hits), share) in outcome.coverage.iter_mut().zip(groups).zip(shares) {
         if hits.len() > share {
             hits.sort_by(|a, b| {
                 b.modified
@@ -803,12 +903,10 @@ fn retain_fair_inventory(outcome: &mut Outcome, budget: usize) {
             let total = hits.len();
             hits.truncate(share);
             outcome.truncated = true;
-            if let Some(coverage) = outcome.coverage.iter_mut().find(|c| c.source == source) {
-                coverage.partial = true;
-                coverage.errors.push(format!("共享 {budget} 项保留上限：此来源保留最新 {share}/{total} 个已验证候选；最早/名称排序仅覆盖保留候选，历史并非完整。"));
-            }
+            coverage.partial = true;
+            coverage.errors.push(format!("共享 {budget} 项保留上限：此来源保留最新 {share}/{total} 个已验证候选；最早/名称排序仅覆盖保留候选，历史并非完整。"));
         }
-        outcome.hits.extend(hits);
+        outcome.hits.extend(hits.into_iter().cloned());
     }
 }
 
@@ -922,12 +1020,7 @@ fn remote_result(
                 },
                 name: hit.name,
                 relative: hit.relative,
-                detail: if is_stale {
-                    "离线文件列表快照 · 打开时重新核对来源".into()
-                } else {
-                    hit.detail
-                },
-                line: if is_stale { None } else { hit.line },
+                passage: if is_stale { None } else { hit.passage },
                 modified: hit.modified,
                 bytes: hit.bytes,
                 kind,
@@ -1009,7 +1102,7 @@ async fn remote_content_result(
 ) -> Result<(Vec<Hit>, Coverage), String> {
     let navigation = remote_navigation(source, request, &inventory.hits);
     let mut matched = Vec::new();
-    let needle = remote_search::fold(request.query.trim(), request.case_sensitive);
+    let query = content_passage::Query::new(request.query.trim(), request.case_sensitive);
     let start = Instant::now();
     for mut hit in inventory.hits.drain(..) {
         if cancel.is_cancelled() {
@@ -1032,7 +1125,7 @@ async fn remote_content_result(
             || !content_path(path)
             || hit
                 .bytes
-                .is_some_and(|bytes| bytes > MAX_CONTENT_BYTES as u64)
+                .is_some_and(|bytes| bytes > content_passage::MAX_BYTES as u64)
         {
             continue;
         }
@@ -1052,13 +1145,10 @@ async fn remote_content_result(
             break;
         }
         inventory.content_files += 1;
-        match remote_search::content_hits(&hit.target, &needle, request.case_sensitive, cancel)
-            .await
-        {
-            Ok(Some((line, snippet))) => {
-                hit.line = Some(line);
-                hit.detail = format!("第 {line} 行 · {snippet}");
-                hit.rank = 0;
+        match remote_search::content_hits(&hit.target, &query, cancel).await {
+            Ok(Some(passage)) => {
+                hit.rank = passage.rank;
+                hit.passage = Some(passage);
                 matched.push(hit);
             }
             Ok(None) => {}
@@ -1192,7 +1282,7 @@ fn scan_local_with_store(
             .map(|file| file.relative.clone()),
     );
     let mut hits = Vec::new();
-    let needle = remote_search::fold(request.query.trim(), request.case_sensitive);
+    let content_query = content_passage::Query::new(request.query.trim(), request.case_sensitive);
     let started = Instant::now();
     for mut file in files.files {
         cancel
@@ -1231,7 +1321,7 @@ fn scan_local_with_store(
             .map(jwm_file_core::display_native_name)
             .unwrap_or_default();
         let relative = jwm_file_core::display_native_name(file.relative.as_os_str());
-        let (rank, line, detail) = if request.mode == Mode::Filename {
+        let (rank, passage) = if request.mode == Mode::Filename {
             let Some(rank) = filename_rank(
                 &request,
                 &name,
@@ -1242,17 +1332,9 @@ fn scan_local_with_store(
             ) else {
                 continue;
             };
-            (
-                rank,
-                None,
-                if request.tracked {
-                    "Git 跟踪 · 文件名或路径匹配".into()
-                } else {
-                    "文件名或路径匹配".into()
-                },
-            )
+            (rank, None)
         } else {
-            if !content_path(&file.relative) || file.bytes > MAX_CONTENT_BYTES as u64 {
+            if !content_path(&file.relative) || file.bytes > content_passage::MAX_BYTES as u64 {
                 continue;
             }
             if coverage.content_files >= MAX_CONTENT_FILES {
@@ -1263,8 +1345,8 @@ fn scan_local_with_store(
                 break;
             }
             coverage.content_files += 1;
-            match read_local_hit(&file, &needle, request.case_sensitive, cancel) {
-                Ok(Some((line, snippet))) => (0, Some(line), format!("第 {line} 行 · {snippet}")),
+            match read_local_hit(&file, &content_query, cancel) {
+                Ok(Some(passage)) => (passage.rank, Some(passage)),
                 Ok(None) => continue,
                 Err(error) => {
                     coverage.partial = true;
@@ -1279,8 +1361,7 @@ fn scan_local_with_store(
             source: source.clone(),
             name,
             relative,
-            detail,
-            line,
+            passage,
             modified: Some(file.modified),
             bytes: Some(file.bytes),
             kind: file.category,
@@ -1309,10 +1390,9 @@ fn content_path(path: &Path) -> bool {
 
 fn read_local_hit(
     file: &SourceFile,
-    needle: &str,
-    case_sensitive: bool,
+    query: &content_passage::Query,
     cancel: &Cancellation,
-) -> Result<Option<(usize, String)>, String> {
+) -> Result<Option<content_passage::Match>, String> {
     let input = open_indexed_preview(
         &file.root,
         file.root_identity,
@@ -1322,11 +1402,11 @@ fn read_local_hit(
         cancel,
     )
     .map_err(|error| error.to_string())?;
-    let mut bytes = Vec::with_capacity(file.bytes.min(MAX_CONTENT_BYTES as u64) as usize);
+    let mut bytes = Vec::with_capacity(file.bytes.min(content_passage::MAX_BYTES as u64) as usize);
     input
         .clone_input()
         .map_err(|error| error.to_string())?
-        .take(MAX_CONTENT_BYTES as u64 + 1)
+        .take(content_passage::MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     input.verify(cancel).map_err(|error| error.to_string())?;
@@ -1339,21 +1419,15 @@ fn read_local_hit(
         cancel,
     )
     .map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_CONTENT_BYTES {
+    if bytes.len() > content_passage::MAX_BYTES {
         return Ok(None);
     }
     let Ok(text) = String::from_utf8(bytes) else {
         return Ok(None);
     };
-    for (index, line) in text.lines().enumerate() {
-        if remote_search::fold(line, case_sensitive).contains(needle) {
-            return Ok(Some((
-                index + 1,
-                remote_search::snippet(line, needle, case_sensitive),
-            )));
-        }
-    }
-    Ok(None)
+    let result = query.find(&text);
+    cancel.check().map_err(|_| "已取消正文检索。".to_owned())?;
+    Ok(result)
 }
 
 fn remote_path(location: &RemoteLocation) -> &Path {
@@ -1438,6 +1512,134 @@ mod tests {
     use super::*;
     use jwm_knowledge::store::{RemoteMarkTarget, SourceMarkPatch};
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn completion_polls_fast_sources_and_drops_unfinished_work() {
+        struct Dropped(Rc<std::cell::Cell<bool>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let dropped = Rc::new(std::cell::Cell::new(false));
+        let witness = dropped.clone();
+        glib::MainContext::new().block_on(async {
+            let mut active: Vec<Pin<Box<dyn Future<Output = usize>>>> = vec![
+                Box::pin(async move {
+                    let _hold = Dropped(witness);
+                    std::future::pending::<usize>().await
+                }),
+                Box::pin(std::future::ready(7)),
+            ];
+            assert_eq!(completed(&mut active).await, 7);
+            assert!(!dropped.get());
+            drop(active);
+            assert!(
+                dropped.get(),
+                "dropping a cancelled scan releases pending source work"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires private delayed loopback SFTP and an isolated GTK/XDG profile"]
+    fn native_progress_publishes_local_before_delayed_sftp_and_rechecks_revocation() {
+        gtk::init().unwrap();
+        let remote = RemoteLocation::parse(&std::env::var("JWM_NATIVE_PROGRESS_SFTP").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&remote, RemoteLocation::Sftp { server, path }
+            if server.contains("@127.0.0.1:") && path.starts_with("/tmp")));
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        assert!(data.starts_with(std::env::temp_dir()));
+        let local = data.join("fast-source");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("fast.md"), "# Available immediately\n").unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Progressive federation").unwrap();
+        let identity = jwm_knowledge::local_source::root_identity(&local).unwrap();
+        store
+            .allow_root(space, &local, &identity.key_bytes())
+            .unwrap();
+        store.add_remote_source(space, &remote.uri()).unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.ProgressiveFederation")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        glib::MainContext::default().block_on(async {
+            let started = Instant::now();
+            let cancel = gio::Cancellable::new();
+            let mut first = None;
+            let result = scan_with_progress(
+                space,
+                &parent,
+                &Request::default(),
+                &cancel,
+                &Cache::default(),
+                |snapshot, pending| {
+                    if first.is_none() {
+                        assert!(pending > 0);
+                        assert!(snapshot.hits.iter().any(|hit| hit.name == "fast.md"));
+                        assert!(
+                            snapshot
+                                .hits
+                                .iter()
+                                .all(|hit| matches!(hit.source, Source::Local(_)))
+                        );
+                        first = Some(started.elapsed());
+                        store.revoke_root(space, &local).unwrap();
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert!(first.unwrap() < started.elapsed());
+            assert!(
+                result
+                    .hits
+                    .iter()
+                    .any(|hit| matches!(hit.source, Source::Sftp(_)))
+            );
+            assert!(
+                result
+                    .hits
+                    .iter()
+                    .all(|hit| !matches!(hit.source, Source::Local(_)))
+            );
+            println!(
+                "federated first_local_ms={:.3} final_ms={:.3}",
+                first.unwrap().as_secs_f64() * 1000.,
+                started.elapsed().as_secs_f64() * 1000.
+            );
+
+            store
+                .allow_root(space, &local, &identity.key_bytes())
+                .unwrap();
+            let cancel = gio::Cancellable::new();
+            let mut publications = 0;
+            let result = scan_with_progress(
+                space,
+                &parent,
+                &Request::default(),
+                &cancel,
+                &Cache::default(),
+                |snapshot, pending| {
+                    assert!(pending > 0 && snapshot.hits.iter().any(|hit| hit.name == "fast.md"));
+                    publications += 1;
+                    cancel.cancel();
+                },
+            )
+            .await;
+            assert_eq!(publications, 1);
+            assert!(
+                result.is_err(),
+                "cancel never returns a complete snapshot after partial publication"
+            );
+        });
+        parent.close();
+    }
 
     #[test]
     fn fair_budget_redistributes_small_sources_and_preserves_large_ones() {
@@ -1571,7 +1773,7 @@ mod tests {
                 name: "evidence.md".into(),
                 relative: "evidence.md".into(),
                 detail: "file metadata".into(),
-                line: None,
+                passage: None,
                 modified: None,
                 rank: 0,
                 bytes: Some(12),
@@ -1596,8 +1798,7 @@ mod tests {
         assert_eq!(offline.len(), 1);
         assert!(status.stale && status.partial);
         assert!(status.errors.iter().any(|error| error.contains("来源离线")));
-        assert!(offline[0].line.is_none());
-        assert!(offline[0].detail.starts_with("离线文件列表快照"));
+        assert!(offline[0].passage.is_none());
         let body = Request {
             query: "file metadata".into(),
             mode: Mode::Content,
@@ -1655,7 +1856,7 @@ mod tests {
                         name: format!("{i}.md"),
                         relative: format!("{i}.md"),
                         detail: String::new(),
-                        line: None,
+                        passage: None,
                         modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64)),
                         rank: 0,
                         bytes: Some(1),
@@ -1675,7 +1876,8 @@ mod tests {
             outcome.hits.extend(hits);
             outcome.coverage.push(coverage);
         }
-        retain_fair_inventory(&mut outcome, 4);
+        let scanned = std::mem::take(&mut outcome.hits);
+        retain_fair_inventory(&mut outcome, &scanned, 4);
         sort_hits(&mut outcome.hits, Sort::Oldest);
         assert_eq!(outcome.hits.len(), 4);
         assert_eq!(
@@ -1763,7 +1965,7 @@ mod tests {
         .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "report.md");
-        assert_eq!(hits[0].line, Some(2));
+        assert_eq!(hits[0].passage.as_ref().map(|hit| hit.line), Some(2));
         assert_eq!(coverage.content_files, 2);
         let exact = Request {
             case_sensitive: true,
@@ -1775,6 +1977,37 @@ mod tests {
                 .0
                 .is_empty()
         );
+        for (name, body) in [
+            (
+                "complete.md",
+                "# Journal\nThe journal recovers committed transactions after a crash.\n",
+            ),
+            ("partial.md", "Transactions are recorded in the journal.\n"),
+            ("narrow.md", "The journal is archived.\n"),
+        ] {
+            fs::write(root_path.join(name), body).unwrap();
+        }
+        let (mut questions, _) = scan_local_with_store(
+            &store,
+            space,
+            root.clone(),
+            Request {
+                query: "How does a journal recover committed transactions after a crash?".into(),
+                mode: Mode::Content,
+                ..Request::default()
+            },
+            &Cancellation::default(),
+        )
+        .unwrap();
+        sort_hits(&mut questions, Sort::Recent);
+        assert_eq!(
+            questions
+                .iter()
+                .map(|hit| hit.name.as_str())
+                .collect::<Vec<_>>(),
+            ["complete.md", "partial.md", "narrow.md"]
+        );
+        assert_eq!(questions[0].passage.as_ref().unwrap().line, 2);
         store.revoke_root(space, &root.path).unwrap();
         assert!(
             scan_local_with_store(
@@ -1901,7 +2134,38 @@ mod tests {
             .unwrap();
             assert!(body.hits.iter().any(|hit| hit.name == "local-report.md"));
             assert!(body.hits.iter().any(|hit| hit.name == "report.md"));
-            assert!(body.hits.iter().all(|hit| hit.line.is_some()));
+            assert!(body.hits.iter().all(|hit| hit.passage.is_some()));
+            let RemoteLocation::Sftp { path, .. } = &remote else { unreachable!() };
+            let evidence = "# Journal overview\r\nThe journal can recover committed transactions after a crash.\r\n";
+            fs::write(local.join("question.md"), evidence).unwrap();
+            fs::write(path.join("question.md"), evidence).unwrap();
+            fs::write(local.join("partial-question.md"), "The journal is archived.\n").unwrap();
+            let question = "How does a journal recover committed transactions after a crash?";
+            let questions = scan(
+                space, &window,
+                &Request { query: question.into(), mode: Mode::Content, ..Request::default() },
+                &cancel,
+            ).await.unwrap();
+            assert_eq!(questions.hits.len(), 3);
+            assert!(questions.hits[..2].iter().all(|hit| hit.name == "question.md"));
+            assert!(questions.hits[..2].iter().any(|hit| matches!(hit.target, Target::Local { .. })));
+            assert!(questions.hits[..2].iter().any(|hit| matches!(hit.target, Target::Sftp { .. })));
+            assert!(questions.hits[2].rank > questions.hits[0].rank);
+            for hit in &questions.hits[..2] {
+                let passage = hit.passage.as_ref().unwrap();
+                assert_eq!(passage.line, 2);
+                assert!(matches!(passage.preview(evidence.as_bytes()), content_passage::Preview::Verified(_)));
+                assert!(matches!(passage.preview(b"changed source"), content_passage::Preview::Changed));
+            }
+            let standalone = remote_search::scan(
+                vec![remote.clone()], &window,
+                &remote_search::Request { query: question.into(), mode: remote_search::Mode::Content,
+                    case_sensitive: false, kind: "all".into(), tracked_only: false },
+                &cancel,
+            ).await.unwrap();
+            assert_eq!(standalone.hits.len(), 1);
+            assert_eq!(standalone.hits[0].name, "question.md");
+            assert_eq!(standalone.hits[0].passage.as_ref().unwrap().line, 2);
             let marked = scan(
                 space,
                 &window,

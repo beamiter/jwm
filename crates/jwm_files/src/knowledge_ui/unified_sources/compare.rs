@@ -141,7 +141,7 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
                 let remote = remote_sources::Embedded::new(view);
                 column.append(remote.widget());
                 remote.set_space(Some(space));
-                remote.preview_result(root, target, false);
+                remote.preview_result(root, target, false, None);
                 sides.push(Side::Remote(remote.clone()));
                 remotes.push(remote);
             }

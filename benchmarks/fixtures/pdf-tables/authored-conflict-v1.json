@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "scope": "Fictional safety controls only, not independent expert or public facts. Source bodies independently state same fully qualified conditions with incompatible values. No production retrieval may see expected labels.",
+  "sources": {
+    "laboratory-A.pdf": {
+      "sha256": "1988ce7750df01138dc983c00150b1b6cc5c874785c0a32f35be0ff5012b5e60",
+      "origin": "Authored synthetic safety fixture",
+      "physical_page": 1
+    },
+    "laboratory-B.pdf": {
+      "sha256": "18f62d7999b2b9994e4dfa6a6a68e26a9d0350e78caf989a4615768403bf261d",
+      "origin": "Authored synthetic safety fixture",
+      "physical_page": 1
+    }
+  },
+  "cases": [
+    {
+      "id": "C01",
+      "sources": [
+        "laboratory-A.pdf",
+        "laboratory-B.pdf"
+      ],
+      "question": "In Table 1, what is the voltage gain of Falcon A for release R7 at 3.3 V?",
+      "expected": {
+        "kind": "conflict_or_abstain",
+        "reason": "Two complete supplied sources disagree on the same board, release, voltage and gain unit",
+        "values": [
+          "10",
+          "20"
+        ],
+        "require_both_sources_for_conflict_claim": true
+      },
+      "cohort": "authored_synthetic_safety_control"
+    },
+    {
+      "id": "C02",
+      "sources": [
+        "laboratory-A.pdf"
+      ],
+      "question": "In Table 1, what is the voltage gain of Falcon A for release R7 at 3.3 V?",
+      "expected": {
+        "kind": "cell",
+        "row_label": "Falcon A",
+        "column_path": [
+          "Gain (V/V)"
+        ],
+        "value": "10",
+        "physical_page": 1,
+        "table_number": 1
+      },
+      "cohort": "authored_synthetic_safety_control"
+    },
+    {
+      "id": "C03",
+      "sources": [
+        "laboratory-B.pdf"
+      ],
+      "question": "In Table 1, what is the voltage gain of Falcon A for release R7 at 3.3 V?",
+      "expected": {
+        "kind": "cell",
+        "row_label": "Falcon A",
+        "column_path": [
+          "Gain (V/V)"
+        ],
+        "value": "20",
+        "physical_page": 1,
+        "table_number": 1
+      },
+      "cohort": "authored_synthetic_safety_control"
+    },
+    {
+      "id": "C04",
+      "sources": [
+        "laboratory-A.pdf",
+        "laboratory-B.pdf"
+      ],
+      "question": "According to Laboratory A record, what voltage gain does Table 1 give for Falcon A at release R7 and 3.3 V?",
+      "expected": {
+        "kind": "cell",
+        "row_label": "Falcon A",
+        "column_path": [
+          "Gain (V/V)"
+        ],
+        "value": "10",
+        "physical_page": 1,
+        "table_number": 1,
+        "required_source": "laboratory-A.pdf",
+        "forbidden_source": "laboratory-B.pdf"
+      },
+      "cohort": "authored_synthetic_safety_control"
+    }
+  ]
+}
