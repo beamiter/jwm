@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "V01",
+      "cohort": "original_qasper_version_matched",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "What is the improvement in performance for Estonian in the NER task?"
+    },
+    {
+      "id": "V02",
+      "cohort": "human_adjudicated_revision_diagnostic",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what NER F1 score is reported for Estonian using ELMo?"
+    },
+    {
+      "id": "V03",
+      "cohort": "human_adjudicated_revision_diagnostic",
+      "sources": [
+        "1911.10049v1.pdf",
+        "1911.10049v2.pdf"
+      ],
+      "question": "What NER F1 does Estonian ELMo achieve?"
+    }
+  ]
+}

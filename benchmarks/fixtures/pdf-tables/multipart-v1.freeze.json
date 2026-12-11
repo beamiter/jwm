@@ -1,0 +1,14 @@
+{
+  "frozen_at_utc": "2026-12-10T17:53:44.255583+00:00",
+  "labels_sha256": "64a640935acc798f539821ddef38c99741b7062427414b5e422b85a10b51d1af",
+  "inputs_sha256": "d1452b20952d6ae539c2438cfd7be5a0a19f481f082998e17745f0ac9795cd0e",
+  "cases": 20,
+  "required_positive": 9,
+  "optional_characterization": 2,
+  "hard_negative": 8,
+  "true_source_conflict": 1,
+  "new_outputs_observed": false,
+  "source_generator_sha256": "a5f4226e93a543470ce8139166e7615cb73a591a7f40da11ed9b3e8ac32fc253",
+  "witness_builder_sha256": "a464050f3eaa4e7c1586d935927bcf69a928fdec8eeb6fc771c622071850877e",
+  "visual_review": "38newcompletephysicalpages renderedandreviewed via10noncroppedcontact sheets; original80rowpagesalreadyfullyreviewed. No clipped labels or omitted signs. High-scale digits preserved as supplied string values."
+}

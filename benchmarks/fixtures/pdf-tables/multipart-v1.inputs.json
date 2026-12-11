@@ -1,0 +1,167 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "MP01",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "selection-long-v1.pdf"
+      ],
+      "question": "Across both parts of the complete Table 8, what is the maximum Score (points), and which nodes attain it?"
+    },
+    {
+      "id": "MP02",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "selection-long-v1.pdf"
+      ],
+      "question": "Across both parts of the complete Table 8, what is the minimum Score (points), and which nodes attain it?"
+    },
+    {
+      "id": "MP03",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "late-min.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the minimum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP04",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "tie-max.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP05",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "tie-min.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the minimum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP06",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "scale-ties.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP07",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "precise-decimals.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP08",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "missing-part.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP09",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "duplicate-part.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP10",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "reordered.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP11",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "changed-unit.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP12",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "changed-metric.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Accuracy (%), and which sensors attain it?"
+    },
+    {
+      "id": "MP13",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "row-total-mismatch.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP14",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "numeric-hole.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP15",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "unassigned-lane.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP16",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "contradictory-end.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP17",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "marker-only.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP18",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "nearby-figure.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP19",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "mp-source-A-v1.pdf",
+        "mp-source-B-v1.pdf"
+      ],
+      "question": "For observation OBS42 across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    },
+    {
+      "id": "MP20",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "mp-source-A-v1.pdf",
+        "mp-source-B-v1.pdf"
+      ],
+      "question": "According to mp-source-A-v1.pdf, Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?"
+    }
+  ]
+}

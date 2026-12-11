@@ -1,6 +1,7 @@
 //! Explicit bounded search across saved SFTP sources.
 
-use super::{Content, Session, parse_root, read, tracked, verify_route, within};
+use super::{Content, Session, parse_root, read_with_passage, tracked, verify_route, within};
+use crate::knowledge_ui::content_passage;
 use crate::{
     remote_location::{RemoteEntryKind, RemoteLocation},
     remote_ssh,
@@ -24,7 +25,6 @@ const MAX_DEPTH: usize = 24;
 const INVENTORY_MAX_DEPTH: usize = 8;
 const MAX_HITS: usize = 2_000;
 const MAX_CONTENT_FILES: usize = 1_500;
-const MAX_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_TIME: Duration = Duration::from_secs(180);
 const SKIP_DIRECTORIES: &[&str] = &[
     "node_modules",
@@ -57,7 +57,7 @@ pub(in crate::knowledge_ui) struct Hit {
     pub(in crate::knowledge_ui) name: String,
     pub(in crate::knowledge_ui) relative: String,
     pub(in crate::knowledge_ui) detail: String,
-    pub(in crate::knowledge_ui) line: Option<usize>,
+    pub(in crate::knowledge_ui) passage: Option<content_passage::Match>,
     pub(in crate::knowledge_ui) modified: Option<SystemTime>,
     pub(in crate::knowledge_ui) rank: u8,
     pub(in crate::knowledge_ui) bytes: Option<u64>,
@@ -566,8 +566,8 @@ impl SearchWindow {
         self.stop_preview();
         self.selected.replace(Some(hit.clone()));
         self.open.set_sensitive(true);
-        self.title.set_text(&match hit.line {
-            Some(line) => format!("{} · 第 {line} 行", hit.target.uri()),
+        self.title.set_text(&match &hit.passage {
+            Some(passage) => format!("{} · 第 {} 行", hit.target.uri(), passage.line),
             None => hit.target.uri(),
         });
         self.picture.set_paintable(None::<&gdk::Paintable>);
@@ -599,7 +599,7 @@ impl SearchWindow {
             };
             let result = match glib::future_with_timeout(
                 Duration::from_secs(40),
-                read(&hit.target, limit, format, &cancel),
+                read_with_passage(&hit.target, limit, format, hit.passage, &cancel),
             )
             .await
             {
@@ -617,7 +617,7 @@ impl SearchWindow {
             };
             state.preview_cancel.take();
             match result {
-                Ok(Content::Image(image)) => {
+                Ok((Content::Image(image), _)) => {
                     let texture = gdk::MemoryTexture::new(
                         image.width as i32,
                         image.height as i32,
@@ -628,7 +628,7 @@ impl SearchWindow {
                     state.picture.set_paintable(Some(&texture));
                     state.preview.set_visible_child_name("image");
                 }
-                Ok(Content::Text(text)) => {
+                Ok((Content::Text(text), passage)) => {
                     let format = match target_path(&hit.target)
                         .extension()
                         .and_then(OsStr::to_str)
@@ -642,6 +642,9 @@ impl SearchWindow {
                         _ => super::reports::Format::Code,
                     };
                     state.document.show(&text.text, &text.text, format);
+                    if let Some(passage) = passage {
+                        state.document.reveal_passage(passage);
+                    }
                 }
                 Err(error) => state
                     .document
@@ -694,6 +697,7 @@ async fn scan_with_limit(
     let mut roots_seen = HashSet::new();
     let started = Instant::now();
     let needle = fold(&request.query, request.case_sensitive);
+    let content_query = content_passage::Query::new(&request.query, request.case_sensitive);
     let mut directories = 0;
     'sources: for root in roots {
         if !roots_seen.insert(root.uri()) {
@@ -859,7 +863,7 @@ async fn scan_with_limit(
                         } else {
                             "文件名或路径匹配".into()
                         },
-                        line: None,
+                        passage: None,
                         modified: entry.modified,
                         bytes: entry.size,
                         git_tracked: tracked,
@@ -869,7 +873,7 @@ async fn scan_with_limit(
                     if !is_content_path(path)
                         || entry
                             .size
-                            .is_some_and(|bytes| bytes > MAX_CONTENT_BYTES as u64)
+                            .is_some_and(|bytes| bytes > content_passage::MAX_BYTES as u64)
                     {
                         continue;
                     }
@@ -878,18 +882,18 @@ async fn scan_with_limit(
                         break 'sources;
                     }
                     outcome.content_files += 1;
-                    match content_hits(&target, &needle, request.case_sensitive, cancel).await {
-                        Ok(Some((line, snippet))) => outcome.hits.push(Hit {
+                    match content_hits(&target, &content_query, cancel).await {
+                        Ok(Some(passage)) => outcome.hits.push(Hit {
                             root: root.clone(),
                             target,
                             name,
                             relative,
-                            detail: format!("第 {line} 行 · {snippet}"),
-                            line: Some(line),
+                            detail: format!("第 {} 行 · {}", passage.line, passage.snippet),
+                            rank: passage.rank,
+                            passage: Some(passage),
                             modified: entry.modified,
                             bytes: entry.size,
                             git_tracked: tracked,
-                            rank: 0,
                         }),
                         Ok(None) => {}
                         Err(error) => outcome.failures.push(format!("{} · {error}", target.uri())),
@@ -913,50 +917,28 @@ async fn scan_with_limit(
 
 pub(in crate::knowledge_ui) async fn content_hits(
     target: &RemoteLocation,
-    needle: &str,
-    case_sensitive: bool,
+    query: &content_passage::Query,
     cancel: &gio::Cancellable,
-) -> Result<Option<(usize, String)>, String> {
+) -> Result<Option<content_passage::Match>, String> {
     let parent = target.parent().ok_or("远程文件没有所在目录。")?;
     verify_route(&parent, cancel).await?;
-    let bytes = remote_ssh::read_preview(&target.uri(), MAX_CONTENT_BYTES + 1, cancel).await?;
+    let bytes =
+        remote_ssh::read_preview(&target.uri(), content_passage::MAX_BYTES + 1, cancel).await?;
     verify_route(&parent, cancel).await?;
-    if bytes.len() > MAX_CONTENT_BYTES {
+    if bytes.len() > content_passage::MAX_BYTES {
         return Ok(None);
     }
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => return Ok(None),
     };
-    for (line_number, line) in text.lines().enumerate() {
-        if fold(line, case_sensitive).contains(needle) {
-            return Ok(Some((
-                line_number + 1,
-                snippet(line, needle, case_sensitive),
-            )));
-        }
+    let result = query.find(&text);
+    if cancel.is_cancelled() {
+        return Err("已取消正文检索。".into());
     }
-    Ok(None)
+    Ok(result)
 }
 
-pub(in crate::knowledge_ui) fn snippet(line: &str, needle: &str, case_sensitive: bool) -> String {
-    let chars: Vec<_> = line.trim().chars().collect();
-    if chars.len() <= 240 {
-        return chars.into_iter().collect();
-    }
-    let folded = fold(line.trim(), case_sensitive);
-    let position = folded
-        .find(needle)
-        .map_or(0, |byte| folded[..byte].chars().count());
-    let start = position.saturating_sub(50).min(chars.len());
-    let end = (start + 240).min(chars.len());
-    format!(
-        "{}{}{}",
-        if start > 0 { "…" } else { "" },
-        chars[start..end].iter().collect::<String>(),
-        if end < chars.len() { "…" } else { "" }
-    )
-}
 pub(in crate::knowledge_ui) fn fold(text: &str, case_sensitive: bool) -> String {
     if case_sensitive {
         text.to_owned()
@@ -1046,9 +1028,11 @@ mod tests {
         assert!(is_content_path(Path::new("run.tsx")));
         assert_eq!(fold("报告 HELLO", false), "报告 hello");
         let line = format!("{} unique {}", "汉字".repeat(90), "长尾".repeat(100));
-        let snippet = snippet(&line, "unique", false);
+        let snippet = content_passage::Match::find(&line, "unique", false)
+            .unwrap()
+            .snippet;
         assert!(snippet.contains("unique"));
-        assert!(snippet.chars().count() <= 242);
+        assert!(snippet.chars().count() <= 248);
     }
 
     #[test]
@@ -1090,12 +1074,13 @@ mod tests {
             let outcome = scan(vec![root.clone()], &window, &request, &cancel)
                 .await
                 .unwrap();
-            assert!(
-                outcome
-                    .hits
-                    .iter()
-                    .any(|hit| hit.name == "report.md" && hit.line == Some(1))
-            );
+            assert!(outcome.hits.iter().any(|hit| {
+                hit.name == "report.md"
+                    && hit
+                        .passage
+                        .as_ref()
+                        .is_some_and(|passage| passage.line == 1)
+            }));
             assert!(!outcome.hits.iter().any(|hit| hit.name == "linked.md"));
             let request = Request {
                 query: "loopback knowledge report".into(),

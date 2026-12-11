@@ -1260,18 +1260,28 @@ tracking. **仅当前目录** limits results to direct files. Choose **画廊** 
 thumbnails for visible local and SSH images, or **紧凑** to show more filenames
 at once. **按项目分组** keeps each project's results together under its
 location. Hover over a video card to start its muted preview.
+In body search, a natural-language question ranks files that contain more of
+its meaningful terms first. The reader opens on the best matching line.
 Each space supports up to 20 saved locations. Combined discovery covers eight
 levels of subdirectories and shares up to 20,000 results across locations.
 Use **批量添加本地目录…** to attach several local sources at once. Enter one
 absolute directory path per line, then choose **核对并全部加入**.
 **来源覆盖与状态**
 shows which locations were scanned, along with any scan limits or connection
-errors. If an SSH location disconnects, filename queries can use the last
+errors. Up to four locations load at once. Results from completed locations
+are available to open while the status still shows locations being scanned.
+Refreshing the same query keeps an unchanged selection and rereads a changed
+source. If an SSH location disconnects, filename queries can use the last
 successful inventory from this Files window, marked **离线索引**. Selecting a
 result opens its preview beside the list.
 **资料智能视图…** saves the combined query, filters and layout, or the active
 folder of a selected SSH location. Applying a saved view checks that its source
 is still attached.
+Selecting a body search result highlights the matched source text and shows
+its line number. This also works for SSH files and passages beyond the initial
+128 KiB preview. **阅读预览** switches back to the regular document view.
+If the file changed after the search, run the query again to refresh the match.
+
 The preview toolbar moves through the filtered results, copies a Markdown
 reference, locates a file in its source, opens a separate preview, or enters
 full-screen reading. **用系统应用打开** hands a verified file to its default
@@ -1284,7 +1294,9 @@ across pages. Apply stars or follow-up status to the selected records together,
 or copy their locations. Select two files and choose **对比所选** to read them
 side by side. Mixed local and SSH comparisons can link document scrolling,
 show changed lines, compare raster images, and play or seek both media streams
-together. **导出所选摘要…** limits the Markdown report to the selection. Each
+together. The shared player also supports time lock, frame-interval stepping,
+and saving a screenshot when video frames are available.
+**导出所选摘要…** limits the Markdown report to the selection. Each
 update checks that the selected entries still belong to their authorized
 sources.
 

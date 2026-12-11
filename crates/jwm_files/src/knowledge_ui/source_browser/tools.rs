@@ -8,6 +8,7 @@ use crate::knowledge_ui::{View, display_path};
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use jwm_file_core::Cancellation;
 use jwm_knowledge::store::{AssetLabel, SourceMark, SpaceId};
+pub(in crate::knowledge_ui) use media_compare::Controls as MediaCompareControls;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,

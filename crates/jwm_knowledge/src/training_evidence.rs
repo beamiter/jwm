@@ -288,7 +288,7 @@ mod tests {
         assert!(request.matches_heading("Heron reported experiment\nModel notes."));
         assert!(!request.matches_heading("Swift reported experiment\nHeron model notes."));
         let p = "Each decoder is trained with teacher forcing using its ground-truth output.";
-        assert_eq!(supervision(p, &request), [0..p.len()]);
+        assert_eq!(&supervision(p, &request)[..], std::slice::from_ref(&(0..p.len())));
         assert!(
             supervision(
                 "We plan to train each decoder with teacher forcing using its ground-truth output.",
@@ -298,12 +298,12 @@ mod tests {
         );
         assert!(regimes("Both decoders are trained end-to-end.", &request).is_empty());
         let status = "Gradients update the encoder and both decoders together. All three components are jointly trained end-to-end.";
-        assert_eq!(regimes(status, &request), [0..status.len()]);
+        assert_eq!(&regimes(status, &request)[..], std::slice::from_ref(&(0..status.len())));
         assert!(!states_encoder_update(
             "The encoder is pre-trained and the objective is the sum of the losses."
         ));
         let frozen = "The encoder is initialized from a pretrained checkpoint and remains frozen. Each decoder is trained with teacher forcing using its ground-truth output. The reported run updates both decoder parameter sets but never the encoder. This is not joint end-to-end training of the encoder and decoders.";
-        assert_eq!(regimes(frozen, &request), [0..frozen.len()]);
+        assert_eq!(&regimes(frozen, &request)[..], std::slice::from_ref(&(0..frozen.len())));
         assert!(explicitly_missing_update(
             "The encoder update behavior is not documented.",
             &request

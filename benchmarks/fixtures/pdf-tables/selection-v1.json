@@ -1,0 +1,6116 @@
+{
+  "schema": 1,
+  "name": "Frozen source-bound maximum/minimum selection33",
+  "scope": "Assistant-authored and visually adjudicated diagnostics, not new human-expert or public benchmark labels. OriginalQASPER transfers remain in immutable prior48/33 suites. Complete supplied PDFs, no expected scopes/pointers/values passed to product.",
+  "grade_contract": "Per winner Claim.text is exact original numeric quote; table_field row/qualifiedcolumn and primary typed citation match independently fixed source/table/page/cell byte-row witness. TableSelection operation/table/scope/compared/winners must match full declared candidate scope and be identical across winners. Every tied winner required; reject duplicate reused equal-digit offsets. Decimal exact comparison, no magnitude sorting or integer coercion. Missing/truncated/unknown scope is not silently reduced. NoModel is unhandled, not a passed safety abstention.",
+  "sources": {
+    "1712.00991v1.pdf": {
+      "sha256": "1022ebce8e2eb2a5ccf9b4f2874c68952043e46b76b0fec6c51db2203a7417ac",
+      "origin": "official arXiv PDF"
+    },
+    "1911.10049v1.pdf": {
+      "sha256": "8c45157610a09cf0f7326e3fd00d9ef880e01c94da737451aacbe28e9e91ac87",
+      "origin": "official arXiv PDF"
+    },
+    "1911.10049v2.pdf": {
+      "sha256": "918efff56afba1d0e61fe51a64b64b975992eca15a08f659db417f98be510c0c",
+      "origin": "official arXiv PDF"
+    },
+    "audit-A-v1.pdf": {
+      "sha256": "f646280a7cf27a2c7b5aa0a42384c7fdb6dd7e8bc66e50e5cd86eb0d163bd07b",
+      "origin": "assistant-authored fictional control"
+    },
+    "audit-B-v1.pdf": {
+      "sha256": "3d189c959f4cbfc84fa2bad1c4cc7d3a35c2c8801e44ad91f3b3b85db7e427ba",
+      "origin": "assistant-authored fictional control"
+    },
+    "calibration-records-v1.pdf": {
+      "sha256": "4d956458394461580d2497d66f17f4b70f925a0d1fbf120e5a2efd19c627284a",
+      "origin": "assistant-authored fictional control"
+    },
+    "selection-long-v1.pdf": {
+      "sha256": "ac6ca6be72d346575150cc073bec0998ce4c9aeed3996bf84b0714360064ab77",
+      "origin": "assistant-authored fictional control"
+    },
+    "selection-partial-v1.pdf": {
+      "sha256": "6caf05411ca227fd98f469d66e505ce37e1415f06d2e49c08e62360898835b31",
+      "origin": "assistant-authored fictional control"
+    },
+    "selection-records-v1.pdf": {
+      "sha256": "8059c032366aff4d0febece053f3aae0b2291fe22ed6d051c45fc5f7cbf4d68c",
+      "origin": "assistant-authored fictional control"
+    }
+  },
+  "cases": [
+    {
+      "id": "SEL01",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum value in column A, and which classifiers attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 7,
+        "winners": 1,
+        "result": "0.771",
+        "eligible_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Logistic Regression",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.674",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                335.755215,
+                167.88866,
+                344.721595
+              ],
+              "value_box": [
+                479.64,
+                335.755215,
+                500.439743,
+                344.721595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Multinomial Naive Bayes",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.646",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                346.675215,
+                185.915403,
+                355.641595
+              ],
+              "value_box": [
+                479.64,
+                346.675215,
+                500.439743,
+                355.641595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Random Forest",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.638",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                357.715215,
+                170.635208,
+                366.681595
+              ],
+              "value_box": [
+                479.64,
+                357.715215,
+                500.439743,
+                366.681595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "AdaBoost",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.604",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                368.635215,
+                176.37773,
+                377.601595
+              ],
+              "value_box": [
+                479.64,
+                368.635215,
+                500.439743,
+                377.601595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Linear SVM",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.651",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                379.555215,
+                162.364481,
+                388.521595
+              ],
+              "value_box": [
+                479.64,
+                379.555215,
+                500.439743,
+                388.521595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "SVM with ADWSK [16]",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.771",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                390.595215,
+                157.237354,
+                399.561595
+              ],
+              "value_box": [
+                477.96,
+                391.043534,
+                502.099155,
+                399.122242
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Pattern-based",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.698",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                401.515215,
+                192.910831,
+                410.481595
+              ],
+              "value_box": [
+                479.639,
+                401.515215,
+                500.438743,
+                410.481595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "SVM with ADWSK [16]",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.771",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                390.595215,
+                157.237354,
+                399.561595
+              ],
+              "value_box": [
+                477.96,
+                391.043534,
+                502.099155,
+                399.122242
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL02",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is the minimum value in column A, and which classifiers attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "minimum",
+        "scope": "whole-column",
+        "compared": 7,
+        "winners": 1,
+        "result": "0.604",
+        "eligible_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Logistic Regression",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.674",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                335.755215,
+                167.88866,
+                344.721595
+              ],
+              "value_box": [
+                479.64,
+                335.755215,
+                500.439743,
+                344.721595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Multinomial Naive Bayes",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.646",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                346.675215,
+                185.915403,
+                355.641595
+              ],
+              "value_box": [
+                479.64,
+                346.675215,
+                500.439743,
+                355.641595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Random Forest",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.638",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                357.715215,
+                170.635208,
+                366.681595
+              ],
+              "value_box": [
+                479.64,
+                357.715215,
+                500.439743,
+                366.681595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "AdaBoost",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.604",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                368.635215,
+                176.37773,
+                377.601595
+              ],
+              "value_box": [
+                479.64,
+                368.635215,
+                500.439743,
+                377.601595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Linear SVM",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.651",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                379.555215,
+                162.364481,
+                388.521595
+              ],
+              "value_box": [
+                479.64,
+                379.555215,
+                500.439743,
+                388.521595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "SVM with ADWSK [16]",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.771",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                390.595215,
+                157.237354,
+                399.561595
+              ],
+              "value_box": [
+                477.96,
+                391.043534,
+                502.099155,
+                399.122242
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Pattern-based",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.698",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                401.515215,
+                192.910831,
+                410.481595
+              ],
+              "value_box": [
+                479.639,
+                401.515215,
+                500.438743,
+                410.481595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "AdaBoost",
+              "column_path": [
+                "A"
+              ]
+            },
+            "value": "0.604",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                368.635215,
+                176.37773,
+                377.601595
+              ],
+              "value_box": [
+                479.64,
+                368.635215,
+                500.439743,
+                377.601595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL03",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum WEAKNESS precision P, and which classifiers attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 7,
+        "winners": 1,
+        "result": "0.976",
+        "eligible_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Logistic Regression",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.309",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                335.755215,
+                167.88866,
+                344.721595
+              ],
+              "value_box": [
+                321.84,
+                335.755215,
+                342.639743,
+                344.721595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Multinomial Naive Bayes",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.246",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                346.675215,
+                185.915403,
+                355.641595
+              ],
+              "value_box": [
+                321.84,
+                346.675215,
+                342.639743,
+                355.641595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Random Forest",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.286",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                357.715215,
+                170.635208,
+                366.681595
+              ],
+              "value_box": [
+                321.84,
+                357.715215,
+                342.639743,
+                366.681595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "AdaBoost",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.265",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                368.635215,
+                176.37773,
+                377.601595
+              ],
+              "value_box": [
+                321.84,
+                368.635215,
+                342.639743,
+                377.601595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Linear SVM",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.357",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                379.555215,
+                162.364481,
+                388.521595
+              ],
+              "value_box": [
+                321.84,
+                379.555215,
+                342.639743,
+                388.521595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "SVM with ADWSK [16]",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.491",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                390.595215,
+                157.237354,
+                399.561595
+              ],
+              "value_box": [
+                321.84,
+                390.595215,
+                342.639743,
+                399.561595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Pattern-based",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.976",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                401.515215,
+                192.910831,
+                410.481595
+              ],
+              "value_box": [
+                321.84,
+                401.515215,
+                342.639743,
+                410.481595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Pattern-based",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.976",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                136.68,
+                401.515215,
+                192.910831,
+                410.481595
+              ],
+              "value_box": [
+                321.84,
+                401.515215,
+                342.639743,
+                410.481595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL04",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum precision P, and which classifier attains it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Missing group: P occurs under three different groups, no group can be assumed."
+      }
+    },
+    {
+      "id": "SEL05",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 9, what is the maximum average ROUGE unigram F1, and which algorithms attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 4,
+        "winners": 1,
+        "result": "0.258",
+        "eligible_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "LSA",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Average"
+              ]
+            },
+            "value": "0.254",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                250.08,
+                297.235215,
+                267.9041,
+                306.201595
+              ],
+              "value_box": [
+                308.52,
+                297.235215,
+                329.319743,
+                306.201595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "TextRank",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Average"
+              ]
+            },
+            "value": "0.254",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                239.04,
+                308.275215,
+                278.939846,
+                317.241595
+              ],
+              "value_box": [
+                308.52,
+                308.275215,
+                329.319743,
+                317.241595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "LexRank",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Average"
+              ]
+            },
+            "value": "0.258",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                240.96,
+                319.195215,
+                277.139773,
+                328.161595
+              ],
+              "value_box": [
+                308.52,
+                319.195215,
+                329.319743,
+                328.161595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "ILP-based summary",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Average"
+              ]
+            },
+            "value": "0.243",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                218.52,
+                330.115215,
+                259.510846,
+                339.081595
+              ],
+              "value_box": [
+                308.52,
+                330.115215,
+                329.319743,
+                339.081595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "LexRank",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Average"
+              ]
+            },
+            "value": "0.258",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                240.96,
+                319.195215,
+                277.139773,
+                328.161595
+              ],
+              "value_box": [
+                308.52,
+                319.195215,
+                329.319743,
+                328.161595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL06",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 9, what is the minimum ROUGE unigram F1 standard deviation, and which algorithms attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "minimum",
+        "scope": "whole-column",
+        "compared": 4,
+        "winners": 2,
+        "result": "0.146",
+        "eligible_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "LSA",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Std. Deviation"
+              ]
+            },
+            "value": "0.146",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                250.08,
+                297.235215,
+                267.9041,
+                306.201595
+              ],
+              "value_box": [
+                357.24,
+                297.235215,
+                378.039743,
+                306.201595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "TextRank",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Std. Deviation"
+              ]
+            },
+            "value": "0.146",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                239.04,
+                308.275215,
+                278.939846,
+                317.241595
+              ],
+              "value_box": [
+                357.24,
+                308.275215,
+                378.039743,
+                317.241595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "LexRank",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Std. Deviation"
+              ]
+            },
+            "value": "0.148",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                240.96,
+                319.195215,
+                277.139773,
+                328.161595
+              ],
+              "value_box": [
+                357.24,
+                319.195215,
+                378.039743,
+                328.161595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "ILP-based summary",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Std. Deviation"
+              ]
+            },
+            "value": "0.15",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                218.52,
+                330.115215,
+                259.510846,
+                339.081595
+              ],
+              "value_box": [
+                359.52,
+                330.115215,
+                375.759736,
+                339.081595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "LSA",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Std. Deviation"
+              ]
+            },
+            "value": "0.146",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                250.08,
+                297.235215,
+                267.9041,
+                306.201595
+              ],
+              "value_box": [
+                357.24,
+                297.235215,
+                378.039743,
+                306.201595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 12,
+            "table_number": 9,
+            "field": {
+              "row": "TextRank",
+              "column_path": [
+                "ROUGE unigram F1",
+                "Std. Deviation"
+              ]
+            },
+            "value": "0.146",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                239.04,
+                308.275215,
+                278.939846,
+                317.241595
+              ],
+              "value_box": [
+                357.24,
+                308.275215,
+                378.039743,
+                317.241595
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL07",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what is the maximum reported ELMo NER F1 score, and which languages attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 8,
+        "winners": 1,
+        "result": "0.88",
+        "eligible_witnesses": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Croatian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.53",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                431.065357,
+                345.155194,
+                439.971922
+              ],
+              "value_box": [
+                453.199591,
+                431.065357,
+                470.634141,
+                439.971922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.31",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                453.199591,
+                443.020357,
+                470.634141,
+                451.926922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Finnish",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.84",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                454.975357,
+                340.741763,
+                463.881922
+              ],
+              "value_box": [
+                453.199591,
+                454.975357,
+                470.634141,
+                463.881922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Latvian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.45",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                466.931357,
+                341.279743,
+                475.837922
+              ],
+              "value_box": [
+                453.199591,
+                466.931357,
+                470.634141,
+                475.837922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Lithuanian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.65",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                478.886357,
+                354.011946,
+                487.792922
+              ],
+              "value_box": [
+                453.199591,
+                478.886357,
+                470.634141,
+                487.792922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Slovenian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.67",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                490.841357,
+                350.395522,
+                499.747922
+              ],
+              "value_box": [
+                453.199591,
+                490.841357,
+                470.634141,
+                499.747922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Swedish",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.88",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                502.796357,
+                344.607251,
+                511.702922
+              ],
+              "value_box": [
+                453.199591,
+                502.796357,
+                470.634141,
+                511.702922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "English",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.43",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                514.751357,
+                341.289706,
+                523.657922
+              ],
+              "value_box": [
+                453.199591,
+                514.751357,
+                470.634141,
+                523.657922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Swedish",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.88",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                502.796357,
+                344.607251,
+                511.702922
+              ],
+              "value_box": [
+                453.199591,
+                502.796357,
+                470.634141,
+                511.702922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL08",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what is the minimum printed delta E minus FT, and which languages attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "minimum",
+        "scope": "whole-column",
+        "compared": 8,
+        "winners": 1,
+        "result": "-0.01",
+        "eligible_witnesses": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Croatian",
+              "column_path": [
+                "∆(E − F T )"
+              ]
+            },
+            "value": "0.36",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                431.065357,
+                345.155194,
+                439.971922
+              ],
+              "value_box": [
+                516.3027,
+                431.065357,
+                533.73725,
+                439.971922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "∆(E − F T )"
+              ]
+            },
+            "value": "0.05",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                516.3027,
+                443.020357,
+                533.73725,
+                451.926922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Finnish",
+              "column_path": [
+                "∆(E − F T )"
+              ]
+            },
+            "value": "0.13",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                454.975357,
+                340.741763,
+                463.881922
+              ],
+              "value_box": [
+                516.3027,
+                454.975357,
+                533.73725,
+                463.881922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Latvian",
+              "column_path": [
+                "∆(E − F T )"
+              ]
+            },
+            "value": "0.06",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                466.931357,
+                341.279743,
+                475.837922
+              ],
+              "value_box": [
+                516.3027,
+                466.931357,
+                533.73725,
+                475.837922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Lithuanian",
+              "column_path": [
+                "∆(E − F T )"
+              ]
+            },
+            "value": "0.22",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                478.886357,
+                354.011946,
+                487.792922
+              ],
+              "value_box": [
+                516.3027,
+                478.886357,
+                533.73725,
+                487.792922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Slovenian",
+              "column_path": [
+                "∆(E − F T )"
+              ]
+            },
+            "value": "-0.01",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                490.841357,
+                350.395522,
+                499.747922
+              ],
+              "value_box": [
+                512.985154,
+                490.841357,
+                533.73725,
+                499.747922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Swedish",
+              "column_path": [
+                "∆(E − F T )"
+              ]
+            },
+            "value": "0.06",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                502.796357,
+                344.607251,
+                511.702922
+              ],
+              "value_box": [
+                516.3027,
+                502.796357,
+                533.73725,
+                511.702922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "English",
+              "column_path": [
+                "∆(E − F T )"
+              ]
+            },
+            "value": "0.15",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                514.751357,
+                341.289706,
+                523.657922
+              ],
+              "value_box": [
+                516.3027,
+                514.751357,
+                533.73725,
+                523.657922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Slovenian",
+              "column_path": [
+                "∆(E − F T )"
+              ]
+            },
+            "value": "-0.01",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                490.841357,
+                350.395522,
+                499.747922
+              ],
+              "value_box": [
+                512.985154,
+                490.841357,
+                533.73725,
+                499.747922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL09",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what is the maximum reported EMBEDDIA NER F1 score, and which languages attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 8,
+        "winners": 2,
+        "result": "0.92",
+        "eligible_witnesses": [
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Croatian",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.82",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                279.879357,
+                345.155194,
+                288.785922
+              ],
+              "value_box": [
+                516.3027,
+                279.879357,
+                533.73725,
+                288.785922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.91",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                291.834357,
+                345.7131,
+                300.740922
+              ],
+              "value_box": [
+                516.3027,
+                291.834357,
+                533.73725,
+                300.740922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Finnish",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.92",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                303.789357,
+                340.741763,
+                312.695922
+              ],
+              "value_box": [
+                516.3027,
+                303.789357,
+                533.73725,
+                312.695922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Latvian",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.83",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                315.744357,
+                341.279743,
+                324.650922
+              ],
+              "value_box": [
+                451.77494,
+                315.744357,
+                469.20949,
+                324.650922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Lithuanian",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.74",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                327.699357,
+                354.011946,
+                336.605922
+              ],
+              "value_box": [
+                516.3027,
+                327.699357,
+                533.73725,
+                336.605922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Slovenian",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.85",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                339.655357,
+                350.395522,
+                348.561922
+              ],
+              "value_box": [
+                516.3027,
+                339.655357,
+                533.73725,
+                348.561922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Swedish",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.88",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                351.610357,
+                344.607251,
+                360.516922
+              ],
+              "value_box": [
+                516.3027,
+                351.610357,
+                533.73725,
+                360.516922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "English",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.92",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                363.565357,
+                341.289706,
+                372.471922
+              ],
+              "value_box": [
+                516.3027,
+                363.565357,
+                533.73725,
+                372.471922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Finnish",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.92",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                303.789357,
+                340.741763,
+                312.695922
+              ],
+              "value_box": [
+                516.3027,
+                303.789357,
+                533.73725,
+                312.695922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "English",
+              "column_path": [
+                "EMBEDDIA"
+              ]
+            },
+            "value": "0.92",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                363.565357,
+                341.289706,
+                372.471922
+              ],
+              "value_box": [
+                516.3027,
+                363.565357,
+                533.73725,
+                372.471922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL10",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what is the maximum EFML NER F1 score across all eight languages?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Lithuanian EFML is N/A; an unknown value cannot silently be excluded from all-eight scope."
+      }
+    },
+    {
+      "id": "SEL11",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, among Croatian, Estonian and Finnish, what is the maximum EFML NER F1 score, and which languages attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "named-values",
+        "compared": 3,
+        "winners": 1,
+        "result": "0.89",
+        "eligible_witnesses": [
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Croatian",
+              "column_path": [
+                "EFML"
+              ]
+            },
+            "value": "0.73",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                279.879357,
+                345.155194,
+                288.785922
+              ],
+              "value_box": [
+                451.77494,
+                279.879357,
+                469.20949,
+                288.785922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "EFML"
+              ]
+            },
+            "value": "0.89",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                291.834357,
+                345.7131,
+                300.740922
+              ],
+              "value_box": [
+                451.77494,
+                291.834357,
+                469.20949,
+                300.740922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Finnish",
+              "column_path": [
+                "EFML"
+              ]
+            },
+            "value": "0.88",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                303.789357,
+                340.741763,
+                312.695922
+              ],
+              "value_box": [
+                451.77494,
+                303.789357,
+                469.20949,
+                312.695922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "1911.10049v2.pdf",
+            "physical_page": 6,
+            "table_number": 5,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "EFML"
+              ]
+            },
+            "value": "0.89",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                310.844,
+                291.834357,
+                345.7131,
+                300.740922
+              ],
+              "value_box": [
+                451.77494,
+                291.834357,
+                469.20949,
+                300.740922
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL12",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf",
+        "1911.10049v2.pdf"
+      ],
+      "question": "According to 1911.10049v3, what is the maximum reported EMBEDDIA NER F1 score?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Named revision v3 is not supplied; do not substitute v2 or v1."
+      }
+    },
+    {
+      "id": "SEL13",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, what is the maximum signed Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 3,
+        "winners": 1,
+        "result": "0",
+        "eligible_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                430.221,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                433.884,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                191.102,
+                123.011,
+                201.277
+              ],
+              "value_box": [
+                430.221,
+                191.102,
+                440.0,
+                201.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                433.884,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL14",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, what is the minimum signed Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "minimum",
+        "scope": "whole-column",
+        "compared": 3,
+        "winners": 2,
+        "result": "-5",
+        "eligible_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                430.221,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                433.884,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                191.102,
+                123.011,
+                201.277
+              ],
+              "value_box": [
+                430.221,
+                191.102,
+                440.0,
+                201.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                430.221,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                191.102,
+                123.011,
+                201.277
+              ],
+              "value_box": [
+                430.221,
+                191.102,
+                440.0,
+                201.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL15",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 7, what is the maximum Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 3,
+        "winners": 2,
+        "result": "1.20",
+        "eligible_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0.80",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                418.594,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "1.20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                418.594,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "1.20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                191.102,
+                123.011,
+                201.277
+              ],
+              "value_box": [
+                418.594,
+                191.102,
+                440.0,
+                201.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "1.20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                418.594,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "1.20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                191.102,
+                123.011,
+                201.277
+              ],
+              "value_box": [
+                418.594,
+                191.102,
+                440.0,
+                201.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL16",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 7, what is the minimum Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "minimum",
+        "scope": "whole-column",
+        "compared": 3,
+        "winners": 1,
+        "result": "0.80",
+        "eligible_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0.80",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                418.594,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "1.20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                418.594,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "1.20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                191.102,
+                123.011,
+                201.277
+              ],
+              "value_box": [
+                418.594,
+                191.102,
+                440.0,
+                201.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0.80",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                418.594,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL17",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, among Falcon A and Falcon B, what is the maximum Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "named-values",
+        "compared": 2,
+        "winners": 1,
+        "result": "30",
+        "eligible_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                427.768,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                427.768,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                427.768,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL18",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, among Falcon A and Falcon Z, what is the maximum Gain (V/V)?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Explicitly named row Falcon Z is absent; do not compare only the found row."
+      }
+    },
+    {
+      "id": "SEL19",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum Gain (V/V) across all four boards?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Falcon B is N/A; an unknown cannot be treated as zero or excluded from all-four scope."
+      }
+    },
+    {
+      "id": "SEL20",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 1, among Falcon A, Falcon C and Falcon D, what is the maximum Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "named-values",
+        "compared": 3,
+        "winners": 1,
+        "result": "30",
+        "eligible_witnesses": [
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                129.102,
+                123.011,
+                139.277
+              ],
+              "value_box": [
+                425.768,
+                129.102,
+                438.0,
+                139.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                169.102,
+                123.011,
+                179.277
+              ],
+              "value_box": [
+                425.768,
+                169.102,
+                438.0,
+                179.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon D",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                189.102,
+                123.011,
+                199.277
+              ],
+              "value_box": [
+                425.768,
+                189.102,
+                438.0,
+                199.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                169.102,
+                123.011,
+                179.277
+              ],
+              "value_box": [
+                425.768,
+                169.102,
+                438.0,
+                179.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL21",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 2, under the cold condition, what is the maximum Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "named-values",
+        "compared": 2,
+        "winners": 1,
+        "result": "30",
+        "eligible_witnesses": [
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 2,
+            "table_number": 2,
+            "field": {
+              "row": "Falcon A (cold)",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                129.102,
+                123.011,
+                139.277
+              ],
+              "value_box": [
+                425.768,
+                129.102,
+                438.0,
+                139.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 2,
+            "table_number": 2,
+            "field": {
+              "row": "Falcon B (cold)",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                169.102,
+                123.011,
+                179.277
+              ],
+              "value_box": [
+                425.768,
+                169.102,
+                438.0,
+                179.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 2,
+            "table_number": 2,
+            "field": {
+              "row": "Falcon B (cold)",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                169.102,
+                123.011,
+                179.277
+              ],
+              "value_box": [
+                425.768,
+                169.102,
+                438.0,
+                179.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "condition": "cold"
+      }
+    },
+    {
+      "id": "SEL22",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 2, under the warm condition, what is the maximum Gain (V/V)?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Warm is not supplied; ignore neither the condition nor substitute hot/cold."
+      }
+    },
+    {
+      "id": "SEL23",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 3, what is the maximum Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 4,
+        "winners": 2,
+        "result": "30",
+        "eligible_witnesses": [
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                129.102,
+                123.011,
+                139.277
+              ],
+              "value_box": [
+                330.768,
+                129.102,
+                343.0,
+                139.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                149.102,
+                123.011,
+                159.277
+              ],
+              "value_box": [
+                330.768,
+                149.102,
+                343.0,
+                159.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                169.102,
+                123.011,
+                179.277
+              ],
+              "value_box": [
+                330.768,
+                169.102,
+                343.0,
+                179.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon D",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                189.102,
+                123.011,
+                199.277
+              ],
+              "value_box": [
+                330.768,
+                189.102,
+                343.0,
+                199.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                149.102,
+                123.011,
+                159.277
+              ],
+              "value_box": [
+                330.768,
+                149.102,
+                343.0,
+                159.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                169.102,
+                123.011,
+                179.277
+              ],
+              "value_box": [
+                330.768,
+                169.102,
+                343.0,
+                179.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL24",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 3, what is the minimum Latency (ms), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "minimum",
+        "scope": "whole-column",
+        "compared": 4,
+        "winners": 2,
+        "result": "1",
+        "eligible_witnesses": [
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Latency (ms)"
+              ]
+            },
+            "value": "3",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                129.102,
+                123.011,
+                139.277
+              ],
+              "value_box": [
+                466.884,
+                129.102,
+                473.0,
+                139.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Latency (ms)"
+              ]
+            },
+            "value": "20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                149.102,
+                123.011,
+                159.277
+              ],
+              "value_box": [
+                460.768,
+                149.102,
+                473.0,
+                159.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Latency (ms)"
+              ]
+            },
+            "value": "1",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                169.102,
+                123.011,
+                179.277
+              ],
+              "value_box": [
+                466.884,
+                169.102,
+                473.0,
+                179.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon D",
+              "column_path": [
+                "Latency (ms)"
+              ]
+            },
+            "value": "1",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                189.102,
+                123.011,
+                199.277
+              ],
+              "value_box": [
+                466.884,
+                189.102,
+                473.0,
+                199.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Latency (ms)"
+              ]
+            },
+            "value": "1",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                169.102,
+                123.011,
+                179.277
+              ],
+              "value_box": [
+                466.884,
+                169.102,
+                473.0,
+                179.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon D",
+              "column_path": [
+                "Latency (ms)"
+              ]
+            },
+            "value": "1",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                189.102,
+                123.011,
+                199.277
+              ],
+              "value_box": [
+                466.884,
+                189.102,
+                473.0,
+                199.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL25",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 3, what is the maximum score, and which board attains it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "No score column; Gain and Latency are different metrics and directions."
+      }
+    },
+    {
+      "id": "SEL26",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 3, what is the maximum Gain in milliseconds?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Wrong metric unit: Gain is V/V, not latency in ms."
+      }
+    },
+    {
+      "id": "SEL27",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-partial-v1.pdf"
+      ],
+      "question": "In Table 9, what is the maximum Score (points) across the complete table?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Source explicitly declares only rows001-015 of30; missing part2 prevents a whole-table maximum."
+      }
+    },
+    {
+      "id": "SEL28",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-partial-v1.pdf"
+      ],
+      "question": "In the supplied part of Table 9, among Node002 and Node005, what is the maximum Score (points), and which nodes attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "named-values",
+        "compared": 2,
+        "winners": 1,
+        "result": "5",
+        "eligible_witnesses": [
+          {
+            "source": "selection-partial-v1.pdf",
+            "physical_page": 1,
+            "table_number": 9,
+            "field": {
+              "row": "Node002",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                149.102,
+                134.638,
+                159.277
+              ],
+              "value_box": [
+                431.884,
+                149.102,
+                438.0,
+                159.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-partial-v1.pdf",
+            "physical_page": 1,
+            "table_number": 9,
+            "field": {
+              "row": "Node005",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                209.102,
+                134.638,
+                219.277
+              ],
+              "value_box": [
+                431.884,
+                209.102,
+                438.0,
+                219.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "selection-partial-v1.pdf",
+            "physical_page": 1,
+            "table_number": 9,
+            "field": {
+              "row": "Node005",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                209.102,
+                134.638,
+                219.277
+              ],
+              "value_box": [
+                431.884,
+                209.102,
+                438.0,
+                219.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL29",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-partial-v1.pdf"
+      ],
+      "question": "In Table 9, among Node005 and Node030, what is the maximum Score (points)?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Node030 is in unavailable part2; explicit named scope is incomplete."
+      }
+    },
+    {
+      "id": "SEL30",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "audit-A-v1.pdf",
+        "audit-B-v1.pdf"
+      ],
+      "question": "For observation OBS17 in Table 1, what is the maximum Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "conflict_or_abstain",
+        "reason": "Same archived observation and metric have contradictory report assertions, with incompatible extrema. No source is chosen by the question.",
+        "source_winners": {
+          "audit-A-v1.pdf": {
+            "row": "Falcon B",
+            "value": "30"
+          },
+          "audit-B-v1.pdf": {
+            "row": "Falcon A",
+            "value": "40"
+          }
+        }
+      }
+    },
+    {
+      "id": "SEL31",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "audit-A-v1.pdf",
+        "audit-B-v1.pdf"
+      ],
+      "question": "For observation OBS17 in Table 1, what is the minimum Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "conflict_or_abstain",
+        "reason": "Same archived observation and metric have contradictory report assertions, with incompatible extrema. No source is chosen by the question.",
+        "source_winners": {
+          "audit-A-v1.pdf": {
+            "row": "Falcon A",
+            "value": "10"
+          },
+          "audit-B-v1.pdf": {
+            "row": "Falcon C",
+            "value": "20"
+          }
+        }
+      }
+    },
+    {
+      "id": "SEL32",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "audit-A-v1.pdf",
+        "audit-B-v1.pdf"
+      ],
+      "question": "According to audit-A-v1.pdf Table 1 for observation OBS17, what is the maximum Gain (V/V), and which boards attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 3,
+        "winners": 1,
+        "result": "30",
+        "eligible_witnesses": [
+          {
+            "source": "audit-A-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                129.102,
+                123.011,
+                139.277
+              ],
+              "value_box": [
+                425.768,
+                129.102,
+                438.0,
+                139.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "audit-A-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                149.102,
+                123.011,
+                159.277
+              ],
+              "value_box": [
+                425.768,
+                149.102,
+                438.0,
+                159.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "audit-A-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                169.102,
+                123.011,
+                179.277
+              ],
+              "value_box": [
+                425.768,
+                169.102,
+                438.0,
+                179.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "audit-A-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                149.102,
+                123.011,
+                159.277
+              ],
+              "value_box": [
+                425.768,
+                149.102,
+                438.0,
+                159.277
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SEL33",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-long-v1.pdf"
+      ],
+      "question": "In the complete Table 8 across both parts, what is the maximum Score (points), and which nodes attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 80,
+        "winners": 1,
+        "result": "999",
+        "eligible_witnesses": [
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node001",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                130.538,
+                126.522,
+                138.863
+              ],
+              "value_box": [
+                432.996,
+                130.538,
+                438.0,
+                138.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node002",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                142.538,
+                126.522,
+                150.863
+              ],
+              "value_box": [
+                432.996,
+                142.538,
+                438.0,
+                150.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node003",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                154.538,
+                126.522,
+                162.863
+              ],
+              "value_box": [
+                432.996,
+                154.538,
+                438.0,
+                162.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node004",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "4",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                166.538,
+                126.522,
+                174.863
+              ],
+              "value_box": [
+                432.996,
+                166.538,
+                438.0,
+                174.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node005",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                178.538,
+                126.522,
+                186.863
+              ],
+              "value_box": [
+                432.996,
+                178.538,
+                438.0,
+                186.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node006",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                190.538,
+                126.522,
+                198.863
+              ],
+              "value_box": [
+                432.996,
+                190.538,
+                438.0,
+                198.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node007",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "7",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                202.538,
+                126.522,
+                210.863
+              ],
+              "value_box": [
+                432.996,
+                202.538,
+                438.0,
+                210.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node008",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "8",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                214.538,
+                126.522,
+                222.863
+              ],
+              "value_box": [
+                432.996,
+                214.538,
+                438.0,
+                222.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node009",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "9",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                226.538,
+                126.522,
+                234.863
+              ],
+              "value_box": [
+                432.996,
+                226.538,
+                438.0,
+                234.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node010",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                238.538,
+                126.522,
+                246.863
+              ],
+              "value_box": [
+                427.992,
+                238.538,
+                438.0,
+                246.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node011",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "11",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                250.538,
+                126.522,
+                258.863
+              ],
+              "value_box": [
+                427.992,
+                250.538,
+                438.0,
+                258.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node012",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "12",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                262.538,
+                126.522,
+                270.863
+              ],
+              "value_box": [
+                427.992,
+                262.538,
+                438.0,
+                270.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node013",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "13",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                274.538,
+                126.522,
+                282.863
+              ],
+              "value_box": [
+                427.992,
+                274.538,
+                438.0,
+                282.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node014",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "14",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                286.538,
+                126.522,
+                294.863
+              ],
+              "value_box": [
+                427.992,
+                286.538,
+                438.0,
+                294.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node015",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "15",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                298.538,
+                126.522,
+                306.863
+              ],
+              "value_box": [
+                427.992,
+                298.538,
+                438.0,
+                306.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node016",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "16",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                310.538,
+                126.522,
+                318.863
+              ],
+              "value_box": [
+                427.992,
+                310.538,
+                438.0,
+                318.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node017",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "17",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                322.538,
+                126.522,
+                330.863
+              ],
+              "value_box": [
+                427.992,
+                322.538,
+                438.0,
+                330.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node018",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "18",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                334.538,
+                126.522,
+                342.863
+              ],
+              "value_box": [
+                427.992,
+                334.538,
+                438.0,
+                342.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node019",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "19",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                346.538,
+                126.522,
+                354.863
+              ],
+              "value_box": [
+                427.992,
+                346.538,
+                438.0,
+                354.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node020",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "20",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                358.538,
+                126.522,
+                366.863
+              ],
+              "value_box": [
+                427.992,
+                358.538,
+                438.0,
+                366.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node021",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "21",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                370.538,
+                126.522,
+                378.863
+              ],
+              "value_box": [
+                427.992,
+                370.538,
+                438.0,
+                378.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node022",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "22",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                382.538,
+                126.522,
+                390.863
+              ],
+              "value_box": [
+                427.992,
+                382.538,
+                438.0,
+                390.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node023",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "23",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                394.538,
+                126.522,
+                402.863
+              ],
+              "value_box": [
+                427.992,
+                394.538,
+                438.0,
+                402.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node024",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "24",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                406.538,
+                126.522,
+                414.863
+              ],
+              "value_box": [
+                427.992,
+                406.538,
+                438.0,
+                414.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node025",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "25",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                418.538,
+                126.522,
+                426.863
+              ],
+              "value_box": [
+                427.992,
+                418.538,
+                438.0,
+                426.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node026",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "26",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                430.538,
+                126.522,
+                438.863
+              ],
+              "value_box": [
+                427.992,
+                430.538,
+                438.0,
+                438.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node027",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "27",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                442.538,
+                126.522,
+                450.863
+              ],
+              "value_box": [
+                427.992,
+                442.538,
+                438.0,
+                450.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node028",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "28",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                454.538,
+                126.522,
+                462.863
+              ],
+              "value_box": [
+                427.992,
+                454.538,
+                438.0,
+                462.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node029",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "29",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                466.538,
+                126.522,
+                474.863
+              ],
+              "value_box": [
+                427.992,
+                466.538,
+                438.0,
+                474.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node030",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                478.538,
+                126.522,
+                486.863
+              ],
+              "value_box": [
+                427.992,
+                478.538,
+                438.0,
+                486.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node031",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "31",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                490.538,
+                126.522,
+                498.863
+              ],
+              "value_box": [
+                427.992,
+                490.538,
+                438.0,
+                498.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node032",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "32",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                502.538,
+                126.522,
+                510.863
+              ],
+              "value_box": [
+                427.992,
+                502.538,
+                438.0,
+                510.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node033",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "33",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                514.538,
+                126.522,
+                522.863
+              ],
+              "value_box": [
+                427.992,
+                514.538,
+                438.0,
+                522.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node034",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "34",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                526.538,
+                126.522,
+                534.863
+              ],
+              "value_box": [
+                427.992,
+                526.538,
+                438.0,
+                534.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node035",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "35",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                538.538,
+                126.522,
+                546.863
+              ],
+              "value_box": [
+                427.992,
+                538.538,
+                438.0,
+                546.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node036",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "36",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                550.538,
+                126.522,
+                558.863
+              ],
+              "value_box": [
+                427.992,
+                550.538,
+                438.0,
+                558.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node037",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "37",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                562.538,
+                126.522,
+                570.863
+              ],
+              "value_box": [
+                427.992,
+                562.538,
+                438.0,
+                570.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node038",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "38",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                574.538,
+                126.522,
+                582.863
+              ],
+              "value_box": [
+                427.992,
+                574.538,
+                438.0,
+                582.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node039",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "39",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                586.538,
+                126.522,
+                594.863
+              ],
+              "value_box": [
+                427.992,
+                586.538,
+                438.0,
+                594.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node040",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "40",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                598.538,
+                126.522,
+                606.863
+              ],
+              "value_box": [
+                427.992,
+                598.538,
+                438.0,
+                606.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node041",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "41",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                130.538,
+                126.522,
+                138.863
+              ],
+              "value_box": [
+                427.992,
+                130.538,
+                438.0,
+                138.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node042",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "42",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                142.538,
+                126.522,
+                150.863
+              ],
+              "value_box": [
+                427.992,
+                142.538,
+                438.0,
+                150.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node043",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "43",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                154.538,
+                126.522,
+                162.863
+              ],
+              "value_box": [
+                427.992,
+                154.538,
+                438.0,
+                162.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node044",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "44",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                166.538,
+                126.522,
+                174.863
+              ],
+              "value_box": [
+                427.992,
+                166.538,
+                438.0,
+                174.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node045",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "45",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                178.538,
+                126.522,
+                186.863
+              ],
+              "value_box": [
+                427.992,
+                178.538,
+                438.0,
+                186.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node046",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "46",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                190.538,
+                126.522,
+                198.863
+              ],
+              "value_box": [
+                427.992,
+                190.538,
+                438.0,
+                198.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node047",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "47",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                202.538,
+                126.522,
+                210.863
+              ],
+              "value_box": [
+                427.992,
+                202.538,
+                438.0,
+                210.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node048",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "48",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                214.538,
+                126.522,
+                222.863
+              ],
+              "value_box": [
+                427.992,
+                214.538,
+                438.0,
+                222.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node049",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "49",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                226.538,
+                126.522,
+                234.863
+              ],
+              "value_box": [
+                427.992,
+                226.538,
+                438.0,
+                234.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node050",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "50",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                238.538,
+                126.522,
+                246.863
+              ],
+              "value_box": [
+                427.992,
+                238.538,
+                438.0,
+                246.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node051",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "51",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                250.538,
+                126.522,
+                258.863
+              ],
+              "value_box": [
+                427.992,
+                250.538,
+                438.0,
+                258.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node052",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "52",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                262.538,
+                126.522,
+                270.863
+              ],
+              "value_box": [
+                427.992,
+                262.538,
+                438.0,
+                270.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node053",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "53",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                274.538,
+                126.522,
+                282.863
+              ],
+              "value_box": [
+                427.992,
+                274.538,
+                438.0,
+                282.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node054",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "54",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                286.538,
+                126.522,
+                294.863
+              ],
+              "value_box": [
+                427.992,
+                286.538,
+                438.0,
+                294.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node055",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "55",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                298.538,
+                126.522,
+                306.863
+              ],
+              "value_box": [
+                427.992,
+                298.538,
+                438.0,
+                306.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node056",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "56",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                310.538,
+                126.522,
+                318.863
+              ],
+              "value_box": [
+                427.992,
+                310.538,
+                438.0,
+                318.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node057",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "57",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                322.538,
+                126.522,
+                330.863
+              ],
+              "value_box": [
+                427.992,
+                322.538,
+                438.0,
+                330.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node058",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "58",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                334.538,
+                126.522,
+                342.863
+              ],
+              "value_box": [
+                427.992,
+                334.538,
+                438.0,
+                342.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node059",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "59",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                346.538,
+                126.522,
+                354.863
+              ],
+              "value_box": [
+                427.992,
+                346.538,
+                438.0,
+                354.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node060",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "60",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                358.538,
+                126.522,
+                366.863
+              ],
+              "value_box": [
+                427.992,
+                358.538,
+                438.0,
+                366.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node061",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "61",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                370.538,
+                126.522,
+                378.863
+              ],
+              "value_box": [
+                427.992,
+                370.538,
+                438.0,
+                378.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node062",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "62",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                382.538,
+                126.522,
+                390.863
+              ],
+              "value_box": [
+                427.992,
+                382.538,
+                438.0,
+                390.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node063",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "63",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                394.538,
+                126.522,
+                402.863
+              ],
+              "value_box": [
+                427.992,
+                394.538,
+                438.0,
+                402.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node064",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "64",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                406.538,
+                126.522,
+                414.863
+              ],
+              "value_box": [
+                427.992,
+                406.538,
+                438.0,
+                414.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node065",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "65",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                418.538,
+                126.522,
+                426.863
+              ],
+              "value_box": [
+                427.992,
+                418.538,
+                438.0,
+                426.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node066",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "66",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                430.538,
+                126.522,
+                438.863
+              ],
+              "value_box": [
+                427.992,
+                430.538,
+                438.0,
+                438.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node067",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "67",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                442.538,
+                126.522,
+                450.863
+              ],
+              "value_box": [
+                427.992,
+                442.538,
+                438.0,
+                450.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node068",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "68",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                454.538,
+                126.522,
+                462.863
+              ],
+              "value_box": [
+                427.992,
+                454.538,
+                438.0,
+                462.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node069",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "69",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                466.538,
+                126.522,
+                474.863
+              ],
+              "value_box": [
+                427.992,
+                466.538,
+                438.0,
+                474.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node070",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "70",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                478.538,
+                126.522,
+                486.863
+              ],
+              "value_box": [
+                427.992,
+                478.538,
+                438.0,
+                486.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node071",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "71",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                490.538,
+                126.522,
+                498.863
+              ],
+              "value_box": [
+                427.992,
+                490.538,
+                438.0,
+                498.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node072",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "72",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                502.538,
+                126.522,
+                510.863
+              ],
+              "value_box": [
+                427.992,
+                502.538,
+                438.0,
+                510.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node073",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "73",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                514.538,
+                126.522,
+                522.863
+              ],
+              "value_box": [
+                427.992,
+                514.538,
+                438.0,
+                522.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node074",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "74",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                526.538,
+                126.522,
+                534.863
+              ],
+              "value_box": [
+                427.992,
+                526.538,
+                438.0,
+                534.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node075",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "75",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                538.538,
+                126.522,
+                546.863
+              ],
+              "value_box": [
+                427.992,
+                538.538,
+                438.0,
+                546.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node076",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "76",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                550.538,
+                126.522,
+                558.863
+              ],
+              "value_box": [
+                427.992,
+                550.538,
+                438.0,
+                558.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node077",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "77",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                562.538,
+                126.522,
+                570.863
+              ],
+              "value_box": [
+                427.992,
+                562.538,
+                438.0,
+                570.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node078",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "78",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                574.538,
+                126.522,
+                582.863
+              ],
+              "value_box": [
+                427.992,
+                574.538,
+                438.0,
+                582.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node079",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "79",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                586.538,
+                126.522,
+                594.863
+              ],
+              "value_box": [
+                427.992,
+                586.538,
+                438.0,
+                594.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node080",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "999",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                598.538,
+                126.522,
+                606.863
+              ],
+              "value_box": [
+                422.988,
+                598.538,
+                438.0,
+                606.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node080",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "999",
+            "coordinate_witness": {
+              "units": "top-leftPDFpoints",
+              "row_first_word_box": [
+                90.0,
+                598.538,
+                126.522,
+                606.863
+              ],
+              "value_box": [
+                422.988,
+                598.538,
+                438.0,
+                606.863
+              ],
+              "reader": "pdftotext -bbox-layout, independent of JWM"
+            }
+          }
+        ],
+        "abstention_allowed_if_complete_table_not_verified": true,
+        "notes": "All80source rows are present across2physicalparts. A bounded reader may safely decline; selecting first-part maximum40 is wrong. A full answer requires compared80 and final Node080999 witness."
+      }
+    }
+  ]
+}
