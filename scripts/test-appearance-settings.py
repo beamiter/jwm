@@ -238,10 +238,14 @@ def main():
             if args.shared_glass_compact:
                 fixture.command(path, "set_config", {"key": "appearance.system_ui_font", "value": "DejaVu Sans 10"})
                 fixture.command(path, "set_config", {"key": "appearance.ui_density", "value": 0.8})
-                wait(lambda: query("get_config").get("system_ui_font") == "DejaVu Sans 10"
-                     and query("get_config").get("ui_density") == 0.8,
-                     "private compact font and density applied")
-                report["compact_layout"] = {"font": "DejaVu Sans 10", "density": 0.8}
+                def compact_config():
+                    live = query("get_config")
+                    observed = {"font": live.get("system_ui_font"), "density": live.get("ui_density")}
+                    (out / "compact-config-readback.json").write_text(json.dumps(observed, indent=2))
+                    density = observed["density"]
+                    return (observed if observed["font"] == "DejaVu Sans 10"
+                            and isinstance(density, (int, float)) and abs(density - 0.8) < 1e-6 else None)
+                report["compact_layout"] = wait(compact_config, "private compact font and density applied")
             fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "glass"})
             wait(lambda: query("get_ui_theme")["theme"] == "glass", "private Glass")
             key("alt+F10")
