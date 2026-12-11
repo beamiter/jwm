@@ -118,7 +118,7 @@ def exercise():
             raise AssertionError("Readable Volume label missing in " + theme)
         return image, label
 
-    def inspect(image, label):
+    def inspect(image, label, *, compact=False):
         label_right = int(label["left"]) + int(label["width"])
         top, height = int(label["top"]), int(label["height"])
         best = [0, 0, 0]
@@ -146,7 +146,9 @@ def exercise():
                     min(sum(image.getpixel((column, line - 1))),
                         sum(image.getpixel((column, line + 1))))
                     for column in range(x + 5, x + width - 9))
-                for line in range(y - 11, y - 6))
+                # Compact rows put the previous label inside the default
+                # band; probe back toward just the rail's own pixel row.
+                for line in (range(y - 8, y - 4) if compact else range(y - 11, y - 6)))
             rail_right = min(image.width - 1, x + round(width * 4.0 / 3.0))
             bottom_ink = max(
                 sum(sum(image.getpixel((column, line))) + 28 <
@@ -185,7 +187,7 @@ def exercise():
         wait("live compact panel", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
         time.sleep(.8)
         name = "compact-" + theme
-        themes[name] = inspect(*capture(name))
+        themes[name] = inspect(*capture(name), compact=True)
         text = subprocess.check_output(
             ["tesseract", str(output / ("volume-" + name + ".png")), "stdout", "--psm", "6"],
             stderr=subprocess.DEVNULL, text=True, timeout=12).casefold()

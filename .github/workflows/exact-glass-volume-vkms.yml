@@ -96,9 +96,13 @@ jobs:
             mkdir -p "$work/$arm"
             binary="$baseline"
             if [[ "$arm" == candidate ]]; then binary="$candidate"; fi
-            sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+            if sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
               unshare --mount --propagation private -- bash scripts/probe-jwm-vkms-session.sh \
-                "$card" "$(id -un)" "$binary" "$work/$arm" "$arm"
+                "$card" "$(id -un)" "$binary" "$work/$arm" "$arm"; then
+              printf '0\n' >"$work/$arm/status.txt"
+            else
+              printf '%s\n' "$?" >"$work/$arm/status.txt"
+            fi
           done
           python3 - "$work" <<'PY'
           import json
@@ -113,6 +117,8 @@ jobs:
               assert left["label_px"] == right["label_px"], (t, left, right)
               if t.startswith("compact-"):
                   assert left["nearby_labels"] == right["nearby_labels"], (t, left, right)
+          assert all((d / arm / "status.txt").read_text().strip() == "0"
+                     for arm in ("baseline", "candidate")), (a["status"], b["status"])
           print("Exact rail geometry, labels and Paper fallback agree across A/B.")
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
