@@ -10,9 +10,30 @@ pub(super) fn range(question: &str, quote: &str) -> Option<Range<usize>> {
         .collect::<Vec<_>>();
     let value = match words.as_slice() {
         ["how", "many", noun]
-        | ["how", "many", noun, "are" | "were", "included" | "counted" | "used"]
-        | ["how", "many", noun, "are" | "were", "in", "the", "dataset" | "sample"]
-        | ["how", "many", noun, "do" | "did", "they", "use" | "count" | "include"]
+        | [
+            "how",
+            "many",
+            noun,
+            "are" | "were",
+            "included" | "counted" | "used",
+        ]
+        | [
+            "how",
+            "many",
+            noun,
+            "are" | "were",
+            "in",
+            "the",
+            "dataset" | "sample",
+        ]
+        | [
+            "how",
+            "many",
+            noun,
+            "do" | "did",
+            "they",
+            "use" | "count" | "include",
+        ]
         | ["how", "many", noun, "do" | "did", "they", "look", "at"] => {
             count_from_enumeration(quote.trim(), noun)?
         }

@@ -96,7 +96,9 @@ impl SemanticIndex<'_> {
                 .iter()
                 .enumerate()
                 .filter(|(other_index, (other, _))| {
-                    *other_index != index && same_source(other) && other.part().page() == Some(*page)
+                    *other_index != index
+                        && same_source(other)
+                        && other.part().page() == Some(*page)
                 })
                 .map(|(_, (other, _))| other.part().byte_range());
             let mut end_limit = usize::MAX;

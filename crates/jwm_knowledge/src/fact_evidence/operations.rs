@@ -372,7 +372,10 @@ mod tests {
         let request = Request::parse("how is relevance scorer trained").unwrap();
         let text =
             "We trained the rele-\nvance scorer by classifying document pairs using a hinge loss.";
-        assert_eq!(&proofs(text, &request)[..], std::slice::from_ref(&(0..text.len())));
+        assert_eq!(
+            &proofs(text, &request)[..],
+            std::slice::from_ref(&(0..text.len()))
+        );
         let foreign = "We trained the relevance scorer on documents while the passage scorer was trained with hinge loss.";
         assert!(proofs(foreign, &request).is_empty());
         let prototype =

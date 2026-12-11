@@ -499,7 +499,10 @@ mod tests {
         let all = Request::parse("List all lexical boundary features used by the model.").unwrap();
         assert!(proofs(examples, &all, None).is_empty());
         let complete = format!("{examples} No other lexical boundary features are used.");
-        assert_eq!(&proofs(&complete, &all, None)[..], std::slice::from_ref(&(0..complete.len())));
+        assert_eq!(
+            &proofs(&complete, &all, None)[..],
+            std::slice::from_ref(&(0..complete.len()))
+        );
     }
 
     #[test]
