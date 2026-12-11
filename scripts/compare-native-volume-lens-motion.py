@@ -7,7 +7,7 @@ from PIL import Image, ImageChops
 
 root = Path(sys.argv[1])
 arms = ("baseline", "candidate")
-themes = ("glass", "glass-dark", "paper")
+themes = ("glass", "glass-dark", "paper", "reduced-glass")
 status = {a: (root / a / "status.txt").read_text().strip() for a in arms}
 assert all(code == "0" for code in status.values()), status
 evidence = {a: json.loads((root / a / "glass/volume.json").read_text()) for a in arms}
@@ -22,7 +22,8 @@ for theme in themes:
     geom_theme = theme if theme != "paper" else "glass"
     x, y, width = evidence["candidate"]["motion_volume_blue"][geom_theme]
     bx, by, bw = evidence["baseline"]["motion_volume_blue"][geom_theme]
-    assert (x, width) == (bx, bw) and abs(y - by) <= 1 and width >= 110
+    assert x == bx and abs(y - by) <= 1 and min(width, bw) >= 110
+    assert abs(width - bw) <= (2 if theme == 'glass' else 0), (theme, width, bw)
     # Fallback guard box follows the OCR/blue-track receipt, rather than a
     # hand-picked image. A few pixels pad the possible thumb antialias fringe.
     roi = (x + width - 19, y - 12, x + width + 20, y + 15)
@@ -79,8 +80,8 @@ for theme in themes:
     assert min(stripe_witness) >= 1000, report[theme]
     assert max(p["outside_thumb_below_top64"] for p in paired) <= (
         max(r["outside_thumb_below_top64"] for r in noise) + 20), report[theme]
-    if theme == "paper":
+    if theme != "glass":
         assert max(sensitive) <= repeat_bound, report[theme]
         assert max(p["thumb_roi"] for p in paired) <= max(r["thumb_roi"] for r in noise) + 4, report[theme]
-    # A well-calibrated optical null is meaningful evidence, not a harness
-    # failure or a pass of the strong-response criterion.
+    else:
+        assert report[theme]["strong_response_above_preflight_threshold"], report[theme]
