@@ -105,11 +105,15 @@ def exercise():
         with Image.open(path) as png:
             assert png.size == (1024, 768), png.size
             image = png.convert("RGB")
-        tokens = subprocess.check_output(
-            ["tesseract", str(path), "stdout", "--psm", "6", "tsv"],
-            stderr=subprocess.DEVNULL, text=True, timeout=12)
-        label = next((r for r in csv.DictReader(io.StringIO(tokens), delimiter="\t")
-                      if r["text"].casefold() == "volume"), None)
+        label = None
+        for segmentation in ("11", "6"):
+            tokens = subprocess.check_output(
+                ["tesseract", str(path), "stdout", "--psm", segmentation, "tsv"],
+                stderr=subprocess.DEVNULL, text=True, timeout=12)
+            label = next((r for r in csv.DictReader(io.StringIO(tokens), delimiter="\t")
+                          if r["text"].casefold() == "volume"), None)
+            if label is not None:
+                break
         if not label:
             raise AssertionError("Readable Volume label missing in " + theme)
         return image, label

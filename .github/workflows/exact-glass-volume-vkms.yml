@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = "cb8899fedcf85c7906019aa2b995c04e5c41371b"
+          test "$(git rev-parse HEAD^1)" = "d042d61959751b298844c62c6c141e9f53cc31c6"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/backend.rs)" = "b16def190941c36a4272620a2b6ce7abcad640c3"
           work="$RUNNER_TEMP/glass-vkms"
           mkdir -p "$work"

@@ -374,7 +374,6 @@ impl PanelContents {
         card: Rect,
         rail: crate::backend::api::SystemUiControlRail,
         motion_enabled: bool,
-        legacy_ink_above_row: bool,
     ) -> Option<ControlGlass> {
         let (origin, clip) = self.row_origin(rail.row)?;
         let [start, width] = rail.span;
@@ -382,9 +381,9 @@ impl PanelContents {
         let row_y = origin[1] + TEXT_PAD + rail.row as f32 * self.row_height;
         let left = (x - 1.0).floor();
         let right = (x + width + 1.0).ceil();
-        // Brightness block glyphs can leave antialias ink one pixel above
-        // their nominal raster row on real Wayland output.
-        let top = row_y.round() - f32::from(u8::from(legacy_ink_above_row));
+        // On native Wayland, legacy Volume and Brightness block glyphs
+        // both leave antialias ink one pixel above the raster row.
+        let top = row_y.round() - 1.0;
         let bottom = (row_y + self.row_height).round();
         let ink_cutout = [left, top, right - left, bottom - top];
         if !ink_cutout.into_iter().all(f32::is_finite)
@@ -457,7 +456,7 @@ fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
         pressed: true,
     };
     let card = [10.0, 20.0, 200.0, 70.0];
-    let left = layout.control_glass(card, rail, true, true).unwrap();
+    let left = layout.control_glass(card, rail, true).unwrap();
     assert_eq!(left.track, [70.0, 46.0, 100.0, 6.0]);
     assert_eq!(left.thumb, [70.0, 43.0, 12.0, 12.0]);
     assert_eq!(left.ink_cutout, [69.0, 39.0, 102.0, 19.0]);
@@ -470,7 +469,6 @@ fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
                 ..rail
             },
             false,
-            true,
         )
         .unwrap();
     assert_eq!(right.thumb, [156.0, 42.0, 14.0, 14.0]);
@@ -494,7 +492,7 @@ fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
         list_clip: Some([10.0, 20.0, 200.0, 20.0]),
         ..layout
     };
-    assert!(clipped.control_glass(card, rail, true, true).is_none());
+    assert!(clipped.control_glass(card, rail, true).is_none());
 }
 
 #[test]
