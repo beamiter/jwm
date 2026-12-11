@@ -8224,6 +8224,58 @@ impl WaylandCompositor {
                 self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
             }
 
+            // Replace only the verified brightness rail. This borrows the
+            // card's existing backdrop and never adds a scene capture.
+            let brightness = overlay.brightness_rail.and_then(|rail| {
+                if overlay.locked || self.glass_backdrop.is_none() {
+                    return None;
+                }
+                let geom = layout.brightness_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
+                let lens = ui.control_lens(geom.thumb[2], pressure)?;
+                Some((geom, lens))
+            });
+            if let Some((geom, lens)) = &brightness {
+                gl.UseProgram(self.border_program);
+                self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+                gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));
+                let [tx, ty, tw, th] = geom.track;
+                self.sysui_fill_rounded(
+                    gl,
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    th * 0.5,
+                    UiPalette::faded(ui.track, content_a),
+                );
+                if let Some([fx, fy, fw, fh]) = geom.fill {
+                    self.sysui_fill_rounded(
+                        gl,
+                        fx,
+                        fy,
+                        fw,
+                        fh,
+                        (fw * 0.5).min(fh * 0.5),
+                        UiPalette::faded([accent[0], accent[1], accent[2], 0.72], content_a),
+                    );
+                }
+                let [gx, gy, gw, gh] = geom.thumb;
+                self.ui_fill_surface(
+                    gl,
+                    projection,
+                    lens,
+                    gx,
+                    gy,
+                    gw,
+                    gh,
+                    gh * 0.5,
+                    ui.chip,
+                    content_a,
+                    scene_linear,
+                );
+            }
+
             // Text sections.
             let text_rect = super::get_uniform_loc(gl, self.sysui_text_program, "u_rect");
             let text_proj = super::get_uniform_loc(gl, self.sysui_text_program, "u_projection");
@@ -8253,15 +8305,24 @@ impl WaylandCompositor {
                     vec![([tx, ty], None)]
                 };
                 for ([px, py], clip) in passes {
-                    self.sysui_apply_list_clip(
-                        gl,
-                        clip,
-                        previous_scissor,
-                        previous_scissor_enabled,
-                    );
+                    let cutout = if slot == 2 {
+                        brightness.as_ref().map(|(geom, _)| geom.ink_cutout)
+                    } else {
+                        None
+                    };
+                    let clips =
+                        panel::brightness_text_clips([px, py, w as f32, h as f32], clip, cutout);
                     gl.Uniform4f(text_rect, px, py, w as f32, h as f32);
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
-                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                    for region in clips.into_iter().flatten() {
+                        self.sysui_apply_list_clip(
+                            gl,
+                            region,
+                            previous_scissor,
+                            previous_scissor_enabled,
+                        );
+                        self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                    }
                 }
             }
             self.sysui_apply_list_clip(gl, None, previous_scissor, previous_scissor_enabled);

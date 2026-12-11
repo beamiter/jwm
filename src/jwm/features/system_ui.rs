@@ -3866,6 +3866,38 @@ impl SystemUiState {
         Some((entry.kind, value))
     }
 
+    /// Measure the same span the brightness row accepts for a pointer press.
+    pub(crate) fn brightness_rail(
+        &self,
+        rows: usize,
+        font_description: &str,
+        pixel_size: f32,
+        pressed: bool,
+    ) -> Option<crate::backend::api::SystemUiBrightnessRail> {
+        let Self::ControlCenter { entries, .. } = self else {
+            return None;
+        };
+        (0..rows).find_map(|row| {
+            let entry = entries.get(self.visible_row_target(row)?)?;
+            if entry.kind != ControlKind::Brightness {
+                return None;
+            }
+            let (start, span) = slider_track_span(
+                entry.kind,
+                entry.percent,
+                entry.enabled,
+                font_description,
+                pixel_size,
+            )?;
+            Some(crate::backend::api::SystemUiBrightnessRail {
+                row,
+                span: [start, span],
+                percent: entry.percent,
+                pressed,
+            })
+        })
+    }
+
     /// The value a drag's `text_x` implies for `kind`'s slider, pegged to the
     /// bar's ends so a drag that runs off the bar — or off the card — keeps
     /// tracking. Read from the entry's current state, so the geometry follows

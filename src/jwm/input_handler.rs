@@ -655,6 +655,20 @@ impl Jwm {
                 // launcher was scrolled to no longer describes what is drawn.
                 parts.scroll = None;
             }
+            let brightness_rail = if self.features.system_ui.is_control_center() {
+                let config = CONFIG.load();
+                let font = config.system_ui_font();
+                self.features.system_ui.brightness_rail(
+                    parts.items.len(),
+                    font,
+                    crate::backend::compositor_font::ui_font_pixel_size(font),
+                    self.control_slider_drag.is_some_and(|drag| {
+                        drag.kind == crate::jwm::features::ControlKind::Brightness
+                    }),
+                )
+            } else {
+                None
+            };
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,
@@ -710,6 +724,7 @@ impl Jwm {
                 touchpad_swipe_id: self.touchpad_switcher_id(),
                 query_selected: self.system_ui_query_replace,
                 scroll_drag_t: self.system_ui_scroll_drag_t,
+                brightness_rail,
                 list_viewport: parts
                     .scroll
                     .and_then(|_| self.features.system_ui.list_viewport()),
