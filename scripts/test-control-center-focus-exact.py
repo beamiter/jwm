@@ -180,6 +180,9 @@ def main():
             import io
 
             def read_audio():
+                denied = audio / "denied.log"
+                if denied.exists():
+                    raise AssertionError("unexpected mock audio command: " + denied.read_text().strip())
                 return json.loads((audio / "state.json").read_text())
 
             def focus_witness(name):
@@ -758,6 +761,11 @@ def main():
         report["status"]="passed";report["saved_config"]={key:saved[key] for key in ("gap_px","status_bar_height","system_ui_font","animation_enabled","ui_surface_opacity","ui_density")}
     except Exception as error:
         report["error"]=str(error)
+        if args.probe_volume_keyboard:
+            for filename in ("state.json", "denied.log"):
+                receipt = audio / filename
+                if receipt.is_file():
+                    shutil.copyfile(receipt, out / ("mock-audio-" + filename))
         try:
             report["ui_at_failure"]=query("get_system_ui")
             if not report["ui_at_failure"]["active"]:

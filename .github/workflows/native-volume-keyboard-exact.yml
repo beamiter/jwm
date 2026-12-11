@@ -32,7 +32,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
-          test "$(git rev-parse HEAD^1)" = "99dd1dad3a2ea271109751a977997a0d5df4078c"
+          expected=99dd1dad3a2ea271109751a977997a0d5df4078c
+          git merge-base --is-ancestor "$expected" HEAD
+          test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/native-volume-keyboard-exact.yml scripts/fixtures/private-wpctl-volume.py scripts/test-control-center-focus-exact.py)"
           cargo test --locked --no-default-features --features backend-x11rb --lib icon_fallback
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
           python3 scripts/test-control-center-focus-exact.py --jwm target/debug/jwm \

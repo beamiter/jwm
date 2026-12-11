@@ -33,6 +33,10 @@ with (root / "lock").open("a") as lock:
     elif args == ["set-mute", sink, "toggle"]:
         state["muted"] = not state["muted"]
         state["writes"].append(["mute", state["muted"]])
+    elif len(args) == 5 and args[:4] == ["set-volume", "-l", "1.0", sink] and args[4] in ("5%+", "5%-"):
+        delta = 5 if args[4].endswith("+") else -5
+        state["level"] = max(0, min(100, state["level"] + delta))
+        state["writes"].append(["volume", state["level"]])
     elif (len(args) == 3 and args[:2] == ["set-volume", sink]
           and re.fullmatch(r"(?:100|[0-9]{1,2})%", args[2])):
         state["level"] = int(args[2][:-1])
