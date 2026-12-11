@@ -38,7 +38,7 @@ substitutions = [
     [
         "src/backend/wayland_udev/compositor/render.rs",
         "                let lens = ui.control_lens(geom.thumb[2], pressure)?;\n                Some((geom, lens))\n            });\n            for (geom, lens) in controls.iter().flatten() {",
-        "                let mut lens = ui.control_lens(geom.thumb[2], pressure)?;\n                let sharp = volume && self.scene_texture != 0;\n                if sharp {\n                    // Negative refraction selects the raw scene's upright\n                    // orientation in this private diagnostic shader only.\n                    let bend = __BEND__;\n                    lens.glass.as_mut()?.refraction = -bend;\n                }\n                Some((geom, lens, sharp))\n            });\n            for (geom, lens, sharp) in controls.iter().flatten() {"
+        "                let mut lens = ui.control_lens(geom.thumb[2], pressure)?;\n                let sharp = volume && self.scene_texture != 0;\n                if sharp {\n                    // Negative refraction selects the raw scene's upright\n                    // orientation in this private diagnostic shader only.\n                    let bend = __BEND__;\n                    lens.glass.as_mut()?.refraction = -bend;\n__DARK_RIM__\n                }\n                Some((geom, lens, sharp))\n            });\n            for (geom, lens, sharp) in controls.iter().flatten() {"
     ],
     [
         "src/backend/wayland_udev/compositor/render.rs",
@@ -61,7 +61,12 @@ substitutions = [
         "    vec2 backdrop_uv = vec2(sample_px.x, sharp_scene ? sample_px.y\n                                                     : u_screen_size.y - sample_px.y) * inv_screen;"
     ]
 ]
-bend = "0.000001" if arm == "sharp-zero" else "(lens.glass.as_ref()?.refraction * 3.0).min(geom.thumb[2] * 0.5)"
+bend = "(lens.glass.as_ref()?.refraction * 3.0).min(geom.thumb[2] * 0.5)"
+dark_rim = """
+                    if !scene_linear && ui_theme::theme() == ui_theme::UiTheme::GlassDark {
+                        lens.glass.as_mut()?.rim_intensity = 0.72;
+                    }
+""" if arm == "sharp-bent" else ""
 for name in base:
     file = root / name
     content = file.read_text()
@@ -69,5 +74,5 @@ for name in base:
         if name != path:
             continue
         assert content.count(old) == 1, (path, old)
-        content = content.replace(old, new.replace("__BEND__", bend))
+        content = content.replace(old, new.replace("__BEND__", bend).replace("__DARK_RIM__", dark_rim))
     file.write_text(content)

@@ -1,4 +1,4 @@
-name: Native Wayland dark thumb transmission trial
+name: Native Wayland dark thumb perimeter contrast trial
 on:
   pull_request:
     paths:
@@ -47,7 +47,7 @@ jobs:
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
-          test "$(git rev-parse HEAD^1)" = "e074557e8e1aa8bf9b5f079b77743626378c9296"
+          test "$(git rev-parse HEAD^1)" = "0a76a1a3f1fed1d5faa84b8c0d9c588cfcc252a5"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/backend.rs)" = "b16def190941c36a4272620a2b6ce7abcad640c3"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/compositor/render.rs)" = "97655a79217459bc0b975a96e7eab1046b39bfd5"
           work="$RUNNER_TEMP/glass-vkms"
@@ -119,6 +119,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: native-glass-dark-volume-tint-trial
+          name: native-glass-dark-volume-rim-trial
           path: ${{ runner.temp }}/glass-vkms
           if-no-files-found: warn
