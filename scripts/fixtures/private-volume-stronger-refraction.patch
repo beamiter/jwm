@@ -1,0 +1,28 @@
+diff --git a/src/backend/wayland_udev/compositor/render.rs b/src/backend/wayland_udev/compositor/render.rs
+--- a/src/backend/wayland_udev/compositor/render.rs
++++ b/src/backend/wayland_udev/compositor/render.rs
+@@ -8226,17 +8226,22 @@
+ 
+             // These rails borrow the panel's scene sample. No control
+             // adds a capture, changes its pointer span, or paints clipped rows.
+-            let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {
++            let controls = [(overlay.brightness_rail, false), (overlay.volume_rail, true)].map(|(rail, volume)| {
+                 if overlay.locked || self.glass_backdrop.is_none() {
+                     return None;
+                 }
+                 let rail = rail?;
+                 let geom = layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
+-                let lens = ui.control_lens(geom.thumb[2], pressure)?;
++                let mut lens = ui.control_lens(geom.thumb[2], pressure)?;
++                if volume {
++                    let material = lens.glass.as_mut()?;
++                    // Isolated trial: bend by at most half the thumb diameter.
++                    material.refraction = (material.refraction * 3.0).min(geom.thumb[2] * 0.5);
++                }
+                 Some((geom, lens))
+             });
+             for (geom, lens) in controls.iter().flatten() {
+                 gl.UseProgram(self.border_program);
+                 self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+                 gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));
