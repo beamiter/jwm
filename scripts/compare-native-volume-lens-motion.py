@@ -128,8 +128,23 @@ for theme in themes:
                 track = sorted(luminance(im.getpixel((px, py)))
                                for px in range(track_start, track_start + 7) for py in range(cy - 1, cy + 2))
                 lo, hi = sorted((thumb[len(thumb)//2], track[len(track)//2]))
-                samples.append(dict(arm=arm, phase=phase, median_luma_contrast=(hi+.05)/(lo+.05)))
+                face = (hi+.05)/(lo+.05)
+                mx, my = gx + gw / 2, gy + gh / 2
+                rim = sorted(luminance(im.getpixel((px, py)))
+                             for px in range(round(gx), round(gx + gw) + 1)
+                             for py in range(round(gy), round(gy + gh) + 1)
+                             if 5.3 < ((px - mx)**2 + (py - my)**2)**.5 < 7.3)
+                rim_luma = rim[int(.75 * len(rim))]
+                track_luma = track[len(track)//2]
+                rim_contrast = (max(rim_luma, track_luma)+.05)/(min(rim_luma, track_luma)+.05)
+                samples.append(dict(arm=arm, phase=phase, median_luma_contrast=face,
+                                    high_rim_luma_contrast=rim_contrast))
         report[theme]["thumb_track_sample"] = samples
+        baseline, candidate = ([s for s in samples if s["arm"] == a] for a in arms)
+        delta = [r["high_rim_luma_contrast"]-l["high_rim_luma_contrast"]
+                 for l,r in zip(baseline, candidate, strict=True)]
+        report[theme]["rim_contrast_ratio_delta"] = delta
+        report[theme]["rim_trial_meaningful"] = min(delta) >= .05
         report[theme]["settled_thumb_track_geometry"] = geometry
         report[theme]["geometry_capture_max_age_ms"] = max(stamps.values()) / 1e6
         report[theme]["paired_blue_span_widths"] = [bw, width]
