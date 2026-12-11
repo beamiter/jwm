@@ -608,7 +608,7 @@ impl ReadInput<'_> {
 pub(crate) struct MediaReader(MediaInput);
 
 enum MediaInput {
-    Desktop(DesktopMediaReader),
+    Desktop(Box<DesktopMediaReader>),
     Profile(profile_route::Reader),
 }
 
@@ -623,9 +623,8 @@ impl MediaReader {
             }
             Ok(Self(MediaInput::Profile(input)))
         } else {
-            Ok(Self(MediaInput::Desktop(DesktopMediaReader::open(
-                uri, cancel,
-            )?)))
+            let input = DesktopMediaReader::open(uri, cancel)?;
+            Ok(Self(MediaInput::Desktop(Box::new(input))))
         }
     }
 
