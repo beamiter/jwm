@@ -2702,6 +2702,10 @@ impl Jwm {
         ) else {
             return false;
         };
+        log::debug!(
+            target: "ui_frame_trace",
+            "isolated_control_press kind={kind:?} row={row} root_x={root_x} text_x={text_x} percent={percent}"
+        );
         // The selection pill follows the pointer, so a Left/Right right after
         // acts on the row being dragged — scroll-on-slider selects the same
         // way.
