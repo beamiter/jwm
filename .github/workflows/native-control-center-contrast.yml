@@ -31,6 +31,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD^1)" = "65ba2d6781d539fba79bd34863b15dfce346dbc9"
+          cargo test --locked --no-default-features --features backend-x11rb --lib icon_fallback
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
           python3 scripts/test-appearance-settings.py --jwm target/debug/jwm \
             --textured-launcher --probe-control-center-contrast --evidence-dir "$RUNNER_TEMP/panel-contrast"
