@@ -528,6 +528,15 @@ fn draw(
     let _ = cr.restore();
 }
 
+impl Pane {
+    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gdk::Texture> {
+        self.raster
+            .borrow()
+            .as_ref()
+            .map(|raster| raster.texture.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,14 +680,5 @@ mod tests {
         pane.clear();
         assert!(pane.raster.borrow().is_none());
         window.close();
-    }
-}
-
-impl Pane {
-    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gdk::Texture> {
-        self.raster
-            .borrow()
-            .as_ref()
-            .map(|raster| raster.texture.clone())
     }
 }
