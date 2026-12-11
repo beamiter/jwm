@@ -1130,10 +1130,13 @@ fn slider_row_parts(
 
 /// Use the same brightness prefix for drawing and hit testing. Substituting
 /// only the visible glyph moves the painted start relative to pointer mapping.
-pub(crate) fn use_brightness_icon_fallback(
-    row: &mut String,
-    has_glyph: impl FnOnce(char) -> bool,
-) {
+pub(crate) fn use_brightness_icon_fallback(row: &mut String, font_description: &str) {
+    apply_brightness_icon_fallback(row, |ch| {
+        crate::backend::compositor_font::configured_ui_font_covers(font_description, ch)
+    });
+}
+
+fn apply_brightness_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
     const ICON: char = '\u{f185}';
     if row.starts_with("\u{f185}  Brightness   ") && !has_glyph(ICON) {
         row.replace_range(..ICON.len_utf8(), "*");
@@ -1144,18 +1147,18 @@ pub(crate) fn use_brightness_icon_fallback(
 fn brightness_icon_fallback_only_rewrites_owned_prefix() {
     let mut full = slider_row_text(ControlKind::Brightness, 80, false);
     let (mut prefix, bar, suffix) = slider_row_parts(ControlKind::Brightness, 80, false).unwrap();
-    use_brightness_icon_fallback(&mut full, |_| false);
-    use_brightness_icon_fallback(&mut prefix, |_| false);
+    apply_brightness_icon_fallback(&mut full, |_| false);
+    apply_brightness_icon_fallback(&mut prefix, |_| false);
     assert!(full.starts_with("*  Brightness   "));
     assert_eq!(full, format!("{prefix}{bar}{suffix}"));
 
     let mut supported = slider_row_text(ControlKind::Brightness, 20, false);
     let original = supported.clone();
-    use_brightness_icon_fallback(&mut supported, |ch| ch == '\u{f185}');
+    apply_brightness_icon_fallback(&mut supported, |ch| ch == '\u{f185}');
     assert_eq!(supported, original);
 
     let mut other = "\u{f185}  user filename?".to_owned();
-    use_brightness_icon_fallback(&mut other, |_| panic!("unexpected lookup"));
+    apply_brightness_icon_fallback(&mut other, |_| panic!("unexpected lookup"));
     assert_eq!(other, "\u{f185}  user filename?");
 }
 
@@ -1180,10 +1183,7 @@ fn slider_track_span(
 ) -> Option<(f32, f32)> {
     let (mut prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
     if kind == ControlKind::Brightness {
-        use_brightness_icon_fallback(
-            &mut prefix,
-            crate::backend::compositor_font::ui_glyph_coverage(font_description),
-        );
+        use_brightness_icon_fallback(&mut prefix, font_description);
     }
     let measure = |text: &str| {
         crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)

@@ -633,7 +633,7 @@ impl Jwm {
                     use_control_center_setting_icon_fallback(item, &mut has_glyph);
                     crate::jwm::features::system_ui::use_brightness_icon_fallback(
                         item,
-                        &mut has_glyph,
+                        config.system_ui_font(),
                     );
                     crate::jwm::features::shell_hub::use_shell_hub_route_icon_fallback(
                         item,

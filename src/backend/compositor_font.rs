@@ -379,6 +379,12 @@ pub(crate) fn ui_glyph_coverage(font_description: &str) -> impl FnMut(char) -> b
     }
 }
 
+/// Stable coverage of the configured font itself for decorations that also
+/// affect input geometry. Do not depend on fallback timing or budget here.
+pub(crate) fn configured_ui_font_covers(font_description: &str, ch: char) -> bool {
+    load_ui_font(font_description).is_some_and(|font| font.glyph_id(ch).0 != 0)
+}
+
 /// The font behind a source, cloned out of the cache.
 fn font_for_source(primary: &FontArc, source: GlyphSource) -> Option<FontArc> {
     match source {
