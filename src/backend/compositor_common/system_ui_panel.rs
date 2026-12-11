@@ -385,15 +385,22 @@ impl PanelContents {
         // both leave antialias ink one pixel above the raster row.
         let top = row_y.round() - 1.0;
         let bottom = (row_y + self.row_height).round();
-        let ink_cutout = [left, top, right - left, bottom - top];
-        if !ink_cutout.into_iter().all(f32::is_finite)
+        let admitted_ink = [left, top, right - left, bottom - top];
+        if !admitted_ink.into_iter().all(f32::is_finite)
             || width < 14.0
             || self.row_height < 14.0
-            || clip_rect(ink_cutout, card) != Some(ink_cutout)
-            || clip.is_some_and(|bounds| clip_rect(ink_cutout, bounds) != Some(ink_cutout))
+            || clip_rect(admitted_ink, card) != Some(admitted_ink)
+            || clip.is_some_and(|bounds| clip_rect(admitted_ink, bounds) != Some(admitted_ink))
         {
             return None;
         }
+        // At compact font sizes the rasterized legacy rail can also spill one
+        // antialias pixel below its row. Extend only the mask, not the hit
+        // area or the full-row admission, and never mask outside that pass.
+        let compact_bleed = f32::from(u8::from(self.row_height < 18.0));
+        let extended = [left, top, right - left, bottom - top + compact_bleed];
+        let ink_cutout = clip_rect(extended, card)
+            .and_then(|mask| clip.map_or(Some(mask), |bounds| clip_rect(mask, bounds)))?;
         let level = f32::from(rail.percent.min(100)) / 100.0;
         let center_y = (row_y + self.row_height * 0.5).round();
         let fill = width * level;
@@ -460,6 +467,18 @@ fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
     assert_eq!(left.track, [70.0, 46.0, 100.0, 6.0]);
     assert_eq!(left.thumb, [70.0, 43.0, 12.0, 12.0]);
     assert_eq!(left.ink_cutout, [69.0, 39.0, 102.0, 19.0]);
+    let compact = PanelContents {
+        row_height: 16.0,
+        ..layout
+    };
+    let unclipped = compact.control_glass(card, rail, true).unwrap();
+    assert_eq!(unclipped.ink_cutout, [69.0, 37.0, 102.0, 18.0]);
+    let bottom_edge = compact
+        .control_glass([10.0, 20.0, 200.0, 34.0], rail, true)
+        .unwrap();
+    assert_eq!(bottom_edge.ink_cutout, [69.0, 37.0, 102.0, 17.0]);
+    assert_eq!(bottom_edge.track, unclipped.track);
+    assert_eq!(bottom_edge.thumb, unclipped.thumb);
     assert_eq!(left.fill, None);
     let right = layout
         .control_glass(
