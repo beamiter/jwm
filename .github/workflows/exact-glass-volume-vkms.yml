@@ -1,4 +1,4 @@
-name: Native Wayland volume lens moving-backdrop twin
+name: Native Wayland Light volume product acceptance
 on:
   pull_request:
     paths:
@@ -27,24 +27,30 @@ jobs:
             libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev libseat-dev libinput-dev \
             libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev wayland-utils seatd xwayland grim python3-pil python3-gi python3-gi-cairo tesseract-ocr fonts-dejavu-core
-          CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --no-default-features --features backend-wayland-udev --lib brightness_glass_stays_in_its_rail
-          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features --features backend-wayland-udev --bin jwm
-          original="$RUNNER_TEMP/glass-compact-baseline"
-          git worktree add --detach "$original" "$JWM_EXACT_DIAGNOSTIC_HEAD"
-          test "$(git -C "$original" rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
-          changed=src/backend/wayland_udev/compositor/render.rs
-          git -C "$original" apply "$PWD/scripts/fixtures/private-volume-zero-refraction.patch"
-          test "$(git -C "$original" diff --name-only)" = "$changed"
-          test "$(git -C "$original" diff --numstat | cut -f3)" = "$changed"
-          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$original/Cargo.toml" \
-            --no-default-features --features backend-wayland-udev --bin jwm
+          test "$(git rev-parse 'b247a6f272d645699585f1dbaeb11ad4af37fee4^')" = "5e3b72cf856d9244b69d4e15f74f0fa34409f3bd"
+          changed="$(git diff --name-only 5e3b72cf856d9244b69d4e15f74f0fa34409f3bd b247a6f272d645699585f1dbaeb11ad4af37fee4)"
+          printf '%s\n' src/backend/wayland_udev/compositor/{mod,render,shaders}.rs | diff - <(printf '%s\n' "$changed")
+          for arm in baseline candidate; do
+            root="$RUNNER_TEMP/glass-product-$arm"
+            revision="5e3b72cf856d9244b69d4e15f74f0fa34409f3bd"
+            if [[ $arm == candidate ]]; then revision="b247a6f272d645699585f1dbaeb11ad4af37fee4"; fi
+            git worktree add --detach "$root" "$revision"
+            test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+            broker=src/backend/wayland_udev/backend.rs
+            cp "$broker" "$root/$broker"
+            test "$(git -C "$root" diff --name-only)" = "$broker"
+            test "$(git -C "$root" hash-object "$broker")" = b16def190941c36a4272620a2b6ce7abcad640c3
+            CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$root/Cargo.toml" \
+              --no-default-features --features backend-wayland-udev --bin jwm
+          done
+          printf '%s\n' "5e3b72cf856d9244b69d4e15f74f0fa34409f3bd" "b247a6f272d645699585f1dbaeb11ad4af37fee4" >"$RUNNER_TEMP/wayland-precise-product-heads.txt"
       - name: Check isolated VKMS and software rendering prerequisites
         shell: bash
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
-          test "$(git rev-parse HEAD^1)" = "0e02a67e219cd7df68fdcc1332c5ed08908c8337"
+          test "$(git rev-parse HEAD^1)" = "648ed45efd0b8ee5d5cc8394e60f056d57059e03"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/backend.rs)" = "b16def190941c36a4272620a2b6ce7abcad640c3"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/compositor/render.rs)" = "97655a79217459bc0b975a96e7eab1046b39bfd5"
           work="$RUNNER_TEMP/glass-vkms"
@@ -93,8 +99,9 @@ jobs:
           card=$(sed -nE 's/^drm_driver=vkms path=(\/dev\/dri\/card[0-9]+)$/\1/p' "$work/exact-gbm.txt")
           [[ $card =~ ^/dev/dri/card[0-9]+$ ]]
           host_mnt=$(readlink /proc/self/ns/mnt)
-          baseline="$RUNNER_TEMP/glass-compact-baseline/target/debug/jwm"
-          candidate="$PWD/target/debug/jwm"
+          cp "$RUNNER_TEMP/wayland-precise-product-heads.txt" "$work/source-revisions.txt"
+          baseline="$RUNNER_TEMP/glass-product-baseline/target/debug/jwm"
+          candidate="$RUNNER_TEMP/glass-product-candidate/target/debug/jwm"
           sha256sum "$baseline" "$candidate" >"$work/binaries.sha256"
           ! cmp -s "$baseline" "$candidate"
           for arm in baseline candidate; do
@@ -113,6 +120,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: native-glass-volume-lens-backdrop-twin
+          name: native-glass-light-volume-product
           path: ${{ runner.temp }}/glass-vkms
           if-no-files-found: warn

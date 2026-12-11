@@ -249,6 +249,23 @@ def exercise():
         for phase, sample in ((0, 0), (1, 0), (0, 1), (1, 1)):
             phase_frame(theme, phase, sample)
         motion[theme] = themes[name]["blue_run"]
+    ipc("command", "control_center")
+    wait("closed before reduced-motion control", lambda: not ipc("query", "get_system_ui")["active"])
+    ipc("command", "set_config", {"key": "animation.enabled", "value": False})
+    cfg = Path(os.environ["XDG_CONFIG_HOME"]) / "jwm" / "config_wayland.toml"
+    # The command's successful dispatch and native fallback frames are both
+    # required; do not infer reduced motion simply from a still screenshot.
+    import tomllib
+    wait("persisted animation disabled",
+         lambda: cfg.is_file() and tomllib.loads(cfg.read_text()).get("animation", {}).get("enabled") is False)
+    ipc("command", "set_config", {"key": "appearance.ui_theme", "value": "glass"})
+    wait("reduced-motion Glass", lambda: ipc("query", "get_ui_theme")["theme"] == "glass")
+    ipc("command", "control_center")
+    wait("reduced-motion panel", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
+    time.sleep(.5)
+    motion["reduced-glass"] = inspect(*capture("reduced-glass"), compact=True)["blue_run"]
+    for phase, sample in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        phase_frame("reduced-glass", phase, sample)
     end_state = json.loads(fixture.read_text())
     audio_unchanged = json.loads(audio.read_text()) == original_audio
     report = {
