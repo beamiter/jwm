@@ -41,6 +41,7 @@ def main():
     parser.add_argument("--probe-capture-first",action="store_true")
     parser.add_argument("--probe-control-center-contrast",action="store_true")
     parser.add_argument("--probe-volume-keyboard",action="store_true")
+    parser.add_argument("--probe-volume-pointer-after-focus",action="store_true")
     parser.add_argument("--probe-target-seconds",type=float)
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
@@ -225,6 +226,57 @@ def main():
             else:
                 raise AssertionError("no labeled Volume row under the visible highlight")
             assert not read_audio()["writes"], "keyboard navigation touched an audio setting"
+            if args.probe_volume_pointer_after_focus:
+                from jwm_dark_volume_pixel_track import measure_volume_track
+
+                band = row["band"]
+                measurements = report["pointer_geometry"] = {}
+
+                def measure(name):
+                    capture(name)
+                    with Image.open(out / (name + ".png")) as frame:
+                        dimensions = measure_volume_track(frame, band)
+                    measurements[name] = dimensions
+                    return dimensions
+
+                idle = measure("drag-idle")
+                rail = idle["end"] - idle["start"]
+                assert 180 <= rail <= 260
+
+                def move(fraction, *events):
+                    x = round(idle["start"] + rail * fraction)
+                    subprocess.run(["xdotool", "mousemove", str(x), str(idle["y"]), *events],
+                                   env=env, check=True, timeout=4)
+
+                report["idle_audio"] = read_audio()
+                move(.55, "mousedown", "1")
+                try:
+                    wait(lambda: abs(read_audio()["level"] - 55) <= 2, "native press maps to 55")
+                    pressed = measure("drag-pressed")
+                    report["press_audio"] = read_audio()
+                    move(.78)
+                    wait(lambda: abs(read_audio()["level"] - 78) <= 2, "native drag maps to 78")
+                    dragged = measure("drag-held")
+                    report["drag_audio"] = read_audio()
+                finally:
+                    subprocess.run(["xdotool", "mouseup", "1"], env=env, check=True, timeout=4)
+                released = measure("drag-released")
+                final = read_audio()
+                report["release_audio"] = final
+                assert final == report["drag_audio"], "mouse release sent a duplicate request"
+                assert final["muted"] is False
+                assert [kind for kind, _ in final["writes"]] == ["volume", "volume"], final
+                for witness in (pressed, dragged, released):
+                    for bound in ("start", "end"):
+                        assert abs(witness[bound] - idle[bound]) <= 2, measurements
+                assert dragged["grip_center"] > pressed["grip_center"], measurements
+                assert abs(released["grip_center"] - dragged["grip_center"]) <= 2, measurements
+                assert pressed["grip_dark_width"] < idle["grip_dark_width"], measurements
+                assert abs(released["grip_dark_width"] - idle["grip_dark_width"]) <= 1, measurements
+                key("Escape")
+                wait(lambda: not query("get_system_ui")["active"], "closed after pointer adjustment")
+                report["status"] = "volume_pointer_verified"
+                return
             key("Right")
             wait(lambda: read_audio()["level"] == 40, "Right advanced 35 to 40")
             capture("right-40")
