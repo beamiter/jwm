@@ -3438,19 +3438,25 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
 
-            // Replace only the verified brightness rail. This borrows the
-            // card's existing backdrop and never adds a scene capture.
-            let brightness = overlay.brightness_rail.and_then(|rail| {
-                if overlay.locked || self.glass_backdrop.is_none() {
-                    return None;
-                }
-                let geom =
-                    layout.brightness_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
-                let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
-                let lens = ui.control_lens(geom.thumb[2], pressure)?;
-                Some((geom, lens))
-            });
-            if let Some((geom, lens)) = &brightness {
+            // These rails borrow the panel's scene sample. No control
+            // adds a capture, changes its pointer span, or paints clipped rows.
+            let controls = [(overlay.brightness_rail, true), (overlay.volume_rail, false)]
+                .map(|(rail, legacy_ink_above_row)| {
+                    if overlay.locked || self.glass_backdrop.is_none() {
+                        return None;
+                    }
+                    let rail = rail?;
+                    let geom = layout.control_glass(
+                        [x, y, panel_w, panel_h],
+                        rail,
+                        motion_enabled,
+                        legacy_ink_above_row,
+                    )?;
+                    let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
+                    let lens = ui.control_lens(geom.thumb[2], pressure)?;
+                    Some((geom, lens))
+                });
+            for (geom, lens) in controls.iter().flatten() {
                 self.gl.use_program(Some(self.border_program));
                 self.gl.uniform_matrix_4_f32_slice(
                     self.border_uniforms.projection.as_ref(),
@@ -3512,13 +3518,6 @@ impl<C: CompositorConnection> Compositor<C> {
                     vec![([tx, ty], None)]
                 };
                 for ([px, py], clip) in passes {
-                    let cutout = if slot == 2 {
-                        brightness.as_ref().map(|(geom, _)| geom.ink_cutout)
-                    } else {
-                        None
-                    };
-                    let clips =
-                        panel::brightness_text_clips([px, py, w as f32, h as f32], clip, cutout);
                     self.gl.uniform_4_f32(
                         self.hud_text_uniforms.rect.as_ref(),
                         px,
@@ -3527,13 +3526,24 @@ impl<C: CompositorConnection> Compositor<C> {
                         h as f32,
                     );
                     self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    for region in clips.into_iter().flatten() {
+                    let draw = |region| {
                         self.sysui_apply_list_clip(
                             region,
                             previous_scissor,
                             previous_scissor_enabled,
                         );
                         self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                    };
+                    if slot == 2 {
+                        let cutouts = [&controls[0], &controls[1]]
+                            .map(|rail| rail.as_ref().map(|(geom, _)| geom.ink_cutout));
+                        for region in
+                            panel::control_text_clips([px, py, w as f32, h as f32], clip, cutouts)
+                        {
+                            draw(region);
+                        }
+                    } else {
+                        draw(clip);
                     }
                 }
             }

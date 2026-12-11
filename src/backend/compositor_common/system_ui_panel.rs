@@ -295,7 +295,7 @@ pub(crate) struct PanelContents {
 }
 
 /// Glass geometry and the exact span whose old block-glyph ink it replaces.
-pub(crate) struct BrightnessGlass {
+pub(crate) struct ControlGlass {
     pub(crate) track: Rect,
     pub(crate) fill: Option<Rect>,
     pub(crate) thumb: Rect,
@@ -304,14 +304,9 @@ pub(crate) struct BrightnessGlass {
 
 /// Keep the surrounding text and any inherited clip; only this row's rail
 /// becomes native geometry. For all other rows this remains a single draw.
-pub(crate) fn brightness_text_clips(
-    texture: Rect,
-    clip: Option<Rect>,
-    cutout: Option<Rect>,
-) -> [Option<Option<Rect>>; 4] {
-    let outer = clip.unwrap_or(texture);
-    let Some([x, y, w, h]) = cutout.and_then(|mask| clip_rect(mask, outer)) else {
-        return [Some(clip), None, None, None];
+fn exclude_rail_ink(outer: Rect, mask: Rect) -> [Option<Rect>; 4] {
+    let Some([x, y, w, h]) = clip_rect(mask, outer) else {
+        return [Some(outer), None, None, None];
     };
     let [ox, oy, ow, oh] = outer;
     [
@@ -320,7 +315,40 @@ pub(crate) fn brightness_text_clips(
         [ox, y, x - ox, h],
         [x + w, y, ox + ow - x - w, h],
     ]
-    .map(|rect| (rect[2] > 0.0 && rect[3] > 0.0).then_some(Some(rect)))
+    .map(|rect| (rect[2] > 0.0 && rect[3] > 0.0).then_some(rect))
+}
+
+/// At most two rails. No rail in this texture pass means one unchanged draw.
+pub(crate) fn control_text_clips(
+    texture: Rect,
+    clip: Option<Rect>,
+    cutouts: [Option<Rect>; 2],
+) -> impl Iterator<Item = Option<Rect>> {
+    let outer = clip.unwrap_or(texture);
+    let mut visible = [None; 16];
+    let mut count = 1;
+    if cutouts
+        .into_iter()
+        .flatten()
+        .any(|mask| clip_rect(mask, outer).is_some())
+    {
+        visible[0] = Some(Some(outer));
+        for mask in cutouts.into_iter().flatten() {
+            let mut next = [None; 16];
+            let mut used = 0;
+            for region in visible.into_iter().take(count).flatten().flatten() {
+                for rect in exclude_rail_ink(region, mask).into_iter().flatten() {
+                    next[used] = Some(Some(rect));
+                    used += 1;
+                }
+            }
+            visible = next;
+            count = used;
+        }
+    } else {
+        visible[0] = Some(clip);
+    }
+    visible.into_iter().take(count).flatten()
 }
 
 impl PanelContents {
@@ -341,12 +369,13 @@ impl PanelContents {
 
     /// A guard or partially clipped row keeps its text rail. Do not replace
     /// any ink until a complete visual control can fit inside the panel.
-    pub(crate) fn brightness_glass(
+    pub(crate) fn control_glass(
         &self,
         card: Rect,
-        rail: crate::backend::api::SystemUiBrightnessRail,
+        rail: crate::backend::api::SystemUiControlRail,
         motion_enabled: bool,
-    ) -> Option<BrightnessGlass> {
+        legacy_ink_above_row: bool,
+    ) -> Option<ControlGlass> {
         let (origin, clip) = self.row_origin(rail.row)?;
         let [start, width] = rail.span;
         let x = origin[0] + start;
@@ -355,7 +384,7 @@ impl PanelContents {
         let right = (x + width + 1.0).ceil();
         // Brightness block glyphs can leave antialias ink one pixel above
         // their nominal raster row on real Wayland output.
-        let top = row_y.round() - 1.0;
+        let top = row_y.round() - f32::from(u8::from(legacy_ink_above_row));
         let bottom = (row_y + self.row_height).round();
         let ink_cutout = [left, top, right - left, bottom - top];
         if !ink_cutout.into_iter().all(f32::is_finite)
@@ -375,7 +404,7 @@ impl PanelContents {
             14.0
         };
         let thumb_x = (x + fill - size * 0.5).clamp(x, x + width - size);
-        Some(BrightnessGlass {
+        Some(ControlGlass {
             track: [x, center_y - 3.0, width, 6.0],
             fill: (fill >= 2.0).then_some([x, center_y - 3.0, fill, 6.0]),
             thumb: [thumb_x, center_y - size * 0.5, size, size],
@@ -414,45 +443,46 @@ impl PanelContents {
 /// Thumb origin for a drag at fraction `t` of `track`.
 #[test]
 fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
-    use crate::backend::api::SystemUiBrightnessRail;
+    use crate::backend::api::SystemUiControlRail;
 
     let layout = PanelContents {
         items: Some([10.0, 20.0]),
         row_height: 18.0,
         ..PanelContents::default()
     };
-    let rail = SystemUiBrightnessRail {
+    let rail = SystemUiControlRail {
         row: 1,
         span: [60.0, 100.0],
         percent: 0,
         pressed: true,
     };
     let card = [10.0, 20.0, 200.0, 70.0];
-    let left = layout.brightness_glass(card, rail, true).unwrap();
+    let left = layout.control_glass(card, rail, true, true).unwrap();
     assert_eq!(left.track, [70.0, 46.0, 100.0, 6.0]);
     assert_eq!(left.thumb, [70.0, 43.0, 12.0, 12.0]);
     assert_eq!(left.ink_cutout, [69.0, 39.0, 102.0, 19.0]);
     assert_eq!(left.fill, None);
     let right = layout
-        .brightness_glass(
+        .control_glass(
             card,
-            SystemUiBrightnessRail {
+            SystemUiControlRail {
                 percent: 100,
                 ..rail
             },
             false,
+            true,
         )
         .unwrap();
     assert_eq!(right.thumb, [156.0, 42.0, 14.0, 14.0]);
     assert_eq!(right.fill, Some(right.track));
     assert_eq!(right.ink_cutout, left.ink_cutout);
     assert_eq!(
-        brightness_text_clips(card, None, Some(left.ink_cutout)),
+        control_text_clips(card, None, [Some(left.ink_cutout), None]).collect::<Vec<_>>(),
         [
-            Some(Some([10.0, 20.0, 200.0, 19.0])),
-            Some(Some([10.0, 58.0, 200.0, 32.0])),
-            Some(Some([10.0, 39.0, 59.0, 19.0])),
-            Some(Some([171.0, 39.0, 39.0, 19.0])),
+            Some([10.0, 20.0, 200.0, 19.0]),
+            Some([10.0, 58.0, 200.0, 32.0]),
+            Some([10.0, 39.0, 59.0, 19.0]),
+            Some([171.0, 39.0, 39.0, 19.0]),
         ]
     );
     let clipped = PanelContents {
@@ -464,7 +494,32 @@ fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
         list_clip: Some([10.0, 20.0, 200.0, 20.0]),
         ..layout
     };
-    assert!(clipped.brightness_glass(card, rail, true).is_none());
+    assert!(clipped.control_glass(card, rail, true, true).is_none());
+}
+
+#[test]
+fn two_control_rail_masks_respect_neighbors_and_remain_bounded() {
+    let clip = [0.0, 0.0, 260.0, 80.0];
+    let masks = [
+        Some([60.0, 22.0, 160.0, 18.0]),
+        Some([56.0, 39.0, 164.0, 19.0]),
+    ];
+    let passes = control_text_clips(clip, Some(clip), masks)
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(!passes.is_empty() && passes.len() <= 16);
+    for (i, rect) in passes.iter().enumerate() {
+        assert_eq!(clip_rect(*rect, clip), Some(*rect));
+        assert!(masks.into_iter().flatten().all(|mask| clip_rect(*rect, mask).is_none()));
+        assert!(passes[i + 1..].iter().all(|other| clip_rect(*rect, *other).is_none()));
+    }
+    // Exact area goes only to the non-rail text; 160 square pixels overlap.
+    let total: f32 = passes.iter().map(|rect| rect[2] * rect[3]).sum();
+    assert_eq!(total, 260.0 * 80.0 - 160.0 * 18.0 - 164.0 * 19.0 + 160.0);
+    assert_eq!(
+        control_text_clips(clip, None, [None, None]).collect::<Vec<_>>(),
+        [None]
+    );
 }
 
 #[must_use]

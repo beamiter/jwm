@@ -3866,20 +3866,21 @@ impl SystemUiState {
         Some((entry.kind, value))
     }
 
-    /// Measure the same span the brightness row accepts for a pointer press.
-    pub(crate) fn brightness_rail(
+    /// Measure the same span the selected kind accepts for a pointer press.
+    pub(crate) fn control_rail(
         &self,
+        kind: ControlKind,
         rows: usize,
         font_description: &str,
         pixel_size: f32,
         pressed: bool,
-    ) -> Option<crate::backend::api::SystemUiBrightnessRail> {
+    ) -> Option<crate::backend::api::SystemUiControlRail> {
         let Self::ControlCenter { entries, .. } = self else {
             return None;
         };
         (0..rows).find_map(|row| {
             let entry = entries.get(self.visible_row_target(row)?)?;
-            if entry.kind != ControlKind::Brightness {
+            if entry.kind != kind {
                 return None;
             }
             let (start, span) = slider_track_span(
@@ -3889,10 +3890,14 @@ impl SystemUiState {
                 font_description,
                 pixel_size,
             )?;
-            Some(crate::backend::api::SystemUiBrightnessRail {
+            Some(crate::backend::api::SystemUiControlRail {
                 row,
                 span: [start, span],
-                percent: entry.percent,
+                percent: if kind == ControlKind::Volume && entry.enabled {
+                    0
+                } else {
+                    entry.percent
+                },
                 pressed,
             })
         })
@@ -9579,6 +9584,31 @@ mod tests {
     /// 192 − TEXT_PAD = 190 px, spanning 240 − 2·TEXT_PAD = 236 px.
     fn fallback_font() -> String {
         "x".repeat(1100)
+    }
+
+    #[test]
+    fn muted_glass_volume_rail_has_zero_fill_but_keeps_its_hit_span() {
+        let font = fallback_font();
+        let state = SystemUiState::control_center(&ControlCenterInputs {
+            volume: Some((45, true)),
+            ..Default::default()
+        });
+        let rail = state
+            .control_rail(
+                ControlKind::Volume,
+                state.overlay_parts().items.len(),
+                &font,
+                18.0,
+                true,
+            )
+            .unwrap();
+        assert!(rail.pressed);
+        assert_eq!(rail.percent, 0);
+        let [start, width] = rail.span;
+        assert_eq!(
+            state.slider_press_at_visible_row(rail.row, start + width * 0.5, &font, 18.0),
+            Some((ControlKind::Volume, 50))
+        );
     }
 
     #[test]

@@ -642,19 +642,21 @@ impl WMController for Jwm {
         // motion, so a release only disarms it. Taken ahead of the early
         // returns for the same reason as the tab drag: a modal entered
         // mid-drag must not leave it armed for a later release.
-        let had_brightness_drag = self
-            .control_slider_drag
-            .take()
-            .is_some_and(|drag| drag.kind == crate::jwm::features::ControlKind::Brightness);
+        let had_glass_rail_drag = self.control_slider_drag.take().is_some_and(|drag| {
+            matches!(
+                drag.kind,
+                crate::jwm::features::ControlKind::Brightness | crate::jwm::features::ControlKind::Volume
+            )
+        });
         let had_scroll_drag = self.system_ui_scroll_drag_x.take().is_some();
         self.system_ui_scroll_drag_t = None;
-        let release_glass_brightness = had_brightness_drag
+        let release_glass_rail = had_glass_rail_drag
             && self.features.system_ui.is_control_center()
             && CONFIG.load().motion_enabled()
             && crate::backend::compositor_common::ui_theme::palette()
                 .glass
                 .is_some();
-        if (had_scroll_drag || release_glass_brightness) && self.features.system_ui.is_active() {
+        if (had_scroll_drag || release_glass_rail) && self.features.system_ui.is_active() {
             self.sync_system_ui(backend);
         }
         let swallowed_capture_release = self.features.capture.take_swallowed_button_release();
