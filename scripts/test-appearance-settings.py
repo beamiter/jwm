@@ -39,6 +39,7 @@ def main():
     parser.add_argument("--probe-entry",choices=("rpc","hotkey"),default="rpc")
     parser.add_argument("--startup-settle-ms",type=int,default=0)
     parser.add_argument("--probe-capture-first",action="store_true")
+    parser.add_argument("--probe-narrow-hints",action="store_true")
     parser.add_argument("--probe-target-seconds",type=float)
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
@@ -91,7 +92,9 @@ def main():
         bus=private/"bus.conf";bus.write_text('<busconfig><type>session</type><listen>unix:tmpdir='+env["XDG_RUNTIME_DIR"]+'</listen><policy context="default"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>')
         bus_log=out/"bus.log";children.spawn(["dbus-daemon","--nofork","--print-address=1","--config-file="+str(bus)],env,bus_log)
         env["DBUS_SESSION_BUS_ADDRESS"]=wait(lambda:bus_log.read_text().splitlines()[0] if bus_log.exists() and bus_log.read_text().strip() else None,"private bus")
-        env["DISPLAY"]=children.display("Xvfb",env,out);env["DISPLAY"]=children.display("Xephyr",env,out)
+        screen = "800x600" if args.probe_narrow_hints else "1280x800"
+        env["DISPLAY"] = children.display("Xvfb", env, out, screen)
+        env["DISPLAY"] = children.display("Xephyr", env, out, screen)
         env["JWM_SOCKET"]=str(path);wm=children.spawn([str(binary),"--backend","x11rb"],env,out/"jwm.log");report["wm_pid"]=wm.pid
         wait(lambda:query("get_execution_context").get("monitors"),"private JWM")
         client=children.spawn(["xmessage","-title","Appearance fixture","-buttons","OK:0","Private appearance settings test"],env,out/"client.log")
@@ -102,6 +105,22 @@ def main():
         subprocess.run(["xdotool","windowactivate","--sync",window],env=env,check=True,timeout=5)
         wait(lambda:query("get_execution_context")["focus_token"],"native input focus")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
+        if args.probe_narrow_hints:
+            for theme in ("glass", "paper"):
+                fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": theme})
+                wait(lambda: query("get_ui_theme")["theme"] == theme, theme + " theme")
+                key("alt+F10")
+                wait(lambda: query("get_system_ui")["kind"] == "control_center", "open compact Hub")
+                capture(theme + "-initial")
+                key("Down")
+                capture(theme + "-down")
+                key("Up")
+                capture(theme + "-up")
+                key("Escape")
+                wait(lambda: not query("get_system_ui")["active"], "Esc closed compact Hub")
+            report.update(status="compact_hint_frames_captured", viewport=[800, 600],
+                          themes=["glass", "paper"], input="xdotool native X11")
+            return
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         if args.probe_initial:
             before=query("get_metrics")

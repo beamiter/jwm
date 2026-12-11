@@ -81,7 +81,7 @@ class Children:
         for guard in self.guards:
             guard.close()
 
-    def display(self, executable, env, directory):
+    def display(self, executable, env, directory, screen='1280x800'):
         for number in range(120, 220):
             path = f'/tmp/.jwm-eva-test-X{number}.guard'
             descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -108,8 +108,8 @@ class Children:
         # Keep private X servers alive across a last-client disconnect and avoid
         # a reset attempting another readiness report through that closed fd.
         argv = [executable, f':{number}', '-displayfd', str(write), '-noreset', '-nolisten', 'tcp', '-ac']
-        argv.extend(['-screen', '0', '1280x800x24', '+extension', 'GLX', '+extension', 'RENDER']
-                    if executable == 'Xvfb' else ['-screen', '1280x800'])
+        argv.extend(['-screen', '0', screen + 'x24', '+extension', 'GLX', '+extension', 'RENDER']
+                    if executable == 'Xvfb' else ['-screen', screen])
         child = self.spawn(argv, env, directory / (executable.lower() + '.log'), (write,))
         os.close(write)
         try:
