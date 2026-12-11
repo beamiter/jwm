@@ -23,6 +23,13 @@ use crate::backend::compositor_common::ui_theme::{self, UiPalette};
 use crate::backend::compositor_common::window_glow::{WindowGlowSettings, WindowGlowTarget};
 use smithay::backend::renderer::gles::ffi;
 
+#[derive(Clone, Copy)]
+enum ChromeBackdrop {
+    CachedGlass,
+    /// The encoded, upright scene copy made by this panel immediately before blur.
+    FreshEncodedScene(std::num::NonZeroU32),
+}
+
 fn oriented_content_uv(content_uv: [f32; 4], y_inverted: bool) -> [f32; 4] {
     let [u, v, w, h] = content_uv;
     if y_inverted {
@@ -4266,6 +4273,7 @@ impl WaylandCompositor {
                             fade,
                             &params,
                             scene_linear_active,
+                            ChromeBackdrop::CachedGlass,
                         );
                         // glass_fill_rounded binds its own program; restore the
                         // window path before the bar texture / trail draws.
@@ -6323,9 +6331,19 @@ impl WaylandCompositor {
         alpha: f32,
         params: &crate::backend::compositor_common::ui_theme::GlassParams,
         scene_linear: bool,
+        source: ChromeBackdrop,
     ) {
-        let Some(backdrop) = self.glass_backdrop else {
-            return;
+        let (backdrop, upright, encoded) = match source {
+            ChromeBackdrop::CachedGlass => {
+                let Some(texture) = self.glass_backdrop else {
+                    return;
+                };
+                (texture, false, !self.glass_backdrop_linear)
+            }
+            ChromeBackdrop::FreshEncodedScene(texture) if !scene_linear => {
+                (texture.get(), true, true)
+            }
+            ChromeBackdrop::FreshEncodedScene(_) => return,
         };
         unsafe {
             let u = &self.glass_uniforms;
@@ -6359,7 +6377,8 @@ impl WaylandCompositor {
             gl.Uniform1i(u.scene_linear, i32::from(scene_linear));
             // The client-blur seed stays encoded whatever the frame's route;
             // the program decodes it itself when it lands in a linear target.
-            gl.Uniform1i(u.backdrop_encoded, i32::from(!self.glass_backdrop_linear));
+            gl.Uniform1i(u.backdrop_encoded, i32::from(encoded));
+            gl.Uniform1i(u.backdrop_upright, i32::from(upright));
             self.set_rect_uniform(gl, u.rect, x, y, w, h);
             self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
         }
@@ -6439,6 +6458,7 @@ impl WaylandCompositor {
                         alpha,
                         &params,
                         scene_linear,
+                        ChromeBackdrop::CachedGlass,
                     );
                     true
                 }
@@ -8236,7 +8256,10 @@ impl WaylandCompositor {
                 let lens = ui.control_lens(geom.thumb[2], pressure)?;
                 Some((geom, lens))
             });
-            for (geom, lens) in controls.iter().flatten() {
+            for (index, control) in controls.iter().enumerate() {
+                let Some((geom, lens)) = control else {
+                    continue;
+                };
                 gl.UseProgram(self.border_program);
                 self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
                 gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));
@@ -8262,19 +8285,49 @@ impl WaylandCompositor {
                     );
                 }
                 let [gx, gy, gw, gh] = geom.thumb;
-                self.ui_fill_surface(
-                    gl,
-                    projection,
-                    lens,
-                    gx,
-                    gy,
-                    gw,
-                    gh,
-                    gh * 0.5,
-                    ui.chip,
-                    content_a,
-                    scene_linear,
-                );
+                // Keep the raw background confined to the text-free Light Glass
+                // volume grip. This panel already captured it after the scrim;
+                // other controls, locked UI, linear/HDR and reduced motion
+                // continue to use their existing materials.
+                let sharp = (index == 1
+                    && motion_enabled
+                    && !scene_linear
+                    && ui_theme::theme() == ui_theme::UiTheme::Glass)
+                    .then_some(self.scene_texture)
+                    .and_then(std::num::NonZeroU32::new);
+                if let (Some(texture), Some(mut params)) = (sharp, lens.glass) {
+                    params.refraction = (params.refraction * 3.0).min(gw * 0.5);
+                    let tint = lens.readable_surface_fill(ui.chip, false, true);
+                    self.glass_fill_rounded(
+                        gl,
+                        projection,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        gh * 0.5,
+                        gh * 0.5,
+                        tint,
+                        content_a,
+                        &params,
+                        false,
+                        ChromeBackdrop::FreshEncodedScene(texture),
+                    );
+                } else {
+                    self.ui_fill_surface(
+                        gl,
+                        projection,
+                        lens,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        gh * 0.5,
+                        ui.chip,
+                        content_a,
+                        scene_linear,
+                    );
+                }
             }
 
             // Text sections.
