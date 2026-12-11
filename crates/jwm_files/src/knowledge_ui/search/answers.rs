@@ -285,8 +285,7 @@ fn run(
         sources = sources
             .rerank_pdf_evidence(
                 &semantic,
-                &store,
-                session.space,
+                (&store, session.space),
                 question,
                 hits,
                 &ranker,
