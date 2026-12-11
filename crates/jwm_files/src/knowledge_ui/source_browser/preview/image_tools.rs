@@ -214,8 +214,7 @@ impl Pane {
             if let Some(raster) = pane.raster.borrow().as_ref() {
                 draw(
                     cr,
-                    width,
-                    height,
+                    (width, height),
                     raster,
                     pane.rotation.get(),
                     pane.zoom_factor.get(),
@@ -471,14 +470,14 @@ fn fill_background(cr: &cairo::Context, width: i32, height: i32, background: Bac
 
 fn draw(
     cr: &cairo::Context,
-    width: i32,
-    height: i32,
+    size: (i32, i32),
     raster: &Raster,
     rotation: u8,
     zoom: Option<f64>,
     background: Background,
     grid: bool,
 ) {
+    let (width, height) = size;
     fill_background(cr, width, height, background);
     let layout = Geometry::new(width, height, raster, rotation, zoom);
     let _ = cr.save();
@@ -636,8 +635,7 @@ mod tests {
                 let context = cairo::Context::new(&output).unwrap();
                 draw(
                     &context,
-                    360,
-                    640,
+                    (360, 640),
                     raster,
                     1,
                     Some(1.0),

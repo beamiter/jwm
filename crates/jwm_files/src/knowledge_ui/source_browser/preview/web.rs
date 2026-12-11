@@ -77,7 +77,7 @@ impl DocumentFormat {
 enum Target {
     Local {
         space: SpaceId,
-        file: SourceFile,
+        file: Box<SourceFile>,
     },
     Remote {
         root: RemoteLocation,
@@ -96,7 +96,7 @@ impl Source {
         Some(Self {
             target: Target::Local {
                 space,
-                file: file.clone(),
+                file: Box::new(file.clone()),
             },
             format,
         })

@@ -609,7 +609,7 @@ pub(crate) struct MediaReader(MediaInput);
 
 enum MediaInput {
     Desktop(Box<DesktopMediaReader>),
-    Profile(profile_route::Reader),
+    Profile(Box<profile_route::Reader>),
 }
 
 impl MediaReader {
@@ -621,7 +621,7 @@ impl MediaReader {
             if input.len()? == 0 {
                 return Err("远程媒体文件为空。".into());
             }
-            Ok(Self(MediaInput::Profile(input)))
+            Ok(Self(MediaInput::Profile(Box::new(input))))
         } else {
             let input = DesktopMediaReader::open(uri, cancel)?;
             Ok(Self(MediaInput::Desktop(Box::new(input))))
