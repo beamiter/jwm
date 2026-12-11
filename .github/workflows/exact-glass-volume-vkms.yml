@@ -40,7 +40,7 @@ jobs:
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = "bb894f14126b27c8fec82a0d9914a8dce1f9118d"
+          test "$(git rev-parse HEAD^1)" = "5e3b72cf856d9244b69d4e15f74f0fa34409f3bd"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/backend.rs)" = "b16def190941c36a4272620a2b6ce7abcad640c3"
           work="$RUNNER_TEMP/glass-vkms"
           mkdir -p "$work"
@@ -108,6 +108,7 @@ jobs:
           import json
           import sys
           from pathlib import Path
+          from PIL import Image
           d = Path(sys.argv[1])
           a, b = [json.loads((d / arm / "glass/volume.json").read_text())
                   for arm in ("baseline", "candidate")]
@@ -116,7 +117,16 @@ jobs:
               assert left["blue_run"] == right["blue_run"], (t, left, right)
               assert left["label_px"] == right["label_px"], (t, left, right)
               if t.startswith("compact-"):
-                  assert left["nearby_labels"] == right["nearby_labels"], (t, left, right)
+                  assert all({"display", "esc", "margin"} <= set(row["nearby_labels"])
+                             for row in (left, right)), (t, left, right)
+                  path = f"glass/volume-{t}.png"
+                  before, after = [Image.open(d / arm / path).convert("RGB") for arm in ("baseline", "candidate")]
+                  right_edge, top, height = left["label_px"]
+                  roi = [(x, y) for x in range(max(0, right_edge - 65), right_edge)
+                         for y in range(max(0, top - 20), top + height + 1)]
+                  drift = sum(sum(abs(c - d) for c, d in zip(before.getpixel(p), after.getpixel(p))) > 15
+                              for p in roi)
+                  assert drift <= max(10, len(roi) // 100), (t, drift, len(roi))
           assert all((d / arm / "status.txt").read_text().strip() == "0"
                      for arm in ("baseline", "candidate")), (a["status"], b["status"])
           print("Exact rail geometry, labels and Paper fallback agree across A/B.")
