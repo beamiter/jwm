@@ -322,11 +322,7 @@ impl Asset {
             return None;
         }
         // Reserve total bytes before allocation, including concurrent requests.
-        self.read_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(size).filter(|&sum| sum <= ASSET_TOTAL)
-            })
-            .ok()?;
+        reserve_asset_bytes(&self.read_bytes, size, ASSET_TOTAL)?;
         let mut data = Vec::new();
         asset
             .clone_input()
@@ -359,12 +355,7 @@ impl Asset {
         if !within(root, &location) {
             return None;
         }
-        self.read_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(ASSET_BYTES)
-                    .filter(|&sum| sum <= ASSET_TOTAL)
-            })
-            .ok()?;
+        reserve_asset_bytes(&self.read_bytes, ASSET_BYTES, ASSET_TOTAL)?;
         let result = read_remote(&location, ASSET_BYTES, &self.cancel.remote)
             .await
             .ok();
@@ -374,6 +365,44 @@ impl Asset {
         );
         result
     }
+}
+
+/// Reserve from the same atomic byte ceiling on local and remote previews.
+fn reserve_asset_bytes(counter: &AtomicUsize, bytes: usize, limit: usize) -> Option<()> {
+    let mut used = counter.load(Ordering::Relaxed);
+    loop {
+        let next = used.checked_add(bytes).filter(|&sum| sum <= limit)?;
+        match counter.compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(()),
+            Err(current) => used = current,
+        }
+    }
+}
+
+#[test]
+fn concurrent_web_asset_reservations_do_not_exceed_the_byte_ceiling() {
+    let counter = AtomicUsize::new(0);
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let jobs = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    (0..32)
+                        .filter(|_| reserve_asset_bytes(&counter, 3, 77).is_some())
+                        .count()
+                })
+            })
+            .collect::<Vec<_>>();
+        let reserved = jobs.into_iter().map(|job| job.join().unwrap()).sum::<usize>();
+        assert_eq!(reserved, 25);
+    });
+    assert_eq!(counter.load(Ordering::Relaxed), 75);
+    assert_eq!(reserve_asset_bytes(&counter, 3, 77), None);
+    assert_eq!(reserve_asset_bytes(&counter, usize::MAX, usize::MAX), None);
+    counter.fetch_sub(3, Ordering::Relaxed);
+    assert_eq!(reserve_asset_bytes(&counter, 5, 77), Some(()));
+    assert_eq!(counter.load(Ordering::Relaxed), 77);
 }
 
 fn asset_base(path: &Path) -> String {
@@ -1220,11 +1249,11 @@ impl Pane {
 // native capabilities. The outer receiver accepts messages from its own frame.
 fn comparison_document(mut html: String) -> String {
     const INNER: &str = r#"<script>(()=>{const send=()=>parent.postMessage({tag:'jwm-comparison-scroll',fraction:window.scrollY/Math.max(1,document.documentElement.scrollHeight-innerHeight)},'*');addEventListener('scroll',send,{passive:true});addEventListener('message',e=>{if(e.source!==parent||e.data?.tag!=='jwm-comparison-scroll')return;if(e.data.action==='write'&&Number.isFinite(e.data.fraction))scrollTo(0,Math.max(0,Math.min(1,e.data.fraction))*Math.max(0,document.documentElement.scrollHeight-innerHeight));send();});})();</script>"#;
-    if let Some(start) = html.find("srcdoc=\"").map(|start| start + 8) {
-        if let Some(end) = html[start..].find('"').map(|end| start + end) {
-            html.insert_str(end, &glib::markup_escape_text(INNER));
-            html.push_str(r#"<script>addEventListener('message',e=>{const f=document.querySelector('iframe');if(f&&e.source===f.contentWindow&&e.data?.tag==='jwm-comparison-scroll'&&Number.isFinite(e.data.fraction))window.__jwmComparisonScroll=Math.max(0,Math.min(1,e.data.fraction));});</script>"#);
-        }
+    if let Some(start) = html.find("srcdoc=\"").map(|start| start + 8)
+        && let Some(end) = html[start..].find('"').map(|end| start + end)
+    {
+        html.insert_str(end, &glib::markup_escape_text(INNER));
+        html.push_str(r#"<script>addEventListener('message',e=>{const f=document.querySelector('iframe');if(f&&e.source===f.contentWindow&&e.data?.tag==='jwm-comparison-scroll'&&Number.isFinite(e.data.fraction))window.__jwmComparisonScroll=Math.max(0,Math.min(1,e.data.fraction));});</script>"#);
     }
     html
 }
