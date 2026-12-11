@@ -3440,7 +3440,10 @@ impl<C: CompositorConnection> Compositor<C> {
 
             // These rails borrow the panel's scene sample. No control
             // adds a capture, changes its pointer span, or paints clipped rows.
+            let mut lane = 0;
             let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {
+                let label = ["brightness", "volume"][lane];
+                lane += 1;
                 if overlay.locked || self.glass_backdrop.is_none() {
                     return None;
                 }
@@ -3448,6 +3451,14 @@ impl<C: CompositorConnection> Compositor<C> {
                 let geom = layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
                 let lens = ui.control_lens(geom.thumb[2], pressure)?;
+                let [tx, ty, tw, th] = geom.track;
+                log::debug!(
+                    target: "ui_frame_trace",
+                    "isolated_dual_rail name={label} x={tx} y={} w={tw} level={} pressed={}",
+                    ty + th * 0.5,
+                    rail.percent,
+                    rail.pressed
+                );
                 Some((geom, lens))
             });
             for (geom, lens) in controls.iter().flatten() {
