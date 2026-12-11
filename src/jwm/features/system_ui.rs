@@ -1116,15 +1116,27 @@ pub(crate) fn control_center_mic_icon(muted: Option<bool>, font_description: &st
 /// Only replace decorations on known control-center audio row prefixes.
 pub(crate) fn use_control_center_audio_fallback(row: &mut String, font_description: &str) {
     let (icon, resolved) = if row.starts_with("\u{f028}  Volume ") {
-        ("\u{f028}", audio_icon_for_font("\u{f028}", "+", font_description))
+        (
+            "\u{f028}",
+            audio_icon_for_font("\u{f028}", "+", font_description),
+        )
     } else if row.starts_with("\u{f026}  Volume ") {
-        ("\u{f026}", audio_icon_for_font("\u{f026}", "x", font_description))
+        (
+            "\u{f026}",
+            audio_icon_for_font("\u{f026}", "x", font_description),
+        )
     } else if row.starts_with("\u{f028}  Output ") {
-        ("\u{f028}", audio_icon_for_font("\u{f028}", ">", font_description))
+        (
+            "\u{f028}",
+            audio_icon_for_font("\u{f028}", ">", font_description),
+        )
     } else if row.starts_with("\u{f130}  Input ") {
         ("\u{f130}", control_center_mic_icon(None, font_description))
     } else if row.starts_with("\u{f131}  Input ") {
-        ("\u{f131}", control_center_mic_icon(Some(true), font_description))
+        (
+            "\u{f131}",
+            control_center_mic_icon(Some(true), font_description),
+        )
     } else {
         return;
     };

@@ -2461,8 +2461,10 @@ impl Jwm {
                         pixel_size,
                     ) as f32
                 };
-                let icon =
-                    crate::jwm::features::system_ui::control_center_mic_icon(mic_muted, description);
+                let icon = crate::jwm::features::system_ui::control_center_mic_icon(
+                    mic_muted,
+                    description,
+                );
                 if crate::jwm::features::system_ui::audio_input_click_action(text_x, measure, icon)
                     == AudioInputClick::ToggleMute
                 {
