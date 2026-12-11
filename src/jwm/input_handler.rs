@@ -296,13 +296,19 @@ fn use_control_center_title_fallback(title: &mut String, has_glyph: impl FnOnce(
     }
 }
 
-fn use_quick_setting_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+fn use_control_center_setting_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
     let (decoration, fallback) = if row.starts_with("\u{f186}  Night Light") {
         ('\u{f186}', "*")
     } else if row.starts_with("\u{f1f6}  Do Not Disturb") {
         ('\u{f1f6}', "-")
     } else if row.starts_with("\u{f0f4}  Caffeine") {
         ('\u{f0f4}', "+")
+    } else if row.starts_with("\u{f108}  Bar edge · screen ") {
+        ('\u{f108}', "=")
+    } else if row.starts_with("\u{f07d}  Bar size · all screens ") {
+        ('\u{f07d}', "|")
+    } else if row.starts_with("\u{f065}  Bar margin · all screens ") {
+        ('\u{f065}', "#")
     } else {
         return;
     };
@@ -314,13 +320,32 @@ fn use_quick_setting_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char
 #[test]
 fn quick_setting_icon_fallback_preserves_the_state_and_unrelated_rows() {
     let mut dnd = "\u{f1f6}  Do Not Disturb  [ off ]".to_owned();
-    use_quick_setting_icon_fallback(&mut dnd, |ch| ch == '\u{f1f6}');
+    use_control_center_setting_icon_fallback(&mut dnd, |ch| ch == '\u{f1f6}');
     assert_eq!(dnd, "\u{f1f6}  Do Not Disturb  [ off ]");
-    use_quick_setting_icon_fallback(&mut dnd, |_| false);
+    use_control_center_setting_icon_fallback(&mut dnd, |_| false);
     assert_eq!(dnd, "-  Do Not Disturb  [ off ]");
     let mut user = "\u{f1f6}  脚本 ?".to_owned();
-    use_quick_setting_icon_fallback(&mut user, |_| panic!("unexpected lookup"));
+    use_control_center_setting_icon_fallback(&mut user, |_| panic!("unexpected lookup"));
     assert_eq!(user, "\u{f1f6}  脚本 ?");
+}
+
+#[test]
+fn setting_icon_fallback_preserves_bar_geometry_labels_and_values() {
+    for (row, expected) in [
+        ("\u{f108}  Bar edge · screen 1     [ left ]", "=  Bar edge · screen 1     [ left ]"),
+        ("\u{f07d}  Bar size · all screens    42 px", "|  Bar size · all screens    42 px"),
+        ("\u{f065}  Bar margin · all screens  5 px", "#  Bar margin · all screens  5 px"),
+    ] {
+        let mut rendered = row.to_owned();
+        use_control_center_setting_icon_fallback(&mut rendered, |_| true);
+        assert_eq!(rendered, row);
+        use_control_center_setting_icon_fallback(&mut rendered, |_| false);
+        assert_eq!(rendered, expected);
+    }
+    let remote = "\u{f108}  Remote Control  choose a computer  [R]  \u{f054}";
+    let mut rendered = remote.to_owned();
+    use_control_center_setting_icon_fallback(&mut rendered, |_| panic!("not a bar control"));
+    assert_eq!(rendered, remote);
 }
 
 #[test]
@@ -605,7 +630,15 @@ impl Jwm {
                     crate::backend::compositor_font::ui_glyph_coverage(config.system_ui_font());
                 use_control_center_title_fallback(&mut parts.title, &mut has_glyph);
                 for item in &mut parts.items {
-                    use_quick_setting_icon_fallback(item, &mut has_glyph);
+                    use_control_center_setting_icon_fallback(item, &mut has_glyph);
+                    crate::jwm::features::system_ui::use_brightness_icon_fallback(
+                        item,
+                        config.system_ui_font(),
+                    );
+                    crate::jwm::features::shell_hub::use_shell_hub_route_icon_fallback(
+                        item,
+                        &mut has_glyph,
+                    );
                 }
             }
             if self.touchpad_switcher_active() {

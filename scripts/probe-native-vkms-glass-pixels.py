@@ -209,6 +209,37 @@ def exercise():
     assert ok, rounded
     print(json.dumps(rounded))
 
+    # Capture the same live panel over the real Wayland client's bands with
+    # each theme. IPC proves route and theme, not physical key or mouse input.
+    themes = ("glass", "glass-dark", "paper")
+    frames = {}
+    for theme in themes:
+        if ipc("query", "get_system_ui")["active"]:
+            ipc("command", "control_center")
+            wait("closed before theme switch", lambda: not ipc("query", "get_system_ui")["active"])
+        ipc("command", "set_config", {"key": "appearance.ui_theme", "value": theme})
+        wait("verified persisted theme: " + theme, lambda: ipc("query", "get_ui_theme")["theme"] == theme)
+        ipc("command", "control_center")
+        wait("live panel for: " + theme,
+             lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
+        time.sleep(1.0)
+        frames[theme] = capture("wayland-shell-" + theme + ".png")
+    panel = (100, 24, 924, 392)
+    compared = {
+        label: strongly_changed(frames[left], frames[right], panel)
+        for label, left, right in [("glass_dark", "glass", "glass-dark"),
+                                   ("glass_paper", "glass", "paper")]
+    }
+    assert min(compared.values()) > 1000, compared
+    (output / "theme-scenes.json").write_text(json.dumps({
+        "status": "actual_vkms_three_themes_captured",
+        "interaction": "private IPC, no keyboard or pointer",
+        "viewport": [1024, 768],
+        "themes": themes,
+        "panel_comparison_changed_pixels": compared,
+        "visual_glyph_review": "requires inspection of the raw frames",
+    }, indent=2) + "\n")
+
 
 if __name__ == "__main__":
     with (output / "gtk-scene.log").open("wb") as log:

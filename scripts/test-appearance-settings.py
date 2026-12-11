@@ -39,6 +39,7 @@ def main():
     parser.add_argument("--probe-entry",choices=("rpc","hotkey"),default="rpc")
     parser.add_argument("--startup-settle-ms",type=int,default=0)
     parser.add_argument("--probe-capture-first",action="store_true")
+    parser.add_argument("--probe-control-center-contrast",action="store_true")
     parser.add_argument("--probe-target-seconds",type=float)
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
@@ -55,8 +56,8 @@ def main():
     args=parser.parse_args()
     if args.require_volume_rail_pixels and not args.probe_volume_grip:
         parser.error("--require-volume-rail-pixels requires --probe-volume-grip")
-    if args.textured_launcher and not args.probe_launcher_glass:
-        parser.error("--textured-launcher requires --probe-launcher-glass")
+    if args.textured_launcher and not (args.probe_launcher_glass or args.probe_control_center_contrast):
+        parser.error("--textured-launcher requires a native textured contrast probe")
     binary=args.jwm.resolve(strict=True);out=args.evidence_dir.resolve();out.mkdir(parents=True,exist_ok=False)
     private=Path(tempfile.mkdtemp(prefix="jwm-appearance-"));children=fixture.Children()
     report={"status":"failed","scope":"isolated_x11_real_keyboard_ui","binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),"startup_settle_ms":args.startup_settle_ms,"steps":[]}
@@ -172,6 +173,24 @@ def main():
                 return True
             wait(visible_wallpaper,"presented synthetic wallpaper bands")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
+        if args.probe_control_center_contrast:
+            assert args.textured_launcher, "need painted synthetic background bands"
+            captions = ("glass", "glass-dark", "paper")
+            for theme in captions:
+                fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": theme})
+                wait(lambda: query("get_ui_theme")["theme"] == theme, theme + " theme")
+                key("alt+F10")
+                wait(lambda: query("get_system_ui")["kind"] == "control_center", "live control center")
+                capture(theme + "-overview")
+                key("Down")
+                capture(theme + "-keyboard-focus")
+                key("Up")
+                capture(theme + "-focus-restored")
+                key("Escape")
+                wait(lambda: not query("get_system_ui")["active"], "closed after capture")
+            report.update(status="native_contrast_frames_captured", themes=captions,
+                          evidence="raw software-native X11 pixels; inspect visual contrast separately")
+            return
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         def owned_trace():
             leaf=f"jwm-logs-{os.geteuid()}"
