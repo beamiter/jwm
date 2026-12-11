@@ -244,11 +244,28 @@ def exercise():
             ipc("command", "control_center")
             wait("panel after isolated mock volume change",
                  lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
+            dark = themes["compact-glass-dark"]
+            label_right, label_top, label_height = dark["label_px"]
+            label_geometry = {"left": label_right, "width": 0, "top": label_top, "height": label_height}
+            label_crop = (label_right - 65, label_top - 3, label_right, label_top + label_height + 3)
+            with Image.open(output / "volume-compact-glass-dark.png") as settled:
+                reference_label = list(settled.convert("RGB").crop(label_crop).getdata())
             def shifted_rail():
-                image, label = capture("compact-dark-level-60")
-                extent = inspect(image, label)["blue_run"]
-                base_extent = themes["compact-glass-dark"]["blue_run"]
-                if extent[0] != base_extent[0] or not 20 <= base_extent[2] - extent[2] <= 42:
+                path = output / "volume-compact-dark-level-60.png"
+                subprocess.run(["grim", "-o", head, str(path)], timeout=8, check=True)
+                with Image.open(path) as acquisition:
+                    assert acquisition.size == (1024, 768)
+                    image = acquisition.convert("RGB")
+                # The previously OCR-confirmed Volume label is stable across
+                # this write. Compare that same label region against settled
+                # pixels instead of requiring fresh full-screen OCR while
+                # the panel is still animating into view.
+                observed_label = list(image.crop(label_crop).getdata())
+                drift = sum(sum(abs(x-y) for x, y in zip(a, b, strict=True)) > 15
+                            for a, b in zip(reference_label, observed_label, strict=True))
+                extent = inspect(image, label_geometry)["blue_run"]
+                base_extent = dark["blue_run"]
+                if drift > 30 or extent[0] != base_extent[0] or not 20 <= base_extent[2] - extent[2] <= 42:
                     return None
                 return image, extent
             shifted_image, shifted_blue = wait("mock volume 60 drawn at a different thumb position", shifted_rail)
