@@ -320,6 +320,62 @@ fn use_control_center_setting_icon_fallback(
     }
 }
 
+/// Replace only decorations of shell-owned status/session rows. The read-only
+/// measurements and the accessibility labels keep their original strings.
+fn use_control_center_system_icon_fallback(
+    row: &mut String,
+    mut has_glyph: impl FnMut(char) -> bool,
+) {
+    let (prefix, fallback) = if row.starts_with("\u{f2db}  CPU ") {
+        ('\u{f2db}', "#")
+    } else if row.starts_with("\u{f1c0}  Memory ") {
+        ('\u{f1c0}', "=")
+    } else if row.starts_with("\u{f0ec}  Network I/O ") {
+        for (arrow, fallback) in [('\u{f063}', "v"), ('\u{f062}', "^")] {
+            if let Some(offset) = row.find(arrow)
+                && !has_glyph(arrow)
+            {
+                row.replace_range(offset..offset + arrow.len_utf8(), fallback);
+            }
+        }
+        ('\u{f0ec}', "~")
+    } else if row == "\u{f023}  Lock Screen" {
+        ('\u{f023}', "*")
+    } else if row == "\u{f011}  Session\u{2026}" {
+        ('\u{f011}', ">")
+    } else {
+        return;
+    };
+    if !has_glyph(prefix) {
+        row.replace_range(..prefix.len_utf8(), fallback);
+    }
+}
+
+#[test]
+fn system_icon_fallback_keeps_measurements_session_labels_and_unknown_values() {
+    for (given, expected) in [
+        ("\u{f2db}  CPU  73%", "#  CPU  73%"),
+        ("\u{f1c0}  Memory  4 GiB", "=  Memory  4 GiB"),
+        ("\u{f0ec}  Network I/O  unknown", "~  Network I/O  unknown"),
+        ("\u{f023}  Lock Screen", "*  Lock Screen"),
+        ("\u{f011}  Session\u{2026}", ">  Session\u{2026}"),
+    ] {
+        let mut row = given.to_owned();
+        use_control_center_system_icon_fallback(&mut row, |_| true);
+        assert_eq!(row, given);
+        use_control_center_system_icon_fallback(&mut row, |_| false);
+        assert_eq!(row, expected);
+    }
+
+    let mut row = "\u{f0ec}  Network I/O  \u{f063} 8 KiB/s  \u{f062} 2 KiB/s".to_owned();
+    use_control_center_system_icon_fallback(&mut row, |ch| ch == '\u{f062}');
+    assert_eq!(row, "~  Network I/O  v 8 KiB/s  \u{f062} 2 KiB/s");
+
+    let mut row = "\u{f023}  User note?".to_owned();
+    use_control_center_system_icon_fallback(&mut row, |_| panic!("not a system row"));
+    assert_eq!(row, "\u{f023}  User note?");
+}
+
 #[test]
 fn quick_setting_icon_fallback_preserves_the_state_and_unrelated_rows() {
     let mut dnd = "\u{f1f6}  Do Not Disturb  [ off ]".to_owned();
@@ -639,6 +695,7 @@ impl Jwm {
                 use_control_center_title_fallback(&mut parts.title, &mut has_glyph);
                 for item in &mut parts.items {
                     use_control_center_setting_icon_fallback(item, &mut has_glyph);
+                    use_control_center_system_icon_fallback(item, &mut has_glyph);
                     crate::jwm::features::system_ui::use_brightness_icon_fallback(
                         item,
                         config.system_ui_font(),
