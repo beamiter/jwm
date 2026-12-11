@@ -246,9 +246,30 @@ def main():
             initial_audio, initial_disp = audio_state(), display_state()
             capture("dual-glass-initial")
             start = trace.stat().st_size
+            volume = wait(lambda: collect(name="volume", level=35, pressed=False),
+                          "settled painted Volume rail")
+            x, y, width = volume
+            expected_x = round(x + width * .55)
+            expected_y = round(y)
+            report["initial_rail"] = volume
+            report["requested_pointer_px"] = [expected_x, expected_y]
             position(volume, .55, "mousedown", "1")
             try:
-                wait(lambda: abs(audio_state()["level"] - 55) <= 1, "volume pointer wrote midrange")
+                def pressed_value():
+                    with trace.open() as stream:
+                        stream.seek(start)
+                        text = stream.read()
+                    hits = re.findall(
+                        r"isolated_control_press kind=Volume row=(\d+) root_x=([-\d.]+) text_x=([-\d.]+) percent=(\d+)",
+                        text)
+                    return hits[-1] if hits else None
+                row, root_x, text_x, percent = wait(pressed_value, "native volume dispatch receipt")
+                report["press_dispatch"] = {"row": int(row), "root_x": float(root_x),
+                                            "text_x": float(text_x), "percent": int(percent)}
+                wait(lambda: audio_state()["level"] == int(percent),
+                     "preview audio state agrees with pointer dispatch")
+                report["audio_at_press"] = audio_state()
+                assert abs(int(percent) - 55) <= 1, report
                 held = wait(lambda: collect(start, "volume", pressed=True), "captured active Volume rail")
                 position(held, .78)
                 wait(lambda: abs(audio_state()["level"] - 78) <= 1, "volume drag wrote new level")
