@@ -435,11 +435,11 @@ mod tests {
         .unwrap();
         let local = Item::from_target(model::Target::Local {
             root: local_root,
-            file: files.files.remove(0),
+            file: files.files.remove(0).into(),
         });
         let mut changed = local.target.clone();
         if let model::Target::Local { file, .. } = &mut changed {
-            file.identity.inode += 1;
+            std::sync::Arc::make_mut(file).identity.inode += 1;
         }
         assert!(!same_snapshot(&local.target, &changed));
         assert!(same_snapshot(&local.target, &local.target));

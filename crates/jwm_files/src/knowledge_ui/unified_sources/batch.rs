@@ -395,7 +395,7 @@ async fn write_marks(
                     .map_err(|error| error.to_string())?;
                     AssetMarkTarget::Local {
                         root,
-                        path: file.full,
+                        path: file.full.clone(),
                     }
                 }
                 model::Target::Sftp { root, target } => AssetMarkTarget::Sftp(

@@ -59,7 +59,7 @@ pub(in crate::knowledge_ui) fn visit(
                 source: model::Source::Local(root.clone()),
                 target: model::Target::Local {
                     root: root.clone(),
-                    file: file.clone(),
+                    file: file.clone().into(),
                 },
                 name,
                 relative: jwm_file_core::display_native_name(relative.as_os_str()),
