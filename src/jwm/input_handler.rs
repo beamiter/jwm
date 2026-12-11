@@ -285,6 +285,84 @@ fn choose_system_ui_viewport(
         .unwrap_or(fullscreen)
 }
 
+fn use_control_center_title_fallback(title: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    const DECORATION: char = '\u{f1de}';
+    if matches!(
+        title.as_str(),
+        "\u{f1de}  JWM SHELL" | "\u{f1de}  CONTROL CENTER"
+    ) && !has_glyph(DECORATION)
+    {
+        title.replace_range(..DECORATION.len_utf8(), "=");
+    }
+}
+
+fn use_control_center_setting_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    let (decoration, fallback) = if row.starts_with("\u{f186}  Night Light") {
+        ('\u{f186}', "*")
+    } else if row.starts_with("\u{f1f6}  Do Not Disturb") {
+        ('\u{f1f6}', "-")
+    } else if row.starts_with("\u{f0f4}  Caffeine") {
+        ('\u{f0f4}', "+")
+    } else if row.starts_with("\u{f108}  Bar edge · screen ") {
+        ('\u{f108}', "=")
+    } else if row.starts_with("\u{f07d}  Bar size · all screens ") {
+        ('\u{f07d}', "|")
+    } else if row.starts_with("\u{f065}  Bar margin · all screens ") {
+        ('\u{f065}', "#")
+    } else {
+        return;
+    };
+    if !has_glyph(decoration) {
+        row.replace_range(..decoration.len_utf8(), fallback);
+    }
+}
+
+#[test]
+fn quick_setting_icon_fallback_preserves_the_state_and_unrelated_rows() {
+    let mut dnd = "\u{f1f6}  Do Not Disturb  [ off ]".to_owned();
+    use_control_center_setting_icon_fallback(&mut dnd, |ch| ch == '\u{f1f6}');
+    assert_eq!(dnd, "\u{f1f6}  Do Not Disturb  [ off ]");
+    use_control_center_setting_icon_fallback(&mut dnd, |_| false);
+    assert_eq!(dnd, "-  Do Not Disturb  [ off ]");
+    let mut user = "\u{f1f6}  脚本 ?".to_owned();
+    use_control_center_setting_icon_fallback(&mut user, |_| panic!("unexpected lookup"));
+    assert_eq!(user, "\u{f1f6}  脚本 ?");
+}
+
+#[test]
+fn setting_icon_fallback_preserves_bar_geometry_labels_and_values() {
+    for (row, expected) in [
+        ("\u{f108}  Bar edge · screen 1     [ left ]", "=  Bar edge · screen 1     [ left ]"),
+        ("\u{f07d}  Bar size · all screens    42 px", "|  Bar size · all screens    42 px"),
+        ("\u{f065}  Bar margin · all screens  5 px", "#  Bar margin · all screens  5 px"),
+    ] {
+        let mut rendered = row.to_owned();
+        use_control_center_setting_icon_fallback(&mut rendered, |_| true);
+        assert_eq!(rendered, row);
+        use_control_center_setting_icon_fallback(&mut rendered, |_| false);
+        assert_eq!(rendered, expected);
+    }
+    let remote = "\u{f108}  Remote Control  choose a computer  [R]  \u{f054}";
+    let mut rendered = remote.to_owned();
+    use_control_center_setting_icon_fallback(&mut rendered, |_| panic!("not a bar control"));
+    assert_eq!(rendered, remote);
+}
+
+#[test]
+fn control_center_title_fallback_preserves_supported_and_user_text() {
+    let mut shell = "\u{f1de}  JWM SHELL".to_owned();
+    use_control_center_title_fallback(&mut shell, |_| true);
+    assert_eq!(shell, "\u{f1de}  JWM SHELL");
+    use_control_center_title_fallback(&mut shell, |_| false);
+    assert_eq!(shell, "=  JWM SHELL");
+    let mut center = "\u{f1de}  CONTROL CENTER".to_owned();
+    use_control_center_title_fallback(&mut center, |_| false);
+    assert_eq!(center, "=  CONTROL CENTER");
+    let mut unrelated = "\u{f1de}  项目?".to_owned();
+    use_control_center_title_fallback(&mut unrelated, |_| panic!("unexpected lookup"));
+    assert_eq!(unrelated, "\u{f1de}  项目?");
+}
+
 fn eva_action_binding(action: EvaLocalAction) -> (Mods, u32) {
     (
         Mods::ALT | Mods::CONTROL,
@@ -546,7 +624,9 @@ impl Jwm {
                 let config = CONFIG.load();
                 let mut has_glyph =
                     crate::backend::compositor_font::ui_glyph_coverage(config.system_ui_font());
+                use_control_center_title_fallback(&mut parts.title, &mut has_glyph);
                 for item in &mut parts.items {
+                    use_control_center_setting_icon_fallback(item, &mut has_glyph);
                     crate::jwm::features::shell_hub::use_shell_hub_route_icon_fallback(
                         item,
                         &mut has_glyph,
