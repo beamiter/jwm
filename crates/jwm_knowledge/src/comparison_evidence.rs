@@ -312,7 +312,10 @@ mod tests {
         assert!(q.scope_matches("Cedar benchmark, revision 2", None));
         assert!(!q.scope_matches("Pine benchmark, revision 2", None));
         let p = "Aster beats Birch on recall and precision. On calibration error, Birch performs better than Aster.";
-        assert_eq!(results(p, &q.pair), [0..p.len()]);
+        assert_eq!(
+            &results(p, &q.pair)[..],
+            std::slice::from_ref(&(0..p.len()))
+        );
         assert!(results(&p.replace("calibration error", "recall"), &q.pair).is_empty());
         assert!(results(&p.replace("On calibration", "\n\nOn calibration"), &q.pair).is_empty());
         assert!(missing_single_overall(

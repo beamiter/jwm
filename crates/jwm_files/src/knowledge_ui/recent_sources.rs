@@ -47,7 +47,7 @@ impl View {
             let _ = gio::spawn_blocking(move || {
                 let mut store = Store::from_environment()?;
                 verify_local(&store, space, &root, &path, identity)
-                    .map_err(|message| std::io::Error::other(message))?;
+                    .map_err(std::io::Error::other)?;
                 store.remember_local_source_at(space, &root, &path, identity, opened)
             })
             .await;

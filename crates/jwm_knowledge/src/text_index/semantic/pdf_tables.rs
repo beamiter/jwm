@@ -84,46 +84,6 @@ impl Focus {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Focus, has_continued_table};
-
-    #[test]
-    fn distinguishes_an_explicit_table_number_from_multiple_tables_or_prose() {
-        assert_eq!(Focus::parse("What changes in Table 3?"), Focus::Number(3));
-        assert_eq!(Focus::parse("请对照表3的数值"), Focus::Number(3));
-        assert_eq!(Focus::parse("表格中的数值是多少"), Focus::Table);
-        assert_eq!(
-            Focus::parse("Compare Table 3 with Table 4"),
-            Focus::Multiple
-        );
-        assert_eq!(
-            Focus::parse("Compare table 3 and table 3 again"),
-            Focus::Number(3)
-        );
-        assert_eq!(Focus::parse("What is a veritable row?"), Focus::Ordinary);
-    }
-
-    #[test]
-    fn distinguishes_continuations_from_other_tables() {
-        for text in [
-            "Table 01 (continued)",
-            "Table 1 results continued",
-            "Continued from\nTable 1",
-            "续表 1",
-        ] {
-            assert!(has_continued_table(text, 1), "{text}");
-        }
-        for text in [
-            "Table 1: Accuracy by language",
-            "Table 11 (continued)",
-            "续表 11",
-        ] {
-            assert!(!has_continued_table(text, 1), "{text}");
-        }
-    }
-}
-
 pub(super) struct Selection<'a> {
     pub terms: &'a [String],
     pub english: bool,
@@ -476,7 +436,7 @@ fn coverage(
 
 fn row_ranges(text: &str) -> Vec<Range<usize>> {
     if text.len() <= CHUNK_BYTES {
-        return vec![0..text.len()];
+        return std::iter::once(0..text.len()).collect();
     }
     let mut ranges = Vec::new();
     let mut start = 0;
@@ -497,4 +457,44 @@ fn row_ranges(text: &str) -> Vec<Range<usize>> {
         ranges.push(start..end);
     }
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Focus, has_continued_table};
+
+    #[test]
+    fn distinguishes_an_explicit_table_number_from_multiple_tables_or_prose() {
+        assert_eq!(Focus::parse("What changes in Table 3?"), Focus::Number(3));
+        assert_eq!(Focus::parse("请对照表3的数值"), Focus::Number(3));
+        assert_eq!(Focus::parse("表格中的数值是多少"), Focus::Table);
+        assert_eq!(
+            Focus::parse("Compare Table 3 with Table 4"),
+            Focus::Multiple
+        );
+        assert_eq!(
+            Focus::parse("Compare table 3 and table 3 again"),
+            Focus::Number(3)
+        );
+        assert_eq!(Focus::parse("What is a veritable row?"), Focus::Ordinary);
+    }
+
+    #[test]
+    fn distinguishes_continuations_from_other_tables() {
+        for text in [
+            "Table 01 (continued)",
+            "Table 1 results continued",
+            "Continued from\nTable 1",
+            "续表 1",
+        ] {
+            assert!(has_continued_table(text, 1), "{text}");
+        }
+        for text in [
+            "Table 1: Accuracy by language",
+            "Table 11 (continued)",
+            "续表 11",
+        ] {
+            assert!(!has_continued_table(text, 1), "{text}");
+        }
+    }
 }

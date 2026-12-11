@@ -340,10 +340,11 @@ impl Stream {
                 duration,
             );
         }
-        if self.is_prepared() && self.imp().pending_rate.replace(false) {
-            if let Err(error) = self.seek_segment(self.timestamp()) {
-                self.set_error(glib::Error::new(gio::IOErrorEnum::Failed, &error));
-            }
+        if self.is_prepared()
+            && self.imp().pending_rate.replace(false)
+            && let Err(error) = self.seek_segment(self.timestamp())
+        {
+            self.set_error(glib::Error::new(gio::IOErrorEnum::Failed, &error));
         }
     }
 

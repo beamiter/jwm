@@ -171,10 +171,10 @@ impl Saved {
         local: &[Root],
         remote: &[String],
     ) -> Result<(), String> {
-        if let Location::Sftp(uri) = &self.location {
-            if canonical_remote(uri).as_ref() != Some(uri) || !remote.contains(uri) {
-                return Err("此视图的 SSH 来源已移除。".into());
-            }
+        if let Location::Sftp(uri) = &self.location
+            && (canonical_remote(uri).as_ref() != Some(uri) || !remote.contains(uri))
+        {
+            return Err("此视图的 SSH 来源已移除。".into());
         }
         let browse = &self.preferences.browse;
         if let (Some(project), Some(folder)) = (&browse.project, &browse.folder)
@@ -301,6 +301,46 @@ fn sort_id(sort: model::Sort) -> &'static str {
     }
 }
 
+impl super::Pane {
+    pub(in crate::knowledge_ui) fn saved_preferences(&self) -> Preferences {
+        Preferences {
+            query: self.query.text().trim().to_owned(),
+            kind: self
+                .kind
+                .active_id()
+                .map_or_else(|| "all".into(), |kind| kind.to_string()),
+            scope: match self.scope.active_id().as_deref() {
+                None | Some("all") => model::Scope::All,
+                Some("local") => model::Scope::Local,
+                Some("sftp") => model::Scope::Sftp,
+                Some(key) => model::Scope::Source(key.into()),
+            },
+            sort: match self.sort.active_id().as_deref() {
+                Some("oldest") => model::Sort::Oldest,
+                Some("name") => model::Sort::Name,
+                Some("size") => model::Sort::Size,
+                Some("priority") => model::Sort::Priority,
+                _ => model::Sort::Recent,
+            },
+            mark: model::MarkFilter::from_id(self.mark.active_id().as_deref().unwrap_or("all")),
+            content: self.mode.active_id().as_deref() == Some("content"),
+            exact_case: self.exact_case.is_active(),
+            tracked: self.tracked.is_active(),
+            layout: self.result_layout(),
+            browse: model::Browse {
+                project: self.directory(&self.projects),
+                folder: self.directory(&self.folders),
+                direct_only: self.direct.is_active(),
+                age_days: self
+                    .since
+                    .active_id()
+                    .and_then(|id| id.parse().ok())
+                    .unwrap_or_default(),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,45 +412,5 @@ mod tests {
         let mut invalid = value;
         invalid["filters"]["scope"]["key"] = "file:///unrelated".into();
         assert!(Saved::parse(&invalid).is_none());
-    }
-}
-
-impl super::Pane {
-    pub(in crate::knowledge_ui) fn saved_preferences(&self) -> Preferences {
-        Preferences {
-            query: self.query.text().trim().to_owned(),
-            kind: self
-                .kind
-                .active_id()
-                .map_or_else(|| "all".into(), |kind| kind.to_string()),
-            scope: match self.scope.active_id().as_deref() {
-                None | Some("all") => model::Scope::All,
-                Some("local") => model::Scope::Local,
-                Some("sftp") => model::Scope::Sftp,
-                Some(key) => model::Scope::Source(key.into()),
-            },
-            sort: match self.sort.active_id().as_deref() {
-                Some("oldest") => model::Sort::Oldest,
-                Some("name") => model::Sort::Name,
-                Some("size") => model::Sort::Size,
-                Some("priority") => model::Sort::Priority,
-                _ => model::Sort::Recent,
-            },
-            mark: model::MarkFilter::from_id(self.mark.active_id().as_deref().unwrap_or("all")),
-            content: self.mode.active_id().as_deref() == Some("content"),
-            exact_case: self.exact_case.is_active(),
-            tracked: self.tracked.is_active(),
-            layout: self.result_layout(),
-            browse: model::Browse {
-                project: self.directory(&self.projects),
-                folder: self.directory(&self.folders),
-                direct_only: self.direct.is_active(),
-                age_days: self
-                    .since
-                    .active_id()
-                    .and_then(|id| id.parse().ok())
-                    .unwrap_or_default(),
-            },
-        }
     }
 }

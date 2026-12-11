@@ -55,7 +55,11 @@ impl Actions {
             };
             match target {
                 model::Target::Local { file, .. } => {
-                    super::super::source_browser::tools::system_open_file(&view, space, file);
+                    super::super::source_browser::tools::system_open_file(
+                        &view,
+                        space,
+                        std::sync::Arc::unwrap_or_clone(file),
+                    );
                 }
                 model::Target::Sftp { root, target } => {
                     if !pane
@@ -91,7 +95,9 @@ impl Actions {
             };
             pane.exit_fullscreen();
             match target {
-                model::Target::Local { file, .. } => view.locate_unified_local(space, file),
+                model::Target::Local { file, .. } => {
+                    view.locate_unified_local(space, std::sync::Arc::unwrap_or_clone(file))
+                }
                 model::Target::Sftp { root, target } => pane.reveal_remote(&view, root, target),
             }
         });
@@ -108,6 +114,7 @@ impl Actions {
             };
             match target {
                 model::Target::Local { file, .. } => {
+                    let file = std::sync::Arc::unwrap_or_clone(file);
                     view.reveal_source_path(file.root, file.full, file.identity);
                 }
                 model::Target::Sftp { root, target } => {
