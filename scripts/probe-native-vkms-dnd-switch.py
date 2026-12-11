@@ -186,7 +186,10 @@ def exercise():
             assert not frames(start), frames(start)
             return {"no_glass_switch": True}
         assert bool(any(0 < x < 1 for x in observed)) is motion, observed
-        assert initial[1:5] == enabled[1:5], (initial, enabled)
+        # The settled panel can retain fractional CSS-like coordinates;
+        # require identical pixel placement and identical track dimensions.
+        assert tuple(round(c) for c in initial[1:3]) == tuple(round(c) for c in enabled[1:3]), (initial, enabled)
+        assert initial[3:5] == enabled[3:5], (initial, enabled)
         _, x, y, width, height, _ = enabled
         box = (int(x), int(y), int(x+width+1), int(y+height+1))
         assert 0 < box[0] < box[2] < off.width and 20 < box[1] < box[3] < off.height, box
@@ -194,7 +197,12 @@ def exercise():
         activated = diff(off, on, box)
         reset = diff(off, restored, box)
         assert activated >= 48 and activated > repeated * 4 and reset <= max(8, repeated * 2), (box, activated, repeated, reset)
-        return {"track": box, "on_changed": activated, "repeat": repeated, "restored": reset, "progress": observed}
+        adjacent = (box[0], box[1] - 18, box[2], box[3] - 18)
+        neighbor_changed = diff(off, on, adjacent)
+        neighbor_repeat = diff(off, off_repeat, adjacent)
+        assert neighbor_changed <= max(8, neighbor_repeat * 2), (adjacent, neighbor_changed, neighbor_repeat)
+        return {"track": box, "on_changed": activated, "repeat": repeated, "restored": reset,
+                "adjacent_changed": neighbor_changed, "progress": observed}
     try:
         for name, motion in (("glass", True), ("glass-dark", True), ("glass-dark", False), ("paper", False)):
             key = name if motion else name + "-reduced"
