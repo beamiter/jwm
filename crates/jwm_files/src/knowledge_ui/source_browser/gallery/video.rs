@@ -485,47 +485,47 @@ impl Controller {
                     }
                 }
             }
-            if let Some(result) = finish {
-                if let Some(mut active) = card.playing.take() {
-                    let input = active.input.take().expect("active input");
-                    let hold = active._hold.take();
-                    drop(active);
-                    let Some((key, texture)) = result else {
-                        card.failed.set(true);
-                        card.poster.take();
-                        if let Some(picture) = card.picture.upgrade() {
-                            picture.set_paintable(None::<&gdk::Paintable>);
+            if let Some(result) = finish
+                && let Some(mut active) = card.playing.take()
+            {
+                let input = active.input.take().expect("active input");
+                let hold = active._hold.take();
+                drop(active);
+                let Some((key, texture)) = result else {
+                    card.failed.set(true);
+                    card.poster.take();
+                    if let Some(picture) = card.picture.upgrade() {
+                        picture.set_paintable(None::<&gdk::Paintable>);
+                    }
+                    card.stop();
+                    continue;
+                };
+                let weak = Rc::downgrade(card);
+                let owner = Rc::downgrade(self);
+                let epoch = card.epoch.get();
+                card.loading.set(true);
+                glib::spawn_future_local(async move {
+                    let _hold = hold;
+                    let verified = gio::spawn_blocking(move || input.verify())
+                        .await
+                        .is_ok_and(|result| result.is_ok());
+                    if let (Some(card), Some(owner)) = (
+                        weak.upgrade().filter(|card| card.epoch.get() == epoch),
+                        owner.upgrade(),
+                    ) {
+                        card.loading.set(false);
+                        if !verified {
+                            card.failed.set(true);
+                            return;
                         }
-                        card.stop();
-                        continue;
-                    };
-                    let weak = Rc::downgrade(card);
-                    let owner = Rc::downgrade(self);
-                    let epoch = card.epoch.get();
-                    card.loading.set(true);
-                    glib::spawn_future_local(async move {
-                        let _hold = hold;
-                        let verified = gio::spawn_blocking(move || input.verify())
-                            .await
-                            .is_ok_and(|result| result.is_ok());
-                        if let (Some(card), Some(owner)) = (
-                            weak.upgrade().filter(|card| card.epoch.get() == epoch),
-                            owner.upgrade(),
-                        ) {
-                            card.loading.set(false);
-                            if !verified {
-                                card.failed.set(true);
-                                return;
-                            }
-                            card.publish(texture.clone());
-                            let mut cache = owner.cache.borrow_mut();
-                            cache.push_back((key, texture));
-                            while cache.len() > CACHE_ENTRIES {
-                                cache.pop_front();
-                            }
+                        card.publish(texture.clone());
+                        let mut cache = owner.cache.borrow_mut();
+                        cache.push_back((key, texture));
+                        while cache.len() > CACHE_ENTRIES {
+                            cache.pop_front();
                         }
-                    });
-                }
+                    }
+                });
             }
         }
         let mut active = cards

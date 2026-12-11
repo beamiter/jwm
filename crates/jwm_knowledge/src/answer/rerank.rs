@@ -142,13 +142,13 @@ impl PreparedSources {
     pub fn rerank_pdf_evidence(
         self,
         index: &SemanticIndex<'_>,
-        store: &Store,
-        space: SpaceId,
+        store_scope: (&Store, SpaceId),
         question: &str,
         hits: &[TextHit],
         ranker: &LocalReranker,
         cancel: &Cancellation,
     ) -> Result<Self, AnswerError> {
+        let (store, space) = store_scope;
         validate_question(question)?;
         check_active(cancel)?;
         let Some(anchor) = self.passages.first() else {

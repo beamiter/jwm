@@ -674,7 +674,9 @@ impl Pane {
         };
         window.close();
         match item.target {
-            sources::Target::Local { file, .. } => view.locate_unified_local(self.space, file),
+            sources::Target::Local { file, .. } => {
+                view.locate_unified_local(self.space, std::sync::Arc::unwrap_or_clone(file))
+            }
             sources::Target::Sftp { root, target } => {
                 view.unified_sources.reveal_remote(&view, root, target)
             }
@@ -688,7 +690,11 @@ impl Pane {
         };
         match item.target {
             sources::Target::Local { file, .. } => {
-                super::source_browser::tools::system_open_file(&view, self.space, file);
+                super::source_browser::tools::system_open_file(
+                    &view,
+                    self.space,
+                    std::sync::Arc::unwrap_or_clone(file),
+                );
             }
             sources::Target::Sftp { root, target } => {
                 if !self.remote.open_selected_file(root, target) {

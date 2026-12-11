@@ -550,6 +550,8 @@ uniform int   u_scene_linear;
 // 1 when u_backdrop holds encoded sRGB (the client-blur seed) rather than the
 // bound target's own domain. Only matters when u_scene_linear == 1.
 uniform int   u_backdrop_encoded;
+// The pre-blur scene blit is already in framebuffer orientation.
+uniform int   u_backdrop_upright;
 in vec2 v_uv;
 out vec4 frag_color;
 
@@ -615,7 +617,8 @@ void main() {
     // runs an odd number of them (N down + N-1 up). Flip Y back here so the
     // sheet samples the pixels it actually covers.
     vec2 inv_screen = 1.0 / max(u_screen_size, vec2(1.0));
-    vec2 backdrop_uv = vec2(sample_px.x, u_screen_size.y - sample_px.y) * inv_screen;
+    float backdrop_y = u_backdrop_upright == 1 ? sample_px.y : u_screen_size.y - sample_px.y;
+    vec2 backdrop_uv = vec2(sample_px.x, backdrop_y) * inv_screen;
     // Two taps straddling that point along the normal. The backdrop is a
     // half-resolution chain, so a single refracted tap shimmers as the bent
     // sample walks across its texels; averaging the pair settles it for one

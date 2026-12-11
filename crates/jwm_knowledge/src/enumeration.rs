@@ -432,7 +432,7 @@ fn list_items(text: &str, range: Range<usize>) -> Option<Vec<Range<usize>>> {
             ')' if square == 0 && round > 0 => round -= 1,
             ')' if square == 0 => {
                 // Preserve a printed trailing parenthesis after a reference.
-                if text[..at].chars().next_back() != Some(']') {
+                if !text[..at].ends_with(']') {
                     return None;
                 }
             }
@@ -443,11 +443,7 @@ fn list_items(text: &str, range: Range<usize>) -> Option<Vec<Range<usize>>> {
                 {
                     continue;
                 }
-                if let Some(item) = trim_range(text, start..at) {
-                    items.push(item);
-                } else {
-                    return None;
-                }
+                items.push(trim_range(text, start..at)?);
                 start = at + ch.len_utf8();
                 separator = Some(ch);
             }

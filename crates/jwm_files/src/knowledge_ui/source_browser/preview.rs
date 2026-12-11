@@ -72,7 +72,7 @@ enum Body {
         path: PathBuf,
         video: bool,
         space: SpaceId,
-        file: SourceFile,
+        file: Box<SourceFile>,
         version: jwm_file_core::PreviewVersion,
     },
 }
@@ -222,7 +222,7 @@ impl Pane {
             } => {
                 self.media_path.replace(Some(path));
                 self.stack.set_visible_child_name("media");
-                self.media.show(input, video, space, file, version);
+                self.media.show(input, video, space, *file, version);
             }
         }
     }
@@ -385,7 +385,7 @@ fn load_body(
                 path: file.full.clone(),
                 video: file.category == FileCategory::Video,
                 space,
-                file: file.clone(),
+                file: Box::new(file.clone()),
                 version: source.version(),
             },
             coverage.into(),

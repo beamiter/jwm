@@ -62,7 +62,9 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - name: Install Linux build dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+          pkg-config --exists 'gstreamer-1.0 >= 1.20' gstreamer-app-1.0 gstreamer-video-1.0
       - name: Format and lint all Files manifests
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/files-stable
@@ -176,7 +178,12 @@ jobs:
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_markdown
           cargo test --locked
       - name: Install GTK4 and private X11 test dependencies
-        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil desktop-file-utils libglib2.0-bin e2fsprogs poppler-utils qpdf
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            xvfb xauth xdotool xclip x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils python3-pil \
+            desktop-file-utils libglib2.0-bin e2fsprogs poppler-utils qpdf ffmpeg
+          pkg-config --exists 'gstreamer-1.0 >= 1.20' gstreamer-app-1.0 gstreamer-video-1.0
+          test -x /usr/bin/ffmpeg && test -x /usr/bin/ffprobe
       - name: Check persistent folder choices and interrupted recovery
         timeout-minutes: 3
         run: |

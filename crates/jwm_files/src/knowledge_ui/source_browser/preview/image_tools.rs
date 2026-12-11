@@ -214,8 +214,7 @@ impl Pane {
             if let Some(raster) = pane.raster.borrow().as_ref() {
                 draw(
                     cr,
-                    width,
-                    height,
+                    (width, height),
                     raster,
                     pane.rotation.get(),
                     pane.zoom_factor.get(),
@@ -413,7 +412,7 @@ fn icon(name: &str, label: &str) -> gtk::Button {
 }
 
 fn oriented_size(width: u32, height: u32, rotation: u8) -> (u32, u32) {
-    if rotation % 2 == 0 {
+    if rotation.is_multiple_of(2) {
         (width, height)
     } else {
         (height, width)
@@ -422,7 +421,7 @@ fn oriented_size(width: u32, height: u32, rotation: u8) -> (u32, u32) {
 
 fn surface(image: &ImagePreview) -> Result<cairo::ImageSurface, cairo::Error> {
     let mut pixels = Vec::with_capacity(image.rgba.len());
-    for rgba in image.rgba.chunks_exact(4) {
+    for rgba in image.rgba.as_chunks::<4>().0 {
         let alpha = u32::from(rgba[3]);
         let channel = |value| ((u32::from(value) * alpha + 127) / 255) as u8;
         let pixel = u32::from_be_bytes([
@@ -471,14 +470,14 @@ fn fill_background(cr: &cairo::Context, width: i32, height: i32, background: Bac
 
 fn draw(
     cr: &cairo::Context,
-    width: i32,
-    height: i32,
+    size: (i32, i32),
     raster: &Raster,
     rotation: u8,
     zoom: Option<f64>,
     background: Background,
     grid: bool,
 ) {
+    let (width, height) = size;
     fill_background(cr, width, height, background);
     let layout = Geometry::new(width, height, raster, rotation, zoom);
     let _ = cr.save();
@@ -526,6 +525,15 @@ fn draw(
         }
     }
     let _ = cr.restore();
+}
+
+impl Pane {
+    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gdk::Texture> {
+        self.raster
+            .borrow()
+            .as_ref()
+            .map(|raster| raster.texture.clone())
+    }
 }
 
 #[cfg(test)]
@@ -627,8 +635,7 @@ mod tests {
                 let context = cairo::Context::new(&output).unwrap();
                 draw(
                     &context,
-                    360,
-                    640,
+                    (360, 640),
                     raster,
                     1,
                     Some(1.0),
@@ -671,14 +678,5 @@ mod tests {
         pane.clear();
         assert!(pane.raster.borrow().is_none());
         window.close();
-    }
-}
-
-impl Pane {
-    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gdk::Texture> {
-        self.raster
-            .borrow()
-            .as_ref()
-            .map(|raster| raster.texture.clone())
     }
 }

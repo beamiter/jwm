@@ -23,6 +23,13 @@ use crate::backend::compositor_common::ui_theme::{self, UiPalette};
 use crate::backend::compositor_common::window_glow::{WindowGlowSettings, WindowGlowTarget};
 use smithay::backend::renderer::gles::ffi;
 
+#[derive(Clone, Copy)]
+enum ChromeBackdrop {
+    CachedGlass,
+    /// The encoded, upright scene copy made by this panel immediately before blur.
+    FreshEncodedScene(std::num::NonZeroU32),
+}
+
 fn oriented_content_uv(content_uv: [f32; 4], y_inverted: bool) -> [f32; 4] {
     let [u, v, w, h] = content_uv;
     if y_inverted {
@@ -1438,11 +1445,16 @@ mod tests {
             &format!("unsafe fn {}(", "glass_fill_rounded"),
         ));
         assert!(
-            fill.contains(&format!(
-                "gl.Uniform1i(u.{},i32::from(!self.{}));",
-                "backdrop_encoded", "glass_backdrop_linear"
-            )),
-            "glass_fill_rounded must tell the program when its backdrop is encoded"
+            fill.contains("(texture,false,!self.glass_backdrop_linear)")
+                && fill.contains("gl.Uniform1i(u.backdrop_encoded,i32::from(encoded));")
+                && fill.contains("gl.Uniform1i(u.backdrop_upright,i32::from(upright));"),
+            "cached glass must still derive encoding from its captured domain"
+        );
+        assert!(
+            fill.contains("ChromeBackdrop::FreshEncodedScene(texture)if!scene_linear")
+                && fill.contains("(texture.get(),true,true)")
+                && fill.contains("ChromeBackdrop::FreshEncodedScene(_)=>return"),
+            "only encoded output can reuse the upright unfiltered scene copy"
         );
 
         let source = include_str!("render.rs");
@@ -1458,6 +1470,10 @@ mod tests {
         assert!(
             frame.contains(&gate),
             "the status bar must check the backdrop domain before the glass sheet"
+        );
+        assert!(
+            frame.contains("&params,scene_linear_active,ChromeBackdrop::CachedGlass,"),
+            "the status bar must keep the existing cached-glass source"
         );
     }
 
@@ -4266,6 +4282,7 @@ impl WaylandCompositor {
                             fade,
                             &params,
                             scene_linear_active,
+                            ChromeBackdrop::CachedGlass,
                         );
                         // glass_fill_rounded binds its own program; restore the
                         // window path before the bar texture / trail draws.
@@ -6323,9 +6340,19 @@ impl WaylandCompositor {
         alpha: f32,
         params: &crate::backend::compositor_common::ui_theme::GlassParams,
         scene_linear: bool,
+        source: ChromeBackdrop,
     ) {
-        let Some(backdrop) = self.glass_backdrop else {
-            return;
+        let (backdrop, upright, encoded) = match source {
+            ChromeBackdrop::CachedGlass => {
+                let Some(texture) = self.glass_backdrop else {
+                    return;
+                };
+                (texture, false, !self.glass_backdrop_linear)
+            }
+            ChromeBackdrop::FreshEncodedScene(texture) if !scene_linear => {
+                (texture.get(), true, true)
+            }
+            ChromeBackdrop::FreshEncodedScene(_) => return,
         };
         unsafe {
             let u = &self.glass_uniforms;
@@ -6359,7 +6386,8 @@ impl WaylandCompositor {
             gl.Uniform1i(u.scene_linear, i32::from(scene_linear));
             // The client-blur seed stays encoded whatever the frame's route;
             // the program decodes it itself when it lands in a linear target.
-            gl.Uniform1i(u.backdrop_encoded, i32::from(!self.glass_backdrop_linear));
+            gl.Uniform1i(u.backdrop_encoded, i32::from(encoded));
+            gl.Uniform1i(u.backdrop_upright, i32::from(upright));
             self.set_rect_uniform(gl, u.rect, x, y, w, h);
             self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
         }
@@ -6439,6 +6467,7 @@ impl WaylandCompositor {
                         alpha,
                         &params,
                         scene_linear,
+                        ChromeBackdrop::CachedGlass,
                     );
                     true
                 }
@@ -8224,6 +8253,92 @@ impl WaylandCompositor {
                 self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
             }
 
+            // These rails borrow the panel's scene sample. No control
+            // adds a capture, changes its pointer span, or paints clipped rows.
+            let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {
+                if overlay.locked || self.glass_backdrop.is_none() {
+                    return None;
+                }
+                let rail = rail?;
+                let geom = layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
+                let lens = ui.control_lens(geom.thumb[2], pressure)?;
+                Some((geom, lens))
+            });
+            for (index, control) in controls.iter().enumerate() {
+                let Some((geom, lens)) = control else {
+                    continue;
+                };
+                gl.UseProgram(self.border_program);
+                self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+                gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));
+                let [tx, ty, tw, th] = geom.track;
+                self.sysui_fill_rounded(
+                    gl,
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    th * 0.5,
+                    UiPalette::faded(ui.track, content_a),
+                );
+                if let Some([fx, fy, fw, fh]) = geom.fill {
+                    self.sysui_fill_rounded(
+                        gl,
+                        fx,
+                        fy,
+                        fw,
+                        fh,
+                        (fw * 0.5).min(fh * 0.5),
+                        UiPalette::faded([accent[0], accent[1], accent[2], 0.72], content_a),
+                    );
+                }
+                let [gx, gy, gw, gh] = geom.thumb;
+                // Keep the raw background confined to the text-free Light Glass
+                // volume grip. This panel already captured it after the scrim;
+                // other controls, locked UI, linear/HDR and reduced motion
+                // continue to use their existing materials.
+                let sharp = (index == 1
+                    && motion_enabled
+                    && !scene_linear
+                    && ui_theme::theme() == ui_theme::UiTheme::Glass)
+                    .then_some(self.scene_texture)
+                    .and_then(std::num::NonZeroU32::new);
+                if let (Some(texture), Some(mut params)) = (sharp, lens.glass) {
+                    params.refraction = (params.refraction * 3.0).min(gw * 0.5);
+                    let tint = lens.readable_surface_fill(ui.chip, false, true);
+                    self.glass_fill_rounded(
+                        gl,
+                        projection,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        gh * 0.5,
+                        gh * 0.5,
+                        tint,
+                        content_a,
+                        &params,
+                        false,
+                        ChromeBackdrop::FreshEncodedScene(texture),
+                    );
+                } else {
+                    self.ui_fill_surface(
+                        gl,
+                        projection,
+                        lens,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        gh * 0.5,
+                        ui.chip,
+                        content_a,
+                        scene_linear,
+                    );
+                }
+            }
+
             // Text sections.
             let text_rect = super::get_uniform_loc(gl, self.sysui_text_program, "u_rect");
             let text_proj = super::get_uniform_loc(gl, self.sysui_text_program, "u_projection");
@@ -8253,15 +8368,28 @@ impl WaylandCompositor {
                     vec![([tx, ty], None)]
                 };
                 for ([px, py], clip) in passes {
-                    self.sysui_apply_list_clip(
-                        gl,
-                        clip,
-                        previous_scissor,
-                        previous_scissor_enabled,
-                    );
                     gl.Uniform4f(text_rect, px, py, w as f32, h as f32);
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
-                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                    let draw = |region| {
+                        self.sysui_apply_list_clip(
+                            gl,
+                            region,
+                            previous_scissor,
+                            previous_scissor_enabled,
+                        );
+                        self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                    };
+                    if slot == 2 {
+                        let cutouts = [&controls[0], &controls[1]]
+                            .map(|rail| rail.as_ref().map(|(geom, _)| geom.ink_cutout));
+                        for region in
+                            panel::control_text_clips([px, py, w as f32, h as f32], clip, cutouts)
+                        {
+                            draw(region);
+                        }
+                    } else {
+                        draw(clip);
+                    }
                 }
             }
             self.sysui_apply_list_clip(gl, None, previous_scissor, previous_scissor_enabled);

@@ -145,7 +145,7 @@ def main():
   assert probe.count(marker) == 1
   probe=probe.replace(marker,b'''                let prepared = prepared.and_then(|prepared| {
                     prepared.rerank_pdf_evidence(
-                        &semantic, &store, space, question, &hits, &ranker, &cancel,
+                        &semantic, (&store, space), question, &hits, &ranker, &cancel,
                     )
                 });
 '''+marker)

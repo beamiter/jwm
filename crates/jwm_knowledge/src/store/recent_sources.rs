@@ -40,6 +40,11 @@ pub enum RecentSource {
     },
 }
 
+struct RecentTarget<'a> {
+    path: &'a [u8],
+    identity: &'a [u8],
+}
+
 /// Capture this at the user action, before any asynchronous verification.
 pub fn recent_source_time() -> i64 {
     SystemTime::now()
@@ -82,8 +87,10 @@ impl Store {
             "local",
             root_path,
             &root.identity,
-            target,
-            &file_identity,
+            RecentTarget {
+                path: target,
+                identity: &file_identity,
+            },
             opened,
         )
     }
@@ -109,8 +116,10 @@ impl Store {
             "sftp",
             root.as_bytes(),
             &[],
-            uri.as_bytes(),
-            &[],
+            RecentTarget {
+                path: uri.as_bytes(),
+                identity: &[],
+            },
             opened,
         )
     }
@@ -121,10 +130,13 @@ impl Store {
         kind: &str,
         root: &[u8],
         root_identity: &[u8],
-        target: &[u8],
-        file_identity: &[u8],
+        target: RecentTarget<'_>,
         opened: i64,
     ) -> Result<()> {
+        let RecentTarget {
+            path: target,
+            identity: file_identity,
+        } = target;
         if opened <= 0 {
             return Err(StoreError::Invalid("Invalid recent source time"));
         }
@@ -285,7 +297,7 @@ mod tests {
         );
         store.revoke_root(space, &root.path).unwrap();
         assert!(store.recent_sources(space).unwrap().is_empty());
-        store.allow_root(space, &root.path, &vec![2; 33]).unwrap();
+        store.allow_root(space, &root.path, &[2; 33]).unwrap();
         assert!(store.recent_sources(space).unwrap().is_empty());
         let remote = "sftp://user@host/reports";
         store.add_remote_source(space, remote).unwrap();

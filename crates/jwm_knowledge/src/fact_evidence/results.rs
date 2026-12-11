@@ -385,7 +385,10 @@ mod tests {
     fn an_extremum_requires_an_authored_value_for_the_requested_metric() {
         let request = Request::parse("what was their highest recall score").unwrap();
         let observed = "In batch 3 our Grove system achieved its highest recall score of 0.81, with precision 0.32.";
-        assert_eq!(proofs(observed, &request), [0..observed.len()]);
+        assert_eq!(
+            &proofs(observed, &request)[..],
+            std::slice::from_ref(&(0..observed.len()))
+        );
         for text in [
             "Our system achieved one recall score of 0.81.",
             "Our system achieved the highest recall in batch 3.",
@@ -405,6 +408,9 @@ mod tests {
         let source = "On BirchNews, Grove-Large was the strongest evaluated model by average ROUGE. Grove-Small achieved an average ROUGE of 30.21 on BirchNews.";
         assert!(proofs(source, &request).is_empty());
         let actual = source.replace("Grove-Small", "Grove-Large");
-        assert_eq!(proofs(&actual, &request), [0..actual.len()]);
+        assert_eq!(
+            &proofs(&actual, &request)[..],
+            std::slice::from_ref(&(0..actual.len()))
+        );
     }
 }

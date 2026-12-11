@@ -32,7 +32,7 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
         model::Target::Local { file: second, .. },
     ] = files.as_slice()
     {
-        view.compare_local_files(&[first.clone(), second.clone()]);
+        view.compare_local_files(&[first.as_ref().clone(), second.as_ref().clone()]);
         return;
     }
     let Some(owner) = view.reader.root().and_downcast::<gtk::ApplicationWindow>() else {

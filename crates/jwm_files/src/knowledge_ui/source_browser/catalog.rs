@@ -380,9 +380,11 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
                     entry.relative,
                     entry.parent_identity,
                     entry.identity,
-                    category,
-                    git_tracked,
-                    collected.get(&full).map(|id| (*id).clone()),
+                    Classification {
+                        category,
+                        git_tracked,
+                        collected_id: collected.get(&full).map(|id| (*id).clone()),
+                    },
                     cancel,
                 ) {
                     Some(file) => files.push(file),
@@ -453,9 +455,11 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
                 relative,
                 parent_identity,
                 item,
-                category,
-                true,
-                collected.get(&full).map(|id| (*id).clone()),
+                Classification {
+                    category,
+                    git_tracked: true,
+                    collected_id: collected.get(&full).map(|id| (*id).clone()),
+                },
                 cancel,
             ) {
                 seen.insert(full.clone());
@@ -516,9 +520,11 @@ pub(in crate::knowledge_ui) fn observe_path(
         relative,
         parent_identity,
         expected,
-        FileCategory::of_path(relative).unwrap_or(FileCategory::Code),
-        false,
-        collected_id,
+        Classification {
+            category: FileCategory::of_path(relative).unwrap_or(FileCategory::Code),
+            git_tracked: false,
+            collected_id,
+        },
         cancel,
     )?;
     if local_source::root_identity(&root.path).ok() != Some(root_id) {
@@ -527,15 +533,19 @@ pub(in crate::knowledge_ui) fn observe_path(
     Some(source)
 }
 
+struct Classification {
+    category: FileCategory,
+    git_tracked: bool,
+    collected_id: Option<String>,
+}
+
 fn observe_file(
     root: &Root,
     root_identity: FileIdentity,
     relative: &Path,
     parent_identity: FileIdentity,
     identity: FileIdentity,
-    category: FileCategory,
-    git_tracked: bool,
-    collected_id: Option<String>,
+    classification: Classification,
     cancel: &Cancellation,
 ) -> Option<SourceFile> {
     let source = open_indexed_preview(
@@ -564,9 +574,9 @@ fn observe_file(
         full,
         identity,
         parent_identity,
-        category,
-        git_tracked,
-        collected_id,
+        category: classification.category,
+        git_tracked: classification.git_tracked,
+        collected_id: classification.collected_id,
         added,
         modified,
         bytes: metadata.len(),
@@ -632,7 +642,8 @@ mod tests {
             path: folder.clone(),
             identity: identity.key_bytes().to_vec(),
         };
-        let mut outcome = scan_roots(&[root.clone()], &[], &Cancellation::default()).unwrap();
+        let mut outcome =
+            scan_roots(std::slice::from_ref(&root), &[], &Cancellation::default()).unwrap();
         assert!(!outcome.truncated);
         assert_eq!(outcome.files.len(), 2_011);
         assert_eq!(
