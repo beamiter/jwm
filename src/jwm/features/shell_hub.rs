@@ -143,6 +143,84 @@ impl ShellHubRoute {
     }
 }
 
+/// Resolve only the two fixed decorations in a rendered Shell Hub route.
+/// Status text (such as a wallpaper filename) is not an icon, even if it
+/// contains a question mark or private-use code point.
+pub(crate) fn use_shell_hub_route_icon_fallback(
+    row: &mut String,
+    mut has_glyph: impl FnMut(char) -> bool,
+) {
+    const CHEVRON: char = '\u{f054}';
+    let Some(route) = ShellHubRoute::ALL.into_iter().find(|route| {
+        row.strip_prefix(route.icon())
+            .and_then(|rest| rest.strip_prefix("  "))
+            .and_then(|rest| rest.strip_prefix(route.label()))
+            .is_some_and(|rest| rest.starts_with(' '))
+    }) else {
+        return;
+    };
+    let shortcut = route.shortcut().to_ascii_uppercase();
+    if !row.ends_with(&format!("[{shortcut}]  {CHEVRON}")) {
+        return;
+    }
+    let icon = route.icon().chars().next().expect("route has an icon");
+    if !has_glyph(icon) {
+        let mark = match route {
+            ShellHubRoute::Applications => "+",
+            ShellHubRoute::Notifications => "!",
+            ShellHubRoute::Clipboard | ShellHubRoute::Calendar => "#",
+            ShellHubRoute::Wallpaper => "~",
+            ShellHubRoute::Theme => "*",
+            ShellHubRoute::AgentSessions => "$",
+            ShellHubRoute::RemoteControl => "@",
+            ShellHubRoute::Music | ShellHubRoute::Video => ">",
+        };
+        row.replace_range(..icon.len_utf8(), mark);
+    }
+    if !has_glyph(CHEVRON) {
+        row.truncate(row.len() - CHEVRON.len_utf8());
+        row.push('>');
+    }
+}
+
+#[cfg(test)]
+mod route_icon_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn route_icons_keep_supported_glyphs_and_replace_only_unsupported_decorations() {
+        for route in ShellHubRoute::ALL {
+            let original = route.row(Some(2), Some("家?.png"));
+            let mut row = original.clone();
+            use_shell_hub_route_icon_fallback(&mut row, |ch| ch == '\u{f054}');
+            assert!(row.as_bytes()[0].is_ascii_graphic());
+            assert_eq!(&row[1..], &original[route.icon().len()..]);
+
+            let mut row = original.clone();
+            use_shell_hub_route_icon_fallback(&mut row, |ch| ch != '\u{f054}');
+            assert_eq!(&row[..row.len() - 1], original.trim_end_matches('\u{f054}'));
+            assert!(row.ends_with('>'));
+
+            let mut row = original.clone();
+            use_shell_hub_route_icon_fallback(&mut row, |_| true);
+            assert_eq!(row, original);
+        }
+    }
+
+    #[test]
+    fn route_icon_fallback_does_not_rewrite_status_or_unrelated_rows() {
+        let mut row = ShellHubRoute::Wallpaper.row(None, Some("家?.png"));
+        use_shell_hub_route_icon_fallback(&mut row, |_| false);
+        assert!(row.contains("家?.png"));
+        assert!(row.ends_with("[W]  >"));
+        for label in ["\u{f03e}  Wallpaper  家?", "\u{f03e}  Wallpaper? [W]  \u{f054}"] {
+            let mut row = label.to_owned();
+            use_shell_hub_route_icon_fallback(&mut row, |_| panic!("unexpected lookup"));
+            assert_eq!(&row, label);
+        }
+    }
+}
+
 /// One Theme picker row: the canonical theme id, marked when it is current.
 #[must_use]
 pub fn theme_picker_row(theme: &str, current: &str) -> String {

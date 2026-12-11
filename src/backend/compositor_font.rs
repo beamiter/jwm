@@ -368,6 +368,17 @@ fn source_for_char(primary: &FontArc, ch: char, budget: &mut FontLookupBudget) -
     GlyphSource::Fallback(fonts.len() - 1)
 }
 
+/// Resolve the compositor-owned decorations of one panel with one fallback
+/// budget, not a new 250 ms search window per icon.
+pub(crate) fn ui_glyph_coverage(font_description: &str) -> impl FnMut(char) -> bool {
+    let font = load_ui_font(font_description);
+    let mut budget = FontLookupBudget::new();
+    move |ch| {
+        font.as_ref()
+            .is_some_and(|font| source_for_char(font, ch, &mut budget) != GlyphSource::Missing)
+    }
+}
+
 /// The font behind a source, cloned out of the cache.
 fn font_for_source(primary: &FontArc, source: GlyphSource) -> Option<FontArc> {
     match source {
