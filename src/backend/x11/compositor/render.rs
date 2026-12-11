@@ -3454,6 +3454,15 @@ impl<C: CompositorConnection> Compositor<C> {
                     )?;
                     let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
                     let lens = ui.control_lens(geom.thumb[2], pressure)?;
+                    let label = if legacy_ink_above_row { "brightness" } else { "volume" };
+                    let [tx, ty, tw, th] = geom.track;
+                    log::debug!(
+                        target: "ui_frame_trace",
+                        "isolated_dual_rail name={label} x={tx} y={} w={tw} level={} pressed={}",
+                        ty + th * 0.5,
+                        rail.percent,
+                        rail.pressed
+                    );
                     Some((geom, lens))
                 });
             for (geom, lens) in controls.iter().flatten() {
