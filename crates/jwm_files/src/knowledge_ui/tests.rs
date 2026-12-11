@@ -2115,7 +2115,8 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     let log = source.join("ci.log");
     let failure = "链接失败";
     let tail = "build detail\n".repeat(6_000);
-    let log_text = format!("Building player\n{failure}\n{tail}");
+    let late = "深处回归诊断";
+    let log_text = format!("Building player\n{failure}\n{tail}{late}\n");
     fs::write(&log, &log_text).unwrap();
     fs::write(other.join("secret.txt"), "Other space contains 研究证据.\n").unwrap();
     let space_name = format!("A Research {nonce}");
@@ -2210,7 +2211,10 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
         "source indexed and current query rerun",
     );
     assert!(index_status.text().contains("已索引 3 项"));
-    assert!(summary.text().contains("64 KiB"));
+    assert!(summary.text().contains(&format!(
+        "{} KiB",
+        jwm_knowledge::text_index::TEXT_BODY_INDEX_BYTES / 1024
+    )));
     assert!(
         results.row_at_index(1).is_none(),
         "the other space was already indexed but stays out of scope"
@@ -2254,9 +2258,12 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     results.select_row(results.row_at_index(0).as_ref());
     collect.emit_clicked();
     until(
-        || body() == edited && status.text().as_str() == "已收藏并打开原文。",
-        "exact hit registered and opened",
+        || body() == edited && status.text().as_str() == "已收藏并定位正文匹配。",
+        "exact hit registered and opened at its matched passage",
     );
+    let buffer = reader.buffer();
+    let (start, end) = buffer.selection_bounds().unwrap();
+    assert_eq!(buffer.text(&start, &end, false), query);
     let docs = store.documents(space, Some(evidence)).unwrap();
     assert_eq!(docs.len(), 1);
     assert_eq!(docs[0].path, note);
@@ -2312,7 +2319,7 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     let result = results.row_at_index(0).unwrap();
     assert!(
         find(result.upcast_ref(), &|label: &gtk::Label| {
-            label.text().contains("正文前缀 64 KiB")
+            label.text().contains("正文已索引全文")
         })
         .is_some()
     );
@@ -2334,6 +2341,12 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     let saved = docs.iter().find(|doc| doc.path == log).unwrap();
     let excerpts = store.excerpts(space, &saved.id).unwrap();
     assert_eq!(excerpts[0].anchor.quote(), failure);
+    select_result("type:log 深处回归诊断", &log);
+    collect.emit_clicked();
+    until(
+        || selection().as_deref() == Some(late),
+        "the indexed log opens on a match beyond the previous 64 KiB prefix",
+    );
     select_result(
         "type:log collection:Evidence status:unread has:annotation",
         &log,
