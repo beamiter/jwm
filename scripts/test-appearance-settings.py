@@ -56,8 +56,8 @@ def main():
     args=parser.parse_args()
     if args.require_volume_rail_pixels and not args.probe_volume_grip:
         parser.error("--require-volume-rail-pixels requires --probe-volume-grip")
-    if args.textured_launcher and not args.probe_launcher_glass:
-        parser.error("--textured-launcher requires --probe-launcher-glass")
+    if args.textured_launcher and not (args.probe_launcher_glass or args.probe_control_center_contrast):
+        parser.error("--textured-launcher requires a native textured contrast probe")
     binary=args.jwm.resolve(strict=True);out=args.evidence_dir.resolve();out.mkdir(parents=True,exist_ok=False)
     private=Path(tempfile.mkdtemp(prefix="jwm-appearance-"));children=fixture.Children()
     report={"status":"failed","scope":"isolated_x11_real_keyboard_ui","binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),"startup_settle_ms":args.startup_settle_ms,"steps":[]}
