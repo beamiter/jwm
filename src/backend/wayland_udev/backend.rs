@@ -3117,6 +3117,27 @@ impl UdevBackend {
         };
 
         if let Some(kms) = &kms {
+            // A seatd/logind session can obtain the active DRM fd even when
+            // opening the device path as the compositor user is denied. In
+            // that case seed WM policy from the already-authorized KMS fd
+            // before the first monitor layout, not the headless 1920×1080.
+            let borrowed_device = {
+                let kms = kms.borrow();
+                (kms.dev_t() as u64, kms.drm_device_fd.clone())
+            };
+            let selected_missing =
+                !current_output_device_ids(&shared.lock_safe()).contains(&borrowed_device.0);
+            if selected_missing {
+                use std::os::fd::AsFd;
+                if let Err(err) = rebuild_outputs_with_kms_fd(
+                    &shared,
+                    &pending_events,
+                    Some((borrowed_device.0, borrowed_device.1.as_fd())),
+                ) {
+                    log::warn!("[udev] failed to seed active DRM output metadata: {err:?}");
+                }
+                sync_output_rects(&mut state, &shared);
+            }
             state.outputs = kms.borrow().outputs();
             state.gamma_sizes = kms.borrow_mut().gamma_sizes().into_iter().collect();
             state.output_power.sync(kms.borrow().output_power_modes());
@@ -10666,6 +10687,14 @@ fn rebuild_outputs(
     shared: &Arc<Mutex<SharedState>>,
     pending_events: &Arc<Mutex<VecDeque<BackendEvent>>>,
 ) -> Result<bool, BackendError> {
+    rebuild_outputs_with_kms_fd(shared, pending_events, None)
+}
+
+fn rebuild_outputs_with_kms_fd(
+    shared: &Arc<Mutex<SharedState>>,
+    pending_events: &Arc<Mutex<VecDeque<BackendEvent>>>,
+    kms_fd: Option<(u64, std::os::fd::BorrowedFd<'_>)>,
+) -> Result<bool, BackendError> {
     let (old_outputs, device_paths, mut key_to_id, mut next_raw) = {
         let s = shared.lock_safe();
         (
@@ -10681,7 +10710,11 @@ fn rebuild_outputs(
     let mut device_paths: Vec<(u64, PathBuf)> = device_paths.into_iter().collect();
     device_paths.sort_by_key(|(id, _)| *id);
     for (dev_id, path) in device_paths {
-        let scanned = match scan_drm_outputs(dev_id, &path) {
+        let scan = match kms_fd {
+            Some((id, fd)) if id == dev_id => scan_drm_device(dev_id, fd),
+            _ => scan_drm_outputs(dev_id, &path),
+        };
+        let scanned = match scan {
             Ok(scanned) => scanned,
             Err(err) => {
                 log::warn!("[udev] failed to scan DRM outputs for {:?}: {err:?}", path);
@@ -10805,17 +10838,25 @@ fn scan_drm_outputs(dev_id: u64, path: &Path) -> Result<Vec<(u64, OutputInfo)>, 
         .open(path)
         .map_err(|e| BackendError::Other(Box::new(e)))?;
 
+    use std::os::fd::AsFd;
+    scan_drm_device(dev_id, file.as_fd())
+}
+
+fn scan_drm_device(
+    dev_id: u64,
+    fd: std::os::fd::BorrowedFd<'_>,
+) -> Result<Vec<(u64, OutputInfo)>, BackendError> {
     #[derive(Debug)]
-    struct DrmCard(std::fs::File);
-    impl std::os::unix::io::AsFd for DrmCard {
-        fn as_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
-            self.0.as_fd()
+    struct DrmCard<'a>(std::os::fd::BorrowedFd<'a>);
+    impl std::os::fd::AsFd for DrmCard<'_> {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.0
         }
     }
-    impl drm::Device for DrmCard {}
-    impl drm::control::Device for DrmCard {}
+    impl drm::Device for DrmCard<'_> {}
+    impl drm::control::Device for DrmCard<'_> {}
 
-    let card = DrmCard(file);
+    let card = DrmCard(fd);
 
     let res = card.resource_handles().map_err(|e| {
         BackendError::Other(Box::new(io::Error::new(
