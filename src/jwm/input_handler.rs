@@ -296,7 +296,10 @@ fn use_control_center_title_fallback(title: &mut String, has_glyph: impl FnOnce(
     }
 }
 
-fn use_control_center_setting_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+fn use_control_center_setting_icon_fallback(
+    row: &mut String,
+    has_glyph: impl FnOnce(char) -> bool,
+) {
     let (decoration, fallback) = if row.starts_with("\u{f186}  Night Light") {
         ('\u{f186}', "*")
     } else if row.starts_with("\u{f1f6}  Do Not Disturb") {
@@ -332,9 +335,18 @@ fn quick_setting_icon_fallback_preserves_the_state_and_unrelated_rows() {
 #[test]
 fn setting_icon_fallback_preserves_bar_geometry_labels_and_values() {
     for (row, expected) in [
-        ("\u{f108}  Bar edge · screen 1     [ left ]", "=  Bar edge · screen 1     [ left ]"),
-        ("\u{f07d}  Bar size · all screens    42 px", "|  Bar size · all screens    42 px"),
-        ("\u{f065}  Bar margin · all screens  5 px", "#  Bar margin · all screens  5 px"),
+        (
+            "\u{f108}  Bar edge · screen 1     [ left ]",
+            "=  Bar edge · screen 1     [ left ]",
+        ),
+        (
+            "\u{f07d}  Bar size · all screens    42 px",
+            "|  Bar size · all screens    42 px",
+        ),
+        (
+            "\u{f065}  Bar margin · all screens  5 px",
+            "#  Bar margin · all screens  5 px",
+        ),
     ] {
         let mut rendered = row.to_owned();
         use_control_center_setting_icon_fallback(&mut rendered, |_| true);

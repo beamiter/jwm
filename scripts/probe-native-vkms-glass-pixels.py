@@ -103,7 +103,7 @@ def exercise():
             assert png.size == (1024, 768), png.size
             image = png.convert("RGB")
         tokens = subprocess.check_output(
-            ["tesseract", str(path), "stdout", "--psm", "11", "tsv"],
+            ["tesseract", str(path), "stdout", "--psm", "6", "tsv"],
             stderr=subprocess.DEVNULL, text=True, timeout=12)
         label = next((r for r in csv.DictReader(io.StringIO(tokens), delimiter="\t")
                       if r["text"].casefold() == "brightness"), None)
