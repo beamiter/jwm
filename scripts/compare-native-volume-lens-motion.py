@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Settled-frame difference-in-differences for the private VKMS lens twin."""
 import json
+import re
 from pathlib import Path
 import sys
 from PIL import Image, ImageChops
@@ -22,10 +23,27 @@ for theme in themes:
     geom_theme = theme if theme != "paper" else "glass"
     x, y, width = evidence["candidate"]["motion_volume_blue"][geom_theme]
     bx, by, bw = evidence["baseline"]["motion_volume_blue"][geom_theme]
-    assert (x, width) == (bx, bw) and abs(y - by) <= 1 and width >= 110
-    # Fallback guard box follows the OCR/blue-track receipt, rather than a
-    # hand-picked image. A few pixels pad the possible thumb antialias fringe.
-    roi = (x + width - 19, y - 12, x + width + 20, y + 15)
+    assert x == bx and abs(y - by) <= 1 and min(width, bw) >= 110
+    geometry = None
+    if theme == "glass-dark":
+        # A refracting edge can change the blue pixel count without moving
+        # the control. Compare exact compositor geometry, not a color proxy.
+        assert abs(width-bw) <= 1, (width, bw)
+        for arm in arms:
+            s = (root / arm / "jwm.log").read_text()
+            records = re.findall(r"NATIVE_DARK_VOLUME_GEOM thumb=(\[[^\]]+\]) track=(\[[^\]]+\])", s)
+            assert len(records) == 1, (arm, records)
+            parsed = tuple(json.loads(item) for item in records[0])
+            assert all(isinstance(q, list) and len(q) == 4 for q in parsed), parsed
+            if geometry is not None:
+                assert parsed == geometry, (arm, parsed, geometry)
+            geometry = parsed
+        (gx, gy, gw, gh), (tx, ty, tw, th) = geometry
+        assert 12 <= gw <= 14 and gw == gh and tx < gx < tx+tw and 5 <= th <= 7, geometry
+        roi = (int(gx)-8, int(gy)-6, int(gx+gw)+9, int(gy+gh)+7)
+    else:
+        assert width == bw
+        roi = (x + width - 19, y - 12, x + width + 20, y + 15)
     x0, y0, x1, y1 = roi
     frames = {(a, p, n): open_frame(a, theme, p, n)
               for a in arms for p in (0, 1) for n in (0, 1)}
@@ -83,18 +101,22 @@ for theme in themes:
             return x / 12.92 if x <= 0.04045 else ((x + .055) / 1.055) ** 2.4
         return sum(linear(c) * w for c, w in zip(rgb, (.2126, .7152, .0722), strict=True))
     if theme == "glass-dark":
-        c0 = x + width + 5
+        c0, cy = round(gx + gw / 2), round(gy + gh / 2)
+        track_start = round(gx + gw) + 3
+        assert track_start + 6 < tx + tw
         samples = []
         for phase in (0, 1):
             for arm in arms:
                 im = frames[arm, phase, 1]
                 thumb = sorted(luminance(im.getpixel((px, py)))
-                               for px in range(c0 - 2, c0 + 3) for py in range(y + 1, y + 4))
+                               for px in range(c0 - 2, c0 + 3) for py in range(cy - 1, cy + 2))
                 track = sorted(luminance(im.getpixel((px, py)))
-                               for px in range(c0 + 12, c0 + 19) for py in range(y + 1, y + 4))
+                               for px in range(track_start, track_start + 7) for py in range(cy - 1, cy + 2))
                 lo, hi = sorted((thumb[len(thumb)//2], track[len(track)//2]))
                 samples.append(dict(arm=arm, phase=phase, median_luma_contrast=(hi+.05)/(lo+.05)))
         report[theme]["thumb_track_sample"] = samples
+        report[theme]["exact_thumb_track_geometry"] = geometry
+        report[theme]["paired_blue_span_widths"] = [bw, width]
     print(theme, json.dumps(report[theme]), flush=True)
     (root / "motion-comparison.json").write_text(json.dumps(report, indent=2) + "\n")
     assert min(stripe_witness) >= 1000, report[theme]
