@@ -822,13 +822,14 @@ mod live_tests {
 
     async fn value(pane: &Rc<super::super::Pane>) -> String {
         loop {
-            let ready = {
+            let engine = {
                 let presentation = pane.presentation.borrow();
                 let Some((engine, _)) = presentation.as_ref() else {
                     return String::new();
                 };
-                engine.evaluate("if(!window.installed){window.installed=true;window.addEventListener('message',e=>window.observed=e.data)};document.querySelector('iframe') && document.querySelector('iframe').contentWindow.postMessage('probe','*');window.observed||''").await.unwrap()
+                engine.evaluation_handle()
             };
+            let ready = engine.evaluate("if(!window.installed){window.installed=true;window.addEventListener('message',e=>window.observed=e.data)};document.querySelector('iframe') && document.querySelector('iframe').contentWindow.postMessage('probe','*');window.observed||''").await.unwrap();
             if ready.starts_with("value:") {
                 return ready;
             }
