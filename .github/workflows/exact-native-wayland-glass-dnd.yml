@@ -1,0 +1,109 @@
+name: Exact native Wayland Glass DND switch
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/exact-native-wayland-glass-dnd.yml'
+      - 'scripts/probe-native-vkms-dnd-switch.py'
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      JWM_EXACT_DIAGNOSTIC_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Build actual JWM udev backend and native test client
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libjpeg-dev libglib2.0-dev \
+            libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev libseat-dev libinput-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev wayland-utils seatd xwayland grim python3-pil python3-gi python3-gi-cairo tesseract-ocr fonts-dejavu-core
+          revision=361954ee1d52c887ecc8271146c7151e8624ef3b
+          root="$RUNNER_TEMP/exact-dnd-product"
+          git worktree add --detach "$root" "$revision"
+          test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+          broker=src/backend/wayland_udev/backend.rs
+          cp "$broker" "$root/$broker"
+          test "$(git -C "$root" diff --name-only)" = "$broker"
+          test "$(git -C "$root" hash-object "$broker")" = b16def190941c36a4272620a2b6ce7abcad640c3
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$root/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+      - name: Check isolated VKMS and software rendering prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
+          git merge-base --is-ancestor 392345d9e69a591e337cdc7a8591790c366b0ba3 HEAD
+          test "$(git rev-parse HEAD:src/backend/wayland_udev/backend.rs)" = "b16def190941c36a4272620a2b6ce7abcad640c3"
+          test "$(git rev-parse HEAD:src/backend/wayland_udev/compositor/render.rs)" = "97655a79217459bc0b975a96e7eab1046b39bfd5"
+          work="$RUNNER_TEMP/glass-vkms"
+          mkdir -p "$work"
+          exec > >(tee "$work/preflight.log") 2>&1
+          uname -a
+          cat /etc/os-release
+          printf 'runner=%s candidate=%s\n' "$RUNNER_ENVIRONMENT" "$JWM_EXACT_DIAGNOSTIC_HEAD"
+          if ! modinfo vkms >"$work/vkms-module.txt" 2>&1; then
+            echo 'NO_VKMS_MODULE: this runner cannot exercise a virtual KMS output.'
+            exit 2
+          fi
+          if grep -q '^vkms ' /proc/modules; then
+            echo 'VKMS already in use; leaving existing virtual outputs untouched.'
+            exit 2
+          fi
+          opts=()
+          if modinfo -p vkms | grep -q '^create_default_dev:'; then
+            opts+=(create_default_dev=1)
+          fi
+          printf 'vkms module options: %s\n' "${opts[*]}"
+          sudo -n modprobe vkms "${opts[@]}"
+          trap 'sudo -n modprobe -r vkms' EXIT
+          udevadm settle --timeout=10
+          ls -l /sys/class/drm >"$work/drm-sysfs.txt"
+          if [[ -d /dev/dri ]]; then
+            ls -l /dev/dri >"$work/drm-device-nodes.txt"
+          fi
+          if [[ -r /sys/module/vkms/parameters/create_default_dev ]]; then
+            cat /sys/module/vkms/parameters/create_default_dev >"$work/vkms-default-instance.txt"
+          fi
+          bash scripts/ci-install-deps.sh libdrm-tests libdrm-dev libgbm-dev libegl-dev libgles-dev build-essential pkg-config seatd
+          # The new VKMS platform uses a generic faux bus driver name. Ask
+          # libdrm for DRM driver "vkms" instead of guessing from that symlink.
+          sudo -n modetest -M vkms -c -p | tee "$work/modetest.txt"
+          if ! grep -Eq '[[:space:]]connected[[:space:]]+Virtual-[0-9]+' "$work/modetest.txt"; then
+            echo 'NO_VIRTUAL_CONNECTOR: libdrm did not report a connected VKMS output.'
+            exit 2
+          fi
+          shopt -s nullglob
+          printf 'render nodes present:\n'
+          printf '  %s\n' /dev/dri/renderD*
+          cc -Wall -Wextra -Werror -std=gnu17 scripts/probe-vkms-gbm.c -o "$RUNNER_TEMP/probe-vkms-gbm" \
+            $(pkg-config --cflags --libs libdrm gbm egl glesv2)
+          sudo -n env LIBGL_ALWAYS_SOFTWARE=1 "$RUNNER_TEMP/probe-vkms-gbm" /dev/dri/card* | tee "$work/exact-gbm.txt"
+          card=$(sed -nE 's/^drm_driver=vkms path=(\/dev\/dri\/card[0-9]+)$/\1/p' "$work/exact-gbm.txt")
+          [[ $card =~ ^/dev/dri/card[0-9]+$ ]]
+          host_mnt=$(readlink /proc/self/ns/mnt)
+          test "$(git diff --name-only 392345d9e69a591e337cdc7a8591790c366b0ba3 HEAD | sort)" = "$(printf '%s\n' .github/workflows/exact-native-wayland-glass-dnd.yml scripts/probe-native-vkms-dnd-switch.py)"
+          binary="$RUNNER_TEMP/exact-dnd-product/target/debug/jwm"
+          printf '%s\n' 361954ee1d52c887ecc8271146c7151e8624ef3b >"$work/source-revision.txt"
+          sha256sum "$binary" >"$work/binary.sha256"
+          python3 -m py_compile scripts/probe-native-vkms-dnd-switch.py
+          cp scripts/probe-native-vkms-dnd-switch.py scripts/probe-native-vkms-glass-pixels.py
+          mkdir "$work/session"
+          sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+            unshare --mount --propagation private -- bash scripts/probe-jwm-vkms-session.sh \
+              "$card" "$(id -un)" "$binary" "$work/session" candidate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-wayland-glass-dnd-switch
+          path: ${{ runner.temp }}/glass-vkms
+          if-no-files-found: warn
