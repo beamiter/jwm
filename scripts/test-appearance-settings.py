@@ -153,13 +153,33 @@ def main():
 
                 original = padding()
                 assert 2 <= original <= 30, original
+                def bar_receipt(stage):
+                    state = query("get_config")
+                    details = {
+                        "padding_on_disk": padding(),
+                        "padding_in_runtime": state.get("appearance", {}).get("status_bar_padding"),
+                        "runtime_config_fields": sorted(state),
+                        "ui": query("get_system_ui"),
+                        "fixture_file": config.name,
+                    }
+                    (out / (theme + "-" + stage + ".json")).write_text(
+                        json.dumps(details, indent=2) + "\n")
+                    return details
+
+                bar_receipt("before-right")
                 key("Right")
-                wait(lambda: padding() == original + 2, "Right saved private bar margin")
                 try:
+                    # Capture immediately rather than discarding evidence when
+                    # the save does not produce the expected disk value.
+                    capture(theme + "-after-right")
+                    bar_receipt("after-right")
+                    wait(lambda: padding() == original + 2, "Right saved private bar margin")
                     capture(theme + "-bar-margin-increased")
                 finally:
-                    key("Left")
-                    wait(lambda: padding() == original, "Left restored private bar margin")
+                    if padding() != original:
+                        key("Left")
+                        wait(lambda: padding() == original, "Left restored private bar margin")
+                    bar_receipt("after-left")
                 capture(theme + "-bar-margin-restored")
                 key("Escape")
                 wait(lambda: not query("get_system_ui")["active"], "Esc closed compact Hub")
