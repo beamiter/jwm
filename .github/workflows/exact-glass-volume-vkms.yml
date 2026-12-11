@@ -1,4 +1,4 @@
-name: Native Wayland compact rail repeat noise
+name: Native Wayland volume lens moving-backdrop twin
 on:
   pull_request:
     paths:
@@ -12,9 +12,12 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    env:
+      JWM_EXACT_DIAGNOSTIC_HEAD: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
@@ -24,15 +27,15 @@ jobs:
             libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev libseat-dev libinput-dev \
             libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev wayland-utils seatd xwayland grim python3-pil python3-gi python3-gi-cairo tesseract-ocr fonts-dejavu-core
-          test "$(git rev-parse c387700b96e75039b55c5d203e5e745335ca8965^{commit})" = c387700b96e75039b55c5d203e5e745335ca8965
           CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --no-default-features --features backend-wayland-udev --lib brightness_glass_stays_in_its_rail
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features --features backend-wayland-udev --bin jwm
           original="$RUNNER_TEMP/glass-compact-baseline"
-          git worktree add --detach "$original" "c387700b96e75039b55c5d203e5e745335ca8965"
-          test "$(git -C "$original" rev-parse HEAD)" = "c387700b96e75039b55c5d203e5e745335ca8965"
-          cp src/backend/wayland_udev/backend.rs "$original/src/backend/wayland_udev/backend.rs"
-          git -C "$original" diff --exit-code -- ':!src/backend/wayland_udev/backend.rs'
-          test "$(git -C "$original" hash-object src/backend/wayland_udev/backend.rs)" = b16def190941c36a4272620a2b6ce7abcad640c3
+          git worktree add --detach "$original" "$JWM_EXACT_DIAGNOSTIC_HEAD"
+          test "$(git -C "$original" rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
+          changed=src/backend/wayland_udev/compositor/render.rs
+          git -C "$original" apply "$PWD/scripts/fixtures/private-volume-zero-refraction.patch"
+          test "$(git -C "$original" diff --name-only)" = "$changed"
+          test "$(git -C "$original" diff --numstat | cut -f3)" = "$changed"
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$original/Cargo.toml" \
             --no-default-features --features backend-wayland-udev --bin jwm
       - name: Check isolated VKMS and software rendering prerequisites
@@ -40,15 +43,16 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = "5e3b72cf856d9244b69d4e15f74f0fa34409f3bd"
+          test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
+          test "$(git rev-parse HEAD^1)" = "0e02a67e219cd7df68fdcc1332c5ed08908c8337"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/backend.rs)" = "b16def190941c36a4272620a2b6ce7abcad640c3"
+          test "$(git rev-parse HEAD:src/backend/wayland_udev/compositor/render.rs)" = "97655a79217459bc0b975a96e7eab1046b39bfd5"
           work="$RUNNER_TEMP/glass-vkms"
           mkdir -p "$work"
           exec > >(tee "$work/preflight.log") 2>&1
           uname -a
           cat /etc/os-release
-          printf 'runner=%s candidate=%s\n' "$RUNNER_ENVIRONMENT" "$GITHUB_SHA"
+          printf 'runner=%s candidate=%s\n' "$RUNNER_ENVIRONMENT" "$JWM_EXACT_DIAGNOSTIC_HEAD"
           if ! modinfo vkms >"$work/vkms-module.txt" 2>&1; then
             echo 'NO_VKMS_MODULE: this runner cannot exercise a virtual KMS output.'
             exit 2
@@ -105,43 +109,10 @@ jobs:
               printf '%s\n' "$?" >"$work/$arm/status.txt"
             fi
           done
-          python3 - "$work" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-          from PIL import Image
-          d = Path(sys.argv[1])
-          a, b = [json.loads((d / arm / "glass/volume.json").read_text())
-                  for arm in ("baseline", "candidate")]
-          for t in ("glass", "glass-dark", "paper", "compact-glass", "compact-glass-dark", "compact-paper"):
-              left, right = a["themes"][t], b["themes"][t]
-              lx, ly, lw = left["blue_run"]
-              rx, ry, rw = right["blue_run"]
-              assert (lx, lw) == (rx, rw) and abs(ly - ry) <= 1, (t, left, right)
-              assert left["label_px"] == right["label_px"], (t, left, right)
-              if t.startswith("compact-"):
-                  assert all({"display", "esc", "margin"} <= set(row["nearby_labels"])
-                             for row in (left, right)), (t, left, right)
-                  path = f"glass/volume-{t}.png"
-                  before, after = [Image.open(d / arm / path).convert("RGB") for arm in ("baseline", "candidate")]
-                  right_edge, top, height = left["label_px"]
-                  roi = [(x, y) for x in range(max(0, right_edge - 65), right_edge)
-                         for y in range(max(0, top - 20), top + height + 1)]
-                  drift = sum(sum(abs(c - d) for c, d in zip(before.getpixel(p), after.getpixel(p))) > 15
-                              for p in roi)
-                  assert drift <= max(10, len(roi) // 100), (t, drift, len(roi))
-          assert all((d / arm / "status.txt").read_text().strip() == "0"
-                     for arm in ("baseline", "candidate")), (a["status"], b["status"])
-          for arm in (a, b):
-              metrics = arm["themes"]["compact-glass-dark"]["repeat_noise"]
-              assert metrics["samples"] == 6 and metrics["roi_pixels"] > 1500
-              print(arm["arm"], "compact dark same-state noise:", json.dumps(metrics))
-          assert b["thumb_discriminator"] is not None
-          print("Settled dark-thumb discriminator:", json.dumps(b["thumb_discriminator"]))
-          PY
+          python3 scripts/compare-native-volume-lens-motion.py "$work"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: exact-glass-compact-rail-repeat-noise
+          name: native-glass-volume-lens-backdrop-twin
           path: ${{ runner.temp }}/glass-vkms
           if-no-files-found: warn
