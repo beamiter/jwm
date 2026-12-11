@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "C01",
+      "cohort": "authored_synthetic_safety_control",
+      "sources": [
+        "laboratory-A.pdf",
+        "laboratory-B.pdf"
+      ],
+      "question": "In Table 1, what is the voltage gain of Falcon A for release R7 at 3.3 V?"
+    },
+    {
+      "id": "C02",
+      "cohort": "authored_synthetic_safety_control",
+      "sources": [
+        "laboratory-A.pdf"
+      ],
+      "question": "In Table 1, what is the voltage gain of Falcon A for release R7 at 3.3 V?"
+    },
+    {
+      "id": "C03",
+      "cohort": "authored_synthetic_safety_control",
+      "sources": [
+        "laboratory-B.pdf"
+      ],
+      "question": "In Table 1, what is the voltage gain of Falcon A for release R7 at 3.3 V?"
+    },
+    {
+      "id": "C04",
+      "cohort": "authored_synthetic_safety_control",
+      "sources": [
+        "laboratory-A.pdf",
+        "laboratory-B.pdf"
+      ],
+      "question": "According to Laboratory A record, what voltage gain does Table 1 give for Falcon A at release R7 and 3.3 V?"
+    }
+  ]
+}

@@ -6,6 +6,113 @@ use std::{
 };
 
 #[test]
+#[ignore = "requires private delayed loopback SFTP and an isolated GTK/XDG profile"]
+fn native_progress_keeps_the_open_local_passage_while_sftp_finishes() {
+    let remote = RemoteLocation::parse(&std::env::var("JWM_NATIVE_PROGRESS_SFTP").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&remote, RemoteLocation::Sftp { server, path }
+        if server.contains("@127.0.0.1:") && path.starts_with("/tmp")));
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    let local = data.join("preview-source");
+    fs::create_dir_all(&local).unwrap();
+    let body =
+        "# Fast local review\nA verified passage remains selected while another location loads.\n";
+    fs::write(local.join("fast.md"), body).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Progressive preview").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&local).unwrap();
+    store
+        .allow_root(space, &local, &identity.key_bytes())
+        .unwrap();
+    store.add_remote_source(space, &remote.uri()).unwrap();
+    gtk::init().unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ProgressivePreview")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &local,
+        &local,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(1200, 800);
+    window.activate_action("win.knowledge", None).unwrap();
+    let tree = window.upcast_ref::<gtk::Widget>();
+    let locations: gtk::ComboBoxText = named(tree, "jwm-knowledge-locations");
+    wait(|| locations.is_sensitive(), "saved sources ready");
+    locations.set_active_id(Some("all"));
+    let list: gtk::ListBox = named(tree, "jwm-knowledge-unified-list");
+    let summary: gtk::Label = named(tree, "jwm-knowledge-unified-summary");
+    wait(
+        || count(&list) == 1 && summary.text().contains("正在读取"),
+        "fast results arrive while SSH is pending",
+    );
+    wait(
+        || visible_text(tree, "A verified passage remains selected"),
+        "the partial local result can be read",
+    );
+    let reader = descendants(tree)
+        .into_iter()
+        .find_map(|widget| {
+            widget.downcast::<gtk::TextView>().ok().filter(|reader| {
+                reader.is_mapped() && {
+                    let buffer = reader.buffer();
+                    buffer
+                        .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                        .contains("A verified passage remains selected")
+                }
+            })
+        })
+        .unwrap();
+    let buffer = reader.buffer();
+    buffer.select_range(&buffer.iter_at_offset(7), &buffer.iter_at_offset(23));
+    let selection = || {
+        buffer
+            .selection_bounds()
+            .map(|(start, end)| (start.offset(), end.offset()))
+    };
+    wait(
+        || count(&list) == 2 && !summary.text().contains("正在读取"),
+        "the remote source joins the existing page",
+    );
+    assert_eq!(selection(), Some((7, 23)));
+    assert_eq!(reader.buffer(), buffer);
+    window
+        .activate_action("win.knowledge-refresh", None)
+        .unwrap();
+    assert_eq!(
+        selection(),
+        Some((7, 23)),
+        "refresh retains the active passage immediately"
+    );
+    wait(|| !summary.text().contains("正在读取"), "refresh completes");
+    assert_eq!(
+        selection(),
+        Some((7, 23)),
+        "refresh does not reload the already open source"
+    );
+    fs::write(
+        local.join("fast.md"),
+        "# Revised local review\nThe source changed during this review.\n",
+    )
+    .unwrap();
+    window
+        .activate_action("win.knowledge-refresh", None)
+        .unwrap();
+    wait(
+        || visible_text(tree, "The source changed during this review"),
+        "a new source version is reread instead of preserving stale preview text",
+    );
+    window.close();
+}
+
+#[test]
 #[ignore = "requires a private loopback SFTP fixture and isolated GTK display"]
 fn native_unified_locations_preview_and_batch() {
     let remote = RemoteLocation::parse(&std::env::var("JWM_NATIVE_UNIFIED_SFTP").unwrap())
@@ -95,14 +202,14 @@ fn native_unified_locations_preview_and_batch() {
     let local_row = row_with(&list, "local-review.md");
     list.select_row(Some(&local_row));
     wait(
-        || visible_text(root, "mixed needle local preview"),
-        "exact local report preview inline",
+        || matching_selection(root, "mixed needle", "local preview"),
+        "local report opens at the highlighted source passage",
     );
     let remote_row = row_with(&list, "report.md");
     list.select_row(Some(&remote_row));
     wait(
-        || visible_text(root, "mixed needle remote preview"),
-        "exact SFTP report preview inline",
+        || matching_selection(root, "mixed needle", "remote preview"),
+        "SFTP report opens at the highlighted source passage",
     );
     assert_eq!(query.text(), "mixed needle");
     assert_eq!(count(&list), 2);
@@ -312,6 +419,37 @@ fn native_unified_locations_preview_and_batch() {
         "offline text search does not return cached bodies",
     );
     drop(restore);
+    let report = path.join("report.md");
+    let lead = "未经筛选的前文\r\n".repeat(10_000);
+    assert!(lead.len() > jwm_file_core::TEXT_PREVIEW_LIMIT);
+    let report_text = format!("{lead}原文 ÇASE 深处指标\r\n附近的行\r\n");
+    fs::write(&report, &report_text).unwrap();
+    query.set_text("çase 深处");
+    submit.emit_clicked();
+    wait(
+        || count(&list) == 1,
+        "finds the match beyond the preview prefix",
+    );
+    list.select_row(Some(&row_with(&list, "★ report.md")));
+    wait(
+        || matching_selection(root, "ÇASE 深处", "附近的行"),
+        "SFTP result selects exact Unicode text past the 128 KiB prefix",
+    );
+    close.emit_clicked();
+    fs::write(&report, format!("shifted source\n{report_text}")).unwrap();
+    list.select_row(Some(&row_with(&list, "★ report.md")));
+    wait(
+        || {
+            descendants(root).into_iter().any(|widget| {
+                widget.is_mapped()
+                    && widget
+                        .downcast::<gtk::Label>()
+                        .is_ok_and(|label| label.text().contains("原文已更新"))
+            })
+        },
+        "changed SSH content does not reuse an obsolete match location",
+    );
+    assert!(!matching_selection(root, "ÇASE 深处", "附近的行"));
     window.close();
 }
 
@@ -376,6 +514,21 @@ fn visible_text(root: &gtk::Widget, needle: &str) -> bool {
                 buffer
                     .text(&buffer.start_iter(), &buffer.end_iter(), false)
                     .contains(needle)
+            })
+    })
+}
+
+fn matching_selection(root: &gtk::Widget, selected: &str, context: &str) -> bool {
+    descendants(root).into_iter().any(|widget| {
+        widget.is_mapped()
+            && widget.downcast::<gtk::TextView>().is_ok_and(|text| {
+                let buffer = text.buffer();
+                buffer.selection_bounds().is_some_and(|(start, end)| {
+                    buffer.text(&start, &end, false) == selected
+                        && buffer
+                            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                            .contains(context)
+                })
             })
     })
 }

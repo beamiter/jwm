@@ -1264,12 +1264,21 @@ impl View {
     }
 
     pub(super) fn resume_source_preview(self: &Rc<Self>, state: &TabState) {
-        if state.shows_source_files() && !self.source_browser.showing_preview() {
-            if self.source_browser.rendered.get() {
-                self.render_source_files(false, false);
-            } else if self.source_browser.cancel.borrow().is_none() {
+        let pane = &self.source_browser;
+        if !state.shows_source_files() || pane.showing_preview() {
+            return;
+        }
+        if !pane.rendered.get() {
+            if pane.cancel.borrow().is_none() {
                 self.refresh_source_browser();
             }
+            return;
+        }
+        if state.source_preferences.dismissed || state.document.is_some() {
+            return;
+        }
+        if let Some(row) = pane.list.selected_row() {
+            self.preview_source_row(row.index());
         }
     }
 

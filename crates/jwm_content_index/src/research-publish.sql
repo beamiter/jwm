@@ -7,6 +7,16 @@ ON CONFLICT(root_id,relative) DO UPDATE SET
 WHERE docs.version!=excluded.version OR docs.parent!=excluded.parent OR docs.item!=excluded.item
    OR docs.kind!=excluded.kind OR docs.enriched!=excluded.enriched OR docs.folded!=excluded.folded;
 
+DELETE FROM question_cjk WHERE rowid IN (
+    SELECT d.id FROM docs d JOIN research_stage s ON d.relative=s.relative
+    WHERE d.root_id=(SELECT id FROM research_stage_root) AND s.folded IS NOT NULL
+);
+
+INSERT INTO question_cjk(rowid,tokens)
+SELECT d.id,jwm_cjk_tokens(s.folded) FROM research_stage s
+JOIN docs d ON d.relative=s.relative AND d.root_id=(SELECT id FROM research_stage_root)
+WHERE s.folded IS NOT NULL;
+
 UPDATE docs AS d SET parent=s.parent,item=s.item
 FROM research_stage AS s
 WHERE d.root_id = (SELECT id FROM research_stage_root) AND d.relative=s.relative

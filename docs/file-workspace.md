@@ -1260,18 +1260,28 @@ tracking. **仅当前目录** limits results to direct files. Choose **画廊** 
 thumbnails for visible local and SSH images, or **紧凑** to show more filenames
 at once. **按项目分组** keeps each project's results together under its
 location. Hover over a video card to start its muted preview.
+In body search, a natural-language question ranks files that contain more of
+its meaningful terms first. The reader opens on the best matching line.
 Each space supports up to 20 saved locations. Combined discovery covers eight
 levels of subdirectories and shares up to 20,000 results across locations.
 Use **批量添加本地目录…** to attach several local sources at once. Enter one
 absolute directory path per line, then choose **核对并全部加入**.
 **来源覆盖与状态**
 shows which locations were scanned, along with any scan limits or connection
-errors. If an SSH location disconnects, filename queries can use the last
+errors. Up to four locations load at once. Results from completed locations
+are available to open while the status still shows locations being scanned.
+Refreshing the same query keeps an unchanged selection and rereads a changed
+source. If an SSH location disconnects, filename queries can use the last
 successful inventory from this Files window, marked **离线索引**. Selecting a
 result opens its preview beside the list.
 **资料智能视图…** saves the combined query, filters and layout, or the active
 folder of a selected SSH location. Applying a saved view checks that its source
 is still attached.
+Selecting a body search result highlights the matched source text and shows
+its line number. This also works for SSH files and passages beyond the initial
+128 KiB preview. **阅读预览** switches back to the regular document view.
+If the file changed after the search, run the query again to refresh the match.
+
 The preview toolbar moves through the filtered results, copies a Markdown
 reference, locates a file in its source, opens a separate preview, or enters
 full-screen reading. **用系统应用打开** hands a verified file to its default
@@ -1284,7 +1294,9 @@ across pages. Apply stars or follow-up status to the selected records together,
 or copy their locations. Select two files and choose **对比所选** to read them
 side by side. Mixed local and SSH comparisons can link document scrolling,
 show changed lines, compare raster images, and play or seek both media streams
-together. **导出所选摘要…** limits the Markdown report to the selection. Each
+together. The shared player also supports time lock, frame-interval stepping,
+and saving a screenshot when video frames are available.
+**导出所选摘要…** limits the Markdown report to the selection. Each
 update checks that the selected entries still belong to their authorized
 sources.
 
@@ -1429,11 +1441,18 @@ Spaces, source references, collections, and excerpts are stored in
 Choose **更新所选来源索引** for an individual source, or select **全部来源**
 and choose **更新全部来源索引**. Enter a query and choose **搜索** to search
 the indexed sources within the active space. The results show which sources are
-unindexed or unavailable. The index covers the first 64 KiB of Markdown and
-plain-text documents. PDF results report how many pages were checked and whether their
+unindexed or unavailable. The index covers up to 2 MiB per Markdown, plain-text,
+source-code or log file. Rebuild a source index to make newly covered text
+searchable. PDF results report how many pages were checked and whether their
 text was available. Each PDF is scanned up to 128 pages or 2 MiB of text,
 subject to an extraction time limit. A PDF appears once even when several
-pages match. Enclose a phrase in quotation marks to match it literally.
+pages match. Enter a natural-language question to rank documents by their
+content terms. Questions containing Chinese characters use overlapping pairs
+of characters and also search for Latin words such as equipment identifiers.
+Ranking uses term statistics across the active indexed sources. Enclose a phrase
+in quotation marks to match it literally.
+Opening a PDF from a question takes you to its best matching indexed page and
+highlights the passage in the reader.
 
 A source can index up to 120,000 documents and 768 MiB of derived text and
 metadata. A refresh reuses unchanged entries and publishes its results only
@@ -1462,7 +1481,8 @@ they are verified and published.
 Each page displays up to 120 document hits. Use **上一页** and **下一页** to
 browse. If the index or source authorization changes, the current page stays
 visible and **刷新结果** starts a fresh search. Use **收藏并阅读** to verify and
-collect a hit in the selected space and optional collection. A PDF hit opens
+collect a hit in the selected space and optional collection. Text hits that
+match the body open at the highlighted text. A PDF hit opens
 on the first verified page that contains the complete search, or on page one
 if the index has no single matching page.
 Choose **查看匹配页** beside a selected PDF hit to see context from each indexed
@@ -1554,7 +1574,7 @@ Opening a match verifies the indexed source revision. Source code opens
 read-only and supports exact line citations. Logs open read-only and support
 selection excerpts with their original line endings.
 Text result rows report whether the index includes the full body or a
-64 KiB prefix. PDF rows report physical-page text coverage.
+2 MiB prefix. PDF rows report physical-page text coverage.
 
 Combine ordinary words or quoted phrases with these filters in Knowledge search.
 
@@ -1566,9 +1586,11 @@ Combine ordinary words or quoted phrases with these filters in Knowledge search.
 | Reading state | `status:unread` | Tracked sources in `unread` (inbox), `reading`, or `organized` state |
 | Saved annotation | `has:annotation` | Sources with any saved excerpt in the current space |
 
-A query can consist entirely of filters. Filtered searches use lexical
-retrieval. If saved reading records change between pages, refresh the results
-to continue in the new snapshot.
+A query can consist entirely of filters. With semantic search enabled, add query
+text to search for meaning within the files matching those filters. Saved changes
+to collection membership, reading state or annotations apply to the next search
+without rebuilding the semantic index. If saved records change during a search or
+between pages, run the query again against the current records.
 
 Use **保存当前查询…** to name a search in the active space. Choose it under
 **智能集合** and use **打开智能集合** to run it against the current index.
@@ -1576,9 +1598,31 @@ Use **保存当前查询…** to name a search in the active space. Choose it un
 
 An exact source title ranks first, followed by an exact filename or filename
 stem. A single term can also match a full authored or saved tag. Those tag
-matches appear after the exact names. Within each rank, lexical results follow
-raw path order. Search rows identify the fields that matched. Refresh a source
-if its summary reports pending ranking data from an older index.
+matches appear after the exact names. For a multi-word query, matches containing
+the complete phrase come before matches with scattered terms. For a single
+keyword of at least three letters or digits, remaining matches rank by how
+often the keyword appears relative to the source length. Ties and other literal
+matches follow raw path order. Search rows identify the fields that matched.
+Refresh a source if its summary reports pending ranking data from an older index.
+
+Natural-language questions use BM25 relevance ranking across the attached
+sources. English questions use Porter word stems, so `study` can match the
+original word `studies`. Han text uses overlapping two-character terms.
+Type, tag, collection, reading-state and annotation filters apply to the ranked
+results. Eligible exact source names take precedence. Use double quotes for
+a literal phrase. Bare keyword lists require all terms.
+In a question such as `Which models/frameworks are supported?`, Files searches
+for the two alternatives as words.
+In a prose question, every quoted span is required literally in each result,
+including its punctuation. The remaining question terms contribute to ranking.
+A query consisting entirely of quoted phrases uses literal matching.
+
+Opening a stemmed match locates the original word form in the verified source.
+PDF matches use the physical page containing the strongest matching evidence.
+The first open after an upgrade builds the English word postings from the
+published text already in the local catalog.
+If the catalog has reached its storage limit, searches use its existing literal
+index. A full source refresh retries the English postings after space is freed.
 
 Search also matches saved quotations and comments from the current space.
 Matching excerpts appear after exact source names and tags, before ordinary
@@ -1601,7 +1645,10 @@ that a root's tags need indexing, update that source index.
 Enter a query for ordinary lexical search. To combine lexical matches with
 meaning-based matches, select **本地语义搜索** and choose **构建语义索引** for the
 current space. The build uses the space's previously indexed, authorized text
-and PDF content. The result summary reports the model and coverage. Opening a
+and PDF content. Files indexes up to 64 opening passages per file first. It
+then uses spare index capacity for up to 64 additional distinct passages per
+file, sampling through up to 2 MiB of indexed text. The result summary reports
+the model and whether any source or passage coverage is partial. Opening a
 semantic result rechecks the source revision and takes you to the matching
 passage or physical PDF page.
 
@@ -1612,15 +1659,145 @@ lexical results when the model or the current semantic index is unavailable.
 [Ollama local-only configuration](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features),
 [Qwen3 embedding model](https://ollama.com/library/qwen3-embedding%3A0.6b).
 
-If the source index changes, use **构建语义索引** again to include the new
-revisions. To browse additional lexical pages, clear **本地语义搜索**.
+After the source index updates, Files can keep using semantic passages whose
+source versions still match. It checks PDF passage text against the text used
+to build its vector. Rebuild an existing semantic index once to enable this
+check for previously indexed PDF passages. Use **构建语义索引** again to include
+new and edited files in semantic search. Their current lexical matches are
+available immediately. To browse additional lexical pages, clear **本地语义搜索**.
 
 #### Answers and draft metadata from sources
 
-Enter a question and run a search, then choose **从资料回答**. Files checks the
-retrieved passages before sending them to an explicitly configured local model.
-Each answer statement quotes a verified source. Choose **核对引用** to reread
-its surrounding passage at the recorded text range or physical PDF page.
+Enter a question and run a search, then choose **从资料回答**. Files checks
+passages from the highest-ranked documents before sending them to an
+explicitly configured local model. It can include multiple passages from the
+same file. To answer from a single file, select its search result and choose
+**仅从所选资料回答** from the answer menu. For ordinary English questions about PDFs, Files
+uses nearby query terms and section headings to find complementary passages.
+For a question about how a specific method or system was evaluated, Files gives
+more weight to passages that name the evaluation measures.
+A matching numbered heading can bring the following paragraph into the evidence
+so its methods, criteria or list items stay together.
+Files can also recover a cut-off list from the same PDF page. After an initial
+refusal, it can verify an explicitly counted list when the prepared evidence
+binds the named topic to that document and supports every listed item.
+For English **How many** questions, it also looks for quantities next to the
+entity being counted. A supported answer includes a quantity or a list of items
+to count in its quoted text.
+If the local model finds insufficient evidence, a definition from the same PDF
+can clarify a named topic such as `this communication game`. Files checks the
+count against the original passages and verifies the quotation before showing it.
+Words split at a printed line ending can match the question. A PDF citation
+records the physical page and the byte range within its text view.
+An extracted answer quotes a verified source. Choose **核对引用** to reread
+the surrounding passage at the recorded text range or physical PDF page.
+Expand **查看本次核对的资料** to inspect the passages considered for the answer.
+When a multi-source answer needs more support, **选择资料后继续回答** offers the
+checked documents from the current search. Choose one to retry the same
+question using only that document.
+Choose **打开原文位置** to open a read-only window at the exact quotation in
+the text or on the physical PDF page.
+When two prose columns are clearly separated and their lines are interleaved
+in the extracted text, Files can read one column in order. Its citation
+identifies the physical page and column. The original page and the
+selected column quotation can be inspected together.
+For captioned tables with visibly aligned numeric columns, Files can supply a
+row-ordered passage and its caption alongside the ordinary PDF text.
+**打开表格原页** renders the
+physical page and selects the verified table text. The ordinary page text
+and existing PDF excerpt positions keep their original reading order.
+Ask for a specific row and column, or request the row labels, to look up
+values directly in a table with verified alignment. These lookups also work
+without a configured local generator. Results identify the source labels and
+link to the exact cells. Ask for the difference between two labelled values or
+use `A minus B` to specify their order. For two numbered tables in the same PDF,
+name the shared measurement, row and column. Files displays the calculation and
+links to both original values. When both cells carry a percent sign, the result
+is in percentage points. If the requested table, metric or scope is ambiguous,
+Files leaves the verified passages available for inspection.
+Ask for the highest or lowest value in a named table column to compare its
+rows, or name the candidates to compare a subset. You can specify a PDF filename
+to resolve repeated table numbers across files. Files shows the comparison scope
+and links to each winning cell, including ties. Whole-column comparisons require
+a complete row extent and comparable values throughout the column.
+When a PDF explicitly numbers the parts of a continued table and confirms the
+total row count, Files can compare the full column across those pages. The
+result identifies the page span and opens winning cells on their physical pages.
+When sources report different counts for the same named study or the model
+reports a possible disagreement, Files presents the cited passages together.
+For requests such as `Report Iris and Hazel median latencies`, Files can flag an
+explicitly missing observation or competing values for the same measurement.
+The checked source passages remain available for review.
+
+Files asks the configured model to check each proposed quotation and its
+surrounding clause for direct instructions aimed at the answering model.
+When the check flags a quotation, the answer window shows the verified
+evidence for manual review.
+For supported typography and spacing differences, Files can recover a unique
+original quotation from the cited passages. It checks that the recovered text
+directly answers the question before verifying the original bytes again.
+In PDF prose, Files can match a spelling split across a printed line break
+when the unbroken spelling also occurs in the same passage.
+When a copied quotation has no exact source match, Files can ask the local model
+to select numbered excerpts. It reconstructs the excerpts from the original
+text and checks whether they supply the requested information. It then checks
+the scope against the surrounding sources and verifies the citations.
+For some PDF questions, Files uses the remaining evidence budget to show
+one additional passage for inspection in the source list.
+If a PDF passage cuts through a word, Files can extend it to the nearby
+sentence ending within the same paragraph and evidence budget.
+When a prepared PDF page explicitly points to the next step and the following
+page identifies the same procedure, Files can check the steps together
+against the question, including a requested version. Each original quotation
+opens on its own physical page.
+For evaluation-method questions, a passage that states the criterion and its
+reference comparison can supply a verified quotation for that method.
+For questions about how a sequence is represented, Files can use a short
+PDF passage that explicitly states the processing order. It links the
+operation to the requested subject in the same source and checks the
+quotation before including it alongside other relevant evidence.
+For some comparisons in PDF prose, Files can pair the names the document
+assigns to the alternatives with the original results by dataset, metric,
+or mode, including stated exceptions. If the question asks for a single
+winner and the original text supplies only different winners by condition
+or across labeled versions, the answer window can show the sources for
+review.
+Files can also compare two exact measurements in separate source files
+when both give the requested metric, the same unit, and matching
+experimental conditions. The comparison works without a generation model,
+preserves decimal ties, and links both original measurements for review.
+For a reported maximum, best-model score, or measured improvement, Files
+can cite prose that gives the numeric value with its metric and applicable
+model, dataset, or experimental condition.
+In a PDF results table with visible numbered groups, specify the batch or
+other group to look up a repeated row label. Maximum and minimum requests can
+compare one named group or the full verified column. The answer shows the
+winning row's group and links to the printed value, header, and group label.
+For questions about component training, Files can check the reported
+training inputs and objectives together with the source's description of
+joint training or frozen parameters. If several sources describe different
+models and the question names no model, select the intended source before
+requesting the answer again.
+For questions that name a component, Files can check a short original
+passage for the reported training method, tokenizer, or classification
+algorithm. If the question also asks for the input representation or the
+definition of training pairs, the quotation can include those details when
+the passage ties them to the same component.
+For questions that name a feature category, experimental scenario, or
+evaluation task, Files can check a short quotation tied to that scope.
+The quotation keeps qualifications such as examples, the applicable run,
+and the document's original dataset names.
+When a PDF table separates features into named categories, Files can list
+the entries in one category after checking the visible columns and row
+boundaries. It can show types and descriptions when requested. This
+lookup works without a generation model and links back to the original page.
+For a continued category table, Files checks the original continuation
+markers, matching columns, and the final declared row count against the
+original pages. The inventory links to each physical part.
+Files can display the requested count from a simple list of quantities or trim
+the reporting phrase from some dataset and model answers. The display retains
+the exact wording of the selected excerpt and its citation opens the complete
+original quotation in context.
 
 Select a search result and choose **建议标签与摘要** for a draft based on its
 matched passage. The draft stays in the answer window. Tag suggestions include
@@ -1631,6 +1808,24 @@ local generation model's tag and full digest. Set `JWM_ANSWER_OLLAMA_PORT` when
 it uses a loopback port other than 11434. The same Ollama local-only setting
 applies. With no configured generation model, the answer window displays
 verified source passages. [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs).
+
+For ordinary PDF questions, Files can use the local evidence reranker to
+select more relevant passages from one document. Use the pinned
+`onnx/model_quantized.onnx` and `tokenizer.json` files and a Python
+environment with `onnxruntime`, `tokenizers`, and `numpy`.
+[Pinned model files](https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/tree/e746e4abf0750f080e1e996a20dfcb32482661f2)
+
+```sh
+python3 scripts/jwm-evidence-reranker.py --model /path/to/model_quantized.onnx \
+  --tokenizer /path/to/tokenizer.json --port 11465
+```
+
+Set `JWM_ANSWER_RERANK_PORT=11465` in the Files process. Files checks the
+loopback service's model identity before sending a question or passage.
+For a search spanning several PDFs, the first document in the search and
+the document chosen by the reranker must agree, with a clear score lead
+over the next document. Files uses native passage preparation when the
+service is unavailable or that agreement is missing.
 
 #### Large-catalog search measurement
 

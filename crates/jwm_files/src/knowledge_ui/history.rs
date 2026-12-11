@@ -659,7 +659,7 @@ impl Pane {
             }
             sources::Target::Sftp { root, target } => {
                 self.preview_stack.set_visible_child_name("sftp");
-                self.remote.preview_result(root, target, remember);
+                self.remote.preview_result(root, target, remember, None);
             }
         }
     }
