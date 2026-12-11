@@ -1,4 +1,4 @@
-name: Native Wayland reused-scene volume lens twin
+name: Native Wayland dark thumb transmission trial
 on:
   pull_request:
     paths:
@@ -47,7 +47,7 @@ jobs:
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
-          test "$(git rev-parse HEAD^1)" = "9bd4dc44b6a8a94f18331e5b96b72c8fddfe48c9"
+          test "$(git rev-parse HEAD^1)" = "e074557e8e1aa8bf9b5f079b77743626378c9296"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/backend.rs)" = "b16def190941c36a4272620a2b6ce7abcad640c3"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/compositor/render.rs)" = "97655a79217459bc0b975a96e7eab1046b39bfd5"
           work="$RUNNER_TEMP/glass-vkms"
@@ -112,10 +112,13 @@ jobs:
               printf '%s\n' "$?" >"$work/$arm/status.txt"
             fi
           done
+          for arm in baseline candidate; do
+            grep -F 'NATIVE_DARK_THUMB_TRIAL: bounded opacity applied' "$work/$arm/jwm.log"
+          done
           python3 scripts/compare-native-volume-lens-motion.py "$work"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: native-glass-volume-lens-sharp-scene
+          name: native-glass-dark-volume-tint-trial
           path: ${{ runner.temp }}/glass-vkms
           if-no-files-found: warn

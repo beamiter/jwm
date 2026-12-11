@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Settled-frame difference-in-differences for the private VKMS lens twin."""
 import json
+import re
 from pathlib import Path
 import sys
 from PIL import Image, ImageChops
@@ -22,10 +23,42 @@ for theme in themes:
     geom_theme = theme if theme != "paper" else "glass"
     x, y, width = evidence["candidate"]["motion_volume_blue"][geom_theme]
     bx, by, bw = evidence["baseline"]["motion_volume_blue"][geom_theme]
-    assert (x, width) == (bx, bw) and abs(y - by) <= 1 and width >= 110
-    # Fallback guard box follows the OCR/blue-track receipt, rather than a
-    # hand-picked image. A few pixels pad the possible thumb antialias fringe.
-    roi = (x + width - 19, y - 12, x + width + 20, y + 15)
+    assert x == bx and abs(y - by) <= 1 and min(width, bw) >= 110
+    geometry = None
+    if theme == "glass-dark":
+        # A refracting edge can change the blue pixel count without moving
+        # the control. Compare exact compositor geometry, not a color proxy.
+        assert abs(width-bw) <= 1, (width, bw)
+        stamps = {}
+        samples = {}
+        for arm in arms:
+            s = (root / arm / "jwm.log").read_text()
+            records = re.findall(r"NATIVE_DARK_VOLUME_GEOM stamp=(\d+) thumb=(\[[^\]]+\]) track=(\[[^\]]+\])", s)
+            assert records, arm
+            by_time = [(int(at), tuple(json.loads(t) for t in (thumb, track)))
+                       for at, thumb, track in records]
+            for phase in (0, 1):
+                for repeat in (0, 1):
+                    key = f"{theme}/{phase}/{repeat}"
+                    captured = evidence[arm]["motion_capture_realtime_ns"][key]
+                    candidates = [(at, geom) for at, geom in by_time if 0 <= captured-at <= 800_000_000]
+                    assert candidates, (arm, key)
+                    latest, parsed = max(candidates, key=lambda record: record[0])
+                    stamps[arm, phase, repeat] = captured-latest
+                    samples[arm, phase, repeat] = parsed
+        geometry = samples["baseline", 1, 1]
+        # Optical width jitter is permitted only if rendered geometry itself
+        # has the same physical bounds and size in every captured phase.
+        fingerprint = lambda geom: tuple(tuple(round(n) for n in rect) for rect in geom)
+        assert all(fingerprint(v) == fingerprint(geometry) and all(
+            abs(n-m) <= .25 for rect, old in zip(v, geometry, strict=True)
+            for n,m in zip(rect, old, strict=True)) for v in samples.values()), samples
+        (gx, gy, gw, gh), (tx, ty, tw, th) = geometry
+        assert 12 <= gw <= 14 and gw == gh and tx < gx < tx+tw and 5 <= th <= 7, geometry
+        roi = (int(gx)-8, int(gy)-6, int(gx+gw)+9, int(gy+gh)+7)
+    else:
+        assert width == bw
+        roi = (x + width - 19, y - 12, x + width + 20, y + 15)
     x0, y0, x1, y1 = roi
     frames = {(a, p, n): open_frame(a, theme, p, n)
               for a in arms for p in (0, 1) for n in (0, 1)}
@@ -74,6 +107,32 @@ for theme in themes:
         strong_response_above_preflight_threshold=min(strong) >= 2 *
         max(r["thumb_roi"] for r in noise) + 5,
     )
+    # Sample the visible thumb and the unfilled track, using the rail
+    # location inferred from OCR/track pixels. Report these as sampled
+    # contrast, not a whole-control accessibility verdict.
+    def luminance(rgb):
+        def linear(channel):
+            x = channel / 255
+            return x / 12.92 if x <= 0.04045 else ((x + .055) / 1.055) ** 2.4
+        return sum(linear(c) * w for c, w in zip(rgb, (.2126, .7152, .0722), strict=True))
+    if theme == "glass-dark":
+        c0, cy = round(gx + gw / 2), round(gy + gh / 2)
+        track_start = round(gx + gw) + 3
+        assert track_start + 6 < tx + tw
+        samples = []
+        for phase in (0, 1):
+            for arm in arms:
+                im = frames[arm, phase, 1]
+                thumb = sorted(luminance(im.getpixel((px, py)))
+                               for px in range(c0 - 2, c0 + 3) for py in range(cy - 1, cy + 2))
+                track = sorted(luminance(im.getpixel((px, py)))
+                               for px in range(track_start, track_start + 7) for py in range(cy - 1, cy + 2))
+                lo, hi = sorted((thumb[len(thumb)//2], track[len(track)//2]))
+                samples.append(dict(arm=arm, phase=phase, median_luma_contrast=(hi+.05)/(lo+.05)))
+        report[theme]["thumb_track_sample"] = samples
+        report[theme]["settled_thumb_track_geometry"] = geometry
+        report[theme]["geometry_capture_max_age_ms"] = max(stamps.values()) / 1e6
+        report[theme]["paired_blue_span_widths"] = [bw, width]
     print(theme, json.dumps(report[theme]), flush=True)
     (root / "motion-comparison.json").write_text(json.dumps(report, indent=2) + "\n")
     assert min(stripe_witness) >= 1000, report[theme]

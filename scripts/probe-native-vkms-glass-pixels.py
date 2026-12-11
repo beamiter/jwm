@@ -228,8 +228,10 @@ def exercise():
         time.sleep(.18)
         observed = wait(f"settled phase marker {phase}", visible)
         print(name, phase, sample, "phase marker pixels", observed, flush=True)
+        return time.time_ns()
 
     motion = {}
+    capture_time = {}
     for theme in ("glass", "glass-dark", "paper"):
         if ipc("query", "get_system_ui")["active"]:
             ipc("command", "control_center")
@@ -247,7 +249,7 @@ def exercise():
         words = re.findall(r"\b[a-z]+\b", text)
         themes[name]["nearby_labels"] = sorted(set(words) & {"volume", "margin", "display", "esc"})
         for phase, sample in ((0, 0), (1, 0), (0, 1), (1, 1)):
-            phase_frame(theme, phase, sample)
+            capture_time[f"{theme}/{phase}/{sample}"] = phase_frame(theme, phase, sample)
         motion[theme] = themes[name]["blue_run"]
     end_state = json.loads(fixture.read_text())
     audio_unchanged = json.loads(audio.read_text()) == original_audio
@@ -260,6 +262,7 @@ def exercise():
         "fixture_state_unchanged": end_state == state and audio_unchanged,
         "themes": themes,
         "motion_volume_blue": motion,
+        "motion_capture_realtime_ns": capture_time,
     }
     light, dark, paper = (themes[t] for t in ("glass", "glass-dark", "paper"))
     ok = (end_state == state and audio_unchanged and light["blue_run"][2] >= 110
