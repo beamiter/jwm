@@ -124,13 +124,29 @@ def main():
                 bar_snapshot = theme + "-bar-margin"
                 capture(bar_snapshot)
                 row_image = out / (bar_snapshot + "-row.png")
-                subprocess.run(["convert", str(out / (bar_snapshot + ".png")),
-                                "-crop", "245x18+55+373", "+repage", str(row_image)],
-                               env=env, check=True, timeout=5)
+                native = out / (bar_snapshot + ".png")
+                strip = subprocess.check_output(
+                    ["convert", str(native), "-crop", "1x325+700+65", "+repage",
+                     "-depth", "8", "rgb:-"], env=env, timeout=5)
+                assert len(strip) == 325 * 3, len(strip)
+                highlighted = [i + 65 for i, (r, g, b) in enumerate(zip(
+                    strip[0::3], strip[1::3], strip[2::3], strict=True))
+                    if b - r > 35 and g - r > 15]
+                runs = []
+                for y in highlighted:
+                    if runs and runs[-1][-1] == y - 1:
+                        runs[-1].append(y)
+                    else:
+                        runs.append([y])
+                selected = [run for run in runs if 12 <= len(run) <= 30]
+                assert len(selected) == 1, selected
+                y = selected[0][len(selected[0]) // 2]
+                subprocess.run(["convert", str(native), "-crop", f"245x18+55+{y - 9}",
+                                "+repage", str(row_image)], env=env, check=True, timeout=5)
                 label = subprocess.check_output(
                     ["tesseract", str(row_image), "stdout", "--psm", "7"],
                     env=env, text=True, stderr=subprocess.DEVNULL, timeout=12)
-                assert "bar margin" in label.lower(), label
+                assert "bar margin" in label.lower(), (y, label)
                 def padding():
                     import tomllib
                     return tomllib.loads(config.read_text())["appearance"].get("status_bar_padding", 5)
