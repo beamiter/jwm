@@ -3440,22 +3440,17 @@ impl<C: CompositorConnection> Compositor<C> {
 
             // These rails borrow the panel's scene sample. No control
             // adds a capture, changes its pointer span, or paints clipped rows.
-            let controls = [(overlay.brightness_rail, true), (overlay.volume_rail, false)]
-                .map(|(rail, legacy_ink_above_row)| {
-                    if overlay.locked || self.glass_backdrop.is_none() {
-                        return None;
-                    }
-                    let rail = rail?;
-                    let geom = layout.control_glass(
-                        [x, y, panel_w, panel_h],
-                        rail,
-                        motion_enabled,
-                        legacy_ink_above_row,
-                    )?;
-                    let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
-                    let lens = ui.control_lens(geom.thumb[2], pressure)?;
-                    Some((geom, lens))
-                });
+            let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {
+                if overlay.locked || self.glass_backdrop.is_none() {
+                    return None;
+                }
+                let rail = rail?;
+                let geom =
+                    layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
+                let lens = ui.control_lens(geom.thumb[2], pressure)?;
+                Some((geom, lens))
+            });
             for (geom, lens) in controls.iter().flatten() {
                 self.gl.use_program(Some(self.border_program));
                 self.gl.uniform_matrix_4_f32_slice(
