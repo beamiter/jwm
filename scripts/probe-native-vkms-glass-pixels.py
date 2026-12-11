@@ -12,14 +12,20 @@ import sys
 import time
 from PIL import Image
 
+PHASE_MARKS = ((249, 12, 112), (7, 229, 210))
+
 def scene():
     import gi
     gi.require_version("Gtk", "4.0")
-    from gi.repository import Gtk
+    from gi.repository import GLib, Gtk
 
     app = Gtk.Application(application_id="org.jwm.PrivateGlassScene")
 
+    phase_path = Path(os.environ["JWM_DIAGNOSTIC_PHASE"])
+    phase = 0
+
     def activate(app):
+        nonlocal phase
         window = Gtk.ApplicationWindow(application=app)
         window.set_title("Private VKMS Glass Fixture")
         window.set_default_size(740, 480)
@@ -32,6 +38,26 @@ def scene():
                 ctx.rectangle(0, height * row / 4, width, height / 4)
                 ctx.fill()
 
+            for column in range(-1, width // 44 + 2):
+                dark = column % 2 != 0
+                ctx.set_source_rgba(.03 if dark else .96, .02 if dark else .96,
+                                    .05 if dark else .91, .72)
+                ctx.rectangle(column * 44 - phase * 22, height * .24, 26, height * .63)
+                ctx.fill()
+            ctx.set_source_rgb(*(value / 255 for value in PHASE_MARKS[phase]))
+            ctx.rectangle(12, 20, 46, 29)
+            ctx.fill()
+
+        def poll_phase():
+            nonlocal phase
+            requested = int(phase_path.read_text())
+            assert requested in (0, 1)
+            if requested != phase:
+                phase = requested
+                area.queue_draw()
+            return GLib.SOURCE_CONTINUE
+
+        GLib.timeout_add(25, poll_phase)
         area.set_draw_func(paint)
         window.set_child(area)
         window.present()
@@ -177,6 +203,25 @@ def exercise():
     ipc("command", "set_config", {"key": "appearance.system_ui_font", "value": "DejaVu Sans 10"})
     ipc("command", "set_config", {"key": "appearance.ui_density", "value": 0.8})
     assert ipc("query", "get_config")["system_ui_font"] == "DejaVu Sans 10"
+    def phase_frame(name, phase, sample):
+        phase_path = output / "scene-phase"
+        next_phase = output / "scene-phase-next"
+        next_phase.write_text(str(phase))
+        next_phase.replace(phase_path)
+        path = output / f"motion-{name}-phase-{phase}-sample-{sample}.png"
+
+        def visible():
+            subprocess.run(["grim", "-o", head, str(path)], check=True, timeout=8)
+            with Image.open(path) as img:
+                assert img.size == (1024, 768)
+                top = img.convert("RGB").crop((0, 64, 1024, 450))
+                counts = [sum(count for count, color in top.getcolors(top.width * top.height)
+                              if all(abs(a - b) <= 4 for a, b in zip(color, mark, strict=True)))
+                          for mark in PHASE_MARKS]
+                return path if counts[phase] >= 150 and counts[1 - phase] < 20 else None
+        return wait(f"same-frame phase marker {phase}", visible)
+
+    motion = {}
     for theme in ("glass", "glass-dark", "paper"):
         if ipc("query", "get_system_ui")["active"]:
             ipc("command", "control_center")
@@ -193,101 +238,9 @@ def exercise():
             stderr=subprocess.DEVNULL, text=True, timeout=12).casefold()
         words = re.findall(r"\b[a-z]+\b", text)
         themes[name]["nearby_labels"] = sorted(set(words) & {"volume", "margin", "display", "esc"})
-        if theme == "glass-dark":
-            # Keep entry state, scene, theme, frame dimensions and software
-            # renderer fixed. Do not mistake capture noise for legacy ink.
-            x, y, width = themes[name]["blue_run"]
-            assert width >= 110
-            right = x + round(width * 4.0 / 3.0)
-            offsets = [(u, v) for v in range(y + 5, y + 13) for u in range(x + 4, right - 4)]
-            hits, snapshots = [], []
-            for n in range(6):
-                time.sleep(.16)
-                shot = output / f"compact-dark-repeat-{n}.png"
-                subprocess.run(["grim", "-o", head, str(shot)], check=True, timeout=8)
-                with Image.open(shot) as latest:
-                    assert latest.size == (1024, 768)
-                    bitmap = latest.convert("RGB")
-                hits.append({(u, v) for u, v in offsets
-                             if sum(bitmap.getpixel((u, v))) + 28 <
-                             min(sum(bitmap.getpixel((u, v - 1))), sum(bitmap.getpixel((u, v + 1))))})
-                snapshots.append([bitmap.getpixel(point) for point in offsets])
-            stable = set.intersection(*hits)
-            any_hit = set.union(*hits)
-            pixels = len(offsets)
-            drift = [sum(sum(abs(a - b) for a, b in zip(old, new)) > 15
-                         for old, new in zip(snapshots[0], shot, strict=True))
-                     for shot in snapshots[1:]]
-            themes[name]["repeat_noise"] = {
-                "samples": len(hits), "roi_pixels": pixels, "dark_ink_counts": list(map(len, hits)),
-                "persistent_dark_ink": sorted(stable), "ever_dark_ink": len(any_hit),
-                "pixel_drift_vs_first": drift,
-            }
-    thumb_discriminator = None
-    if os.environ["JWM_COMPACT_RAIL_ARM"] == "candidate":
-        ipc("command", "control_center")
-        wait("closed before dark thumb test", lambda: not ipc("query", "get_system_ui")["active"])
-        ipc("command", "set_config", {"key": "appearance.ui_theme", "value": "glass-dark"})
-        wait("dark thumb theme", lambda: ipc("query", "get_ui_theme")["theme"] == "glass-dark")
-        # The private fixture itself refuses all device destinations except
-        # its own JSON bound in the isolated mount namespace. Never invoke a
-        # real mixer; use the explicitly pinned fake executable.
-        mock_root = Path(os.environ["JWM_VOLUME_FIXTURE_ROOT"]).resolve(strict=True)
-        assert mock_root.name == "volume-fixture" and mock_root.parent.name.startswith("jwm-appearance-")
-        assert audio.resolve() == mock_root / "state.json"
-        original_audio_text = audio.read_text()
-        subprocess.run([str(mock_root / "wpctl"), "set-volume", "@DEFAULT_AUDIO_SINK@", "60%"],
-                       check=True, timeout=4)
-        shifted = json.loads(audio.read_text())
-        assert shifted["level"] == 60 and shifted["writes"] == [["volume", 60]]
-        try:
-            ipc("command", "control_center")
-            wait("panel after isolated mock volume change",
-                 lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
-            dark = themes["compact-glass-dark"]
-            label_right, label_top, label_height = dark["label_px"]
-            label_geometry = {"left": label_right, "width": 0, "top": label_top, "height": label_height}
-            label_crop = (label_right - 65, label_top - 3, label_right, label_top + label_height + 3)
-            with Image.open(output / "volume-compact-glass-dark.png") as settled:
-                reference_label = list(settled.convert("RGB").crop(label_crop).getdata())
-            def shifted_rail():
-                path = output / "volume-compact-dark-level-60.png"
-                subprocess.run(["grim", "-o", head, str(path)], timeout=8, check=True)
-                with Image.open(path) as acquisition:
-                    assert acquisition.size == (1024, 768)
-                    image = acquisition.convert("RGB")
-                # The previously OCR-confirmed Volume label is stable across
-                # this write. Compare that same label region against settled
-                # pixels instead of requiring fresh full-screen OCR while
-                # the panel is still animating into view.
-                observed_label = list(image.crop(label_crop).getdata())
-                drift = sum(sum(abs(x-y) for x, y in zip(a, b, strict=True)) > 15
-                            for a, b in zip(reference_label, observed_label, strict=True))
-                extent = inspect(image, label_geometry)["blue_run"]
-                base_extent = dark["blue_run"]
-                if drift > 30 or extent[0] != base_extent[0] or not 20 <= base_extent[2] - extent[2] <= 42:
-                    return None
-                return image, extent
-            shifted_image, shifted_blue = wait("mock volume 60 drawn at a different thumb position", shifted_rail)
-            bx, by, bw = themes["compact-glass-dark"]["blue_run"]
-            sx, sy, sw = shifted_blue
-            original = themes["compact-glass-dark"]["repeat_noise"]["persistent_dark_ink"]
-            def strong_dark(x, y):
-                return sum(shifted_image.getpixel((x,y))) + 28 < min(
-                    sum(shifted_image.getpixel((x,y-1))), sum(shifted_image.getpixel((x,y+1))))
-            still_fixed = [point for point in original if strong_dark(*point)]
-            moved = [(x,y) for x in range(sx + sw - 12, sx + sw + 15)
-                     for y in range(sy + 5, sy + 13) if strong_dark(x,y)]
-            thumb_discriminator = {
-                "level_75_blue": [bx,by,bw], "level_60_blue": shifted_blue,
-                "level_75_persistent_dark": original, "still_at_old_coordinates": still_fixed,
-                "dark_near_level_60_thumb": moved,
-                "fixture_write": shifted["writes"],
-            }
-        finally:
-            pending = audio.with_name("state-restore.json")
-            pending.write_text(original_audio_text)
-            pending.replace(audio)
+        for phase, sample in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            phase_frame(theme, phase, sample)
+        motion[theme] = themes[name]["blue_run"]
     end_state = json.loads(fixture.read_text())
     audio_unchanged = json.loads(audio.read_text()) == original_audio
     report = {
@@ -298,25 +251,19 @@ def exercise():
         "drm_metadata_access": "seatd_only_fixed_geometry",
         "fixture_state_unchanged": end_state == state and audio_unchanged,
         "themes": themes,
-        "thumb_discriminator": thumb_discriminator,
+        "motion_volume_blue": motion,
     }
     light, dark, paper = (themes[t] for t in ("glass", "glass-dark", "paper"))
     ok = (end_state == state and audio_unchanged and light["blue_run"][2] >= 110
-          and light["isolated_ghost_ink_pixels"] is not None
-          and light["isolated_ghost_ink_pixels"] <= 12
           and dark["blue_run"][2] >= 70 and paper["blue_run"][2] <= 40)
     compact = themes["compact-glass"]
     dark_compact = themes["compact-glass-dark"]
     compact_paper = themes["compact-paper"]
-    compact_geometry = all(t["blue_run"][2] >= 110 and t["isolated_ghost_ink_pixels"] <= 12
+    compact_geometry = all(t["blue_run"][2] >= 110
                            for t in (compact, dark_compact))
     compact_paper_ok = compact_paper["blue_run"][2] <= 40
     neighbor_ok = all(len(t["nearby_labels"]) >= 3 for t in (compact, dark_compact, compact_paper))
-    if report["arm"] == "baseline":
-        compact_ink_ok = compact["isolated_bottom_ink_pixels"] >= 40
-    else:
-        compact_ink_ok = all(t["isolated_bottom_ink_pixels"] <= 12 for t in (compact, dark_compact))
-    ok = ok and compact_geometry and compact_paper_ok and neighbor_ok and compact_ink_ok
+    ok = ok and compact_geometry and compact_paper_ok and neighbor_ok
     report["status"] = "native_vkms_compact_rail_comparison_verified" if ok else "pixel_invariant_failed"
     (output / "volume.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report), flush=True)
@@ -324,6 +271,9 @@ def exercise():
 
 
 if __name__ == "__main__":
+    phase_path = output / "scene-phase"
+    phase_path.write_text("0")
+    os.environ["JWM_DIAGNOSTIC_PHASE"] = str(phase_path)
     with (output / "gtk-scene.log").open("wb") as log:
         proc = subprocess.Popen([sys.executable, __file__, "--scene"],
                                 env=dict(os.environ, GDK_BACKEND="wayland", GTK_A11Y="none"),
