@@ -48,7 +48,7 @@ fn native_mixed_compare_text_scroll_diff_and_media_controls() {
         2,
         2,
         gtk::gdk::MemoryFormat::R8g8b8a8,
-        &glib::Bytes::from_owned(vec![255u8, 0, 0, 255].repeat(4)),
+        &glib::Bytes::from_owned([255u8, 0, 0, 255].repeat(4)),
         8,
     );
     red.save_to_png(local.join("local-image.png")).unwrap();
