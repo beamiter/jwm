@@ -294,6 +294,35 @@ pub(crate) struct PanelContents {
     pub(crate) fixed_items_clip: Option<Rect>,
 }
 
+/// Glass geometry and the exact span whose old block-glyph ink it replaces.
+pub(crate) struct BrightnessGlass {
+    pub(crate) track: Rect,
+    pub(crate) fill: Option<Rect>,
+    pub(crate) thumb: Rect,
+    pub(crate) ink_cutout: Rect,
+}
+
+/// Keep the surrounding text and any inherited clip; only this row's rail
+/// becomes native geometry. For all other rows this remains a single draw.
+pub(crate) fn brightness_text_clips(
+    texture: Rect,
+    clip: Option<Rect>,
+    cutout: Option<Rect>,
+) -> [Option<Option<Rect>>; 4] {
+    let outer = clip.unwrap_or(texture);
+    let Some([x, y, w, h]) = cutout.and_then(|mask| clip_rect(mask, outer)) else {
+        return [Some(clip), None, None, None];
+    };
+    let [ox, oy, ow, oh] = outer;
+    [
+        [ox, oy, ow, y - oy],
+        [ox, y + h, ow, oy + oh - y - h],
+        [ox, y, x - ox, h],
+        [x + w, y, ox + ow - x - w, h],
+    ]
+    .map(|rect| (rect[2] > 0.0 && rect[3] > 0.0).then_some(Some(rect)))
+}
+
 impl PanelContents {
     /// Origin/clip for a texture row; status rows follow the clipped list.
     pub(crate) fn row_origin(&self, row: usize) -> Option<([f32; 2], Option<Rect>)> {
@@ -308,6 +337,50 @@ impl PanelContents {
             origin[1] -= view.rows.saturating_sub(view.visible_rows) as f32 * self.row_height;
             Some((origin, self.fixed_items_clip))
         }
+    }
+
+    /// A guard or partially clipped row keeps its text rail. Do not replace
+    /// any ink until a complete visual control can fit inside the panel.
+    pub(crate) fn brightness_glass(
+        &self,
+        card: Rect,
+        rail: crate::backend::api::SystemUiBrightnessRail,
+        motion_enabled: bool,
+    ) -> Option<BrightnessGlass> {
+        let (origin, clip) = self.row_origin(rail.row)?;
+        let [start, width] = rail.span;
+        let x = origin[0] + start;
+        let row_y = origin[1] + TEXT_PAD + rail.row as f32 * self.row_height;
+        let left = (x - 1.0).floor();
+        let right = (x + width + 1.0).ceil();
+        // Brightness block glyphs can leave antialias ink one pixel above
+        // their nominal raster row on real Wayland output.
+        let top = row_y.round() - 1.0;
+        let bottom = (row_y + self.row_height).round();
+        let ink_cutout = [left, top, right - left, bottom - top];
+        if !ink_cutout.into_iter().all(f32::is_finite)
+            || width < 14.0
+            || self.row_height < 14.0
+            || clip_rect(ink_cutout, card) != Some(ink_cutout)
+            || clip.is_some_and(|bounds| clip_rect(ink_cutout, bounds) != Some(ink_cutout))
+        {
+            return None;
+        }
+        let level = f32::from(rail.percent.min(100)) / 100.0;
+        let center_y = (row_y + self.row_height * 0.5).round();
+        let fill = width * level;
+        let size = if rail.pressed && motion_enabled {
+            12.0
+        } else {
+            14.0
+        };
+        let thumb_x = (x + fill - size * 0.5).clamp(x, x + width - size);
+        Some(BrightnessGlass {
+            track: [x, center_y - 3.0, width, 6.0],
+            fill: (fill >= 2.0).then_some([x, center_y - 3.0, fill, 6.0]),
+            thumb: [thumb_x, center_y - size * 0.5, size, size],
+            ink_cutout,
+        })
     }
 
     pub(crate) fn texture_passes(&self) -> Vec<([f32; 2], Option<Rect>)> {
@@ -339,6 +412,61 @@ impl PanelContents {
 }
 
 /// Thumb origin for a drag at fraction `t` of `track`.
+#[test]
+fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
+    use crate::backend::api::SystemUiBrightnessRail;
+
+    let layout = PanelContents {
+        items: Some([10.0, 20.0]),
+        row_height: 18.0,
+        ..PanelContents::default()
+    };
+    let rail = SystemUiBrightnessRail {
+        row: 1,
+        span: [60.0, 100.0],
+        percent: 0,
+        pressed: true,
+    };
+    let card = [10.0, 20.0, 200.0, 70.0];
+    let left = layout.brightness_glass(card, rail, true).unwrap();
+    assert_eq!(left.track, [70.0, 46.0, 100.0, 6.0]);
+    assert_eq!(left.thumb, [70.0, 43.0, 12.0, 12.0]);
+    assert_eq!(left.ink_cutout, [69.0, 39.0, 102.0, 19.0]);
+    assert_eq!(left.fill, None);
+    let right = layout
+        .brightness_glass(
+            card,
+            SystemUiBrightnessRail {
+                percent: 100,
+                ..rail
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(right.thumb, [156.0, 42.0, 14.0, 14.0]);
+    assert_eq!(right.fill, Some(right.track));
+    assert_eq!(right.ink_cutout, left.ink_cutout);
+    assert_eq!(
+        brightness_text_clips(card, None, Some(left.ink_cutout)),
+        [
+            Some(Some([10.0, 20.0, 200.0, 19.0])),
+            Some(Some([10.0, 58.0, 200.0, 32.0])),
+            Some(Some([10.0, 39.0, 59.0, 19.0])),
+            Some(Some([171.0, 39.0, 39.0, 19.0])),
+        ]
+    );
+    let clipped = PanelContents {
+        list_viewport: Some(crate::backend::api::SystemUiListViewport {
+            rows: 2,
+            visible_rows: 1,
+            fraction: 0.0,
+        }),
+        list_clip: Some([10.0, 20.0, 200.0, 20.0]),
+        ..layout
+    };
+    assert!(clipped.brightness_glass(card, rail, true).is_none());
+}
+
 #[must_use]
 pub(crate) fn scroll_thumb_at(track: Rect, thumb: Rect, t: f32) -> Rect {
     let t = if t.is_finite() {

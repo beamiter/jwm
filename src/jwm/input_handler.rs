@@ -296,7 +296,10 @@ fn use_control_center_title_fallback(title: &mut String, has_glyph: impl FnOnce(
     }
 }
 
-fn use_control_center_setting_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+fn use_control_center_setting_icon_fallback(
+    row: &mut String,
+    has_glyph: impl FnOnce(char) -> bool,
+) {
     let (decoration, fallback) = if row.starts_with("\u{f186}  Night Light") {
         ('\u{f186}', "*")
     } else if row.starts_with("\u{f1f6}  Do Not Disturb") {
@@ -332,9 +335,18 @@ fn quick_setting_icon_fallback_preserves_the_state_and_unrelated_rows() {
 #[test]
 fn setting_icon_fallback_preserves_bar_geometry_labels_and_values() {
     for (row, expected) in [
-        ("\u{f108}  Bar edge · screen 1     [ left ]", "=  Bar edge · screen 1     [ left ]"),
-        ("\u{f07d}  Bar size · all screens    42 px", "|  Bar size · all screens    42 px"),
-        ("\u{f065}  Bar margin · all screens  5 px", "#  Bar margin · all screens  5 px"),
+        (
+            "\u{f108}  Bar edge · screen 1     [ left ]",
+            "=  Bar edge · screen 1     [ left ]",
+        ),
+        (
+            "\u{f07d}  Bar size · all screens    42 px",
+            "|  Bar size · all screens    42 px",
+        ),
+        (
+            "\u{f065}  Bar margin · all screens  5 px",
+            "#  Bar margin · all screens  5 px",
+        ),
     ] {
         let mut rendered = row.to_owned();
         use_control_center_setting_icon_fallback(&mut rendered, |_| true);
@@ -655,6 +667,20 @@ impl Jwm {
                 // launcher was scrolled to no longer describes what is drawn.
                 parts.scroll = None;
             }
+            let brightness_rail = if self.features.system_ui.is_control_center() {
+                let config = CONFIG.load();
+                let font = config.system_ui_font();
+                self.features.system_ui.brightness_rail(
+                    parts.items.len(),
+                    font,
+                    crate::backend::compositor_font::ui_font_pixel_size(font),
+                    self.control_slider_drag.is_some_and(|drag| {
+                        drag.kind == crate::jwm::features::ControlKind::Brightness
+                    }),
+                )
+            } else {
+                None
+            };
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,
@@ -710,6 +736,7 @@ impl Jwm {
                 touchpad_swipe_id: self.touchpad_switcher_id(),
                 query_selected: self.system_ui_query_replace,
                 scroll_drag_t: self.system_ui_scroll_drag_t,
+                brightness_rail,
                 list_viewport: parts
                     .scroll
                     .and_then(|_| self.features.system_ui.list_viewport()),
