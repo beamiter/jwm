@@ -89,7 +89,8 @@ type Evaluate = unsafe extern "C" fn(
     SchemeHandler3,
     Pointer,
 );
-type FinishEvaluate = unsafe extern "C" fn(Pointer, Pointer, *mut *mut glib::ffi::GError) -> Pointer;
+type FinishEvaluate =
+    unsafe extern "C" fn(Pointer, Pointer, *mut *mut glib::ffi::GError) -> Pointer;
 type JavaScriptString = unsafe extern "C" fn(Pointer) -> *mut c_char;
 
 struct Api {
@@ -171,7 +172,10 @@ fn api() -> Option<&'static Api> {
             settings: symbol!(GetObject, "webkit_web_view_get_settings"),
             load_html: symbol!(LoadHtml, "webkit_web_view_load_html"),
             stop: symbol!(Notify, "webkit_web_view_stop_loading"),
-            action: symbol!(GetObject, "webkit_navigation_policy_decision_get_navigation_action"),
+            action: symbol!(
+                GetObject,
+                "webkit_navigation_policy_decision_get_navigation_action"
+            ),
             navigation_request: symbol!(GetObject, "webkit_navigation_action_get_request"),
             request_uri: symbol!(GetString, "webkit_uri_request_get_uri"),
             policy_ignore: symbol!(Notify, "webkit_policy_decision_ignore"),
@@ -181,7 +185,10 @@ fn api() -> Option<&'static Api> {
             respond: symbol!(Respond, "webkit_uri_scheme_request_finish_with_response"),
             respond_error: symbol!(RespondError, "webkit_uri_scheme_request_finish_error"),
             response: symbol!(NewResponse, "webkit_uri_scheme_response_new"),
-            response_type: symbol!(SetResponseType, "webkit_uri_scheme_response_set_content_type"),
+            response_type: symbol!(
+                SetResponseType,
+                "webkit_uri_scheme_response_set_content_type"
+            ),
             response_headers: symbol!(Respond, "webkit_uri_scheme_response_set_http_headers"),
             headers_new: symbol!(NewHeaders, "soup_message_headers_new"),
             header_add: symbol!(AddHeader, "soup_message_headers_append"),
