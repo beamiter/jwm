@@ -1,6 +1,6 @@
 #![cfg(all(target_os = "linux", feature = "text-index"))]
 
-use jwm_content_index::Kind;
+use jwm_content_index::{Kind, TEXT_BODY_INDEX_BYTES};
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
     anchors::{AnchorResolution, AnchorUnavailable, SourceUnavailable},
@@ -47,8 +47,12 @@ fn scoped_code_and_log_hits_open_and_capture_their_verified_sources() {
     let code = Path::new(OsStr::from_bytes(b"probe-\xff.rs"));
     let log = Path::new("compile.log");
     const LINE: &str = "##[error] pipeline-marker 链接失败";
-    let tail = "build details\r\n".repeat(5_000);
-    let log_text = format!("build begin\r\n{LINE}\r\nbuild ended\r\n{tail}");
+    let filler = "build details\r\n";
+    let head = filler.repeat(5_000);
+    let tail = filler.repeat(TEXT_BODY_INDEX_BYTES / filler.len() + 1);
+    let log_text = format!(
+        "build begin\r\n{LINE}\r\nbuild ended\r\n{head}deep-log-evidence\r\n{tail}outside-index-evidence\r\n"
+    );
     let code_text = "// pipeline-marker\nfn main() {}\n";
     fs::write(source.join(code), code_text).unwrap();
     fs::write(source.join(log), &log_text).unwrap();
@@ -98,6 +102,21 @@ fn scoped_code_and_log_hits_open_and_capture_their_verified_sources() {
     assert_eq!(log_hit.relative_path(), log);
     assert_eq!(code_hit.text_body_is_truncated(), Some(false));
     assert_eq!(log_hit.text_body_is_truncated(), Some(true));
+    assert_eq!(
+        index
+            .search(&store, space, "deep-log-evidence", &cancel)
+            .unwrap()
+            .hits[0]
+            .relative_path(),
+        log
+    );
+    assert!(
+        index
+            .search(&store, space, "outside-index-evidence", &cancel)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
     assert!(matches!(
         index.confirm(&store, private, log_hit, &cancel),
         Err(TextIndexError::RootNotAuthorized)

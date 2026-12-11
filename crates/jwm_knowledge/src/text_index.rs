@@ -12,17 +12,21 @@ mod tag_rank;
 use crate::{
     local_source,
     store::{
-        ExcerptSearchCursor, ExcerptSearchHit, ExcerptSearchKind, Root, SpaceId, Store, StoreError,
+        ExcerptSearchCursor, ExcerptSearchHit, ExcerptSearchKind, Root, SearchMetadataPredicate,
+        SpaceId, Store, StoreError,
     },
 };
 use jwm_content_index::{
-    Hit, Kind, RankedResearchRequest, ResearchRank, Root as IndexRoot, SEARCH_QUERY_MAX_BYTES,
-    SEARCH_RESULT_LIMIT, Scan, Scope, Store as Catalog, literal_search_tag, research_terms,
+    Hit, Kind, QuestionAfter, QuestionRanking, QuestionRequest, QuestionTokenizer,
+    RankedResearchRequest, ResearchRank, Root as IndexRoot, SEARCH_QUERY_MAX_BYTES,
+    SEARCH_RESULT_LIMIT, Scan, Scope, Store as Catalog, cjk_question_terms, literal_search_tag,
+    research_terms,
 };
 use jwm_file_core::{Cancellation, DirectoryHandle, PreviewSource};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     fmt,
     fs::{self, DirBuilder},
     io::{self, Read},
@@ -31,7 +35,7 @@ use std::{
         fs::{DirBuilderExt, MetadataExt},
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
@@ -124,6 +128,7 @@ pub struct TextHit {
     hit: Hit,
     rank: ResearchRank,
     fields: MatchFields,
+    question_tokenizer: Option<QuestionTokenizer>,
 }
 
 impl TextHit {
@@ -134,11 +139,17 @@ impl TextHit {
             hit,
             rank: ResearchRank::Lexical,
             fields: MatchFields::default(),
+            question_tokenizer: None,
         }
     }
 
     pub fn match_fields(&self) -> &MatchFields {
         &self.fields
+    }
+
+    /// Tokenization actually used to rank this lexical question hit.
+    pub fn question_tokenizer(&self) -> Option<QuestionTokenizer> {
+        self.question_tokenizer
     }
 
     pub fn is_exact_name_match(&self) -> bool {
@@ -149,7 +160,10 @@ impl TextHit {
     }
 
     pub fn ranks_before_saved_excerpts(&self) -> bool {
-        self.rank < ResearchRank::Lexical
+        matches!(
+            self.rank,
+            ResearchRank::ExactTitle | ResearchRank::ExactFilename | ResearchRank::ExactTag
+        )
     }
 
     pub fn kind(&self) -> Kind {
@@ -212,6 +226,7 @@ pub struct TextSearchPage {
 pub struct TextSearchCursor {
     snapshot: Arc<SearchSnapshot>,
     after: Option<PageKey>,
+    ranking: Option<Arc<QuestionRanking>>,
 }
 
 impl TextSearchCursor {
@@ -220,6 +235,7 @@ impl TextSearchCursor {
         Self {
             snapshot: self.snapshot.clone(),
             after: None,
+            ranking: self.ranking.clone(),
         }
     }
 }
@@ -231,12 +247,14 @@ struct SearchSnapshot {
     query: String,
     authorization: i64,
     metadata_revision: Option<i64>,
+    question: Option<QuestionTokenizer>,
     roots: Vec<RootGeneration>,
 }
 
 #[derive(Clone, Debug)]
 struct PageKey {
     rank: ResearchRank,
+    score: Option<f64>,
     root: PathBuf,
     relative: PathBuf,
 }
@@ -262,6 +280,33 @@ struct MatchingPdfText {
 /// Return the free text from a search, without its structured filter values.
 pub fn search_text(query: &str) -> Result<Cow<'_, str>> {
     Ok(query::parse(query)?.text)
+}
+
+/// Terms used to rank a natural-language question, with search facets removed.
+pub fn search_question_terms(query: &str) -> Result<Option<Vec<String>>> {
+    let query = query::parse(query)?;
+    Ok(question_terms(&query.text))
+}
+
+/// Exact quoted spans in the free-text query, with facets removed.
+/// None denotes malformed quotes and leaves the query on its literal path.
+pub fn search_required_phrases(query: &str) -> Result<Option<Vec<String>>> {
+    let query = query::parse(query)?;
+    Ok(query::required_phrases(&query.text))
+}
+
+#[cfg(feature = "semantic-index")]
+pub(crate) fn answer_query(
+    question: &str,
+    max_bytes: usize,
+) -> Result<(Cow<'_, str>, Vec<String>)> {
+    let query = query::parse_with_limit(question, max_bytes)?;
+    let terms = question_terms(&query.text).unwrap_or_else(|| research_terms(&query.text));
+    Ok((query.text, terms))
+}
+
+fn question_terms(text: &str) -> Option<Vec<String>> {
+    query::question_terms(text).map(|terms| cjk_question_terms(text).unwrap_or(terms))
 }
 
 /// Whether editing a saved source record can change these search results.
@@ -345,6 +390,71 @@ struct RootGeneration {
     state: RootState,
     database: Option<DatabaseIdentity>,
     scope: Option<Scope>,
+}
+
+// Keep only aggregate scoring weights, keyed by the exact catalog witnesses
+// and a digest of the terms. Result rows and source grants are always reread.
+struct CachedQuestionRanking {
+    terms: [u8; 32],
+    roots: Vec<RootGeneration>,
+    weights: Arc<QuestionRanking>,
+}
+
+const QUESTION_RANKING_CACHE_SIZE: usize = 32;
+static QUESTION_RANKINGS: Mutex<VecDeque<CachedQuestionRanking>> = Mutex::new(VecDeque::new());
+
+fn question_ranking(
+    terms: &[String],
+    tokenizer: QuestionTokenizer,
+    opened: &[(RootGeneration, Option<Catalog>)],
+    cancel: &Cancellation,
+) -> Result<Arc<QuestionRanking>> {
+    let mut key = Sha256::new();
+    key.update([match tokenizer {
+        QuestionTokenizer::Trigram => 0,
+        QuestionTokenizer::HanBigram => 1,
+        QuestionTokenizer::EnglishPorter => 2,
+    }]);
+    for term in terms {
+        key.update((term.len() as u64).to_le_bytes());
+        key.update(term.as_bytes());
+    }
+    let key: [u8; 32] = key.finalize().into();
+    let indexed = opened
+        .iter()
+        .filter(|(root, _)| root.state == RootState::Indexed);
+    if let Ok(mut cached) = QUESTION_RANKINGS.lock()
+        && let Some(position) = cached.iter().position(|entry| {
+            entry.terms == key && entry.roots.iter().eq(indexed.clone().map(|(root, _)| root))
+        })
+        && let Some(entry) = cached.remove(position)
+    {
+        let weights = entry.weights.clone();
+        cached.push_front(entry);
+        return Ok(weights);
+    }
+    let mut statistics = Vec::new();
+    for (generation, catalog) in indexed.clone() {
+        check_active(cancel)?;
+        let scope = generation
+            .scope
+            .as_ref()
+            .ok_or(TextIndexError::CursorExpired)?;
+        let catalog = catalog.as_ref().ok_or(TextIndexError::CursorExpired)?;
+        let stats = catalog.question_statistics(scope, terms, tokenizer, cancel);
+        check_active(cancel)?;
+        statistics.push(stats?.ok_or(TextIndexError::CursorExpired)?);
+    }
+    let weights = Arc::new(QuestionRanking::from_catalogs(&statistics, terms.len())?);
+    if let Ok(mut cached) = QUESTION_RANKINGS.lock() {
+        cached.push_front(CachedQuestionRanking {
+            terms: key,
+            roots: indexed.map(|(root, _)| root.clone()).collect(),
+            weights: weights.clone(),
+        });
+        cached.truncate(QUESTION_RANKING_CACHE_SIZE);
+    }
+    Ok(weights)
 }
 
 /// A published catalog revision in an exact, currently authorized space.
@@ -568,6 +678,8 @@ impl TextIndex {
             });
         }
         let tags = &parsed.metadata.tags;
+        let required_phrases = query::required_phrases(&parsed.text).unwrap_or_default();
+        let mut question_terms = query::question_terms(&parsed.text);
         let exact_tag = literal_search_tag(&parsed.text);
         let metadata_revision =
             (parsed.filters_metadata() || !tags.is_empty() || exact_tag.is_some())
@@ -618,25 +730,25 @@ impl TextIndex {
             return Err(TextIndexError::CursorExpired);
         }
 
-        let mut generations = Vec::with_capacity(roots.len());
+        let mut opened_roots = Vec::with_capacity(roots.len());
         let mut search = TextSearch::default();
         for (index, root) in roots.iter().enumerate() {
             check_active(cancel)?;
-            let generation =
-                self.root_generation(root, snapshot.map(|snapshot| &snapshot.roots[index]))?;
+            let (generation, catalog) =
+                self.open_root_generation(root, snapshot.map(|snapshot| &snapshot.roots[index]))?;
             match generation.state {
                 RootState::Unavailable => search.unavailable_roots.push(root.clone()),
                 RootState::Unindexed => search.unindexed_roots.push(root.clone()),
                 RootState::Indexed => {}
             }
-            generations.push(generation);
+            opened_roots.push((generation, catalog));
         }
 
         let mut indexes = Vec::new();
         let rank_names = !parsed.text.trim().is_empty();
-        for generation in generations
+        for (generation, catalog) in opened_roots
             .iter()
-            .filter(|root| root.state == RootState::Indexed)
+            .filter(|(generation, _)| generation.state == RootState::Indexed)
         {
             check_active(cancel)?;
             let root = &generation.root;
@@ -644,9 +756,7 @@ impl TextIndex {
                 .scope
                 .as_ref()
                 .ok_or(TextIndexError::CursorExpired)?;
-            let catalog = self
-                .existing_catalog(root)?
-                .ok_or(TextIndexError::CursorExpired)?;
+            let catalog = catalog.as_ref().ok_or(TextIndexError::CursorExpired)?;
             let authored_tags = if (tags.is_empty() && exact_tag.is_none())
                 || parsed.kind.is_some_and(|kind| kind != Kind::Note)
             {
@@ -660,150 +770,437 @@ impl TextIndex {
                 }
                 ready
             };
-            let names_ready = rank_names
-                && catalog
-                    .research_relevance_current(scope)?
-                    .ok_or(TextIndexError::CursorExpired)?;
+            let (names_ready, exact_name_present) = if rank_names {
+                catalog
+                    .research_name_presence(scope, &parsed.text)?
+                    .ok_or(TextIndexError::CursorExpired)?
+            } else {
+                (false, false)
+            };
             if rank_names && !names_ready {
                 search.unranked_roots.push(root.clone());
             }
-            indexes.push((root, scope, catalog, authored_tags, names_ready));
+            indexes.push((
+                root,
+                scope,
+                catalog,
+                authored_tags,
+                (names_ready, exact_name_present),
+            ));
         }
         let result_limit = limit;
         let key = cursor.and_then(|cursor| cursor.after.as_ref());
-        'ranks: for rank in [
-            ResearchRank::ExactTitle,
-            ResearchRank::ExactFilename,
-            ResearchRank::ExactTag,
-            ResearchRank::Lexical,
-        ] {
-            if key.is_some_and(|key| rank < key.rank) {
-                continue;
+        if question_terms.is_some() {
+            'names: for rank in [ResearchRank::ExactTitle, ResearchRank::ExactFilename] {
+                for (root, scope, catalog, authored_tags, (_, exact_name_present)) in &indexes {
+                    if !exact_name_present {
+                        continue;
+                    }
+                    let mut after = None;
+                    loop {
+                        check_active(cancel)?;
+                        let page = catalog
+                            .search_research_rank_page(
+                                scope,
+                                RankedResearchRequest {
+                                    query: &parsed.text,
+                                    kind: parsed.kind,
+                                    tags: if *authored_tags { tags } else { &[] },
+                                    include_non_markdown: true,
+                                    rank,
+                                    after_relative: after.as_deref(),
+                                    limit: SEARCH_RESULT_LIMIT,
+                                },
+                            )?
+                            .ok_or(TextIndexError::CursorExpired)?;
+                        for ranked in &page.hits {
+                            if !required_phrases.is_empty()
+                                && catalog
+                                    .research_hit_at_with_constraints(
+                                        scope,
+                                        ranked.hit.relative_path(),
+                                        &[],
+                                        &required_phrases,
+                                    )?
+                                    .is_none()
+                            {
+                                continue;
+                            }
+                            if matches_lexical_facets(
+                                root,
+                                &ranked.hit,
+                                *authored_tags,
+                                tags,
+                                &mut predicate,
+                                &mut tagged_predicate,
+                                cancel,
+                            )? {
+                                question_terms = None;
+                                break 'names;
+                            }
+                        }
+                        if !page.has_more {
+                            break;
+                        }
+                        after = Some(
+                            page.hits
+                                .last()
+                                .ok_or(TextIndexError::CursorExpired)?
+                                .hit
+                                .relative_path()
+                                .to_path_buf(),
+                        );
+                    }
+                }
             }
-            for (root, scope, catalog, authored_tags, names_ready) in &indexes {
-                if (matches!(rank, ResearchRank::ExactTitle | ResearchRank::ExactFilename)
-                    && !names_ready)
-                    || (rank == ResearchRank::ExactTag && exact_tag.is_none())
-                {
+        }
+        let cjk =
+            if question_terms.is_some() && indexes.iter().all(|(_, _, _, _, (ready, _))| *ready) {
+                cjk_question_terms(&parsed.text)
+            } else {
+                None
+            };
+        let mut english_ready = true;
+        if question_terms.is_some() && cjk.is_none() {
+            for (_, _, catalog, _, _) in &indexes {
+                check_active(cancel)?;
+                if !catalog.english_question_available()? {
+                    english_ready = false;
+                    break;
+                }
+            }
+        }
+        let question = question_terms.as_ref().map(|_| {
+            if cjk.is_some() {
+                QuestionTokenizer::HanBigram
+            } else if !english_ready || cjk_question_terms(&parsed.text).is_some() {
+                // Older roots need a refresh before their Han postings are
+                // complete, and full catalogs can defer English postings.
+                // Preserve their previous literal trigram fallback.
+                QuestionTokenizer::Trigram
+            } else {
+                QuestionTokenizer::EnglishPorter
+            }
+        });
+        if snapshot.is_some_and(|snapshot| snapshot.question != question) {
+            return Err(TextIndexError::CursorExpired);
+        }
+        let keyword = parsed.text.trim();
+        let keyword_terms = (question.is_none()
+            && keyword.chars().count() >= 3
+            && keyword.chars().all(char::is_alphanumeric))
+        .then(|| vec![keyword.to_owned()]);
+        if question.is_none() {
+            'ranks: for rank in [
+                ResearchRank::ExactTitle,
+                ResearchRank::ExactFilename,
+                ResearchRank::ExactTag,
+                ResearchRank::ExactPhrase,
+                ResearchRank::Lexical,
+            ] {
+                if rank == ResearchRank::Lexical && keyword_terms.is_some() {
+                    break 'ranks;
+                }
+                if key.is_some_and(|key| rank < key.rank) {
                     continue;
                 }
-                check_active(cancel)?;
-                let mut after = if let Some(key) = key.filter(|key| key.rank == rank) {
-                    match root
-                        .path
-                        .as_os_str()
-                        .as_bytes()
-                        .cmp(key.root.as_os_str().as_bytes())
+                for (root, scope, catalog, authored_tags, (names_ready, exact_name_present)) in
+                    &indexes
+                {
+                    if (matches!(rank, ResearchRank::ExactTitle | ResearchRank::ExactFilename)
+                        && !exact_name_present)
+                        || (rank == ResearchRank::ExactTag && exact_tag.is_none())
+                        || (rank == ResearchRank::ExactPhrase
+                            && (!names_ready || research_terms(&parsed.text).len() < 2))
                     {
-                        std::cmp::Ordering::Less => continue,
-                        std::cmp::Ordering::Equal => Some(key.relative.clone()),
-                        std::cmp::Ordering::Greater => None,
+                        continue;
                     }
-                } else {
-                    None
-                };
-                let post_filter = predicate.is_some()
-                    || tagged_predicate.is_some()
-                    || rank == ResearchRank::ExactTag
-                    || (rank == ResearchRank::Lexical && exact_tag_predicate.is_some());
-                loop {
                     check_active(cancel)?;
-                    let limit = if post_filter {
-                        SEARCH_RESULT_LIMIT
-                    } else {
-                        (result_limit - search.hits.len()).max(1)
-                    };
-                    let request = RankedResearchRequest {
-                        query: &parsed.text,
-                        kind: parsed.kind,
-                        tags: if *authored_tags { tags } else { &[] },
-                        include_non_markdown: true,
-                        rank,
-                        after_relative: after.as_deref(),
-                        limit,
-                    };
-                    let (matches, next) = if rank == ResearchRank::ExactTag
-                        && let Some(saved) = &saved_exact_tag
-                    {
-                        saved.page(root, scope, catalog, request)?
-                    } else {
-                        let page = catalog
-                            .search_research_rank_page(scope, request)?
-                            .ok_or(TextIndexError::CursorExpired)?;
-                        let next = if page.has_more {
-                            Some(
-                                page.hits
-                                    .last()
-                                    .ok_or(TextIndexError::CursorExpired)?
-                                    .hit
-                                    .relative_path()
-                                    .to_path_buf(),
-                            )
-                        } else {
-                            None
-                        };
-                        (page.hits, next)
-                    };
-                    for ranked in matches {
-                        let jwm_content_index::RankedResearchHit { hit, mut fields } = ranked;
-                        let saved_tags = !tags.is_empty() && !hit.is_markdown();
-                        if !tags.is_empty() && !saved_tags && !authored_tags {
-                            continue;
+                    let mut after = if let Some(key) = key.filter(|key| key.rank == rank) {
+                        match root
+                            .path
+                            .as_os_str()
+                            .as_bytes()
+                            .cmp(key.root.as_os_str().as_bytes())
+                        {
+                            std::cmp::Ordering::Less => continue,
+                            std::cmp::Ordering::Equal => Some(key.relative.clone()),
+                            std::cmp::Ordering::Greater => None,
                         }
-                        let candidate_filter = if saved_tags {
-                            &mut tagged_predicate
+                    } else {
+                        None
+                    };
+                    let post_filter = predicate.is_some()
+                        || tagged_predicate.is_some()
+                        || rank == ResearchRank::ExactTag
+                        || !required_phrases.is_empty()
+                        || (matches!(rank, ResearchRank::ExactPhrase | ResearchRank::Lexical)
+                            && exact_tag_predicate.is_some());
+                    loop {
+                        check_active(cancel)?;
+                        let limit = if post_filter {
+                            SEARCH_RESULT_LIMIT
                         } else {
-                            &mut predicate
+                            (result_limit - search.hits.len()).max(1)
                         };
-                        if let Some(predicate) = candidate_filter {
-                            check_active(cancel)?;
-                            let Some(binding) = predicate.matches_path(&hit.path())? else {
-                                continue;
+                        let request = RankedResearchRequest {
+                            query: &parsed.text,
+                            kind: parsed.kind,
+                            tags: if *authored_tags { tags } else { &[] },
+                            include_non_markdown: true,
+                            rank,
+                            after_relative: after.as_deref(),
+                            limit,
+                        };
+                        let (matches, next) = if rank == ResearchRank::ExactTag
+                            && let Some(saved) = &saved_exact_tag
+                        {
+                            saved.page(root, scope, catalog, request)?
+                        } else {
+                            let page = catalog
+                                .search_research_rank_page(scope, request)?
+                                .ok_or(TextIndexError::CursorExpired)?;
+                            let next = if page.has_more {
+                                Some(
+                                    page.hits
+                                        .last()
+                                        .ok_or(TextIndexError::CursorExpired)?
+                                        .hit
+                                        .relative_path()
+                                        .to_path_buf(),
+                                )
+                            } else {
+                                None
                             };
-                            if !matches_source_binding(
+                            (page.hits, next)
+                        };
+                        for ranked in matches {
+                            let jwm_content_index::RankedResearchHit { hit, mut fields } = ranked;
+                            if !required_phrases.is_empty()
+                                && catalog
+                                    .research_hit_at_with_constraints(
+                                        scope,
+                                        hit.relative_path(),
+                                        &[],
+                                        &required_phrases,
+                                    )?
+                                    .is_none()
+                            {
+                                continue;
+                            }
+                            let saved_tags = !tags.is_empty() && !hit.is_markdown();
+                            if !matches_lexical_facets(
                                 root,
                                 &hit,
-                                &binding.source_identity,
+                                *authored_tags,
+                                tags,
+                                &mut predicate,
+                                &mut tagged_predicate,
                                 cancel,
                             )? {
                                 continue;
                             }
+                            if matches!(rank, ResearchRank::ExactPhrase | ResearchRank::Lexical)
+                                && let Some(predicate) = &mut exact_tag_predicate
+                                && let Some(binding) = predicate.matches_path(&hit.path())?
+                                && matches_source_binding(
+                                    root,
+                                    &hit,
+                                    &binding.source_identity,
+                                    cancel,
+                                )?
+                            {
+                                continue;
+                            }
+                            if search.hits.len() == result_limit {
+                                search.has_more = true;
+                                break 'ranks;
+                            }
+                            if saved_tags {
+                                fields.insert(MatchField::Tag);
+                            }
+                            search.hits.push(TextHit {
+                                space,
+                                root: (*root).clone(),
+                                hit,
+                                rank,
+                                fields,
+                                question_tokenizer: None,
+                            });
                         }
-                        if rank == ResearchRank::Lexical
-                            && let Some(predicate) = &mut exact_tag_predicate
-                            && let Some(binding) = predicate.matches_path(&hit.path())?
-                            && matches_source_binding(root, &hit, &binding.source_identity, cancel)?
-                        {
-                            continue;
-                        }
-                        if search.hits.len() == result_limit {
+                        let Some(next) = next else { break };
+                        if !post_filter {
                             search.has_more = true;
                             break 'ranks;
                         }
-                        if saved_tags {
-                            fields.insert(MatchField::Tag);
-                        }
-                        search.hits.push(TextHit {
-                            space,
-                            root: (*root).clone(),
-                            hit,
-                            rank,
-                            fields,
-                        });
+                        after = Some(next);
                     }
-                    let Some(next) = next else { break };
-                    if !post_filter {
-                        search.has_more = true;
-                        break 'ranks;
-                    }
-                    after = Some(next);
                 }
             }
         }
 
-        for generation in &generations {
+        let mut last_score = None;
+        let mut compiled_ranking = cursor.and_then(|cursor| cursor.ranking.clone());
+        let scored_terms = cjk.or(question_terms).or(keyword_terms);
+        if !search.has_more
+            && let Some(terms) = scored_terms
+        {
+            let tokenizer = question.unwrap_or(QuestionTokenizer::Trigram);
+            let limit = result_limit - search.hits.len();
+            if compiled_ranking.is_none() && indexes.len() > 1 {
+                compiled_ranking =
+                    Some(question_ranking(&terms, tokenizer, &opened_roots, cancel)?);
+            }
+            let mut candidates = Vec::new();
+            let mut root_has_more = false;
+            let post_filter = predicate.is_some()
+                || tagged_predicate.is_some()
+                || !tags.is_empty()
+                || (question.is_none() && exact_tag_predicate.is_some());
+            let key = key.filter(|key| key.rank == ResearchRank::Lexical);
+            for (root, scope, catalog, authored_tags, _) in &indexes {
+                let mut local_after = None::<(f64, PathBuf)>;
+                let mut retained = 0;
+                loop {
+                    check_active(cancel)?;
+                    let after = local_after
+                        .as_ref()
+                        .map(|(score, path)| QuestionAfter {
+                            score: *score,
+                            root_order: std::cmp::Ordering::Equal,
+                            relative: path,
+                        })
+                        .or_else(|| {
+                            key.map(|key| QuestionAfter {
+                                score: key.score.unwrap_or(f64::NAN),
+                                root_order: root
+                                    .path
+                                    .as_os_str()
+                                    .as_bytes()
+                                    .cmp(key.root.as_os_str().as_bytes()),
+                                relative: &key.relative,
+                            })
+                        });
+                    let request = QuestionRequest {
+                        terms: &terms,
+                        tokenizer,
+                        kind: parsed.kind,
+                        tags: if *authored_tags { tags } else { &[] },
+                        include_non_markdown: true,
+                        ranking: compiled_ranking.as_deref(),
+                        required_phrases: &required_phrases,
+                        after,
+                        limit: if post_filter {
+                            SEARCH_RESULT_LIMIT
+                        } else {
+                            limit.max(1)
+                        },
+                        cancel,
+                    };
+                    let page = if question.is_some() {
+                        catalog.search_research_question_page(scope, request)
+                    } else {
+                        catalog.search_research_literal_page(scope, request)
+                    };
+                    check_active(cancel)?;
+                    let page = page?.ok_or(TextIndexError::CursorExpired)?;
+                    let next = page.hits.last().map(|scored| {
+                        (
+                            scored.score,
+                            scored.ranked.hit.relative_path().to_path_buf(),
+                        )
+                    });
+                    for mut scored in page.hits {
+                        let hit = &scored.ranked.hit;
+                        let saved_tags = !tags.is_empty() && !hit.is_markdown();
+                        if !matches_lexical_facets(
+                            root,
+                            hit,
+                            *authored_tags,
+                            tags,
+                            &mut predicate,
+                            &mut tagged_predicate,
+                            cancel,
+                        )? {
+                            continue;
+                        }
+                        if question.is_none()
+                            && let Some(predicate) = &mut exact_tag_predicate
+                            && let Some(binding) = predicate.matches_path(&hit.path())?
+                            && matches_source_binding(root, hit, &binding.source_identity, cancel)?
+                        {
+                            continue;
+                        }
+                        if saved_tags {
+                            scored.ranked.fields.insert(MatchField::Tag);
+                        }
+                        retained += 1;
+                        candidates.push(((*root).clone(), scored));
+                        if retained > limit {
+                            break;
+                        }
+                    }
+                    if retained > limit {
+                        root_has_more = true;
+                        break;
+                    }
+                    if !post_filter {
+                        root_has_more |= page.has_more;
+                        break;
+                    }
+                    if !page.has_more {
+                        break;
+                    }
+                    local_after = Some(next.ok_or(TextIndexError::CursorExpired)?);
+                }
+            }
+            candidates.sort_by(|(left_root, left), (right_root, right)| {
+                left.score
+                    .total_cmp(&right.score)
+                    .then_with(|| {
+                        left_root
+                            .path
+                            .as_os_str()
+                            .as_bytes()
+                            .cmp(right_root.path.as_os_str().as_bytes())
+                    })
+                    .then_with(|| {
+                        left.ranked
+                            .hit
+                            .relative_path()
+                            .as_os_str()
+                            .as_bytes()
+                            .cmp(right.ranked.hit.relative_path().as_os_str().as_bytes())
+                    })
+            });
+            search.has_more = root_has_more || candidates.len() > limit;
+            for (root, scored) in candidates.into_iter().take(limit) {
+                last_score = Some(scored.score);
+                search.hits.push(TextHit {
+                    space,
+                    root,
+                    hit: scored.ranked.hit,
+                    rank: ResearchRank::Lexical,
+                    fields: scored.ranked.fields,
+                    question_tokenizer: question,
+                });
+            }
+        }
+
+        for (generation, catalog) in &opened_roots {
             check_active(cancel)?;
-            self.root_generation(&generation.root, Some(generation))?;
+            let directory = self.catalog_directory(&generation.root);
+            let database = database_identity(&directory)?;
+            if database != generation.database
+                || Self::catalog_generation(
+                    &generation.root,
+                    &directory,
+                    database,
+                    catalog.as_ref(),
+                )? != *generation
+            {
+                return Err(TextIndexError::CursorExpired);
+            }
         }
         check_active(cancel)?;
         if store.root_authorization(space)? != (authorization, roots) {
@@ -824,14 +1221,20 @@ impl TextIndex {
                         query: query.to_owned(),
                         authorization,
                         metadata_revision,
-                        roots: generations,
+                        question,
+                        roots: opened_roots
+                            .into_iter()
+                            .map(|(generation, _)| generation)
+                            .collect(),
                     })
                 }),
                 after: Some(PageKey {
                     rank: last.rank,
+                    score: last_score,
                     root: last.root.path.clone(),
                     relative: last.relative_path().to_path_buf(),
                 }),
+                ranking: compiled_ranking,
             })
         } else {
             None
@@ -847,20 +1250,44 @@ impl TextIndex {
         root: &Root,
         expected: Option<&RootGeneration>,
     ) -> Result<RootGeneration> {
-        let live = observe_root(root).ok();
+        self.open_root_generation(root, expected)
+            .map(|(generation, _)| generation)
+    }
+
+    fn open_root_generation(
+        &self,
+        root: &Root,
+        expected: Option<&RootGeneration>,
+    ) -> Result<(RootGeneration, Option<Catalog>)> {
         let directory = self.catalog_directory(root);
         let database = database_identity(&directory)?;
         if expected.is_some_and(|expected| expected.database != database) {
             return Err(TextIndexError::CursorExpired);
         }
-        let scope = if database.is_some() {
-            Catalog::open_existing(&directory)?
-                .ok_or(TextIndexError::CursorExpired)?
-                .scope_at(&root.path)?
+        let catalog = if database.is_some() {
+            Some(Catalog::open_existing(&directory)?.ok_or(TextIndexError::CursorExpired)?)
         } else {
             None
         };
-        if database != database_identity(&directory)? {
+        let generation = Self::catalog_generation(root, &directory, database, catalog.as_ref())?;
+        if expected.is_some_and(|expected| *expected != generation) {
+            return Err(TextIndexError::CursorExpired);
+        }
+        Ok((generation, catalog))
+    }
+
+    fn catalog_generation(
+        root: &Root,
+        directory: &Path,
+        database: Option<DatabaseIdentity>,
+        catalog: Option<&Catalog>,
+    ) -> Result<RootGeneration> {
+        let live = observe_root(root).ok();
+        let scope = catalog
+            .map(|catalog| catalog.scope_at(&root.path))
+            .transpose()?
+            .flatten();
+        if database != database_identity(directory)? {
             return Err(TextIndexError::CursorExpired);
         }
         let state = match live {
@@ -874,16 +1301,12 @@ impl TextIndex {
             }
             Some(_) => RootState::Unindexed,
         };
-        let generation = RootGeneration {
+        Ok(RootGeneration {
             root: root.clone(),
             state,
             database,
             scope,
-        };
-        if expected.is_some_and(|expected| *expected != generation) {
-            return Err(TextIndexError::CursorExpired);
-        }
-        Ok(generation)
+        })
     }
 
     /// Observe the published revision for passive refresh notifications.
@@ -943,8 +1366,8 @@ impl TextIndex {
         Ok(source)
     }
 
-    /// Find a physical page containing all terms of the selected PDF search.
-    /// Title-only and cross-page matches have no single known landing page.
+    /// Find the best matching physical page of the selected PDF search.
+    /// Ordinary keyword searches still require all terms to match one page.
     pub fn matching_pdf_page(
         &self,
         store: &Store,
@@ -959,8 +1382,8 @@ impl TextIndex {
             .map(|page| page.page))
     }
 
-    /// Expand a PDF hit into indexed physical pages with a complete lexical
-    /// match. The source must still match the index before displaying context.
+    /// Expand a PDF hit into indexed physical pages, ordered by term coverage
+    /// for questions or physical page number for ordinary keyword searches.
     pub fn matching_pdf_pages(
         &self,
         store: &Store,
@@ -1000,8 +1423,19 @@ impl TextIndex {
         }
         require_attachment(store, space, &hit.root)?;
         let (_held, _) = observe_root(&hit.root)?;
-        let terms = research_terms(&query);
-        if hit.kind() != Kind::Pdf || terms.is_empty() {
+        let question = hit.question_tokenizer().and_then(|tokenizer| {
+            query::question_terms(&query).map(|terms| {
+                if tokenizer == QuestionTokenizer::HanBigram {
+                    cjk_question_terms(&query).unwrap_or(terms)
+                } else {
+                    terms
+                }
+            })
+        });
+        let is_question = question.is_some();
+        let terms = question.unwrap_or_else(|| research_terms(&query));
+        let required_phrases = query::required_phrases(&query).unwrap_or_default();
+        if hit.kind() != Kind::Pdf || (terms.is_empty() && required_phrases.is_empty()) {
             return Ok(Vec::new());
         }
         let catalog = self
@@ -1011,25 +1445,76 @@ impl TextIndex {
         let mut found = Vec::new();
         for page in pages {
             check_active(cancel)?;
+            if !required_phrases.is_empty() {
+                let folded = page.text.to_lowercase();
+                let offsets = required_phrases
+                    .iter()
+                    .filter_map(|phrase| folded.find(phrase))
+                    .collect::<Vec<_>>();
+                if let Some(&folded_offset) = offsets.iter().min() {
+                    found.push((
+                        offsets.len(),
+                        MatchingPdfText {
+                            page: page.page,
+                            text: page.text,
+                            folded_offset,
+                        },
+                    ));
+                }
+                continue;
+            }
+            if is_question && hit.question_tokenizer() == Some(QuestionTokenizer::EnglishPorter) {
+                let evidence =
+                    jwm_content_index::english_question_evidence(&page.text, &terms, cancel);
+                check_active(cancel)?;
+                let evidence = evidence.map_err(TextIndexError::Catalog)?;
+                let Some(first) = evidence.first() else {
+                    continue;
+                };
+                let folded_offset = page.text[..first.range.start].to_lowercase().len();
+                let mut matched = evidence.iter().map(|item| item.term).collect::<Vec<_>>();
+                matched.sort_unstable();
+                matched.dedup();
+                found.push((
+                    matched.len(),
+                    MatchingPdfText {
+                        page: page.page,
+                        text: page.text,
+                        folded_offset,
+                    },
+                ));
+                continue;
+            }
             let folded = page.text.to_lowercase();
-            let mut offsets = terms.iter().map(|term| folded.find(term));
-            if let Some(folded_offset) = offsets.next().flatten()
-                && offsets.all(|offset| offset.is_some())
-            {
-                found.push(MatchingPdfText {
-                    page: page.page,
-                    text: page.text,
-                    folded_offset,
-                });
-                if found.len() == limit {
+            let mut offsets = terms.iter().filter_map(|term| folded.find(term));
+            if let Some(folded_offset) = offsets.next() {
+                let count = offsets.count() + 1;
+                if is_question || count == terms.len() {
+                    found.push((
+                        count,
+                        MatchingPdfText {
+                            page: page.page,
+                            text: page.text,
+                            folded_offset,
+                        },
+                    ));
+                }
+                if !is_question && found.len() == limit {
                     break;
                 }
             }
         }
+        if is_question || !required_phrases.is_empty() {
+            found.sort_by_key(|(count, page)| (std::cmp::Reverse(*count), page.page));
+        }
         require_attachment(store, space, &hit.root)?;
         observe_root(&hit.root)?;
         check_active(cancel)?;
-        Ok(found)
+        Ok(found
+            .into_iter()
+            .take(limit)
+            .map(|(_, page)| page)
+            .collect())
     }
 
     fn catalog_directory(&self, root: &Root) -> PathBuf {
@@ -1073,6 +1558,30 @@ fn database_identity(directory: &Path) -> Result<Option<DatabaseIdentity>> {
 
 fn check_active(cancel: &Cancellation) -> Result<()> {
     cancel.check().map_err(|_| TextIndexError::Cancelled)
+}
+
+fn matches_lexical_facets<'a>(
+    root: &Root,
+    hit: &Hit,
+    authored_tags: bool,
+    tags: &[String],
+    reading: &mut Option<SearchMetadataPredicate<'a>>,
+    tagged: &mut Option<SearchMetadataPredicate<'a>>,
+    cancel: &Cancellation,
+) -> Result<bool> {
+    let saved_tags = !tags.is_empty() && !hit.is_markdown();
+    if !tags.is_empty() && !saved_tags && !authored_tags {
+        return Ok(false);
+    }
+    let predicate = if saved_tags { tagged } else { reading };
+    let Some(predicate) = predicate else {
+        return Ok(true);
+    };
+    check_active(cancel)?;
+    let Some(binding) = predicate.matches_path(&hit.path())? else {
+        return Ok(false);
+    };
+    matches_source_binding(root, hit, &binding.source_identity, cancel)
 }
 
 fn matches_source_binding(
@@ -1226,6 +1735,993 @@ mod tests {
             cursor = page.next_cursor;
         }
         assert!(cursor.is_none());
+    }
+
+    #[test]
+    fn exact_phrases_rank_before_scattered_terms_with_stable_cross_root_pages() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let first = fixture.0.join("a");
+        let second = fixture.0.join("b");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let phrase = "pointer-only plus static lossless";
+        let title = first.join("zz-title.md");
+        let filename = first.join(format!("{phrase}.md"));
+        let first_phrase = first.join("m-phrase.md");
+        let deep_phrase = first.join("z-phrase.md");
+        let other_phrase = second.join("a-phrase.md");
+        let scattered = first.join("00-scattered.md");
+        let other_scattered = second.join("z-scattered.md");
+        fs::write(&title, format!("# {phrase}\n")).unwrap();
+        fs::write(&filename, "# Named source\n").unwrap();
+        for path in [&first_phrase, &other_phrase] {
+            fs::write(path, format!("# Report\n\nExplicit {phrase} mode\n")).unwrap();
+        }
+        fs::write(
+            &deep_phrase,
+            format!(
+                "# Engineering report\n{}\n### Explicit {phrase} mode\n",
+                "earlier observations\n".repeat(9_000)
+            ),
+        )
+        .unwrap();
+        for path in [&scattered, &other_scattered] {
+            fs::write(
+                path,
+                "# Overview\npointer-only with PNG plus baseline\nstatic experimental lossless\n",
+            )
+            .unwrap();
+        }
+        let cancel = Cancellation::default();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Phrase ranking").unwrap();
+        attach_root(&mut store, space, &first).unwrap();
+        attach_root(&mut store, space, &second).unwrap();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        for root in store.roots(space).unwrap() {
+            index.rebuild(&store, space, &root, &cancel).unwrap();
+        }
+        let expected = vec![
+            title,
+            filename,
+            first_phrase.clone(),
+            deep_phrase.clone(),
+            other_phrase.clone(),
+            scattered,
+            other_scattered,
+        ];
+        for page_size in [1, 2, 3] {
+            let mut cursor = None;
+            let mut paths = Vec::new();
+            loop {
+                let page = index
+                    .search_page(&store, space, phrase, cursor.as_ref(), page_size, &cancel)
+                    .unwrap();
+                for hit in &page.search.hits {
+                    assert_eq!(
+                        hit.ranks_before_saved_excerpts(),
+                        matches!(
+                            hit.rank,
+                            ResearchRank::ExactTitle | ResearchRank::ExactFilename
+                        ),
+                        "ordinary phrase matches follow saved evidence"
+                    );
+                }
+                paths.extend(page.search.hits.iter().map(TextHit::path));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(paths.len() < expected.len());
+            }
+            assert_eq!(
+                paths, expected,
+                "all tiers preserve disjoint cursor boundaries"
+            );
+        }
+        let quoted = index
+            .search_page(&store, space, &format!("\"{phrase}\""), None, 10, &cancel)
+            .unwrap();
+        assert_eq!(
+            quoted
+                .search
+                .hits
+                .iter()
+                .map(TextHit::path)
+                .collect::<Vec<_>>(),
+            expected[..5]
+        );
+    }
+
+    #[test]
+    fn prose_source_names_keep_precedence_and_respect_scoped_exclusion() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let query = "Overview of Project Results";
+        let title = Path::new("z-title.md");
+        let filename = Path::new("Overview of Project Results.md");
+        let repeated = Path::new("a-repeated.md");
+        let partial = Path::new("member.md");
+        fs::write(source.join(title), format!("# {query}\nA brief index.\n")).unwrap();
+        fs::write(
+            source.join(filename),
+            "# Filename reference\nA short description.\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join(repeated),
+            format!("# Repeated body\n{}", format!("{query}\n").repeat(80)),
+        )
+        .unwrap();
+        fs::write(source.join(partial),"<!-- jwm-tags: Selected -->\n# Selected evidence\nThe overview explains the results recorded today.\n").unwrap();
+        let cancel = Cancellation::default();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Exact prose names").unwrap();
+        attach_root(&mut store, space, &source).unwrap();
+        let group = store.create_collection(space, "Evidence").unwrap();
+        let member = register_text(&mut store, space, &source, partial, &cancel).unwrap();
+        store
+            .set_membership(space, group, member.document_id(), true)
+            .unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let expected = vec![title, filename, repeated];
+        let mut found = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = index
+                .search_page(&store, space, query, cursor.as_ref(), 1, &cancel)
+                .unwrap();
+            found.extend(
+                page.search
+                    .hits
+                    .iter()
+                    .map(|hit| hit.relative_path().to_path_buf()),
+            );
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+            assert!(found.len() < expected.len());
+        }
+        assert_eq!(found, expected);
+        for scoped in [
+            format!("collection:Evidence {query}"),
+            format!("tag:Selected {query}"),
+        ] {
+            let page = index
+                .search_page(&store, space, &scoped, None, 1, &cancel)
+                .unwrap();
+            assert_eq!(
+                page.search.hits[0].relative_path(),
+                partial,
+                "excluded exact names cannot force strict matching inside the chosen scope"
+            );
+            assert!(page.next_cursor.is_none());
+        }
+    }
+
+    #[test]
+    fn quoted_prose_requires_all_literal_spans_before_scored_pagination() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Quoted questions").unwrap();
+        let collection = store.create_collection(space, "Reviewed Reports").unwrap();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let cancel = Cancellation::default();
+        let query = r#"Where were "running experiments" studied in the "polar zone"?"#;
+        let mut expected = Vec::new();
+        for name in ["one", "two"] {
+            let source = fixture.0.join(name);
+            fs::create_dir(&source).unwrap();
+            attach_root(&mut store, space, &source).unwrap();
+            for number in 0..2 {
+                let relative = PathBuf::from(format!("good-{number}.md"));
+                fs::write(source.join(&relative),"<!-- jwm-tags: Selected -->\n# Results\nRunning experiments in the polar zone were studied carefully.\n").unwrap();
+                let document =
+                    register_text(&mut store, space, &source, &relative, &cancel).unwrap();
+                store
+                    .set_membership(space, collection, document.document_id(), true)
+                    .unwrap();
+                expected.push(source.join(relative));
+            }
+            for number in 0..SEARCH_RESULT_LIMIT + 2 {
+                fs::write(source.join(format!("a-no-quote-{number}.md")),
+                    "# Polar studies\nThe running experimental work in polar regions was studied repeatedly.\n").unwrap();
+            }
+            fs::write(
+                source.join("singular.md"),
+                "Running experiment in the polar zone.\n",
+            )
+            .unwrap();
+            fs::write(
+                source.join("reversed.md"),
+                "Experiments running in the polar zone.\n",
+            )
+            .unwrap();
+            fs::write(
+                source.join("newline.md"),
+                "Running\nexperiments in the polar zone.\n",
+            )
+            .unwrap();
+            fs::write(
+                source.join("warm.md"),
+                "Running experiments in a warm region.\n",
+            )
+            .unwrap();
+        }
+        let roots = store.roots(space).unwrap();
+        for root in &roots {
+            index.rebuild(&store, space, root, &cancel).unwrap();
+        }
+        let all = index.search(&store, space, query, &cancel).unwrap();
+        assert_eq!(
+            all.hits.iter().map(TextHit::path).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            all.hits
+                .iter()
+                .all(|hit| hit.question_tokenizer() == Some(QuestionTokenizer::EnglishPorter))
+        );
+        for page_size in [1, 2, 3] {
+            let mut cursor = None;
+            let mut paths = Vec::new();
+            loop {
+                let page = index
+                    .search_page(&store, space, query, cursor.as_ref(), page_size, &cancel)
+                    .unwrap();
+                paths.extend(page.search.hits.iter().map(TextHit::path));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(paths.len() < expected.len());
+            }
+            assert_eq!(paths, expected);
+        }
+        let scoped = format!("collection:\"Reviewed Reports\" tag:Selected {query}");
+        let first = index
+            .search_page(&store, space, &scoped, None, 1, &cancel)
+            .unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(first.search.hits[0].path(), expected[0]);
+        let changed_query = scoped.replace("running experiments", "running experiment");
+        assert!(matches!(
+            index.search_page(&store, space, &changed_query, Some(&cursor), 1, &cancel),
+            Err(TextIndexError::CursorExpired)
+        ));
+        let literal = index
+            .search(
+                &store,
+                space,
+                r#""running experiments" "polar zone""#,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(literal.hits.len(), 4);
+        assert!(
+            literal
+                .hits
+                .iter()
+                .all(|hit| hit.question_tokenizer().is_none())
+        );
+        let held_scope = index
+            .existing_catalog(&roots[0])
+            .unwrap()
+            .unwrap()
+            .scope_at(&roots[0].path)
+            .unwrap()
+            .unwrap();
+        let catalog = index.existing_catalog(&roots[0]).unwrap().unwrap();
+        assert!(
+            catalog
+                .research_hit_at_with_constraints(
+                    &held_scope,
+                    Path::new("singular.md"),
+                    &[],
+                    &["running experiments".into()]
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            catalog
+                .research_hit_at_with_constraints(
+                    &held_scope,
+                    Path::new("good-0.md"),
+                    &["selected".into()],
+                    &["running experiments".into(), "polar zone".into()]
+                )
+                .unwrap()
+                .is_some()
+        );
+        store.revoke_root(space, &roots[1].path).unwrap();
+        assert!(matches!(
+            index.search_page(&store, space, &scoped, Some(&cursor), 1, &cancel),
+            Err(TextIndexError::CursorExpired)
+        ));
+    }
+
+    #[test]
+    fn natural_questions_rank_evidence_and_keep_multi_root_score_cursors() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Question evidence").unwrap();
+        let cancel = Cancellation::default();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let question = "How does the journal recover acknowledged transactions after an outage?";
+        for root_name in ["one", "two"] {
+            let source = fixture.0.join(root_name);
+            fs::create_dir(&source).unwrap();
+            for number in 0..4 {
+                fs::write(source.join(format!("evidence-{number}.md")),
+                    "# Recovery record\nThe journal replays committed transactions after an outage.\n").unwrap();
+            }
+            fs::write(source.join("zz-detailed.md"),
+                "# Journal recovery\nThe journal records committed transactions. Recover transactions from the journal after an outage.\n").unwrap();
+            fs::write(
+                source.join("noise.md"),
+                "# unrelated\nA different rendering problem.\n",
+            )
+            .unwrap();
+            attach_root(&mut store, space, &source).unwrap();
+        }
+        let roots = store.roots(space).unwrap();
+        for root in &roots {
+            index.rebuild(&store, space, root, &cancel).unwrap();
+        }
+        let all = index
+            .search_page(&store, space, question, None, 20, &cancel)
+            .unwrap();
+        let expected = all
+            .search
+            .hits
+            .iter()
+            .map(TextHit::path)
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 10);
+        assert!(
+            expected[..2]
+                .iter()
+                .all(|path| path.file_name().unwrap() == "zz-detailed.md"),
+            "strong evidence ranks before equal-score incidental matches across roots"
+        );
+        assert!(all.next_cursor.is_none());
+        assert!(
+            all.search
+                .hits
+                .iter()
+                .all(|hit| hit.match_fields().contains(MatchField::Body))
+        );
+        for size in [1, 2, 3] {
+            let mut after = None;
+            let mut paths = Vec::new();
+            loop {
+                let page = index
+                    .search_page(&store, space, question, after.as_ref(), size, &cancel)
+                    .unwrap();
+                paths.extend(page.search.hits.iter().map(TextHit::path));
+                after = page.next_cursor;
+                if after.is_none() {
+                    break;
+                }
+                assert!(paths.len() < expected.len());
+            }
+            assert_eq!(
+                paths, expected,
+                "equal-score root and path ties stay exclusive"
+            );
+        }
+        assert!(
+            index
+                .search(
+                    &store,
+                    space,
+                    "journal acknowledged transactions outage",
+                    &cancel
+                )
+                .unwrap()
+                .hits
+                .is_empty(),
+            "ordinary keywords retain their strict complete-term matching"
+        );
+        assert!(
+            index
+                .search(&store, space, "\"How does the journal\"", &cancel)
+                .unwrap()
+                .hits
+                .is_empty(),
+            "quoted prose remains a literal phrase"
+        );
+        let first = index
+            .search_page(&store, space, question, None, 2, &cancel)
+            .unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(
+            index
+                .search_page(&store, space, question, Some(&cursor.rewind()), 2, &cancel)
+                .unwrap()
+                .search
+                .hits
+                .iter()
+                .map(TextHit::path)
+                .collect::<Vec<_>>(),
+            expected[..2]
+        );
+        fs::write(
+            roots[0].path.join("new.md"),
+            "# new\nThe journal explains an outage.\n",
+        )
+        .unwrap();
+        index.rebuild(&store, space, &roots[0], &cancel).unwrap();
+        assert!(matches!(
+            index.search_page(&store, space, question, Some(&cursor), 2, &cancel),
+            Err(TextIndexError::CursorExpired)
+        ));
+        let page = index
+            .search_page(&store, space, question, None, 1, &cancel)
+            .unwrap();
+        store.revoke_root(space, &roots[1].path).unwrap();
+        assert!(matches!(
+            index.search_page(
+                &store,
+                space,
+                question,
+                page.next_cursor.as_ref(),
+                1,
+                &cancel
+            ),
+            Err(TextIndexError::CursorExpired)
+        ));
+    }
+
+    #[test]
+    fn literal_keyword_relevance_follows_exact_ranks_across_pages_and_roots() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Keyword evidence").unwrap();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let cancel = Cancellation::default();
+        let first_root = fixture.0.join("a");
+        let second_root = fixture.0.join("z");
+        for root in [&first_root, &second_root] {
+            fs::create_dir(root).unwrap();
+            attach_root(&mut store, space, root).unwrap();
+            fs::write(
+                root.join("tied.md"),
+                "# Journal\nLonger entry with one kernel mention.\n",
+            )
+            .unwrap();
+        }
+        for (root, name, body) in [
+            (&first_root, "a-title.md", "# Kernel\nOverview.\n"),
+            (&second_root, "b-title.md", "# Kernel\nObservations.\n"),
+            (&first_root, "kernel.md", "# Notes\nOverview.\n"),
+            (
+                &first_root,
+                "a-tag.md",
+                "<!-- jwm-tags: kernel -->\n\n# Tagged note\nKernel notes.\n",
+            ),
+            (
+                &second_root,
+                "z-body.md",
+                "# Test results\nKernel kernel kernel kernel kernel.\n",
+            ),
+        ] {
+            fs::write(root.join(name), body).unwrap();
+        }
+        for root in store.roots(space).unwrap() {
+            index.rebuild(&store, space, &root, &cancel).unwrap();
+        }
+
+        let expected: Vec<_> = [
+            (&first_root, "a-title.md"),
+            (&second_root, "b-title.md"),
+            (&first_root, "kernel.md"),
+            (&first_root, "a-tag.md"),
+            (&second_root, "z-body.md"),
+            (&first_root, "tied.md"),
+            (&second_root, "tied.md"),
+        ]
+        .into_iter()
+        .map(|(root, path)| root.join(path))
+        .collect();
+        let unpaged = index.search(&store, space, "Kernel", &cancel).unwrap();
+        assert_eq!(
+            unpaged.hits.iter().map(TextHit::path).collect::<Vec<_>>(),
+            expected
+        );
+
+        let mut cursor = None;
+        for (position, path) in expected.iter().enumerate() {
+            let page = index
+                .search_page(&store, space, "Kernel", cursor.as_ref(), 1, &cancel)
+                .unwrap();
+            let [hit] = page.search.hits.as_slice() else {
+                panic!("expected one keyword hit on page {position}");
+            };
+            assert_eq!(&hit.path(), path);
+            assert!(hit.question_tokenizer().is_none());
+            assert_eq!(page.next_cursor.is_some(), position + 1 < expected.len());
+            cursor = page.next_cursor;
+        }
+    }
+
+    #[test]
+    fn question_scores_match_an_unsplit_corpus_with_unequal_sources() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let split = store.create_space("Independent catalogs").unwrap();
+        let merged = store.create_space("One catalog").unwrap();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let combined = fixture.0.join("combined");
+        fs::create_dir(&combined).unwrap();
+        let cancel = Cancellation::default();
+        for (name, documents) in [
+            (
+                "one",
+                vec![(
+                    "answer.md".to_owned(),
+                    "Cooling pipes absorb battery heat and reduce temperature.",
+                )],
+            ),
+            (
+                "many",
+                std::iter::once((
+                    "incidental.md".to_owned(),
+                    "Cooling equipment was installed. Cooling check passed. Cooling active.",
+                ))
+                .chain((0..30).map(|id| {
+                    (
+                        format!("other-{id}.md"),
+                        "Deployment notices describe file formats.",
+                    )
+                }))
+                .collect(),
+            ),
+            (
+                "no-matches",
+                vec![(
+                    "archive.md".to_owned(),
+                    "A manuscript about archival source control and unrelated software systems.",
+                )],
+            ),
+        ] {
+            let directory = fixture.0.join(name);
+            fs::create_dir(&directory).unwrap();
+            attach_root(&mut store, split, &directory).unwrap();
+            for (file, body) in documents {
+                fs::write(directory.join(&file), body).unwrap();
+                fs::write(combined.join(file), body).unwrap();
+            }
+        }
+        attach_root(&mut store, merged, &combined).unwrap();
+        for space in [split, merged] {
+            for root in store.roots(space).unwrap() {
+                index.rebuild(&store, space, &root, &cancel).unwrap();
+            }
+        }
+        let question = "How do cooling pipes reduce battery temperature?";
+        let combined = index.search(&store, merged, question, &cancel).unwrap();
+        let expected: Vec<_> = combined.hits.iter().map(TextHit::relative_path).collect();
+        assert_eq!(
+            expected,
+            [Path::new("answer.md"), Path::new("incidental.md")]
+        );
+        let first = index
+            .search_page(&store, split, question, None, 1, &cancel)
+            .unwrap();
+        let second = index
+            .search_page(
+                &store,
+                split,
+                question,
+                first.next_cursor.as_ref(),
+                1,
+                &cancel,
+            )
+            .unwrap();
+        let actual: Vec<_> = first
+            .search
+            .hits
+            .iter()
+            .chain(&second.search.hits)
+            .map(TextHit::relative_path)
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(second.next_cursor.is_none());
+
+        let cursor = first.next_cursor.unwrap();
+        let original_weights = cursor.ranking.as_ref().unwrap();
+        let repeat = index
+            .search_page(&store, split, question, None, 1, &cancel)
+            .unwrap();
+        let repeat_cursor = repeat.next_cursor.unwrap();
+        let repeated_weights = repeat_cursor.ranking.as_ref().unwrap();
+        assert!(Arc::ptr_eq(original_weights, repeated_weights));
+
+        let roots = store.roots(split).unwrap();
+        let archive = roots
+            .iter()
+            .find(|root| root.path.ends_with("no-matches"))
+            .unwrap();
+        fs::write(
+            archive.path.join("archive.md"),
+            "More archival pages were cataloged.",
+        )
+        .unwrap();
+        index.rebuild(&store, split, archive, &cancel).unwrap();
+        assert!(matches!(
+            index.search_page(&store, split, question, Some(&cursor), 1, &cancel),
+            Err(TextIndexError::CursorExpired)
+        ));
+        let fresh = index
+            .search_page(&store, split, question, None, 1, &cancel)
+            .unwrap();
+        let fresh_cursor = fresh.next_cursor.unwrap();
+        let fresh_weights = fresh_cursor.ranking.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(original_weights, fresh_weights));
+    }
+
+    #[test]
+    fn english_stems_report_real_body_words_and_keep_literal_searches() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let original = "# Mechanics\nA study measured oscillating structures.\n";
+        fs::write(source.join("body.md"), original).unwrap();
+        fs::write(
+            source.join("oscillating-record.md"),
+            "# Record\nOnly a spring and ringside item.\n",
+        )
+        .unwrap();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Stem evidence").unwrap();
+        attach_root(&mut store, space, &source).unwrap();
+        let cancel = Cancellation::default();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let question = "How were oscillations studied?";
+        let result = index.search(&store, space, question, &cancel).unwrap();
+        assert_eq!(result.hits.len(), 2);
+        let body = result
+            .hits
+            .iter()
+            .find(|hit| hit.relative_path() == Path::new("body.md"))
+            .unwrap();
+        assert_eq!(
+            body.question_tokenizer(),
+            Some(QuestionTokenizer::EnglishPorter)
+        );
+        assert!(body.match_fields().contains(MatchField::Body));
+        let terms = search_question_terms(question).unwrap().unwrap();
+        let ranges =
+            jwm_content_index::english_question_matches(original, &terms, &cancel).unwrap();
+        assert_eq!(
+            ranges
+                .into_iter()
+                .map(|range| &original[range])
+                .collect::<Vec<_>>(),
+            ["study", "oscillating"]
+        );
+        let metadata = result
+            .hits
+            .iter()
+            .find(|hit| hit.relative_path() == Path::new("oscillating-record.md"))
+            .unwrap();
+        assert!(metadata.match_fields().contains(MatchField::Filename));
+        assert!(!metadata.match_fields().contains(MatchField::Body));
+        assert!(!metadata.match_fields().contains(MatchField::Detail));
+        assert!(
+            index
+                .search(&store, space, "studied", &cancel)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        let literal = index.search(&store, space, "study", &cancel).unwrap();
+        assert_eq!(literal.hits[0].question_tokenizer(), None);
+        let sqlite =
+            rusqlite::Connection::open(index.catalog_directory(&root).join("content.sqlite"))
+                .unwrap();
+        sqlite
+            .execute_batch(
+                "DROP TRIGGER docs_question_en_insert;
+            DROP TRIGGER docs_question_en_delete; DROP TRIGGER docs_question_en_update;
+            DROP TABLE question_en;",
+            )
+            .unwrap();
+        drop(sqlite);
+        let fallback = index
+            .search(&store, space, "How can the study be understood?", &cancel)
+            .unwrap();
+        assert_eq!(
+            fallback.hits[0].question_tokenizer(),
+            Some(QuestionTokenizer::Trigram)
+        );
+        assert!(
+            index
+                .search(&store, space, question, &cancel)
+                .unwrap()
+                .hits
+                .is_empty(),
+            "deferred postings retain the prior literal question behavior"
+        );
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let restored = index.search(&store, space, question, &cancel).unwrap();
+        assert_eq!(restored.hits.len(), 2);
+        assert!(
+            restored
+                .hits
+                .iter()
+                .all(|hit| hit.question_tokenizer() == Some(QuestionTokenizer::EnglishPorter))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed Poppler PDF tools"]
+    fn english_stem_pdf_hits_choose_the_verified_physical_page() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("paper.pdf"),
+            include_bytes!("../../jwm_pdf/tests/fixtures/layout.pdf"),
+        )
+        .unwrap();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Stem PDF evidence").unwrap();
+        attach_root(&mut store, space, &source).unwrap();
+        let cancel = Cancellation::default();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let root = store.roots(space).unwrap().remove(0);
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let query = "Where are rotating evidences discussed?";
+        let search = index.search(&store, space, query, &cancel).unwrap();
+        let [hit] = search.hits.as_slice() else {
+            panic!("expected the stem-matched PDF");
+        };
+        assert_eq!(
+            hit.question_tokenizer(),
+            Some(QuestionTokenizer::EnglishPorter)
+        );
+        assert_eq!(
+            index
+                .matching_pdf_page(&store, space, hit, query, &cancel)
+                .unwrap(),
+            Some(2)
+        );
+        let pages = index
+            .matching_pdf_pages(&store, space, hit, query, &cancel)
+            .unwrap();
+        assert_eq!(
+            pages.iter().map(|page| page.page).collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(pages[0].context, "Rotated evidence");
+        let literal = index
+            .matching_pdf_pages(&store, space, hit, "\"Rotated evidence\"", &cancel)
+            .unwrap();
+        assert_eq!(
+            literal.iter().map(|page| page.page).collect::<Vec<_>>(),
+            [2]
+        );
+        let mut semantic_only = hit.clone();
+        semantic_only.question_tokenizer = None;
+        let anchored = r#"Where were first page notes recorded with "Rotated evidence"?"#;
+        assert_eq!(
+            index
+                .matching_pdf_page(&store, space, &semantic_only, anchored, &cancel)
+                .unwrap(),
+            Some(2)
+        );
+        let split_quotes = r#"Where are "Rotated evidence" and "Notes & exact evidence" recorded?"#;
+        let quoted_pages = index
+            .matching_pdf_pages(&store, space, &semantic_only, split_quotes, &cancel)
+            .unwrap();
+        assert_eq!(
+            quoted_pages
+                .iter()
+                .map(|page| page.page)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert!(quoted_pages[0].context.contains("Notes & exact evidence"));
+        assert!(
+            index
+                .matching_pdf_page(
+                    &store,
+                    space,
+                    &semantic_only,
+                    r#"What uses "Rotated evidence?""#,
+                    &cancel
+                )
+                .unwrap()
+                .is_none()
+        );
+        fs::write(source.join("paper.pdf"), b"changed PDF").unwrap();
+        assert!(matches!(
+            index.matching_pdf_pages(&store, space, hit, query, &cancel),
+            Err(TextIndexError::HitExpired)
+        ));
+    }
+
+    #[test]
+    fn han_questions_recover_bigrams_and_latin_identifiers_across_catalogs() {
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Mixed-language workspace").unwrap();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let cancel = Cancellation::default();
+        let han = fixture.0.join("zh");
+        let latin = fixture.0.join("en");
+        for path in [&han, &latin] {
+            fs::create_dir(path).unwrap();
+            attach_root(&mut store, space, path).unwrap();
+        }
+        fs::write(
+            han.join("device.md"),
+            "甲乙报警需要复位；启动时检查信号。\n",
+        )
+        .unwrap();
+        fs::write(
+            latin.join("service.md"),
+            "The T800 service comes online after commissioning.\n",
+        )
+        .unwrap();
+        let roots = store.roots(space).unwrap();
+        let han_root = roots.iter().find(|root| root.path == han).unwrap();
+        for root in &roots {
+            index.rebuild(&store, space, root, &cancel).unwrap();
+        }
+        let question = "如何排查甲乙故障？";
+        let find = |question| index.search(&store, space, question, &cancel).unwrap().hits;
+        assert_eq!(find(question)[0].relative_path(), Path::new("device.md"));
+        assert_eq!(
+            find(question)[0].question_tokenizer(),
+            Some(QuestionTokenizer::HanBigram)
+        );
+        let mixed = find("T800 何时上线？");
+        assert_eq!(mixed[0].relative_path(), Path::new("service.md"));
+        assert!(mixed[0].match_fields().contains(MatchField::Body));
+
+        // Simulate an older writer on the upgraded schema. It has no custom
+        // tokenization function, but its ordinary write still invalidates the
+        // changed row and keeps the former trigram generation searchable.
+        let sqlite =
+            rusqlite::Connection::open(index.catalog_directory(han_root).join("content.sqlite"))
+                .unwrap();
+        sqlite
+            .execute_batch(
+                "UPDATE docs SET folded=folded || ' legacy writer';
+             UPDATE roots SET generation=generation+1;
+             UPDATE research_relevance_roots SET extractor_version=2,
+                 generation=(SELECT generation FROM roots WHERE roots.id=root_id);",
+            )
+            .unwrap();
+        let stale_tokens: i64 = sqlite
+            .query_row("SELECT count(*) FROM question_cjk", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stale_tokens, 0);
+        drop(sqlite);
+        assert!(find(question).is_empty());
+        assert_eq!(
+            find("如何检查启动时信号？")[0].question_tokenizer(),
+            Some(QuestionTokenizer::Trigram)
+        );
+        let rebuilt = index.rebuild(&store, space, han_root, &cancel).unwrap();
+        assert_eq!(rebuilt.reused, 0);
+        assert_eq!(find(question)[0].relative_path(), Path::new("device.md"));
+    }
+
+    #[test]
+    fn natural_question_facets_search_past_disallowed_top_candidates() {
+        use crate::store::ReadingState;
+        let _worker = INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let question = "How does the journal recover transactions after an outage?";
+        for number in 0..SEARCH_RESULT_LIMIT + 10 {
+            fs::write(source.join(format!("skip-{number:03}.md")),
+                "<!-- jwm-tags: Topic -->\n# Journal recovery\nRecover transactions from the journal after an outage.\n").unwrap();
+        }
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let space = store.create_space("Question facets").unwrap();
+        let group = store.create_collection(space, "Evidence").unwrap();
+        attach_root(&mut store, space, &source).unwrap();
+        let cancel = Cancellation::default();
+        let mut documents = Vec::new();
+        for name in ["x.md", "z.md"] {
+            let path = Path::new(name);
+            fs::write(source.join(path),"<!-- jwm-tags: Topic -->\n# Reviewed result\nJournal transactions are replayed after an outage with carefully verified checkpoint records and source revisions.\n").unwrap();
+            let document = register_text(&mut store, space, &source, path, &cancel).unwrap();
+            store
+                .set_membership(space, group, document.document_id(), true)
+                .unwrap();
+            store
+                .set_reading_state(space, document.document_id(), ReadingState::Reading)
+                .unwrap();
+            capture_selection(
+                &mut store,
+                space,
+                &document,
+                CaptureSelection {
+                    request_id: &markdown::new_id().unwrap(),
+                    range: 0..document.text().len(),
+                    comment: "Reviewed",
+                    markdown_hint: None,
+                },
+            )
+            .unwrap();
+            documents.push(document);
+        }
+        let root = store.roots(space).unwrap().remove(0);
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        index.rebuild(&store, space, &root, &cancel).unwrap();
+        let ordinary = index
+            .search_page(&store, space, question, None, SEARCH_RESULT_LIMIT, &cancel)
+            .unwrap();
+        assert!(ordinary.search.has_more);
+        assert!(ordinary.search.hits.iter().all(|hit| {
+            hit.relative_path()
+                .file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b"skip-")
+        }));
+        let query =
+            format!("collection:Evidence status:reading has:annotation tag:Topic {question}");
+        let first = index
+            .search_page(&store, space, &query, None, 1, &cancel)
+            .unwrap();
+        assert_eq!(first.search.hits[0].relative_path(), Path::new("x.md"));
+        assert!(
+            first.search.hits[0]
+                .match_fields()
+                .contains(MatchField::Tag)
+        );
+        let cursor = first.next_cursor.unwrap();
+        let next = index
+            .search_page(&store, space, &query, Some(&cursor), 1, &cancel)
+            .unwrap();
+        assert_eq!(next.search.hits[0].relative_path(), Path::new("z.md"));
+        assert!(next.next_cursor.is_none());
+        store
+            .set_reading_state(space, documents[1].document_id(), ReadingState::Organized)
+            .unwrap();
+        assert!(matches!(
+            index.search_page(&store, space, &query, Some(&cursor), 1, &cancel),
+            Err(TextIndexError::CursorExpired)
+        ));
+        let refreshed = index
+            .search_page(&store, space, &query, None, 1, &cancel)
+            .unwrap();
+        assert_eq!(refreshed.search.hits[0].relative_path(), Path::new("x.md"));
+        assert!(refreshed.next_cursor.is_none());
+        store
+            .set_membership(space, group, documents[0].document_id(), false)
+            .unwrap();
+        assert!(
+            index
+                .search(&store, space, &query, &cancel)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
     }
 
     #[test]
