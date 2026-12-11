@@ -321,7 +321,10 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
         view.status.set_text("请先创建并选择一个知识空间。");
         return None;
     };
-    let parent = view.reader.root().and_downcast::<gtk::ApplicationWindow>()?;
+    let parent = view
+        .reader
+        .root()
+        .and_downcast::<gtk::ApplicationWindow>()?;
     let window = gtk::Window::builder()
         .title("JWM Files · 远程知识资料")
         .transient_for(&parent)
