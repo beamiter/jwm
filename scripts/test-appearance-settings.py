@@ -276,7 +276,14 @@ def main():
                 time.sleep(.25)
                 assert brightness_state() == before_release
                 capture(f"text-{theme}-80")
-                point(rect, .20, "click", "1")
+                # Selecting a row can scroll the control center. Derive the
+                # next click from the currently rendered rail, not the old y.
+                settled = locate_rail(f"text-{theme}-80")
+                assert settled is not None, "selected Brightness rail was not visible"
+                assert abs(settled[0] - rect[0]) <= 3 and abs(settled[1] - rect[1]) <= 5, (rect, settled)
+                report["steps"].append({"theme": theme, "initial_rail_px": rect,
+                                        "selected_rail_px": settled, "before_restore": before_release})
+                point(settled, .20, "click", "1")
                 wait(lambda: brightness_state()["raw"] == 3, "brightness restored to 3/15")
                 key("Escape")
                 wait(lambda: not query("get_system_ui")["active"], "closed after restoration")
