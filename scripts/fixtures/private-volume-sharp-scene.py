@@ -10,8 +10,16 @@ base = {
     "src/backend/wayland_udev/compositor/shaders.rs": "9fa341a128ee7f9b06edb7912a2bb48e6f16635f"
 }
 substitutions = [
-    ["src/backend/wayland_udev/compositor/render.rs","                    gw,\n                    gh,\n                    gh * 0.5,\n                    ui.chip,\n                    content_a,","                    gw,\n                    gh,\n                    gh * 0.5,\n                    thumb_surface,\n                    content_a,"],
-    ["src/backend/wayland_udev/compositor/render.rs","rail.as_ref().map(|(geom, _)| geom.ink_cutout)","rail.as_ref().map(|(geom, _, _)| geom.ink_cutout)"],
+    [
+        "src/backend/wayland_udev/compositor/render.rs",
+        "                    gw,\n                    gh,\n                    gh * 0.5,\n                    ui.chip,\n                    content_a,",
+        "                    gw,\n                    gh,\n                    gh * 0.5,\n                    thumb_surface,\n                    content_a,"
+    ],
+    [
+        "src/backend/wayland_udev/compositor/render.rs",
+        "rail.as_ref().map(|(geom, _)| geom.ink_cutout)",
+        "rail.as_ref().map(|(geom, _, _)| geom.ink_cutout)"
+    ],
     [
         "src/backend/wayland_udev/compositor/render.rs",
         "let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {",
@@ -24,8 +32,8 @@ substitutions = [
     ],
     [
         "src/backend/wayland_udev/compositor/render.rs",
-        "                let [gx, gy, gw, gh] = geom.thumb;\n                let mut thumb_surface = ui.chip;\n                if *sharp && !scene_linear && ui_theme::theme() == ui_theme::UiTheme::GlassDark {\n                    // Trial only: leave the broad card and label veil unchanged.\n                    thumb_surface[3] = thumb_surface[3].min(0.80);\n                    static REPORTED_DARK_TRIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n                    if !REPORTED_DARK_TRIAL.swap(true, std::sync::atomic::Ordering::Relaxed) {\n                        log::info!(\"NATIVE_DARK_THUMB_TRIAL: bounded opacity applied\");\n                    }\n                }\n                self.ui_fill_surface(",
-        "                let [gx, gy, gw, gh] = geom.thumb;\n                // This very panel forced a capture of the dimmed scene.\n                // Its raw scene copy is alive here; do not capture or blur again.\n                let blurred = self.glass_backdrop;\n                if *sharp {\n                    self.glass_backdrop = Some(self.scene_texture);\n                }\n                self.ui_fill_surface("
+        "                let [gx, gy, gw, gh] = geom.thumb;\n                self.ui_fill_surface(",
+        "                let [gx, gy, gw, gh] = geom.thumb;\n                // This very panel forced a capture of the dimmed scene.\n                // Its raw scene copy is alive here; do not capture or blur again.\n                let blurred = self.glass_backdrop;\n                if *sharp {\n                    self.glass_backdrop = Some(self.scene_texture);\n                }\n                let mut thumb_surface = ui.chip;\n                if *sharp && !scene_linear && ui_theme::theme() == ui_theme::UiTheme::GlassDark {\n                    // Trial only: leave the broad card and label veil unchanged.\n                    thumb_surface[3] = thumb_surface[3].min(0.80);\n                    static REPORTED_DARK_TRIAL: std::sync::atomic::AtomicBool =\n                        std::sync::atomic::AtomicBool::new(false);\n                    if !REPORTED_DARK_TRIAL.swap(true, std::sync::atomic::Ordering::Relaxed) {\n                        log::info!(\"NATIVE_DARK_THUMB_TRIAL: bounded opacity applied\");\n                    }\n                }\n                self.ui_fill_surface("
     ],
     [
         "src/backend/wayland_udev/compositor/render.rs",
