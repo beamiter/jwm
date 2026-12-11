@@ -321,12 +321,22 @@ def main():
                     position(brightness_rail, .80)
                     wait(lambda: display_state()["raw"] == 12, "compact brightness drag wrote 12/15")
                     held_backlight = display_state()
+                    before_brightness_release = trace.stat().st_size
                 finally:
                     subprocess.run(["xdotool", "mouseup", "1"], env=env, check=True, timeout=5)
-                wait(lambda: collect(name="brightness", level=80, pressed=False),
-                     "compact brightness release appeared")
+                released_brightness = wait(
+                    lambda: collect(before_brightness_release, "brightness", 80, False),
+                    "compact brightness release appeared")
                 assert display_state() == held_backlight and audio_state() == unchanged_audio
-                position(brightness_rail, .20, "click", "1")
+                # Choosing Brightness can scroll the list. A restore click
+                # must use that row's latest visible location, not stale y.
+                capture("compact-brightness-after-drag")
+                restored_rail = wait(lambda: collect(name="brightness", level=80, pressed=False),
+                                     "settled compact Brightness rail before restore")
+                report["compact_brightness_release"] = {
+                    "before_press": brightness_rail, "after_release": released_brightness,
+                    "settled_restore_rail": restored_rail, "device": held_backlight}
+                position(restored_rail, .20, "click", "1")
                 wait(lambda: display_state()["raw"] == 3, "compact brightness restored to 3/15")
                 assert [item["raw"] for item in display_state()["writes"]] == [8, 12, 3]
                 assert audio_state() == unchanged_audio
