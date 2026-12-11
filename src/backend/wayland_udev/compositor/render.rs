@@ -8294,19 +8294,26 @@ impl WaylandCompositor {
                     );
                 }
                 let [gx, gy, gw, gh] = geom.thumb;
-                // Keep the raw background confined to the text-free Light Glass
+                // Keep the raw background confined to the text-free Glass
                 // volume grip. This panel already captured it after the scrim;
                 // other controls, locked UI, linear/HDR and reduced motion
                 // continue to use their existing materials.
-                let sharp = (index == 1
-                    && motion_enabled
-                    && !scene_linear
-                    && ui_theme::theme() == ui_theme::UiTheme::Glass)
+                let theme = ui_theme::theme();
+                let wants_sharp =
+                    matches!(theme, ui_theme::UiTheme::Glass | ui_theme::UiTheme::GlassDark);
+                let sharp = (index == 1 && motion_enabled && !scene_linear && wants_sharp)
                     .then_some(self.scene_texture)
                     .and_then(std::num::NonZeroU32::new);
                 if let (Some(texture), Some(mut params)) = (sharp, lens.glass) {
                     params.refraction = (params.refraction * 3.0).min(gw * 0.5);
-                    let tint = lens.readable_surface_fill(ui.chip, false, true);
+                    let mut tint = ui.chip;
+                    if theme == ui_theme::UiTheme::GlassDark {
+                        // The dark grip has no text in it. Let more scene colour
+                        // through its face, then keep its perimeter distinct.
+                        tint[3] = tint[3].min(0.80);
+                        params.rim_intensity = 0.72;
+                    }
+                    let tint = lens.readable_surface_fill(tint, false, true);
                     self.glass_fill_rounded(
                         gl,
                         projection,
