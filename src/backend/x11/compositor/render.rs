@@ -3444,7 +3444,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 if overlay.locked || self.glass_backdrop.is_none() {
                     return None;
                 }
-                let geom = layout.brightness_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                let geom =
+                    layout.brightness_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
                 let lens = ui.control_lens(geom.thumb[2], pressure)?;
                 Some((geom, lens))
@@ -3485,17 +3486,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     );
                 }
                 let [gx, gy, gw, gh] = geom.thumb;
-                self.ui_fill_surface(
-                    proj,
-                    lens,
-                    gx,
-                    gy,
-                    gw,
-                    gh,
-                    gh * 0.5,
-                    ui.chip,
-                    content_a,
-                );
+                self.ui_fill_surface(proj, lens, gx, gy, gw, gh, gh * 0.5, ui.chip, content_a);
             }
 
             // Text sections.

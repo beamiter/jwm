@@ -353,7 +353,9 @@ impl PanelContents {
         let row_y = origin[1] + TEXT_PAD + rail.row as f32 * self.row_height;
         let left = (x - 1.0).floor();
         let right = (x + width + 1.0).ceil();
-        let top = row_y.round();
+        // Brightness block glyphs can leave antialias ink one pixel above
+        // their nominal raster row on real Wayland output.
+        let top = row_y.round() - 1.0;
         let bottom = (row_y + self.row_height).round();
         let ink_cutout = [left, top, right - left, bottom - top];
         if !ink_cutout.into_iter().all(f32::is_finite)
@@ -367,7 +369,11 @@ impl PanelContents {
         let level = f32::from(rail.percent.min(100)) / 100.0;
         let center_y = (row_y + self.row_height * 0.5).round();
         let fill = width * level;
-        let size = if rail.pressed && motion_enabled { 12.0 } else { 14.0 };
+        let size = if rail.pressed && motion_enabled {
+            12.0
+        } else {
+            14.0
+        };
         let thumb_x = (x + fill - size * 0.5).clamp(x, x + width - size);
         Some(BrightnessGlass {
             track: [x, center_y - 3.0, width, 6.0],
@@ -425,7 +431,7 @@ fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
     let left = layout.brightness_glass(card, rail, true).unwrap();
     assert_eq!(left.track, [70.0, 46.0, 100.0, 6.0]);
     assert_eq!(left.thumb, [70.0, 43.0, 12.0, 12.0]);
-    assert_eq!(left.ink_cutout, [69.0, 40.0, 102.0, 18.0]);
+    assert_eq!(left.ink_cutout, [69.0, 39.0, 102.0, 19.0]);
     assert_eq!(left.fill, None);
     let right = layout
         .brightness_glass(
@@ -443,10 +449,10 @@ fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
     assert_eq!(
         brightness_text_clips(card, None, Some(left.ink_cutout)),
         [
-            Some(Some([10.0, 20.0, 200.0, 20.0])),
+            Some(Some([10.0, 20.0, 200.0, 19.0])),
             Some(Some([10.0, 58.0, 200.0, 32.0])),
-            Some(Some([10.0, 40.0, 59.0, 18.0])),
-            Some(Some([171.0, 40.0, 39.0, 18.0])),
+            Some(Some([10.0, 39.0, 59.0, 19.0])),
+            Some(Some([171.0, 39.0, 39.0, 19.0])),
         ]
     );
     let clipped = PanelContents {
