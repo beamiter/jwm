@@ -10,6 +10,7 @@ base = {
     "src/backend/wayland_udev/compositor/shaders.rs": "9fa341a128ee7f9b06edb7912a2bb48e6f16635f"
 }
 substitutions = [
+    ["src/backend/wayland_udev/compositor/render.rs","rail.as_ref().map(|(geom, _)| geom.ink_cutout)","rail.as_ref().map(|(geom, _, _)| geom.ink_cutout)"],
     [
         "src/backend/wayland_udev/compositor/render.rs",
         "let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {",
