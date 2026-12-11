@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--probe-entry",choices=("rpc","hotkey"),default="rpc")
     parser.add_argument("--startup-settle-ms",type=int,default=0)
     parser.add_argument("--probe-capture-first",action="store_true")
+    parser.add_argument("--probe-dnd-row-refresh",action="store_true")
+    parser.add_argument("--expect-stale-dnd-row",action="store_true")
     parser.add_argument("--probe-target-seconds",type=float)
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
@@ -102,6 +104,53 @@ def main():
         subprocess.run(["xdotool","windowactivate","--sync",window],env=env,check=True,timeout=5)
         wait(lambda:query("get_execution_context")["focus_token"],"native input focus")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
+        if args.probe_dnd_row_refresh:
+            def dnd_state():
+                return query("get_dnd")["enabled"]
+
+            def visible_row(label, expected):
+                capture(label)
+                result = subprocess.run(
+                    ["tesseract", str(out / (label + ".png")), "stdout", "--psm", "11", "tsv"],
+                    env=env, text=True, capture_output=True, check=True, timeout=20)
+                (out / (label + ".tsv")).write_text(result.stdout)
+                marks = []
+                for raw in result.stdout.splitlines()[1:]:
+                    fields = raw.split("\t", 11)
+                    if len(fields) != 12 or fields[0] != "5":
+                        continue
+                    word = re.sub(r"[^a-z]", "", fields[11].lower())
+                    if word:
+                        marks.append((int(fields[6]), int(fields[7]) + int(fields[9]) / 2, word))
+                for x, y, word in marks:
+                    if word != "disturb":
+                        continue
+                    line = " ".join(token for left, cy, token in sorted(marks)
+                                    if abs(cy - y) <= 8 and abs(left - x) <= 375)
+                    if re.search(r"\bdo not disturb\b", line) and re.search(rf"\b{expected}\b", line):
+                        return line
+                raise AssertionError(f"expected native DND row {expected}: {marks}")
+
+            assert not dnd_state(), "isolated start expected DND off"
+            fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "glass"})
+            wait(lambda: query("get_ui_theme")["theme"] == "glass", "Glass theme")
+            key("alt+F10")
+            wait(lambda: query("get_system_ui")["kind"] == "control_center", "open control center")
+            off = visible_row("dnd-off", "off")
+            try:
+                fixture.command(path, "toggle_dnd", {})
+                wait(dnd_state, "authoritative DND on")
+                expected = "off" if args.expect_stale_dnd_row else "on"
+                on = visible_row("dnd-on", expected)
+            finally:
+                if dnd_state():
+                    fixture.command(path, "toggle_dnd", {})
+                wait(lambda: not dnd_state(), "authoritative DND restored")
+            restored = visible_row("dnd-restored", "off")
+            status = ("baseline_dnd_row_still_off" if args.expect_stale_dnd_row
+                      else "native_dnd_row_refreshed")
+            report.update(status=status, before=off, on=on, restored=restored)
+            return
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         if args.probe_initial:
             before=query("get_metrics")
