@@ -326,10 +326,7 @@ fn write_media_bytes(
                     std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             Err(error) => return Err(message(error)),
         }
     }
@@ -561,7 +558,7 @@ impl Pane {
                 .and_then(|rate| rate.parse().ok())
                 .unwrap_or(1.0),
         );
-        let weak = Rc::downgrade(&pane);
+        let weak = Rc::downgrade(pane);
         stream.connect_notify_local(None, move |stream, property| {
             if property.name() == "playback-rate" {
                 if let Some(pane) = weak.upgrade() {
