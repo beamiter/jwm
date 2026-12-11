@@ -3457,6 +3457,15 @@ impl<C: CompositorConnection> Compositor<C> {
                     proj,
                 );
                 let [tx, ty, tw, th] = geom.track;
+                if let Some(rail) = overlay.brightness_rail {
+                    log::debug!(
+                        target: "ui_frame_trace",
+                        "isolated_brightness tx={tx} ty={ty} tw={tw} th={th} thumb={} level={} held={}",
+                        geom.thumb[2],
+                        rail.percent,
+                        rail.pressed
+                    );
+                }
                 self.sysui_fill_rounded(
                     tx,
                     ty,
