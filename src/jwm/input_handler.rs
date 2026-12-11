@@ -700,6 +700,14 @@ impl Jwm {
                         item,
                         config.system_ui_font(),
                     );
+                    if let Some((icon, label)) = item.split_once("  ") {
+                        if let Some(kind) = ["Volume ", "Output ", "Input "]
+                            .into_iter()
+                            .find(|kind| label.starts_with(*kind))
+                        {
+                            log::debug!(target: "ui_frame_trace", "isolated_audio_ink kind={} glyph={icon:?}", kind.trim_end());
+                        }
+                    }
                     crate::jwm::features::system_ui::use_brightness_icon_fallback(
                         item,
                         config.system_ui_font(),
@@ -2707,6 +2715,10 @@ impl Jwm {
         ) else {
             return false;
         };
+        log::debug!(
+            target: "ui_frame_trace",
+            "isolated_control_press kind={kind:?} row={row} root_x={root_x} text_x={text_x} percent={percent}"
+        );
         // The selection pill follows the pointer, so a Left/Right right after
         // acts on the row being dragged — scroll-on-slider selects the same
         // way.
