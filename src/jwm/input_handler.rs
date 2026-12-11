@@ -724,24 +724,24 @@ impl Jwm {
                 // launcher was scrolled to no longer describes what is drawn.
                 parts.scroll = None;
             }
-            let [brightness_rail, volume_rail] =
-                if self.features.system_ui.is_control_center() {
-                    use crate::jwm::features::ControlKind;
-                    let config = CONFIG.load();
-                    let font = config.system_ui_font();
-                    let pixels = crate::backend::compositor_font::ui_font_pixel_size(font);
-                    [ControlKind::Brightness, ControlKind::Volume].map(|kind| {
-                        self.features.system_ui.control_rail(
-                            kind,
-                            parts.items.len(),
-                            font,
-                            pixels,
-                            self.control_slider_drag.is_some_and(|drag| drag.kind == kind),
-                        )
-                    })
-                } else {
-                    [None; 2]
-                };
+            let [brightness_rail, volume_rail] = if self.features.system_ui.is_control_center() {
+                use crate::jwm::features::ControlKind;
+                let config = CONFIG.load();
+                let font = config.system_ui_font();
+                let pixels = crate::backend::compositor_font::ui_font_pixel_size(font);
+                [ControlKind::Brightness, ControlKind::Volume].map(|kind| {
+                    self.features.system_ui.control_rail(
+                        kind,
+                        parts.items.len(),
+                        font,
+                        pixels,
+                        self.control_slider_drag
+                            .is_some_and(|drag| drag.kind == kind),
+                    )
+                })
+            } else {
+                [None; 2]
+            };
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,

@@ -3445,8 +3445,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     return None;
                 }
                 let rail = rail?;
-                let geom =
-                    layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                let geom = layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
                 let lens = ui.control_lens(geom.thumb[2], pressure)?;
                 Some((geom, lens))

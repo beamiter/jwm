@@ -508,8 +508,17 @@ fn two_control_rail_masks_respect_neighbors_and_remain_bounded() {
     assert!(!passes.is_empty() && passes.len() <= 16);
     for (i, rect) in passes.iter().enumerate() {
         assert_eq!(clip_rect(*rect, clip), Some(*rect));
-        assert!(masks.into_iter().flatten().all(|mask| clip_rect(*rect, mask).is_none()));
-        assert!(passes[i + 1..].iter().all(|other| clip_rect(*rect, *other).is_none()));
+        assert!(
+            masks
+                .into_iter()
+                .flatten()
+                .all(|mask| clip_rect(*rect, mask).is_none())
+        );
+        assert!(
+            passes[i + 1..]
+                .iter()
+                .all(|other| clip_rect(*rect, *other).is_none())
+        );
     }
     // Exact area goes only to the non-rail text; 160 square pixels overlap.
     let total: f32 = passes.iter().map(|rect| rect[2] * rect[3]).sum();

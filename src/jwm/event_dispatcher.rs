@@ -645,7 +645,8 @@ impl WMController for Jwm {
         let had_glass_rail_drag = self.control_slider_drag.take().is_some_and(|drag| {
             matches!(
                 drag.kind,
-                crate::jwm::features::ControlKind::Brightness | crate::jwm::features::ControlKind::Volume
+                crate::jwm::features::ControlKind::Brightness
+                    | crate::jwm::features::ControlKind::Volume
             )
         });
         let had_scroll_drag = self.system_ui_scroll_drag_x.take().is_some();
