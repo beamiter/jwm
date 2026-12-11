@@ -50,7 +50,7 @@ jobs:
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
-          test "$(git rev-parse HEAD^1)" = "648ed45efd0b8ee5d5cc8394e60f056d57059e03"
+          test "$(git rev-parse HEAD^1)" = "308f1ce341679030c19f74ed89b317a8b9987060"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/backend.rs)" = "b16def190941c36a4272620a2b6ce7abcad640c3"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/compositor/render.rs)" = "97655a79217459bc0b975a96e7eab1046b39bfd5"
           work="$RUNNER_TEMP/glass-vkms"
