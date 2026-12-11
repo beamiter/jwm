@@ -1128,6 +1128,40 @@ fn slider_row_parts(
     }
 }
 
+/// Use the same brightness prefix for drawing and hit testing. Substituting
+/// only the visible glyph moves the painted start relative to pointer mapping.
+pub(crate) fn use_brightness_icon_fallback(row: &mut String, font_description: &str) {
+    apply_brightness_icon_fallback(row, |ch| {
+        crate::backend::compositor_font::configured_ui_font_covers(font_description, ch)
+    });
+}
+
+fn apply_brightness_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    const ICON: char = '\u{f185}';
+    if row.starts_with("\u{f185}  Brightness   ") && !has_glyph(ICON) {
+        row.replace_range(..ICON.len_utf8(), "*");
+    }
+}
+
+#[test]
+fn brightness_icon_fallback_only_rewrites_owned_prefix() {
+    let mut full = slider_row_text(ControlKind::Brightness, 80, false);
+    let (mut prefix, bar, suffix) = slider_row_parts(ControlKind::Brightness, 80, false).unwrap();
+    apply_brightness_icon_fallback(&mut full, |_| false);
+    apply_brightness_icon_fallback(&mut prefix, |_| false);
+    assert!(full.starts_with("*  Brightness   "));
+    assert_eq!(full, format!("{prefix}{bar}{suffix}"));
+
+    let mut supported = slider_row_text(ControlKind::Brightness, 20, false);
+    let original = supported.clone();
+    apply_brightness_icon_fallback(&mut supported, |ch| ch == '\u{f185}');
+    assert_eq!(supported, original);
+
+    let mut other = "\u{f185}  user filename?".to_owned();
+    apply_brightness_icon_fallback(&mut other, |_| panic!("unexpected lookup"));
+    assert_eq!(other, "\u{f185}  user filename?");
+}
+
 /// The row a slider draws: prefix, bar and suffix joined. Empty for
 /// non-slider kinds, which [`SystemUiState::control_row_text`] never asks.
 fn slider_row_text(kind: ControlKind, percent: u8, enabled: bool) -> String {
@@ -1137,9 +1171,8 @@ fn slider_row_text(kind: ControlKind, percent: u8, enabled: bool) -> String {
     format!("{prefix}{bar}{suffix}")
 }
 
-/// Exact font-measured horizontal track in row-text coordinates. Keep this
-/// shared between the visible track and pointer mapping; the mute icon and
-/// bar glyphs can change widths with the configured font.
+/// Return the exact font-measured rail span shared by pointer math and
+/// later optional Glass presentation. Keep this valid without icon fonts.
 fn slider_track_span(
     kind: ControlKind,
     percent: u8,
@@ -1147,22 +1180,29 @@ fn slider_track_span(
     font_description: &str,
     pixel_size: f32,
 ) -> Option<(f32, f32)> {
-    let (prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
+    let (mut prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
+    if kind == ControlKind::Brightness {
+        use_brightness_icon_fallback(&mut prefix, font_description);
+    }
     let measure = |text: &str| {
         crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
             as f32
     };
-    let start = measure(&prefix) - TEXT_PAD;
-    let span = measure(&bar) - 2.0 * TEXT_PAD;
-    (span > 0.0).then_some((start, span))
+    let bar_start = measure(&prefix) - TEXT_PAD;
+    let bar_span = measure(&bar) - 2.0 * TEXT_PAD;
+    (bar_span > 0.0).then_some((bar_start, bar_span))
 }
 
 /// The percent a pointer at `text_x` sets on a slider.
 ///
-/// The offset is in the drawn row's text texture, including the rasterizer's
-/// margin. With `clamp` off, a position outside the bar is `None`, so a
-/// press on the icon, label or value keeps the row's ordinary click. With
-/// it on, such positions peg to the near end for a drag holding the slider.
+/// `text_x` is the pointer's offset into the row's text texture. The bar's
+/// geometry there is measured, never derived from cell counts: it starts at
+/// `measure(prefix) − TEXT_PAD` and spans `measure(bar) − 2·TEXT_PAD`, where
+/// the measured strings are the exact ones [`SystemUiState::control_row_text`]
+/// drew (a muted Volume row's bar is the all-empty one). With `clamp` off, a
+/// position outside the bar is `None`, so a press on the row's icon, label or
+/// value keeps the row's ordinary click; with it on, such positions peg to
+/// the near end, which is what a drag holding the slider wants.
 #[must_use]
 fn slider_value_from_x(
     kind: ControlKind,
@@ -9510,17 +9550,18 @@ mod tests {
     }
 
     #[test]
-    fn shared_track_span_matches_muted_and_unmuted_pointer_edges() {
+    fn shared_slider_spans_match_painted_boundaries_without_icon_fonts() {
         let font = fallback_font();
-        for enabled in [false, true] {
-            let (start, span) =
-                slider_track_span(ControlKind::Volume, 45, enabled, &font, 18.0).unwrap();
-            assert_eq!((start, span), (190.0, 236.0));
-            let at = |x| {
-                slider_value_from_x(ControlKind::Volume, 45, enabled, x, &font, 18.0, false)
-            };
+        for (kind, enabled) in [
+            (ControlKind::Volume, false),
+            (ControlKind::Volume, true),
+            (ControlKind::Brightness, false),
+        ] {
+            let (start, span) = slider_track_span(kind, 45, enabled, &font, 18.0).unwrap();
+            let at = |x| slider_value_from_x(kind, 45, enabled, x, &font, 18.0, false);
             assert_eq!(at(start - 0.5), None);
             assert_eq!(at(start), Some(0));
+            assert_eq!(at(start + span / 2.0), Some(50));
             assert_eq!(at(start + span), Some(100));
             assert_eq!(at(start + span + 0.5), None);
         }

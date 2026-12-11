@@ -3,7 +3,7 @@
 use super::{TextIndex, display_path, text_workspace};
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::Cancellation;
-use jwm_knowledge::store::Store;
+use jwm_knowledge::store::{ReadingState, Store};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,7 +11,7 @@ use std::{
 };
 
 const GEOMETRY: &str = "\n# 分离轴定理\n把两个凸多面体沿各候选方向投影。如果任一方向上的投影区间没有重叠，就能确定两者不发生碰撞。候选轴包括面法线和边向量叉积。\n";
-const PARAPHRASE: &str = "怎样判断两个立体物件有没有相交？";
+const PARAPHRASE: &str = "如何识别三维形体互相穿透？";
 
 fn widget<T: IsA<gtk::Widget>>(root: &gtk::Widget, name: &str) -> T {
     fn find(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
@@ -90,7 +90,12 @@ fn native_semantic_search_builds_ranks_and_opens_verified_passages() {
     let geometry = source.join("02-geometry.md");
     let throttle = source.join("03-throttle.md");
     let pdf = source.join("05-layout.pdf");
-    fs::write(&geometry, GEOMETRY).unwrap();
+    // Keep the real model's passage unchanged while exercising deep source
+    // offsets beyond the ordinary file preview and legacy vector prefix.
+    let leading_space = format!("{}\n", " ".repeat(1023)).repeat(160);
+    let geometry_text = format!("{leading_space}{GEOMETRY}");
+    assert!(geometry_text.find(GEOMETRY).unwrap() > jwm_file_core::TEXT_PREVIEW_LIMIT);
+    fs::write(&geometry, &geometry_text).unwrap();
     fs::write(&throttle, "# Token bucket\nA bucket accumulates permits at a steady cadence up to a fixed capacity. Requests consume tokens.").unwrap();
     fs::write(source.join("01-archive.md"), "# Archive rotation\nThe operator periodically copies closed image archives to removable storage. A weekly manifest records content hashes.").unwrap();
     fs::write(source.join("04-assembly.md"), "# 维护零件\n按照维修手册释放机械压力。每个轴承的外壳上应标注生产批次，装配时对照规格表检查公差。").unwrap();
@@ -104,6 +109,21 @@ fn native_semantic_search_builds_ranks_and_opens_verified_passages() {
         .create_space("Multilingual semantic evidence")
         .unwrap();
     text_workspace::attach_root(&mut store, space, &source).unwrap();
+    let collection = store.create_collection(space, "已核对 推导").unwrap();
+    let collected = text_workspace::register_text(
+        &mut store,
+        space,
+        &source,
+        Path::new("02-geometry.md"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    store
+        .set_membership(space, collection, collected.document_id(), true)
+        .unwrap();
+    store
+        .set_reading_state(space, collected.document_id(), ReadingState::Reading)
+        .unwrap();
     let root = store.roots(space).unwrap().remove(0);
     let scan = TextIndex::from_environment()
         .unwrap()
@@ -144,7 +164,7 @@ fn native_semantic_search_builds_ranks_and_opens_verified_passages() {
     });
     assert!(!toggle.is_active() && !build.is_visible());
 
-    let query = |text| {
+    let query = |text: &str| {
         entry.set_text(text);
         until("search input becomes available", || submit.is_sensitive());
         submit.emit_clicked();
@@ -184,6 +204,17 @@ fn native_semantic_search_builds_ranks_and_opens_verified_passages() {
         },
     );
     assert!(build_status.text().contains("5 份资料"));
+    query(&format!(
+        "type:note collection:\"已核对 推导\" status:reading {PARAPHRASE}"
+    ));
+    until(
+        "the collected scope admits only its verified source",
+        || {
+            summary.text().contains("混合检索")
+                && first_path(&results, &geometry)
+                && results.row_at_index(1).is_none()
+        },
+    );
     results.emit_by_name::<()>("row-activated", &[&results.row_at_index(0).unwrap()]);
     until(
         "the exact Chinese source is open with the verified source passage selected",
@@ -192,7 +223,7 @@ fn native_semantic_search_builds_ranks_and_opens_verified_passages() {
     let buffer = reader.buffer();
     assert_eq!(
         buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
-        GEOMETRY
+        geometry_text
     );
     assert_eq!(status.text(), "已定位核对后的语义片段。");
 
@@ -227,6 +258,44 @@ fn native_semantic_search_builds_ranks_and_opens_verified_passages() {
         "PDF reader text {:?}, status {:?}",
         buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
         status.text(),
+    );
+
+    let before_refresh = Store::from_environment().unwrap();
+    let index = TextIndex::from_environment().unwrap();
+    let cancel = Cancellation::default();
+    let prior = index.index_revision(&before_refresh, space, &root).unwrap();
+    let new_note = source.join("06-new.md");
+    fs::write(&new_note, "retained-refresh-proof").unwrap();
+    until(
+        "the new file is published in the live lexical catalog",
+        || {
+            index
+                .index_revision(&before_refresh, space, &root)
+                .is_ok_and(|revision| revision.is_some() && revision != prior)
+                && index
+                    .search_page(
+                        &before_refresh,
+                        space,
+                        "retained-refresh-proof",
+                        None,
+                        1,
+                        &cancel,
+                    )
+                    .is_ok_and(|page| {
+                        page.search
+                            .hits
+                            .first()
+                            .is_some_and(|hit| hit.path() == new_note)
+                    })
+        },
+    );
+    until("the live watcher marks the old search page expired", || {
+        summary.text().contains("搜索结果已过期")
+    });
+    query(PARAPHRASE);
+    until(
+        "an unchanged deep semantic passage remains available after publication",
+        || summary.text().contains("已核对未变更的片段") && first_path(&results, &geometry),
     );
 
     until("the reader finishes opening the source", || {
