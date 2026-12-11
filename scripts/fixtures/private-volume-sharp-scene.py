@@ -12,6 +12,16 @@ base = {
 substitutions = [
     [
         "src/backend/wayland_udev/compositor/render.rs",
+        "        let motion_enabled = crate::config::CONFIG.load().motion_enabled();\n        let (panel_w, panel_h, radius_top, radius, content_a) = if overlay.locked {",
+        "        let motion_enabled = crate::config::CONFIG.load().motion_enabled();\n        let dark_trial_target = (panel_w, panel_h);\n        let (panel_w, panel_h, radius_top, radius, content_a) = if overlay.locked {"
+    ],
+    [
+        "src/backend/wayland_udev/compositor/render.rs",
+        "        let (x, y) = if overlay.locked {\n            let [ox, oy] = panel::lock_card_origin(viewport, panel_w, panel_h);",
+        "        let dark_trial_settled = !self.system_ui_island.animating(dark_trial_target.0, dark_trial_target.1);\n        let (x, y) = if overlay.locked {\n            let [ox, oy] = panel::lock_card_origin(viewport, panel_w, panel_h);"
+    ],
+    [
+        "src/backend/wayland_udev/compositor/render.rs",
         "                    gw,\n                    gh,\n                    gh * 0.5,\n                    ui.chip,\n                    content_a,",
         "                    gw,\n                    gh,\n                    gh * 0.5,\n                    thumb_surface,\n                    content_a,"
     ],
@@ -33,7 +43,7 @@ substitutions = [
     [
         "src/backend/wayland_udev/compositor/render.rs",
         "                let [gx, gy, gw, gh] = geom.thumb;\n                self.ui_fill_surface(",
-        "                let [gx, gy, gw, gh] = geom.thumb;\n                // This very panel forced a capture of the dimmed scene.\n                // Its raw scene copy is alive here; do not capture or blur again.\n                let blurred = self.glass_backdrop;\n                if *sharp {\n                    self.glass_backdrop = Some(self.scene_texture);\n                }\n                let mut thumb_surface = ui.chip;\n                if *sharp && !scene_linear && ui_theme::theme() == ui_theme::UiTheme::GlassDark {\n                    // Trial only: leave the broad card and label veil unchanged.\n                    thumb_surface[3] = thumb_surface[3].min(0.80);\n                    static REPORTED_DARK_TRIAL: std::sync::atomic::AtomicBool =\n                        std::sync::atomic::AtomicBool::new(false);\n                    if !REPORTED_DARK_TRIAL.swap(true, std::sync::atomic::Ordering::Relaxed) {\n                        log::info!(\"NATIVE_DARK_THUMB_TRIAL: bounded opacity applied\");\n                    }\n                    if crate::config::CONFIG.load().ui_density() < 0.9 {\n                        static REPORTED_COMPACT_GEOM: std::sync::atomic::AtomicBool =\n                            std::sync::atomic::AtomicBool::new(false);\n                        if !REPORTED_COMPACT_GEOM.swap(true, std::sync::atomic::Ordering::Relaxed) {\n                            log::info!(\"NATIVE_DARK_VOLUME_GEOM thumb={:?} track={:?}\", geom.thumb, geom.track);\n                        }\n                    }\n                }\n                self.ui_fill_surface("
+        "                let [gx, gy, gw, gh] = geom.thumb;\n                // This very panel forced a capture of the dimmed scene.\n                // Its raw scene copy is alive here; do not capture or blur again.\n                let blurred = self.glass_backdrop;\n                if *sharp {\n                    self.glass_backdrop = Some(self.scene_texture);\n                }\n                let mut thumb_surface = ui.chip;\n                if *sharp && !scene_linear && ui_theme::theme() == ui_theme::UiTheme::GlassDark {\n                    // Trial only: leave the broad card and label veil unchanged.\n                    thumb_surface[3] = thumb_surface[3].min(0.80);\n                    static REPORTED_DARK_TRIAL: std::sync::atomic::AtomicBool =\n                        std::sync::atomic::AtomicBool::new(false);\n                    if !REPORTED_DARK_TRIAL.swap(true, std::sync::atomic::Ordering::Relaxed) {\n                        log::info!(\"NATIVE_DARK_THUMB_TRIAL: bounded opacity applied\");\n                    }\n                    if dark_trial_settled && crate::config::CONFIG.load().ui_density() < 0.9 {\n                        let stamp = std::time::SystemTime::now()\n                            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();\n                        log::info!(\"NATIVE_DARK_VOLUME_GEOM stamp={} thumb={:?} track={:?}\", stamp, geom.thumb, geom.track);\n                    }\n                }\n                self.ui_fill_surface("
     ],
     [
         "src/backend/wayland_udev/compositor/render.rs",
