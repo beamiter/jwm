@@ -171,10 +171,10 @@ impl Saved {
         local: &[Root],
         remote: &[String],
     ) -> Result<(), String> {
-        if let Location::Sftp(uri) = &self.location {
-            if canonical_remote(uri).as_ref() != Some(uri) || !remote.contains(uri) {
-                return Err("此视图的 SSH 来源已移除。".into());
-            }
+        if let Location::Sftp(uri) = &self.location
+            && (canonical_remote(uri).as_ref() != Some(uri) || !remote.contains(uri))
+        {
+            return Err("此视图的 SSH 来源已移除。".into());
         }
         let browse = &self.preferences.browse;
         if let (Some(project), Some(folder)) = (&browse.project, &browse.folder)
