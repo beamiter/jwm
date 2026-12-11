@@ -597,6 +597,21 @@ def main():
                 key("alt+F10")
                 wait(lambda:query("get_system_ui")["kind"]=="control_center","control center")
                 start=wait(lambda:next((r for r in reversed(samples(opening)) if r[0]==original and r[-1]==float(original)),None),"painted initial DND switch")
+                # Settle keyboard focus on this row before testing switch
+                # motion independently of the panel's scroll-to-focus animation.
+                for step in range(32):
+                    name = f"dnd-focus-{motion}-{step:02}"
+                    capture(name)
+                    start = next(r for r in reversed(samples(opening)) if r[0] == original and r[-1] == float(original))
+                    with Image.open(out / (name + ".png")) as panel:
+                        y = round(start[2] + start[4]/2)
+                        colors = panel.convert("RGB").crop((720,y,970,y+1)).getdata()
+                        votes = sum(b-r >= 25 and b-g >= 10 for r,g,b in colors)
+                    if votes >= 190:
+                        break
+                    key("Down")
+                else:
+                    raise AssertionError("DND row was not visually focused")
                 capture(f"dnd-before-{motion}")
                 start = next(r for r in reversed(samples(opening)) if r[0] == original and r[-1] == float(original))
                 off_gap = measure_gap(f"dnd-before-{motion}", start)
