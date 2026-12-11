@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/native-dnd-state-repaint-exact.yml'
+      - 'scripts/probe-native-dnd-state-repaint.py'
 permissions:
   contents: read
 jobs:
@@ -36,7 +37,7 @@ jobs:
           set -euo pipefail
           expected=6dd07be7f186171d4c483f841ddf4c5270c20f32
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "$expected"
+          git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/native-dnd-state-repaint-exact.yml scripts/probe-native-dnd-state-repaint.py)"
           python3 -m py_compile scripts/probe-native-dnd-state-repaint.py
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm

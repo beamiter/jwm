@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check rendered DND text and authority without reopening the X11 panel."""
+import csv
 import hashlib
+import io
 import importlib.util
 import json
 import os
@@ -76,7 +78,15 @@ def run(binary, out, private):
         assert len(rows) == 1 and re.search(wanted, rows[0], re.I), (label, rows)
         assert query("get_dnd")["enabled"] is expected
         assert query("get_system_ui")["kind"] == "control_center"
-        return rows[0].strip()
+        tsv = subprocess.check_output(["tesseract", str(prepared_file), "stdout", "--psm", "6", "tsv"],
+                                      env=env, stderr=subprocess.DEVNULL, text=True, timeout=10)
+        labels = [word for word in csv.DictReader(io.StringIO(tsv), delimiter="\t")
+                  if word["text"].casefold() == "disturb"]
+        assert len(labels) == 1, (label, labels)
+        word = labels[0]
+        x, y, width, height = (int(word[k]) for k in ("left", "top", "width", "height"))
+        area = ((x+width)//2+24, y//2-3, (x+width)//2+155, (y+height)//2+4)
+        return {"image": png, "area": area, "state": "on" if expected else "off", "ocr": rows[0].strip()}
     children = desktop.Children()
     result = {"physical_display": False, "input": "IPC", "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
               "themes": {}, "status": "failed"}
@@ -109,8 +119,19 @@ def run(binary, out, private):
             cmd("toggle_dnd")
             wait(lambda: not query("get_dnd")["enabled"], "IPC DND off")
             rows.append(observe(theme + "-restored", False))
-            assert rows[0] == rows[-1] and rows[0] != rows[1]
-            result["themes"][theme] = rows
+            box = rows[0]["area"]
+            assert all(all(abs(a-b) <= 2 for a,b in zip(row["area"], box)) for row in rows), rows
+            def pixels(row):
+                with Image.open(row["image"]) as picture:
+                    return list(picture.convert("RGB").crop(box).getdata())
+            off, on, restored = map(pixels, rows)
+            def changed(lhs, rhs):
+                return sum(max(abs(a-b) for a,b in zip(p,q)) >= 25 for p,q in zip(lhs,rhs))
+            counts = [changed(off, on), changed(off, restored)]
+            result["themes"][theme] = {"states": [row["state"] for row in rows],
+                                       "ocr": [row["ocr"] for row in rows], "pixel_bounds": box,
+                                       "on_changed": counts[0], "off_restored_changed": counts[1]}
+            assert counts[0] >= 32 and counts[1] <= 4, result["themes"][theme]
             key("Escape")
             wait(lambda: not query("get_system_ui")["active"], "close panel")
         result["status"] = "repaint_verified"
