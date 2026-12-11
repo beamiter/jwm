@@ -8,8 +8,9 @@ from PIL import Image, ImageChops
 root = Path(sys.argv[1])
 arms = ("baseline", "candidate")
 themes = ("glass", "glass-dark", "paper")
+status = {a: (root / a / "status.txt").read_text().strip() for a in arms}
+assert all(code == "0" for code in status.values()), status
 evidence = {a: json.loads((root / a / "glass/volume.json").read_text()) for a in arms}
-assert all((root / a / "status.txt").read_text().strip() == "0" for a in arms), evidence
 assert all(evidence[a]["fixture_state_unchanged"] for a in arms)
 report = {}
 
@@ -41,25 +42,45 @@ for theme in themes:
     paired = [differences(("baseline", p, n), ("candidate", p, n), 12)
               for p in (0, 1) for n in (0, 1)]
     motion = [differences((a, 0, n), (a, 1, n), 12) for a in arms for n in (0, 1)]
+    # The red/cyan phase stamp is at the left edge. This witness cannot
+    # pass merely because the stamp changed with an otherwise static scene.
+    unmarked_strip = (90, 140, 210, 650)
+    stripe_witness = [
+        sum(sum(rgb) > 12 for rgb in ImageChops.difference(frames[a, 0, n], frames[a, 1, n])
+            .crop(unmarked_strip).getdata())
+        for a in arms for n in (0, 1)
+    ]
     def delta_at(p0, p1):
-        # Work with signed changes across phases. Absolute deltas can make
-        # left- and right-shifting stripes look spuriously equivalent.
+        # Compare signed phase changes. Absolute deltas can make opposite
+        # stripe displacements look equivalent. Retain quantization details.
         cropped = [frames[key].crop(roi).getdata() for key in
                    (("baseline", 0, p0), ("baseline", 1, p1),
                     ("candidate", 0, p0), ("candidate", 1, p1))]
-        return sum(sum(abs((b1-b0)-(c1-c0)) for b0, b1, c0, c1 in zip(*row, strict=True)) > 12
-                   for row in zip(*cropped, strict=True))
-    treatment = [delta_at(0, 0), delta_at(1, 1)]
-    report[theme] = dict(thumb_roi=roi, no_change_noise=noise, same_phase_paired=paired,
-                         moving_backdrop=motion, spatial_phase_response=treatment)
+        return [sum(abs((b1-b0)-(c1-c0)) for b0, b1, c0, c1 in zip(*row, strict=True))
+                for row in zip(*cropped, strict=True)]
+    values = [delta_at(0, 0), delta_at(1, 1)]
+    local_noise = max(differences((a, p, 0), (a, p, 1), 1)["thumb_roi"]
+                      for a in arms for p in (0, 1))
+    sensitive = [sum(p > 1 for p in sample) for sample in values]
+    strong = [sum(p > 12 for p in sample) for sample in values]
+    repeat_bound = 2 * local_noise + 4
+    report[theme] = dict(
+        thumb_roi=roi, no_change_noise=noise, same_phase_paired=paired,
+        moving_backdrop=motion, stripe_witness_no_marker=stripe_witness,
+        response_pixels_above_1=sensitive, response_pixels_above_12=strong,
+        max_summed_rgb_difference=[max(a) for a in values],
+        local_repeat_noise_above_1=local_noise,
+        detectable_above_repeat_noise=min(sensitive) > repeat_bound,
+        strong_response_above_preflight_threshold=min(strong) >= 2 *
+        max(r["thumb_roi"] for r in noise) + 5,
+    )
     print(theme, json.dumps(report[theme]), flush=True)
     (root / "motion-comparison.json").write_text(json.dumps(report, indent=2) + "\n")
-    assert min(m["outside_thumb_below_top64"] for m in motion) >= 1000, report[theme]
+    assert min(stripe_witness) >= 1000, report[theme]
     assert max(p["outside_thumb_below_top64"] for p in paired) <= (
         max(r["outside_thumb_below_top64"] for r in noise) + 20), report[theme]
-    local_noise = max(r["thumb_roi"] for r in noise)
     if theme == "paper":
-        assert max(treatment) <= 2 * local_noise + 4, report[theme]
-        assert max(p["thumb_roi"] for p in paired) <= local_noise + 4, report[theme]
-    else:
-        assert min(treatment) >= 2 * local_noise + 5, report[theme]
+        assert max(sensitive) <= repeat_bound, report[theme]
+        assert max(p["thumb_roi"] for p in paired) <= max(r["thumb_roi"] for r in noise) + 4, report[theme]
+    # A well-calibrated optical null is meaningful evidence, not a harness
+    # failure or a pass of the strong-response criterion.

@@ -214,12 +214,20 @@ def exercise():
             subprocess.run(["grim", "-o", head, str(path)], check=True, timeout=8)
             with Image.open(path) as img:
                 assert img.size == (1024, 768)
-                top = img.convert("RGB").crop((0, 64, 1024, 450))
-                counts = [sum(count for count, color in top.getcolors(top.width * top.height)
-                              if all(abs(a - b) <= 4 for a, b in zip(color, mark, strict=True)))
-                          for mark in PHASE_MARKS]
-                return path if counts[phase] >= 150 and counts[1 - phase] < 20 else None
-        return wait(f"same-frame phase marker {phase}", visible)
+                # VKMS receipts placed the interior of the marker here.
+                # The open control center dims the exposed client scene, so
+                # use the marker's red/cyan channel ordering, not raw RGB.
+                mark = img.convert("RGB").crop((23, 84, 58, 100))
+                colors = mark.getcolors(mark.width * mark.height)
+                counts = [
+                    sum(n for n, (r, g, b) in colors if r >= g + 65 and r >= b + 50),
+                    sum(n for n, (r, g, b) in colors if g >= r + 55 and b >= r + 50),
+                ]
+                return counts if counts[phase] >= 400 and counts[1 - phase] < 20 else None
+        wait(f"same-frame phase marker {phase}", visible)
+        time.sleep(.18)
+        observed = wait(f"settled phase marker {phase}", visible)
+        print(name, phase, sample, "phase marker pixels", observed, flush=True)
 
     motion = {}
     for theme in ("glass", "glass-dark", "paper"):
