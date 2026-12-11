@@ -699,7 +699,7 @@ fn texture_snapshot(texture: &gdk::Texture) -> Result<(u32, u32, Vec<u8>), ()> {
     Ok((width, height, bytes))
 }
 fn snapshot_image((width, height, mut pixels): (u32, u32, Vec<u8>)) -> ImagePreview {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         #[cfg(target_endian = "little")]
         let (r, g, b, a) = (pixel[2], pixel[1], pixel[0], pixel[3]);
         #[cfg(target_endian = "big")]

@@ -148,16 +148,16 @@ async fn eval(pane: &Pane, script: &str) -> String {
 }
 async fn ready(pane: &Pane) {
     loop {
-        if pane.presentation.borrow().is_some() {
-            if eval(
+        let has_presentation = pane.presentation.borrow().is_some();
+        if has_presentation
+            && eval(
                 pane,
                 "!!document.querySelector('iframe') && document.readyState==='complete'",
             )
             .await
                 == "true"
-            {
-                return;
-            }
+        {
+            return;
         }
         glib::timeout_future(Duration::from_millis(25)).await;
     }
