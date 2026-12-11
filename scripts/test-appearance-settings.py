@@ -63,7 +63,8 @@ def main():
         report["explicit_fixture_font_dirs"]=[str(path.resolve())for path in args.font_dir]
     (private/"config/jwm").mkdir(mode=0o700)
     subprocess.run([str(binary),"--backend","x11rb","--gen-config"],env=env,check=True,capture_output=True,timeout=30)
-    config=next((private/"config/jwm").glob("config_*.toml"))
+    config = private / "config/jwm/config_x11.toml"
+    assert config.is_file(), "X11 appearance fixture must edit the active backend config"
     text=fixture.edit_setting(config.read_text(),"status_bar","show_bar","false")
     text=fixture.edit_setting(text,"desktop_shell","enabled","false",required=False)
     text=fixture.edit_setting(text,"behavior","compositor","true")
@@ -157,8 +158,7 @@ def main():
                     state = query("get_config")
                     details = {
                         "padding_on_disk": padding(),
-                        "padding_in_runtime": state.get("appearance", {}).get("status_bar_padding"),
-                        "runtime_config_fields": sorted(state),
+                        "padding_in_runtime": state["status_bar_padding"],
                         "ui": query("get_system_ui"),
                         "fixture_file": config.name,
                     }
@@ -166,7 +166,8 @@ def main():
                         json.dumps(details, indent=2) + "\n")
                     return details
 
-                bar_receipt("before-right")
+                before = bar_receipt("before-right")
+                assert before["padding_in_runtime"] == original, before
                 key("Right")
                 try:
                     # Capture immediately rather than discarding evidence when
@@ -174,12 +175,15 @@ def main():
                     capture(theme + "-after-right")
                     bar_receipt("after-right")
                     wait(lambda: padding() == original + 2, "Right saved private bar margin")
+                    changed = bar_receipt("after-save")
+                    assert changed["padding_in_runtime"] == original + 2, changed
                     capture(theme + "-bar-margin-increased")
                 finally:
                     if padding() != original:
                         key("Left")
                         wait(lambda: padding() == original, "Left restored private bar margin")
-                    bar_receipt("after-left")
+                    restored = bar_receipt("after-left")
+                    assert restored["padding_in_runtime"] == original, restored
                 capture(theme + "-bar-margin-restored")
                 key("Escape")
                 wait(lambda: not query("get_system_ui")["active"], "Esc closed compact Hub")
