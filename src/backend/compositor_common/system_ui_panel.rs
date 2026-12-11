@@ -395,9 +395,9 @@ impl PanelContents {
             return None;
         }
         // At compact font sizes the rasterized legacy rail can also spill one
-        // antialias pixel below its row. Extend only the mask, not the hit
+        // two antialias pixels below its row. Extend only the mask, not the hit
         // area or the full-row admission, and never mask outside that pass.
-        let compact_bleed = f32::from(u8::from(self.row_height < 18.0));
+        let compact_bleed = if self.row_height < 18.0 { 2.0 } else { 0.0 };
         let extended = [left, top, right - left, bottom - top + compact_bleed];
         let ink_cutout = clip_rect(extended, card)
             .and_then(|mask| clip.map_or(Some(mask), |bounds| clip_rect(mask, bounds)))?;
@@ -472,7 +472,7 @@ fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
         ..layout
     };
     let unclipped = compact.control_glass(card, rail, true).unwrap();
-    assert_eq!(unclipped.ink_cutout, [69.0, 37.0, 102.0, 18.0]);
+    assert_eq!(unclipped.ink_cutout, [69.0, 37.0, 102.0, 19.0]);
     let bottom_edge = compact
         .control_glass([10.0, 20.0, 200.0, 34.0], rail, true)
         .unwrap();
