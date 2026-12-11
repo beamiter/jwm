@@ -7,7 +7,7 @@ edition = "2024"
 anyhow = "1"
 # gpui-component 0.13.0 uses this exact GPUI snapshot. Keep the framework and
 # native platform aligned so component elements share the same GPUI types.
-gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui = { package = "gpui-pre", version = "0.3.0" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["wayland", "x11"] }
 gpui-component = "=0.13.0"
 log = "0.4"

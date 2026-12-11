@@ -7,7 +7,7 @@ edition = "2024"
 # Standalone registry snapshots of GPUI and its native platform, without a
 # checkout of the Zed editor monorepo. Keep both on the same exact snapshot as
 # gpui_component_bar so the shared sidebar uses one framework API.
-gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui = { package = "gpui-pre", version = "0.3.0" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["wayland", "x11"] }
 
 log = "0.4"

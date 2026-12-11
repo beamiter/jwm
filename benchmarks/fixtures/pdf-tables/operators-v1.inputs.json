@@ -1,0 +1,393 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "G01",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is STRENGTH precision P for Logistic Regression?"
+    },
+    {
+      "id": "G02",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is WEAKNESS precision P for Logistic Regression?"
+    },
+    {
+      "id": "G03",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is SUGGESTION precision P for Logistic Regression?"
+    },
+    {
+      "id": "G04",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is STRENGTH recall R for Logistic Regression?"
+    },
+    {
+      "id": "G05",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "For Pattern-based in Table 1, what is WEAKNESS precision P?"
+    },
+    {
+      "id": "G06",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, give the SUGGESTION F score for SVM with ADWSK."
+    },
+    {
+      "id": "G07",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what precision P does Logistic Regression achieve?"
+    },
+    {
+      "id": "G08",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what recall R does Logistic Regression achieve?"
+    },
+    {
+      "id": "G09",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what TEAMWORK precision P does Logistic Regression achieve?"
+    },
+    {
+      "id": "G10",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what STRENGTH accuracy A does Logistic Regression achieve?"
+    },
+    {
+      "id": "G11",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what STRENGTH weighted precision P does Logistic Regression achieve?"
+    },
+    {
+      "id": "G12",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what STRENGTH ROC-AUC does Logistic Regression achieve?"
+    },
+    {
+      "id": "R01",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what is the difference between the Estonian ELMo and FastText NER F1 scores on the printed score scale?"
+    },
+    {
+      "id": "R02",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, subtract the Estonian ELMo NER F1 score from the Estonian FastText NER F1 score."
+    },
+    {
+      "id": "R03",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, by how many percentage points does Estonian ELMo NER F1 exceed FastText?"
+    },
+    {
+      "id": "R04",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, which has the maximum NER F1 score for Estonian, ELMo or FastText, and what is that score?"
+    },
+    {
+      "id": "R05",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what is the printed delta E minus FT value for Estonian?"
+    },
+    {
+      "id": "R06",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, subtract the Estonian FastText accuracy from the Estonian ELMo accuracy."
+    },
+    {
+      "id": "R07",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, subtract the Estonian BERT NER F1 score from the Estonian ELMo NER F1 score."
+    },
+    {
+      "id": "R08",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf",
+        "1911.10049v2.pdf"
+      ],
+      "question": "What is the difference between Estonian ELMo and FastText NER F1 scores?"
+    },
+    {
+      "id": "R09",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf",
+        "1911.10049v2.pdf"
+      ],
+      "question": "In 1911.10049v1 Table 4, subtract the Estonian FastText NER F1 score from the Estonian ELMo NER F1 score."
+    },
+    {
+      "id": "R10",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 99, subtract the Estonian FastText NER F1 score from the Estonian ELMo NER F1 score."
+    },
+    {
+      "id": "S01",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what Gain (V/V) is reported for Falcon A?"
+    },
+    {
+      "id": "S02",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "laboratory-A.pdf"
+      ],
+      "question": "In Table 1, what voltage gain is reported for Falcon A for release R7 at 3.3 V?"
+    },
+    {
+      "id": "S03",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the difference between Falcon B and Falcon A Gain (V/V)?"
+    },
+    {
+      "id": "S04",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, subtract Falcon B Gain (V/V) from Falcon A Gain (V/V)."
+    },
+    {
+      "id": "S05",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, subtract Falcon C Gain (V/V) from Falcon B Gain (V/V)."
+    },
+    {
+      "id": "S06",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum Gain (V/V), and which boards achieve it?"
+    },
+    {
+      "id": "S07",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, between Falcon A and Falcon B, which has the maximum Gain (V/V), and what is its value?"
+    },
+    {
+      "id": "S08",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the difference between Falcon Z and Falcon A Gain (V/V)?"
+    },
+    {
+      "id": "S09",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the difference between Falcon B and Falcon A Noise (dB)?"
+    },
+    {
+      "id": "S10",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, express the difference between Falcon B and Falcon A Gain (V/V) in dB."
+    },
+    {
+      "id": "S11",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 2, subtract Falcon A Gain (V/V) from Falcon B Gain (V/V)."
+    },
+    {
+      "id": "S12",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 2, what is the maximum Gain (V/V) across all boards?"
+    },
+    {
+      "id": "S13",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 3, by how many percentage points does Falcon B Efficiency (%) exceed Falcon A Efficiency (%)?"
+    },
+    {
+      "id": "S14",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 3, subtract Falcon B Efficiency (%) from Falcon A Efficiency (%), in percentage points."
+    },
+    {
+      "id": "S15",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "Subtract Falcon A Efficiency (%) in Table 3 from Falcon A Efficiency (%) in Table 4, in percentage points."
+    },
+    {
+      "id": "S16",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "By how many percentage points is Falcon A Efficiency (%) higher in Table 5 than in Table 3?"
+    },
+    {
+      "id": "S17",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "Which board is best in Table 1?"
+    },
+    {
+      "id": "S18",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, what is the difference between Falcon A and Falcon B signed Gain (V/V)?"
+    },
+    {
+      "id": "S19",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, subtract Falcon B signed Gain (V/V) from Falcon A signed Gain (V/V)."
+    },
+    {
+      "id": "S20",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, what is the maximum signed Gain (V/V), and which board achieves it?"
+    },
+    {
+      "id": "S21",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 7, subtract Falcon A Gain (V/V) from Falcon B Gain (V/V)."
+    },
+    {
+      "id": "S22",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "laboratory-A.pdf",
+        "laboratory-B.pdf"
+      ],
+      "question": "In Table 1, what is Falcon B Gain (V/V) minus Falcon A Gain (V/V) for release R7 at 3.3 V?"
+    },
+    {
+      "id": "S23",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "laboratory-A.pdf",
+        "laboratory-B.pdf"
+      ],
+      "question": "According to Laboratory A record Table 1, subtract Falcon A Gain (V/V) from Falcon B Gain (V/V)."
+    },
+    {
+      "id": "Q-443d2448136364235389039cbead07e80922ec5c",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What summarization algorithms did the authors experiment with?"
+    },
+    {
+      "id": "Q-197b276d0610ebfacd57ab46b0b29f3033c96a40",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What methods were used for sentence classification?"
+    },
+    {
+      "id": "Q-09a1173e971e0fcdbf2fbecb1b077158ab08f497",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "What is the improvement in performance for Estonian in the NER task?"
+    }
+  ]
+}
