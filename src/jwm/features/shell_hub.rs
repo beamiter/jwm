@@ -213,7 +213,10 @@ mod route_icon_fallback_tests {
         use_shell_hub_route_icon_fallback(&mut row, |_| false);
         assert!(row.contains("家?.png"));
         assert!(row.ends_with("[W]  >"));
-        for label in ["\u{f03e}  Wallpaper  家?", "\u{f03e}  Wallpaper? [W]  \u{f054}"] {
+        for label in [
+            "\u{f03e}  Wallpaper  家?",
+            "\u{f03e}  Wallpaper? [W]  \u{f054}",
+        ] {
             let mut row = label.to_owned();
             use_shell_hub_route_icon_fallback(&mut row, |_| panic!("unexpected lookup"));
             assert_eq!(&row, label);
