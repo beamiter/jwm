@@ -482,7 +482,10 @@ fn dnd_switch_decoration_stays_in_its_row_and_leaves_room_for_text() {
     let track = layout.dnd_track(card, 1, 140).unwrap();
     assert_eq!(track[0], 172.0);
     // Adding card width must not move a switch away from its label.
-    assert_eq!(layout.dnd_track([10.0, 10.0, 600.0, 80.0], 1, 140), Some(track));
+    assert_eq!(
+        layout.dnd_track([10.0, 10.0, 600.0, 80.0], 1, 140),
+        Some(track)
+    );
     assert_eq!(track[2..], [34.0, 17.0]);
     assert!(layout.dnd_track(card, 1, 151).is_none());
     assert!(layout.dnd_track(card, 8, 140).is_none());

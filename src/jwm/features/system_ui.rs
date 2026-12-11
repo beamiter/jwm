@@ -3743,10 +3743,7 @@ impl SystemUiState {
     }
 
     /// State changes must not reposition the accessory in a proportional font.
-    pub(crate) fn dnd_label_width(
-        row: &str,
-        mut measure: impl FnMut(&str) -> u32,
-    ) -> Option<u32> {
+    pub(crate) fn dnd_label_width(row: &str, mut measure: impl FnMut(&str) -> u32) -> Option<u32> {
         let (label, state) = row.rsplit_once('[')?;
         if state != " on ]" && state != " off ]" {
             return None;
@@ -6973,7 +6970,10 @@ mod tests {
             let text = SystemUiState::dnd_text(label, enabled);
             assert_eq!(SystemUiState::dnd_label_width(&text, width), Some(193));
         }
-        assert_eq!(SystemUiState::dnd_label_width("unrecognized [ status ]", width), None);
+        assert_eq!(
+            SystemUiState::dnd_label_width("unrecognized [ status ]", width),
+            None
+        );
     }
 
     use crate::jwm::features::system_controls::{AudioDevice, AudioDirection};

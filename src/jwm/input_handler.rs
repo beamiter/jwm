@@ -760,14 +760,15 @@ impl Jwm {
                         let config = CONFIG.load();
                         let font = config.system_ui_font();
                         let size = crate::backend::compositor_font::ui_font_pixel_size(font);
-                        let width = crate::jwm::features::system_ui::SystemUiState::dnd_label_width(
-                            &parts.items[row],
-                            |label| {
-                                crate::backend::compositor_font::measure_ui_text_width(
-                                    label, font, size,
-                                )
-                            },
-                        )?;
+                        let width =
+                            crate::jwm::features::system_ui::SystemUiState::dnd_label_width(
+                                &parts.items[row],
+                                |label| {
+                                    crate::backend::compositor_font::measure_ui_text_width(
+                                        label, font, size,
+                                    )
+                                },
+                            )?;
                         Some((row, self.do_not_disturb, width))
                     })
             } else {
