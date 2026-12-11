@@ -1,5 +1,8 @@
-use super::{MAX_CANDIDATES, SemanticCoverage, SemanticError, SemanticPart};
-use crate::{store::SpaceId, text_index::check_active};
+use super::{Kind, MAX_CANDIDATES, SemanticCoverage, SemanticError, SemanticPart};
+use crate::{
+    store::SpaceId,
+    text_index::{TextIndexError, check_active},
+};
 use jwm_file_core::Cancellation;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
@@ -7,7 +10,7 @@ use std::{
     fs::{self, DirBuilder, OpenOptions},
     io,
     os::unix::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
@@ -16,6 +19,9 @@ use std::{
 
 const CHUNKS: &str = "(root INTEGER NOT NULL, relative BLOB NOT NULL, version BLOB NOT NULL,
     page INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, vector BLOB NOT NULL,
+    PRIMARY KEY (root,relative,page,start)) WITHOUT ROWID";
+const PDF_WITNESSES: &str = "(root INTEGER NOT NULL, relative BLOB NOT NULL, version BLOB NOT NULL,
+    page INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, digest BLOB NOT NULL,
     PRIMARY KEY (root,relative,page,start)) WITHOUT ROWID";
 
 pub(super) fn open(
@@ -87,6 +93,8 @@ pub(super) fn open(
              PRAGMA max_page_count=131072;
              CREATE TABLE IF NOT EXISTS chunks {CHUNKS};
              CREATE TEMP TABLE next_chunks {CHUNKS};
+             CREATE TABLE IF NOT EXISTS pdf_witnesses {PDF_WITNESSES};
+             CREATE TEMP TABLE next_pdf_witnesses {PDF_WITNESSES};
              CREATE TABLE IF NOT EXISTS publication (
                  id INTEGER PRIMARY KEY CHECK(id=1), revision BLOB NOT NULL,
                  topology BLOB NOT NULL, model BLOB NOT NULL, indexed_roots INTEGER NOT NULL,
@@ -132,7 +140,10 @@ impl Publication {
     }
 
     pub fn publish(&self, db: &Connection) -> Result<(), SemanticError> {
-        db.execute_batch("DELETE FROM chunks; INSERT INTO chunks SELECT * FROM next_chunks;")?;
+        db.execute_batch(
+            "DELETE FROM chunks; INSERT INTO chunks SELECT * FROM next_chunks;
+             DELETE FROM pdf_witnesses; INSERT INTO pdf_witnesses SELECT * FROM next_pdf_witnesses;",
+        )?;
         db.execute(
             "INSERT OR REPLACE INTO publication VALUES (1,?,?,?,?,?,?,?,?)",
             params![
@@ -160,10 +171,15 @@ pub(super) struct Candidate {
     pub key: DocumentKey,
     pub version: [u8; 56],
     pub part: SemanticPart,
+    pub pdf_digest: Option<[u8; 32]>,
     similarity: f64,
 }
 
-fn keep_best(results: &mut Vec<Candidate>, result: Candidate) {
+fn keep_best(
+    results: &mut Vec<Candidate>,
+    result: Candidate,
+    admit: &mut impl FnMut(&Candidate) -> Result<bool, TextIndexError>,
+) -> Result<(), SemanticError> {
     let index = results
         .binary_search_by(|previous| {
             result
@@ -172,36 +188,70 @@ fn keep_best(results: &mut Vec<Candidate>, result: Candidate) {
                 .then_with(|| previous.key.cmp(&result.key))
         })
         .unwrap_or_else(|index| index);
-    if index < MAX_CANDIDATES {
+    // The queue holds only eligible results. A candidate already below the
+    // cutoff cannot affect its order, so skip its metadata and source checks.
+    if index < MAX_CANDIDATES && admit(&result)? {
         if results.len() == MAX_CANDIDATES {
             results.pop();
         }
         results.insert(index, result);
     }
+    Ok(())
 }
 
 pub(super) fn nearest(
     db: &Connection,
     query: &[f32],
+    kind: Option<Kind>,
+    retained: bool,
     cancel: &Cancellation,
+    mut admit: impl FnMut(&Candidate) -> Result<bool, TextIndexError>,
 ) -> Result<Vec<Candidate>, SemanticError> {
-    let mut statement = db.prepare(
-        "SELECT root,relative,version,page,start,end,vector FROM chunks ORDER BY root,relative,page,start"
+    let has_pdf_witnesses = retained && db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pdf_witnesses')",
+        [],
+        |row| row.get::<_, bool>(0),
     )?;
+    let sql = if has_pdf_witnesses {
+        "SELECT c.root,c.relative,c.version,c.page,c.start,c.end,c.vector,p.digest
+         FROM chunks c LEFT JOIN pdf_witnesses p
+           ON p.root=c.root AND p.relative=c.relative AND p.page=c.page AND p.start=c.start
+          AND p.version=c.version AND p.end=c.end
+         ORDER BY c.root,c.relative,c.page,c.start"
+    } else {
+        "SELECT root,relative,version,page,start,end,vector,NULL
+         FROM chunks ORDER BY root,relative,page,start"
+    };
+    let mut statement = db.prepare(sql)?;
     let mut rows = statement.query([])?;
     let mut candidates = Vec::new();
     let mut best: Option<Candidate> = None;
+    let mut document: Option<(DocumentKey, [u8; 56], bool)> = None;
     while let Some(row) = rows.next()? {
         check_active(cancel)?;
-        let key = DocumentKey {
-            root: row.get::<_, u32>(0)? as usize,
-            relative: PathBuf::from(OsString::from_vec(row.get(1)?)),
-        };
-        if best.as_ref().is_some_and(|best| best.key != key)
-            && let Some(previous) = best.take()
-        {
-            keep_best(&mut candidates, previous);
+        let root = row.get::<_, u32>(0)? as usize;
+        let relative = row
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|_| SemanticError::InvalidCache)?;
+        if document.as_ref().is_none_or(|(key, _, _)| {
+            key.root != root || key.relative.as_os_str().as_bytes() != relative
+        }) {
+            if let Some(previous) = best.take() {
+                keep_best(&mut candidates, previous, &mut admit)?;
+            }
+            let key = DocumentKey {
+                root,
+                relative: PathBuf::from(OsString::from_vec(relative.to_vec())),
+            };
+            let version = row.get(2)?;
+            let allowed =
+                kind.is_none_or(|kind| Kind::of_research_path(&key.relative) == Some(kind));
+            document = Some((key, version, allowed));
         }
+        let Some((key, version, true)) = document.as_ref() else {
+            continue;
+        };
         let bytes = row
             .get_ref(6)?
             .as_blob()
@@ -222,22 +272,26 @@ pub(super) fn nearest(
             .as_ref()
             .is_none_or(|previous| similarity > previous.similarity)
         {
+            if row.get::<_, [u8; 56]>(2)? != *version {
+                return Err(SemanticError::InvalidCache);
+            }
             let page: u32 = row.get(3)?;
             let byte_range = row.get::<_, u32>(4)? as usize..row.get::<_, u32>(5)? as usize;
             best = Some(Candidate {
-                key,
-                version: row.get(2)?,
+                key: key.clone(),
+                version: *version,
                 part: if page == 0 {
                     SemanticPart::Text { byte_range }
                 } else {
                     SemanticPart::Pdf { page, byte_range }
                 },
+                pdf_digest: row.get(7)?,
                 similarity,
             });
         }
     }
     if let Some(last) = best {
-        keep_best(&mut candidates, last);
+        keep_best(&mut candidates, last, &mut admit)?;
     }
     Ok(candidates)
 }

@@ -1,0 +1,15 @@
+{
+  "frozen_at_utc": "2026-12-10T16:43:02.826948+00:00",
+  "labels_sha256": "111b630042407ba37b3a5b37923d46afaa876f426bedee6c8af6b6d37ca6abae",
+  "inputs_sha256": "f17d06ce59aa2cf3190d844293a5e2974a3e744f7e8a5d67aa53c34864049a0f",
+  "cases": 48,
+  "cohorts": {
+    "assistant_authored_visually_adjudicated_official_pdf": 22,
+    "authored_synthetic_operator_control": 23,
+    "original_qasper_expert": 3
+  },
+  "source_generation_sha256": "bd626c2409af9c681527355afdee5e02fbf08408f60bdf753dc7e1ff1cde24b0",
+  "expected_witness_builder_sha256": "8fdcd17158ab6400b4366c74bdbe08426d519bffc829d9e9e6a3e750c27b114e",
+  "visual_review": "All seven complete synthetic source pages rendered at1200px and inspected beforefixturefreeze. Real source1712p5/1911v1p5 fully rendered and visually reviewed in earlier source audit.",
+  "baseline_outputs_observed": false
+}

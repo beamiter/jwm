@@ -4,7 +4,7 @@ use super::Slot;
 use gtk4::{self as gtk, gdk, glib, graphene, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    rc::{Rc, Weak},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -24,9 +24,9 @@ impl Drop for Watched {
     }
 }
 
-pub(super) struct Controls {
+pub(in crate::knowledge_ui) struct Controls {
     row: gtk::Box,
-    slots: [Weak<Slot>; 2],
+    sources: [Box<dyn Fn() -> Option<gtk::MediaStream>>; 2],
     streams: RefCell<[Option<Watched>; 2]>,
     play: gtk::Button,
     restart: gtk::Button,
@@ -48,6 +48,26 @@ pub(super) struct Controls {
 
 impl Controls {
     pub(super) fn new(left: &Rc<Slot>, right: &Rc<Slot>) -> Rc<Self> {
+        let sources = [left, right].map(|slot| {
+            let weak = Rc::downgrade(slot);
+            Box::new(move || weak.upgrade().and_then(|slot| slot.preview.media_stream()))
+                as Box<dyn Fn() -> Option<gtk::MediaStream>>
+        });
+        let controls = Self::from_sources(sources);
+        for slot in [left, right] {
+            let weak = Rc::downgrade(&controls);
+            slot.changed.replace(Some(Box::new(move || {
+                if let Some(controls) = weak.upgrade() {
+                    controls.refresh_streams();
+                }
+            })));
+        }
+        controls
+    }
+
+    pub(in crate::knowledge_ui) fn from_sources(
+        sources: [Box<dyn Fn() -> Option<gtk::MediaStream>>; 2],
+    ) -> Rc<Self> {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
         row.set_widget_name("jwm-knowledge-compare-media-controls");
         row.set_margin_start(8);
@@ -81,7 +101,7 @@ impl Controls {
         row.append(&timeline);
         let controls = Rc::new(Self {
             row,
-            slots: [Rc::downgrade(left), Rc::downgrade(right)],
+            sources,
             streams: RefCell::default(),
             play,
             restart,
@@ -100,30 +120,22 @@ impl Controls {
             last_position: [Cell::new(0), Cell::new(0)],
             pending_seek: RefCell::default(),
         });
-        for slot in [left, right] {
-            let weak = Rc::downgrade(&controls);
-            slot.changed.replace(Some(Box::new(move || {
-                if let Some(controls) = weak.upgrade() {
-                    controls.refresh_streams();
-                }
-            })));
-        }
         controls.bind();
         controls.refresh_streams();
         controls
     }
 
-    pub(super) fn widget(&self) -> &gtk::Box {
+    pub(in crate::knowledge_ui) fn widget(&self) -> &gtk::Box {
         &self.row
     }
 
-    pub(super) fn close(&self) {
+    pub(in crate::knowledge_ui) fn close(&self) {
         self.open.set(false);
         self.cancel_seek();
         self.streams.take();
     }
 
-    pub(super) fn set_visible(&self, visible: bool) {
+    pub(in crate::knowledge_ui) fn set_visible(&self, visible: bool) {
         self.visible.set(visible);
         if !visible {
             self.cancel_seek();
@@ -143,13 +155,12 @@ impl Controls {
         ])
     }
 
-    fn refresh_streams(self: &Rc<Self>) {
+    pub(in crate::knowledge_ui) fn refresh_streams(self: &Rc<Self>) {
         if !self.open.get() {
             return;
         }
-        self.cancel_seek();
-        for (side, slot) in self.slots.iter().enumerate() {
-            let next = slot.upgrade().and_then(|slot| slot.preview.media_stream());
+        for (side, source) in self.sources.iter().enumerate() {
+            let next = source();
             if self.streams.borrow()[side]
                 .as_ref()
                 .map(|item| &item.stream)
@@ -157,6 +168,7 @@ impl Controls {
             {
                 continue;
             }
+            self.cancel_seek();
             self.streams.borrow_mut()[side].take();
             self.mirrored[side].set(None);
             self.seeking_from[side].set(None);
@@ -192,6 +204,17 @@ impl Controls {
             }
         }
         self.update();
+        if self.visible.get()
+            && self.lock.is_active()
+            && let Some([left, right]) = self.pair()
+            && left.is_playing()
+            && right.is_playing()
+            && !left.is_seeking()
+            && !right.is_seeking()
+            && left.timestamp().abs_diff(right.timestamp()) > 200_000
+        {
+            self.seek_one(1, &right, left.timestamp().min(right.duration()));
+        }
     }
 
     fn update(&self) {
@@ -387,6 +410,34 @@ impl Controls {
         self.update();
     }
 
+    pub(in crate::knowledge_ui) fn frame_texture(
+        renderer: &gtk::gsk::Renderer,
+        left: &gdk::Paintable,
+        right: &gdk::Paintable,
+    ) -> Option<gdk::Texture> {
+        let size = |image: &gdk::Paintable| {
+            let (w, h) = (
+                f64::from(image.intrinsic_width()),
+                f64::from(image.intrinsic_height()),
+            );
+            if w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            let ratio = (960.0 / w).min(720.0 / h).min(1.0);
+            Some(((w * ratio).round().max(1.0), (h * ratio).round().max(1.0)))
+        };
+        let (lw, lh) = size(left)?;
+        let (rw, rh) = size(right)?;
+        let gap = 8.0;
+        let bounds = graphene::Rect::new(0.0, 0.0, (lw + rw + gap) as f32, lh.max(rh) as f32);
+        let snapshot = gtk::Snapshot::new();
+        snapshot.append_color(&gdk::RGBA::BLACK, &bounds);
+        left.snapshot(&snapshot, lw, lh);
+        snapshot.translate(&graphene::Point::new((lw + gap) as f32, 0.0));
+        right.snapshot(&snapshot, rw, rh);
+        Some(renderer.render_texture(&snapshot.to_node()?, Some(&bounds)))
+    }
+
     fn capture(&self) {
         let Some([left, right]) = self.pair() else {
             return;
@@ -397,7 +448,9 @@ impl Controls {
         let Some(renderer) = parent.renderer() else {
             return;
         };
-        let Some(texture) = frames(&renderer, &left.current_image(), &right.current_image()) else {
+        let Some(texture) =
+            Self::frame_texture(&renderer, &left.current_image(), &right.current_image())
+        else {
             self.status.set_text("等待两边解码出可用的视频帧。");
             return;
         };
@@ -453,32 +506,4 @@ fn seconds(timestamp: i64) -> f64 {
 fn clock(timestamp: i64) -> String {
     let seconds = seconds(timestamp);
     format!("{:02}:{:05.2}", (seconds / 60.0) as i64, seconds % 60.0)
-}
-
-fn frames(
-    renderer: &gtk::gsk::Renderer,
-    left: &gdk::Paintable,
-    right: &gdk::Paintable,
-) -> Option<gdk::Texture> {
-    let size = |image: &gdk::Paintable| {
-        let (w, h) = (
-            f64::from(image.intrinsic_width()),
-            f64::from(image.intrinsic_height()),
-        );
-        if w <= 0.0 || h <= 0.0 {
-            return None;
-        }
-        let ratio = (960.0 / w).min(720.0 / h).min(1.0);
-        Some(((w * ratio).round().max(1.0), (h * ratio).round().max(1.0)))
-    };
-    let (lw, lh) = size(left)?;
-    let (rw, rh) = size(right)?;
-    let gap = 8.0;
-    let bounds = graphene::Rect::new(0.0, 0.0, (lw + rw + gap) as f32, lh.max(rh) as f32);
-    let snapshot = gtk::Snapshot::new();
-    snapshot.append_color(&gdk::RGBA::BLACK, &bounds);
-    left.snapshot(&snapshot, lw, lh);
-    snapshot.translate(&graphene::Point::new((lw + gap) as f32, 0.0));
-    right.snapshot(&snapshot, rw, rh);
-    Some(renderer.render_texture(&snapshot.to_node()?, Some(&bounds)))
 }

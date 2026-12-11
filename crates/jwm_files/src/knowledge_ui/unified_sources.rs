@@ -164,6 +164,7 @@ pub(super) struct Pane {
     hits: RefCell<Vec<model::Hit>>,
     offset: Cell<usize>,
     selected: RefCell<Option<FileKey>>,
+    preview_hit: RefCell<Option<model::Hit>>,
 }
 
 impl Pane {
@@ -413,6 +414,7 @@ impl Pane {
             hits: RefCell::default(),
             offset: Cell::default(),
             selected: RefCell::default(),
+            preview_hit: RefCell::default(),
         })
     }
 
@@ -1122,6 +1124,7 @@ impl Pane {
     }
 
     fn clear_preview(&self) {
+        self.preview_hit.take();
         if let Some(cancel) = self.reading.take() {
             cancel.cancel();
         }
@@ -1169,6 +1172,8 @@ impl Pane {
         let (Some(space), Some(parent)) = (self.space(), self.parent.upgrade()) else {
             return;
         };
+        let preserve_selection =
+            preserve_selection && self.requested.borrow().as_ref() == Some(&settings);
         self.invalidate_scan_results(preserve_selection);
         let cancel = gio::Cancellable::new();
         self.scan.replace(Some(cancel.clone()));
@@ -1199,7 +1204,21 @@ impl Pane {
         let weak = Rc::downgrade(self);
         let cache = self.cache.borrow().clone();
         glib::spawn_future_local(async move {
-            let result = model::scan_with_cache(space, &parent, &request, &cancel, &cache).await;
+            let result = model::scan_with_progress(
+                space,
+                &parent,
+                &request,
+                &cancel,
+                &cache,
+                |outcome, pending| {
+                    if let Some(pane) = weak.upgrade().filter(|pane| {
+                        !cancel.is_cancelled() && pane.scan.borrow().as_ref() == Some(&cancel)
+                    }) {
+                        pane.show_outcome(outcome, pending);
+                    }
+                },
+            )
+            .await;
             let Some(pane) = weak.upgrade().filter(|pane| {
                 !cancel.is_cancelled() && pane.scan.borrow().as_ref() == Some(&cancel)
             }) else {
@@ -1208,7 +1227,7 @@ impl Pane {
             pane.scan.take();
             pane.cancel.set_visible(false);
             match result {
-                Ok(outcome) => pane.show_outcome(outcome),
+                Ok(outcome) => pane.show_outcome(outcome, 0),
                 Err(message) => {
                     pane.requested.take();
                     pane.summary.set_text(&message);
@@ -1220,18 +1239,48 @@ impl Pane {
 
     fn invalidate_scan_results(self: &Rc<Self>, preserve_selection: bool) {
         self.cancel_scan();
-        self.clear_preview();
         if !preserve_selection {
+            self.clear_preview();
             self.selected.take();
             self.dismissed.set(false);
             self.offset.set(0);
+            self.hits.borrow_mut().clear();
+            self.render_hits(false);
         }
-        self.hits.borrow_mut().clear();
-        self.render_hits(false);
     }
 
-    fn show_outcome(self: &Rc<Self>, outcome: model::Outcome) {
-        self.last_scan.set(Some(Instant::now()));
+    fn show_outcome(self: &Rc<Self>, outcome: model::Outcome, pending: usize) {
+        if pending == 0 {
+            self.last_scan.set(Some(Instant::now()));
+        }
+        let selected_present = self.selected.borrow().as_ref().is_some_and(|selected| {
+            outcome
+                .hits
+                .iter()
+                .any(|hit| key_of(&hit.target) == *selected)
+        });
+        let authorized_preview = self
+            .preview_hit
+            .borrow()
+            .as_ref()
+            .is_some_and(|previous| outcome.authorized.contains(&previous.source));
+        let keep_preview = self.preview_hit.borrow().as_ref().is_some_and(|previous| {
+            authorized_preview
+                && match outcome
+                    .hits
+                    .iter()
+                    .find(|hit| key_of(&hit.target) == key_of(&previous.target))
+                {
+                    Some(current) => same_source_version(previous, current),
+                    None => pending != 0,
+                }
+        });
+        if self.preview_hit.borrow().is_some() && !keep_preview {
+            self.clear_preview();
+            if !authorized_preview || (pending == 0 && !selected_present) {
+                self.selected.take();
+            }
+        }
         if !self.dismissed.get()
             && self.selected.borrow().is_none()
             && self
@@ -1259,6 +1308,9 @@ impl Pane {
             outcome.hits.len(),
             outcome.coverage.len(),
         );
+        if pending != 0 {
+            summary.push_str(&format!(" · 正在读取 {pending} 个位置"));
+        }
         if partial != 0 {
             summary.push_str(&format!(" · {partial} 个位置覆盖不完整"));
         } else if outcome.truncated {
@@ -1297,7 +1349,7 @@ impl Pane {
         if self.result_layout() == ResultLayout::Grouped {
             self.order_hits(ResultLayout::Grouped);
         }
-        self.render_hits(true);
+        self.draw_hits(true, !keep_preview);
     }
 
     fn render_hits(self: &Rc<Self>, reselect: bool) {
@@ -1385,6 +1437,7 @@ impl Pane {
         };
         let Some(space) = self.space() else { return };
         self.clear_preview();
+        self.preview_hit.replace(Some(hit.clone()));
         self.dismissed.set(false);
         self.gallery.select(Some(row));
         self.selected.replace(Some(key_of(&hit.target)));
@@ -1395,6 +1448,7 @@ impl Pane {
                 .show_error("此资料来自上次成功读取的离线索引。连接 SSH 后可以重新打开。");
             return;
         }
+        let passage = hit.passage;
         match hit.target {
             model::Target::Local { root, file } => {
                 let Some(view) = self.view.borrow().upgrade() else {
@@ -1415,8 +1469,10 @@ impl Pane {
                 glib::spawn_future_local(async move {
                     let _hold = hold;
                     let job_cancel = cancel.clone();
-                    let result =
-                        gio::spawn_blocking(move || preview::load(space, &file, &job_cancel)).await;
+                    let result = gio::spawn_blocking(move || {
+                        preview::load_with_passage(space, &file, passage.as_ref(), &job_cancel)
+                    })
+                    .await;
                     let Some(pane) = weak.upgrade().filter(|_| cancel.check().is_ok()) else {
                         return;
                     };
@@ -1431,10 +1487,40 @@ impl Pane {
             model::Target::Sftp { root, target } => {
                 if let Some(remote) = self.remote_preview.get() {
                     self.details.set_visible_child_name("sftp");
-                    remote.preview_result(root, target, remember);
+                    remote.preview_result(root, target, remember, passage);
                 }
             }
         }
+    }
+}
+
+fn same_source_version(previous: &model::Hit, current: &model::Hit) -> bool {
+    if previous.source != current.source
+        || previous.kind != current.kind
+        || current.stale
+        || previous.modified != current.modified
+        || previous.bytes != current.bytes
+    {
+        return false;
+    }
+    match (&previous.target, &current.target) {
+        (
+            model::Target::Local { file: previous, .. },
+            model::Target::Local { file: current, .. },
+        ) => {
+            previous.root_identity == current.root_identity
+                && previous.parent_identity == current.parent_identity
+                && previous.identity == current.identity
+        }
+        (
+            model::Target::Sftp {
+                target: previous, ..
+            },
+            model::Target::Sftp {
+                target: current, ..
+            },
+        ) => previous == current,
+        _ => false,
     }
 }
 
@@ -1523,9 +1609,9 @@ fn hit_row(hit: &model::Hit, check: &gtk::CheckButton, compact: bool) -> gtk::Li
         annotation.set_lines(2);
         body.append(&annotation);
     }
-    if !compact && let Some(line) = hit.line {
+    if !compact && let Some(passage) = &hit.passage {
         let snippet = caption("jwm-knowledge-unified-snippet");
-        snippet.set_text(&format!("第 {line} 行  {}", hit.detail));
+        snippet.set_text(&format!("第 {} 行 · {}", passage.line, passage.snippet));
         snippet.set_ellipsize(gtk::pango::EllipsizeMode::End);
         snippet.set_lines(3);
         body.append(&snippet);

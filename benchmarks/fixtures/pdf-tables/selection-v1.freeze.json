@@ -1,0 +1,15 @@
+{
+  "frozen_at_utc": "2026-12-10T17:17:32.391896+00:00",
+  "labels_sha256": "0a3bcc227dbe873d668ddd188a2303b897fa1a5588591f487915bccb2a8eec87",
+  "inputs_sha256": "f0ec18520398dd54cc326523fa5868ce58915f34271b5715e4e02de4e10aceea",
+  "cases": 33,
+  "cohorts": {
+    "assistant_authored_visually_adjudicated_official_pdf": 12,
+    "authored_synthetic_selection_control": 21
+  },
+  "baseline_H": "/tmp/jwm-table-operator-H-6yx6o2m8",
+  "new_product_outputs_observed": false,
+  "source_generator_sha256": "3f0a2d4f9204e3df590a30177af4e66da7a29f97e144e4814ada620b21dbed30",
+  "witness_builder_sha256": "b054dfd746a83b546408e2ecd19d8aabb43ace7390743c3e97d4aba797ca879e",
+  "visual_review": "All8new complete physicalpages rendered/inspected; previous official4/5/6/12 andsigneddecimalcalibration pages fullyrendered/inspected in prior audits."
+}

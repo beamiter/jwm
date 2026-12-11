@@ -31,13 +31,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = "b018579730df9085b24ce1a545dee8f17d41322c"
+          test "$(git rev-parse HEAD^1)" = "d78a8c6d747e0fba7a505c6b3e71023561ffa4c0"
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
           proof="$RUNNER_TEMP/dnd-text"
           mkdir -p "$proof"
           python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-dnd-row-refresh --evidence-dir "$proof/candidate"
-          base="99fcc0c7171521fa32fc8c84c77be46e26b490e0"
-          test "$(git rev-parse HEAD^1^)" = "$base"
+          base="3bffb3dc98a7a028fa3ba652237652aba7a1f808"
+          test "$(git rev-parse HEAD^1^2)" = "$base"
           baseline="$RUNNER_TEMP/dnd-baseline"
           git worktree add --detach "$baseline" "$base"
           cargo build --locked --manifest-path "$baseline/Cargo.toml" --target-dir "$RUNNER_TEMP/dnd-base-target" \

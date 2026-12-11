@@ -179,14 +179,16 @@ fn indexes_one_hundred_thousand_research_documents() {
                 assert_eq!(first.relative_path(), relative(expected_first));
             }
             let began = Instant::now();
-            let mut ranks = [
+            let mut ranked = Vec::new();
+            let mut ranked_has_more = false;
+            for rank in [
                 ResearchRank::ExactTitle,
                 ResearchRank::ExactFilename,
                 ResearchRank::ExactTag,
+                ResearchRank::ExactPhrase,
                 ResearchRank::Lexical,
-            ]
-            .map(|rank| {
-                store
+            ] {
+                let page = store
                     .search_research_rank_page(
                         &scope,
                         RankedResearchRequest {
@@ -200,16 +202,23 @@ fn indexes_one_hundred_thousand_research_documents() {
                         },
                     )
                     .unwrap()
-                    .unwrap()
-            });
+                    .unwrap();
+                if rank < ResearchRank::ExactPhrase {
+                    assert!(page.hits.is_empty());
+                }
+                ranked.extend(page.hits);
+                ranked_has_more = page.has_more;
+                // Match the reader's bounded page assembly across disjoint ranks.
+                if ranked.len() >= SEARCH_RESULT_LIMIT {
+                    break;
+                }
+            }
             if sample > 0 {
                 ranked_timings.push(began.elapsed());
             }
-            assert!(ranks[..3].iter().all(|rank| rank.hits.is_empty()));
-            let ranked = ranks.last_mut().unwrap();
-            assert_eq!(ranked.has_more, response.has_more);
-            assert_eq!(ranked.hits.len(), response.hits.len());
-            for (hit, ordinary) in ranked.hits.iter().zip(&response.hits) {
+            assert_eq!(ranked_has_more, response.has_more);
+            assert_eq!(ranked.len(), response.hits.len());
+            for (hit, ordinary) in ranked.iter().zip(&response.hits) {
                 assert_eq!(hit.hit.relative_path(), ordinary.relative_path());
                 assert!(hit.fields.contains(MatchField::Body));
             }

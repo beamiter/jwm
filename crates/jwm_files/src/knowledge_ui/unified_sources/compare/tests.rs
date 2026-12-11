@@ -6,7 +6,7 @@ use std::{
 };
 
 #[test]
-#[ignore = "requires isolated GTK and private JWM_NATIVE_UNIFIED_SFTP loopback fixture with report.md and large.wav"]
+#[ignore = "requires isolated GTK and private JWM_NATIVE_UNIFIED_SFTP loopback fixture with report.md, large.wav and red/blue 96×64 videos"]
 fn native_mixed_compare_text_scroll_diff_and_media_controls() {
     let uri = std::env::var("JWM_NATIVE_UNIFIED_SFTP").unwrap();
     let remote = crate::remote_location::RemoteLocation::parse(&uri)
@@ -31,6 +31,11 @@ fn native_mixed_compare_text_scroll_diff_and_media_controls() {
         unreachable!()
     };
     fs::copy(path.join("large.wav"), local.join("local.wav")).unwrap();
+    fs::copy(
+        path.parent().unwrap().join("local-video.mp4"),
+        local.join("local-video.mp4"),
+    )
+    .unwrap();
     let mut store = Store::from_environment().unwrap();
     let space = store.create_space("Mixed comparison acceptance").unwrap();
     let identity = jwm_knowledge::local_source::root_identity(&local).unwrap();
@@ -144,10 +149,18 @@ fn native_mixed_compare_text_scroll_diff_and_media_controls() {
     let window = comparison();
     let r = window.upcast_ref::<gtk::Widget>();
     let streams = || {
-        descendants(r)
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::Video>().ok()?.media_stream())
-            .collect::<Vec<_>>()
+        [
+            "jwm-knowledge-comparison-left",
+            "jwm-knowledge-comparison-right",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            let side: gtk::Box = named(r, name);
+            descendants(side.upcast_ref())
+                .into_iter()
+                .find_map(|w| w.downcast::<gtk::Video>().ok()?.media_stream())
+        })
+        .collect::<Vec<_>>()
     };
     wait(
         || {
@@ -190,6 +203,50 @@ fn native_mixed_compare_text_scroll_diff_and_media_controls() {
         },
         "shared seek",
     );
+    let step_forward: gtk::Button = named(r, "jwm-knowledge-compare-step-forward");
+    let step_back: gtk::Button = named(r, "jwm-knowledge-compare-step-back");
+    let time_lock: gtk::CheckButton = named(r, "jwm-knowledge-compare-time-lock");
+    assert!(time_lock.is_active());
+    step_forward.emit_clicked();
+    wait(
+        || {
+            streams.iter().all(|s| {
+                !s.is_playing() && !s.is_seeking() && (s.timestamp() - 5_040_000).abs() < 20_000
+            })
+        },
+        "mixed streams advance together by exactly 40 milliseconds",
+    );
+    step_back.emit_clicked();
+    wait(
+        || {
+            streams
+                .iter()
+                .all(|s| !s.is_seeking() && (s.timestamp() - 5_000_000).abs() < 20_000)
+        },
+        "mixed streams step backward together",
+    );
+    streams[1].seek(8_000_000);
+    wait(
+        || {
+            streams
+                .iter()
+                .all(|s| !s.is_seeking() && (s.timestamp() - 8_000_000).abs() < 80_000)
+        },
+        "seeking the right remote stream aligns the left local stream",
+    );
+    time_lock.set_active(false);
+    streams[1].seek(10_000_000);
+    wait(
+        || !streams[1].is_seeking() && (streams[1].timestamp() - 10_000_000).abs() < 80_000,
+        "unlocked right stream seeks independently",
+    );
+    assert!((streams[0].timestamp() - 8_000_000).abs() < 80_000);
+    let capture: gtk::Button = named(r, "jwm-knowledge-compare-capture");
+    assert!(
+        !capture.is_sensitive(),
+        "audio pairs cannot capture video frames"
+    );
+    time_lock.set_active(true);
     play.emit_clicked();
     wait(|| streams.iter().all(|s| s.is_playing()), "resume both");
     window.close();
@@ -265,6 +322,119 @@ fn native_mixed_compare_text_scroll_diff_and_media_controls() {
     );
     window.close();
     assert_eq!(query.text(), ".png");
+    clear.emit_clicked();
+    query.set_text(".mp4");
+    query.emit_activate();
+    wait(
+        || {
+            count(&list) == 2
+                && descendants(list.upcast_ref()).into_iter().any(|widget| {
+                    widget
+                        .downcast::<gtk::Label>()
+                        .is_ok_and(|label| label.text() == "local-video.mp4")
+                })
+        },
+        "one local video and one SSH video discovered",
+    );
+    page.emit_clicked();
+    compare.emit_clicked();
+    let window = comparison();
+    let r = window.upcast_ref::<gtk::Widget>();
+    let video_streams = || {
+        [
+            "jwm-knowledge-comparison-left",
+            "jwm-knowledge-comparison-right",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            let side: gtk::Box = named(r, name);
+            descendants(side.upcast_ref())
+                .into_iter()
+                .find_map(|widget| widget.downcast::<gtk::Video>().ok()?.media_stream())
+        })
+        .collect::<Vec<_>>()
+    };
+    wait(
+        || {
+            let streams = video_streams();
+            streams.len() == 2
+                && streams.iter().all(|stream| {
+                    assert!(stream.error().is_none(), "{:?}", stream.error());
+                    stream.is_prepared()
+                        && stream.has_video()
+                        && stream.current_image().intrinsic_width() == 96
+                        && stream.current_image().intrinsic_height() == 64
+                })
+        },
+        "both actual comparison streams decode their 96×64 poster frames",
+    );
+    let streams = video_streams();
+    let capture: gtk::Button = named(r, "jwm-knowledge-compare-capture");
+    wait(
+        || capture.is_sensitive(),
+        "mixed video screenshot action enabled",
+    );
+    let play: gtk::Button = named(r, "jwm-knowledge-compare-sync-play");
+    play.emit_clicked();
+    wait(
+        || {
+            streams
+                .iter()
+                .all(|stream| stream.is_playing() && stream.timestamp() > 300_000)
+        },
+        "both decoded local and SSH video clocks advance",
+    );
+    play.emit_clicked();
+    wait(
+        || streams.iter().all(|stream| !stream.is_playing()),
+        "both videos pause before capturing their displayed frames",
+    );
+    let source_frames: Vec<gtk::gdk::Texture> = streams
+        .iter()
+        .map(|stream| stream.current_image().downcast().unwrap())
+        .collect();
+    let blue = gtk::gdk::MemoryTexture::new(
+        2,
+        2,
+        gtk::gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned([0u8, 0, 255, 255].repeat(4)),
+        8,
+    );
+    let red_pixel = texture_pixel(red.upcast_ref(), 0, 0);
+    let blue_pixel = texture_pixel(blue.upcast_ref(), 0, 0);
+    let first_pixel = texture_pixel(&source_frames[0], 48, 32);
+    let second_pixel = texture_pixel(&source_frames[1], 48, 32);
+    assert!(
+        (near_pixel(first_pixel, red_pixel) && near_pixel(second_pixel, blue_pixel))
+            || (near_pixel(first_pixel, blue_pixel) && near_pixel(second_pixel, red_pixel)),
+        "real decoded source frames must be red and blue: {first_pixel:?}, {second_pixel:?}"
+    );
+    // Use the screenshot compositor called by the actual capture action. The
+    // platform save chooser is bypassed while encoding and reloading the PNG.
+    let renderer = window.renderer().unwrap();
+    let texture = crate::knowledge_ui::source_browser::tools::MediaCompareControls::frame_texture(
+        &renderer,
+        &streams[0].current_image(),
+        &streams[1].current_image(),
+    )
+    .expect("both decoded video frames compose into a screenshot");
+    assert_eq!((texture.width(), texture.height()), (200, 64));
+    let screenshot = isolated.join("mixed-video-comparison.png");
+    texture.save_to_png(&screenshot).unwrap();
+    let saved = gtk::gdk::Texture::from_file(&gio::File::for_path(&screenshot)).unwrap();
+    assert_eq!((saved.width(), saved.height()), (200, 64));
+    assert!(near_pixel(texture_pixel(&saved, 48, 32), first_pixel));
+    assert!(near_pixel(texture_pixel(&saved, 152, 32), second_pixel));
+    assert!(near_pixel(texture_pixel(&saved, 100, 32), [0, 0, 0, 255]));
+    println!(
+        "mixed-video capture saved={} dimensions=200x64 left={first_pixel:?} right={second_pixel:?}",
+        screenshot.display()
+    );
+    window.close();
+    wait(
+        || streams.iter().all(|stream| !stream.is_playing()),
+        "closing mixed video releases playback",
+    );
     owner.close();
 }
 fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
@@ -332,4 +502,19 @@ fn comparison() -> gtk::Window {
         .unwrap()
         .downcast()
         .unwrap()
+}
+
+fn texture_pixel(texture: &gtk::gdk::Texture, x: usize, y: usize) -> [u8; 4] {
+    let stride = texture.width() as usize * 4;
+    let mut pixels = vec![0; stride * texture.height() as usize];
+    texture.download(&mut pixels, stride);
+    pixels[y * stride + x * 4..y * stride + x * 4 + 4]
+        .try_into()
+        .unwrap()
+}
+fn near_pixel(actual: [u8; 4], expected: [u8; 4]) -> bool {
+    actual
+        .into_iter()
+        .zip(expected)
+        .all(|(a, b)| a.abs_diff(b) <= 12)
 }

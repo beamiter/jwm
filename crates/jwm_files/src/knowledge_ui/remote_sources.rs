@@ -7,9 +7,9 @@ pub(in crate::knowledge_ui) mod marks;
 pub(in crate::knowledge_ui) mod media;
 mod pdf;
 pub(in crate::knowledge_ui) mod search;
-mod tracked;
 #[cfg(test)]
 mod subroot_tests;
+mod tracked;
 
 use super::{
     View, clear_rows,
@@ -146,10 +146,11 @@ impl Embedded {
         root: RemoteLocation,
         target: RemoteLocation,
         remember: bool,
+        passage: Option<super::content_passage::Match>,
     ) {
         if let Some(session) = self.session.borrow().clone() {
             session.set_browser_visible(false);
-            session.preview_result(root, target, remember);
+            session.preview_result(root, target, remember, passage);
         }
     }
 
@@ -598,6 +599,7 @@ impl Session {
         root: RemoteLocation,
         target: RemoteLocation,
         remember: bool,
+        passage: Option<super::content_passage::Match>,
     ) {
         if !within(&root, &target) {
             return;
@@ -652,7 +654,7 @@ impl Session {
                     session.current.replace(Some(directory));
                     session.entries.replace(vec![entry]);
                     session.visible.replace(vec![0]);
-                    session.select(0);
+                    session.select_passage(0, passage);
                     if remember {
                         session.remember_recent(0);
                     }
@@ -1522,6 +1524,10 @@ impl Session {
     }
 
     fn select(self: &Rc<Self>, row: i32) {
+        self.select_passage(row, None);
+    }
+
+    fn select_passage(self: &Rc<Self>, row: i32, passage: Option<super::content_passage::Match>) {
         let Some(entry) = self.entry(row) else { return };
         if self.stale_listing.get() {
             self.status
@@ -1599,12 +1605,21 @@ impl Session {
         let cancel = gio::Cancellable::new();
         self.pending.replace(Some(cancel.clone()));
         self.cancel.set_sensitive(true);
+        let saved_root = self
+            .root
+            .borrow()
+            .clone()
+            .filter(|_| self.saved_scope.get());
+        let space = self.space;
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result = glib::future_with_timeout(
-                Duration::from_secs(40),
-                read(&target, limit, format, &cancel),
-            )
+            let result = glib::future_with_timeout(Duration::from_secs(40), async {
+                let result = read_with_passage(&target, limit, format, passage, &cancel).await?;
+                if let Some(root) = saved_root {
+                    verify_saved_root(space, &root).await?;
+                }
+                Ok::<_, String>(result)
+            })
             .await;
             let result = match result {
                 Ok(result) => result,
@@ -1622,12 +1637,12 @@ impl Session {
             session.pending.take();
             session.cancel.set_sensitive(false);
             match result {
-                Ok(Content::Image(image)) => {
+                Ok((Content::Image(image), _)) => {
                     session.image.show(image);
                     session.preview.set_visible_child_name("image");
                     session.status.set_text("远程图片预览已就绪。");
                 }
-                Ok(Content::Text(text)) => {
+                Ok((Content::Text(text), passage)) => {
                     let extension = Path::new(&entry.name)
                         .extension()
                         .and_then(|extension| extension.to_str())
@@ -1641,6 +1656,9 @@ impl Session {
                     };
                     session.document.show(&text.text, &text.text, format);
                     session.preview.set_visible_child_name("text");
+                    if let Some(passage) = passage {
+                        session.document.reveal_passage(passage);
+                    }
                     let source = session
                         .root
                         .borrow()
@@ -1817,14 +1835,32 @@ pub(in crate::knowledge_ui) async fn verify_route(
     .map_err(|_| "无法验证远程目录。".to_owned())?
 }
 
+#[cfg(test)]
 async fn read(
     target: &RemoteLocation,
     limit: usize,
     format: Option<PreviewFormat>,
     cancel: &gio::Cancellable,
 ) -> Result<Content, String> {
+    read_with_passage(target, limit, format, None, cancel)
+        .await
+        .map(|(content, _)| content)
+}
+
+async fn read_with_passage(
+    target: &RemoteLocation,
+    limit: usize,
+    format: Option<PreviewFormat>,
+    passage: Option<super::content_passage::Match>,
+    cancel: &gio::Cancellable,
+) -> Result<(Content, Option<super::content_passage::Preview>), String> {
     let parent = target.parent().ok_or("远程文件地址无效。")?;
     verify_route(&parent, cancel).await?;
+    let limit = if passage.is_some() {
+        super::content_passage::MAX_BYTES
+    } else {
+        limit
+    };
     let bytes = remote_ssh::read_preview(&target.uri(), limit + 1, cancel).await?;
     verify_route(&parent, cancel).await?;
     gio::spawn_blocking(move || match format {
@@ -1837,11 +1873,14 @@ async fn read(
             },
             &Cancellation::default(),
         )
-        .map(|image| Content::Image(image.image))
+        .map(|image| (Content::Image(image.image), None))
         .map_err(|error| error.to_string()),
-        None => jwm_file_core::decode_preview_text(bytes)
-            .map(Content::Text)
-            .map_err(|error| error.to_string()),
+        None => {
+            let passage = passage.map(|hit| hit.preview(&bytes));
+            jwm_file_core::decode_preview_text(bytes)
+                .map(|text| (Content::Text(text), passage))
+                .map_err(|error| error.to_string())
+        }
     })
     .await
     .map_err(|_| "无法解码远程预览。".to_owned())?
@@ -2051,6 +2090,7 @@ mod tests {
             root.clone(),
             root.child(std::ffi::OsStr::new("image.png")).unwrap(),
             false,
+            None,
         );
         wait_embedded(
             || {
@@ -2116,6 +2156,7 @@ mod tests {
             root.clone(),
             root.child(std::ffi::OsStr::new("report.md")).unwrap(),
             false,
+            None,
         );
         wait_embedded(
             || find_text(&session.page_widget, "Loopback knowledge report"),
@@ -2161,6 +2202,7 @@ mod tests {
             root.clone(),
             root.child(std::ffi::OsStr::new("report.md")).unwrap(),
             true,
+            None,
         );
         wait_embedded(
             || find_text(&session.page_widget, "Loopback knowledge report"),
@@ -2205,6 +2247,7 @@ mod tests {
             root.clone(),
             root.child(std::ffi::OsStr::new("report.md")).unwrap(),
             false,
+            None,
         );
         wait_embedded(
             || session.status.text().contains("移除"),

@@ -5071,8 +5071,22 @@ mod tests {
             "the row still assigns the field itself instead of using the toggle"
         );
         assert!(
-            arm.contains(&format!("{}(", "update_control")),
-            "the row no longer refreshes its own panel entry"
+            !arm.contains(&format!("{}(", "update_control")),
+            "panel activation must not duplicate the shared row refresh"
+        );
+        let shared_toggle = include_str!("features/toggles.rs")
+            .split_once("pub fn toggle_dnd(")
+            .expect("shared DND toggle")
+            .1
+            .split_once("pub fn toggle_debug_hud(")
+            .expect("end of shared DND toggle")
+            .0;
+        assert!(shared_toggle.contains("ControlKind::DoNotDisturb"));
+        assert!(
+            shared_toggle.contains(".update_control(")
+                && shared_toggle.contains(".mark_system_ui_dirty()")
+                && shared_toggle.contains("\"dnd/toggle\""),
+            "every toggle entry point must update, repaint, and broadcast"
         );
     }
 
