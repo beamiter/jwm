@@ -1220,14 +1220,16 @@ pub struct SystemUiOverlay {
     /// at this `0..=1` fraction instead of at the windowed-list position.
     pub scroll_drag_t: Option<f32>,
     /// Visual-only brightness rail; pointer mapping stays with the original row.
-    pub brightness_rail: Option<SystemUiBrightnessRail>,
+    pub brightness_rail: Option<SystemUiControlRail>,
+    /// Visual-only volume rail, sharing the original row's hit span.
+    pub volume_rail: Option<SystemUiControlRail>,
     /// A fractional first row plus one guard row for continuous list scrolling.
     /// Appended status/prompt rows stay below this scrolling region.
     pub list_viewport: Option<SystemUiListViewport>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SystemUiBrightnessRail {
+pub struct SystemUiControlRail {
     pub row: usize,
     pub span: [f32; 2],
     pub percent: u8,

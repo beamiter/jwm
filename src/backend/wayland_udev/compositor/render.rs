@@ -8224,19 +8224,19 @@ impl WaylandCompositor {
                 self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
             }
 
-            // Replace only the verified brightness rail. This borrows the
-            // card's existing backdrop and never adds a scene capture.
-            let brightness = overlay.brightness_rail.and_then(|rail| {
+            // These rails borrow the panel's scene sample. No control
+            // adds a capture, changes its pointer span, or paints clipped rows.
+            let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {
                 if overlay.locked || self.glass_backdrop.is_none() {
                     return None;
                 }
-                let geom =
-                    layout.brightness_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                let rail = rail?;
+                let geom = layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
                 let lens = ui.control_lens(geom.thumb[2], pressure)?;
                 Some((geom, lens))
             });
-            if let Some((geom, lens)) = &brightness {
+            for (geom, lens) in controls.iter().flatten() {
                 gl.UseProgram(self.border_program);
                 self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
                 gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));
@@ -8306,16 +8306,9 @@ impl WaylandCompositor {
                     vec![([tx, ty], None)]
                 };
                 for ([px, py], clip) in passes {
-                    let cutout = if slot == 2 {
-                        brightness.as_ref().map(|(geom, _)| geom.ink_cutout)
-                    } else {
-                        None
-                    };
-                    let clips =
-                        panel::brightness_text_clips([px, py, w as f32, h as f32], clip, cutout);
                     gl.Uniform4f(text_rect, px, py, w as f32, h as f32);
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
-                    for region in clips.into_iter().flatten() {
+                    let draw = |region| {
                         self.sysui_apply_list_clip(
                             gl,
                             region,
@@ -8323,6 +8316,17 @@ impl WaylandCompositor {
                             previous_scissor_enabled,
                         );
                         self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                    };
+                    if slot == 2 {
+                        let cutouts = [&controls[0], &controls[1]]
+                            .map(|rail| rail.as_ref().map(|(geom, _)| geom.ink_cutout));
+                        for region in
+                            panel::control_text_clips([px, py, w as f32, h as f32], clip, cutouts)
+                        {
+                            draw(region);
+                        }
+                    } else {
+                        draw(clip);
                     }
                 }
             }
