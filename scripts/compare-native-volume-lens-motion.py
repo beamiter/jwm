@@ -74,6 +74,27 @@ for theme in themes:
         strong_response_above_preflight_threshold=min(strong) >= 2 *
         max(r["thumb_roi"] for r in noise) + 5,
     )
+    # Sample the visible thumb and the unfilled track, using the rail
+    # location inferred from OCR/track pixels. Report these as sampled
+    # contrast, not a whole-control accessibility verdict.
+    def luminance(rgb):
+        def linear(channel):
+            x = channel / 255
+            return x / 12.92 if x <= 0.04045 else ((x + .055) / 1.055) ** 2.4
+        return sum(linear(c) * w for c, w in zip(rgb, (.2126, .7152, .0722), strict=True))
+    if theme == "glass-dark":
+        c0 = x + width + 5
+        samples = []
+        for phase in (0, 1):
+            for arm in arms:
+                im = frames[arm, phase, 1]
+                thumb = sorted(luminance(im.getpixel((px, py)))
+                               for px in range(c0 - 2, c0 + 3) for py in range(y + 1, y + 4))
+                track = sorted(luminance(im.getpixel((px, py)))
+                               for px in range(c0 + 12, c0 + 19) for py in range(y + 1, y + 4))
+                lo, hi = sorted((thumb[len(thumb)//2], track[len(track)//2]))
+                samples.append(dict(arm=arm, phase=phase, median_luma_contrast=(hi+.05)/(lo+.05)))
+        report[theme]["thumb_track_sample"] = samples
     print(theme, json.dumps(report[theme]), flush=True)
     (root / "motion-comparison.json").write_text(json.dumps(report, indent=2) + "\n")
     assert min(stripe_witness) >= 1000, report[theme]
