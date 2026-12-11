@@ -1,10 +1,10 @@
-name: Exact Dark Glass software compositor cost A-B-A
+name: Exact Dark Glass software compositor cost B-A-B
 on:
   pull_request:
     paths:
       - '.github/workflows/exact-dark-glass-software-cost.yml'
       - 'scripts/probe-jwm-vkms-session.sh'
-      - 'scripts/probe-native-vkms-glass-pixels.py'
+      - 'scripts/probe-native-dark-glass-cost.py'
 permissions:
   contents: read
 jobs:
@@ -50,7 +50,7 @@ jobs:
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
-          test "$(git rev-parse HEAD^1)" = "392345d9e69a591e337cdc7a8591790c366b0ba3"
+          test "$(git rev-parse HEAD^1)" = "630c1158dc88f934e6c333c630570090b7231835"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/backend.rs)" = "b16def190941c36a4272620a2b6ce7abcad640c3"
           test "$(git rev-parse HEAD:src/backend/wayland_udev/compositor/render.rs)" = "97655a79217459bc0b975a96e7eab1046b39bfd5"
           work="$RUNNER_TEMP/glass-vkms"
@@ -104,7 +104,10 @@ jobs:
           candidate="$RUNNER_TEMP/glass-product-candidate/target/debug/jwm"
           sha256sum "$baseline" "$candidate" >"$work/binaries.sha256"
           ! cmp -s "$baseline" "$candidate"
-          for sample in baseline candidate baseline-repeat; do
+          test "$(git hash-object scripts/probe-native-dark-glass-cost.py)" = 93595ba502a8fb2eaa1018f1e037d127f4ef19ef
+          cp scripts/probe-native-dark-glass-cost.py scripts/probe-native-vkms-glass-pixels.py
+          printf '%s\n' candidate baseline candidate-repeat >"$work/sample-order.txt"
+          for sample in candidate baseline candidate-repeat; do
             mkdir -p "$work/$sample"
             arm=${sample%-repeat}
             binary="$baseline"
@@ -123,14 +126,14 @@ jobs:
           from pathlib import Path
           root = Path(sys.argv[1])
           found = {}
-          for arm in ("baseline", "candidate", "baseline-repeat"):
+          for arm in ("candidate", "baseline", "candidate-repeat"):
               folder = root / arm
               assert (folder / "status.txt").read_text().strip() == "0"
               v = json.loads((folder/"glass/dark-software-benchmark.json").read_text())
               report = v["report"]
               found[arm] = dict(frame=report["frame_time"], system=report["system"], config=report["config"],
                                 flips=v["flips"], draw_calls=report["gl"]["draw_calls_per_frame"])
-          base, cand, repeat = [found[arm] for arm in ("baseline","candidate","baseline-repeat")]
+          base, cand, repeat = [found[arm] for arm in ("baseline","candidate","candidate-repeat")]
           assert all(x["system"] == base["system"] and x["config"] == base["config"] for x in (cand,repeat))
           print(json.dumps(found))
           (root/"software-cost-summary.json").write_text(json.dumps(found, indent=2) + "\n")
@@ -138,6 +141,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: native-glass-dark-software-cost
+          name: native-glass-dark-software-cost-reversed
           path: ${{ runner.temp }}/glass-vkms
           if-no-files-found: warn

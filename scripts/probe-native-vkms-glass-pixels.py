@@ -249,36 +249,6 @@ def exercise():
         for phase, sample in ((0, 0), (1, 0), (0, 1), (1, 1)):
             phase_frame(theme, phase, sample)
         motion[theme] = themes[name]["blue_run"]
-        if theme == "glass-dark":
-            assert ipc("query", "get_config")["animation_enabled"] is True
-            assert ipc("query", "get_system_ui")["kind"] == "control_center"
-            benchmark_started = ipc("command", "benchmark", {"action": "start", "frames": 120, "warmup": 30})
-            assert benchmark_started["frames"] == 120 and benchmark_started["warmup"] == 30
-            begun = time.monotonic()
-            flips = 0
-            next_phase = output / "scene-phase-next"
-            phase_path = output / "scene-phase"
-            stats = None
-            while time.monotonic() - begun < 65:
-                flips += 1
-                next_phase.write_text(str(flips % 2))
-                next_phase.replace(phase_path)
-                if flips % 12 == 0:
-                    try:
-                        stats = ipc("query", "benchmark_report")
-                    except AssertionError:
-                        pass  # Native benchmark reports only after completion.
-                    if stats:
-                        break
-                time.sleep(.073)
-            assert stats and stats["frame_time"]["count"] == 120, (flips, stats)
-            assert stats["system"]["resolution"] == "1024x768", stats["system"]
-            assert not stats["config"]["hdr_enabled"], stats["config"]
-            assert ipc("query", "get_system_ui")["kind"] == "control_center"
-            (output / "dark-software-benchmark.json").write_text(json.dumps({
-                "timing": "software compositor frame body, not display or GPU fence",
-                "flips": flips, "cadence_seconds": .073, "report": stats,
-            }, indent=2) + "\n")
     ipc("command", "control_center")
     wait("closed before reduced-motion control", lambda: not ipc("query", "get_system_ui")["active"])
     ipc("command", "set_config", {"key": "animation.enabled", "value": False})
