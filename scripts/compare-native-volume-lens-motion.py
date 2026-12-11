@@ -7,7 +7,7 @@ from PIL import Image, ImageChops
 
 root = Path(sys.argv[1])
 arms = ("baseline", "candidate")
-themes = ("glass", "glass-dark", "paper", "reduced-glass")
+themes = ("glass", "glass-dark", "paper", "reduced-glass-dark")
 status = {a: (root / a / "status.txt").read_text().strip() for a in arms}
 assert all(code == "0" for code in status.values()), status
 evidence = {a: json.loads((root / a / "glass/volume.json").read_text()) for a in arms}
@@ -23,7 +23,7 @@ for theme in themes:
     x, y, width = evidence["candidate"]["motion_volume_blue"][geom_theme]
     bx, by, bw = evidence["baseline"]["motion_volume_blue"][geom_theme]
     assert x == bx and abs(y - by) <= 1 and min(width, bw) >= 110
-    assert abs(width - bw) <= (2 if theme == 'glass' else 0), (theme, width, bw)
+    assert abs(width - bw) <= (2 if theme == 'glass-dark' else 0), (theme, width, bw)
     # Fallback guard box follows the OCR/blue-track receipt, rather than a
     # hand-picked image. A few pixels pad the possible thumb antialias fringe.
     roi = (x + width - 19, y - 12, x + width + 20, y + 15)
@@ -75,12 +75,40 @@ for theme in themes:
         strong_response_above_preflight_threshold=min(strong) >= 2 *
         max(r["thumb_roi"] for r in noise) + 5,
     )
+    if theme == "glass-dark":
+        # Center from the old-blue span; the antialiased raw thumb may
+        # move one color-threshold pixel without moving the rail.
+        cx, cy = bx + bw + 7, by + 2
+        def luma(rgb):
+            def decode(v):
+                v = v / 255
+                return v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
+            return sum(w * decode(v) for w, v in zip((.2126,.7152,.0722), rgb, strict=True))
+        def compare_contrast(image):
+            def sample(points, fraction):
+                values = sorted(luma(image.getpixel(point)) for point in points)
+                return values[min(len(values)-1, int(fraction * len(values)))]
+            dark_track = sample(((a,b) for a in range(cx+10,cx+17)
+                                 for b in range(cy-1,cy+2)), .5)
+            center = sample(((a,b) for a in range(cx-2,cx+3) for b in range(cy-1,cy+2)), .5)
+            rim = sample(((a,b) for a in range(cx-7,cx+8) for b in range(cy-7,cy+8)
+                          if 5.3 < ((a-cx)**2+(b-cy)**2)**.5 < 7.3), .75)
+            return [(max(value,dark_track)+.05)/(min(value,dark_track)+.05) for value in (center,rim)]
+        results = []
+        for phase in (0, 1):
+            for sample_index in (0, 1):
+                prior, after = [compare_contrast(frames[arm, phase, sample_index]) for arm in arms]
+                results.append(dict(phase=phase, sample=sample_index, stock=prior, candidate=after))
+        report[theme]["sampled_face_perimeter_contrast"] = results
+        (root / "motion-comparison.json").write_text(json.dumps(report, indent=2)+"\n")
+        assert all(r["candidate"][1] >= r["stock"][1] + .10
+                   and r["candidate"][0] >= r["stock"][0] - .05 for r in results), results
     print(theme, json.dumps(report[theme]), flush=True)
     (root / "motion-comparison.json").write_text(json.dumps(report, indent=2) + "\n")
     assert min(stripe_witness) >= 1000, report[theme]
     assert max(p["outside_thumb_below_top64"] for p in paired) <= (
         max(r["outside_thumb_below_top64"] for r in noise) + 20), report[theme]
-    if theme != "glass":
+    if theme != "glass-dark":
         assert max(sensitive) <= repeat_bound, report[theme]
         assert max(p["thumb_roi"] for p in paired) <= max(r["thumb_roi"] for r in noise) + 4, report[theme]
     else:

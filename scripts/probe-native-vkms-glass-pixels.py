@@ -256,14 +256,14 @@ def exercise():
     # Require live readback; do not infer reduced motion from still pixels.
     wait("live animation disabled",
          lambda: ipc("query", "get_config")["animation_enabled"] is False)
-    ipc("command", "set_config", {"key": "appearance.ui_theme", "value": "glass"})
-    wait("reduced-motion Glass", lambda: ipc("query", "get_ui_theme")["theme"] == "glass")
+    ipc("command", "set_config", {"key": "appearance.ui_theme", "value": "glass-dark"})
+    wait("reduced-motion dark Glass", lambda: ipc("query", "get_ui_theme")["theme"] == "glass-dark")
     ipc("command", "control_center")
     wait("reduced-motion panel", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
     time.sleep(.5)
-    motion["reduced-glass"] = inspect(*capture("reduced-glass"), compact=True)["blue_run"]
+    motion["reduced-glass-dark"] = inspect(*capture("reduced-glass-dark"), compact=True)["blue_run"]
     for phase, sample in ((0, 0), (1, 0), (0, 1), (1, 1)):
-        phase_frame("reduced-glass", phase, sample)
+        phase_frame("reduced-glass-dark", phase, sample)
     end_state = json.loads(fixture.read_text())
     audio_unchanged = json.loads(audio.read_text()) == original_audio
     report = {
