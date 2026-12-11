@@ -3742,6 +3742,26 @@ impl SystemUiState {
         Some(action)
     }
 
+    /// State changes must not reposition the accessory in a proportional font.
+    pub(crate) fn dnd_label_width(
+        row: &str,
+        mut measure: impl FnMut(&str) -> u32,
+    ) -> Option<u32> {
+        let (label, state) = row.rsplit_once('[')?;
+        if state != " on ]" && state != " off ]" {
+            return None;
+        }
+        let label = label.trim_end_matches(' ');
+        let measure_on = measure(&Self::dnd_text(label, true));
+        let measure_off = measure(&Self::dnd_text(label, false));
+        Some(measure_on.max(measure_off))
+    }
+
+    fn dnd_text(label: &str, enabled: bool) -> String {
+        let state = if enabled { "[ on ]" } else { "[ off ]" };
+        format!("{label}{state:>23}")
+    }
+
     /// Render one control-center row. Rows whose content is not derived from
     /// `percent`/`enabled` carry it pre-rendered in `label`.
     fn control_row_text(entry: &ControlEntry) -> String {
@@ -3767,10 +3787,7 @@ impl SystemUiState {
                 "\u{f186}  Night Light{:>26}",
                 if entry.enabled { "[ on ]" } else { "[ off ]" }
             ),
-            ControlKind::DoNotDisturb => format!(
-                "\u{f1f6}  Do Not Disturb{:>23}",
-                if entry.enabled { "[ on ]" } else { "[ off ]" }
-            ),
+            ControlKind::DoNotDisturb => Self::dnd_text("\u{f1f6}  Do Not Disturb", entry.enabled),
             ControlKind::Caffeine => format!(
                 "\u{f0f4}  Caffeine{:>29}",
                 if entry.enabled { "[ on ]" } else { "[ off ]" }
@@ -6947,6 +6964,18 @@ unsafe fn authenticate_pam(password: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dnd_label_width_reserves_the_wider_text_state() {
+        let label = "-  Do Not Disturb";
+        let width = |text: &str| if text.ends_with("[ off ]") { 193 } else { 190 };
+        for enabled in [true, false] {
+            let text = SystemUiState::dnd_text(label, enabled);
+            assert_eq!(SystemUiState::dnd_label_width(&text, width), Some(193));
+        }
+        assert_eq!(SystemUiState::dnd_label_width("unrecognized [ status ]", width), None);
+    }
+
     use crate::jwm::features::system_controls::{AudioDevice, AudioDirection};
 
     #[test]
