@@ -95,12 +95,12 @@ impl SemanticIndex<'_> {
             let neighbors = passages
                 .iter()
                 .enumerate()
-                .filter_map(|(other_index, (other, _))| {
-                    (other_index != index
+                .filter(|(other_index, (other, _))| {
+                    *other_index != index
                         && same_source(other)
-                        && other.part().page() == Some(*page))
-                    .then(|| other.part().byte_range())
-                });
+                        && other.part().page() == Some(*page)
+                })
+                .map(|(_, (other, _))| other.part().byte_range());
             let mut end_limit = usize::MAX;
             for neighbor in neighbors {
                 if neighbor.start >= byte_range.end {

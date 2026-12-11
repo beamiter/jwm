@@ -210,10 +210,10 @@ fn required_references(source: &str) -> Vec<String> {
             }
         }
         offset = end + 1;
-        if tag_lower.starts_with("<script") {
-            if let Some(end) = lower[offset..].find("</script") {
-                offset += end;
-            }
+        if tag_lower.starts_with("<script")
+            && let Some(end) = lower[offset..].find("</script")
+        {
+            offset += end;
         }
     }
     result
@@ -487,15 +487,15 @@ fn rewrite_html(source: &str, folder: &Path, urls: &BTreeMap<String, String>) ->
                 result.push_str(&source[offset..offset + close]);
                 offset += close;
             }
-        } else if lower[start..].starts_with("<style") {
-            if let Some(close) = lower[offset..].find("</style") {
-                result.push_str(&rewrite_css_urls(
-                    &source[offset..offset + close],
-                    folder,
-                    urls,
-                ));
-                offset += close;
-            }
+        } else if lower[start..].starts_with("<style")
+            && let Some(close) = lower[offset..].find("</style")
+        {
+            result.push_str(&rewrite_css_urls(
+                &source[offset..offset + close],
+                folder,
+                urls,
+            ));
+            offset += close;
         }
     }
     result.push_str(&source[offset..]);
@@ -609,11 +609,11 @@ fn remove_policy_and_base(source: &str) -> String {
             result.push_str(&source[start..=end]);
         }
         offset = end + 1;
-        if tag.starts_with("<script") {
-            if let Some(close) = lower[offset..].find("</script") {
-                result.push_str(&source[offset..offset + close]);
-                offset += close;
-            }
+        if tag.starts_with("<script")
+            && let Some(close) = lower[offset..].find("</script")
+        {
+            result.push_str(&source[offset..offset + close]);
+            offset += close;
         }
     }
     result.push_str(&source[offset..]);

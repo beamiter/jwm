@@ -492,11 +492,17 @@ mod tests {
         assert!(q);
         let examples = "The authors use lexical boundary features such as prefixes, suffixes and token shapes.";
         let request = Request::parse("What lexical boundary features are used?").unwrap();
-        assert_eq!(proofs(examples, &request, None), [0..examples.len()]);
+        assert_eq!(
+            &proofs(examples, &request, None)[..],
+            std::slice::from_ref(&(0..examples.len()))
+        );
         let all = Request::parse("List all lexical boundary features used by the model.").unwrap();
         assert!(proofs(examples, &all, None).is_empty());
         let complete = format!("{examples} No other lexical boundary features are used.");
-        assert_eq!(proofs(&complete, &all, None), [0..complete.len()]);
+        assert_eq!(
+            &proofs(&complete, &all, None)[..],
+            std::slice::from_ref(&(0..complete.len()))
+        );
     }
 
     #[test]
@@ -515,7 +521,10 @@ mod tests {
         );
         assert!(proofs("The corpus for SA is Tide.", &q, Some("ner")).is_empty());
         let evidence = "The corpus for NER is Meridian.";
-        assert_eq!(proofs(evidence, &q, Some("ner")), [0..evidence.len()]);
+        assert_eq!(
+            &proofs(evidence, &q, Some("ner"))[..],
+            std::slice::from_ref(&(0..evidence.len()))
+        );
     }
     #[test]
     fn rejects_negated_roles_and_conflicting_or_partial_aliases() {

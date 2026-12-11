@@ -98,9 +98,11 @@ pub(in crate::knowledge_ui) fn visit_history(
                     entry.relative,
                     entry.parent_identity,
                     entry.identity,
-                    category,
-                    tracked,
-                    collected.get(&full).map(|id| (*id).clone()),
+                    Classification {
+                        category,
+                        git_tracked: tracked,
+                        collected_id: collected.get(&full).map(|id| (*id).clone()),
+                    },
                     &walking,
                 ) {
                     outcome.visited += 1;
@@ -180,9 +182,11 @@ pub(in crate::knowledge_ui) fn visit_history(
                     relative,
                     parent_identity,
                     item,
-                    category,
-                    true,
-                    collected.get(&full).map(|id| (*id).clone()),
+                    Classification {
+                        category,
+                        git_tracked: true,
+                        collected_id: collected.get(&full).map(|id| (*id).clone()),
+                    },
                     cancel,
                 ) {
                     seen.insert(full);

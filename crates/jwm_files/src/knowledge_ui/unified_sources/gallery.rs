@@ -196,7 +196,7 @@ impl Gallery {
                 match &hit.target {
                     model::Target::Local { file, .. } => {
                         self.local_videos
-                            .add(space, file.clone(), &visual, &picture)
+                            .add(space, file.as_ref().clone(), &visual, &picture)
                     }
                     model::Target::Sftp { root, target } => {
                         self.videos

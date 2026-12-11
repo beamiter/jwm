@@ -134,31 +134,36 @@ impl Pane {
         });
         let weak = Rc::downgrade(&pane);
         pane.play.connect_clicked(move |_| {
-            if let Some(p) = weak.upgrade() {
-                if let Some(s) = p.current() {
-                    let play = !s.is_playing();
-                    p.requested_play.set(play);
-                    if let Some(resume) = p.resume.borrow_mut().as_mut() {
-                        resume.playing = play;
-                    }
-                    if play {
-                        s.play();
-                    } else {
-                        s.pause();
-                    }
-                }
+            let Some(p) = weak.upgrade() else {
+                return;
+            };
+            let Some(s) = p.current() else {
+                return;
+            };
+            let play = !s.is_playing();
+            p.requested_play.set(play);
+            if let Some(resume) = p.resume.borrow_mut().as_mut() {
+                resume.playing = play;
+            }
+            if play {
+                s.play();
+            } else {
+                s.pause();
             }
         });
         let weak = Rc::downgrade(&pane);
         pane.rate.connect_changed(move |choice| {
-            if let Some(p) = weak.upgrade() {
-                if let Some(s) = p.current() {
-                    if let Some(rate) = choice.active_id().and_then(|r| r.parse().ok()) {
-                        if let Err(e) = s.set_rate(rate) {
-                            p.status.set_text(&e);
-                        }
-                    }
-                }
+            let Some(p) = weak.upgrade() else {
+                return;
+            };
+            let Some(s) = p.current() else {
+                return;
+            };
+            let Some(rate) = choice.active_id().and_then(|r| r.parse().ok()) else {
+                return;
+            };
+            if let Err(e) = s.set_rate(rate) {
+                p.status.set_text(&e);
             }
         });
         let weak = Rc::downgrade(&pane);
@@ -254,10 +259,11 @@ impl Pane {
         }
         let weak = Rc::downgrade(self);
         stream.connect_notify_local(None, move |stream, property| {
-            if let Some(p) = weak.upgrade() {
-                if p.current().as_ref() == Some(stream) {
-                    p.update(stream, property.name());
-                }
+            let Some(p) = weak.upgrade() else {
+                return;
+            };
+            if p.current().as_ref() == Some(stream) {
+                p.update(stream, property.name());
             }
         });
         let _ = stream.set_rate(
@@ -307,10 +313,10 @@ impl Pane {
         }
         if property == "playing" {
             self.requested_play.set(stream.is_playing());
-            if stream.is_playing() {
-                if let Some(resume) = self.resume.borrow_mut().as_mut() {
-                    resume.playing = true;
-                }
+            if stream.is_playing()
+                && let Some(resume) = self.resume.borrow_mut().as_mut()
+            {
+                resume.playing = true;
             }
         }
         update_status(

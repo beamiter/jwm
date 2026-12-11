@@ -215,10 +215,10 @@ fn native_local_decoder_fallback_rechecks_scope_preserves_state_and_cancels() {
 fn named<T: IsA<gtk::Widget> + 'static>(root: &gtk::Widget, name: &str) -> T {
     let mut pending = vec![root.clone()];
     while let Some(w) = pending.pop() {
-        if w.widget_name() == name {
-            if let Ok(v) = w.clone().downcast() {
-                return v;
-            }
+        if w.widget_name() == name
+            && let Ok(v) = w.clone().downcast()
+        {
+            return v;
         }
         let mut child = w.first_child();
         while let Some(c) = child {

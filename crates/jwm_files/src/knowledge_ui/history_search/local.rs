@@ -59,7 +59,7 @@ pub(in crate::knowledge_ui) fn visit(
                 source: model::Source::Local(root.clone()),
                 target: model::Target::Local {
                     root: root.clone(),
-                    file: file.clone(),
+                    file: file.clone().into(),
                 },
                 name,
                 relative: jwm_file_core::display_native_name(relative.as_os_str()),
@@ -180,19 +180,19 @@ mod tests {
             &cancel,
             &mut |candidate| {
                 count += 1;
-                if let model::Target::Local { file, .. } = &candidate.hit.target {
-                    if file.full == oldest {
-                        jwm_file_core::validate_indexed_regular(
-                            &file.root,
-                            file.root_identity,
-                            &file.relative,
-                            file.parent_identity,
-                            file.identity,
-                            &cancel,
-                        )
-                        .unwrap();
-                        witness = true;
-                    }
+                if let model::Target::Local { file, .. } = &candidate.hit.target
+                    && file.full == oldest
+                {
+                    jwm_file_core::validate_indexed_regular(
+                        &file.root,
+                        file.root_identity,
+                        &file.relative,
+                        file.parent_identity,
+                        file.identity,
+                        &cancel,
+                    )
+                    .unwrap();
+                    witness = true;
                 }
                 ranker.push(candidate);
             },
