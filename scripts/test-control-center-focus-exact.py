@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--probe-control-center-contrast",action="store_true")
     parser.add_argument("--probe-volume-keyboard",action="store_true")
     parser.add_argument("--probe-volume-pointer-after-focus",action="store_true")
+    parser.add_argument("--probe-reduced-motion-pointer",action="store_true")
     parser.add_argument("--probe-target-seconds",type=float)
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
@@ -212,6 +213,11 @@ def main():
                         "valid": any(word.casefold().strip(":.") == "volume" for word in words)}
 
             assert read_audio() == {"level": 35, "muted": False, "writes": []}
+            if args.probe_reduced_motion_pointer:
+                fixture.command(path, "set_config", {"key": "animation.enabled", "value": False})
+                wait(lambda: query("get_config")["animation_enabled"] is False,
+                     "live reduced motion disabled animation")
+                report["animation_enabled"] = query("get_config")["animation_enabled"]
             fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "glass-dark"})
             wait(lambda: query("get_ui_theme")["theme"] == "glass-dark", "live Dark theme")
             key("alt+F10")
@@ -271,8 +277,12 @@ def main():
                         assert abs(witness[bound] - idle[bound]) <= 2, measurements
                 assert dragged["grip_center"] > pressed["grip_center"], measurements
                 assert abs(released["grip_center"] - dragged["grip_center"]) <= 2, measurements
-                assert pressed["grip_dark_width"] < idle["grip_dark_width"], measurements
-                assert abs(released["grip_dark_width"] - idle["grip_dark_width"]) <= 1, measurements
+                if args.probe_reduced_motion_pointer:
+                    for witness in (pressed, dragged, released):
+                        assert abs(witness["grip_dark_width"] - idle["grip_dark_width"]) <= 1, measurements
+                else:
+                    assert pressed["grip_dark_width"] < idle["grip_dark_width"], measurements
+                    assert abs(released["grip_dark_width"] - idle["grip_dark_width"]) <= 1, measurements
                 key("Escape")
                 wait(lambda: not query("get_system_ui")["active"], "closed after pointer adjustment")
                 report["status"] = "volume_pointer_verified"
