@@ -114,6 +114,7 @@ impl Actions {
             };
             match target {
                 model::Target::Local { file, .. } => {
+                    let file = std::sync::Arc::unwrap_or_clone(file);
                     view.reveal_source_path(file.root, file.full, file.identity);
                 }
                 model::Target::Sftp { root, target } => {
