@@ -245,15 +245,6 @@ def main():
             bright = wait(lambda: collect(name="brightness", level=20), "visible Brightness rail")
             initial_audio, initial_disp = audio_state(), display_state()
             capture("dual-glass-initial")
-            visible_audio = {}
-            def observed_audio_ink():
-                for kind, glyph in re.findall(r'isolated_audio_ink kind=(Volume|Output|Input) glyph="([^"]+)"',
-                                              trace.read_text()):
-                    visible_audio[kind] = glyph
-                return visible_audio if len(visible_audio) == 3 else None
-            audio_ink = wait(observed_audio_ink, "painted Volume, Output and Input glyphs")
-            assert audio_ink == {"Volume": "+", "Output": ">", "Input": "M"}, audio_ink
-            report["observed_audio_glyphs"] = dict(audio_ink)
             start = trace.stat().st_size
             volume = wait(lambda: collect(name="volume", level=35, pressed=False),
                           "settled painted Volume rail")
@@ -302,8 +293,29 @@ def main():
             capture("dual-glass-volume-muted")
             position(muted, -.1, "click", "1")
             wait(lambda: not audio_state()["muted"], "second label click unmuted")
+            unmuted_offset = trace.stat().st_size
+            wait(lambda: collect(unmuted_offset, "volume", before_release["level"], False),
+                 "unmuted Volume rail painted before keyboard scrolling")
             assert [a for a, _ in audio_state()["writes"]] == ["volume", "volume", "mute", "mute"]
             assert display_state() == initial_disp
+            # The Input/Output rows can be clipped while the initial two
+            # sliders are visible. Scroll after the drag checks, not before.
+            visible_audio = {}
+            for step in range(24):
+                with trace.open("rb") as handle:
+                    handle.seek(max(0, trace.stat().st_size - 1000000))
+                    trace_tail = handle.read().decode(errors="replace")
+                (out / "audio-visible-trace.txt").write_text(trace_tail)
+                for kind, glyph in re.findall(r'isolated_audio_ink kind=(Volume|Output|Input) glyph="([^"]+)"',
+                                              trace_tail):
+                    visible_audio[kind] = glyph
+                if {"Output", "Input"}.issubset(visible_audio):
+                    break
+                key("Down")
+                time.sleep(.08)
+            capture("audio-fallback-device-rows")
+            assert visible_audio == {"Volume": "+", "Output": ">", "Input": "M"}, visible_audio
+            report["observed_audio_glyphs"] = dict(visible_audio)
             key("Escape")
             wait(lambda: not query("get_system_ui")["active"], "closed Glass before Paper")
             paper_offset = trace.stat().st_size
