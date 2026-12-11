@@ -30,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = "ebd9ca4090265e6a3b2fa6687b5d2709c5853ded"
+          test "$(git rev-parse HEAD^1)" = "055547e464535255f23bb1fc50c60324f222f383"
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
           python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --probe-narrow-hints --evidence-dir "$RUNNER_TEMP/compact-hints"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
