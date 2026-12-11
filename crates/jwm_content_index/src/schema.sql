@@ -1,4 +1,3 @@
-PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS roots (
     id INTEGER PRIMARY KEY,
     path BLOB NOT NULL UNIQUE,
@@ -92,4 +91,28 @@ END;
 CREATE TRIGGER IF NOT EXISTS docs_update AFTER UPDATE ON docs BEGIN
     INSERT INTO content_terms(content_terms, rowid, folded) VALUES ('delete', old.id, old.folded);
     INSERT INTO content_terms(rowid, folded) VALUES (new.id, new.folded);
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS question_en USING fts5(
+    folded, content='docs', content_rowid='id', tokenize='porter unicode61 remove_diacritics 0'
+);
+CREATE TRIGGER IF NOT EXISTS docs_question_en_insert AFTER INSERT ON docs BEGIN
+    INSERT INTO question_en(rowid,folded) VALUES(new.id,new.folded);
+END;
+CREATE TRIGGER IF NOT EXISTS docs_question_en_delete AFTER DELETE ON docs BEGIN
+    INSERT INTO question_en(question_en,rowid,folded) VALUES('delete',old.id,old.folded);
+END;
+CREATE TRIGGER IF NOT EXISTS docs_question_en_update AFTER UPDATE OF folded ON docs
+WHEN new.folded <> old.folded BEGIN
+    INSERT INTO question_en(question_en,rowid,folded) VALUES('delete',old.id,old.folded);
+    INSERT INTO question_en(rowid,folded) VALUES(new.id,new.folded);
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS question_cjk USING fts5(
+    tokens, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0'
+);
+CREATE TRIGGER IF NOT EXISTS docs_question_cjk_delete AFTER DELETE ON docs BEGIN
+    DELETE FROM question_cjk WHERE rowid=old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS docs_question_cjk_update AFTER UPDATE OF folded, version ON docs
+WHEN new.folded <> old.folded OR new.version <> old.version BEGIN
+    DELETE FROM question_cjk WHERE rowid=old.id;
 END;
