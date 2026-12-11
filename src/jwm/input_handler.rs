@@ -606,6 +606,10 @@ impl Jwm {
                 use_control_center_title_fallback(&mut parts.title, &mut has_glyph);
                 for item in &mut parts.items {
                     use_quick_setting_icon_fallback(item, &mut has_glyph);
+                    crate::jwm::features::shell_hub::use_shell_hub_route_icon_fallback(
+                        item,
+                        &mut has_glyph,
+                    );
                 }
             }
             if self.touchpad_switcher_active() {
