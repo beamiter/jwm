@@ -756,16 +756,19 @@ impl Jwm {
                         self.features.system_ui.control_at_visible_row(row)
                             == Some(ControlKind::DoNotDisturb)
                     })
-                    .map(|row| {
+                    .and_then(|row| {
                         let config = CONFIG.load();
                         let font = config.system_ui_font();
                         let size = crate::backend::compositor_font::ui_font_pixel_size(font);
-                        let width = crate::backend::compositor_font::measure_ui_text_width(
+                        let width = crate::jwm::features::system_ui::SystemUiState::dnd_label_width(
                             &parts.items[row],
-                            font,
-                            size,
-                        );
-                        (row, self.do_not_disturb, width)
+                            |label| {
+                                crate::backend::compositor_font::measure_ui_text_width(
+                                    label, font, size,
+                                )
+                            },
+                        )?;
+                        Some((row, self.do_not_disturb, width))
                     })
             } else {
                 None

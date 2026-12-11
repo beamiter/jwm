@@ -3377,18 +3377,21 @@ impl<C: CompositorConnection> Compositor<C> {
                     UiPalette::ink(ui.item_ink, 0.55 * content_a),
                 );
             }
-            let dnd_track = overlay.dnd_switch.and_then(|(row, on, text_width)| {
-                if overlay.locked || ui.glass.is_none() || self.glass_backdrop.is_none() {
-                    return None;
-                }
-                layout
-                    .dnd_track([x, y, panel_w, panel_h], row, text_width)
-                    .map(|track| (track, on))
+            let dnd_state = overlay
+                .dnd_switch
+                .filter(|_| !overlay.locked && ui.glass.is_some() && self.glass_backdrop.is_some());
+            let dnd_track = dnd_state.and_then(|(row, _, text_width)| {
+                layout.dnd_track([x, y, panel_w, panel_h], row, text_width)
             });
-            if let Some(([sx, sy, sw, sh], on)) = dnd_track {
+            // Scrolling may clip the track for one frame. Advance state
+            // independently so a newly focused row does not restart or snap.
+            let dnd_frame = dnd_state.map(|(_, on, _)| {
                 let (progress, moving) =
                     self.system_ui_dnd_slide
                         .sample(std::time::Instant::now(), on, motion_enabled);
+                (on, progress, moving)
+            });
+            if let (Some([sx, sy, sw, sh]), Some((on, progress, moving))) = (dnd_track, dnd_frame) {
                 self.needs_render |= moving;
                 self.sysui_fill_rounded(
                     sx,
@@ -3433,7 +3436,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     target: "ui_frame_trace",
                     "dnd_switch on={on} x={sx} y={sy} w={sw} h={sh} progress={progress}",
                 );
-            } else {
+            } else if dnd_state.is_none() {
                 self.system_ui_dnd_slide = Default::default();
             }
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
