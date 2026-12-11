@@ -3377,6 +3377,65 @@ impl<C: CompositorConnection> Compositor<C> {
                     UiPalette::ink(ui.item_ink, 0.55 * content_a),
                 );
             }
+            let dnd_track = overlay.dnd_switch.and_then(|(row, on, text_width)| {
+                if overlay.locked || ui.glass.is_none() || self.glass_backdrop.is_none() {
+                    return None;
+                }
+                layout
+                    .dnd_track([x, y, panel_w, panel_h], row, text_width)
+                    .map(|track| (track, on))
+            });
+            if let Some(([sx, sy, sw, sh], on)) = dnd_track {
+                let (progress, moving) =
+                    self.system_ui_dnd_slide
+                        .sample(std::time::Instant::now(), on, motion_enabled);
+                self.needs_render |= moving;
+                self.sysui_fill_rounded(
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    sh * 0.5,
+                    UiPalette::faded(
+                        if on {
+                            [accent[0], accent[1], accent[2], 0.72]
+                        } else {
+                            ui.track
+                        },
+                        content_a,
+                    ),
+                );
+                let size = sh - 4.0;
+                let knob_x = sx + 2.0 + progress * (sw - size - 4.0);
+                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {
+                    self.ui_fill_surface(
+                        proj,
+                        &lens,
+                        knob_x,
+                        sy + 2.0,
+                        size,
+                        size,
+                        size * 0.5,
+                        ui.panel,
+                        content_a * 0.58,
+                    );
+                }
+                self.sysui_fill_rounded(
+                    knob_x,
+                    sy + 2.0,
+                    size,
+                    size,
+                    size * 0.5,
+                    UiPalette::ink(ui.item_ink, content_a * 0.18),
+                );
+
+                log::debug!(
+                    target: "ui_frame_trace",
+                    "dnd_switch on={on} x={sx} y={sy} w={sw} h={sh} progress={progress}",
+                );
+            } else {
+                self.system_ui_dnd_slide = Default::default();
+            }
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
             let hint_pos = layout.hint.map(|[hx, hy]| (hx, hy));
