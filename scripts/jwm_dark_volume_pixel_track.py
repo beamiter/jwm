@@ -19,7 +19,7 @@ def measure_volume_track(image, band):
         cells = [(x, px[x,scan]) for x in range(340,600)]
         fill = consecutive(x for x,(r,g,b) in cells if 25<=r<=60 and 95<=g<=122 and 195<=b<=229)
         empty = consecutive(x for x,(r,g,b) in cells if 55<=r<=99 and 94<=g<=125 and 142<=b<=176)
-        if len(fill)<45 or len(empty)<45 or not 175<=empty[-1]-fill[0]<=260:
+        if len(fill)<45 or len(empty)<40 or not 175<=empty[-1]-fill[0]<=260:
             continue
         crop = range(fill[-1]+1,empty[0])
         grip = consecutive(x for x in crop if px[x,scan][1]<79 and px[x,scan][2]<113)
