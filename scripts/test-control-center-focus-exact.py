@@ -40,6 +40,7 @@ def main():
     parser.add_argument("--startup-settle-ms",type=int,default=0)
     parser.add_argument("--probe-capture-first",action="store_true")
     parser.add_argument("--probe-control-center-contrast",action="store_true")
+    parser.add_argument("--probe-volume-keyboard",action="store_true")
     parser.add_argument("--probe-target-seconds",type=float)
     parser.add_argument("--trace-render",action="store_true")
     parser.add_argument("--probe-warm-reopen",action="store_true")
@@ -56,7 +57,7 @@ def main():
     args=parser.parse_args()
     if args.require_volume_rail_pixels and not args.probe_volume_grip:
         parser.error("--require-volume-rail-pixels requires --probe-volume-grip")
-    if args.textured_launcher and not (args.probe_launcher_glass or args.probe_control_center_contrast):
+    if args.textured_launcher and not (args.probe_launcher_glass or args.probe_control_center_contrast or args.probe_volume_keyboard):
         parser.error("--textured-launcher requires a native textured contrast probe")
     binary=args.jwm.resolve(strict=True);out=args.evidence_dir.resolve();out.mkdir(parents=True,exist_ok=False)
     private=Path(tempfile.mkdtemp(prefix="jwm-appearance-"));children=fixture.Children()
@@ -68,10 +69,10 @@ def main():
         path=private/leaf;path.mkdir(mode=0o700);env[key]=str(path)
     env.update(LIBGL_ALWAYS_SOFTWARE="1",WINIT_UNIX_BACKEND="x11",JWM_COMPOSITOR_API="glx",RUST_LOG="warn",GTK_A11Y="none",GTK_USE_PORTAL="0")
     if args.trace_render or args.probe_scroll_press or args.probe_toolbar_glass or args.probe_dnd_switch or args.probe_volume_grip or args.probe_brightness:env["RUST_LOG"]="warn,ui_frame_trace=debug"
-    if args.probe_volume_grip or args.probe_brightness:
+    if args.probe_volume_grip or args.probe_brightness or args.probe_volume_keyboard:
         audio = private / "volume-fixture"
         audio.mkdir(mode=0o700)
-        (audio / "state.json").write_text(json.dumps({"level": 35, "muted": not args.probe_brightness, "writes": []}))
+        (audio / "state.json").write_text(json.dumps({"level": 35, "muted": not (args.probe_brightness or args.probe_volume_keyboard), "writes": []}))
         for executable in ("wpctl", "pactl", "amixer"):
             target = audio / executable
             shutil.copyfile(ROOT / "scripts/fixtures/private-wpctl-volume.py", target)
@@ -173,6 +174,68 @@ def main():
                 return True
             wait(visible_wallpaper,"presented synthetic wallpaper bands")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
+        if args.probe_volume_keyboard:
+            from PIL import Image
+            import csv
+            import io
+
+            def read_audio():
+                return json.loads((audio / "state.json").read_text())
+
+            def focus_witness(name):
+                capture(name)
+                with Image.open(out / (name + ".png")) as shot:
+                    img = shot.convert("RGB")
+                assert img.size == (1280, 800), img.size
+                rgb = img.load()
+                # Candidate selected line uses an optically saturated blue.
+                # Search only the panel interior, away from text and scrollbar.
+                votes = {y: sum(b >= 92 and b - r >= 49 and b - g >= 25 and r <= 51
+                                for r, g, b in (rgb[x, y] for x in range(720, 1000)))
+                         for y in range(66, 404)}
+                max_votes = max(votes.values())
+                rows = [y for y, value in votes.items() if value >= max(210, max_votes * .95)]
+                if max_votes < 210 or not rows or rows[-1] - rows[0] > 28:
+                    return {"votes": max_votes, "band": None, "valid": False}
+                mid = (rows[0] + rows[-1]) // 2
+                focused_crop = out / (name + "-ocr.png")
+                img.crop((236, max(0, mid-10), 630, mid+11)).resize((1182, 63)).save(focused_crop)
+                read = subprocess.check_output(["tesseract", str(focused_crop), "stdout", "--psm", "7", "tsv"],
+                                               env=env, stderr=subprocess.DEVNULL, text=True, timeout=6)
+                words = [row["text"] for row in csv.DictReader(io.StringIO(read), delimiter="\t")
+                         if row.get("text")]
+                return {"votes": max_votes, "band": [rows[0], rows[-1]], "words": words,
+                        "valid": any(word.casefold().strip(":.") == "volume" for word in words)}
+
+            assert read_audio() == {"level": 35, "muted": False, "writes": []}
+            fixture.command(path, "set_config", {"key": "appearance.ui_theme", "value": "glass-dark"})
+            wait(lambda: query("get_ui_theme")["theme"] == "glass-dark", "live Dark theme")
+            key("alt+F10")
+            wait(lambda: query("get_system_ui")["kind"] == "control_center", "live control center")
+            report["volume_focus_attempts"] = []
+            for step in range(32):
+                row = focus_witness(f"seek-{step:02}")
+                report["volume_focus_attempts"].append(row)
+                if row["valid"]:
+                    break
+                key("Down")
+            else:
+                raise AssertionError("no labeled Volume row under the visible highlight")
+            assert not read_audio()["writes"], "keyboard navigation touched an audio setting"
+            key("Right")
+            wait(lambda: read_audio()["level"] == 40, "Right advanced 35 to 40")
+            capture("right-40")
+            key("Left")
+            wait(lambda: read_audio()["level"] == 35, "Left restored 35")
+            capture("left-35")
+            assert read_audio()["writes"] == [["volume", 40], ["volume", 35]]
+            assert not (audio / "denied.log").exists()
+            assert focus_witness("restored-volume")["valid"]
+            report["audio"] = read_audio()
+            key("Escape")
+            wait(lambda: not query("get_system_ui")["active"], "closed after keyboard adjustment")
+            report["status"] = "volume_keyboard_confirmed"
+            return
         if args.probe_control_center_contrast:
             assert args.textured_launcher, "need painted synthetic background bands"
             captions = ("glass", "glass-dark", "paper")
