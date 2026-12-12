@@ -834,7 +834,11 @@ fn shell_hub_row_budget(logical_height: Option<f32>, font_px: f32) -> usize {
     let Some(height) = logical_height.filter(|h| h.is_finite() && *h > 0.0) else {
         return SHELL_HUB_VISIBLE_LINES;
     };
-    let font = if font_px.is_finite() { font_px.clamp(8.0, 96.0) } else { 18.0 };
+    let font = if font_px.is_finite() {
+        font_px.clamp(8.0, 96.0)
+    } else {
+        18.0
+    };
     // Reserve title, footer, card padding and dock before the rows.
     let row = (font * 1.4).ceil();
     let non_list = 3.0 * row + 46.0;
@@ -848,9 +852,11 @@ fn shell_hub_height_budget_preserves_1x_and_bounds_compact_scaled_height() {
     assert_eq!(shell_hub_row_budget(Some(384.0), 18.0), 10);
     assert_eq!(shell_hub_row_budget(Some(384.0), 25.0), 6);
     assert_eq!(shell_hub_row_budget(Some(32.0), 18.0), 1);
-    assert_eq!(shell_hub_row_budget(Some(f32::INFINITY), 18.0), SHELL_HUB_VISIBLE_LINES);
+    assert_eq!(
+        shell_hub_row_budget(Some(f32::INFINITY), 18.0),
+        SHELL_HUB_VISIBLE_LINES
+    );
 }
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlSection {
@@ -4046,11 +4052,26 @@ impl SystemUiState {
     /// Whether the control center is the panel on screen.
     #[must_use]
     pub(crate) fn shell_hub_uses_output_scale(&self) -> bool {
-        matches!(self, Self::ControlCenter { shell_hub: true, .. })
+        matches!(
+            self,
+            Self::ControlCenter {
+                shell_hub: true,
+                ..
+            }
+        )
     }
 
-    pub(crate) fn set_shell_hub_height_budget(&mut self, logical_height: Option<f32>, font_px: f32) {
-        if let Self::ControlCenter { shell_hub: true, visible_lines, .. } = self {
+    pub(crate) fn set_shell_hub_height_budget(
+        &mut self,
+        logical_height: Option<f32>,
+        font_px: f32,
+    ) {
+        if let Self::ControlCenter {
+            shell_hub: true,
+            visible_lines,
+            ..
+        } = self
+        {
             *visible_lines = shell_hub_row_budget(logical_height, font_px);
         }
     }
@@ -8255,10 +8276,14 @@ mod tests {
         }
         for limit in [0, 1, 3, 8, SHELL_HUB_VISIBLE_LINES, usize::MAX] {
             for selected in 0..entries.len() {
-                let (items, selected_visual, scroll) = shell_hub_rows(&entries, selected, false, limit);
+                let (items, selected_visual, scroll) =
+                    shell_hub_rows(&entries, selected, false, limit);
                 let scroll = scroll.unwrap();
                 assert_eq!(items.len(), scroll.visible);
-                assert_eq!(&items[..], &all[scroll.first..scroll.first + scroll.visible]);
+                assert_eq!(
+                    &items[..],
+                    &all[scroll.first..scroll.first + scroll.visible]
+                );
                 let picked = |row| shell_hub_entry_at_visible_row(&entries, selected, row, limit);
                 assert_eq!(picked(selected_visual.unwrap()), Some(selected));
                 for row in 0..items.len() {

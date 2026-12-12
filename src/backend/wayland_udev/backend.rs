@@ -5370,12 +5370,16 @@ impl CompositorWorkspaceEffects for UdevBackend {
         // Do not borrow scale from an adjacent, cloned, or rotated output.
         let shared = self.shared.lock_safe();
         let mut matching = shared.enabled_outputs().filter(|output| {
-            output.x == viewport.x && output.y == viewport.y
-                && output.width == viewport.width && output.height == viewport.height
+            output.x == viewport.x
+                && output.y == viewport.y
+                && output.width == viewport.width
+                && output.height == viewport.height
         });
         let output = matching.next()?;
-        if matching.next().is_some() || output.transform != 0
-            || !output.scale.is_finite() || !(1.0..=4.0).contains(&output.scale)
+        if matching.next().is_some()
+            || output.transform != 0
+            || !output.scale.is_finite()
+            || !(1.0..=4.0).contains(&output.scale)
         {
             return None;
         }

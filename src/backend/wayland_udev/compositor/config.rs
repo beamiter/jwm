@@ -503,7 +503,11 @@ impl WaylandCompositor {
         use crate::backend::api::SystemUiHitTarget;
         use crate::backend::compositor_common::system_ui_panel::Hit;
 
-        let (x, y) = match self.system_ui.as_deref().and_then(Self::panel_content_space) {
+        let (x, y) = match self
+            .system_ui
+            .as_deref()
+            .and_then(Self::panel_content_space)
+        {
             Some(space) => match space.hit_to_logical([x, y]) {
                 Some([x, y]) => (x, y),
                 None if self.system_ui_hit_geometry.is_some() => return SystemUiHitTarget::Outside,
@@ -511,7 +515,9 @@ impl WaylandCompositor {
             },
             None => (x, y),
         };
-        match self.system_ui_hit_geometry.map(|geometry| geometry.hit_test(x, y))
+        match self
+            .system_ui_hit_geometry
+            .map(|geometry| geometry.hit_test(x, y))
         {
             Some(Hit::Panel) => SystemUiHitTarget::Panel,
             Some(Hit::Query) => SystemUiHitTarget::Query,
@@ -524,14 +530,20 @@ impl WaylandCompositor {
     }
 
     pub(crate) fn system_ui_scroll_t(&self, y: f64) -> Option<f32> {
-        let y = self.system_ui.as_deref().and_then(Self::panel_content_space)
+        let y = self
+            .system_ui
+            .as_deref()
+            .and_then(Self::panel_content_space)
             .map_or(y, |space| space.local_y(y));
         self.system_ui_hit_geometry
             .and_then(|geometry| geometry.scroll_t_at(y))
     }
 
     pub(crate) fn system_ui_row_height(&self) -> Option<f64> {
-        let scale = self.system_ui.as_deref().and_then(Self::panel_content_space)
+        let scale = self
+            .system_ui
+            .as_deref()
+            .and_then(Self::panel_content_space)
             .map_or(1.0, |space| f64::from(space.scale()));
         self.system_ui_hit_geometry
             .and_then(|geometry| geometry.row_height())
@@ -3002,7 +3014,12 @@ mod tests {
         use crate::backend::api::{SystemUiOverlay, SystemUiViewport};
 
         let legacy = SystemUiOverlay {
-            viewport: SystemUiViewport { x: 0, y: 0, width: 1024, height: 768 },
+            viewport: SystemUiViewport {
+                x: 0,
+                y: 0,
+                width: 1024,
+                height: 768,
+            },
             ..Default::default()
         };
         let mut scaled = legacy.clone();
@@ -3011,9 +3028,8 @@ mod tests {
         selection_only.selected = Some(1);
         let mut moved = scaled.clone();
         moved.viewport.x = -1024;
-        let invalidate = |old, new| {
-            WaylandCompositor::system_ui_hit_space_changed(Some(old), Some(new))
-        };
+        let invalidate =
+            |old, new| WaylandCompositor::system_ui_hit_space_changed(Some(old), Some(new));
         assert!(invalidate(&legacy, &scaled));
         assert!(invalidate(&scaled, &legacy));
         assert!(invalidate(&scaled, &moved));

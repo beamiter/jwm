@@ -665,7 +665,8 @@ impl Jwm {
             None
         };
         if self.features.system_ui.shell_hub_uses_output_scale() {
-            let font_px = crate::backend::compositor_font::ui_font_pixel_size(CONFIG.load().system_ui_font());
+            let font_px =
+                crate::backend::compositor_font::ui_font_pixel_size(CONFIG.load().system_ui_font());
             self.features.system_ui.set_shell_hub_height_budget(
                 content_scale.map(|scale| viewport.height as f32 / scale),
                 font_px,

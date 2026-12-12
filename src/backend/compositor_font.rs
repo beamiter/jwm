@@ -925,8 +925,10 @@ fn shell_hub_hidpi_raster_doubles_texture_size_and_keeps_logical_metrics() {
     let (pixels, width, height) = doubled;
     assert_eq!((width, height), (standard.1 * 2, standard.2 * 2));
     assert!(pixels.chunks_exact(4).any(|p| p[3] != 0));
-    assert_eq!(render_ui_text_to_rgba_at_scale(message, "DejaVu Sans 11", 18.0, f32::NAN, fg),
-               (Vec::new(), 0, 0));
+    assert_eq!(
+        render_ui_text_to_rgba_at_scale(message, "DejaVu Sans 11", 18.0, f32::NAN, fg),
+        (Vec::new(), 0, 0)
+    );
 }
 
 /// Glyph width in pixels (before scaling).

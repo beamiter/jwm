@@ -7850,7 +7850,8 @@ impl WaylandCompositor {
         let viewport = space.map_or(physical_viewport, |space| space.local_rect());
         let map_clip = |rect: Option<[f32; 4]>| match (space, rect) {
             (Some(space), Some(clip)) => Some(
-                space.clip_to_framebuffer(clip.map(f64::from))
+                space
+                    .clip_to_framebuffer(clip.map(f64::from))
                     .map_or([0.0; 4], |rect| rect.map(|v| v as f32)),
             ),
             (_, rect) => rect,
@@ -8502,9 +8503,7 @@ impl WaylandCompositor {
                     if slot == 2 {
                         let cutouts = [&controls[0], &controls[1]]
                             .map(|rail| rail.as_ref().map(|(geom, _)| geom.ink_cutout));
-                        for region in
-                            panel::control_text_clips([px, py, w, h], clip, cutouts)
-                        {
+                        for region in panel::control_text_clips([px, py, w, h], clip, cutouts) {
                             draw(region);
                         }
                     } else {
