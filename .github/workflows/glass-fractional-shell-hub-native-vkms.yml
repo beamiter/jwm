@@ -33,7 +33,7 @@ jobs:
           mkdir -p "$evidence"
           test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
-          test "$(git rev-parse HEAD~2)" = "036feba34d9def4a367a5ac73861c80577499fe3"
+          test "$(git rev-parse HEAD~3)" = "036feba34d9def4a367a5ac73861c80577499fe3"
           diff -u <(printf '%s\n' .github/workflows/glass-fractional-shell-hub-native-vkms.yml scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-wpctl-volume.py scripts/fixtures/vkms-authorized-output-metadata.patch scripts/probe-jwm-vkms-session.sh scripts/probe-native-scaled-shell-hub.py scripts/probe-vkms-gbm.c scripts/probe-vkms-output-scale.c) <(git diff --name-only "036feba34d9def4a367a5ac73861c80577499fe3" HEAD | sort)
           test -f scripts/fixtures/private-brightnessctl.py && test -f scripts/fixtures/private-wpctl-volume.py
           python3 -m py_compile scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-wpctl-volume.py scripts/probe-native-scaled-shell-hub.py

@@ -202,15 +202,23 @@ def exercise():
         default_font = ipc("query", "get_config")["system_ui_font"]
         report["font_testing"] = {"default": default_font, "theme": "glass-dark", "scale": 1.5}
         try:
-            for font in ("Sans 24", "Sans 32"):
+            for font in ("Sans 16", "Sans 20", "Sans 24", "Sans 32"):
                 ipc("command", "set_config", {"key": "appearance.system_ui_font", "value": font})
                 wait("requested screen font", lambda: ipc("query", "get_config")["system_ui_font"] == font)
                 label = "font-" + font.rsplit(" ", 1)[1]
                 report["observations"][label] = measure(label, 1.5)
             before = report["observations"]["fractional-1.5"]["notifications"]
-            big = report["observations"]["font-24"]["notifications"]
-            largest = report["observations"]["font-32"]["notifications"]
-            assert before["height"] + 3 <= big["height"] and big["height"] + 3 <= largest["height"], (before, big, largest)
+            medium = report["observations"]["font-16"]["notifications"]
+            cap = report["observations"]["font-20"]["notifications"]
+            assert before["height"] + 3 <= medium["height"] and medium["height"] + 3 <= cap["height"], (before, medium, cap)
+            # ui_font_pixel_size uses point multiplier 1.6 with 32px cap.
+            # Settings 20, 24 and 32pt must therefore render identical
+            # geometry here, while independently remaining readable.
+            for label in ("font-24", "font-32"):
+                observed = report["observations"][label]
+                at_cap = report["observations"]["font-20"]
+                assert all(observed[key] == at_cap[key]
+                           for key in ("title", "notifications", "footer")), (label, observed, at_cap)
         finally:
             ipc("command", "set_config", {"key": "appearance.system_ui_font", "value": default_font})
             wait("restored font", lambda: ipc("query", "get_config")["system_ui_font"] == default_font)
