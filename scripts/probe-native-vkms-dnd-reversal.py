@@ -142,30 +142,19 @@ def exercise():
         with Image.open(png) as image:
             assert image.size == (1024, 768), image.size
             return image.convert("RGB")
-    def settled_trace(wanted, name):
-        """Require the geometry to belong to two new frames, not stale panel-entry traces."""
-        samples = []
-        for phase in (1, 0):
-            offset = log.stat().st_size
-            new_phase = output / "scene-phase-next"
-            new_phase.write_text(str(phase))
-            new_phase.replace(output / "scene-phase")
-            def visible_phase():
-                mark = capture(name, f"phase-{phase}").crop((23, 84, 58, 100))
-                colors = mark.getcolors(mark.width * mark.height)
-                counts = [
-                    sum(n for n, (r, g, b) in colors if r >= g + 65 and r >= b + 50),
-                    sum(n for n, (r, g, b) in colors if g >= r + 55 and b >= r + 50),
-                ]
-                return counts if counts[phase] >= 400 and counts[1 - phase] < 20 else None
-            wait(f"fresh scene marker {phase}", visible_phase)
-            samples.append(wait(
-                f"switch stationary on fresh scene {phase}",
-                lambda: next((f for f in reversed(frames(offset))
-                              if f[0] is wanted and f[-1] == float(wanted)), None),
-            ))
-        assert tuple(round(c) for c in samples[0][1:5]) == tuple(round(c) for c in samples[1][1:5]), samples
-        return samples[-1]
+    def visual_rail_span(image, geom):
+        # Inspect the captured pixels; an older trace can retain pre-settle
+        # panel x even though its cached surface has since finished moving.
+        _, x, y, width, height, _ = geom
+        left, right = round(x), round(x + width)
+        mid = round(y + height * .5)
+        outskirts = (left-6, left-5, left-4, right+3, right+4, right+5)
+        background = sum(sum(image.getpixel((u, mid))) for u in outskirts) / len(outskirts)
+        rail = [u for u in range(left-3, right+3)
+                if sum(image.getpixel((u, mid))) - background >= 68]
+        assert len(rail) >= 18, (geom, background, rail)
+        assert 30 <= rail[-1] - rail[0] + 1 <= 36, (geom, rail)
+        return rail[0], rail[-1]
 
     def label_gap(image, geom, name):
         _, x, y, _, h, _ = geom
@@ -208,7 +197,7 @@ def exercise():
         paper = theme == "paper"
         time.sleep(.65)
         if not paper:
-            initial = settled_trace(False, label + "-off-anchor")
+            initial = wait("switch start", lambda: next((f for f in reversed(frames(start)) if f[0] is False and f[-1] == 0), None))
         off = capture(label, "off")
         off_repeat = capture(label, "off-repeat")
         offset = log.stat().st_size
@@ -217,8 +206,6 @@ def exercise():
         if not paper:
             enabled = wait("endpoint", lambda: next((f for f in reversed(frames(offset)) if f[0] and f[-1] == 1), None))
         time.sleep(.65)
-        if not paper:
-            enabled = settled_trace(True, label + "-on-anchor")
         on = capture(label, "on")
         observed = [f[-1] for f in frames(offset) if f[0]]
         ipc("command", "toggle_dnd")
@@ -231,7 +218,8 @@ def exercise():
         assert bool(any(0 < x < 1 for x in observed)) is motion, observed
         # The settled panel can retain fractional CSS-like coordinates;
         # require identical pixel placement and identical track dimensions.
-        assert tuple(round(c) for c in initial[1:3]) == tuple(round(c) for c in enabled[1:3]), (initial, enabled)
+        spans = [visual_rail_span(pic, enabled) for pic in (off, off_repeat, on, restored)]
+        assert all(span == spans[0] for span in spans), (initial, enabled, spans)
         assert initial[3:5] == enabled[3:5], (initial, enabled)
         _, x, y, width, height, _ = enabled
         box = (int(x), int(y), int(x+width+1), int(y+height+1))
@@ -250,6 +238,7 @@ def exercise():
             label_gap(off, initial, label+"-off"),
             label_gap(on, enabled, label+"-on"),
         ]
+        report["themes"][label]["native_visual_x_span"] = spans[0]
         return report["themes"][label]
     try:
         for motion in (True, False):

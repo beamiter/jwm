@@ -33,7 +33,7 @@ jobs:
           mkdir -p "$evidence"
           test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
-          test "$(git rev-parse HEAD~2)" = "f20f78bdab51064aec084c4f5bba1bba0e87ac42"
+          test "$(git rev-parse HEAD~3)" = "f20f78bdab51064aec084c4f5bba1bba0e87ac42"
           diff -u <(printf '%s\n' .github/workflows/glass-dnd-reversal-vkms.yml scripts/probe-native-vkms-dnd-reversal.py) <(git diff --name-only "f20f78bdab51064aec084c4f5bba1bba0e87ac42" HEAD | sort)
           test -f scripts/fixtures/private-brightnessctl.py && test -f scripts/fixtures/private-wpctl-volume.py
           python3 -m py_compile scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-wpctl-volume.py scripts/probe-native-vkms-dnd-reversal.py
