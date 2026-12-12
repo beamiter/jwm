@@ -38,20 +38,20 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "b8376d31c86dca4968ba06e02df2ae0fabd5bad4"
+          test "$(git show -s --format=%P HEAD)" = "51a1cbbef323a7a9107f20e7c8c6373eff0e0d39 3101945df8fb620c41985a075392c1585f940d79"
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
-          git merge-base --is-ancestor "daad6715e74e4610a81d8bf56c7e479c81823da1" refs/remotes/origin/diag/glass-dual-native-layout
+          git merge-base --is-ancestor "3101945df8fb620c41985a075392c1585f940d79" HEAD
           receipt="$RUNNER_TEMP/glass-root-preflight"
           mkdir -p "$receipt"
           for arm in baseline candidate; do
-            if [[ "$arm" == baseline ]]; then rev="037f2040b215b68b76d52b479f2d94eef321b5b3"; else rev="daad6715e74e4610a81d8bf56c7e479c81823da1"; fi
+            if [[ "$arm" == baseline ]]; then rev="037f2040b215b68b76d52b479f2d94eef321b5b3"; else rev="3101945df8fb620c41985a075392c1585f940d79"; fi
             workspace="$RUNNER_TEMP/glass-root-$arm"
             git worktree add --detach "$workspace" "$rev"
             test "$(git -C "$workspace" rev-parse HEAD)" = "$rev"
             test -z "$(git -C "$workspace" status --porcelain)"
             if [[ "$arm" == candidate ]]; then
               test "$(git -C "$workspace" rev-parse HEAD^)" = "037f2040b215b68b76d52b479f2d94eef321b5b3"
-              test "$(git -C "$workspace" rev-parse 'HEAD^{tree}')" = "05c4cb6cc65061f47a321affcc56bce690071e87"
+              test "$(git -C "$workspace" rev-parse 'HEAD^{tree}')" = "2471524445d8b9637b3bff81f2b159886a07a2e8"
             fi
             git -C "$workspace" rev-parse HEAD 'HEAD^{tree}' > "$receipt/$arm.identity"
             for lane in fmt root; do
