@@ -7054,7 +7054,10 @@ mod tests {
             let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
             assert_eq!(overlay.viewport, viewport);
             assert_eq!(overlay.content_scale, scale);
-            assert_eq!(jwm.features.system_ui.selected_control(), Some(ControlKind::Volume));
+            assert_eq!(
+                jwm.features.system_ui.selected_control(),
+                Some(ControlKind::Volume)
+            );
         }
     }
 
