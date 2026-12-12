@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "721ee49b1635588c7c80eb278a61d7bf1d796142"
+          test "$(git rev-parse HEAD^)" = "c77b74a5f6338337cf5dfe15a82760c296cf7f99"
           git merge-base --is-ancestor "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD
           test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/probe-native-dual-glass.py')"
           git merge-base --is-ancestor "61649b30800280408b04ff867e25c37e417c964c" HEAD
@@ -36,8 +36,9 @@ jobs:
             libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
             libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
-            seatd xwayland grim python3-pil python3-evdev python3-gi gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
+            seatd xwayland grim python3-pil python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
           command -v Xwayland
+          /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
           protocol="$RUNNER_TEMP/wlr-output-protocol"
           mkdir "$protocol"
           curl --fail --silent --show-error --location --retry 2 --max-time 60 \
