@@ -1,0 +1,25 @@
+name: Shared panel scale geometry
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/glass-panel-scale-geometry.yml'
+      - 'src/backend/compositor_common/panel_scale.rs'
+permissions:
+  contents: read
+jobs:
+  geometry:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Run standalone geometry contracts without native app suites
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          test "$(git rev-parse HEAD^)" = "7b7d182235479715a6039b268eb9956e193b7a27"
+          rustc --edition 2024 -D warnings --test src/backend/compositor_common/panel_scale.rs -o "$RUNNER_TEMP/panel-scale"
+          "$RUNNER_TEMP/panel-scale" --nocapture
