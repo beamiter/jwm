@@ -353,6 +353,7 @@ impl WaylandCompositor {
             (self.system_ui.as_deref(), overlay.as_ref()),
             (Some(old), Some(new))
                 if old.viewport != new.viewport
+                    || old.content_scale != new.content_scale
                     || old.locked != new.locked
                     || old.monitor_lock != new.monitor_lock
         );

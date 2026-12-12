@@ -5363,6 +5363,25 @@ impl CompositorMedia for UdevBackend {
 }
 
 impl CompositorWorkspaceEffects for UdevBackend {
+    fn compositor_control_center_scale(
+        &self,
+        viewport: crate::backend::api::SystemUiViewport,
+    ) -> Option<f32> {
+        // Do not borrow scale from an adjacent, cloned, or rotated output.
+        let shared = self.shared.lock_safe();
+        let mut matching = shared.enabled_outputs().filter(|output| {
+            output.x == viewport.x && output.y == viewport.y
+                && output.width == viewport.width && output.height == viewport.height
+        });
+        let output = matching.next()?;
+        if matching.next().is_some() || output.transform != 0
+            || !output.scale.is_finite() || !(1.0..=4.0).contains(&output.scale)
+        {
+            return None;
+        }
+        (output.scale > 1.0).then_some(output.scale)
+    }
+
     fn compositor_scroll_epoch(&self) -> u64 {
         self.state.scroll_routes.epoch()
     }
