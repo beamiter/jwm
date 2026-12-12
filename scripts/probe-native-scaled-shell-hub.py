@@ -194,3 +194,18 @@ def exercise():
         (output / "shell-hub-scale.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report), flush=True)
 
+phase = output / "scene-phase"
+phase.write_text("0\n")
+env = dict(os.environ, JWM_DIAGNOSTIC_PHASE=str(phase), GDK_BACKEND="wayland")
+with (output / "client.log").open("w") as client_log:
+    client = subprocess.Popen([sys.executable, __file__, "--scene"], env=env,
+                              stdout=client_log, stderr=client_log)
+    try:
+        exercise()
+    finally:
+        client.terminate()
+        try:
+            client.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            client.kill()
+            client.wait(timeout=5)
