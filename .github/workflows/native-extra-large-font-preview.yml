@@ -35,8 +35,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "a01bf7bb17c9a0e5182aef65071b05e341d31564"
-          test "$(git diff --name-only "a01bf7bb17c9a0e5182aef65071b05e341d31564" HEAD)" = ".github/workflows/native-extra-large-font-preview.yml"
+          test "$(git rev-parse HEAD^)" = "c3bf87da602512d0b26076c165a2397e2a501cf8"
+          git merge-base --is-ancestor "a01bf7bb17c9a0e5182aef65071b05e341d31564" HEAD
+          test "$(git diff --name-only "a01bf7bb17c9a0e5182aef65071b05e341d31564" HEAD)" = "$(printf '%s\n' '.github/workflows/native-extra-large-font-preview.yml' 'scripts/test-appearance-settings.py')"
+          test "$(git rev-parse "HEAD:scripts/test-appearance-settings.py")" = "69ae22093533269ccac25ccc5916af1554ca4fc9"
           python3 -m py_compile scripts/test-appearance-settings.py
           cargo test --locked --no-default-features --features backend-x11rb --lib extra_large_font_preset_reaches_the_supported_rendering_limit
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
