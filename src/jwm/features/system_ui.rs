@@ -897,7 +897,20 @@ type ShellHubRows = (
     Option<crate::backend::api::ScrollWindow>,
 );
 
-fn shell_hub_rows(entries: &[ControlEntry], selected: usize, armed: bool) -> ShellHubRows {
+/// Render and hit-test must use the same visual interval, including the
+/// section headers. A short logical viewport may display fewer rows.
+fn shell_hub_window(total: usize, selected: usize, limit: usize) -> std::ops::Range<usize> {
+    let visible = limit.max(1).min(total);
+    let start = selected.saturating_sub(visible / 2).min(total - visible);
+    start..start + visible
+}
+
+fn shell_hub_rows(
+    entries: &[ControlEntry],
+    selected: usize,
+    armed: bool,
+    limit: usize,
+) -> ShellHubRows {
     if entries.is_empty() {
         return (Vec::new(), None, None);
     }
@@ -925,16 +938,10 @@ fn shell_hub_rows(entries: &[ControlEntry], selected: usize, armed: bool) -> She
         });
     }
 
-    let max_start = all.len().saturating_sub(SHELL_HUB_VISIBLE_LINES);
-    let start = selected_visual
-        .saturating_sub(SHELL_HUB_VISIBLE_LINES / 2)
-        .min(max_start);
     let total = all.len();
-    let items: Vec<String> = all
-        .into_iter()
-        .skip(start)
-        .take(SHELL_HUB_VISIBLE_LINES)
-        .collect();
+    let window = shell_hub_window(total, selected_visual, limit);
+    let start = window.start;
+    let items: Vec<String> = all.into_iter().skip(start).take(window.len()).collect();
     let scroll = crate::backend::api::ScrollWindow {
         first: start,
         visible: items.len(),
@@ -947,6 +954,7 @@ fn shell_hub_entry_at_visible_row(
     entries: &[ControlEntry],
     selected: usize,
     visible_row: usize,
+    limit: usize,
 ) -> Option<usize> {
     if entries.is_empty() {
         return None;
@@ -966,10 +974,11 @@ fn shell_hub_entry_at_visible_row(
         }
         total += 1;
     }
-    let start = selected_visual
-        .saturating_sub(SHELL_HUB_VISIBLE_LINES / 2)
-        .min(total.saturating_sub(SHELL_HUB_VISIBLE_LINES));
-    let wanted = start.checked_add(visible_row)?;
+    let window = shell_hub_window(total, selected_visual, limit);
+    if visible_row >= window.len() {
+        return None;
+    }
+    let wanted = window.start + visible_row;
 
     previous_section = None;
     let mut visual = 0usize;
@@ -4589,7 +4598,7 @@ impl SystemUiState {
                 ..
             } => {
                 if *shell_hub {
-                    shell_hub_entry_at_visible_row(entries, *selected, visual_row)
+                    shell_hub_entry_at_visible_row(entries, *selected, visual_row, SHELL_HUB_VISIBLE_LINES)
                 } else {
                     (visual_row < entries.len()).then_some(visual_row)
                 }
@@ -5577,7 +5586,7 @@ impl SystemUiState {
                 shell_hub,
             } => {
                 let (items, visual_selection, scroll) = if *shell_hub {
-                    shell_hub_rows(entries, *selected, *armed)
+                    shell_hub_rows(entries, *selected, *armed, SHELL_HUB_VISIBLE_LINES)
                 } else {
                     (
                         entries
@@ -8166,6 +8175,50 @@ mod tests {
         assert!(panel.cancel_pairing_prompt());
         assert!(panel.pairing_prompt().is_none());
         assert!(panel.is_bluetooth_picker());
+    }
+
+    #[test]
+    fn shell_hub_compact_window_keeps_painted_rows_and_pointer_targets_aligned() {
+        let entries = [
+            ControlKind::NightLight,
+            ControlKind::DoNotDisturb,
+            ControlKind::Caffeine,
+            ControlKind::Volume,
+            ControlKind::Brightness,
+            ControlKind::BarPosition,
+            ControlKind::Cpu,
+            ControlKind::Memory,
+            ControlKind::LockScreen,
+            ControlKind::Session,
+        ]
+        .map(|kind| ControlEntry::simple(kind, 50, false));
+        let (all, _, _) = shell_hub_rows(&entries, 0, false, usize::MAX);
+        let mut expected = Vec::new();
+        let mut next = 0;
+        for row in &all {
+            if row.trim_start().starts_with('\u{2500}') {
+                expected.push(None);
+            } else {
+                expected.push(Some(next));
+                next += 1;
+            }
+        }
+        for limit in [0, 1, 3, 8, SHELL_HUB_VISIBLE_LINES, usize::MAX] {
+            for selected in 0..entries.len() {
+                let (items, selected_visual, scroll) = shell_hub_rows(&entries, selected, false, limit);
+                let scroll = scroll.unwrap();
+                assert_eq!(items.len(), scroll.visible);
+                assert_eq!(&items[..], &all[scroll.first..scroll.first + scroll.visible]);
+                let picked = |row| shell_hub_entry_at_visible_row(&entries, selected, row, limit);
+                assert_eq!(picked(selected_visual.unwrap()), Some(selected));
+                for row in 0..items.len() {
+                    assert_eq!(picked(row), expected[scroll.first + row]);
+                }
+                assert_eq!(picked(items.len()), None);
+                assert_eq!(picked(usize::MAX), None);
+            }
+        }
+        assert_eq!(shell_hub_window(0, 0, 0), 0..0);
     }
 
     #[test]
