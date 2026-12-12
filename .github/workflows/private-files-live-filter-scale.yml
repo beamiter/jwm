@@ -26,9 +26,9 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
           baseline=037f2040b215b68b76d52b479f2d94eef321b5b3
-          candidate=83c681b9772414c618dd9d13dc3e7b65d7b39725
+          candidate=b5a6251668fe38743b8b256f77079a316f3e42f7
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git show -s --format=%P HEAD)" = "2a4fd91ab0f6cce90e84dc8449987484fc84bdfb $candidate"
+          test "$(git show -s --format=%P HEAD)" = "0c5208743311e417539e70f8d4fe50ff7eafcea9 $candidate"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$candidate^")" = "$baseline"
