@@ -25,7 +25,7 @@ jobs:
           bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libjpeg-dev libglib2.0-dev \
             libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev libseat-dev libinput-dev \
             libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev wayland-utils wlr-randr=0.3.0-1 seatd xwayland grim python3-pil python3-gi python3-gi-cairo tesseract-ocr fonts-dejavu-core
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 seatd xwayland grim python3-pil python3-gi python3-gi-cairo tesseract-ocr fonts-dejavu-core
           set -euo pipefail
           expected=7b7d182235479715a6039b268eb9956e193b7a27
           root="$RUNNER_TEMP/integrated-vkms-product"
@@ -33,8 +33,8 @@ jobs:
           mkdir -p "$evidence"
           test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
-          test "$(git rev-parse HEAD^)" = "f20f78bdab51064aec084c4f5bba1bba0e87ac42"
-          diff -u <(printf '%s\n' .github/workflows/glass-dnd-hidpi-vkms.yml scripts/probe-native-vkms-dnd-hidpi.py) <(git diff --name-only "f20f78bdab51064aec084c4f5bba1bba0e87ac42" HEAD | sort)
+          test "$(git rev-parse HEAD~2)" = "f20f78bdab51064aec084c4f5bba1bba0e87ac42"
+          diff -u <(printf '%s\n' .github/workflows/glass-dnd-hidpi-vkms.yml scripts/probe-native-vkms-dnd-hidpi.py scripts/probe-vkms-output-scale.c) <(git diff --name-only "f20f78bdab51064aec084c4f5bba1bba0e87ac42" HEAD | sort)
           test -f scripts/fixtures/private-brightnessctl.py && test -f scripts/fixtures/private-wpctl-volume.py
           python3 -m py_compile scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-wpctl-volume.py scripts/probe-native-vkms-dnd-hidpi.py
           git worktree add --detach "$root" "$expected"
@@ -103,6 +103,17 @@ jobs:
           card=$(sed -nE 's/^drm_driver=vkms path=(\/dev\/dri\/card[0-9]+)$/\1/p' "$work/exact-gbm.txt")
           [[ $card =~ ^/dev/dri/card[0-9]+$ ]]
           host_mnt=$(readlink /proc/self/ns/mnt)
+          protocol="$RUNNER_TEMP/wlr-output-protocol"
+          mkdir "$protocol"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+             https://archive.ubuntu.com/ubuntu/pool/universe/w/wlroots/wlroots_0.17.1.orig.tar.gz -o "$protocol/wlroots.tar.gz"
+          (cd "$protocol" && echo 'b4b1b08daf0728cd2648fb57660493e5b3eafe4fcc081c138de864895181cdfe  wlroots.tar.gz' | sha256sum --check)
+          tar -xzf "$protocol/wlroots.tar.gz" -C "$protocol" wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml
+          xml="$protocol/wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml"
+          wayland-scanner client-header "$xml" "$protocol/output-client.h"
+          wayland-scanner private-code "$xml" "$protocol/output-client.c"
+          cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-output-scale.c \
+             "$protocol/output-client.c" -o scripts/.probe-vkms-output-scale $(pkg-config --cflags --libs wayland-client)
           binary="$RUNNER_TEMP/integrated-vkms-product/target/debug/jwm"
           sha256sum "$binary" >"$work/binary.sha256"
           mkdir "$work/candidate"

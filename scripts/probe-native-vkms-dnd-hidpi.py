@@ -244,7 +244,7 @@ def exercise():
                     wait("control center closed before scale transaction",
                          lambda: not ipc("query", "get_system_ui")["active"])
                 if label != "baseline":
-                    action = subprocess.run(["wlr-randr", "--output", head, "--scale", str(capture_scale)],
+                    action = subprocess.run([str(Path(__file__).resolve().with_name(".probe-vkms-output-scale")), head, str(capture_scale)],
                                             capture_output=True, text=True, timeout=12)
                     (output / f"scale-{label}-request.log").write_text(action.stdout + action.stderr)
                     action.check_returncode()
@@ -256,7 +256,9 @@ def exercise():
             assert n["track"] == r["track"], (n, r)
         finally:
             # Private isolated output only, never a user's display.
-            subprocess.run(["wlr-randr", "--output", head, "--scale", "1"], timeout=12, check=True)
+            listing = subprocess.check_output(["wlr-randr"], text=True, timeout=8)
+            if not re.search(r"(?m)^\s*Scale:\s*1\.0+\s*$", listing):
+                subprocess.run([str(Path(__file__).resolve().with_name(".probe-vkms-output-scale")), head, "1"], timeout=12, check=True)
         report["status"] = "verified"
     finally:
         if state():
