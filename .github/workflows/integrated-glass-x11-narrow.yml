@@ -1,4 +1,4 @@
-name: Integrated Glass: native X11 DND at 800x600
+name: 'Integrated Glass: native X11 DND at 800x600'
 on:
   pull_request:
     paths:
