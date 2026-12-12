@@ -699,7 +699,13 @@ impl Jwm {
             backend.compositor_ensure_minimized_window_visual(window);
         }
         backend.compositor_set_system_ui(active.then(|| {
-            let mut parts = self.features.system_ui.overlay_parts();
+            let mut parts = if content_scale.is_some() {
+                self.features
+                    .system_ui
+                    .overlay_parts_with_compact_shell_hub(true)
+            } else {
+                self.features.system_ui.overlay_parts()
+            };
             if self.features.system_ui.is_control_center() {
                 let config = CONFIG.load();
                 let mut has_glyph =
