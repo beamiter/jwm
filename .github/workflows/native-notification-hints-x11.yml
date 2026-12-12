@@ -1,0 +1,68 @@
+name: Portable Notification actions on current master base
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-notification-hints-x11.yml'
+      - 'scripts/probe-native-notification-hints.py'
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          # Include the exact product ancestor, even after diagnostic retries.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Install private GLX launcher fixture dependencies
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libjpeg-dev libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libasound2-dev libdbus-1-dev libudev-dev libinput-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
+            libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgl1-mesa-dri libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            xvfb xauth xserver-xephyr dbus-x11 xdotool x11-utils imagemagick python3-pil tesseract-ocr fonts-dejavu-core xdg-terminal-exec
+      - name: Test the exact candidate on an isolated desktop
+        env:
+          EXACT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          expected=81db2ccea617347d79a87b1eee37f4effea8cf12
+          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
+          test "$(git rev-parse HEAD^)" = "9bc3d56d84bd6b2e8b5e87bad741c06a6e5ebe79"
+          diff -u <(printf '%s\n' .github/workflows/native-notification-hints-x11.yml scripts/probe-native-notification-hints.py) <(git diff --name-only HEAD^ HEAD | sort)
+          diff -u <(printf '%s\n' .github/workflows/native-notification-hints-x11.yml scripts/probe-native-notification-hints.py) <(git diff --name-only "$expected" HEAD | sort)
+          product="$RUNNER_TEMP/notification-product"
+          target="$RUNNER_TEMP/notification-target"
+          mkdir -p "$RUNNER_TEMP/notification-hints"
+          git worktree add --detach "$product" "037f2040b215b68b76d52b479f2d94eef321b5b3"
+          test "$(git -C "$product" rev-parse HEAD)" = "037f2040b215b68b76d52b479f2d94eef321b5b3"
+          git -C "$product" checkout "f193be80d304ebb141cebd11943539bba43bed27" -- src/jwm/features/notifications.rs src/jwm/features/system_ui.rs
+          diff -u <(printf '%s\n' src/jwm/features/notifications.rs src/jwm/features/system_ui.rs) <(git -C "$product" diff --cached --name-only)
+          git -C "$product" diff --cached --check
+          git -C "$product" diff --quiet
+          test "$(git -C "$product" write-tree)" = "30bf56d614b066b7a6cda721a9801bc9d24c521f"
+          { git -C "$product" rev-parse HEAD; git -C "$product" write-tree; git rev-parse HEAD; } > "$RUNNER_TEMP/notification-hints/exact-tree.txt"
+          python3 -m py_compile scripts/probe-native-notification-hints.py
+          cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib notifications_use_font_independent_title_and_relevant_keys
+          cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib the_chip_under_a_pointer_is_measured_not_guessed
+          cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib a_press_on_the_strip_names_the_chip_and_its_notification
+          cargo build --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
+          sha256sum "$target/debug/jwm" > "$RUNNER_TEMP/notification-hints/binary.sha256"
+          sed 's/1280x800/800x600/g' "$product/eva/tests/desktop-ipc.py" > scripts/.notification-private-800x600.py
+          grep -q "'800x600x24'" scripts/.notification-private-800x600.py
+          grep -q "'800x600'" scripts/.notification-private-800x600.py
+          python3 scripts/probe-native-notification-hints.py "$target/debug/jwm" "$RUNNER_TEMP/notification-hints/native"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-notification-hints
+          path: ${{ runner.temp }}/notification-hints
+          if-no-files-found: warn

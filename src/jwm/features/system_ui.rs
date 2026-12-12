@@ -548,7 +548,7 @@ impl ListKind {
         }
         match self {
             Self::Notifications => {
-                "Esc close   Click/Enter open   Left/Right or 1-6 action   d dismiss   c clear"
+                "Esc close  d dismiss  c clear  Click/Enter  Left/Right  1-6"
             }
             Self::Clipboard => {
                 "type  filter    Click/Enter  copy    Del  forget    Ctrl+Del  clear all    Esc  close"
@@ -2110,7 +2110,7 @@ impl SystemUiState {
                 row_icons.push(notification_row_icon(&record.app));
                 ListRow {
                     key: record.id.to_string(),
-                    text: crate::jwm::features::notifications::panel_row(record, now_unix_ms),
+                    text: crate::jwm::features::notifications::panel_row_plain(record, now_unix_ms),
                     data: RowData::Notification {
                         id: record.id,
                         cursor: crate::jwm::features::notifications::default_action_index(
@@ -5635,6 +5635,13 @@ impl SystemUiState {
                         && rows.is_empty()
                     {
                         "Esc  close".to_string()
+                    } else if matches!(kind, ListKind::Notifications)
+                        && prompt.is_none()
+                        && !rows.get(*selected).is_some_and(|row| {
+                            matches!(&row.data, RowData::Notification { actions, .. } if !actions.is_empty())
+                        })
+                    {
+                        "Esc close   d/Enter dismiss   c clear".to_string()
                     } else {
                         kind.hint(prompt.as_ref()).to_string()
                     },
@@ -8956,15 +8963,39 @@ mod tests {
         .overlay_parts();
         assert_eq!(empty.title, "!  NOTIFICATIONS");
         assert_eq!(empty.hint, "Esc  close");
-        assert!(empty.items.iter().any(|row| row.contains("No notifications")));
+        assert!(
+            empty
+                .items
+                .iter()
+                .any(|row| row.contains("No notifications"))
+        );
 
-        let populated =
-            SystemUiState::notification_center(&center_with_actions(), 3_000).overlay_parts();
+        let mut center = center_with_actions();
+        let populated = SystemUiState::notification_center(&center, 3_000).overlay_parts();
+        assert!(populated.items[0].starts_with(".  "));
+        assert!(
+            !populated.items[0]
+                .chars()
+                .any(|ch| ('\u{e000}'..='\u{f8ff}').contains(&ch))
+        );
         assert!(populated.hint.is_ascii());
         assert!(populated.hint.starts_with("Esc close"));
         for key in ["Click/Enter", "Left/Right", "1-6", "d dismiss", "c clear"] {
             assert!(populated.hint.contains(key), "missing {key}");
         }
+
+        use crate::jwm::features::notifications::NotificationRequest;
+        center.push(
+            &NotificationRequest {
+                summary: "No action needed".into(),
+                urgency: 1,
+                ..Default::default()
+            },
+            3_000,
+            false,
+        );
+        let simple = SystemUiState::notification_center(&center, 3_000).overlay_parts();
+        assert_eq!(simple.hint, "Esc close   d/Enter dismiss   c clear");
     }
 
     fn center_with_actions() -> crate::jwm::features::NotificationCenter {
@@ -9596,7 +9627,7 @@ mod tests {
             key: key.into(),
             label: label.into(),
         };
-        // " 1 Later" (8), "\u{f00c}2 Restart now" (14), " 3 Release notes"
+        // " 1 Later" (8), "*2 Restart now" (14), " 3 Release notes"
         // (16), three glyphs of gap between neighbors.
         let parts = action_strip_parts(
             &[
@@ -9623,7 +9654,7 @@ mod tests {
 
         // The spans come from the strings actually drawn, cursor mark
         // included: with the cursor on chip 0 the measured chips start with
-        // the check mark. (The fallback font draws every glyph 12 px wide,
+        // the selection mark. (The fallback font draws every glyph 12 px wide,
         // so the mark moves nothing here; with a real face it is wider than
         // the blank it replaces, and measuring the drawn pieces is what
         // keeps the spans right.)
@@ -9635,7 +9666,7 @@ mod tests {
             ],
             0,
         );
-        assert!(marked.chips[0].starts_with('\u{f00c}'));
+        assert!(marked.chips[0].starts_with('*'));
         assert_eq!(notification_chip_at_x(&marked, 94.0, &font, 18.0), Some(0));
         assert_eq!(notification_chip_at_x(&marked, 190.0, &font, 18.0), Some(0));
 
