@@ -1196,6 +1196,8 @@ pub struct SystemUiOverlay {
     /// virtual screen. Locked overlays always ignore this field and use the
     /// full screen, preserving the lock's security boundary.
     pub viewport: SystemUiViewport,
+    /// Effective output scale for unlocked Shell Hub contents, or legacy 1×.
+    pub content_scale: Option<f32>,
     /// Set by the layout picker, which is drawn as a film strip of layout
     /// thumbnails instead of the list card.
     pub filmstrip: Option<LayoutFilmstrip>,
@@ -1219,9 +1221,23 @@ pub struct SystemUiOverlay {
     /// While the pointer is dragging the list scroll track, the thumb sits
     /// at this `0..=1` fraction instead of at the windowed-list position.
     pub scroll_drag_t: Option<f32>,
+    /// Visual row, authoritative state and measured label width for DND.
+    pub dnd_switch: Option<(usize, bool, u32)>,
+    /// Visual-only brightness rail; pointer mapping stays with the original row.
+    pub brightness_rail: Option<SystemUiControlRail>,
+    /// Visual-only volume rail, sharing the original row's hit span.
+    pub volume_rail: Option<SystemUiControlRail>,
     /// A fractional first row plus one guard row for continuous list scrolling.
     /// Appended status/prompt rows stay below this scrolling region.
     pub list_viewport: Option<SystemUiListViewport>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemUiControlRail {
+    pub row: usize,
+    pub span: [f32; 2],
+    pub percent: u8,
+    pub pressed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -3785,6 +3801,10 @@ mod mic_indicator_api_tests {
 /// Workspace transition and interactive preview effects.
 pub trait CompositorWorkspaceEffects: Send {
     fn compositor_set_system_ui(&mut self, _overlay: Option<SystemUiOverlay>) {}
+
+    fn compositor_control_center_scale(&self, _viewport: SystemUiViewport) -> Option<f32> {
+        None
+    }
 
     /// Queued scroll packets must belong to the current modal owner.
     fn compositor_scroll_epoch(&self) -> u64 {

@@ -347,6 +347,7 @@ pub enum SystemUiState {
         /// scrolling viewport. Tests and compact callers can retain the legacy
         /// flat control list by leaving this false.
         shell_hub: bool,
+        visible_lines: usize,
     },
     /// Notifications, Wi-Fi networks, Bluetooth devices, and wallpapers are
     /// all the same panel: a scrolling list with a status line and an
@@ -511,12 +512,12 @@ pub enum ListKind {
 impl ListKind {
     fn title(self) -> &'static str {
         match self {
-            Self::Notifications => "\u{f0f3}  NOTIFICATIONS",
+            Self::Notifications => "!  NOTIFICATIONS",
             Self::Clipboard => "\u{f0ea}  CLIPBOARD",
             Self::Wifi => "\u{f1eb}  WI-FI",
             Self::Bluetooth => "\u{f293}  BLUETOOTH",
             Self::Wallpaper => "\u{f03e}  WALLPAPER",
-            Self::Theme => "\u{f1fc}  THEME",
+            Self::Theme => "THEME",
             Self::Workscene => "WORK SCENE · PREVIEW",
             Self::AudioOutput => "\u{f028}  AUDIO OUTPUT",
             Self::AudioInput => "\u{f130}  AUDIO INPUT",
@@ -548,7 +549,7 @@ impl ListKind {
         }
         match self {
             Self::Notifications => {
-                "Click/Enter  activate    \u{f060}/\u{f061} 1-6  action    d  dismiss    c  clear    Esc"
+                "Esc close  d dismiss  c clear  Click/Enter  Left/Right  1-6"
             }
             Self::Clipboard => {
                 "type  filter    Click/Enter  copy    Del  forget    Ctrl+Del  clear all    Esc  close"
@@ -827,7 +828,35 @@ pub struct BarControls {
     pub padding: i32,
 }
 
-const SHELL_HUB_VISIBLE_LINES: usize = 18;
+pub(crate) const SHELL_HUB_VISIBLE_LINES: usize = 18;
+
+fn shell_hub_row_budget(logical_height: Option<f32>, font_px: f32) -> usize {
+    let Some(height) = logical_height.filter(|h| h.is_finite() && *h > 0.0) else {
+        return SHELL_HUB_VISIBLE_LINES;
+    };
+    let font = if font_px.is_finite() {
+        font_px.clamp(8.0, 96.0)
+    } else {
+        18.0
+    };
+    // Reserve title, footer, card padding and dock before the rows.
+    let row = (font * 1.4).ceil();
+    let non_list = 3.0 * row + 46.0;
+    (((height - non_list).max(0.0) / row).floor() as usize).clamp(1, SHELL_HUB_VISIBLE_LINES)
+}
+
+#[cfg(test)]
+#[test]
+fn shell_hub_height_budget_preserves_1x_and_bounds_compact_scaled_height() {
+    assert_eq!(shell_hub_row_budget(None, 18.0), SHELL_HUB_VISIBLE_LINES);
+    assert_eq!(shell_hub_row_budget(Some(384.0), 18.0), 10);
+    assert_eq!(shell_hub_row_budget(Some(384.0), 25.0), 6);
+    assert_eq!(shell_hub_row_budget(Some(32.0), 18.0), 1);
+    assert_eq!(
+        shell_hub_row_budget(Some(f32::INFINITY), 18.0),
+        SHELL_HUB_VISIBLE_LINES
+    );
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlSection {
@@ -897,7 +926,20 @@ type ShellHubRows = (
     Option<crate::backend::api::ScrollWindow>,
 );
 
-fn shell_hub_rows(entries: &[ControlEntry], selected: usize, armed: bool) -> ShellHubRows {
+/// Render and hit-test must use the same visual interval, including the
+/// section headers. A short logical viewport may display fewer rows.
+fn shell_hub_window(total: usize, selected: usize, limit: usize) -> std::ops::Range<usize> {
+    let visible = limit.max(1).min(total);
+    let start = selected.saturating_sub(visible / 2).min(total - visible);
+    start..start + visible
+}
+
+fn shell_hub_rows(
+    entries: &[ControlEntry],
+    selected: usize,
+    armed: bool,
+    limit: usize,
+) -> ShellHubRows {
     if entries.is_empty() {
         return (Vec::new(), None, None);
     }
@@ -925,16 +967,10 @@ fn shell_hub_rows(entries: &[ControlEntry], selected: usize, armed: bool) -> She
         });
     }
 
-    let max_start = all.len().saturating_sub(SHELL_HUB_VISIBLE_LINES);
-    let start = selected_visual
-        .saturating_sub(SHELL_HUB_VISIBLE_LINES / 2)
-        .min(max_start);
     let total = all.len();
-    let items: Vec<String> = all
-        .into_iter()
-        .skip(start)
-        .take(SHELL_HUB_VISIBLE_LINES)
-        .collect();
+    let window = shell_hub_window(total, selected_visual, limit);
+    let start = window.start;
+    let items: Vec<String> = all.into_iter().skip(start).take(window.len()).collect();
     let scroll = crate::backend::api::ScrollWindow {
         first: start,
         visible: items.len(),
@@ -947,6 +983,7 @@ fn shell_hub_entry_at_visible_row(
     entries: &[ControlEntry],
     selected: usize,
     visible_row: usize,
+    limit: usize,
 ) -> Option<usize> {
     if entries.is_empty() {
         return None;
@@ -966,10 +1003,11 @@ fn shell_hub_entry_at_visible_row(
         }
         total += 1;
     }
-    let start = selected_visual
-        .saturating_sub(SHELL_HUB_VISIBLE_LINES / 2)
-        .min(total.saturating_sub(SHELL_HUB_VISIBLE_LINES));
-    let wanted = start.checked_add(visible_row)?;
+    let window = shell_hub_window(total, selected_visual, limit);
+    if visible_row >= window.len() {
+        return None;
+    }
+    let wanted = window.start + visible_row;
 
     previous_section = None;
     let mut visual = 0usize;
@@ -1069,27 +1107,79 @@ pub enum AudioInputClick {
 /// `measure` is the panel font's advance in px (same probe as the slider and
 /// media hit-tests); `TEXT_PAD` cancels the texture margin baked into those
 /// measurements so the zone starts where the drawn glyph starts. The icon is
-/// the same `f130` / `f131` [`control_center`] paints from `mic_muted`.
+/// the same resolved glyph that the control center paints.
 #[must_use]
 pub fn audio_input_click_action(
     text_x_px: f32,
     measure: impl Fn(&str) -> f32,
-    mic_muted: Option<bool>,
+    icon: &str,
 ) -> AudioInputClick {
     if !text_x_px.is_finite() {
         return AudioInputClick::OpenPicker;
     }
-    let icon = if mic_muted == Some(true) {
-        "\u{f131}" // fa-microphone-slash
-    } else {
-        "\u{f130}" // fa-microphone
-    };
     let icon_start = measure("") - TEXT_PAD;
     let icon_end = measure(icon) - TEXT_PAD;
     if text_x_px >= icon_start && text_x_px < icon_end {
         AudioInputClick::ToggleMute
     } else {
         AudioInputClick::OpenPicker
+    }
+}
+
+/// Resolve hit-tested decorations against the configured primary font only.
+/// A time-bounded system-font probe must not move an input boundary.
+fn audio_icon_for_font(
+    icon: &'static str,
+    fallback: &'static str,
+    font_description: &str,
+) -> &'static str {
+    if icon.chars().next().is_some_and(|ch| {
+        crate::backend::compositor_font::configured_ui_font_covers(font_description, ch)
+    }) {
+        icon
+    } else {
+        fallback
+    }
+}
+
+pub(crate) fn control_center_mic_icon(muted: Option<bool>, font_description: &str) -> &'static str {
+    let (icon, fallback) = if muted == Some(true) {
+        ("\u{f131}", "x")
+    } else {
+        ("\u{f130}", "M")
+    };
+    audio_icon_for_font(icon, fallback, font_description)
+}
+
+/// Only replace decorations on known control-center audio row prefixes.
+pub(crate) fn use_control_center_audio_fallback(row: &mut String, font_description: &str) {
+    let (icon, resolved) = if row.starts_with("\u{f028}  Volume ") {
+        (
+            "\u{f028}",
+            audio_icon_for_font("\u{f028}", "+", font_description),
+        )
+    } else if row.starts_with("\u{f026}  Volume ") {
+        (
+            "\u{f026}",
+            audio_icon_for_font("\u{f026}", "x", font_description),
+        )
+    } else if row.starts_with("\u{f028}  Output ") {
+        (
+            "\u{f028}",
+            audio_icon_for_font("\u{f028}", ">", font_description),
+        )
+    } else if row.starts_with("\u{f130}  Input ") {
+        ("\u{f130}", control_center_mic_icon(None, font_description))
+    } else if row.starts_with("\u{f131}  Input ") {
+        (
+            "\u{f131}",
+            control_center_mic_icon(Some(true), font_description),
+        )
+    } else {
+        return;
+    };
+    if icon != resolved {
+        row.replace_range(..icon.len(), resolved);
     }
 }
 
@@ -1128,6 +1218,40 @@ fn slider_row_parts(
     }
 }
 
+/// Use the same brightness prefix for drawing and hit testing. Substituting
+/// only the visible glyph moves the painted start relative to pointer mapping.
+pub(crate) fn use_brightness_icon_fallback(row: &mut String, font_description: &str) {
+    apply_brightness_icon_fallback(row, |ch| {
+        crate::backend::compositor_font::configured_ui_font_covers(font_description, ch)
+    });
+}
+
+fn apply_brightness_icon_fallback(row: &mut String, has_glyph: impl FnOnce(char) -> bool) {
+    const ICON: char = '\u{f185}';
+    if row.starts_with("\u{f185}  Brightness   ") && !has_glyph(ICON) {
+        row.replace_range(..ICON.len_utf8(), "*");
+    }
+}
+
+#[test]
+fn brightness_icon_fallback_only_rewrites_owned_prefix() {
+    let mut full = slider_row_text(ControlKind::Brightness, 80, false);
+    let (mut prefix, bar, suffix) = slider_row_parts(ControlKind::Brightness, 80, false).unwrap();
+    apply_brightness_icon_fallback(&mut full, |_| false);
+    apply_brightness_icon_fallback(&mut prefix, |_| false);
+    assert!(full.starts_with("*  Brightness   "));
+    assert_eq!(full, format!("{prefix}{bar}{suffix}"));
+
+    let mut supported = slider_row_text(ControlKind::Brightness, 20, false);
+    let original = supported.clone();
+    apply_brightness_icon_fallback(&mut supported, |ch| ch == '\u{f185}');
+    assert_eq!(supported, original);
+
+    let mut other = "\u{f185}  user filename?".to_owned();
+    apply_brightness_icon_fallback(&mut other, |_| panic!("unexpected lookup"));
+    assert_eq!(other, "\u{f185}  user filename?");
+}
+
 /// The row a slider draws: prefix, bar and suffix joined. Empty for
 /// non-slider kinds, which [`SystemUiState::control_row_text`] never asks.
 fn slider_row_text(kind: ControlKind, percent: u8, enabled: bool) -> String {
@@ -1135,6 +1259,30 @@ fn slider_row_text(kind: ControlKind, percent: u8, enabled: bool) -> String {
         return String::new();
     };
     format!("{prefix}{bar}{suffix}")
+}
+
+/// Return the exact font-measured rail span shared by pointer math and
+/// later optional Glass presentation. Keep this valid without icon fonts.
+fn slider_track_span(
+    kind: ControlKind,
+    percent: u8,
+    enabled: bool,
+    font_description: &str,
+    pixel_size: f32,
+) -> Option<(f32, f32)> {
+    let (mut prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
+    if kind == ControlKind::Brightness {
+        use_brightness_icon_fallback(&mut prefix, font_description);
+    } else if kind == ControlKind::Volume {
+        use_control_center_audio_fallback(&mut prefix, font_description);
+    }
+    let measure = |text: &str| {
+        crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
+            as f32
+    };
+    let bar_start = measure(&prefix) - TEXT_PAD;
+    let bar_span = measure(&bar) - 2.0 * TEXT_PAD;
+    (bar_span > 0.0).then_some((bar_start, bar_span))
 }
 
 /// The percent a pointer at `text_x` sets on a slider.
@@ -1157,16 +1305,8 @@ fn slider_value_from_x(
     pixel_size: f32,
     clamp: bool,
 ) -> Option<u8> {
-    let (prefix, bar, _) = slider_row_parts(kind, percent, enabled)?;
-    let measure = |text: &str| {
-        crate::backend::compositor_font::measure_ui_text_width(text, font_description, pixel_size)
-            as f32
-    };
-    let bar_start = measure(&prefix) - TEXT_PAD;
-    let bar_span = measure(&bar) - 2.0 * TEXT_PAD;
-    if bar_span <= 0.0 {
-        return None;
-    }
+    let (bar_start, bar_span) =
+        slider_track_span(kind, percent, enabled, font_description, pixel_size)?;
     let offset = text_x - bar_start;
     if !clamp && !(0.0..=bar_span).contains(&offset) {
         return None;
@@ -1297,11 +1437,13 @@ impl Clone for SystemUiState {
                 selected,
                 armed,
                 shell_hub,
+                visible_lines,
             } => Self::ControlCenter {
                 entries: entries.clone(),
                 selected: *selected,
                 armed: *armed,
                 shell_hub: *shell_hub,
+                visible_lines: *visible_lines,
             },
             Self::ListPanel {
                 list_scroll,
@@ -1951,6 +2093,7 @@ impl SystemUiState {
             selected: 0,
             armed: false,
             shell_hub,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
         }
     }
 
@@ -2110,7 +2253,7 @@ impl SystemUiState {
                 row_icons.push(notification_row_icon(&record.app));
                 ListRow {
                     key: record.id.to_string(),
-                    text: crate::jwm::features::notifications::panel_row(record, now_unix_ms),
+                    text: crate::jwm::features::notifications::panel_row_plain(record, now_unix_ms),
                     data: RowData::Notification {
                         id: record.id,
                         cursor: crate::jwm::features::notifications::default_action_index(
@@ -3640,6 +3783,23 @@ impl SystemUiState {
         Some(action)
     }
 
+    /// State changes must not reposition the accessory in a proportional font.
+    pub(crate) fn dnd_label_width(row: &str, mut measure: impl FnMut(&str) -> u32) -> Option<u32> {
+        let (label, state) = row.rsplit_once('[')?;
+        if state != " on ]" && state != " off ]" {
+            return None;
+        }
+        let label = label.trim_end_matches(' ');
+        let measure_on = measure(&Self::dnd_text(label, true));
+        let measure_off = measure(&Self::dnd_text(label, false));
+        Some(measure_on.max(measure_off))
+    }
+
+    fn dnd_text(label: &str, enabled: bool) -> String {
+        let state = if enabled { "[ on ]" } else { "[ off ]" };
+        format!("{label}{state:>23}")
+    }
+
     /// Render one control-center row. Rows whose content is not derived from
     /// `percent`/`enabled` carry it pre-rendered in `label`.
     fn control_row_text(entry: &ControlEntry) -> String {
@@ -3665,10 +3825,7 @@ impl SystemUiState {
                 "\u{f186}  Night Light{:>26}",
                 if entry.enabled { "[ on ]" } else { "[ off ]" }
             ),
-            ControlKind::DoNotDisturb => format!(
-                "\u{f1f6}  Do Not Disturb{:>23}",
-                if entry.enabled { "[ on ]" } else { "[ off ]" }
-            ),
+            ControlKind::DoNotDisturb => Self::dnd_text("\u{f1f6}  Do Not Disturb", entry.enabled),
             ControlKind::Caffeine => format!(
                 "\u{f0f4}  Caffeine{:>29}",
                 if entry.enabled { "[ on ]" } else { "[ off ]" }
@@ -3818,6 +3975,43 @@ impl SystemUiState {
         Some((entry.kind, value))
     }
 
+    /// Measure the same span the selected kind accepts for a pointer press.
+    pub(crate) fn control_rail(
+        &self,
+        kind: ControlKind,
+        rows: usize,
+        font_description: &str,
+        pixel_size: f32,
+        pressed: bool,
+    ) -> Option<crate::backend::api::SystemUiControlRail> {
+        let Self::ControlCenter { entries, .. } = self else {
+            return None;
+        };
+        (0..rows).find_map(|row| {
+            let entry = entries.get(self.visible_row_target(row)?)?;
+            if entry.kind != kind {
+                return None;
+            }
+            let (start, span) = slider_track_span(
+                entry.kind,
+                entry.percent,
+                entry.enabled,
+                font_description,
+                pixel_size,
+            )?;
+            Some(crate::backend::api::SystemUiControlRail {
+                row,
+                span: [start, span],
+                percent: if kind == ControlKind::Volume && entry.enabled {
+                    0
+                } else {
+                    entry.percent
+                },
+                pressed,
+            })
+        })
+    }
+
     /// The value a drag's `text_x` implies for `kind`'s slider, pegged to the
     /// bar's ends so a drag that runs off the bar — or off the card — keeps
     /// tracking. Read from the entry's current state, so the geometry follows
@@ -3857,6 +4051,31 @@ impl SystemUiState {
 
     /// Whether the control center is the panel on screen.
     #[must_use]
+    pub(crate) fn shell_hub_uses_output_scale(&self) -> bool {
+        matches!(
+            self,
+            Self::ControlCenter {
+                shell_hub: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn set_shell_hub_height_budget(
+        &mut self,
+        logical_height: Option<f32>,
+        font_px: f32,
+    ) {
+        if let Self::ControlCenter {
+            shell_hub: true,
+            visible_lines,
+            ..
+        } = self
+        {
+            *visible_lines = shell_hub_row_budget(logical_height, font_px);
+        }
+    }
+
     pub fn is_control_center(&self) -> bool {
         matches!(self, Self::ControlCenter { .. })
     }
@@ -4433,10 +4652,11 @@ impl SystemUiState {
                 entries,
                 selected,
                 shell_hub,
+                visible_lines,
                 ..
             } => {
                 if *shell_hub {
-                    shell_hub_entry_at_visible_row(entries, *selected, visual_row)
+                    shell_hub_entry_at_visible_row(entries, *selected, visual_row, *visible_lines)
                 } else {
                     (visual_row < entries.len()).then_some(visual_row)
                 }
@@ -4789,10 +5009,11 @@ impl SystemUiState {
                 selected,
                 armed,
                 shell_hub,
+                visible_lines,
             } => {
                 *armed = false;
                 let rows = if *shell_hub {
-                    SHELL_HUB_VISIBLE_LINES / 2
+                    (*visible_lines / 2).max(1)
                 } else {
                     entries.len().max(1)
                 };
@@ -5151,13 +5372,17 @@ impl SystemUiState {
     /// panel without icons publishes `None`, which is what keeps a stale band
     /// from ever attaching to a text-only overlay.
     pub fn overlay_parts(&self) -> OverlayParts {
-        let parts = self.build_overlay_parts();
+        self.overlay_parts_with_compact_shell_hub(false)
+    }
+
+    pub(crate) fn overlay_parts_with_compact_shell_hub(&self, compact: bool) -> OverlayParts {
+        let parts = self.build_overlay_parts(compact);
         crate::backend::compositor_common::row_icons::publish(&parts.items, parts.icons.as_deref());
         parts
     }
 
     /// Structured overlay content: the pure half of [`Self::overlay_parts`].
-    fn build_overlay_parts(&self) -> OverlayParts {
+    fn build_overlay_parts(&self, compact_shell_hub: bool) -> OverlayParts {
         match self {
             Self::Inactive => OverlayParts::default(),
             // The film strip draws its own panel. Only the words come from
@@ -5422,9 +5647,10 @@ impl SystemUiState {
                 selected,
                 armed,
                 shell_hub,
+                visible_lines,
             } => {
                 let (items, visual_selection, scroll) = if *shell_hub {
-                    shell_hub_rows(entries, *selected, *armed)
+                    shell_hub_rows(entries, *selected, *armed, *visible_lines)
                 } else {
                     (
                         entries
@@ -5457,7 +5683,14 @@ impl SystemUiState {
                         "Click/Enter  confirm    Esc  back".into()
                     } else if entries.get(*selected).is_some_and(|entry| matches!(entry.kind,
                         ControlKind::BarPosition | ControlKind::BarThickness | ControlKind::BarPadding)) {
-                        "\u{f060}/\u{f061} / wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
+                        if *shell_hub && compact_shell_hub {
+                            "Left/Right or wheel   Enter next   Esc".into()
+                        } else {
+                            "\u{f060}/\u{f061} / wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
+                        }
+                    } else if *shell_hub && compact_shell_hub {
+                        // Keep navigation visible when the panel has less logical width.
+                        "Up/Down   Enter select   Esc close".into()
                     } else if *shell_hub {
                         "U music  V video  A apps  N notices  C clipboard  D calendar  W wallpaper  T theme    \u{f062}/\u{f063}  Enter  Esc"
                             .into()
@@ -5630,6 +5863,18 @@ impl SystemUiState {
                     icons,
                     hint: if forget_armed {
                         "d / middle-click  confirm forget    Esc  close".to_string()
+                    } else if matches!(kind, ListKind::Notifications)
+                        && prompt.is_none()
+                        && rows.is_empty()
+                    {
+                        "Esc  close".to_string()
+                    } else if matches!(kind, ListKind::Notifications)
+                        && prompt.is_none()
+                        && !rows.get(*selected).is_some_and(|row| {
+                            matches!(&row.data, RowData::Notification { actions, .. } if !actions.is_empty())
+                        })
+                    {
+                        "Esc close   d/Enter dismiss   c clear".to_string()
                     } else {
                         kind.hint(prompt.as_ref()).to_string()
                     },
@@ -5727,7 +5972,7 @@ impl SystemUiState {
         {
             return monitor_layout_overlay(entries, *selected, *reference, message);
         }
-        let parts = self.build_overlay_parts();
+        let parts = self.build_overlay_parts(false);
         if !parts.title.is_empty() || !parts.items.is_empty() {
             let mut out = format!("{}\n\n", parts.title);
             if let Some(query) = &parts.query {
@@ -6808,6 +7053,21 @@ unsafe fn authenticate_pam(password: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dnd_label_width_reserves_the_wider_text_state() {
+        let label = "-  Do Not Disturb";
+        let width = |text: &str| if text.ends_with("[ off ]") { 193 } else { 190 };
+        for enabled in [true, false] {
+            let text = SystemUiState::dnd_text(label, enabled);
+            assert_eq!(SystemUiState::dnd_label_width(&text, width), Some(193));
+        }
+        assert_eq!(
+            SystemUiState::dnd_label_width("unrecognized [ status ]", width),
+            None
+        );
+    }
+
     use crate::jwm::features::system_controls::{AudioDevice, AudioDirection};
 
     #[test]
@@ -7208,42 +7468,42 @@ mod tests {
         let muted_end = mono("\u{f131}") - 2.0;
 
         assert_eq!(
-            audio_input_click_action(icon_start, mono, Some(false)),
+            audio_input_click_action(icon_start, mono, "\u{f130}"),
             AudioInputClick::ToggleMute,
             "the first pixel of the microphone glyph mutes"
         );
         assert_eq!(
-            audio_input_click_action((icon_start + unmuted_end) * 0.5, mono, None),
+            audio_input_click_action((icon_start + unmuted_end) * 0.5, mono, "\u{f130}"),
             AudioInputClick::ToggleMute,
             "never-read draws f130 and still mutes on the glyph"
         );
         assert_eq!(
-            audio_input_click_action(icon_start, mono, Some(true)),
+            audio_input_click_action(icon_start, mono, "\u{f131}"),
             AudioInputClick::ToggleMute,
             "the muted glyph is still the mute zone"
         );
         assert_eq!(
-            audio_input_click_action(unmuted_end, mono, Some(false)),
+            audio_input_click_action(unmuted_end, mono, "\u{f130}"),
             AudioInputClick::OpenPicker,
             "past the glyph opens the picker (exclusive end)"
         );
         assert_eq!(
-            audio_input_click_action(muted_end, mono, Some(true)),
+            audio_input_click_action(muted_end, mono, "\u{f131}"),
             AudioInputClick::OpenPicker
         );
         assert_eq!(
-            audio_input_click_action(0.0, mono, Some(false)),
+            audio_input_click_action(0.0, mono, "\u{f130}"),
             AudioInputClick::OpenPicker,
             "the texture's left pad is not the glyph"
         );
         assert_eq!(
-            audio_input_click_action(80.0, mono, Some(false)),
+            audio_input_click_action(80.0, mono, "\u{f130}"),
             AudioInputClick::OpenPicker,
             "the label and device name open the picker"
         );
         for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(
-                audio_input_click_action(x, mono, Some(true)),
+                audio_input_click_action(x, mono, "\u{f131}"),
                 AudioInputClick::OpenPicker,
                 "non-finite x={x}"
             );
@@ -8001,6 +8261,92 @@ mod tests {
     }
 
     #[test]
+    fn shell_hub_compact_window_keeps_painted_rows_and_pointer_targets_aligned() {
+        let entries = [
+            ControlKind::NightLight,
+            ControlKind::DoNotDisturb,
+            ControlKind::Caffeine,
+            ControlKind::Volume,
+            ControlKind::Brightness,
+            ControlKind::BarPosition,
+            ControlKind::Cpu,
+            ControlKind::Memory,
+            ControlKind::LockScreen,
+            ControlKind::Session,
+        ]
+        .map(|kind| ControlEntry::simple(kind, 50, false));
+        let (all, _, _) = shell_hub_rows(&entries, 0, false, usize::MAX);
+        let mut expected = Vec::new();
+        let mut next = 0;
+        for row in &all {
+            if row.trim_start().starts_with('\u{2500}') {
+                expected.push(None);
+            } else {
+                expected.push(Some(next));
+                next += 1;
+            }
+        }
+        for limit in [0, 1, 3, 8, SHELL_HUB_VISIBLE_LINES, usize::MAX] {
+            for selected in 0..entries.len() {
+                let (items, selected_visual, scroll) =
+                    shell_hub_rows(&entries, selected, false, limit);
+                let scroll = scroll.unwrap();
+                assert_eq!(items.len(), scroll.visible);
+                assert_eq!(
+                    &items[..],
+                    &all[scroll.first..scroll.first + scroll.visible]
+                );
+                let picked = |row| shell_hub_entry_at_visible_row(&entries, selected, row, limit);
+                assert_eq!(picked(selected_visual.unwrap()), Some(selected));
+                for row in 0..items.len() {
+                    assert_eq!(picked(row), expected[scroll.first + row]);
+                }
+                assert_eq!(picked(items.len()), None);
+                assert_eq!(picked(usize::MAX), None);
+            }
+        }
+        assert_eq!(shell_hub_window(0, 0, 0), 0..0);
+    }
+
+    #[test]
+    fn compact_shell_hub_prioritizes_keys_without_changing_rows() {
+        let mut panel = SystemUiState::ControlCenter {
+            entries: vec![
+                ControlEntry::simple(ControlKind::Volume, 50, false),
+                ControlEntry::simple(ControlKind::BarPadding, 5, false),
+            ],
+            selected: 0,
+            armed: false,
+            shell_hub: true,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
+        };
+
+        let wide = panel.overlay_parts();
+        let compact = panel.overlay_parts_with_compact_shell_hub(true);
+        assert!(wide.hint.starts_with("U music"));
+        assert_eq!(compact.hint, "Up/Down   Enter select   Esc close");
+        assert_eq!(wide.items, compact.items);
+        assert_eq!(wide.selected, compact.selected);
+
+        if let SystemUiState::ControlCenter { selected, .. } = &mut panel {
+            *selected = 1;
+        }
+        assert!(panel.overlay_parts().hint.contains("Saved automatically"));
+        assert_eq!(
+            panel.overlay_parts_with_compact_shell_hub(true).hint,
+            "Left/Right or wheel   Enter next   Esc"
+        );
+
+        if let SystemUiState::ControlCenter { armed, .. } = &mut panel {
+            *armed = true;
+        }
+        assert_eq!(
+            panel.overlay_parts_with_compact_shell_hub(true).hint,
+            panel.overlay_parts().hint
+        );
+    }
+
+    #[test]
     fn pointer_rows_skip_shell_headings() {
         let mut panel = SystemUiState::ControlCenter {
             entries: vec![
@@ -8010,6 +8356,7 @@ mod tests {
             selected: 0,
             armed: false,
             shell_hub: true,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
         };
 
         // SOUND & DISPLAY heading, Volume, SYSTEM heading, Battery.
@@ -8714,6 +9061,7 @@ mod tests {
         assert!(panel.is_theme_picker());
         assert!(!panel.is_wallpaper_picker());
         assert_eq!(panel.selected_theme(), Some("nord"));
+        assert_eq!(panel.overlay_parts().title, "THEME");
         assert!(panel.selected_wallpaper().is_none());
 
         {
@@ -8722,7 +9070,7 @@ mod tests {
             };
             assert_eq!(rows.len(), crate::config::KNOWN_UI_THEMES.len());
             assert_eq!(rows[*selected].key, "nord");
-            assert!(rows[*selected].text.contains('\u{f00c}'));
+            assert_eq!(rows[*selected].text, "nord [current]");
             assert!(rows.iter().any(|row| row.key == "tokyo-night"));
         }
 
@@ -8748,7 +9096,7 @@ mod tests {
         assert_eq!(message, "Preview · configuration file unchanged");
         let marked: Vec<_> = rows
             .iter()
-            .filter(|row| row.text.contains('\u{f00c}'))
+            .filter(|row| row.text.ends_with(" [current]"))
             .map(|row| row.key.as_str())
             .collect();
         assert_eq!(marked, ["paper"]);
@@ -8940,6 +9288,50 @@ mod tests {
         let items = bare.overlay_parts().items;
         assert!(!items.iter().any(|row| row.contains("Battery")));
         assert!(!items.iter().any(|row| row.contains("Power Profile")));
+    }
+
+    #[test]
+    fn notifications_use_font_independent_title_and_relevant_keys() {
+        let empty = SystemUiState::notification_center(
+            &crate::jwm::features::NotificationCenter::default(),
+            3_000,
+        )
+        .overlay_parts();
+        assert_eq!(empty.title, "!  NOTIFICATIONS");
+        assert_eq!(empty.hint, "Esc  close");
+        assert!(
+            empty
+                .items
+                .iter()
+                .any(|row| row.contains("No notifications"))
+        );
+
+        let mut center = center_with_actions();
+        let populated = SystemUiState::notification_center(&center, 3_000).overlay_parts();
+        assert!(populated.items[0].starts_with(".  "));
+        assert!(
+            !populated.items[0]
+                .chars()
+                .any(|ch| ('\u{e000}'..='\u{f8ff}').contains(&ch))
+        );
+        assert!(populated.hint.is_ascii());
+        assert!(populated.hint.starts_with("Esc close"));
+        for key in ["Click/Enter", "Left/Right", "1-6", "d dismiss", "c clear"] {
+            assert!(populated.hint.contains(key), "missing {key}");
+        }
+
+        use crate::jwm::features::notifications::NotificationRequest;
+        center.push(
+            &NotificationRequest {
+                summary: "No action needed".into(),
+                urgency: 1,
+                ..Default::default()
+            },
+            3_000,
+            false,
+        );
+        let simple = SystemUiState::notification_center(&center, 3_000).overlay_parts();
+        assert_eq!(simple.hint, "Esc close   d/Enter dismiss   c clear");
     }
 
     fn center_with_actions() -> crate::jwm::features::NotificationCenter {
@@ -9502,6 +9894,79 @@ mod tests {
     }
 
     #[test]
+    fn muted_glass_volume_rail_has_zero_fill_but_keeps_its_hit_span() {
+        let font = fallback_font();
+        let state = SystemUiState::control_center(&ControlCenterInputs {
+            volume: Some((45, true)),
+            ..Default::default()
+        });
+        let rail = state
+            .control_rail(
+                ControlKind::Volume,
+                state.overlay_parts().items.len(),
+                &font,
+                18.0,
+                true,
+            )
+            .unwrap();
+        assert!(rail.pressed);
+        assert_eq!(rail.percent, 0);
+        let [start, width] = rail.span;
+        assert_eq!(
+            state.slider_press_at_visible_row(rail.row, start + width * 0.5, &font, 18.0),
+            Some((ControlKind::Volume, 50))
+        );
+    }
+
+    #[test]
+    fn audio_fallback_uses_the_same_icon_for_painting_and_input() {
+        let font = fallback_font();
+        let mut output = "\u{f028}  Output      Dummy output ?".to_owned();
+        use_control_center_audio_fallback(&mut output, &font);
+        assert_eq!(output, ">  Output      Dummy output ?");
+        let mut mic = "\u{f131}  Input       Dummy input ?".to_owned();
+        use_control_center_audio_fallback(&mut mic, &font);
+        let resolved = control_center_mic_icon(Some(true), &font);
+        assert_eq!(mic, format!("{resolved}  Input       Dummy input ?"));
+        assert_eq!(resolved, "x");
+        let measure = |text: &str| text.chars().count() as f32 * 12.0;
+        assert_eq!(
+            audio_input_click_action(2.0, measure, resolved),
+            AudioInputClick::ToggleMute
+        );
+        assert_eq!(
+            audio_input_click_action(10.0, measure, resolved),
+            AudioInputClick::OpenPicker
+        );
+
+        let (mut prefix, bar, suffix) = slider_row_parts(ControlKind::Volume, 42, false).unwrap();
+        let painted = format!("{prefix}{bar}{suffix}");
+        use_control_center_audio_fallback(&mut prefix, &font);
+        let mut painted = painted;
+        use_control_center_audio_fallback(&mut painted, &font);
+        assert_eq!(painted, format!("{prefix}{bar}{suffix}"));
+    }
+
+    #[test]
+    fn shared_slider_spans_match_painted_boundaries_without_icon_fonts() {
+        let font = fallback_font();
+        for (kind, enabled) in [
+            (ControlKind::Volume, false),
+            (ControlKind::Volume, true),
+            (ControlKind::Brightness, false),
+        ] {
+            let (start, span) = slider_track_span(kind, 45, enabled, &font, 18.0).unwrap();
+            let at = |x| slider_value_from_x(kind, 45, enabled, x, &font, 18.0, false);
+            assert_eq!(at(start - 0.5), None);
+            assert_eq!(at(start), Some(0));
+            assert_eq!(at(start + span / 2.0), Some(50));
+            assert_eq!(at(start + span), Some(100));
+            assert_eq!(at(start + span + 0.5), None);
+        }
+        assert!(slider_track_span(ControlKind::NightLight, 0, true, &font, 18.0).is_none());
+    }
+
+    #[test]
     fn slider_press_maps_the_bar_span_onto_percent() {
         let font = fallback_font();
         let at = |text_x| {
@@ -9571,7 +10036,7 @@ mod tests {
             key: key.into(),
             label: label.into(),
         };
-        // " 1 Later" (8), "\u{f00c}2 Restart now" (14), " 3 Release notes"
+        // " 1 Later" (8), "*2 Restart now" (14), " 3 Release notes"
         // (16), three glyphs of gap between neighbors.
         let parts = action_strip_parts(
             &[
@@ -9598,7 +10063,7 @@ mod tests {
 
         // The spans come from the strings actually drawn, cursor mark
         // included: with the cursor on chip 0 the measured chips start with
-        // the check mark. (The fallback font draws every glyph 12 px wide,
+        // the selection mark. (The fallback font draws every glyph 12 px wide,
         // so the mark moves nothing here; with a real face it is wider than
         // the blank it replaces, and measuring the drawn pieces is what
         // keeps the spans right.)
@@ -9610,7 +10075,7 @@ mod tests {
             ],
             0,
         );
-        assert!(marked.chips[0].starts_with('\u{f00c}'));
+        assert!(marked.chips[0].starts_with('*'));
         assert_eq!(notification_chip_at_x(&marked, 94.0, &font, 18.0), Some(0));
         assert_eq!(notification_chip_at_x(&marked, 190.0, &font, 18.0), Some(0));
 

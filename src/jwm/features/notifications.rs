@@ -375,12 +375,12 @@ pub fn action_strip_parts(actions: &[NotificationAction], cursor: usize) -> Acti
         .iter()
         .enumerate()
         .map(|(index, action)| {
-            let marker = if index == cursor { "\u{f00c}" } else { " " };
+            let marker = if index == cursor { "*" } else { " " };
             format!("{marker}{} {}", index + 1, action.label)
         })
         .collect();
     ActionStripParts {
-        gutter: "      \u{f0a9} ".to_string(),
+        gutter: "      > ".to_string(),
         chips,
         gap: "   ",
     }
@@ -680,7 +680,24 @@ pub fn urgency_icon(urgency: u8) -> &'static str {
 /// One notification-center row: icon, app/summary, body preview, and age.
 #[must_use]
 pub fn panel_row(record: &NotificationRecord, now_unix_ms: u64) -> String {
-    let icon = urgency_icon(record.urgency);
+    panel_row_style(record, now_unix_ms, false)
+}
+
+/// Presentation without icon-font dependencies for the native system panel.
+pub(crate) fn panel_row_plain(record: &NotificationRecord, now_unix_ms: u64) -> String {
+    panel_row_style(record, now_unix_ms, true)
+}
+
+fn panel_row_style(record: &NotificationRecord, now_unix_ms: u64, plain: bool) -> String {
+    let icon = if plain {
+        match record.urgency {
+            0 => ".",
+            2 => "!",
+            _ => "-",
+        }
+    } else {
+        urgency_icon(record.urgency)
+    };
     let age = format_age(now_unix_ms, record.posted_unix_ms);
     let headline = if record.summary.is_empty() {
         record.body.clone()
@@ -699,13 +716,17 @@ pub fn panel_row(record: &NotificationRecord, now_unix_ms: u64) -> String {
     } else {
         format!("[{}] ", record.app)
     };
-    let muted = if record.suppressed { " \u{f1f6}" } else { "" };
+    let muted = match (record.suppressed, plain) {
+        (true, true) => " [muted]",
+        (true, false) => " \u{f1f6}",
+        _ => "",
+    };
     // Before the age, so a row with buttons is discoverable without having to
     // select it and see whether a strip appears.
-    let has_actions = if record.actions.is_empty() {
-        ""
-    } else {
-        " \u{f0a9}"
+    let has_actions = match (record.actions.is_empty(), plain) {
+        (true, _) => "",
+        (false, true) => " >",
+        (false, false) => " \u{f0a9}",
     };
     format!("{icon}  {app}{headline}{detail}{muted}{has_actions}   {age}")
 }
@@ -1734,7 +1755,7 @@ mod tests {
         let strip = action_strip(&[action("a", "Reply"), action("b", "Later")], 1);
         assert!(strip.contains("1 Reply") && strip.contains("2 Later"));
         assert!(
-            strip.contains("\u{f00c}2 Later"),
+            strip.contains("*2 Later"),
             "cursor not marked: {strip:?}"
         );
         for ch in strip
@@ -1751,19 +1772,19 @@ mod tests {
         // exactly their concatenation — and exactly what it always was.
         let actions = [action("a", "Reply"), action("b", "Later")];
         let parts = action_strip_parts(&actions, 1);
-        assert_eq!(parts.gutter, "      \u{f0a9} ");
-        assert_eq!(parts.chips, [" 1 Reply", "\u{f00c}2 Later"]);
+        assert_eq!(parts.gutter, "      > ");
+        assert_eq!(parts.chips, [" 1 Reply", "*2 Later"]);
         assert_eq!(parts.gap, "   ");
         assert_eq!(
             action_strip(&actions, 1),
-            "      \u{f0a9}  1 Reply   \u{f00c}2 Later"
+            "      >  1 Reply   *2 Later"
         );
         assert_eq!(
             action_strip(&actions, 1),
             format!("{}{}", parts.gutter, parts.chips.join(parts.gap))
         );
         // No actions: the gutter alone, as before the split into parts.
-        assert_eq!(action_strip(&[], 0), "      \u{f0a9} ");
+        assert_eq!(action_strip(&[], 0), "      > ");
     }
 
     #[test]
