@@ -5362,28 +5362,35 @@ impl CompositorMedia for UdevBackend {
     }
 }
 
+fn control_center_scale_for_viewport<'a>(
+    outputs: impl IntoIterator<Item = &'a OutputInfo>,
+    viewport: crate::backend::api::SystemUiViewport,
+) -> Option<f32> {
+    // Do not borrow scale from an adjacent, cloned, or rotated output.
+    let mut matching = outputs.into_iter().filter(|output| {
+        output.x == viewport.x
+            && output.y == viewport.y
+            && output.width == viewport.width
+            && output.height == viewport.height
+    });
+    let output = matching.next()?;
+    if matching.next().is_some()
+        || output.transform != 0
+        || !output.scale.is_finite()
+        || !(1.0..=4.0).contains(&output.scale)
+    {
+        return None;
+    }
+    (output.scale > 1.0).then_some(output.scale)
+}
+
 impl CompositorWorkspaceEffects for UdevBackend {
     fn compositor_control_center_scale(
         &self,
         viewport: crate::backend::api::SystemUiViewport,
     ) -> Option<f32> {
-        // Do not borrow scale from an adjacent, cloned, or rotated output.
         let shared = self.shared.lock_safe();
-        let mut matching = shared.enabled_outputs().filter(|output| {
-            output.x == viewport.x
-                && output.y == viewport.y
-                && output.width == viewport.width
-                && output.height == viewport.height
-        });
-        let output = matching.next()?;
-        if matching.next().is_some()
-            || output.transform != 0
-            || !output.scale.is_finite()
-            || !(1.0..=4.0).contains(&output.scale)
-        {
-            return None;
-        }
-        (output.scale > 1.0).then_some(output.scale)
+        control_center_scale_for_viewport(shared.enabled_outputs(), viewport)
     }
 
     fn compositor_scroll_epoch(&self) -> u64 {
@@ -9663,6 +9670,56 @@ mod udev_backend_selection_tests {
             preferred_width: 0,
             preferred_height: 0,
             preferred_refresh_mhz: 0,
+        }
+    }
+
+    #[test]
+    fn shell_hub_mixed_output_scale_requires_an_exact_unique_owner() {
+        let mut left = test_output(OutputId(1), "DP-1");
+        left.x = -1920;
+        left.y = -100;
+        left.scale = 2.0;
+        let mut right = test_output(OutputId(2), "DP-2");
+        right.scale = 1.25;
+        let viewport = |o: &OutputInfo| crate::backend::api::SystemUiViewport {
+            x: o.x,
+            y: o.y,
+            width: o.width,
+            height: o.height,
+        };
+        let l = viewport(&left);
+        let r = viewport(&right);
+        let mut unmatched = l;
+        unmatched.width -= 1;
+        assert_eq!(
+            control_center_scale_for_viewport([&left, &right], l),
+            Some(2.0)
+        );
+        assert_eq!(
+            control_center_scale_for_viewport([&right, &left], r),
+            Some(1.25)
+        );
+        assert_eq!(
+            control_center_scale_for_viewport([&left, &right], unmatched),
+            None
+        );
+
+        let mut duplicate = left.clone();
+        duplicate.id = OutputId(3);
+        duplicate.scale = 1.5;
+        assert_eq!(
+            control_center_scale_for_viewport([&left, &duplicate], l),
+            None
+        );
+        left.transform = 1;
+        assert_eq!(
+            control_center_scale_for_viewport([&left, &right], l),
+            None
+        );
+        left.transform = 0;
+        for scale in [1.0, 0.75, 5.0, f32::NAN] {
+            left.scale = scale;
+            assert_eq!(control_center_scale_for_viewport([&left, &right], l), None);
         }
     }
 

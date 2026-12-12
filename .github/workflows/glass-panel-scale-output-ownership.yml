@@ -1,0 +1,40 @@
+name: Glass panel output ownership model
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/glass-panel-scale-output-ownership.yml'
+permissions:
+  contents: read
+jobs:
+  model:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libjpeg-dev libglib2.0-dev \
+            libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev libseat-dev libinput-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libwayland-dev
+      - name: Verify exact output ownership and existing input transforms
+        env:
+          EXACT_HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
+          test "$(git rev-parse HEAD^)" = "d4cf32700122e1f0766bed592e59459795b1afdb"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/glass-panel-scale-output-ownership.yml' 'src/backend/wayland_udev/backend.rs')"
+          for check in shell_hub_mixed_output_scale_requires_an_exact_unique_owner panel_scale::tests shell_hub_republishes_on_scale_only_layout_event; do
+            log="$(mktemp)"
+            cargo test --locked --no-default-features --features backend-wayland-udev --lib "$check" -- --nocapture | tee "$log"
+            grep -E '^test result: ok\. [1-9][0-9]* passed;' "$log"
+          done
