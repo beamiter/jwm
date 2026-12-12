@@ -36,7 +36,9 @@ jobs:
           mkdir -p "$evidence"
           test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
-          diff -u <(printf '%s\n' .github/workflows/integrated-glass-vkms.yml scripts/fixtures/vkms-authorized-output-metadata.patch scripts/probe-jwm-vkms-session.sh scripts/probe-native-vkms-dnd-switch.py scripts/probe-vkms-gbm.c) <(git diff --name-only "$expected" HEAD | sort)
+          diff -u <(printf '%s\n' .github/workflows/integrated-glass-vkms.yml scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-wpctl-volume.py scripts/fixtures/vkms-authorized-output-metadata.patch scripts/probe-jwm-vkms-session.sh scripts/probe-native-vkms-dnd-switch.py scripts/probe-vkms-gbm.c) <(git diff --name-only "$expected" HEAD | sort)
+          test -f scripts/fixtures/private-brightnessctl.py && test -f scripts/fixtures/private-wpctl-volume.py
+          python3 -m py_compile scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-wpctl-volume.py scripts/probe-native-vkms-dnd-switch.py
           git worktree add --detach "$root" "$expected"
           test "$(git -C "$root" rev-parse HEAD)" = "$expected"
           broker=src/backend/wayland_udev/backend.rs
