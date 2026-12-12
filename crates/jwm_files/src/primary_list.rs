@@ -519,6 +519,21 @@ pub(crate) fn factory(
             name.set_margin_top(5);
             name.set_margin_bottom(5);
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            // Look up the currently bound row only when GTK asks for its tooltip.
+            // A recycled item must never show the prior row's name.
+            let owner = item.downgrade();
+            name.set_has_tooltip(true);
+            name.connect_query_tooltip(move |_, _, _, _, tooltip| {
+                let Some(row) = owner
+                    .upgrade()
+                    .and_then(|item| item.item())
+                    .and_downcast::<glib::BoxedAnyObject>()
+                else {
+                    return false;
+                };
+                tooltip.set_text(Some(&row.borrow::<RowPresentation>().name));
+                true
+            });
             let tags = gtk::Box::new(gtk::Orientation::Horizontal, 3);
             tags.add_css_class("jwm-tag-dots");
             tags.set_valign(gtk::Align::Center);
@@ -619,7 +634,7 @@ fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
     crate::row_model::bind_cut_visual(child, &row.path);
     row.icon.apply(&icon);
     name.set_text(&row.list_label());
-    name.set_tooltip_text(Some(&row.name));
+    name.update_property(&[gtk::accessible::Property::Description(&row.name)]);
     bind_details(
         &name,
         row.bytes.filter(|_| row.kind == FileKind::Regular),
