@@ -1,0 +1,119 @@
+name: Native Glass at 2x Wayland output scale
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/glass-dnd-hidpi-vkms.yml'
+      - 'scripts/probe-native-vkms-dnd-hidpi.py'
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      JWM_EXACT_DIAGNOSTIC_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Build actual JWM udev backend and native test client
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libjpeg-dev libglib2.0-dev \
+            libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev libseat-dev libinput-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev wayland-utils wlr-randr=0.3.0-1 seatd xwayland grim python3-pil python3-gi python3-gi-cairo tesseract-ocr fonts-dejavu-core
+          set -euo pipefail
+          expected=7b7d182235479715a6039b268eb9956e193b7a27
+          root="$RUNNER_TEMP/integrated-vkms-product"
+          evidence="$RUNNER_TEMP/glass-vkms"
+          mkdir -p "$evidence"
+          test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
+          git merge-base --is-ancestor "$expected" HEAD
+          test "$(git rev-parse HEAD^)" = "f20f78bdab51064aec084c4f5bba1bba0e87ac42"
+          diff -u <(printf '%s\n' .github/workflows/glass-dnd-hidpi-vkms.yml scripts/probe-native-vkms-dnd-hidpi.py) <(git diff --name-only "f20f78bdab51064aec084c4f5bba1bba0e87ac42" HEAD | sort)
+          test -f scripts/fixtures/private-brightnessctl.py && test -f scripts/fixtures/private-wpctl-volume.py
+          python3 -m py_compile scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-wpctl-volume.py scripts/probe-native-vkms-dnd-hidpi.py
+          git worktree add --detach "$root" "$expected"
+          test "$(git -C "$root" rev-parse HEAD)" = "$expected"
+          broker=src/backend/wayland_udev/backend.rs
+          printf '%s\n' "$expected" >"$evidence/source-revision.txt"
+          sha256sum "$PWD/scripts/fixtures/vkms-authorized-output-metadata.patch" >"$evidence/fixture.sha256"
+          git -C "$root" hash-object "$broker" >"$evidence/original-backend.txt"
+          git -C "$root" apply --check "$PWD/scripts/fixtures/vkms-authorized-output-metadata.patch"
+          git -C "$root" apply "$PWD/scripts/fixtures/vkms-authorized-output-metadata.patch"
+          test "$(git -C "$root" diff --name-only)" = "$broker"
+          git -C "$root" diff --check
+          git -C "$root" diff -- "$broker" >"$evidence/applied-fixture.diff"
+          git -C "$root" hash-object "$broker" >"$evidence/fixture-backend.txt"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$root/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+      - name: Check isolated VKMS and software rendering prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git rev-parse HEAD)" = "$JWM_EXACT_DIAGNOSTIC_HEAD"
+          work="$RUNNER_TEMP/glass-vkms"
+          mkdir -p "$work"
+          exec > >(tee "$work/preflight.log") 2>&1
+          uname -a
+          cat /etc/os-release
+          printf 'runner=%s candidate=%s\n' "$RUNNER_ENVIRONMENT" "$JWM_EXACT_DIAGNOSTIC_HEAD"
+          if ! modinfo vkms >"$work/vkms-module.txt" 2>&1; then
+            echo 'NO_VKMS_MODULE: this runner cannot exercise a virtual KMS output.'
+            exit 2
+          fi
+          if grep -q '^vkms ' /proc/modules; then
+            echo 'VKMS already in use; leaving existing virtual outputs untouched.'
+            exit 2
+          fi
+          opts=()
+          if modinfo -p vkms | grep -q '^create_default_dev:'; then
+            opts+=(create_default_dev=1)
+          fi
+          printf 'vkms module options: %s\n' "${opts[*]}"
+          sudo -n modprobe vkms "${opts[@]}"
+          trap 'sudo -n modprobe -r vkms' EXIT
+          udevadm settle --timeout=10
+          ls -l /sys/class/drm >"$work/drm-sysfs.txt"
+          if [[ -d /dev/dri ]]; then
+            ls -l /dev/dri >"$work/drm-device-nodes.txt"
+          fi
+          if [[ -r /sys/module/vkms/parameters/create_default_dev ]]; then
+            cat /sys/module/vkms/parameters/create_default_dev >"$work/vkms-default-instance.txt"
+          fi
+          bash scripts/ci-install-deps.sh libdrm-tests libdrm-dev libgbm-dev libegl-dev libgles-dev build-essential pkg-config seatd
+          # The new VKMS platform uses a generic faux bus driver name. Ask
+          # libdrm for DRM driver "vkms" instead of guessing from that symlink.
+          sudo -n modetest -M vkms -c -p | tee "$work/modetest.txt"
+          if ! grep -Eq '[[:space:]]connected[[:space:]]+Virtual-[0-9]+' "$work/modetest.txt"; then
+            echo 'NO_VIRTUAL_CONNECTOR: libdrm did not report a connected VKMS output.'
+            exit 2
+          fi
+          shopt -s nullglob
+          printf 'render nodes present:\n'
+          printf '  %s\n' /dev/dri/renderD*
+          cc -Wall -Wextra -Werror -std=gnu17 scripts/probe-vkms-gbm.c -o "$RUNNER_TEMP/probe-vkms-gbm" \
+            $(pkg-config --cflags --libs libdrm gbm egl glesv2)
+          sudo -n env LIBGL_ALWAYS_SOFTWARE=1 "$RUNNER_TEMP/probe-vkms-gbm" /dev/dri/card* | tee "$work/exact-gbm.txt"
+          card=$(sed -nE 's/^drm_driver=vkms path=(\/dev\/dri\/card[0-9]+)$/\1/p' "$work/exact-gbm.txt")
+          [[ $card =~ ^/dev/dri/card[0-9]+$ ]]
+          host_mnt=$(readlink /proc/self/ns/mnt)
+          binary="$RUNNER_TEMP/integrated-vkms-product/target/debug/jwm"
+          sha256sum "$binary" >"$work/binary.sha256"
+          mkdir "$work/candidate"
+          cp scripts/probe-native-vkms-dnd-hidpi.py scripts/probe-native-vkms-glass-pixels.py
+          sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+            unshare --mount --propagation private -- bash scripts/probe-jwm-vkms-session.sh \
+            "$card" "$(id -un)" "$binary" "$work/candidate" candidate
+          cat "$work/candidate/glass/dnd-wayland.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-glass-dnd-2x
+          path: ${{ runner.temp }}/glass-vkms
+          if-no-files-found: warn
