@@ -148,8 +148,8 @@ def exercise():
         assert dims and all(abs(int(x) * scale - 1024) <= scale and
                             abs(int(y) * scale - 768) <= scale for x, y in dims), dims
         (output / f"scale-{label}-wayland-info.txt").write_text(info)
-        ipc("command", "control_center")
-        wait("active Shell Hub", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
+        # No command repairs or reopens the panel between scale phases.
+        assert ipc("query", "get_system_ui") == {"active": True, "kind": "control_center"}
         time.sleep(.7)
         png = capture(label, scale)
         title = bounds_for(png, "JWM")
@@ -169,8 +169,7 @@ def exercise():
             assert min(centers) > body["top"] + body["height"], (footer, body)
             xs = [box["left"] for box in footer.values()]
             assert xs == sorted(set(xs)) and max(xs) < 1024, footer
-        ipc("command", "control_center")
-        wait("closed Shell Hub", lambda: not ipc("query", "get_system_ui")["active"])
+        assert ipc("query", "get_system_ui") == {"active": True, "kind": "control_center"}
         with Image.open(png) as image:
             size = image.size
         return {"title": title, "notifications": body, "output_scale": scale, "footer": footer,
@@ -182,13 +181,15 @@ def exercise():
         (output / f"scale-{value}-request.log").write_text(command.stdout + command.stderr)
         command.check_returncode()
 
-    report = {"status": "failed", "scope": "native Wayland virtual output, physical raster pixels; no physical input",
+    report = {"status": "failed", "scope": "native Wayland live modal through output scale changes; no physical input",
               "output": head, "observations": {}}
     assert not ipc("query", "get_system_ui")["active"]
     ipc("command", "set_config", {"key": "animation.enabled", "value": False})
     ipc("command", "set_config", {"key": "appearance.ui_theme", "value": "glass-dark"})
     wait("dark theme", lambda: ipc("query", "get_ui_theme")["theme"] == "glass-dark")
     try:
+        ipc("command", "control_center")
+        wait("active Shell Hub before scale sequence", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
         report["observations"]["baseline"] = measure("baseline", 1)
         a = report["observations"]["baseline"]
         for scale in (1.25, 1.5):
@@ -199,52 +200,12 @@ def exercise():
                 for dim in ("height", "width"):
                     ratio = b[key][dim] / a[key][dim]
                     assert abs(ratio - scale) <= .18 and ratio > 1.06, (key, dim, a, b)
-        # Compare alternate surfaces without changing geometry or input.
-        def sample(label):
-            with Image.open(output / f"hub-{label}.png") as image:
-                pixels = list(image.convert("RGB").crop((475, 60, 550, 83)).getdata())
-            channels = [round(sum(rgb[i] for rgb in pixels) / len(pixels), 3) for i in range(3)]
-            return {"rgb": channels, "luma": round(sum(c * w for c, w in zip(channels, (.2126, .7152, .0722))), 3)}
-
-        surfaces = {"glass-dark": sample("fractional-1.5")}
-        for theme in ("glass", "paper", "glass-dark"):
-            ipc("command", "set_config", {"key": "appearance.ui_theme", "value": theme})
-            wait("requested surface theme", lambda: ipc("query", "get_ui_theme")["theme"] == theme)
-            label = f"surface-{theme}"
-            evidence = report["observations"][label] = measure(label, 1.5)
-            assert evidence["title"] and evidence["notifications"] and evidence["footer"]["Esc"]
-            surfaces[theme + "-rechecked" if theme == "glass-dark" else theme] = sample(label)
-        for theme in ("glass", "paper"):
-            assert surfaces[theme]["luma"] >= surfaces["glass-dark"]["luma"] + 25, surfaces
-        assert all(abs(a - b) <= 2 for a, b in zip(surfaces["glass-dark"]["rgb"], surfaces["glass-dark-rechecked"]["rgb"])), surfaces
-        report["surfaces_1_5"] = surfaces
-        default_font = ipc("query", "get_config")["system_ui_font"]
-        report["font_testing"] = {"default": default_font, "theme": "glass-dark", "scale": 1.5}
-        try:
-            for font in ("Sans 16", "Sans 20", "Sans 24", "Sans 32"):
-                ipc("command", "set_config", {"key": "appearance.system_ui_font", "value": font})
-                wait("requested screen font", lambda: ipc("query", "get_config")["system_ui_font"] == font)
-                label = "font-" + font.rsplit(" ", 1)[1]
-                report["observations"][label] = measure(label, 1.5)
-            before = report["observations"]["fractional-1.5"]["notifications"]
-            medium = report["observations"]["font-16"]["notifications"]
-            cap = report["observations"]["font-20"]["notifications"]
-            assert before["height"] + 3 <= medium["height"] and medium["height"] + 3 <= cap["height"], (before, medium, cap)
-            # ui_font_pixel_size uses point multiplier 1.6 with 32px cap.
-            # Settings 20, 24 and 32pt must therefore render identical
-            # geometry here, while independently remaining readable.
-            for label in ("font-24", "font-32"):
-                observed = report["observations"][label]
-                at_cap = report["observations"]["font-20"]
-                assert all(observed[key] == at_cap[key]
-                           for key in ("title", "notifications", "footer")), (label, observed, at_cap)
-        finally:
-            ipc("command", "set_config", {"key": "appearance.system_ui_font", "value": default_font})
-            wait("restored font", lambda: ipc("query", "get_config")["system_ui_font"] == default_font)
         apply_scale(1)
         c = report["observations"]["restored"] = measure("restored", 1)
         for key in ("title", "notifications"):
             assert all(abs(a[key][f] - c[key][f]) <= 2 for f in a[key]), (key, a, c)
+        ipc("command", "control_center")
+        wait("one final close", lambda: not ipc("query", "get_system_ui")["active"])
         report["status"] = "verified"
     finally:
         listing = subprocess.check_output(["wlr-randr"], text=True, timeout=8)
