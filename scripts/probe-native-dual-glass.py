@@ -223,7 +223,7 @@ def click_right_output(head):
             assert fresh["left"] <= pixels[0] < fresh["left"] + fresh["width"]
             assert fresh["top"] <= pixels[1] < fresh["top"] + fresh["height"]
             private_input("click")
-            reply = wait_value(lambda: (ui if (ui := ipc("query", "get_system_ui"))["kind"] == "notifications" else None),
+            reply = wait_value(lambda: (ui if (ui := ipc("query", "get_system_ui")) == {"active": True, "kind": "notification_center"} else None),
                                "Notifications after one native click")
             (out / "native-click-receipt.json").write_text(json.dumps(
                 {"expected_head": head, "pointer_physical_in_output": pixels, "ocr_box": fresh, "target": reply}, indent=2))
