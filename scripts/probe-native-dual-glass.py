@@ -302,14 +302,25 @@ def click_right_output(head):
                                "Notifications after one native click")
             (out / "native-click-receipt.json").write_text(json.dumps(
                 {"expected_head": head, "pointer_physical_in_output": pixels, "ocr_box": fresh, "target": reply}, indent=2))
-            empty = out / f"{head}-notifications.png"
-            command("grim", "-s", "1.5", "-o", head, str(empty))
-            empty_text = command("tesseract", str(empty), "stdout", "--psm", "11")
-            (out / "empty-notifications-ocr.txt").write_text(empty_text)
-            words = " ".join(empty_text.casefold().split())
-            assert "no notifications" in words and "esc close" in words, empty_text
-            assert words.split().count("notifications") >= 2, empty_text
-            assert all(text not in words for text in ("click","enter","dismiss","action","clear","?")), empty_text
+            # Sparse full-output OCR fragments intact panel lines. Keep both raw
+            # settled frames and read the isolated upper panel as a text block.
+            expected = ["! notifications", "no notifications", "esc close"]
+            for frame_index in (1, 2):
+                time.sleep(.28)
+                assert ipc("query", "get_system_ui") == {"active": True, "kind": "notification_center"}
+                assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
+                empty = out / (f"{head}-notifications.png" if frame_index == 1
+                               else f"{head}-notifications-confirm.png")
+                command("grim", "-s", "1.5", "-o", head, str(empty))
+                crop = out / f"{head}-notifications-ocr-{frame_index}.png"
+                with Image.open(empty) as png:
+                    assert png.size == (1024,768), png.size
+                    panel = png.crop((225,25,800,132))
+                    panel.resize((panel.width*2,panel.height*2),Image.Resampling.LANCZOS).save(crop)
+                empty_text = command("tesseract",str(crop),"stdout","--psm","6")
+                (out / f"empty-notifications-ocr-{frame_index}.txt").write_text(empty_text)
+                lines = [" ".join(line.casefold().split()) for line in empty_text.splitlines() if line.strip()]
+                assert lines == expected, (frame_index,empty_text)
             ipc("command", "control_center")
             assert not ipc("query", "get_system_ui")["active"]
         finally:
