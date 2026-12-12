@@ -15,7 +15,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Create and account for two outputs on one disposable VKMS card
         env:
           EXACT_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -24,9 +24,10 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "4c0b44dd3ba807bfbe365edcea4aa31adf70ddef"
+          test "$(git rev-parse HEAD^)" = "362014287fd8d66e11712df238aafa08c92005f8"
           git merge-base --is-ancestor "61649b30800280408b04ff867e25c37e417c964c" HEAD
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/glass-private-dual-vkms-preflight.yml'
+          test "$(git diff --name-only "61649b30800280408b04ff867e25c37e417c964c" HEAD)" = '.github/workflows/glass-private-dual-vkms-preflight.yml'
           root="$RUNNER_TEMP/dual-vkms-proof"
           mkdir -p "$root"
           exec > >(tee "$root/run.log") 2>&1
