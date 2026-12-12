@@ -519,6 +519,21 @@ pub(crate) fn factory(
             name.set_margin_top(5);
             name.set_margin_bottom(5);
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            // Look up the currently bound row only when GTK asks for its tooltip.
+            // A recycled item must never show the prior row's name.
+            let owner = item.downgrade();
+            name.set_has_tooltip(true);
+            name.connect_query_tooltip(move |_, _, _, _, tooltip| {
+                let Some(row) = owner
+                    .upgrade()
+                    .and_then(|item| item.item())
+                    .and_downcast::<glib::BoxedAnyObject>()
+                else {
+                    return false;
+                };
+                tooltip.set_text(Some(&row.borrow::<RowPresentation>().name));
+                true
+            });
             let tags = gtk::Box::new(gtk::Orientation::Horizontal, 3);
             tags.add_css_class("jwm-tag-dots");
             tags.set_valign(gtk::Align::Center);
@@ -619,7 +634,7 @@ fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
     crate::row_model::bind_cut_visual(child, &row.path);
     row.icon.apply(&icon);
     name.set_text(&row.list_label());
-    name.set_tooltip_text(Some(&row.name));
+    set_file_name_description(&name, &row.name);
     bind_details(
         &name,
         row.bytes.filter(|_| row.kind == FileKind::Regular),
@@ -637,6 +652,25 @@ fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
         && tags.has_css_class("jwm-tag-dots")
     {
         crate::file_tags::bind_dots(&tags, &row.path);
+    }
+}
+
+fn set_file_name_description(label: &gtk::Label, name: &str) {
+    use glib::translate::ToGlibPtr;
+
+    let Ok(description) = std::ffi::CString::new(name) else {
+        return;
+    };
+    let accessible: &gtk::Accessible = label.upcast_ref();
+    // SAFETY: GTK 4.0's varargs API expects a C string for Description and a
+    // promoted C int sentinel. The label and string stay alive through the call.
+    unsafe {
+        gtk::ffi::gtk_accessible_update_property(
+            accessible.to_glib_none().0,
+            gtk::ffi::GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
+            description.as_ptr(),
+            -1_i32,
+        );
     }
 }
 
