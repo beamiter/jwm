@@ -1,0 +1,173 @@
+name: Glass dual Wayland output layout and pixels
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/glass-dual-native-layout.yml'
+permissions:
+  contents: read
+jobs:
+  topology:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Create and account for two outputs on one disposable VKMS card
+        env:
+          EXACT_HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
+          test "$(git rev-parse HEAD^)" = "c77b74a5f6338337cf5dfe15a82760c296cf7f99"
+          git merge-base --is-ancestor "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/probe-native-dual-glass.py')"
+          git merge-base --is-ancestor "61649b30800280408b04ff867e25c37e417c964c" HEAD
+          test "$(git diff --name-only "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/fixtures/private-brightnessctl.py' 'scripts/fixtures/private-glass-evdev.py' 'scripts/fixtures/private-wpctl-volume.py' 'scripts/fixtures/vkms-authorized-output-metadata.patch' 'scripts/probe-jwm-dual-vkms-session.sh' 'scripts/probe-native-dual-glass.py' 'scripts/probe-vkms-dual-layout.c')"
+          root="$RUNNER_TEMP/dual-vkms-proof"
+          mkdir -p "$root"
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libjpeg-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev \
+            libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
+            seatd xwayland grim python3-pil python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
+          command -v Xwayland
+          /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
+          protocol="$RUNNER_TEMP/wlr-output-protocol"
+          mkdir "$protocol"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+             https://archive.ubuntu.com/ubuntu/pool/universe/w/wlroots/wlroots_0.17.1.orig.tar.gz -o "$protocol/wlroots.tar.gz"
+          (cd "$protocol" && echo 'b4b1b08daf0728cd2648fb57660493e5b3eafe4fcc081c138de864895181cdfe  wlroots.tar.gz' | sha256sum --check)
+          tar -xzf "$protocol/wlroots.tar.gz" -C "$protocol" wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml
+          xml="$protocol/wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml"
+          wayland-scanner client-header "$xml" "$protocol/output-client.h"
+          wayland-scanner private-code "$xml" "$protocol/output-client.c"
+          cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-dual-layout.c \
+             "$protocol/output-client.c" -o scripts/.probe-vkms-dual-layout $(pkg-config --cflags --libs wayland-client)
+          product="$RUNNER_TEMP/dual-vkms-product"
+          git worktree add --detach "$product" "61649b30800280408b04ff867e25c37e417c964c"
+          test "$(git -C "$product" rev-parse HEAD)" = "61649b30800280408b04ff867e25c37e417c964c"
+          patch="$PWD/scripts/fixtures/vkms-authorized-output-metadata.patch"
+          git -C "$product" apply --check "$patch"
+          git -C "$product" apply "$patch"
+          test "$(git -C "$product" diff --name-only)" = src/backend/wayland_udev/backend.rs
+          git -C "$product" diff --check
+          git -C "$product" diff > "$root/isolated-fixture.diff"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+          binary="$product/target/debug/jwm"
+          sha256sum "$binary" > "$root/binary.sha256"
+
+          exec > >(tee "$root/run.log") 2>&1
+          uname -a
+          modinfo vkms > "$root/module.txt"
+          if ! modinfo -p vkms | grep -E '^create_default_dev:'; then
+            echo "This runner lacks a selectable private VKMS instance."
+            exit 2
+          fi
+          if test -d /sys/module/vkms; then
+            echo "VKMS already exists; device and module left unchanged."
+            exit 2
+          fi
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-before.txt"
+          config="$(mktemp -d "$RUNNER_TEMP/vkms-config.XXXXXX")"
+          instance="$config/vkms/jwm-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mounted=0
+          loaded=0
+          created=0
+          input_loaded=0
+          cleanup() {
+            set +e
+            if ((created)); then
+              echo 0 | sudo -n tee "$instance/enabled" >/dev/null
+              for q in 1 0; do
+                sudo -n rm -f -- "$instance/connectors/out$q/possible_encoders/encoder$q"
+                sudo -n rm -f -- "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+                sudo -n rm -f -- "$instance/planes/plane$q/possible_crtcs/crtc$q"
+                sudo -n rmdir -- "$instance/connectors/out$q" "$instance/encoders/encoder$q" \
+                  "$instance/planes/plane$q" "$instance/crtcs/crtc$q"
+              done
+              sudo -n rmdir -- "$instance"
+            fi
+            if ((input_loaded)); then sudo -n modprobe -r uinput; fi
+            if ((loaded)); then sudo -n modprobe -r vkms; fi
+            if ((mounted)); then sudo -n umount -- "$config"; fi
+            rmdir -- "$config"
+          }
+          trap cleanup EXIT
+          sudo -n mount -t configfs none "$config"
+          mounted=1
+          sudo -n modprobe vkms create_default_dev=0
+          loaded=1
+          test -d "$config/vkms"
+          test "$(cat /sys/module/vkms/parameters/create_default_dev)" = N
+          sudo -n mkdir -- "$instance"
+          created=1
+          for q in 0 1; do
+            sudo -n mkdir -- "$instance/planes/plane$q" "$instance/crtcs/crtc$q" \
+              "$instance/encoders/encoder$q" "$instance/connectors/out$q"
+            echo 1 | sudo -n tee "$instance/planes/plane$q/type" >/dev/null
+            echo 1 | sudo -n tee "$instance/connectors/out$q/status" >/dev/null
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/planes/plane$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/encoders/encoder$q" "$instance/connectors/out$q/possible_encoders/encoder$q"
+          done
+          echo 1 | sudo -n tee "$instance/enabled" >/dev/null
+          udevadm settle --timeout=10
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-after.txt"
+          comm -13 "$root/drm-before.txt" "$root/drm-after.txt" | tee "$root/drm-new.txt"
+          mapfile -t cards < <(grep -E '^card[0-9]+$' "$root/drm-new.txt")
+          test "$(printf '%s\n' "${cards[@]}" | grep -Ec '^card[0-9]+$')" -eq 1
+          card="$(cat "$root/drm-new.txt" | grep -E '^card[0-9]+$')"
+          test -c "/dev/dri/$card"
+          readlink -f "/sys/class/drm/$card" | tee "$root/card-path.txt"
+          owned_name="$(basename -- "$instance")"
+          test "$(cat "$root/card-path.txt")" = "/sys/devices/faux/$owned_name/drm/$card"
+          count=0
+          while IFS= read -r conn; do
+            case "$conn" in
+              "$card"-Virtual-*)
+                state="$(cat "/sys/class/drm/$conn/status")"
+                printf '%s\t%s\n' "$conn" "$state" | tee -a "$root/connectors.tsv"
+                if test "$state" = connected; then
+                  cat "/sys/class/drm/$conn/modes" > "$root/$conn-modes.txt"
+                  test -s "$root/$conn-modes.txt"
+                  count=$((count + 1))
+                fi
+                ;;
+            esac
+          done < "$root/drm-new.txt"
+          test "$count" -eq 2
+          head_names="$(awk -v card="$card-" '$2=="connected" {sub("^" card, "", $1); print $1}' "$root/connectors.tsv" | paste -sd' ' -)"
+          test "$(wc -w <<< "$head_names")" -eq 2
+          if test ! -c /dev/uinput; then sudo -n modprobe uinput; input_loaded=1; fi
+          test -c /dev/uinput
+          mkdir "$root/session"
+          host_mnt="$(readlink /proc/self/ns/mnt)"
+          bash -n scripts/probe-jwm-dual-vkms-session.sh
+          python3 -m py_compile scripts/probe-native-dual-glass.py
+          sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+            JWM_EXPECTED_VKMS_HEADS="$head_names" \
+            unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
+            "/dev/dri/$card" "$(id -un)" "$binary" "$root/session" candidate
+          cat "$root/session/glass/dual-glass.json"
+          cleanup
+          trap - EXIT
+          set -e
+          udevadm settle --timeout=10
+          test ! -e "/sys/class/drm/$card"
+          test ! -e /sys/module/vkms
+          test ! -e "$config"
+          printf 'private-dual-vkms card=%s connected=%d cleanup=verified\n' "$card" "$count" | tee "$root/verified.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: private-dual-glass-native-layout
+          path: ${{ runner.temp }}/dual-vkms-proof
+          if-no-files-found: warn
