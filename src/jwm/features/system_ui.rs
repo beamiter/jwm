@@ -8956,7 +8956,12 @@ mod tests {
         .overlay_parts();
         assert_eq!(empty.title, "!  NOTIFICATIONS");
         assert_eq!(empty.hint, "Esc  close");
-        assert!(empty.items.iter().any(|row| row.contains("No notifications")));
+        assert!(
+            empty
+                .items
+                .iter()
+                .any(|row| row.contains("No notifications"))
+        );
 
         let populated =
             SystemUiState::notification_center(&center_with_actions(), 3_000).overlay_parts();
