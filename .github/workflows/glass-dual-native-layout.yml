@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git show -s --format=%P HEAD)" = "98b7b8fb844576063e37c2a0465bea3bd156d4f4 daad6715e74e4610a81d8bf56c7e479c81823da1"
+          test "$(git show -s --format=%P HEAD)" = "6a373e4c3263a70538c4f9703bb4cce720599465 3101945df8fb620c41985a075392c1585f940d79"
           git merge-base --is-ancestor "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/glass-dual-native-layout.yml'
           git merge-base --is-ancestor "61649b30800280408b04ff867e25c37e417c964c" HEAD
@@ -51,10 +51,10 @@ jobs:
           cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-dual-layout.c \
              "$protocol/output-client.c" -o scripts/.probe-vkms-dual-layout $(pkg-config --cflags --libs wayland-client)
           product="$RUNNER_TEMP/dual-vkms-product"
-          git worktree add --detach "$product" "daad6715e74e4610a81d8bf56c7e479c81823da1"
-          test "$(git -C "$product" rev-parse HEAD)" = "daad6715e74e4610a81d8bf56c7e479c81823da1"
+          git worktree add --detach "$product" "3101945df8fb620c41985a075392c1585f940d79"
+          test "$(git -C "$product" rev-parse HEAD)" = "3101945df8fb620c41985a075392c1585f940d79"
           test "$(git -C "$product" rev-parse HEAD^)" = "037f2040b215b68b76d52b479f2d94eef321b5b3"
-          test "$(git -C "$product" rev-parse "HEAD^{tree}")" = "05c4cb6cc65061f47a321affcc56bce690071e87"
+          test "$(git -C "$product" rev-parse "HEAD^{tree}")" = "2471524445d8b9637b3bff81f2b159886a07a2e8"
           test "$(git -C "$product" diff --name-only HEAD^ HEAD | wc -l)" -eq 25
           test "$(git -C "$product" diff --name-only HEAD^ HEAD -- crates/jwm_apps)" = ""
           { git -C "$product" rev-parse HEAD^; git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; } > "$root/exact-product.txt"
