@@ -105,6 +105,17 @@ try:
         key("n")
         wait(lambda: query("get_system_ui")["kind"] == "notification_center", "Notification Center")
 
+    def leave_panel(label):
+        key("Escape")
+        # Hub-owned subpanels return to the Hub on first Esc. Status bar
+        # entry uses another route; this test uses Alt+F10 followed by n.
+        state = wait(lambda: (ui if (ui := query("get_system_ui"))["kind"] != "notification_center" else None),
+                     "notification panel closes on Escape")
+        assert state["active"] and state["kind"] == "control_center", state
+        (out / (label + "-escape-state.json")).write_text(json.dumps(state) + "\n")
+        key("Escape")
+        wait(lambda: not query("get_system_ui")["active"], "Escape closes the Hub")
+
     wait(lambda: query("get_execution_context").get("monitors"), "private compositor")
     children.spawn(["xmessage", "-title", "Notice fixture", "-buttons", "OK:0", "Private test"],
                    env, out / "client.log")
@@ -118,8 +129,7 @@ try:
         open_panel()
         empty = shot(theme + "-empty")
         assert re.search(r"\bNo notifications\b", empty, re.I) and "Left/Right" not in empty, empty
-        key("Escape")
-        wait(lambda: not query("get_system_ui")["active"], "keyboard close")
+        leave_panel(theme + "-empty")
         notice = command("notify", {"title": "Preview beacon", "body": "Synthetic notice", "urgency": 1,
                                     "timeout_ms": 1500})["data"]["id"]
         wait(lambda: any(n["id"] == notice for n in query("get_notifications")["notifications"]), "posted notice")
@@ -132,8 +142,7 @@ try:
         key("d")
         wait(lambda: all(n["id"] != notice for n in query("get_notifications")["notifications"]),
              "native dismiss only the synthetic notice")
-        key("Escape")
-        wait(lambda: not query("get_system_ui")["active"], "closed dismissed history")
+        leave_panel(theme + "-dismissed")
         report["checks"].append({"theme": theme, "empty": True, "populated": True, "dismiss": True, "escape": True})
     report["status"] = "verified"
 finally:

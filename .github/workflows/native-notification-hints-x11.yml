@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           expected=c7ac3707c9c5654aed06157f58788c3ed81dc273
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD~2)" = "$expected"
+          test "$(git rev-parse HEAD~3)" = "$expected"
           diff -u <(printf '%s\n' .github/workflows/native-notification-hints-x11.yml scripts/probe-native-notification-hints.py) <(git diff --name-only "$expected" HEAD | sort)
           python3 -m py_compile scripts/probe-native-notification-hints.py
           cargo test --locked --no-default-features --features backend-x11rb --lib notifications_use_font_independent_title_and_relevant_keys
