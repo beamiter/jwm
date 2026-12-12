@@ -1,4 +1,4 @@
-name: 'Integrated Glass: native X11 DND at 800x600'
+name: Combined Glass native X11 compact-screen interaction
 on:
   pull_request:
     paths:
@@ -29,7 +29,7 @@ jobs:
             libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libegl1-mesa-dev libgl1-mesa-dri libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             xvfb xauth xserver-xephyr dbus-x11 xdotool x11-utils imagemagick python3-pil tesseract-ocr fonts-dejavu-core xdg-terminal-exec
-      - name: Test the exact candidate and exercise native X11 DND
+      - name: Test clean combined product with the private X11 harness
         shell: bash
         env:
           EXACT_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -39,15 +39,29 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/integrated-glass-x11-narrow.yml scripts/probe-native-dnd-narrow.py)"
+          test "$(git rev-parse HEAD^)" = "177a7fde66da10dd0ff0aebc9b5a4252b52c6fb6"
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
+          product="$RUNNER_TEMP/glass-x11-product"
+          target="$RUNNER_TEMP/glass-x11-target"
+          receipt="$RUNNER_TEMP/dnd-switch"
+          mkdir -p "$receipt"
+          git merge-base --is-ancestor "daad6715e74e4610a81d8bf56c7e479c81823da1" refs/remotes/origin/diag/glass-dual-native-layout
+          git worktree add --detach "$product" "daad6715e74e4610a81d8bf56c7e479c81823da1"
+          test "$(git -C "$product" rev-parse HEAD)" = "daad6715e74e4610a81d8bf56c7e479c81823da1"
+          test "$(git -C "$product" rev-parse HEAD^)" = "037f2040b215b68b76d52b479f2d94eef321b5b3"
+          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "05c4cb6cc65061f47a321affcc56bce690071e87"
+          test -z "$(git -C "$product" status --porcelain)"
+          { git -C "$product" rev-parse HEAD^; git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; } > "$receipt/exact-product.txt"
           python3 -m py_compile scripts/probe-native-dnd-narrow.py
-          cargo test --locked --no-default-features --features backend-x11rb --lib dnd_switch_decoration_stays_in_its_row_and_leaves_room_for_text
-          cargo test --locked --no-default-features --features backend-x11rb --lib dnd_label_width_reserves_the_wider_text_state
-          cargo build --locked --no-default-features --features backend-x11rb --bin jwm
-          sed 's/1280x800/800x600/g' eva/tests/desktop-ipc.py > scripts/.dnd-private-800x600.py
+          cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib dnd_switch_decoration_stays_in_its_row_and_leaves_room_for_text
+          cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib dnd_label_width_reserves_the_wider_text_state
+          cargo build --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
+          sha256sum "$target/debug/jwm" > "$receipt/binary.sha256"
+          sed 's/1280x800/800x600/g' "$product/eva/tests/desktop-ipc.py" > scripts/.dnd-private-800x600.py
           grep -q "'800x600x24'" scripts/.dnd-private-800x600.py
           grep -q "'800x600'" scripts/.dnd-private-800x600.py
           for font in 14 18; do
-            if python3 scripts/probe-native-dnd-narrow.py --jwm target/debug/jwm \
+            if python3 scripts/probe-native-dnd-narrow.py --jwm "$target/debug/jwm" \
               --probe-dnd-switch --dnd-font-size "$font" --evidence-dir "$RUNNER_TEMP/dnd-switch/font-$font"; then
               touch "$RUNNER_TEMP/dnd-switch/font-$font.ok"
             fi
