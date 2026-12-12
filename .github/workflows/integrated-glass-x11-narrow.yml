@@ -38,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "b8c0d85d80ba72003aa9574b6fe6d8f2c4b18a28"
+          test "$(git rev-parse HEAD^)" = "b8376d31c86dca4968ba06e02df2ae0fabd5bad4"
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
           git merge-base --is-ancestor "daad6715e74e4610a81d8bf56c7e479c81823da1" refs/remotes/origin/diag/glass-dual-native-layout
           receipt="$RUNNER_TEMP/glass-root-preflight"
@@ -55,7 +55,10 @@ jobs:
             fi
             git -C "$workspace" rev-parse HEAD 'HEAD^{tree}' > "$receipt/$arm.identity"
             for lane in fmt root; do
-              if (cd "$workspace"; CARGO_TARGET_DIR="$RUNNER_TEMP/glass-root-target" bash scripts/rust-preflight.sh "$lane") > "$receipt/$arm-$lane.log" 2>&1; then
+              # Preserve the unmodified identity guard for the detached workspace.
+              # The real workflow merge ID and explicit expected source IDs are both retained.
+              printf '%s\n' "$GITHUB_SHA" "$EXACT_HEAD" "$rev" > "$receipt/$arm-$lane.workflow-and-source"
+              if (cd "$workspace"; GITHUB_SHA="$rev" CARGO_TARGET_DIR="$RUNNER_TEMP/glass-root-target" bash scripts/rust-preflight.sh "$lane") > "$receipt/$arm-$lane.log" 2>&1; then
                 printf '0\n' > "$receipt/$arm-$lane.exit"
               else
                 result=$?
