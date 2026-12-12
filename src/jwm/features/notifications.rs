@@ -375,12 +375,12 @@ pub fn action_strip_parts(actions: &[NotificationAction], cursor: usize) -> Acti
         .iter()
         .enumerate()
         .map(|(index, action)| {
-            let marker = if index == cursor { "\u{f00c}" } else { " " };
+            let marker = if index == cursor { "*" } else { " " };
             format!("{marker}{} {}", index + 1, action.label)
         })
         .collect();
     ActionStripParts {
-        gutter: "      \u{f0a9} ".to_string(),
+        gutter: "      > ".to_string(),
         chips,
         gap: "   ",
     }
@@ -1755,7 +1755,7 @@ mod tests {
         let strip = action_strip(&[action("a", "Reply"), action("b", "Later")], 1);
         assert!(strip.contains("1 Reply") && strip.contains("2 Later"));
         assert!(
-            strip.contains("\u{f00c}2 Later"),
+            strip.contains("*2 Later"),
             "cursor not marked: {strip:?}"
         );
         for ch in strip
@@ -1772,19 +1772,19 @@ mod tests {
         // exactly their concatenation — and exactly what it always was.
         let actions = [action("a", "Reply"), action("b", "Later")];
         let parts = action_strip_parts(&actions, 1);
-        assert_eq!(parts.gutter, "      \u{f0a9} ");
-        assert_eq!(parts.chips, [" 1 Reply", "\u{f00c}2 Later"]);
+        assert_eq!(parts.gutter, "      > ");
+        assert_eq!(parts.chips, [" 1 Reply", "*2 Later"]);
         assert_eq!(parts.gap, "   ");
         assert_eq!(
             action_strip(&actions, 1),
-            "      \u{f0a9}  1 Reply   \u{f00c}2 Later"
+            "      >  1 Reply   *2 Later"
         );
         assert_eq!(
             action_strip(&actions, 1),
             format!("{}{}", parts.gutter, parts.chips.join(parts.gap))
         );
         // No actions: the gutter alone, as before the split into parts.
-        assert_eq!(action_strip(&[], 0), "      \u{f0a9} ");
+        assert_eq!(action_strip(&[], 0), "      > ");
     }
 
     #[test]

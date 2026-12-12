@@ -9627,7 +9627,7 @@ mod tests {
             key: key.into(),
             label: label.into(),
         };
-        // " 1 Later" (8), "\u{f00c}2 Restart now" (14), " 3 Release notes"
+        // " 1 Later" (8), "*2 Restart now" (14), " 3 Release notes"
         // (16), three glyphs of gap between neighbors.
         let parts = action_strip_parts(
             &[
@@ -9654,7 +9654,7 @@ mod tests {
 
         // The spans come from the strings actually drawn, cursor mark
         // included: with the cursor on chip 0 the measured chips start with
-        // the check mark. (The fallback font draws every glyph 12 px wide,
+        // the selection mark. (The fallback font draws every glyph 12 px wide,
         // so the mark moves nothing here; with a real face it is wider than
         // the blank it replaces, and measuring the drawn pieces is what
         // keeps the spans right.)
@@ -9666,7 +9666,7 @@ mod tests {
             ],
             0,
         );
-        assert!(marked.chips[0].starts_with('\u{f00c}'));
+        assert!(marked.chips[0].starts_with('*'));
         assert_eq!(notification_chip_at_x(&marked, 94.0, &font, 18.0), Some(0));
         assert_eq!(notification_chip_at_x(&marked, 190.0, &font, 18.0), Some(0));
 
