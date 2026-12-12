@@ -145,16 +145,16 @@ try:
         wait(lambda: all(n["id"] != notice for n in query("get_notifications")["notifications"]),
              "native dismiss only the synthetic notice")
         leave_panel(theme + "-dismissed")
-        # Normal notification D-Bus with two synthetic actions, on the
-        # process's private session bus (not on a desktop user's bus).
-        reply = run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
-                     "--object-path", "/org/freedesktop/Notifications",
-                     "--method", "org.freedesktop.Notifications.Notify", "JWM fixture",
-                     "0", "", "Action beacon", "Synthetic notice",
-                     "['default','Open','later','Later']", "{}", "1000"])
-        action_id = int(re.search(r"uint32 (\d+)", reply)[1])
-        wait(lambda: any(n["id"] == action_id for n in query("get_notifications")["notifications"]),
-             "posted notice with actions")
+        # Post the same flat action array the freedesktop bridge would
+        # forward, without running the separate bridge service.
+        action_id = command("notify", {"title": "Action beacon", "body": "Synthetic notice",
+                                        "urgency": 1, "timeout_ms": 1000,
+                                        "actions": ["default", "Open", "later", "Later"]})["data"]["id"]
+        retained = wait(lambda: next(
+            (n for n in query("get_notifications")["notifications"] if n["id"] == action_id), None),
+            "posted notice with actions")
+        (out / (theme + "-retained-action-notice.json")).write_text(json.dumps(retained, indent=2) + "\n")
+        assert len(retained["actions"]) == 2, retained
         time.sleep(1.1)
         open_panel()
         with_actions = shot(theme + "-actions")

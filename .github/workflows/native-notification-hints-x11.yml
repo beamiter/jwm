@@ -28,7 +28,7 @@ jobs:
             libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
             libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libegl1-mesa-dev libgl1-mesa-dri libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            xvfb xauth xserver-xephyr dbus-x11 libglib2.0-bin xdotool x11-utils imagemagick python3-pil tesseract-ocr fonts-dejavu-core xdg-terminal-exec
+            xvfb xauth xserver-xephyr dbus-x11 xdotool x11-utils imagemagick python3-pil tesseract-ocr fonts-dejavu-core xdg-terminal-exec
       - name: Test the exact candidate on an isolated desktop
         env:
           EXACT_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           expected=ae04e5e0dbbc010f129315c0b97669f37a516fc9
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "$expected"
+          test "$(git rev-parse HEAD~2)" = "$expected"
           diff -u <(printf '%s\n' .github/workflows/native-notification-hints-x11.yml scripts/probe-native-notification-hints.py) <(git diff --name-only "$expected" HEAD | sort)
           python3 -m py_compile scripts/probe-native-notification-hints.py
           cargo test --locked --no-default-features --features backend-x11rb --lib notifications_use_font_independent_title_and_relevant_keys
