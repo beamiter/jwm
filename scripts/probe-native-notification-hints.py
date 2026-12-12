@@ -51,7 +51,11 @@ def shot(label):
     time.sleep(.6)
     png = out / (label + ".png")
     run(["import", "-window", "root", str(png)])
-    text = run(["tesseract", str(png), "stdout", "--psm", "11"])
+    # The tiled test window is much larger than the compact panel, so
+    # full-screen sparse OCR may miss visible foreground text entirely.
+    panel = out / (label + "-panel.png")
+    run(["convert", str(png), "-crop", "740x240+30+10", "+repage", str(panel)])
+    text = run(["tesseract", str(panel), "stdout", "--psm", "6"])
     (out / (label + ".txt")).write_text(text)
     upper_title = next((t for t in text.splitlines() if re.search(r"\bNOTIFICATIONS\b", t)), "")
     assert upper_title and "?" not in upper_title, (label, text)
@@ -119,6 +123,8 @@ try:
         notice = command("notify", {"title": "Preview beacon", "body": "Synthetic notice", "urgency": 1,
                                     "timeout_ms": 1500})["data"]["id"]
         wait(lambda: any(n["id"] == notice for n in query("get_notifications")["notifications"]), "posted notice")
+        time.sleep(1.6)  # Let only the short toast expire; the history record stays.
+        assert any(n["id"] == notice for n in query("get_notifications")["notifications"])
         open_panel()
         full = shot(theme + "-populated")
         assert re.search(r"\bPreview beacon\b", full, re.I), full
