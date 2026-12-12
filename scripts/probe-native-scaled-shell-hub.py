@@ -60,6 +60,17 @@ def scene():
 
         GLib.timeout_add(25, poll_phase)
         area.set_draw_func(paint)
+        if os.environ.get("JWM_POINTER_FIXTURE_SOCKET"):
+            cursor = Gtk.EventControllerMotion.new()
+            pointer = Path(os.environ["JWM_DIAGNOSTIC_PHASE"]).with_name("pointer-position.json")
+            def motion(_controller, x, y):
+                tmp = pointer.with_suffix(".tmp")
+                tmp.write_text(json.dumps([x, y, area.get_width(), area.get_height(), time.monotonic()]))
+                tmp.replace(pointer)
+            cursor.connect("enter", motion)
+            cursor.connect("motion", motion)
+            area.add_controller(cursor)
+            window.fullscreen()
         window.set_child(area)
         window.present()
 
