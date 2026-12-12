@@ -828,7 +828,7 @@ pub struct BarControls {
     pub padding: i32,
 }
 
-const SHELL_HUB_VISIBLE_LINES: usize = 18;
+pub(crate) const SHELL_HUB_VISIBLE_LINES: usize = 18;
 
 fn shell_hub_row_budget(logical_height: Option<f32>, font_px: f32) -> usize {
     let Some(height) = logical_height.filter(|h| h.is_finite() && *h > 0.0) else {

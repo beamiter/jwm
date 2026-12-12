@@ -32,6 +32,6 @@ jobs:
       - name: Verify row layout, pointer mapping and synthetic compact limits
         run: |
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
-          test "$(git rev-parse HEAD^)" = "6f5454986dd08edfb8a570f8330bb6d69864c715"
+          test "$(git rev-parse HEAD~2)" = "6f5454986dd08edfb8a570f8330bb6d69864c715"
           cargo test --locked --no-default-features --features backend-wayland-udev --lib shell_hub_
           cargo test --locked --no-default-features --features backend-wayland-udev --lib pointer_rows_skip_shell_headings
