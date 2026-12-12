@@ -26,6 +26,7 @@ def pointer_witness(connector, state_path):
         win = Gtk.ApplicationWindow(application=app)
         win.set_title("Private mixed-DPI pointer witness")
         area = Gtk.DrawingArea()
+        pointer = [None, None]
 
         def paint(_area, canvas, width, height):
             canvas.set_source_rgb(.06, .29, .37)
@@ -33,11 +34,21 @@ def pointer_witness(connector, state_path):
             canvas.set_source_rgb(.8, .37, .12)
             canvas.rectangle(20, 20, width / 4, height / 5)
             canvas.fill()
+            markers = [(width / 4, height / 4, (0, 1, 1)),
+                       (width * 3 / 4, height * 3 / 4, (1, 1, 0))]
+            if pointer[0] is not None:
+                markers.append((pointer[0], pointer[1], (1, 0, 1)))
+            for x, y, color in markers:
+                canvas.set_source_rgb(*color)
+                canvas.rectangle(int(x) - 4, int(y) - 4, 9, 9)
+                canvas.fill()
 
         area.set_draw_func(paint)
         sensor = Gtk.EventControllerMotion.new()
 
         def motion(_sensor, x, y):
+            pointer[:] = [x, y]
+            area.queue_draw()
             sample = [connector, x, y, area.get_width(), area.get_height(), time.monotonic()]
             temp = state_path.with_suffix(".tmp")
             temp.write_text(json.dumps(sample))
@@ -191,7 +202,8 @@ def click_right_output(head):
                 if not pointer_file.exists():
                     return None
                 name, x, y, width, height, epoch = json.loads(pointer_file.read_text())
-                assert name == head and abs(width-683) <= 2 and abs(height-512) <= 2, (name, width, height)
+                assert name == head and 650 <= width <= 1030 and 490 <= height <= 775, (name, width, height)
+                assert 0 <= x < width and 0 <= y < height, (x, y, width, height)
                 return (x, y, width, height, epoch) if epoch > newer else None
 
             for _ in range(30):
@@ -200,9 +212,30 @@ def click_right_output(head):
                 private_move(12, 12)
                 time.sleep(.15)
             position = wait_value(sample, "monitor-local GTK pointer coordinates")
+
+            def colored_center(path, color):
+                with Image.open(path) as img:
+                    assert img.size == (1024, 768), img.size
+                    hits = [(index % 1024, index // 1024)
+                            for index, rgb in enumerate(img.convert("RGB").getdata())
+                            if all(abs(a-b) <= 16 for a, b in zip(rgb, color, strict=True))]
+                assert 20 <= len(hits) <= 300, (color, len(hits), path)
+                return [sum(x for x, _ in hits) / len(hits), sum(y for _, y in hits) / len(hits)]
+
+            image = out / f"{head}-static-pointer-calibration.png"
+            time.sleep(.2)
+            command("grim", "-s", "1.5", "-o", head, str(image))
+            lo = colored_center(image, (0, 255, 255))
+            hi = colored_center(image, (255, 255, 0))
+            width, height = position[2:4]
+            axes = [(hi[i]-lo[i]) / (n/2) for i, n in enumerate((width, height))]
+            offsets = [lo[i]-axes[i]*n/4 for i,n in enumerate((width,height))]
+            assert all(v > 0 for v in axes) and all(abs(o) <= 6 for o in offsets), (axes, offsets)
+            assert all(abs(offsets[i]+axes[i]*n-extent) <= 6
+                       for i,(n,extent) in enumerate(((width,1024),(height,768)))), (axes, offsets)
             for _ in range(42):
                 x, y, width, height, epoch = position
-                ex, ey = midpoint[0] * width / 1024 - x, midpoint[1] * height / 768 - y
+                ex, ey = [(midpoint[i]-offsets[i])/axes[i]-pointer for i,pointer in enumerate((x,y))]
                 if max(abs(ex), abs(ey)) <= 3.5:
                     break
                 step = lambda e: max(-60, min(60, round(e*.45))) if abs(e) > 3 else 0
@@ -212,7 +245,15 @@ def click_right_output(head):
                 raise RuntimeError(f"Pointer did not reach screenshot target: {position}, {midpoint}")
 
             x, y, width, height, _ = position
-            pixels = [x * 1024 / width, y * 768 / height]
+            time.sleep(.2)
+            rendered_cursor = out / f"{head}-measured-pointer.png"
+            command("grim", "-s", "1.5", "-o", head, str(rendered_cursor))
+            pixels = colored_center(rendered_cursor, (255, 0, 255))
+            projected = [offsets[i]+axes[i]*v for i,v in enumerate((x,y))]
+            assert all(abs(a-b) <= 3 for a,b in zip(pixels,projected,strict=True)), (pixels, projected)
+            (out / "pointer-calibration.json").write_text(json.dumps(
+                {"widget_size": [width,height], "axes": axes, "offsets": offsets,
+                 "actual_pointer_pixels": pixels, "projected_pointer_pixels": projected}, indent=2))
             assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
             ipc("command", "control_center")
             assert ipc("query", "get_system_ui")["kind"] == "control_center"
