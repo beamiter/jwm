@@ -65,4 +65,10 @@ for theme in themes:
         report[f"{theme}-{state}"] = {"before_candidate_repeat": values, "gain": gain, "repeat_delta": noise,
                                       "visible_above_repeat": gain > max(noise, 6)}
 (root / "dnd-edge-comparison.json").write_text(json.dumps(report, indent=2) + "\n")
-print(json.dumps(report))
+print(json.dumps(report), flush=True)
+# Require the readability improvement without unstable pixels at rest.
+candidate = stats["candidate"]["themes"]
+failures = {k: (candidate[k]["repeat"], candidate[k]["restored"]) for k in themes
+            if max(candidate[k]["repeat"], candidate[k]["restored"]) > 4}
+assert not failures, ("stationary candidate instability", failures)
+assert all(row["visible_above_repeat"] for row in report.values()), report

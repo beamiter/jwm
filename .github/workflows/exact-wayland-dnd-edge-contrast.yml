@@ -28,7 +28,7 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev wayland-utils seatd xwayland grim python3-pil python3-gi python3-gi-cairo tesseract-ocr fonts-dejavu-core
           for arm in baseline candidate; do
             revision=3cb91452f66e66ff330dee4399473cbd92293cdc
-            if [[ $arm == candidate ]]; then revision=2227c683d8cfb8f5565cf5ebcc5f5ce69804d4a1; fi
+            if [[ $arm == candidate ]]; then revision=4f0ef5379dcf2523f4de0ff0adf6ba6dcc273b47; fi
             root="$RUNNER_TEMP/exact-dnd-$arm"
             git worktree add --detach "$root" "$revision"
             test "$(git -C "$root" rev-parse HEAD)" = "$revision"
@@ -99,7 +99,7 @@ jobs:
           candidate="$RUNNER_TEMP/exact-dnd-candidate/target/debug/jwm"
           ! cmp -s "$baseline" "$candidate"
           sha256sum "$baseline" "$candidate" >"$work/binaries.sha256"
-          printf '%s\n' 3cb91452f66e66ff330dee4399473cbd92293cdc 2227c683d8cfb8f5565cf5ebcc5f5ce69804d4a1 3cb91452f66e66ff330dee4399473cbd92293cdc >"$work/source-revisions.txt"
+          printf '%s\n' 3cb91452f66e66ff330dee4399473cbd92293cdc 4f0ef5379dcf2523f4de0ff0adf6ba6dcc273b47 3cb91452f66e66ff330dee4399473cbd92293cdc >"$work/source-revisions.txt"
           cp scripts/probe-native-vkms-dnd-switch.py scripts/probe-native-vkms-glass-pixels.py
           for sample in baseline candidate baseline-repeat; do
             arm=${sample%-repeat}
