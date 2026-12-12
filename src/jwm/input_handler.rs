@@ -746,6 +746,34 @@ impl Jwm {
             } else {
                 [None; 2]
             };
+            let dnd_switch = if crate::backend::compositor_common::ui_theme::palette()
+                .glass
+                .is_some()
+            {
+                use crate::jwm::features::ControlKind;
+                (0..parts.items.len())
+                    .find(|&row| {
+                        self.features.system_ui.control_at_visible_row(row)
+                            == Some(ControlKind::DoNotDisturb)
+                    })
+                    .and_then(|row| {
+                        let config = CONFIG.load();
+                        let font = config.system_ui_font();
+                        let size = crate::backend::compositor_font::ui_font_pixel_size(font);
+                        let width =
+                            crate::jwm::features::system_ui::SystemUiState::dnd_label_width(
+                                &parts.items[row],
+                                |label| {
+                                    crate::backend::compositor_font::measure_ui_text_width(
+                                        label, font, size,
+                                    )
+                                },
+                            )?;
+                        Some((row, self.do_not_disturb, width))
+                    })
+            } else {
+                None
+            };
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,
@@ -801,6 +829,7 @@ impl Jwm {
                 touchpad_swipe_id: self.touchpad_switcher_id(),
                 query_selected: self.system_ui_query_replace,
                 scroll_drag_t: self.system_ui_scroll_drag_t,
+                dnd_switch,
                 brightness_rail,
                 volume_rail,
                 list_viewport: parts
@@ -1605,12 +1634,6 @@ impl Jwm {
                         // a bar subscribed to it would otherwise keep drawing
                         // the state this row just left.
                         let _ = self.toggle_dnd(backend, &WMArgEnum::Int(0));
-                        let enabled = self.do_not_disturb;
-                        self.features.system_ui.update_control(
-                            ControlKind::DoNotDisturb,
-                            0,
-                            enabled,
-                        );
                     }
                 }
                 ControlKind::Caffeine => {
@@ -5268,8 +5291,22 @@ mod tests {
             "the row still assigns the field itself instead of using the toggle"
         );
         assert!(
-            arm.contains(&format!("{}(", "update_control")),
-            "the row no longer refreshes its own panel entry"
+            !arm.contains(&format!("{}(", "update_control")),
+            "panel activation must not duplicate the shared row refresh"
+        );
+        let shared_toggle = include_str!("features/toggles.rs")
+            .split_once("pub fn toggle_dnd(")
+            .expect("shared DND toggle")
+            .1
+            .split_once("pub fn toggle_debug_hud(")
+            .expect("end of shared DND toggle")
+            .0;
+        assert!(shared_toggle.contains("ControlKind::DoNotDisturb"));
+        assert!(
+            shared_toggle.contains(".update_control(")
+                && shared_toggle.contains(".mark_system_ui_dirty()")
+                && shared_toggle.contains("\"dnd/toggle\""),
+            "every toggle entry point must update, repaint, and broadcast"
         );
     }
 

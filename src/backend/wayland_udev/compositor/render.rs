@@ -8189,6 +8189,80 @@ impl WaylandCompositor {
                     UiPalette::ink(ui.item_ink, 0.55 * content_a),
                 );
             }
+            let dnd_state = overlay
+                .dnd_switch
+                .filter(|_| !overlay.locked && ui.glass.is_some() && self.glass_backdrop.is_some());
+            let dnd_track = dnd_state.and_then(|(row, _, text_width)| {
+                layout.dnd_track([x, y, panel_w, panel_h], row, text_width)
+            });
+            // Scrolling may clip the track for one frame. Advance state
+            // independently so a newly focused row does not restart or snap.
+            let dnd_frame = dnd_state.map(|(_, on, _)| {
+                let (progress, moving) =
+                    self.system_ui_dnd_slide
+                        .sample(std::time::Instant::now(), on, motion_enabled);
+                (on, progress, moving)
+            });
+            if let (Some([sx, sy, sw, sh]), Some((on, progress, moving))) = (dnd_track, dnd_frame) {
+                self.needs_render |= moving;
+                self.sysui_fill_rounded(
+                    gl,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    sh * 0.5,
+                    UiPalette::faded(
+                        if on {
+                            [accent[0], accent[1], accent[2], 0.72]
+                        } else {
+                            ui.track
+                        },
+                        content_a,
+                    ),
+                );
+                let size = sh - 4.0;
+                let knob_x = sx + 2.0 + progress * (sw - size - 4.0);
+                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {
+                    self.ui_fill_surface(
+                        gl,
+                        projection,
+                        &lens,
+                        knob_x,
+                        sy + 2.0,
+                        size,
+                        size,
+                        size * 0.5,
+                        ui.panel,
+                        content_a * 0.58,
+                        scene_linear,
+                    );
+                }
+                // Do not let subpixel settling make a static high contrast
+                // perimeter shimmer. Keep continuous motion during the spring.
+                let (edge_x, edge_y) = if moving {
+                    (knob_x, sy + 2.0)
+                } else {
+                    (knob_x.round(), (sy + 2.0).round())
+                };
+                self.sysui_stroke_rounded(
+                    gl,
+                    edge_x,
+                    edge_y,
+                    size,
+                    size,
+                    size * 0.5,
+                    1.6,
+                    UiPalette::faded(ui.dnd_thumb_edge(on), content_a),
+                );
+
+                log::debug!(
+                    target: "ui_frame_trace",
+                    "dnd_switch on={on} x={sx} y={sy} w={sw} h={sh} progress={progress}",
+                );
+            } else if dnd_state.is_none() {
+                self.system_ui_dnd_slide = Default::default();
+            }
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
             let hint_pos = layout.hint.map(|[hx, hy]| (hx, hy));
@@ -8299,8 +8373,10 @@ impl WaylandCompositor {
                 // other controls, locked UI, linear/HDR and reduced motion
                 // continue to use their existing materials.
                 let theme = ui_theme::theme();
-                let wants_sharp =
-                    matches!(theme, ui_theme::UiTheme::Glass | ui_theme::UiTheme::GlassDark);
+                let wants_sharp = matches!(
+                    theme,
+                    ui_theme::UiTheme::Glass | ui_theme::UiTheme::GlassDark
+                );
                 let sharp = (index == 1 && motion_enabled && !scene_linear && wants_sharp)
                     .then_some(self.scene_texture)
                     .and_then(std::num::NonZeroU32::new);

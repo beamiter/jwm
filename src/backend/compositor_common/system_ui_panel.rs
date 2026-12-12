@@ -367,6 +367,30 @@ impl PanelContents {
         }
     }
 
+    /// Add a decorative switch only within a complete visible label row.
+    pub(crate) fn dnd_track(&self, card: Rect, row: usize, text_width: u32) -> Option<Rect> {
+        let (origin, clip) = self.row_origin(row)?;
+        let row_y = origin[1] + TEXT_PAD + row as f32 * self.row_height;
+        const WIDTH: f32 = 34.0;
+        const HEIGHT: f32 = 17.0;
+        // Keep the switch with its text, rather than across a wide panel.
+        let x = origin[0] + text_width as f32 + 12.0;
+        let right_limit = card[0] + card[2] - 18.0;
+        let track = [x, row_y + (self.row_height - HEIGHT) * 0.5, WIDTH, HEIGHT];
+        if self.row_height < HEIGHT
+            || x + WIDTH > right_limit
+            || !track.into_iter().all(f32::is_finite)
+            || clip_rect(track, card) != Some(track)
+            || clip.is_some_and(|bounds| {
+                let full_row = [x, row_y, WIDTH, self.row_height];
+                clip_rect(full_row, bounds) != Some(full_row)
+            })
+        {
+            return None;
+        }
+        Some(track)
+    }
+
     /// A guard or partially clipped row keeps its text rail. Do not replace
     /// any ink until a complete visual control can fit inside the panel.
     pub(crate) fn control_glass(
@@ -447,6 +471,32 @@ impl PanelContents {
 }
 
 /// Thumb origin for a drag at fraction `t` of `track`.
+#[test]
+fn dnd_switch_decoration_stays_in_its_row_and_leaves_room_for_text() {
+    let layout = PanelContents {
+        items: Some([20.0, 20.0]),
+        row_height: 18.0,
+        ..PanelContents::default()
+    };
+    let card = [10.0, 10.0, 220.0, 80.0];
+    let track = layout.dnd_track(card, 1, 140).unwrap();
+    assert_eq!(track[0], 172.0);
+    // Adding card width must not move a switch away from its label.
+    assert_eq!(
+        layout.dnd_track([10.0, 10.0, 600.0, 80.0], 1, 140),
+        Some(track)
+    );
+    assert_eq!(track[2..], [34.0, 17.0]);
+    assert!(layout.dnd_track(card, 1, 151).is_none());
+    assert!(layout.dnd_track(card, 8, 140).is_none());
+    let compact = PanelContents {
+        items: Some([20.0, 20.0]),
+        row_height: 16.0,
+        ..PanelContents::default()
+    };
+    assert!(compact.dnd_track(card, 1, 140).is_none());
+}
+
 #[test]
 fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
     use crate::backend::api::SystemUiControlRail;

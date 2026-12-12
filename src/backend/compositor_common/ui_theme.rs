@@ -328,6 +328,16 @@ pub(crate) struct UiPalette {
 }
 
 impl UiPalette {
+    /// Keep the thumb's boundary visible without flattening the lens face.
+    /// The light theme needs a darker edge on the pale inactive track.
+    pub(crate) fn dnd_thumb_edge(&self, on: bool) -> [f32; 4] {
+        if on || self.panel[0] < 0.5 {
+            [0.96, 0.98, 1.0, 0.95]
+        } else {
+            [0.16, 0.22, 0.29, 0.93]
+        }
+    }
+
     /// Reuse the card's captured backdrop for an inset control, with a
     /// shallow bevel sized to the shorter side. Movement adds bounded lens
     /// depth but does not ask the compositor to capture or animate anything.
