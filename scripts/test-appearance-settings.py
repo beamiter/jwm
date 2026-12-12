@@ -62,7 +62,9 @@ def main():
         report["explicit_fixture_font_dirs"]=[str(path.resolve())for path in args.font_dir]
     (private/"config/jwm").mkdir(mode=0o700)
     subprocess.run([str(binary),"--backend","x11rb","--gen-config"],env=env,check=True,capture_output=True,timeout=30)
-    config=next((private/"config/jwm").glob("config_*.toml"))
+    config=private/"config/jwm/config_x11.toml"
+    inactive=private/"config/jwm/config_wayland.toml"
+    inactive_baseline=inactive.read_bytes()
     text=fixture.edit_setting(config.read_text(),"status_bar","show_bar","false")
     text=fixture.edit_setting(text,"desktop_shell","enabled","false",required=False)
     text=fixture.edit_setting(text,"behavior","compositor","true")
@@ -116,6 +118,9 @@ def main():
         subprocess.run(["xdotool","windowactivate","--sync",window],env=env,check=True,timeout=5)
         wait(lambda:query("get_execution_context")["focus_token"],"native input focus")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
+        active_config=query("get_config_status")
+        report["config_path_identity"]={"matches_x11_fixture":active_config["path"]==str(config),"exists":active_config["exists"]}
+        assert report["config_path_identity"]=={"matches_x11_fixture":True,"exists":True}, active_config
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         if args.probe_initial:
             before=query("get_metrics")
@@ -182,6 +187,7 @@ def main():
         fixture.command(path,"set_config",{"key":"appearance.gap_px","value":31})
         key("Escape");wait(lambda:query("get_config")["gap_px"]==31,"newer revision retained")
         assert config.read_text()==written
+        assert inactive.read_bytes()==inactive_baseline,"X11 Save modified the Wayland template"
         report["steps"].append("cancelling an invalidated preview preserves a newer IPC configuration revision")
         report["status"]="passed";report["saved_config"]={key:saved[key] for key in ("gap_px","status_bar_height","system_ui_font","animation_enabled","ui_surface_opacity","ui_density")}
     except Exception as error:

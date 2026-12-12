@@ -35,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "fd98eb426b439e4387f1b4d71b634815f9501861"
+          test "$(git rev-parse HEAD^)" = "15945ba170edc7e4f6a0a6af65c4c94908308e01"
           git merge-base --is-ancestor "a01bf7bb17c9a0e5182aef65071b05e341d31564" HEAD
           test "$(git diff --name-only "a01bf7bb17c9a0e5182aef65071b05e341d31564" HEAD)" = "$(printf '%s\n' '.github/workflows/native-extra-large-font-preview.yml' 'scripts/test-appearance-settings.py')"
           test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/native-extra-large-font-preview.yml' 'scripts/test-appearance-settings.py')"
