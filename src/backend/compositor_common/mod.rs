@@ -70,3 +70,5 @@ pub mod companion_scene;
 pub(crate) mod companion_desktop;
 
 pub(crate) mod companion_startup;
+
+pub(crate) mod panel_scale;

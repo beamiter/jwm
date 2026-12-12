@@ -470,6 +470,18 @@ impl WaylandCompositor {
         false
     }
 
+    pub(super) fn panel_content_space(
+        overlay: &crate::backend::api::SystemUiOverlay,
+    ) -> Option<crate::backend::compositor_common::panel_scale::PanelSpace> {
+        if overlay.locked || overlay.filmstrip.is_some() || overlay.tags_grid.is_some() {
+            return None;
+        }
+        crate::backend::compositor_common::panel_scale::PanelSpace::for_viewport(
+            overlay.viewport.rect(),
+            overlay.content_scale,
+        )
+    }
+
     pub(crate) fn system_ui_hit_test(
         &self,
         x: f64,
@@ -478,9 +490,15 @@ impl WaylandCompositor {
         use crate::backend::api::SystemUiHitTarget;
         use crate::backend::compositor_common::system_ui_panel::Hit;
 
-        match self
-            .system_ui_hit_geometry
-            .map(|geometry| geometry.hit_test(x, y))
+        let (x, y) = match self.system_ui.as_deref().and_then(Self::panel_content_space) {
+            Some(space) => match space.hit_to_logical([x, y]) {
+                Some([x, y]) => (x, y),
+                None if self.system_ui_hit_geometry.is_some() => return SystemUiHitTarget::Outside,
+                None => return SystemUiHitTarget::Unavailable,
+            },
+            None => (x, y),
+        };
+        match self.system_ui_hit_geometry.map(|geometry| geometry.hit_test(x, y))
         {
             Some(Hit::Panel) => SystemUiHitTarget::Panel,
             Some(Hit::Query) => SystemUiHitTarget::Query,
@@ -493,13 +511,18 @@ impl WaylandCompositor {
     }
 
     pub(crate) fn system_ui_scroll_t(&self, y: f64) -> Option<f32> {
+        let y = self.system_ui.as_deref().and_then(Self::panel_content_space)
+            .map_or(y, |space| space.local_y(y));
         self.system_ui_hit_geometry
             .and_then(|geometry| geometry.scroll_t_at(y))
     }
 
     pub(crate) fn system_ui_row_height(&self) -> Option<f64> {
+        let scale = self.system_ui.as_deref().and_then(Self::panel_content_space)
+            .map_or(1.0, |space| f64::from(space.scale()));
         self.system_ui_hit_geometry
             .and_then(|geometry| geometry.row_height())
+            .map(|height| height * scale)
     }
 
     pub(crate) fn push_toast(&mut self, toast: crate::backend::api::ToastNotification) {

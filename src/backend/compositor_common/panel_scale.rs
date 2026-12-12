@@ -22,6 +22,49 @@ impl PanelSpace {
         Some(Self { framebuffer, scale })
     }
 
+    pub fn for_viewport(rect: [f32; 4], scale: Option<f32>) -> Option<Self> {
+        let scale = scale?;
+        if !(scale > 1.0 && scale <= 4.0) {
+            return None;
+        }
+        Self::new(rect.map(f64::from), f64::from(scale))
+    }
+
+    pub fn scale(self) -> f32 {
+        self.scale as f32
+    }
+
+    pub fn local_rect(self) -> [f32; 4] {
+        let [w, h] = self.logical_size();
+        [0.0, 0.0, w as f32, h as f32]
+    }
+
+    pub fn rect_to_local(self, rect: [f32; 4]) -> [f32; 4] {
+        let [x, y, w, h] = rect.map(f64::from);
+        [
+            ((x - self.framebuffer[0]) / self.scale) as f32,
+            ((y - self.framebuffer[1]) / self.scale) as f32,
+            (w / self.scale) as f32,
+            (h / self.scale) as f32,
+        ]
+    }
+
+    pub fn local_y(self, y: f64) -> f64 {
+        (y - self.framebuffer[1]) / self.scale
+    }
+
+    pub fn projection(self, physical: &[f32; 16]) -> [f32; 16] {
+        let [x, y, _, _] = self.framebuffer.map(|v| v as f32);
+        let scale = self.scale();
+        let mut scaled = *physical;
+        for row in 0..4 {
+            scaled[row] = physical[row] * scale;
+            scaled[4 + row] = physical[4 + row] * scale;
+            scaled[12 + row] = physical[12 + row] + physical[row] * x + physical[4 + row] * y;
+        }
+        scaled
+    }
+
     pub fn logical_size(self) -> [f64; 2] {
         [self.framebuffer[2] / self.scale, self.framebuffer[3] / self.scale]
     }
