@@ -85,9 +85,12 @@ def main():
     def choose(choice):
         index = choices.index(choice)
         key("Home")
-        if index:
-            subprocess.run(["xdotool", "key", "--clearmodifiers", "--repeat", str(index),
-                            "--delay", "30", "Down"], env=env, check=True, timeout=5)
+        for _ in range(index):
+            key("Down")
+        actual=query("get_ui_theme")["appearance_selection"]
+        if choice in ("@save", "@keep", "@cancel"):
+            report["action_selection_before_enter"]={"expected":choice,"actual":actual}
+        assert actual==choice, f"selected {actual!r} before Enter, expected {choice!r}"
         key("Return")
         if choice not in ("@save", "@keep", "@cancel"):
             wait(lambda: query("get_ui_theme")["appearance_selection"] == choice,
