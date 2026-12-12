@@ -203,29 +203,48 @@ def exercise():
             current_position = current() or current_position
         raise RuntimeError(f"pointer did not reach measured target {(target_x, target_y)}: {current_position}")
 
+    def painted_thumb(path):
+        # Narrow 2× scrollbar column from the validated 1024×768 fixture.
+        # The thumb is visibly brighter than the surrounding groove.
+        with Image.open(path) as png:
+            rgb = png.convert("RGB")
+            rows = [y for y in range(128, 510)
+                    if all(rgb.getpixel((x, y))[0] >= 125 for x in (931, 932))]
+        assert 60 <= len(rows) <= 200 and rows == list(range(rows[0], rows[-1] + 1)), rows
+        return rows[0], rows[-1]
+
     def verify_actions(baseline, scale):
         target = baseline["notifications"]
-        aim = (target["left"] + min(36, target["width"] // 2), target["top"] + target["height"] // 2)
+        # Aim at the same clickable row, away from its text so the cursor
+        # cannot break OCR segmentation of the word.
+        aim = (520, target["top"] + target["height"] // 2)
         position = position_pointer(*aim, scale)
         ipc("command", "control_center")
         wait("active Shell Hub for actual wheel", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
         time.sleep(.5)
-        assert bounds_for(capture("wheel-before", scale), "Applications"), "expected top route before scrolling"
+        start_thumb = painted_thumb(capture("wheel-before", scale))
+        assert 128 <= start_thumb[0] <= 145, start_thumb
         for _ in range(7):
             pointer_request("wheel -1")
             time.sleep(.12)
         time.sleep(.4)
         assert ipc("query", "get_system_ui")["kind"] == "control_center"
         scrolled = capture("wheel-after", scale)
-        assert bounds_for(scrolled, "JWM") and not bounds_for(scrolled, "Applications"), "wheel did not scroll list"
+        moved_thumb = painted_thumb(scrolled)
+        assert moved_thumb[0] >= start_thumb[0] + 8, (start_thumb, moved_thumb)
         for _ in range(7):
             pointer_request("wheel 1")
             time.sleep(.12)
         time.sleep(.4)
         restored = capture("wheel-restored", scale)
         button = bounds_for(restored, "Notifications")
-        assert bounds_for(restored, "Applications") and button, "wheel did not restore list"
-        assert all(abs(button[key] - target[key]) <= 4 for key in ("left", "top")), (button, target)
+        restored_thumb = painted_thumb(restored)
+        assert all(abs(a - b) <= 2 for a, b in zip(restored_thumb, start_thumb)), (start_thumb, restored_thumb)
+        assert button and all(abs(button[key] - target[key]) <= 4 for key in ("left", "top")), (button, target)
+        (output / "pointer-wheel-evidence.json").write_text(json.dumps({
+            "pointer_target": aim, "gtk_position": position,
+            "thumb_before": start_thumb, "thumb_scrolled": moved_thumb, "thumb_restored": restored_thumb
+        }, indent=2) + "\n")
         pointer_request("click")
         panel = wait("notification center opened by native click", lambda:
                      ipc("query", "get_system_ui")["kind"] == "notification_center")
