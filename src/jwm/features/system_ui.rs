@@ -517,7 +517,7 @@ impl ListKind {
             Self::Wifi => "\u{f1eb}  WI-FI",
             Self::Bluetooth => "\u{f293}  BLUETOOTH",
             Self::Wallpaper => "\u{f03e}  WALLPAPER",
-            Self::Theme => "\u{f1fc}  THEME",
+            Self::Theme => "THEME",
             Self::Workscene => "WORK SCENE · PREVIEW",
             Self::AudioOutput => "\u{f028}  AUDIO OUTPUT",
             Self::AudioInput => "\u{f130}  AUDIO INPUT",
@@ -9049,6 +9049,7 @@ mod tests {
         assert!(panel.is_theme_picker());
         assert!(!panel.is_wallpaper_picker());
         assert_eq!(panel.selected_theme(), Some("nord"));
+        assert_eq!(panel.overlay_parts().title, "THEME");
         assert!(panel.selected_wallpaper().is_none());
 
         {
@@ -9057,7 +9058,7 @@ mod tests {
             };
             assert_eq!(rows.len(), crate::config::KNOWN_UI_THEMES.len());
             assert_eq!(rows[*selected].key, "nord");
-            assert!(rows[*selected].text.contains('\u{f00c}'));
+            assert_eq!(rows[*selected].text, "nord [current]");
             assert!(rows.iter().any(|row| row.key == "tokyo-night"));
         }
 
@@ -9083,7 +9084,7 @@ mod tests {
         assert_eq!(message, "Preview · configuration file unchanged");
         let marked: Vec<_> = rows
             .iter()
-            .filter(|row| row.text.contains('\u{f00c}'))
+            .filter(|row| row.text.ends_with(" [current]"))
             .map(|row| row.key.as_str())
             .collect();
         assert_eq!(marked, ["paper"]);

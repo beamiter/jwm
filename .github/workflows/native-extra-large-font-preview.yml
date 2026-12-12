@@ -35,14 +35,21 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "4baa43a81506b070590a24b39b42c132f062adcf"
+          test "$(git rev-parse HEAD^)" = "941412ad891e284b18cd55d0abbfa3a832b26189"
           git merge-base --is-ancestor "a01bf7bb17c9a0e5182aef65071b05e341d31564" HEAD
-          test "$(git diff --name-only "a01bf7bb17c9a0e5182aef65071b05e341d31564" HEAD)" = "$(printf '%s\n' '.github/workflows/native-extra-large-font-preview.yml' 'scripts/test-appearance-settings.py')"
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/native-extra-large-font-preview.yml' 'scripts/test-appearance-settings.py')"
+          test "$(git diff --name-only "a01bf7bb17c9a0e5182aef65071b05e341d31564" HEAD)" = "$(printf '%s\n' '.github/workflows/native-extra-large-font-preview.yml' 'scripts/test-appearance-settings.py' 'src/jwm/features/shell_hub.rs' 'src/jwm/features/system_ui.rs')"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/native-extra-large-font-preview.yml' 'src/jwm/features/shell_hub.rs' 'src/jwm/features/system_ui.rs')"
           python3 -m py_compile scripts/test-appearance-settings.py
           cargo test --locked --no-default-features --features backend-x11rb --lib extra_large_font_preset_reaches_the_supported_rendering_limit
+          for case in theme_picker theme_scope_and_preview_badges theme_picker_row_marks_the_current_theme; do
+            cargo test --locked --no-default-features --features backend-x11rb --lib "$case"
+          done
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
           python3 scripts/test-appearance-settings.py --jwm target/debug/jwm --evidence-dir "$RUNNER_TEMP/extra-large-font"
+          evidence="$RUNNER_TEMP/extra-large-font"
+          tesseract "$evidence/saved-global-defaults.png" stdout --psm 11 > "$evidence/theme-ocr.txt"
+          grep -x 'THEME' "$evidence/theme-ocr.txt"
+          grep -Ei 'glass[^[:alnum:]]+current' "$evidence/theme-ocr.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
