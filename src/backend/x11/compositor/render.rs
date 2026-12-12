@@ -3377,6 +3377,76 @@ impl<C: CompositorConnection> Compositor<C> {
                     UiPalette::ink(ui.item_ink, 0.55 * content_a),
                 );
             }
+            let dnd_state = overlay
+                .dnd_switch
+                .filter(|_| !overlay.locked && ui.glass.is_some() && self.glass_backdrop.is_some());
+            let dnd_track = dnd_state.and_then(|(row, _, text_width)| {
+                layout.dnd_track([x, y, panel_w, panel_h], row, text_width)
+            });
+            // Scrolling may clip the track for one frame. Advance state
+            // independently so a newly focused row does not restart or snap.
+            let dnd_frame = dnd_state.map(|(_, on, _)| {
+                let (progress, moving) =
+                    self.system_ui_dnd_slide
+                        .sample(std::time::Instant::now(), on, motion_enabled);
+                (on, progress, moving)
+            });
+            if let (Some([sx, sy, sw, sh]), Some((on, progress, moving))) = (dnd_track, dnd_frame) {
+                self.needs_render |= moving;
+                self.sysui_fill_rounded(
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    sh * 0.5,
+                    UiPalette::faded(
+                        if on {
+                            [accent[0], accent[1], accent[2], 0.72]
+                        } else {
+                            ui.track
+                        },
+                        content_a,
+                    ),
+                );
+                let size = sh - 4.0;
+                let knob_x = sx + 2.0 + progress * (sw - size - 4.0);
+                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {
+                    self.ui_fill_surface(
+                        proj,
+                        &lens,
+                        knob_x,
+                        sy + 2.0,
+                        size,
+                        size,
+                        size * 0.5,
+                        ui.panel,
+                        content_a * 0.58,
+                    );
+                }
+                // Do not let subpixel settling make a static high contrast
+                // perimeter shimmer. Keep continuous motion during the spring.
+                let (edge_x, edge_y) = if moving {
+                    (knob_x, sy + 2.0)
+                } else {
+                    (knob_x.round(), (sy + 2.0).round())
+                };
+                self.sysui_stroke_rounded(
+                    edge_x,
+                    edge_y,
+                    size,
+                    size,
+                    size * 0.5,
+                    1.6,
+                    UiPalette::faded(ui.dnd_thumb_edge(on), content_a),
+                );
+
+                log::debug!(
+                    target: "ui_frame_trace",
+                    "dnd_switch on={on} x={sx} y={sy} w={sw} h={sh} progress={progress}",
+                );
+            } else if dnd_state.is_none() {
+                self.system_ui_dnd_slide = Default::default();
+            }
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
             let hint_pos = layout.hint.map(|[hx, hy]| (hx, hy));
@@ -3438,6 +3508,48 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
 
+            // These rails borrow the panel's scene sample. No control
+            // adds a capture, changes its pointer span, or paints clipped rows.
+            let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {
+                if overlay.locked || self.glass_backdrop.is_none() {
+                    return None;
+                }
+                let rail = rail?;
+                let geom = layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
+                let lens = ui.control_lens(geom.thumb[2], pressure)?;
+                Some((geom, lens))
+            });
+            for (geom, lens) in controls.iter().flatten() {
+                self.gl.use_program(Some(self.border_program));
+                self.gl.uniform_matrix_4_f32_slice(
+                    self.border_uniforms.projection.as_ref(),
+                    false,
+                    proj,
+                );
+                let [tx, ty, tw, th] = geom.track;
+                self.sysui_fill_rounded(
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    th * 0.5,
+                    UiPalette::faded(ui.track, content_a),
+                );
+                if let Some([fx, fy, fw, fh]) = geom.fill {
+                    self.sysui_fill_rounded(
+                        fx,
+                        fy,
+                        fw,
+                        fh,
+                        (fw * 0.5).min(fh * 0.5),
+                        UiPalette::faded([accent[0], accent[1], accent[2], 0.72], content_a),
+                    );
+                }
+                let [gx, gy, gw, gh] = geom.thumb;
+                self.ui_fill_surface(proj, lens, gx, gy, gw, gh, gh * 0.5, ui.chip, content_a);
+            }
+
             // Text sections.
             self.gl.use_program(Some(self.hud_text_program));
             self.gl.uniform_matrix_4_f32_slice(
@@ -3470,7 +3582,6 @@ impl<C: CompositorConnection> Compositor<C> {
                     vec![([tx, ty], None)]
                 };
                 for ([px, py], clip) in passes {
-                    self.sysui_apply_list_clip(clip, previous_scissor, previous_scissor_enabled);
                     self.gl.uniform_4_f32(
                         self.hud_text_uniforms.rect.as_ref(),
                         px,
@@ -3479,7 +3590,25 @@ impl<C: CompositorConnection> Compositor<C> {
                         h as f32,
                     );
                     self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                    let draw = |region| {
+                        self.sysui_apply_list_clip(
+                            region,
+                            previous_scissor,
+                            previous_scissor_enabled,
+                        );
+                        self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                    };
+                    if slot == 2 {
+                        let cutouts = [&controls[0], &controls[1]]
+                            .map(|rail| rail.as_ref().map(|(geom, _)| geom.ink_cutout));
+                        for region in
+                            panel::control_text_clips([px, py, w as f32, h as f32], clip, cutouts)
+                        {
+                            draw(region);
+                        }
+                    } else {
+                        draw(clip);
+                    }
                 }
             }
             self.sysui_apply_list_clip(None, previous_scissor, previous_scissor_enabled);

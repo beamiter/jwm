@@ -388,6 +388,8 @@ pub(crate) struct GlassUniforms {
     /// `u_backdrop_encoded`: the bound backdrop holds encoded sRGB, which a
     /// sheet drawn into the linear target decodes before using it.
     pub backdrop_encoded: i32,
+    /// `u_backdrop_upright`: a raw scene blit has not passed through the Kawase flip.
+    pub backdrop_upright: i32,
 }
 
 pub(crate) struct PostprocessUniforms {
@@ -1748,6 +1750,7 @@ pub(crate) struct WaylandCompositor {
     system_ui_island: crate::backend::compositor_common::dynamic_island::IslandMotion,
     /// Slide of the selection pill between rows of the open list.
     system_ui_highlight: crate::backend::compositor_common::dynamic_island::RowHighlight,
+    system_ui_dnd_slide: crate::backend::compositor_common::dynamic_island::SwitchSlide,
     /// Fade-in of the quiet pointer-hover cue, keyed by the hovered row. It
     /// previews under the pointer; the pill above owns the real selection.
     system_ui_hover_ease: crate::backend::compositor_common::dynamic_island::HoverEase<usize>,
@@ -2447,6 +2450,7 @@ impl WaylandCompositor {
                 alpha: get_uniform_loc(gl, glass_program, "u_alpha"),
                 scene_linear: get_uniform_loc(gl, glass_program, "u_scene_linear"),
                 backdrop_encoded: get_uniform_loc(gl, glass_program, "u_backdrop_encoded"),
+                backdrop_upright: get_uniform_loc(gl, glass_program, "u_backdrop_upright"),
             };
 
             let postprocess_uniforms = PostprocessUniforms {
@@ -3218,6 +3222,7 @@ impl WaylandCompositor {
                 system_ui: None,
                 system_ui_island: Default::default(),
                 system_ui_highlight: Default::default(),
+                system_ui_dnd_slide: Default::default(),
                 system_ui_hover_ease: Default::default(),
                 system_ui_width_floor: 0.0,
                 system_ui_identity: String::new(),
