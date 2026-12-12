@@ -105,6 +105,7 @@ jobs:
           host_mnt=$(readlink /proc/self/ns/mnt)
           binary="$RUNNER_TEMP/integrated-vkms-product/target/debug/jwm"
           sha256sum "$binary" >"$work/binary.sha256"
+          mkdir "$work/candidate"
           cp scripts/probe-native-vkms-dnd-switch.py scripts/probe-native-vkms-glass-pixels.py
           sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
             unshare --mount --propagation private -- bash scripts/probe-jwm-vkms-session.sh \
