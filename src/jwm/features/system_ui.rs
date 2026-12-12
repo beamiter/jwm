@@ -5351,13 +5351,17 @@ impl SystemUiState {
     /// panel without icons publishes `None`, which is what keeps a stale band
     /// from ever attaching to a text-only overlay.
     pub fn overlay_parts(&self) -> OverlayParts {
-        let parts = self.build_overlay_parts();
+        self.overlay_parts_with_compact_shell_hub(false)
+    }
+
+    pub(crate) fn overlay_parts_with_compact_shell_hub(&self, compact: bool) -> OverlayParts {
+        let parts = self.build_overlay_parts(compact);
         crate::backend::compositor_common::row_icons::publish(&parts.items, parts.icons.as_deref());
         parts
     }
 
     /// Structured overlay content: the pure half of [`Self::overlay_parts`].
-    fn build_overlay_parts(&self) -> OverlayParts {
+    fn build_overlay_parts(&self, compact_shell_hub: bool) -> OverlayParts {
         match self {
             Self::Inactive => OverlayParts::default(),
             // The film strip draws its own panel. Only the words come from
@@ -5658,7 +5662,14 @@ impl SystemUiState {
                         "Click/Enter  confirm    Esc  back".into()
                     } else if entries.get(*selected).is_some_and(|entry| matches!(entry.kind,
                         ControlKind::BarPosition | ControlKind::BarThickness | ControlKind::BarPadding)) {
-                        "\u{f060}/\u{f061} / wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
+                        if *shell_hub && compact_shell_hub {
+                            "Left/Right or wheel   Enter next   Esc".into()
+                        } else {
+                            "\u{f060}/\u{f061} / wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
+                        }
+                    } else if *shell_hub && compact_shell_hub {
+                        // Keep navigation visible when the panel has less logical width.
+                        "Up/Down   Enter select   Esc close".into()
                     } else if *shell_hub {
                         "U music  V video  A apps  N notices  C clipboard  D calendar  W wallpaper  T theme    \u{f062}/\u{f063}  Enter  Esc"
                             .into()
@@ -5928,7 +5939,7 @@ impl SystemUiState {
         {
             return monitor_layout_overlay(entries, *selected, *reference, message);
         }
-        let parts = self.build_overlay_parts();
+        let parts = self.build_overlay_parts(false);
         if !parts.title.is_empty() || !parts.items.is_empty() {
             let mut out = format!("{}\n\n", parts.title);
             if let Some(query) = &parts.query {
@@ -8258,6 +8269,44 @@ mod tests {
             }
         }
         assert_eq!(shell_hub_window(0, 0, 0), 0..0);
+    }
+
+    #[test]
+    fn compact_shell_hub_prioritizes_keys_without_changing_rows() {
+        let mut panel = SystemUiState::ControlCenter {
+            entries: vec![
+                ControlEntry::simple(ControlKind::Volume, 50, false),
+                ControlEntry::simple(ControlKind::BarPadding, 5, false),
+            ],
+            selected: 0,
+            armed: false,
+            shell_hub: true,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
+        };
+
+        let wide = panel.overlay_parts();
+        let compact = panel.overlay_parts_with_compact_shell_hub(true);
+        assert!(wide.hint.starts_with("U music"));
+        assert_eq!(compact.hint, "Up/Down   Enter select   Esc close");
+        assert_eq!(wide.items, compact.items);
+        assert_eq!(wide.selected, compact.selected);
+
+        if let SystemUiState::ControlCenter { selected, .. } = &mut panel {
+            *selected = 1;
+        }
+        assert!(panel.overlay_parts().hint.contains("Saved automatically"));
+        assert_eq!(
+            panel.overlay_parts_with_compact_shell_hub(true).hint,
+            "Left/Right or wheel   Enter next   Esc"
+        );
+
+        if let SystemUiState::ControlCenter { armed, .. } = &mut panel {
+            *armed = true;
+        }
+        assert_eq!(
+            panel.overlay_parts_with_compact_shell_hub(true).hint,
+            panel.overlay_parts().hint
+        );
     }
 
     #[test]
