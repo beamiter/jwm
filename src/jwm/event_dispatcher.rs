@@ -7228,6 +7228,7 @@ mod tests {
             selected: 0,
             armed: false,
             shell_hub: false,
+            visible_lines: crate::jwm::features::system_ui::SHELL_HUB_VISIBLE_LINES,
         };
         backend.system_ui_hit = SystemUiHitTarget::Item(0, 0.0);
         send_test_scroll(

@@ -659,6 +659,18 @@ impl Jwm {
             std::time::Instant::now(),
         );
         let viewport = self.system_ui_viewport();
+        let content_scale = if self.features.system_ui.shell_hub_uses_output_scale() {
+            backend.compositor_control_center_scale(viewport)
+        } else {
+            None
+        };
+        if self.features.system_ui.shell_hub_uses_output_scale() {
+            let font_px = crate::backend::compositor_font::ui_font_pixel_size(CONFIG.load().system_ui_font());
+            self.features.system_ui.set_shell_hub_height_budget(
+                content_scale.map(|scale| viewport.height as f32 / scale),
+                font_px,
+            );
+        }
         let window_preview = self
             .features
             .system_ui
@@ -687,7 +699,13 @@ impl Jwm {
             backend.compositor_ensure_minimized_window_visual(window);
         }
         backend.compositor_set_system_ui(active.then(|| {
-            let mut parts = self.features.system_ui.overlay_parts();
+            let mut parts = if content_scale.is_some() {
+                self.features
+                    .system_ui
+                    .overlay_parts_with_compact_shell_hub(true)
+            } else {
+                self.features.system_ui.overlay_parts()
+            };
             if self.features.system_ui.is_control_center() {
                 let config = CONFIG.load();
                 let mut has_glyph =
@@ -784,6 +802,7 @@ impl Jwm {
                 locked: self.features.system_ui.is_locked(),
                 monitor_lock: self.features.system_ui.monitor_lock_target().is_some(),
                 viewport,
+                content_scale,
                 filmstrip: self.features.system_ui.layout_picker().map(|picker| {
                     let now = std::time::Instant::now();
                     LayoutFilmstrip {

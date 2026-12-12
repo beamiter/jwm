@@ -346,13 +346,20 @@ impl WaylandCompositor {
     }
 
     pub(crate) fn set_system_ui(&mut self, overlay: Option<crate::backend::api::SystemUiOverlay>) {
-        if overlay.is_none() || overlay.as_ref().is_some_and(|ui| ui.filmstrip.is_some()) {
+        // The cached hit rectangles describe the painted frame, not the
+        // newly submitted coordinate space. Until the new frame is drawn,
+        // clicks and wheel events must not select a row using the old grid.
+        if overlay.is_none()
+            || overlay.as_ref().is_some_and(|ui| ui.filmstrip.is_some())
+            || Self::system_ui_hit_space_changed(self.system_ui.as_deref(), overlay.as_ref())
+        {
             self.system_ui_hit_geometry = None;
         }
         let viewport_changed = matches!(
             (self.system_ui.as_deref(), overlay.as_ref()),
             (Some(old), Some(new))
                 if old.viewport != new.viewport
+                    || old.content_scale != new.content_scale
                     || old.locked != new.locked
                     || old.monitor_lock != new.monitor_lock
         );
@@ -469,6 +476,25 @@ impl WaylandCompositor {
         false
     }
 
+    pub(super) fn panel_content_space(
+        overlay: &crate::backend::api::SystemUiOverlay,
+    ) -> Option<crate::backend::compositor_common::panel_scale::PanelSpace> {
+        if overlay.locked || overlay.filmstrip.is_some() || overlay.tags_grid.is_some() {
+            return None;
+        }
+        crate::backend::compositor_common::panel_scale::PanelSpace::for_viewport(
+            overlay.viewport.rect(),
+            overlay.content_scale,
+        )
+    }
+
+    fn system_ui_hit_space_changed(
+        old: Option<&crate::backend::api::SystemUiOverlay>,
+        new: Option<&crate::backend::api::SystemUiOverlay>,
+    ) -> bool {
+        old.and_then(Self::panel_content_space) != new.and_then(Self::panel_content_space)
+    }
+
     pub(crate) fn system_ui_hit_test(
         &self,
         x: f64,
@@ -477,9 +503,15 @@ impl WaylandCompositor {
         use crate::backend::api::SystemUiHitTarget;
         use crate::backend::compositor_common::system_ui_panel::Hit;
 
-        match self
-            .system_ui_hit_geometry
-            .map(|geometry| geometry.hit_test(x, y))
+        let (x, y) = match self.system_ui.as_deref().and_then(Self::panel_content_space) {
+            Some(space) => match space.hit_to_logical([x, y]) {
+                Some([x, y]) => (x, y),
+                None if self.system_ui_hit_geometry.is_some() => return SystemUiHitTarget::Outside,
+                None => return SystemUiHitTarget::Unavailable,
+            },
+            None => (x, y),
+        };
+        match self.system_ui_hit_geometry.map(|geometry| geometry.hit_test(x, y))
         {
             Some(Hit::Panel) => SystemUiHitTarget::Panel,
             Some(Hit::Query) => SystemUiHitTarget::Query,
@@ -492,13 +524,18 @@ impl WaylandCompositor {
     }
 
     pub(crate) fn system_ui_scroll_t(&self, y: f64) -> Option<f32> {
+        let y = self.system_ui.as_deref().and_then(Self::panel_content_space)
+            .map_or(y, |space| space.local_y(y));
         self.system_ui_hit_geometry
             .and_then(|geometry| geometry.scroll_t_at(y))
     }
 
     pub(crate) fn system_ui_row_height(&self) -> Option<f64> {
+        let scale = self.system_ui.as_deref().and_then(Self::panel_content_space)
+            .map_or(1.0, |space| f64::from(space.scale()));
         self.system_ui_hit_geometry
             .and_then(|geometry| geometry.row_height())
+            .map(|height| height * scale)
     }
 
     pub(crate) fn push_toast(&mut self, toast: crate::backend::api::ToastNotification) {
@@ -2958,6 +2995,31 @@ mod tests {
     use crate::backend::compositor_common::genie::GenieDirection;
     use crate::backend::wayland_udev::color_pipeline::TransferKind;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn scaled_shell_hub_hit_cache_invalidates_between_coordinate_spaces() {
+        use super::WaylandCompositor;
+        use crate::backend::api::{SystemUiOverlay, SystemUiViewport};
+
+        let legacy = SystemUiOverlay {
+            viewport: SystemUiViewport { x: 0, y: 0, width: 1024, height: 768 },
+            ..Default::default()
+        };
+        let mut scaled = legacy.clone();
+        scaled.content_scale = Some(2.0);
+        let mut selection_only = scaled.clone();
+        selection_only.selected = Some(1);
+        let mut moved = scaled.clone();
+        moved.viewport.x = -1024;
+        let invalidate = |old, new| {
+            WaylandCompositor::system_ui_hit_space_changed(Some(old), Some(new))
+        };
+        assert!(invalidate(&legacy, &scaled));
+        assert!(invalidate(&scaled, &legacy));
+        assert!(invalidate(&scaled, &moved));
+        assert!(!invalidate(&scaled, &selection_only));
+        assert!(!invalidate(&legacy, &legacy));
+    }
 
     fn retained_context(
         render_path_enabled: bool,

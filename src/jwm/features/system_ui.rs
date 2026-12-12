@@ -347,6 +347,7 @@ pub enum SystemUiState {
         /// scrolling viewport. Tests and compact callers can retain the legacy
         /// flat control list by leaving this false.
         shell_hub: bool,
+        visible_lines: usize,
     },
     /// Notifications, Wi-Fi networks, Bluetooth devices, and wallpapers are
     /// all the same panel: a scrolling list with a status line and an
@@ -827,7 +828,29 @@ pub struct BarControls {
     pub padding: i32,
 }
 
-const SHELL_HUB_VISIBLE_LINES: usize = 18;
+pub(crate) const SHELL_HUB_VISIBLE_LINES: usize = 18;
+
+fn shell_hub_row_budget(logical_height: Option<f32>, font_px: f32) -> usize {
+    let Some(height) = logical_height.filter(|h| h.is_finite() && *h > 0.0) else {
+        return SHELL_HUB_VISIBLE_LINES;
+    };
+    let font = if font_px.is_finite() { font_px.clamp(8.0, 96.0) } else { 18.0 };
+    // Reserve title, footer, card padding and dock before the rows.
+    let row = (font * 1.4).ceil();
+    let non_list = 3.0 * row + 46.0;
+    (((height - non_list).max(0.0) / row).floor() as usize).clamp(1, SHELL_HUB_VISIBLE_LINES)
+}
+
+#[cfg(test)]
+#[test]
+fn shell_hub_height_budget_preserves_1x_and_bounds_compact_scaled_height() {
+    assert_eq!(shell_hub_row_budget(None, 18.0), SHELL_HUB_VISIBLE_LINES);
+    assert_eq!(shell_hub_row_budget(Some(384.0), 18.0), 10);
+    assert_eq!(shell_hub_row_budget(Some(384.0), 25.0), 6);
+    assert_eq!(shell_hub_row_budget(Some(32.0), 18.0), 1);
+    assert_eq!(shell_hub_row_budget(Some(f32::INFINITY), 18.0), SHELL_HUB_VISIBLE_LINES);
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlSection {
@@ -897,7 +920,20 @@ type ShellHubRows = (
     Option<crate::backend::api::ScrollWindow>,
 );
 
-fn shell_hub_rows(entries: &[ControlEntry], selected: usize, armed: bool) -> ShellHubRows {
+/// Render and hit-test must use the same visual interval, including the
+/// section headers. A short logical viewport may display fewer rows.
+fn shell_hub_window(total: usize, selected: usize, limit: usize) -> std::ops::Range<usize> {
+    let visible = limit.max(1).min(total);
+    let start = selected.saturating_sub(visible / 2).min(total - visible);
+    start..start + visible
+}
+
+fn shell_hub_rows(
+    entries: &[ControlEntry],
+    selected: usize,
+    armed: bool,
+    limit: usize,
+) -> ShellHubRows {
     if entries.is_empty() {
         return (Vec::new(), None, None);
     }
@@ -925,16 +961,10 @@ fn shell_hub_rows(entries: &[ControlEntry], selected: usize, armed: bool) -> She
         });
     }
 
-    let max_start = all.len().saturating_sub(SHELL_HUB_VISIBLE_LINES);
-    let start = selected_visual
-        .saturating_sub(SHELL_HUB_VISIBLE_LINES / 2)
-        .min(max_start);
     let total = all.len();
-    let items: Vec<String> = all
-        .into_iter()
-        .skip(start)
-        .take(SHELL_HUB_VISIBLE_LINES)
-        .collect();
+    let window = shell_hub_window(total, selected_visual, limit);
+    let start = window.start;
+    let items: Vec<String> = all.into_iter().skip(start).take(window.len()).collect();
     let scroll = crate::backend::api::ScrollWindow {
         first: start,
         visible: items.len(),
@@ -947,6 +977,7 @@ fn shell_hub_entry_at_visible_row(
     entries: &[ControlEntry],
     selected: usize,
     visible_row: usize,
+    limit: usize,
 ) -> Option<usize> {
     if entries.is_empty() {
         return None;
@@ -966,10 +997,11 @@ fn shell_hub_entry_at_visible_row(
         }
         total += 1;
     }
-    let start = selected_visual
-        .saturating_sub(SHELL_HUB_VISIBLE_LINES / 2)
-        .min(total.saturating_sub(SHELL_HUB_VISIBLE_LINES));
-    let wanted = start.checked_add(visible_row)?;
+    let window = shell_hub_window(total, selected_visual, limit);
+    if visible_row >= window.len() {
+        return None;
+    }
+    let wanted = window.start + visible_row;
 
     previous_section = None;
     let mut visual = 0usize;
@@ -1399,11 +1431,13 @@ impl Clone for SystemUiState {
                 selected,
                 armed,
                 shell_hub,
+                visible_lines,
             } => Self::ControlCenter {
                 entries: entries.clone(),
                 selected: *selected,
                 armed: *armed,
                 shell_hub: *shell_hub,
+                visible_lines: *visible_lines,
             },
             Self::ListPanel {
                 list_scroll,
@@ -2053,6 +2087,7 @@ impl SystemUiState {
             selected: 0,
             armed: false,
             shell_hub,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
         }
     }
 
@@ -4010,6 +4045,16 @@ impl SystemUiState {
 
     /// Whether the control center is the panel on screen.
     #[must_use]
+    pub(crate) fn shell_hub_uses_output_scale(&self) -> bool {
+        matches!(self, Self::ControlCenter { shell_hub: true, .. })
+    }
+
+    pub(crate) fn set_shell_hub_height_budget(&mut self, logical_height: Option<f32>, font_px: f32) {
+        if let Self::ControlCenter { shell_hub: true, visible_lines, .. } = self {
+            *visible_lines = shell_hub_row_budget(logical_height, font_px);
+        }
+    }
+
     pub fn is_control_center(&self) -> bool {
         matches!(self, Self::ControlCenter { .. })
     }
@@ -4586,10 +4631,11 @@ impl SystemUiState {
                 entries,
                 selected,
                 shell_hub,
+                visible_lines,
                 ..
             } => {
                 if *shell_hub {
-                    shell_hub_entry_at_visible_row(entries, *selected, visual_row)
+                    shell_hub_entry_at_visible_row(entries, *selected, visual_row, *visible_lines)
                 } else {
                     (visual_row < entries.len()).then_some(visual_row)
                 }
@@ -4942,10 +4988,11 @@ impl SystemUiState {
                 selected,
                 armed,
                 shell_hub,
+                visible_lines,
             } => {
                 *armed = false;
                 let rows = if *shell_hub {
-                    SHELL_HUB_VISIBLE_LINES / 2
+                    (*visible_lines / 2).max(1)
                 } else {
                     entries.len().max(1)
                 };
@@ -5304,13 +5351,17 @@ impl SystemUiState {
     /// panel without icons publishes `None`, which is what keeps a stale band
     /// from ever attaching to a text-only overlay.
     pub fn overlay_parts(&self) -> OverlayParts {
-        let parts = self.build_overlay_parts();
+        self.overlay_parts_with_compact_shell_hub(false)
+    }
+
+    pub(crate) fn overlay_parts_with_compact_shell_hub(&self, compact: bool) -> OverlayParts {
+        let parts = self.build_overlay_parts(compact);
         crate::backend::compositor_common::row_icons::publish(&parts.items, parts.icons.as_deref());
         parts
     }
 
     /// Structured overlay content: the pure half of [`Self::overlay_parts`].
-    fn build_overlay_parts(&self) -> OverlayParts {
+    fn build_overlay_parts(&self, compact_shell_hub: bool) -> OverlayParts {
         match self {
             Self::Inactive => OverlayParts::default(),
             // The film strip draws its own panel. Only the words come from
@@ -5575,9 +5626,10 @@ impl SystemUiState {
                 selected,
                 armed,
                 shell_hub,
+                visible_lines,
             } => {
                 let (items, visual_selection, scroll) = if *shell_hub {
-                    shell_hub_rows(entries, *selected, *armed)
+                    shell_hub_rows(entries, *selected, *armed, *visible_lines)
                 } else {
                     (
                         entries
@@ -5610,7 +5662,14 @@ impl SystemUiState {
                         "Click/Enter  confirm    Esc  back".into()
                     } else if entries.get(*selected).is_some_and(|entry| matches!(entry.kind,
                         ControlKind::BarPosition | ControlKind::BarThickness | ControlKind::BarPadding)) {
-                        "\u{f060}/\u{f061} / wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
+                        if *shell_hub && compact_shell_hub {
+                            "Left/Right or wheel   Enter next   Esc".into()
+                        } else {
+                            "\u{f060}/\u{f061} / wheel  adjust    Click/Enter  next    Saved automatically    Esc".into()
+                        }
+                    } else if *shell_hub && compact_shell_hub {
+                        // Keep navigation visible when the panel has less logical width.
+                        "Up/Down   Enter select   Esc close".into()
                     } else if *shell_hub {
                         "U music  V video  A apps  N notices  C clipboard  D calendar  W wallpaper  T theme    \u{f062}/\u{f063}  Enter  Esc"
                             .into()
@@ -5880,7 +5939,7 @@ impl SystemUiState {
         {
             return monitor_layout_overlay(entries, *selected, *reference, message);
         }
-        let parts = self.build_overlay_parts();
+        let parts = self.build_overlay_parts(false);
         if !parts.title.is_empty() || !parts.items.is_empty() {
             let mut out = format!("{}\n\n", parts.title);
             if let Some(query) = &parts.query {
@@ -8169,6 +8228,88 @@ mod tests {
     }
 
     #[test]
+    fn shell_hub_compact_window_keeps_painted_rows_and_pointer_targets_aligned() {
+        let entries = [
+            ControlKind::NightLight,
+            ControlKind::DoNotDisturb,
+            ControlKind::Caffeine,
+            ControlKind::Volume,
+            ControlKind::Brightness,
+            ControlKind::BarPosition,
+            ControlKind::Cpu,
+            ControlKind::Memory,
+            ControlKind::LockScreen,
+            ControlKind::Session,
+        ]
+        .map(|kind| ControlEntry::simple(kind, 50, false));
+        let (all, _, _) = shell_hub_rows(&entries, 0, false, usize::MAX);
+        let mut expected = Vec::new();
+        let mut next = 0;
+        for row in &all {
+            if row.trim_start().starts_with('\u{2500}') {
+                expected.push(None);
+            } else {
+                expected.push(Some(next));
+                next += 1;
+            }
+        }
+        for limit in [0, 1, 3, 8, SHELL_HUB_VISIBLE_LINES, usize::MAX] {
+            for selected in 0..entries.len() {
+                let (items, selected_visual, scroll) = shell_hub_rows(&entries, selected, false, limit);
+                let scroll = scroll.unwrap();
+                assert_eq!(items.len(), scroll.visible);
+                assert_eq!(&items[..], &all[scroll.first..scroll.first + scroll.visible]);
+                let picked = |row| shell_hub_entry_at_visible_row(&entries, selected, row, limit);
+                assert_eq!(picked(selected_visual.unwrap()), Some(selected));
+                for row in 0..items.len() {
+                    assert_eq!(picked(row), expected[scroll.first + row]);
+                }
+                assert_eq!(picked(items.len()), None);
+                assert_eq!(picked(usize::MAX), None);
+            }
+        }
+        assert_eq!(shell_hub_window(0, 0, 0), 0..0);
+    }
+
+    #[test]
+    fn compact_shell_hub_prioritizes_keys_without_changing_rows() {
+        let mut panel = SystemUiState::ControlCenter {
+            entries: vec![
+                ControlEntry::simple(ControlKind::Volume, 50, false),
+                ControlEntry::simple(ControlKind::BarPadding, 5, false),
+            ],
+            selected: 0,
+            armed: false,
+            shell_hub: true,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
+        };
+
+        let wide = panel.overlay_parts();
+        let compact = panel.overlay_parts_with_compact_shell_hub(true);
+        assert!(wide.hint.starts_with("U music"));
+        assert_eq!(compact.hint, "Up/Down   Enter select   Esc close");
+        assert_eq!(wide.items, compact.items);
+        assert_eq!(wide.selected, compact.selected);
+
+        if let SystemUiState::ControlCenter { selected, .. } = &mut panel {
+            *selected = 1;
+        }
+        assert!(panel.overlay_parts().hint.contains("Saved automatically"));
+        assert_eq!(
+            panel.overlay_parts_with_compact_shell_hub(true).hint,
+            "Left/Right or wheel   Enter next   Esc"
+        );
+
+        if let SystemUiState::ControlCenter { armed, .. } = &mut panel {
+            *armed = true;
+        }
+        assert_eq!(
+            panel.overlay_parts_with_compact_shell_hub(true).hint,
+            panel.overlay_parts().hint
+        );
+    }
+
+    #[test]
     fn pointer_rows_skip_shell_headings() {
         let mut panel = SystemUiState::ControlCenter {
             entries: vec![
@@ -8178,6 +8319,7 @@ mod tests {
             selected: 0,
             armed: false,
             shell_hub: true,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
         };
 
         // SOUND & DISPLAY heading, Volume, SYSTEM heading, Battery.
