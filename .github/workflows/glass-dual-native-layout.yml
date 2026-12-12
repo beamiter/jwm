@@ -1,4 +1,4 @@
-name: Glass mixed-scale Notification Center readability
+name: Combined Glass product on isolated mixed-scale Wayland
 on:
   pull_request:
     paths:
@@ -24,9 +24,9 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "8b84cd0ca41f1828904f30242289ceaf3b50a010"
+          test "$(git show -s --format=%P HEAD)" = "98b7b8fb844576063e37c2a0465bea3bd156d4f4 daad6715e74e4610a81d8bf56c7e479c81823da1"
           git merge-base --is-ancestor "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/probe-native-dual-glass.py')"
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/glass-dual-native-layout.yml'
           git merge-base --is-ancestor "61649b30800280408b04ff867e25c37e417c964c" HEAD
           test "$(git diff --name-only "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/fixtures/private-brightnessctl.py' 'scripts/fixtures/private-glass-evdev.py' 'scripts/fixtures/private-wpctl-volume.py' 'scripts/fixtures/vkms-authorized-output-metadata.patch' 'scripts/probe-jwm-dual-vkms-session.sh' 'scripts/probe-native-dual-glass.py' 'scripts/probe-vkms-dual-layout.c')"
           root="$RUNNER_TEMP/dual-vkms-proof"
@@ -51,18 +51,17 @@ jobs:
           cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-dual-layout.c \
              "$protocol/output-client.c" -o scripts/.probe-vkms-dual-layout $(pkg-config --cflags --libs wayland-client)
           product="$RUNNER_TEMP/dual-vkms-product"
-          git worktree add --detach "$product" "61649b30800280408b04ff867e25c37e417c964c"
-          test "$(git -C "$product" rev-parse HEAD)" = "61649b30800280408b04ff867e25c37e417c964c"
+          git worktree add --detach "$product" "daad6715e74e4610a81d8bf56c7e479c81823da1"
+          test "$(git -C "$product" rev-parse HEAD)" = "daad6715e74e4610a81d8bf56c7e479c81823da1"
+          test "$(git -C "$product" rev-parse HEAD^)" = "037f2040b215b68b76d52b479f2d94eef321b5b3"
+          test "$(git -C "$product" rev-parse "HEAD^{tree}")" = "05c4cb6cc65061f47a321affcc56bce690071e87"
+          test "$(git -C "$product" diff --name-only HEAD^ HEAD | wc -l)" -eq 25
+          test "$(git -C "$product" diff --name-only HEAD^ HEAD -- crates/jwm_apps)" = ""
+          { git -C "$product" rev-parse HEAD^; git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; } > "$root/exact-product.txt"
           patch="$PWD/scripts/fixtures/vkms-authorized-output-metadata.patch"
           git -C "$product" apply --check "$patch"
           git -C "$product" apply "$patch"
           test "$(git -C "$product" diff --name-only)" = src/backend/wayland_udev/backend.rs
-          git show -s --format=%P c7ac3707c9c5654aed06157f58788c3ed81dc273 | grep -Fx f1b5f5ee98d88eef7d382fc7429a6010a575251b
-          test "$(git diff --name-only f1b5f5ee98d88eef7d382fc7429a6010a575251b c7ac3707c9c5654aed06157f58788c3ed81dc273)" = src/jwm/features/system_ui.rs
-          git diff --binary f1b5f5ee98d88eef7d382fc7429a6010a575251b c7ac3707c9c5654aed06157f58788c3ed81dc273 -- src/jwm/features/system_ui.rs > "$root/notification-only.patch"
-          git -C "$product" apply --check "$root/notification-only.patch"
-          git -C "$product" apply "$root/notification-only.patch"
-          test "$(git -C "$product" diff --name-only)" = "$(printf '%s\n' src/backend/wayland_udev/backend.rs src/jwm/features/system_ui.rs)"
           git -C "$product" diff --check
           git -C "$product" diff > "$root/isolated-fixture.diff"
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
