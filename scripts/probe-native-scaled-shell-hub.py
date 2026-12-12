@@ -199,6 +199,25 @@ def exercise():
                 for dim in ("height", "width"):
                     ratio = b[key][dim] / a[key][dim]
                     assert abs(ratio - scale) <= .18 and ratio > 1.06, (key, dim, a, b)
+        # Compare alternate surfaces without changing geometry or input.
+        def sample(label):
+            with Image.open(output / f"hub-{label}.png") as image:
+                pixels = list(image.convert("RGB").crop((475, 60, 550, 83)).getdata())
+            channels = [round(sum(rgb[i] for rgb in pixels) / len(pixels), 3) for i in range(3)]
+            return {"rgb": channels, "luma": round(sum(c * w for c, w in zip(channels, (.2126, .7152, .0722))), 3)}
+
+        surfaces = {"glass-dark": sample("fractional-1.5")}
+        for theme in ("glass", "paper", "glass-dark"):
+            ipc("command", "set_config", {"key": "appearance.ui_theme", "value": theme})
+            wait("requested surface theme", lambda: ipc("query", "get_ui_theme")["theme"] == theme)
+            label = f"surface-{theme}"
+            evidence = report["observations"][label] = measure(label, 1.5)
+            assert evidence["title"] and evidence["notifications"] and evidence["footer"]["Esc"]
+            surfaces[theme + "-rechecked" if theme == "glass-dark" else theme] = sample(label)
+        for theme in ("glass", "paper"):
+            assert surfaces[theme]["luma"] >= surfaces["glass-dark"]["luma"] + 25, surfaces
+        assert all(abs(a - b) <= 2 for a, b in zip(surfaces["glass-dark"]["rgb"], surfaces["glass-dark-rechecked"]["rgb"])), surfaces
+        report["surfaces_1_5"] = surfaces
         default_font = ipc("query", "get_config")["system_ui_font"]
         report["font_testing"] = {"default": default_font, "theme": "glass-dark", "scale": 1.5}
         try:
