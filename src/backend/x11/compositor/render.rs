@@ -3423,9 +3423,16 @@ impl<C: CompositorConnection> Compositor<C> {
                         content_a * 0.58,
                     );
                 }
+                // Do not let subpixel settling make a static high contrast
+                // perimeter shimmer. Keep continuous motion during the spring.
+                let (edge_x, edge_y) = if moving {
+                    (knob_x, sy + 2.0)
+                } else {
+                    (knob_x.round(), (sy + 2.0).round())
+                };
                 self.sysui_stroke_rounded(
-                    knob_x,
-                    sy + 2.0,
+                    edge_x,
+                    edge_y,
                     size,
                     size,
                     size * 0.5,
