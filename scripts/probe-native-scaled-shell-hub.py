@@ -199,6 +199,21 @@ def exercise():
                 for dim in ("height", "width"):
                     ratio = b[key][dim] / a[key][dim]
                     assert abs(ratio - scale) <= .18 and ratio > 1.06, (key, dim, a, b)
+        default_font = ipc("query", "get_config")["system_ui_font"]
+        report["font_testing"] = {"default": default_font, "theme": "glass-dark", "scale": 1.5}
+        try:
+            for font in ("Sans 24", "Sans 32"):
+                ipc("command", "set_config", {"key": "appearance.system_ui_font", "value": font})
+                wait("requested screen font", lambda: ipc("query", "get_config")["system_ui_font"] == font)
+                label = "font-" + font.rsplit(" ", 1)[1]
+                report["observations"][label] = measure(label, 1.5)
+            before = report["observations"]["fractional-1.5"]["notifications"]
+            big = report["observations"]["font-24"]["notifications"]
+            largest = report["observations"]["font-32"]["notifications"]
+            assert before["height"] + 3 <= big["height"] and big["height"] + 3 <= largest["height"], (before, big, largest)
+        finally:
+            ipc("command", "set_config", {"key": "appearance.system_ui_font", "value": default_font})
+            wait("restored font", lambda: ipc("query", "get_config")["system_ui_font"] == default_font)
         apply_scale(1)
         c = report["observations"]["restored"] = measure("restored", 1)
         for key in ("title", "notifications"):
