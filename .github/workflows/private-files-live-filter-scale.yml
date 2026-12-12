@@ -1,4 +1,4 @@
-name: Files native icon and label setters with observer controls
+name: Files native default-list on-demand filename tooltip comparison
 on:
   pull_request:
     paths:
@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-      - name: Build one exact Files release probe and split work by phase
+      - name: Build and measure exact Files revisions
         shell: bash
         env:
           EXACT: ${{ github.event.pull_request.head.sha }}
@@ -25,18 +25,20 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
-          baseline=f1b5f5ee98d88eef7d382fc7429a6010a575251b
+          baseline=037f2040b215b68b76d52b479f2d94eef321b5b3
+          candidate=83c681b9772414c618dd9d13dc3e7b65d7b39725
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^)" = "b4e6c1c1c7d096e88425dabf7b9e730eeee9df28"
+          test "$(git show -s --format=%P HEAD)" = "2a4fd91ab0f6cce90e84dc8449987484fc84bdfb $candidate"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
-          test "$(git rev-parse "$master^")" = "$baseline"
+          test "$(git rev-parse "$candidate^")" = "$baseline"
+          test "$(git diff --name-only "$baseline" "$candidate")" = crates/jwm_files/src/primary_list.rs
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11
           pkg-config --exists 'gstreamer-1.0 >= 1.20' gstreamer-app-1.0 gstreamer-video-1.0
           root="$RUNNER_TEMP/files-live-scale"
           evidence="$root/receipt"
           mkdir -p "$evidence"
-          { printf '%s\n' "$master" "$baseline" "$EXACT"; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$evidence/provenance.txt"
+          { printf '%s\n' "$candidate" "$baseline" "$EXACT"; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$evidence/provenance.txt"
           rel=crates/jwm_files/src/find_selection_acceptance/live_filter_bench.rs
           git show "$master:$rel" > "$root/native-original.rs"
           python3 - "$root" <<'PY'
@@ -62,163 +64,20 @@ jobs:
                 'start.elapsed() < Duration::from_secs(8)', 'start.elapsed() < Duration::from_secs(30)')
           (root/"native-scaled.rs").write_text(code)
           PY
-          ws="$root/current"
-          git worktree add --detach "$ws" "$master"
-          test "$(git -C "$ws" rev-parse HEAD)" = "$master"
-          test -z "$(git -C "$ws" status --porcelain)"
-          cp "$root/native-scaled.rs" "$ws/$rel"
-          python3 - "$ws" "$evidence" <<'PY'
-          import difflib,pathlib,sys
-          root,evidence=map(pathlib.Path,sys.argv[1:])
-          p=root/"crates/jwm_files/src/find_in_folder.rs"
-          original=p.read_text()
-          s=original
-          def replace(old,new):
-              global s
-              assert s.count(old)==1,old
-              s=s.replace(old,new,1)
-          replace("        let total = source.len();\n        let worker = gio::spawn_blocking(move || {",
-              "        let total = source.len();\n"
-              "        let requested_at = (projecting && std::env::var_os(\"JWM_TEST_FILTER_PHASES\").as_deref() == Some(std::ffi::OsStr::new(\"1\")))\n"
-              "            .then(std::time::Instant::now);\n"
-              "        let worker = gio::spawn_blocking(move || {\n"
-              "            let started_at = requested_at.map(|_| std::time::Instant::now());")
-          replace("            result\n        });\n        let weak = Rc::downgrade(self);",
-              "            let detail = requested_at.zip(started_at).map(|(request, start)| {\n"
-              "                let done = std::time::Instant::now();\n"
-              "                ((start-request).as_micros(), (done-start).as_micros(), done)\n"
-              "            });\n"
-              "            (result, detail)\n        });\n        let weak = Rc::downgrade(self);")
-          replace("            let received = worker.await;",
-              "            let received = worker.await;\n"
-              "            let main_at = requested_at.map(|_| std::time::Instant::now());")
-          replace("            let Ok(Ok(result)) = received else {","            let Ok((Ok(result), detail)) = received else {")
-          replace("            let rows = match result {","            let swap_at = main_at.map(|_| std::time::Instant::now());\n            let rows = match result {")
-          replace("            if finder.requests.borrow().generation != generation {\n                return;\n            }\n            let count = rows.len();",
-              "            let swapped_at = swap_at.map(|_| std::time::Instant::now());\n"
-              "            if finder.requests.borrow().generation != generation {\n"
-              "                return;\n            }\n            let count = rows.len();")
-          replace("                finder.apply(intent);\n            }\n        });",
-              "                finder.apply(intent);\n            }\n"
-              "            if let (Some((queue, classify, finished)), Some(main), Some(swap), Some(swapped)) = (detail, main_at, swap_at, swapped_at) {\n"
-              "                let end = std::time::Instant::now();\n"
-              "                println!(\"filter-phases entries={total} matches={count} queue_us={queue} classify_us={classify} wake_us={} validate_us={} swap_us={} publish_us={}\",\n"
-              "                    (main-finished).as_micros(), (swap-main).as_micros(), (swapped-swap).as_micros(), (end-swapped).as_micros());\n"
-              "            }\n        });")
-          p.write_text(s)
-          patches=list(difflib.unified_diff(original.splitlines(True),s.splitlines(True),str(p),str(p)))
-          row=root/"crates/jwm_files/src/row_model.rs"
-          unmodified=row.read_text()
-          text=unmodified
-          def exact(s,old,new):
-              assert s.count(old)==1,old
-              return s.replace(old,new,1)
-          text=exact(text,"#[derive(Default)]\nstruct CutVisuals",'''// Temporary isolated measurement. Nested callback durations are not additive.
-          thread_local! {
-              static FACTORY_COST: std::cell::Cell<Option<[[u64; 2]; 18]>> =
-                  const { std::cell::Cell::new(None) };
-          }
-
-          thread_local! {
-              static DETAILED_COST: bool = std::env::var_os("JWM_TEST_BIND_DETAIL").as_deref() == Some(std::ffi::OsStr::new("1"));
-          }
-
-          pub(crate) struct FactoryCost(
-              Option<(usize, std::time::Instant)>
-          );
-
-          pub(crate) fn factory_cost(index: usize) -> FactoryCost {
-              FactoryCost((FACTORY_COST.with(|slot| slot.get().is_some())
-                  && (index < 8 || DETAILED_COST.with(|enabled| *enabled)))
-                  .then(|| (index, std::time::Instant::now())))
-          }
-
-          impl Drop for FactoryCost {
-              fn drop(&mut self) {
-                  if let Some((i, start)) = self.0 {
-                      FACTORY_COST.with(|slot| {
-                          if let Some(mut metrics) = slot.get() {
-                              metrics[i][0] += 1;
-                              metrics[i][1] += start.elapsed().as_nanos() as u64;
-                              slot.set(Some(metrics));
-                          }
-                      });
-                  }
-              }
-          }
-
-          #[derive(Default)]
-          struct CutVisuals''')
-          text=exact(text,"        fn item(&self, position: u32) -> Option<glib::Object> {",
-                          "        fn item(&self, position: u32) -> Option<glib::Object> {\n            let _cost = super::factory_cost(0);")
-          text=exact(text,"            let entry = state.entries.get(position as usize)?;",
-                          "            let entry = state.entries.get(position as usize)?;\n            let _miss = super::factory_cost(1);")
-          text=exact(text,"            self.items_changed(0, old_count, new_count);",
-                          "            let measure = started.is_some() && FACTORY_COST.with(|slot| {\n"
-                          "                if slot.get().is_some() { return false; }\n"
-                          "                slot.set(Some([[0; 2]; 18]));\n"
-                          "                true\n"
-                          "            });\n"
-                          "            self.items_changed(0, old_count, new_count);\n"
-                          "            if measure {\n"
-                          "                let metrics = FACTORY_COST.with(|slot| slot.take().unwrap());\n"
-                          "                eprintln!(\"files-list-cost old_rows={old_count} new_rows={new_count} metrics={metrics:?}\");\n"
-                          "            }")
-          text=exact(text,'        image.set_css_classes(&["jwm-file-icon", self.class]);\n        image.set_icon_name(Some(self.name));',
-                          '        let _css = factory_cost(13);\n'
-                          '        image.set_css_classes(&["jwm-file-icon", self.class]);\n'
-                          '        drop(_css);\n'
-                          '        let _name = factory_cost(14);\n'
-                          '        image.set_icon_name(Some(self.name));')
-          row.write_text(text)
-          patches.extend(difflib.unified_diff(unmodified.splitlines(True),text.splitlines(True),str(row),str(row)))
-          for module,start_index in (("primary_list.rs",2),("grid.rs",5)):
-              path=root/f"crates/jwm_files/src/{module}"
-              source=path.read_text()
-              text=source
-              for i,event in enumerate(("setup","bind","unbind"),start_index):
-                  needle=f"factory.connect_{event}("
-                  assert text.count(needle)==1,(module,event)
-                  offset=text.index("move |_, object| {",text.index(needle))+len("move |_, object| {")
-                  text=text[:offset]+f"\n            let _cost = crate::row_model::factory_cost({i});"+text[offset:]
-              if module=="primary_list.rs":
-                  before=text.index("fn bind_row(")
-                  end=text.index("pub(super) fn bind_details(",before)
-                  func=text[before:end]
-                  boundaries=[
-                      '    if row.hidden {',
-                      '    crate::row_model::bind_cut_visual(child, &row.path);',
-                      '    row.icon.apply(&icon);',
-                      '    bind_details(',
-                      '    if let Some(tags) = child.last_child().and_downcast::<gtk::Box>()',
-                  ]
-                  for bucket,needle in enumerate(boundaries,8):
-                      assert func.count(needle)==1,(bucket,needle)
-                      finish=f"    drop(_section_{bucket-1});\n" if bucket>8 else ""
-                      func=func.replace(needle,finish+f"    let _section_{bucket} = crate::row_model::factory_cost({bucket});\n"+needle,1)
-                  pair='    name.set_text(&row.list_label());\n    name.set_tooltip_text(Some(&row.name));'
-                  funcs=('    let _derive_name = crate::row_model::factory_cost(15);\n'
-                         '    let list_label = row.list_label();\n'
-                         '    drop(_derive_name);\n'
-                         '    let _label_set = crate::row_model::factory_cost(16);\n'
-                         '    name.set_text(&list_label);\n'
-                         '    drop(_label_set);\n'
-                         '    let _tooltip = crate::row_model::factory_cost(17);\n'
-                         '    name.set_tooltip_text(Some(&row.name));\n'
-                         '    drop(_tooltip);')
-                  func=exact(func,pair,funcs)
-                  text=text[:before]+func+text[end:]
-              path.write_text(text)
-              patches.extend(difflib.unified_diff(source.splitlines(True),text.splitlines(True),str(path),str(path)))
-          (evidence/"factory-instrumentation.diff").write_text("".join(patches))
-          (evidence/"phase-instrumentation.diff").write_text("".join(difflib.unified_diff(original.splitlines(True),s.splitlines(True),str(p),str(p))))
-          PY
-          diff -u <(printf '%s\n' crates/jwm_files/src/find_in_folder.rs "$rel" crates/jwm_files/src/grid.rs crates/jwm_files/src/primary_list.rs crates/jwm_files/src/row_model.rs) <(git -C "$ws" diff --name-only)
-          (cd "$ws/crates/jwm_files"; cargo test --locked --release --bin jwm-files --no-run \
-              --target-dir "$root/target" --message-format json) > "$evidence/candidate-build.jsonl"
-          exe=$(python3 -c 'import json,sys; a=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="jwm-files" and x.get("executable")]; assert len(a)==1,a; print(a[0])' "$evidence/candidate-build.jsonl")
-          cp "$exe" "$root/phase.bin"
-          sha256sum "$root/phase.bin" "$root/native-scaled.rs" > "$evidence/binary-and-harness.sha256"
+          for arm in baseline current; do
+            if [[ "$arm" == baseline ]]; then rev="$baseline"; else rev="$candidate"; fi
+            ws="$root/$arm"
+            git worktree add --detach "$ws" "$rev"
+            test "$(git -C "$ws" rev-parse HEAD)" = "$rev"
+            test -z "$(git -C "$ws" status --porcelain)"
+            cp "$root/native-scaled.rs" "$ws/$rel"
+            test "$(grep -Fc 'mod live_filter_bench;' "$ws/crates/jwm_files/src/find_selection_acceptance.rs")" -eq 1
+            (cd "$ws/crates/jwm_files"; cargo test --locked --release --bin jwm-files --no-run                 --target-dir "$root/target" --message-format json) > "$evidence/$arm-build.jsonl"
+            exe=$(python3 -c 'import json,sys; a=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="jwm-files" and x.get("executable")]; assert len(a)==1,a; print(a[0])' "$evidence/$arm-build.jsonl")
+            cp "$exe" "$root/$arm.bin"
+            sha256sum "$root/$arm.bin" >> "$evidence/binaries.sha256"
+          done
+          sha256sum "$root/native-original.rs" "$root/native-scaled.rs" > "$evidence/harness.sha256"
           python3 - "$root" "$evidence" <<'PY'
           import collections,json,math,os,pathlib,re,statistics,subprocess,sys,tempfile
           root, evidence=map(pathlib.Path,sys.argv[1:])
@@ -226,23 +85,21 @@ jobs:
           os.sched_setaffinity(0,set(cpus))
           test="find_selection_acceptance::live_filter_bench::native_live_filter_timing"
           pattern=re.compile(r"^live-filter kind=(code|documents) sample=(\d+) entries=(\d+) matches=(\d+) blocked_us=(\d+) usable_us=(\d+) exact=1$")
-          phase_pattern=re.compile(r"^filter-phases entries=(\d+) matches=(\d+) queue_us=(\d+) classify_us=(\d+) wake_us=(\d+) validate_us=(\d+) swap_us=(\d+) publish_us=(\d+)$")
-          phases=[]
           records=[]
           for size in (10000,100000):
-              for block,order in enumerate((("off","coarse","full"),("coarse","full","off"),("full","off","coarse"),
-                                            ("full","coarse","off"),("off","full","coarse"),("coarse","off","full"))):
+              for block in range(6):
+                  order=("baseline","current") if block%2==0 else ("current","baseline")
                   for arm in order:
                       log=evidence/f"{size}-{block}-{arm}.log"
                       with tempfile.TemporaryDirectory(prefix="jwm-files-scale-",dir=root) as temp:
-                          env={**os.environ,"HOME":temp,"JWM_TEST_FILTER_ENTRIES":str(size),"TMPDIR":temp,"JWM_TEST_FILTER_PHASES":str(int(arm!="off")),"JWM_FILE_LIST_TRACE":str(int(arm!="off")),"JWM_TEST_BIND_DETAIL":str(int(arm=="full")),
+                          env={**os.environ,"HOME":temp,"JWM_TEST_FILTER_ENTRIES":str(size),"TMPDIR":temp,"TZ":"Etc/UTC",
                                "GDK_BACKEND":"x11","GSK_RENDERER":"cairo","GTK_A11Y":"none",
                                "GIO_USE_VFS":"local","GIO_USE_VOLUME_MONITOR":"unix"}
                           for key in ("CONFIG","STATE","CACHE","DATA"):
                               env[f"XDG_{key}_HOME"]=str(pathlib.Path(temp)/key.lower())
                           with log.open("w") as f:
                               run=subprocess.run(["dbus-run-session","--","xvfb-run","-a","-s",
-                                  "-screen 0 1280x800x24 -nolisten tcp -noreset", str(root/"phase.bin"),
+                                  "-screen 0 1280x800x24 -nolisten tcp -noreset", str(root/f"{arm}.bin"),
                                   test, "--exact","--ignored","--nocapture"],env=env,stdout=f,stderr=subprocess.STDOUT,
                                   timeout=180)
                           text=log.read_text()
@@ -256,51 +113,6 @@ jobs:
                                            "blocked_us":int(blocked),"usable_us":int(usable),"block":block,"arm":arm})
                       assert len(data)==16 and len({(x["kind"],x["sample"]) for x in data})==16, text[-4000:]
                       records+=data
-                      observed=[]
-                      notes=[]
-                      costs=[]
-                      notification=re.compile(r"^files-list-model old_rows=(\d+) new_rows=(\d+) replace_notify_ms=([\d.]+)$")
-                      cost_line=re.compile(r"^files-list-cost old_rows=(\d+) new_rows=(\d+) metrics=(\[.*\])$")
-                      for line in text.splitlines():
-                          if m:=cost_line.fullmatch(line):
-                              a,b,values=m.groups()
-                              metrics=json.loads(values)
-                              assert len(metrics)==18 and all(len(x)==2 and min(x)>=0 for x in metrics)
-                              if arm=="coarse": assert not any(n for pair in metrics[8:] for n in pair)
-                              costs.append((int(a),int(b),metrics))
-                          if m:=notification.fullmatch(line):
-                              a,b,value=m.groups()
-                              notes.append((int(a),int(b),round(float(value)*1000)))
-                          if m:=phase_pattern.fullmatch(line):
-                              steps=tuple(notes[-2:])
-                              observed.append((tuple(map(int,m.groups())),steps,tuple(costs[-2:])))
-                              notes=[]
-                              costs=[]
-                      if arm=="off":
-                          assert not observed and not notes and not costs
-                      else:
-                          assert len(observed)==18, (size,block,len(observed),text[-3500:])
-                          before=size
-                          for k,((n,count,*durations),steps,costs) in enumerate(observed):
-                              kind=("code","documents")[k%2]
-                              assert n==size and count==size*(2 if kind=="code" else 3)//5
-                              assert len(steps)==2 and steps[0][:2]==(before,0) and steps[1][:2]==(0,count), (steps,before,count)
-                              assert len(costs)==2 and [x[:2] for x in costs]==[x[:2] for x in steps], (costs,steps)
-                              before=count
-                              remove_us,add_us=steps[0][2],steps[1][2]
-                              if k>=2:
-                                  sample=data[k-2]
-                                  assert sample["kind"]==kind and sample["sample"]==k//2
-                                  timing=dict(zip(("queue_us","classify_us","wake_us","validate_us","swap_us","publish_us"),durations,strict=True))
-                                  assert remove_us+add_us<=timing["swap_us"]+3, (timing,steps)
-                                  if arm=="full":
-                                      measured=costs[1][2]
-                                      assert measured[3][0]>0 and all(0<item[0]<=measured[3][0] for item in measured[8:]),measured
-                                      assert sum(item[1] for item in measured[8:13])<=measured[3][1],measured
-                                      assert sum(item[1] for item in measured[13:])<=measured[10][1],measured
-                                  phases.append({**sample,**timing,"remove_us":remove_us,"add_us":add_us,
-                                                 "swap_other_us":max(0,timing["swap_us"]-remove_us-add_us),"remove_cost":costs[0][2],"add_cost":costs[1][2]})
-          (evidence/"phases.jsonl").write_text("".join(json.dumps(x)+"\n" for x in phases))
           (evidence/"raw.jsonl").write_text("".join(json.dumps(x)+"\n" for x in records))
           groups=collections.defaultdict(list)
           for r in records:
@@ -312,23 +124,13 @@ jobs:
               for metric in ("blocked_us","usable_us"):
                   v=sorted(row[metric] for row in rows)
                   result["/".join(map(str,key))][metric]={"p50":statistics.median(v),"p95":v[math.ceil(.95*len(v))-1]}
-          phase_groups=collections.defaultdict(list)
-          for r in phases:
-              phase_groups[(r["entries"],r["kind"],r["arm"])].append(r)
-          phase_summary={}
-          for group,v in phase_groups.items():
-              assert len(v)==48
-              phase_summary["/".join(map(str,group))]={k:statistics.median(r[k] for r in v)
-                  for k in ("queue_us","classify_us","wake_us","validate_us","swap_us","publish_us","usable_us","remove_us","add_us","swap_other_us")}
-          names=("row_item","row_miss","list_setup","list_bind","list_unbind","grid_setup","grid_bind","grid_unbind","style","cut","icon_and_name","details_and_kind","tag_dots","icon_css_classes","icon_name","derive_label","set_label","set_tooltip")
-          factory_summary={"/".join(map(str,g)):{name:{"count_p50":statistics.median(r["add_cost"][i][0] for r in v),"time_us_p50":statistics.median(r["add_cost"][i][1] for r in v)/1000} for i,name in enumerate(names)} for g,v in phase_groups.items()}
-          data={"scope":"single release Xvfb binary, phase tracing off/coarse/full; no physical input/paint","factories":factory_summary,"cpus":cpus,"groups":result,"phases":phase_summary}
+          data={"scope":"release GTK default-list only; private Xvfb; exact names; no pointer, accessibility or paint acceptance","cpus":cpus,"groups":result}
           (evidence/"summary.json").write_text(json.dumps(data,indent=2)+"\n")
           print(json.dumps(data,indent=2))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-live-filter-native-icon-label-setters
+          name: files-live-filter-lazy-name-tooltip
           path: ${{ runner.temp }}/files-live-scale/receipt
           if-no-files-found: warn
