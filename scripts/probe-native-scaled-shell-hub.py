@@ -151,15 +151,15 @@ def exercise():
         time.sleep(.7)
         png = capture(label, scale)
         title = bounds_for(png, "JWM")
-        apps = bounds_for(png, "Applications")
-        assert title and apps, (label, title, apps)
-        assert title["top"] < apps["top"], (label, title, apps)
-        for bbox in (title, apps):
+        body = bounds_for(png, "Notifications")
+        assert title and body, (label, title, body)
+        assert title["top"] < body["top"], (label, title, body)
+        for bbox in (title, body):
             assert 0 <= bbox["left"] < bbox["left"] + bbox["width"] <= 1024
             assert 0 <= bbox["top"] < bbox["top"] + bbox["height"] <= 768
         ipc("command", "control_center")
         wait("closed Shell Hub", lambda: not ipc("query", "get_system_ui")["active"])
-        return {"title": title, "apps": apps, "output_scale": scale}
+        return {"title": title, "notifications": body, "output_scale": scale}
 
     scaler = str(Path(__file__).resolve().with_name(".probe-vkms-output-scale"))
     def apply_scale(value):
@@ -180,7 +180,7 @@ def exercise():
         apply_scale(1)
         report["observations"]["restored"] = measure("restored", 1)
         a, b, c = (report["observations"][x] for x in ("baseline", "hidpi", "restored"))
-        for key in ("title", "apps"):
+        for key in ("title", "notifications"):
             # Fonts are rerasterized at 2x; compare native regions rather
             # than stretching a 1x reference image.
             assert 1.65 <= b[key]["height"] / a[key]["height"] <= 2.3, (key, a, b)
