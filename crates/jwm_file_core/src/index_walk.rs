@@ -4,10 +4,12 @@ use rustix::fd::{BorrowedFd, OwnedFd};
 use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use std::{
-    ffi::OsStr,
+    collections::BTreeSet,
+    ffi::{CString, OsStr},
     io,
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 mod child;
@@ -32,6 +34,8 @@ pub struct WalkOptions {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WalkSummary {
+    /// The pinned directory's own timestamp for non-recursive refreshes.
+    pub directory_modified: Option<SystemTime>,
     pub observed_names: usize,
     pub read_directories: usize,
     pub skipped: usize,
@@ -55,6 +59,8 @@ pub struct IndexEntry<'a> {
     pub kind: FileKind,
     pub identity: FileIdentity,
     pub parent_identity: FileIdentity,
+    pub bytes: Option<u64>,
+    pub modified: Option<SystemTime>,
 }
 
 fn identity(stat: &fs::Stat) -> FileIdentity {
@@ -262,7 +268,7 @@ fn visit_local_index_with_open(
 
 enum Start<'a> {
     Root(Option<&'a mut crate::IndexWatchSet>),
-    Children(&'a Path, FileIdentity),
+    Children(&'a Path, FileIdentity, Option<&'a BTreeSet<CString>>),
 }
 
 /// Install a single inotify instance's directory watches before reading the
@@ -276,7 +282,7 @@ pub fn visit_watched_local_index(
     visit: impl FnMut(IndexEntry<'_>),
 ) -> Result<WalkSummary, ListError> {
     if !watch.begin_index_walk() {
-        return Err(invalid(root, "expected a fresh content watch set"));
+        return Err(invalid(root, "expected a fresh index watch set"));
     }
     let result = walk_from(
         (root, identity),
@@ -287,7 +293,7 @@ pub fn visit_watched_local_index(
         visit,
     );
     if !result.as_ref().is_ok_and(|summary| !summary.incomplete) {
-        watch.invalidate_content();
+        watch.invalidate_hints();
     }
     result
 }
@@ -302,21 +308,36 @@ pub fn visit_index_children(
     cancel: &Cancellation,
     visit: impl FnMut(IndexEntry<'_>),
 ) -> Result<WalkSummary, ListError> {
-    if directory
-        .0
-        .components()
-        .any(|part| !matches!(part, Component::Normal(_)))
-    {
-        return Err(invalid(root, "invalid dirty index directory"));
-    }
     walk_from(
         (root, identity),
         options,
         cancel,
-        Start::Children(directory.0, directory.1),
+        Start::Children(directory.0, directory.1, None),
         open_entry,
         visit,
     )
+}
+
+impl crate::WatchedDirectory {
+    /// On metadata-only notifications, recheck just the named children using
+    /// the same pinned ancestry and leaf lookup as a directory rescan.
+    pub fn visit_changes(
+        &self,
+        root: &Path,
+        identity: FileIdentity,
+        options: WalkOptions,
+        cancel: &Cancellation,
+        visit: impl FnMut(IndexEntry<'_>),
+    ) -> Result<WalkSummary, ListError> {
+        walk_from(
+            (root, identity),
+            options,
+            cancel,
+            Start::Children(&self.relative, self.identity, self.metadata_names.as_ref()),
+            open_entry,
+            visit,
+        )
+    }
 }
 
 /// Check that an idle cached index still belongs to the displayed root.
@@ -366,11 +387,19 @@ fn walk_from(
     let mut summary = WalkSummary::default();
     let recursive = matches!(start, Start::Root(_));
     let initial = match &start {
-        Start::Root(_) => (PathBuf::new(), expected_root, 0usize),
-        Start::Children(path, id) => (path.to_path_buf(), *id, 0usize),
+        Start::Root(_) => (PathBuf::new(), expected_root, 0usize, None),
+        Start::Children(path, id, _) => {
+            if path
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+            {
+                return Err(invalid(displayed_root, "invalid dirty index directory"));
+            }
+            (path.to_path_buf(), *id, 0usize, None)
+        }
     };
     let mut pending = vec![initial];
-    'walk: while let Some((relative, expected_dir, depth)) = pending.pop() {
+    'walk: while let Some((relative, expected_dir, depth, expected_modified)) = pending.pop() {
         cancel.check()?;
         let token = if relative.as_os_str().is_empty() {
             OsStr::new(".")
@@ -386,7 +415,7 @@ fn walk_from(
             let reader = Dir::read_from(&fd)?;
             Ok::<_, rustix::io::Errno>((fd, reader))
         })();
-        let (fd, directory) = match dir {
+        let (fd, mut directory) = match dir {
             Ok(dir) => dir,
             Err(error) if depth == 0 => return Err(root_error(error.into())),
             Err(_) => {
@@ -405,17 +434,28 @@ fn walk_from(
             _ => None,
         };
         summary.read_directories += 1;
-        for entry in directory {
+        let mut hints = match &start {
+            Start::Children(_, _, Some(names)) => Some(names.iter()),
+            _ => None,
+        };
+        loop {
             cancel.check()?;
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => {
-                    summary.note_incomplete();
-                    summary.skipped += 1;
-                    break; // bounded even if an underlying readdir repeats an error
-                }
+            let listed;
+            let name = if let Some(names) = &mut hints {
+                let Some(name) = names.next() else { break };
+                name.as_c_str()
+            } else {
+                listed = match directory.next() {
+                    Some(Ok(entry)) => entry,
+                    None => break,
+                    Some(Err(_)) => {
+                        summary.note_incomplete();
+                        summary.skipped += 1;
+                        break; // bounded even if an underlying readdir repeats an error
+                    }
+                };
+                listed.file_name()
             };
-            let name = entry.file_name();
             let raw = name.to_bytes();
             if raw == b"." || raw == b".." {
                 continue;
@@ -436,8 +476,8 @@ fn walk_from(
             }
             let candidate = match open(fd.as_fd(), name) {
                 Ok(candidate) => candidate,
-                // This lookup is a single basename from readdir, with dot
-                // and dot-dot filtered above. EXDEV here is a mount boundary,
+                // This lookup is a single basename from readdir or inotify,
+                // excluding dot and dot-dot. EXDEV here is a mount boundary,
                 // never a reason to ignore failures reopening queued branches.
                 Err(Errno::XDEV) => {
                     summary.excluded_mounts += 1;
@@ -461,11 +501,18 @@ fn walk_from(
                 continue;
             }
             let file_kind = kind(&stat);
+            let modified = crate::local::timestamp(stat.st_mtime, stat.st_mtime_nsec);
             visit(IndexEntry {
                 relative: &path,
                 kind: file_kind,
                 identity: id,
                 parent_identity: expected_dir,
+                bytes: if file_kind == FileKind::Regular {
+                    u64::try_from(stat.st_size).ok()
+                } else {
+                    None
+                },
+                modified,
             });
             if recursive && file_kind == FileKind::Directory {
                 if depth >= options.depth {
@@ -475,7 +522,7 @@ fn walk_from(
                     summary.note_incomplete();
                     summary.skipped += 1;
                 } else {
-                    pending.push((path, id, depth + 1));
+                    pending.push((path, id, depth + 1, modified));
                 }
             }
         }
@@ -494,7 +541,20 @@ fn walk_from(
             WITHIN_ROOT,
         )
         .and_then(|fd| fs::fstat(&fd))
-        .is_ok_and(|stat| identity(&stat) == expected_dir);
+        .is_ok_and(|stat| {
+            let modified = crate::local::timestamp(stat.st_mtime, stat.st_mtime_nsec);
+            if !recursive {
+                summary.directory_modified = modified;
+            } else if depth > 0
+                && modified != expected_modified
+                && let (Some(wd), Start::Root(Some(watch))) = (wd, &mut start)
+            {
+                // A child could have been created between the observation in
+                // its parent and installing this directory's own watch.
+                watch.refresh_timestamp(wd);
+            }
+            identity(&stat) == expected_dir
+        });
         if !still_here {
             summary.note_incomplete();
             summary.skipped += 1;
@@ -581,6 +641,54 @@ mod tests {
     }
 
     #[test]
+    fn initial_walk_catches_directory_time_changes_before_child_watch_installation() {
+        let root = Fixture::new();
+        let sub = root.0.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::File::open(&sub)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let mut watch = IndexWatchSet::new_metadata().unwrap();
+        let cancel = Cancellation::default();
+        let summary = visit_watched_local_index(
+            &root.0,
+            root.id(),
+            options(),
+            &cancel,
+            &mut watch,
+            |entry| {
+                if entry.relative == Path::new("sub") {
+                    std::fs::write(sub.join("created"), b"new").unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(!summary.incomplete);
+        assert_eq!(summary.observed_names, 2);
+        let IndexChanges::Directories(dirs) = watch.changes().unwrap() else {
+            panic!("a timestamp change alone should not rebuild the tree");
+        };
+        let dir = dirs
+            .iter()
+            .find(|dir| dir.relative == Path::new("sub"))
+            .unwrap();
+        assert!(dir.metadata_only());
+        let delta = dir
+            .visit_changes(&root.0, root.id(), options(), &cancel, |_| {
+                panic!("unexpected child re-read")
+            })
+            .unwrap();
+        assert_eq!(
+            delta.directory_modified,
+            std::fs::metadata(sub).unwrap().modified().ok()
+        );
+        assert!(
+            matches!(watch.changes().unwrap(), IndexChanges::Directories(dirs) if dirs.is_empty())
+        );
+    }
+
+    #[test]
     fn content_index_watch_reconciles_exact_raw_names_and_in_place_writes() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -596,6 +704,7 @@ mod tests {
         std::fs::write(&from, "original").unwrap();
         let mut content = armed(&root, IndexWatchSet::new_content().unwrap());
         let mut ordinary = armed(&root, IndexWatchSet::new().unwrap());
+        let mut metadata = armed(&root, IndexWatchSet::new_metadata().unwrap());
         let cancel = Cancellation::default();
         let observe =
             |key: &IndexChildKey| observe_index_child(&root.0, root.id(), key, &cancel).unwrap();
@@ -633,6 +742,21 @@ mod tests {
             ordinary.changes().unwrap(),
             IndexChanges::Directories(dirs) if dirs.is_empty()
         ));
+        let IndexChanges::Directories(dirs) = metadata.changes().unwrap() else {
+            panic!("an in-place write should only refresh its basename");
+        };
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].metadata_only());
+        let actual = std::fs::metadata(&from).unwrap();
+        let stats = dirs[0]
+            .visit_changes(&root.0, root.id(), options(), &cancel, |entry| {
+                assert_eq!(entry.relative, before.directory.join(name));
+                assert_eq!(entry.bytes, Some(actual.len()));
+                assert_eq!(entry.modified, actual.modified().ok());
+            })
+            .unwrap();
+        assert!(!stats.incomplete);
+        assert_eq!(stats.observed_names, 1);
         assert_eq!(observe(&before), first);
 
         std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o640)).unwrap();

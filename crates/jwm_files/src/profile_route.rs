@@ -156,7 +156,9 @@ fn checked(
         .ok_or("此 SSH 来源已移除或缺少连接配置。")?;
     remember_label(&profile);
     let root = Path::new(profile.root());
-    if !path.starts_with(root) && !(matches!(access, Access::Ancestor) && root.starts_with(path)) {
+    let within_scope =
+        path.starts_with(root) || (matches!(access, Access::Ancestor) && root.starts_with(path));
+    if !within_scope {
         return Err("远程资料超出已授权的 SSH 来源。".into());
     }
     Ok(Some((profile, path.clone())))

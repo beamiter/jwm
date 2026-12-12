@@ -273,7 +273,7 @@ fn encode_path(path: &Path) -> String {
 }
 
 fn decode_path(path: &str) -> Option<PathBuf> {
-    if path.len() > 8192 || path.len() % 2 != 0 {
+    if path.len() > 8192 || !path.len().is_multiple_of(2) {
         return None;
     }
     let bytes = path
@@ -313,10 +313,10 @@ impl Browse {
                 return false;
             }
         }
-        if let (Some(project), Some(folder)) = (&self.project, &self.folder) {
-            if project.source != folder.source || !folder.relative.starts_with(&project.relative) {
-                return false;
-            }
+        if let (Some(project), Some(folder)) = (&self.project, &self.folder)
+            && (project.source != folder.source || !folder.relative.starts_with(&project.relative))
+        {
+            return false;
         }
         true
     }
@@ -373,7 +373,7 @@ pub(super) struct DirectorySummary {
 pub(super) enum Target {
     Local {
         root: Root,
-        file: SourceFile,
+        file: Box<SourceFile>,
     },
     Sftp {
         root: RemoteLocation,
@@ -807,7 +807,7 @@ impl ScanContext<'_> {
                         Err(error) => Err(error),
                     }
                 } else {
-                    remote_with_cache(root, source, request, live, &remote_marks, cache)
+                    remote_with_cache(root, source, request, live, remote_marks, cache)
                 }
             }
         }
@@ -1372,7 +1372,7 @@ fn scan_local_with_store(
             stale: false,
             target: Target::Local {
                 root: root.clone(),
-                file,
+                file: Box::new(file),
             },
         });
     }

@@ -230,11 +230,11 @@ impl Controller {
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(&card);
         motion.connect_enter(move |_, _, _| {
-            if let Some(c) = weak.upgrade() {
-                if gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations()) {
-                    c.failed.set(false);
-                    c.entered.set(Some(Instant::now()));
-                }
+            if let Some(c) = weak.upgrade()
+                && gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations())
+            {
+                c.failed.set(false);
+                c.entered.set(Some(Instant::now()));
             }
         });
         let weak = Rc::downgrade(&card);
@@ -360,15 +360,14 @@ impl Controller {
             && !cards
                 .iter()
                 .any(|c| c.pending.borrow().is_some() || c.playing.borrow().is_some())
-        {
-            if let Some(card) = cards.iter().find(|c| {
+            && let Some(card) = cards.iter().find(|c| {
                 c.visible(&self.viewport)
                     && !c.failed.get()
                     && c.poster.borrow().is_none()
                     && c.entered.get().is_none()
-            }) {
-                card.start(self, false);
-            }
+            })
+        {
+            card.start(self, false);
         }
     }
 }

@@ -646,7 +646,10 @@ fn preallocated_listing_path_preserves_exact_native_join_bytes() {
 }
 
 #[cfg(target_os = "linux")]
-fn timestamp(secs: impl Into<i64>, nanos: impl TryInto<u64>) -> Option<std::time::SystemTime> {
+pub(crate) fn timestamp(
+    secs: impl Into<i64>,
+    nanos: impl TryInto<u64>,
+) -> Option<std::time::SystemTime> {
     use std::time::{Duration, UNIX_EPOCH};
     let secs = secs.into();
     let nanos = nanos.try_into().ok()?;

@@ -210,7 +210,7 @@ struct Browser {
     order: DirectoryOrder,
     committed_order: DirectoryOrder,
     entries: Arc<Vec<FileEntry>>,
-    unfiltered_entries: Option<Arc<Vec<FileEntry>>>,
+    folder_filter: Option<find_in_folder::FilteredView>,
     parent: Option<Arc<DirectoryHandle>>,
     selection_summary: gtk::Label,
     disk_space: gtk::Label,
@@ -304,14 +304,41 @@ impl Browser {
         }
     }
 
+    fn full_entries(&self) -> &Arc<Vec<FileEntry>> {
+        self.folder_filter
+            .as_ref()
+            .map_or(&self.entries, |view| &view.full)
+    }
+
+    fn selection_snapshot<'a>(
+        &'a self,
+        selected: &'a gtk::Bitset,
+    ) -> (&'a [FileEntry], &'a gtk::Bitset) {
+        if let Some(view) = &self.folder_filter
+            && let Some(deferred) = &view.deferred
+        {
+            (&view.full, deferred)
+        } else {
+            (&self.entries, selected)
+        }
+    }
+
+    fn view_offsets(&self) -> listing_preview::ScrollOffsets {
+        self.folder_filter
+            .as_ref()
+            .and_then(|view| view.scroll)
+            .unwrap_or_else(|| self.listing_preview.offsets())
+    }
+
     fn remember_view(&mut self, selected: &gtk::Bitset) {
         let Some(parent) = &self.parent else {
             return;
         };
+        let (entries, selected) = self.selection_snapshot(selected);
         let view = navigation::ViewState {
             parent: parent.identity(),
-            selection: selection::SavedSelection::capture(&self.entries, selected),
-            offsets: self.listing_preview.offsets(),
+            selection: selection::SavedSelection::capture(entries, selected),
+            offsets: self.view_offsets(),
             order: self.committed_order,
         };
         self.tabs.active_mut().navigation.remember_view(view);
@@ -319,6 +346,7 @@ impl Browser {
 
     fn invalidate_directory(&mut self) {
         self.empty_folder.hide();
+        self.folder_filter = None;
         self.reload_due = None;
         self.parent = None;
         self.active_scan = None;
@@ -895,7 +923,7 @@ fn show_name_dialog(
         }
         browser.dialog_open = true;
         let existing: std::collections::HashSet<OsString> = browser
-            .entries
+            .full_entries()
             .iter()
             .map(|entry| entry.name.clone())
             .collect();
@@ -1076,7 +1104,7 @@ fn show_symlink_dialog(
         }
         browser.dialog_open = true;
         let existing: std::collections::HashSet<OsString> = browser
-            .entries
+            .full_entries()
             .iter()
             .map(|entry| entry.name.clone())
             .collect();
@@ -2146,7 +2174,7 @@ fn open_window_for_tabs(
         order: initial_view.order,
         committed_order: initial_view.order,
         entries: Arc::default(),
-        unfiltered_entries: None,
+        folder_filter: None,
         parent: None,
         selection_summary: summary.clone(),
         disk_space: disk_space.clone(),
@@ -2273,15 +2301,8 @@ fn open_window_for_tabs(
     primary_list::sync_order(&order_action, initial_view.order);
     headings.bind_order(&order_action);
     state.borrow().remote_view.bind_order(&order_action);
-    let finder = find_in_folder::install(
-        app,
-        &window,
-        find_bar.clone(),
-        &state,
-        &selection,
-        list.upcast_ref(),
-        grid.upcast_ref(),
-    );
+    let finder =
+        find_in_folder::install(app, &window, find_bar.clone(), &state, &selection, &views);
     selection_actions::install(&window, &state, &selection, &model, &views, &finder);
     select_pattern_ui::install(app, &window, &state, &selection, &copy_status);
     let inspector = inspector_ui::Inspector::install(app, &window, &state, &selection);
@@ -2444,9 +2465,16 @@ fn open_window_for_tabs(
             submit_reveal(placement, request);
         }
     });
-    index_search_ui::install(&window, &state, &status, &views, move |folder, request| {
-        submit_reveal(RevealPlacement::IndexedNew(folder), request);
-    });
+    index_search_ui::install(
+        &window,
+        &state,
+        &status,
+        &views,
+        &finder,
+        move |folder, request| {
+            submit_reveal(RevealPlacement::IndexedNew(folder), request);
+        },
+    );
     app.set_accels_for_action("win.search-subdirectories", &["<Control><Shift>f"]);
     folder_terminal_handoff::install(&window, &state, &status);
     app.set_accels_for_action("win.folder-terminal", &["<Control><Shift>Return"]);
@@ -3226,6 +3254,7 @@ fn open_window_for_tabs(
             selection.clone(),
         );
         let remote = remote.clone();
+        let finder = finder.clone();
         let open_tab = move |name: &str, parameter: Option<&glib::Variant>| {
             let (state, selection) = (&tab_state, &tab_selection);
             let (Some(window), Some(tabs)) = (weak_window.upgrade(), tabs.upgrade()) else {
@@ -3371,6 +3400,7 @@ fn open_window_for_tabs(
                 browser.invalidate_directory();
                 target
             };
+            finder.activate_tab();
             let Some(target) = target else {
                 remote.show_active();
                 return;
@@ -3602,13 +3632,21 @@ fn open_window_for_tabs(
                             .zip(snapshot.local_parent.as_ref())
                             .is_some_and(|(old, new)| old.identity() == new.identity())
                     {
+                        let selected = selection.selection();
+                        let (before, selected) = browser.selection_snapshot(&selected);
                         let rows = selection::restore_rows(
-                            &browser.entries,
+                            before,
                             &snapshot.entries,
-                            &selection.selection(),
+                            selected,
                             browser.order,
                         );
                         restore_selection = Some((rows, id));
+                        if requested_item.is_none()
+                            && browser.folder_filter.is_some()
+                            && browser.committed_order == browser.order
+                        {
+                            restore_scroll = Some((browser.view_offsets(), id));
+                        }
                     }
                     let reveal_rows = requested_item.as_ref().and_then(|(_, request)| {
                         selection::reveal_rows(
@@ -3898,6 +3936,7 @@ fn open_window_for_tabs(
                     watch.commit();
                     browser.active_scan = Some(id);
                     browser.reload_due = None;
+                    browser.folder_filter = None;
                     browser.entries = Arc::new(snapshot.entries);
                     browser.committed_order = browser.order;
                     browser.parent = snapshot.local_parent;
@@ -4067,6 +4106,12 @@ fn open_window_for_tabs(
             // remaining results in a separate turn after replacing GTK rows.
             browser.wake.signal();
             let path = browser.path().clone();
+            let revealing = reveal_selection.is_some();
+            if !revealing && browser.tabs.active().finder.needs_projection() {
+                let restore = restore_selection.take().map(|(rows, _)| rows);
+                let scroll = restore_scroll.take().map(|(offsets, _)| offsets);
+                find_in_folder::FilteredView::defer(&mut browser, restore, scroll);
+            }
             let entries = browser.entries.clone();
             let home_scope = browser.active_scan.map(|id| (id, browser.tabs.active_id()));
             let pending_home = listing_preview.take_home(&window).filter(|home| {
@@ -4099,7 +4144,7 @@ fn open_window_for_tabs(
             reveal_widget.grid_item.set(None);
             model.replace(entries);
             listing_preview.restore();
-            finder.snapshot_changed();
+            finder.snapshot_changed(revealing);
             inspector.refresh();
             if retain_primary
                 && let Some(views) = weak_primary.upgrade()
@@ -4136,20 +4181,8 @@ fn open_window_for_tabs(
             {
                 selection.select_item(0, true);
             }
-            if let Some((offsets, id)) = restore_scroll
-                && let Some(views) = weak_primary.upgrade()
-            {
-                let state = Rc::downgrade(&state);
-                let selected = selection.selection();
-                let selection = selection.downgrade();
-                listing_preview.restore_offsets(&views, offsets, move || {
-                    state.upgrade().is_some_and(|state| {
-                        let state = state.borrow();
-                        state.active_scan == Some(id) && state.pending.is_none()
-                    }) && selection
-                        .upgrade()
-                        .is_some_and(|selection| selected.equals(&selection.selection()))
-                });
+            if let Some((offsets, id)) = restore_scroll {
+                finder.restore_offsets(offsets, id);
             }
             if let Some((request, anchor, rows, id)) = reveal_selection
                 && {
@@ -4244,6 +4277,7 @@ fn open_window_for_tabs(
             return glib::ControlFlow::Continue;
         }
         if let Some(prefix) = browser.worker.take_preview()
+            && !browser.tabs.active().finder.needs_projection()
             && browser.pending.as_ref().is_some_and(|(id, requested)| {
                 *id == prefix.id && !matches!(requested, Destination::ObservedOutputs { .. })
             })

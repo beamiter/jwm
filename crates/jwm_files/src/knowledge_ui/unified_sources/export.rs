@@ -435,7 +435,7 @@ mod tests {
         .unwrap();
         let local = Item::from_target(model::Target::Local {
             root: local_root,
-            file: files.files.remove(0),
+            file: Box::new(files.files.remove(0)),
         });
         let mut changed = local.target.clone();
         if let model::Target::Local { file, .. } = &mut changed {

@@ -431,6 +431,24 @@ fn decode_entities(source: &str) -> String {
     output
 }
 
+impl Pane {
+    pub(in crate::knowledge_ui) fn comparison_text(&self) -> Option<String> {
+        self.document
+            .borrow()
+            .as_ref()
+            .map(|doc| doc.source.clone())
+    }
+    pub(in crate::knowledge_ui) fn comparison_scroll(&self) -> Option<gtk::Adjustment> {
+        Some(
+            self.text
+                .ancestor(gtk::ScrolledWindow::static_type())?
+                .downcast::<gtk::ScrolledWindow>()
+                .ok()?
+                .vadjustment(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,23 +523,5 @@ mod tests {
             pane.document.borrow().as_ref().unwrap().source,
             "{\"success\":true}"
         );
-    }
-}
-
-impl Pane {
-    pub(in crate::knowledge_ui) fn comparison_text(&self) -> Option<String> {
-        self.document
-            .borrow()
-            .as_ref()
-            .map(|doc| doc.source.clone())
-    }
-    pub(in crate::knowledge_ui) fn comparison_scroll(&self) -> Option<gtk::Adjustment> {
-        Some(
-            self.text
-                .ancestor(gtk::ScrolledWindow::static_type())?
-                .downcast::<gtk::ScrolledWindow>()
-                .ok()?
-                .vadjustment(),
-        )
     }
 }

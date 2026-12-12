@@ -1,10 +1,12 @@
 #![cfg(target_os = "linux")]
 
 mod delta;
+mod filter;
 mod query;
 
 pub use delta::DirectoryDelta;
 use delta::{INSERT_ENTRY, advance_generation, insert_entry};
+pub use filter::SearchFilter;
 pub use query::{SearchKind, SearchOrder};
 
 use jwm_file_core::{
@@ -15,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SCHEMA: &str = include_str!("schema.sql");
 const INSERT_TRIGGER: &str = include_str!("entries_insert_trigger.sql");
@@ -28,7 +31,7 @@ const REBUILD_FTS_BATCH: i64 = 4096;
 // Drive selective filename searches from FTS, not one FTS probe per candidate
 // path. The raw-key bound otherwise favors the entries covering index first.
 const TRIGRAM_PAGE_SQL: &str =
-    "SELECT e.raw_key,e.item_identity,e.parent_identity,e.regular,e.directory FROM names
+    "SELECT e.raw_key,e.item_identity,e.parent_identity,e.regular,e.directory,e.bytes,e.mtime_sec,e.mtime_nsec FROM names
     CROSS JOIN entries e ON e.id=names.rowid JOIN roots r ON r.id=e.root_id
     WHERE r.id=?1 AND r.enabled AND names MATCH ?2 AND e.raw_key>?3
     ORDER BY e.raw_key LIMIT ?4";
@@ -64,6 +67,21 @@ pub struct IndexedItem {
     pub parent_identity: FileIdentity,
     pub regular: bool,
     pub directory: bool,
+    pub bytes: Option<u64>,
+    pub modified: Option<SystemTime>,
+}
+
+impl From<IndexEntry<'_>> for IndexedItem {
+    fn from(entry: IndexEntry<'_>) -> Self {
+        Self {
+            identity: entry.identity,
+            parent_identity: entry.parent_identity,
+            regular: entry.kind == FileKind::Regular,
+            directory: entry.kind == FileKind::Directory,
+            bytes: entry.bytes,
+            modified: entry.modified,
+        }
+    }
 }
 
 impl IndexedItem {
@@ -83,7 +101,7 @@ pub struct SearchCursor {
     literal: String,
     after: Vec<u8>,
     order: SearchOrder,
-    kind: SearchKind,
+    filter: SearchFilter,
     tier: i64,
     depth: i64,
 }
@@ -285,12 +303,7 @@ impl NameIndex {
                 written = Err(IndexError::ByteBudget);
                 return;
             }
-            let item = IndexedItem {
-                identity: entry.identity,
-                parent_identity: entry.parent_identity,
-                regular: entry.kind == FileKind::Regular,
-                directory: entry.kind == FileKind::Directory,
-            };
+            let item = IndexedItem::from(entry);
             written = insert_entry(&mut insert, &mut self.characters, id, entry.relative, item);
         };
         let summary = match watch {
@@ -349,7 +362,7 @@ impl NameIndex {
             literal,
             cursor,
             SearchOrder::Path,
-            SearchKind::Any,
+            &SearchFilter::default(),
         )
     }
 
@@ -379,7 +392,7 @@ impl NameIndex {
         let saved = self
             .connection
             .query_row(
-                "SELECT raw_key,item_identity,parent_identity,regular,directory FROM entries
+                "SELECT raw_key,item_identity,parent_identity,regular,directory,bytes,mtime_sec,mtime_nsec FROM entries
                  WHERE root_id=?1 AND raw_key=?2",
                 params![id, raw_key],
                 read_item,
@@ -426,7 +439,41 @@ fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedItem> {
         parent_identity: identity(2)?,
         regular: row.get(3)?,
         directory: row.get(4)?,
+        bytes: row
+            .get::<_, Option<i64>>(5)?
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        modified: decode_modified(row.get(6)?, row.get(7)?),
     })
+}
+
+// Match stat's signed seconds and positive nanosecond remainder, including
+// the interval just before the Unix epoch. SQLite REAL would lose precision.
+fn encode_modified(time: Option<SystemTime>) -> (Option<i64>, Option<u32>) {
+    let Some(time) = time else {
+        return (None, None);
+    };
+    let nanos = match time.duration_since(UNIX_EPOCH) {
+        Ok(value) => value.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    (
+        Some(nanos.div_euclid(1_000_000_000) as i64),
+        Some(nanos.rem_euclid(1_000_000_000) as u32),
+    )
+}
+
+fn decode_modified(seconds: Option<i64>, nanos: Option<u32>) -> Option<SystemTime> {
+    let seconds = seconds?;
+    let nanos = nanos.filter(|n| *n < 1_000_000_000)?;
+    if seconds < 0 {
+        UNIX_EPOCH
+            .checked_sub(Duration::from_secs(seconds.unsigned_abs()))?
+            .checked_add(Duration::from_nanos(u64::from(nanos)))
+    } else {
+        UNIX_EPOCH.checked_add(Duration::new(seconds as u64, nanos))
+    }
 }
 
 fn decode_identity(encoded: &[u8]) -> Option<FileIdentity> {
@@ -482,7 +529,6 @@ mod tests {
     use jwm_file_core::DirectoryHandle;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Fixture(PathBuf);
 
@@ -647,6 +693,8 @@ mod tests {
             .unwrap();
         let delta = |key: &str| DirectoryDelta {
             namespace_changed: true,
+            metadata_only: false,
+            modified: None,
             parent: PathBuf::new(),
             identity: f.identity(),
             entries: vec![(PathBuf::from(key), item)],
@@ -989,6 +1037,8 @@ mod tests {
             parent: PathBuf::new(),
             entries: items,
             namespace_changed: true,
+            metadata_only: false,
+            modified: None,
         };
         delta.entries.push((PathBuf::from("甲龘"), witness));
         let scope = index
@@ -1038,6 +1088,8 @@ mod tests {
             parent: PathBuf::new(),
             identity: f.identity(),
             namespace_changed: false,
+            metadata_only: false,
+            modified: None,
             entries: vec![(PathBuf::from(path), witness)],
         };
         for path in [
@@ -1185,6 +1237,83 @@ mod tests {
     }
 
     #[test]
+    fn signed_epoch_timestamps_round_trip_to_the_nanosecond() {
+        for value in [
+            None,
+            Some(UNIX_EPOCH),
+            Some(UNIX_EPOCH - Duration::from_nanos(1)),
+            Some(UNIX_EPOCH - Duration::new(1_000_000_000, 123_456_789)),
+            Some(UNIX_EPOCH + Duration::new(4_000_000_000, 987_654_321)),
+        ] {
+            let (seconds, nanos) = encode_modified(value);
+            assert_eq!(decode_modified(seconds, nanos), value);
+        }
+        assert_eq!(
+            encode_modified(Some(UNIX_EPOCH - Duration::from_nanos(1))),
+            (Some(-1), Some(999_999_999))
+        );
+        assert_eq!(decode_modified(Some(0), Some(1_000_000_000)), None);
+        assert_eq!(decode_modified(Some(1), None), None);
+    }
+
+    #[test]
+    fn partial_metadata_delta_checks_witnesses_and_rolls_back_invalid_batches() {
+        let f = Fixture::new();
+        f.file(b"needle");
+        f.file(b"sibling");
+        let mut index = NameIndex::memory().unwrap();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let cancel = Cancellation::default();
+        let (scope, _) = index.rebuild(1, initial, options(), &cancel).unwrap();
+        let get = |db: &NameIndex, scope, key: &[u8]| {
+            db.observed_regular(1, scope, key).unwrap().unwrap()
+        };
+        let original = get(&index, scope, b"needle");
+        let sibling = get(&index, scope, b"sibling");
+        let edited = IndexedItem {
+            modified: Some(UNIX_EPOCH - Duration::from_nanos(1)),
+            bytes: Some(i64::MAX as u64),
+            ..original
+        };
+        let mut delta = DirectoryDelta {
+            namespace_changed: false,
+            metadata_only: true,
+            modified: None,
+            parent: PathBuf::new(),
+            identity: f.identity(),
+            entries: vec![("needle".into(), edited), ("sibling".into(), original)],
+        };
+        let apply = |db: &mut NameIndex, scope, delta: &DirectoryDelta| {
+            db.update_directories(1, scope, std::slice::from_ref(delta), options(), &cancel)
+        };
+        assert!(matches!(
+            apply(&mut index, scope, &delta),
+            Err(IndexError::Incomplete)
+        ));
+        assert_eq!(get(&index, scope, b"needle"), original);
+        delta.entries[1].1 = IndexedItem {
+            bytes: Some(u64::MAX),
+            ..sibling
+        };
+        assert!(matches!(
+            apply(&mut index, scope, &delta),
+            Err(IndexError::Incomplete)
+        ));
+        assert_eq!(get(&index, scope, b"needle"), original);
+
+        delta.entries.pop();
+        let fresh = apply(&mut index, scope, &delta).unwrap();
+        assert_ne!(fresh, scope);
+        assert_eq!(get(&index, fresh, b"needle"), edited);
+        assert_eq!(get(&index, fresh, b"sibling"), sibling);
+        assert_eq!(apply(&mut index, fresh, &delta).unwrap(), fresh);
+        assert_eq!(
+            index.search(1, fresh, "needle").unwrap(),
+            [b"needle".to_vec()]
+        );
+    }
+
+    #[test]
     fn directory_deltas_change_fts_atomically_and_preserve_unmodified_generations() {
         let f = Fixture::new();
         f.file(b"oldwood.txt");
@@ -1198,6 +1327,8 @@ mod tests {
             .unwrap();
         let delta = |key: &str| DirectoryDelta {
             namespace_changed: false,
+            metadata_only: false,
+            modified: None,
             parent: PathBuf::new(),
             identity: f.identity(),
             entries: vec![(PathBuf::from(key), saved)],
@@ -1208,6 +1339,8 @@ mod tests {
         assert_eq!(scope, stable);
         let invalid = DirectoryDelta {
             namespace_changed: false,
+            metadata_only: false,
+            modified: None,
             parent: PathBuf::from("missing"),
             identity: f.identity(),
             entries: vec![],
@@ -1378,6 +1511,8 @@ mod tests {
                     parent: PathBuf::new(),
                     identity: fixture.identity(),
                     namespace_changed: true,
+                    metadata_only: false,
+                    modified: None,
                     entries,
                 }],
                 options(),
@@ -1455,6 +1590,115 @@ mod tests {
                 .paths
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn metadata_filters_precede_limits_and_freeze_the_cursor_snapshot() {
+        let f = Fixture::new();
+        let cancel = Cancellation::default();
+        for n in 0..280 {
+            f.file(format!("a-invoice-{n:03}").as_bytes());
+        }
+        let mut expected = Vec::new();
+        for n in 0..65 {
+            let name = format!("z-invoice-{n:03}");
+            fs::write(f.0.join(&name), b"").unwrap();
+            expected.push(name.into_bytes());
+        }
+        f.file(b"invoice");
+        fs::create_dir(f.0.join("invoice-dir")).unwrap();
+        std::os::unix::fs::symlink("z-invoice-000", f.0.join("invoice-link")).unwrap();
+        let mut index = NameIndex::memory_deferred_trigrams().unwrap();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let (scope, _) = index
+            .rebuild(
+                1,
+                initial,
+                WalkOptions {
+                    entries: 400,
+                    ..options()
+                },
+                &cancel,
+            )
+            .unwrap();
+        let snapshot = || {
+            SearchFilter::matching(SearchKind::Regular, |key, bytes, modified| {
+                key.extension().is_none() && bytes == Some(0) && modified.is_some()
+            })
+        };
+        let filter = snapshot();
+        for ready in [false, true] {
+            if ready {
+                index.materialize_trigrams(1, scope, &cancel).unwrap();
+            }
+            for order in [SearchOrder::Path, SearchOrder::Relevance] {
+                for literal in ["", "i", "invoice"] {
+                    let first = index
+                        .query_page_filtered(
+                            1,
+                            scope,
+                            literal,
+                            None,
+                            order,
+                            filter.clone(),
+                            &cancel,
+                        )
+                        .unwrap();
+                    assert_eq!(first.paths, expected[..PAGE_SIZE]);
+                    assert!(
+                        first
+                            .items
+                            .iter()
+                            .all(|i| i.regular && i.bytes == Some(0) && i.modified.is_some())
+                    );
+                    let cursor = first.next.as_ref().unwrap();
+                    for other in [snapshot(), SearchKind::Regular.into()] {
+                        assert!(matches!(
+                            index.query_page_filtered(
+                                1,
+                                scope,
+                                literal,
+                                Some(cursor),
+                                order,
+                                other,
+                                &cancel
+                            ),
+                            Err(IndexError::StaleScope)
+                        ));
+                    }
+                    let last = index
+                        .query_page_filtered(
+                            1,
+                            scope,
+                            literal,
+                            Some(cursor),
+                            order,
+                            filter.clone(),
+                            &cancel,
+                        )
+                        .unwrap();
+                    assert_eq!(last.paths, expected[PAGE_SIZE..]);
+                    assert!(last.next.is_none());
+                }
+            }
+        }
+        assert!(index.search(1, scope, "").unwrap().is_empty());
+        // A cancelled read must release its captured predicate immediately.
+        let token = Cancellation::default();
+        let witness = std::sync::Arc::new(());
+        let release = std::sync::Arc::downgrade(&witness);
+        let stop = token.clone();
+        let filter = SearchFilter::matching(SearchKind::Any, move |_, _, _| {
+            let _guard = &witness;
+            stop.cancel();
+            false
+        });
+        assert!(matches!(
+            index.query_page_filtered(1, scope, "", None, SearchOrder::Path, filter, &token),
+            Err(IndexError::Walk(ListError::Cancelled))
+        ));
+        assert!(release.upgrade().is_none());
+        assert_eq!(index.search(1, scope, "invoice").unwrap().len(), PAGE_SIZE);
     }
 
     #[test]

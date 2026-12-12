@@ -164,6 +164,13 @@ impl Pane {
         &self.page
     }
 
+    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gdk::Texture> {
+        self.raster
+            .borrow()
+            .as_ref()
+            .map(|raster| raster.texture.clone())
+    }
+
     pub(in crate::knowledge_ui) fn clear(&self) {
         self.raster.take();
         self.pan_start.set(None);
@@ -214,8 +221,7 @@ impl Pane {
             if let Some(raster) = pane.raster.borrow().as_ref() {
                 draw(
                     cr,
-                    width,
-                    height,
+                    (width, height),
                     raster,
                     pane.rotation.get(),
                     pane.zoom_factor.get(),
@@ -413,7 +419,7 @@ fn icon(name: &str, label: &str) -> gtk::Button {
 }
 
 fn oriented_size(width: u32, height: u32, rotation: u8) -> (u32, u32) {
-    if rotation % 2 == 0 {
+    if rotation.is_multiple_of(2) {
         (width, height)
     } else {
         (height, width)
@@ -471,8 +477,7 @@ fn fill_background(cr: &cairo::Context, width: i32, height: i32, background: Bac
 
 fn draw(
     cr: &cairo::Context,
-    width: i32,
-    height: i32,
+    (width, height): (i32, i32),
     raster: &Raster,
     rotation: u8,
     zoom: Option<f64>,
@@ -627,8 +632,7 @@ mod tests {
                 let context = cairo::Context::new(&output).unwrap();
                 draw(
                     &context,
-                    360,
-                    640,
+                    (360, 640),
                     raster,
                     1,
                     Some(1.0),
@@ -671,14 +675,5 @@ mod tests {
         pane.clear();
         assert!(pane.raster.borrow().is_none());
         window.close();
-    }
-}
-
-impl Pane {
-    pub(in crate::knowledge_ui) fn comparison_texture(&self) -> Option<gdk::Texture> {
-        self.raster
-            .borrow()
-            .as_ref()
-            .map(|raster| raster.texture.clone())
     }
 }

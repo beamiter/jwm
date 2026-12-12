@@ -1,3 +1,7 @@
+mod live_filter_bench;
+mod metadata;
+mod tabs;
+
 use crate::{copy_ui, find_in_folder, row_model::FileRowModel, selection};
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
@@ -86,6 +90,22 @@ fn selected(selection: &gtk::MultiSelection, model: &FileRowModel) -> Vec<OsStri
 
 fn action(window: &gtk::Window, name: &str) {
     gtk::prelude::WidgetExt::activate_action(window, name, None).unwrap();
+}
+
+fn find_shortcut(entry: &gtk::SearchEntry, key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType) {
+    use glib::translate::IntoGlib;
+
+    entry.grab_focus();
+    let controllers = entry.observe_controllers();
+    let shortcuts = (0..controllers.n_items())
+        .find_map(|index| {
+            let keys = controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()?;
+            (keys.name().as_deref() == Some("jwm-files-folder-find-shortcuts")).then_some(keys)
+        })
+        .unwrap();
+    assert!(shortcuts.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &modifiers]));
 }
 
 #[test]
@@ -243,27 +263,11 @@ fn native_find_selects_all_exact_matches_and_rejects_stale_intent() {
         !selected(&selection, &model).contains(&hidden.to_owned()),
         "a stale queued intent selected a new snapshot's hidden row"
     );
-    entry.grab_focus();
-    let controllers = entry.observe_controllers();
-    let shortcuts = (0..controllers.n_items())
-        .find_map(|index| {
-            let keys = controllers
-                .item(index)
-                .and_downcast::<gtk::EventControllerKey>()?;
-            (keys.name().as_deref() == Some("jwm-files-folder-find-shortcuts")).then_some(keys)
-        })
-        .unwrap();
-    {
-        use glib::translate::IntoGlib;
-        assert!(shortcuts.emit_by_name::<bool>(
-            "key-pressed",
-            &[
-                &gtk::gdk::Key::a.into_glib(),
-                &0u32,
-                &(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK),
-            ]
-        ));
-    }
+    find_shortcut(
+        &entry,
+        gtk::gdk::Key::a,
+        gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK,
+    );
     let mut exact = visible;
     exact.push(hidden.to_owned());
     exact.sort();
@@ -360,6 +364,168 @@ fn native_find_selects_all_exact_matches_and_rejects_stale_intent() {
     println!(
         "GTK4 find selection: all 129 matches selected and an oversized transfer refused without truncating its selection"
     );
+}
+
+#[test]
+#[ignore = "requires a private X11 or Wayland display; run in its own process"]
+fn native_live_filter_keeps_exact_selection_and_rejects_stale_results() {
+    use gtk::gdk::{Key, ModifierType};
+    use std::{cell::Cell, rc::Rc};
+
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    fs::create_dir(&source).unwrap();
+    let raw = OsStr::from_bytes(b"b-\x80.rs");
+    let peer = OsStr::new("b-\u{fffd}.rs");
+    let last = OsStr::new("c.rs");
+    let excluded = OsStr::new("a.txt");
+    for name in [excluded, raw, peer, last, OsStr::new("z.txt")] {
+        fs::write(source.join(name), b"fixture").unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.LiveFilterAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let (_, selection, model) = primary(&window);
+    until(
+        || model.n_items() == 5 && crate::reveal_windows::find(&app, &source).is_some(),
+        "initial directory committed",
+    );
+    action(&window, "win.find-in-folder");
+    let entry: gtk::SearchEntry = named(&window, "jwm-files-folder-find-input");
+    let status: gtk::Label = named(&window, "jwm-files-folder-find-status");
+    let all: gtk::Button = named(&window, "jwm-files-folder-find-select-matches");
+    let live: gtk::ToggleButton = named(&window, "jwm-files-folder-find-filter-mode");
+    let code: gtk::ToggleButton = named(&window, "jwm-files-filter-kind-code");
+    let clear: gtk::Button = named(&window, "jwm-files-filter-clear");
+    until(|| entry.is_mapped(), "finder mapped");
+    let select_matches = || {
+        find_shortcut(
+            &entry,
+            Key::a,
+            ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK,
+        );
+    };
+    let names = || {
+        (0..model.n_items())
+            .map(|row| model.native_name_at(row).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let matching = [raw.to_owned(), peer.to_owned(), last.to_owned()];
+    let filtered =
+        || all.is_sensitive() && status.text() == "已筛选 3 / 5 项" && names() == matching;
+
+    // Keep an old select-all request in flight until the new query is usable.
+    live.set_active(true);
+    selection.unselect_all();
+    let (release, finished) = find_in_folder::pause_next_query();
+    entry.set_text(".txt");
+    select_matches();
+    assert!(!all.is_sensitive());
+    entry.set_text(".rs");
+    until(
+        filtered,
+        "only Rust matches shown before the old query finished",
+    );
+    release.send(()).unwrap();
+    until(|| finished.try_recv().is_ok(), "superseded worker finished");
+    let drained = Rc::new(Cell::new(false));
+    glib::idle_add_local_once({
+        let drained = drained.clone();
+        move || drained.set(true)
+    });
+    until(
+        || drained.get(),
+        "late completion dispatched on the GTK context",
+    );
+    assert!(filtered());
+    assert!(selection.selection().is_empty());
+
+    entry.emit_by_name::<()>("activate", &[]);
+    until(
+        || selected(&selection, &model) == [raw.to_owned()],
+        "Enter selected the first visible match",
+    );
+    find_shortcut(&entry, Key::Return, ModifierType::SHIFT_MASK);
+    until(
+        || selected(&selection, &model) == [last.to_owned()],
+        "Shift+Enter wrapped to the last visible match",
+    );
+    select_matches();
+    until(
+        || selected(&selection, &model) == matching,
+        "Ctrl+Shift+A selected all and only visible matches",
+    );
+    clear.emit_clicked();
+    until(
+        || entry.text().is_empty() && !live.is_active() && model.n_items() == 5,
+        "clear restored all rows and reset the search",
+    );
+    code.set_active(true);
+    until(
+        filtered,
+        "the code filter alone matched the same native names",
+    );
+    selection.select_item(0, true);
+    assert_eq!(selected(&selection, &model), [raw.to_owned()]);
+
+    // A nonmatching row precedes the target in each sort order. Neither a
+    // stale visible index nor the full snapshot's index can restore it.
+    let added = OsStr::new("aa.rs");
+    fs::write(source.join(added), b"watch").unwrap();
+    until(
+        || {
+            status.text() == "已筛选 4 / 6 项"
+                && all.is_sensitive()
+                && names() == [added, raw, peer, last].map(OsStr::to_owned)
+        },
+        "watch refresh committed the new filtered order",
+    );
+    assert_eq!(selected(&selection, &model), [raw.to_owned()]);
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.listing-order",
+        Some(&"name-desc".to_variant()),
+    )
+    .unwrap();
+    until(
+        || {
+            status.text() == "已筛选 4 / 6 项"
+                && all.is_sensitive()
+                && names() == [last, peer, raw, added].map(OsStr::to_owned)
+        },
+        "descending sort committed the new filtered order",
+    );
+    assert_eq!(selected(&selection, &model), [raw.to_owned()]);
+
+    let reply = Rc::new(Cell::new(None));
+    let request = crate::RevealRequest {
+        names: vec![excluded.to_owned()],
+        indexed: None,
+        expires: None,
+        expected_selection: None,
+        complete: Some(Box::new({
+            let reply = reply.clone();
+            move |result| reply.set(Some(result))
+        })),
+    };
+    let target = crate::reveal_windows::find(&app, &source).unwrap();
+    target.submit(request, "");
+    until(|| reply.get().is_some(), "explicit reveal completed");
+    assert_eq!(reply.get(), Some(Ok(())));
+    assert_eq!(model.n_items(), 6);
+    assert_eq!(selected(&selection, &model), [excluded.to_owned()]);
+    window.close();
 }
 
 #[test]

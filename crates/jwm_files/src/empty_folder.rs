@@ -3,6 +3,9 @@ use gtk4::{self as gtk, prelude::*};
 pub(super) struct EmptyFolder {
     pub(super) panel: gtk::Box,
     title: gtk::Label,
+    icon: gtk::Image,
+    actions: gtk::Box,
+    pub(super) clear_filter: gtk::Button,
     show_hidden: gtk::Button,
 }
 
@@ -42,11 +45,18 @@ impl EmptyFolder {
             }
         });
         panel.append(&show_hidden);
+        let clear_filter = gtk::Button::with_label("清除筛选");
+        clear_filter.set_widget_name("jwm-files-empty-clear-filter");
+        clear_filter.set_halign(gtk::Align::Center);
+        panel.append(&clear_filter);
         overlay.add_overlay(&panel);
         overlay.set_clip_overlay(&panel, true);
         Self {
             panel,
             title,
+            icon,
+            actions,
+            clear_filter,
             show_hidden,
         }
     }
@@ -55,7 +65,19 @@ impl EmptyFolder {
         self.panel.set_visible(false);
     }
 
+    pub(super) fn show_no_matches(&self) {
+        self.icon.set_icon_name(Some("edit-find-symbolic"));
+        self.title.set_text("没有符合条件的项目");
+        self.actions.set_visible(false);
+        self.show_hidden.set_visible(false);
+        self.clear_filter.set_visible(true);
+        self.panel.set_visible(true);
+    }
+
     pub(super) fn show(&self, includes_hidden: bool) {
+        self.icon.set_icon_name(Some("folder-symbolic"));
+        self.actions.set_visible(true);
+        self.clear_filter.set_visible(false);
         self.title.set_text(if includes_hidden {
             "此文件夹为空"
         } else {

@@ -57,10 +57,6 @@ pub(in crate::knowledge_ui) fn visit(
                 .unwrap_or_default();
             let hit = model::Hit {
                 source: model::Source::Local(root.clone()),
-                target: model::Target::Local {
-                    root: root.clone(),
-                    file: file.clone(),
-                },
                 name,
                 relative: jwm_file_core::display_native_name(relative.as_os_str()),
                 passage: None,
@@ -72,6 +68,10 @@ pub(in crate::knowledge_ui) fn visit(
                 mark: model::Mark::from(&file.mark),
                 project_mark: model::Mark::from(&file.project_mark),
                 stale: false,
+                target: model::Target::Local {
+                    root: root.clone(),
+                    file: Box::new(file),
+                },
             };
             emit(Candidate { hit, relative });
         },
@@ -180,19 +180,19 @@ mod tests {
             &cancel,
             &mut |candidate| {
                 count += 1;
-                if let model::Target::Local { file, .. } = &candidate.hit.target {
-                    if file.full == oldest {
-                        jwm_file_core::validate_indexed_regular(
-                            &file.root,
-                            file.root_identity,
-                            &file.relative,
-                            file.parent_identity,
-                            file.identity,
-                            &cancel,
-                        )
-                        .unwrap();
-                        witness = true;
-                    }
+                if let model::Target::Local { file, .. } = &candidate.hit.target
+                    && file.full == oldest
+                {
+                    jwm_file_core::validate_indexed_regular(
+                        &file.root,
+                        file.root_identity,
+                        &file.relative,
+                        file.parent_identity,
+                        file.identity,
+                        &cancel,
+                    )
+                    .unwrap();
+                    witness = true;
                 }
                 ranker.push(candidate);
             },

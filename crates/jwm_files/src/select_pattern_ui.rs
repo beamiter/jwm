@@ -1,150 +1,232 @@
-//! Wildcard/glob selection dialog (Ctrl+M) for selecting, adding, or deselecting items by pattern.
-use crate::{Shared, browser_chrome, copy_ui, row_model::FileRowModel};
+//! Select files in the current listing by wildcard (Ctrl+M).
+#[cfg(test)]
+mod bench;
+mod patterns;
+#[cfg(test)]
+mod tests;
+
+use self::patterns::{Matches, Patterns};
+use crate::{Shared, browser_chrome, context_scope::Scope, copy_ui, row_model::FileRowModel};
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-use jwm_file_core::display_native_name;
+use jwm_file_core::{Cancellation, FileEntry};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
 const TITLE: &str = "JWM Files · 按通配符选择";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SelectMode {
-    Replace,
-    Add,
-    Remove,
-}
+const PROMPT: &str = "输入通配符以预览匹配数量";
 
-/// Match a single glob pattern supporting `*` (0+ chars) and `?` (1 char).
-pub(crate) fn glob_match(pattern: &str, text: &str, case_sensitive: bool) -> bool {
-    let p_owned: String;
-    let t_owned: String;
-    let (p_str, t_str) = if case_sensitive {
-        (pattern, text)
-    } else {
-        p_owned = pattern.to_lowercase();
-        t_owned = text.to_lowercase();
-        (p_owned.as_str(), t_owned.as_str())
-    };
-    let p: Vec<char> = p_str.chars().collect();
-    let t: Vec<char> = t_str.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-/// Supports comma/semicolon-separated wildcard patterns, e.g. `*.png, *.jpg`.
-pub(crate) fn matches_patterns(input: &str, name: &str, case_sensitive: bool) -> bool {
-    let mut any_pattern = false;
-    for part in input.split([',', ';']) {
-        let pat = part.trim();
-        if pat.is_empty() {
-            continue;
-        }
-        any_pattern = true;
-        if glob_match(pat, name, case_sensitive) {
-            return true;
-        }
-    }
-    if !any_pattern {
-        return false;
-    }
-    false
-}
-
-fn count_matches(
-    state: &Shared,
-    selection: &gtk::MultiSelection,
-    pattern: &str,
+struct Request {
+    text: glib::GString,
     case_sensitive: bool,
-) -> (usize, usize) {
-    let browser = state.borrow();
-    let model_ok = selection
-        .model()
-        .and_downcast::<FileRowModel>()
-        .is_some_and(|m| m.represents(&browser.entries));
-    if !model_ok {
-        return (0, 0);
-    }
-    let total = browser.entries.len();
-    let matched = browser
-        .entries
-        .iter()
-        .filter(|e| matches_patterns(pattern, &display_native_name(&e.name), case_sensitive))
-        .count();
-    (matched, total)
+    cancel: Cancellation,
+    result: Option<Matches>,
+    queued_epoch: Option<u64>,
 }
 
-fn apply_pattern(
-    state: &Shared,
-    selection: &gtk::MultiSelection,
-    status: &gtk::Label,
-    pattern: &str,
-    case_sensitive: bool,
-    mode: SelectMode,
-) {
-    let indices: Vec<u32> = {
-        let browser = state.borrow();
-        let model_ok = selection
-            .model()
-            .and_downcast::<FileRowModel>()
-            .is_some_and(|m| m.represents(&browser.entries));
-        if !model_ok {
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+struct Panel {
+    scope: Scope,
+    path: PathBuf,
+    browser: Shared,
+    dialog: glib::WeakRef<gtk::Window>,
+    selection: gtk::MultiSelection,
+    status: gtk::Label,
+    entry: gtk::Entry,
+    case_check: gtk::CheckButton,
+    mode: gtk::DropDown,
+    info: gtk::Label,
+    apply: gtk::Button,
+    request: RefCell<Option<Request>>,
+}
+
+impl Panel {
+    fn snapshot(&self) -> Option<(Arc<Vec<FileEntry>>, u64)> {
+        let model = self.selection.model()?.downcast::<FileRowModel>().ok()?;
+        let browser = self.browser.try_borrow().ok()?;
+        if browser.path() != &self.path
+            || browser.remote_pending.is_some()
+            || browser.tabs.active().remote.is_some()
+            || !self.scope.matches(&Scope::observe(&browser, &model)?)
+        {
+            return None;
+        }
+        Some((browser.entries.clone(), browser.selection_epoch.get()))
+    }
+
+    fn expire(&self) {
+        self.request.take();
+        self.apply.set_sensitive(false);
+        self.info.set_text("目录已变化，请重新打开通配符选择。");
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        self.request.take();
+        self.apply.set_sensitive(false);
+        let text = self.entry.text();
+        let case_sensitive = self.case_check.is_active();
+        let Some(patterns) = Patterns::compile(&text, case_sensitive) else {
+            self.info.set_text(PROMPT);
             return;
-        }
-        browser
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                matches_patterns(pattern, &display_native_name(&e.name), case_sensitive)
-            })
-            .filter_map(|(i, _)| u32::try_from(i).ok())
-            .collect()
-    };
-    let n = selection.n_items();
-    let matched_bits = gtk::Bitset::new_empty();
-    for &i in &indices {
-        if i < n {
-            matched_bits.add(i);
-        }
+        };
+        let Some((entries, _)) = self.snapshot() else {
+            self.expire();
+            return;
+        };
+        let cancel = Cancellation::default();
+        self.request.replace(Some(Request {
+            text,
+            case_sensitive,
+            cancel: cancel.clone(),
+            result: None,
+            queued_epoch: None,
+        }));
+        self.info.set_text("正在匹配…");
+        self.apply.set_sensitive(true);
+        let weak = Rc::downgrade(self);
+        let worker_cancel = cancel.clone();
+        let worker = gio::spawn_blocking(move || patterns.scan(&entries, &worker_cancel));
+        glib::spawn_future_local(async move {
+            let result = worker.await;
+            let Some(panel) = weak.upgrade().filter(|_| cancel.check().is_ok()) else {
+                return;
+            };
+            let Some((entries, epoch)) = panel.snapshot() else {
+                panel.expire();
+                return;
+            };
+            let Ok(Ok(matches)) = result else {
+                panel.request.take();
+                panel.apply.set_sensitive(false);
+                panel.info.set_text("未收到匹配结果，请重新输入。");
+                return;
+            };
+            let count = matches.count;
+            let queued = {
+                let mut request = panel.request.borrow_mut();
+                let Some(request) = request.as_mut() else {
+                    return;
+                };
+                request.result = Some(matches);
+                request.queued_epoch.take()
+            };
+            if queued == Some(epoch) {
+                panel.submit();
+            } else {
+                let note = if queued.is_some() {
+                    " · 选区已变化，请重新应用"
+                } else {
+                    ""
+                };
+                panel
+                    .info
+                    .set_text(&format!("匹配 {count} / {} 项{note}", entries.len()));
+                panel.apply.set_sensitive(true);
+            }
+        });
     }
-    let full = gtk::Bitset::new_range(0, n);
-    match mode {
-        SelectMode::Replace => {
-            selection.set_selection(&matched_bits, &full);
-            copy_ui::notice(status, &format!("已按通配符选中 {} 项。", indices.len()));
+
+    fn submit(&self) {
+        let Some(dialog) = self.dialog.upgrade().filter(|d| d.is_visible()) else {
+            return;
+        };
+        let Some((_, epoch)) = self.snapshot() else {
+            self.expire();
+            return;
+        };
+        let matched = {
+            let mut slot = self.request.borrow_mut();
+            let Some(request) = slot.as_mut() else { return };
+            if request.text != self.entry.text()
+                || request.case_sensitive != self.case_check.is_active()
+            {
+                return;
+            }
+            if request.result.is_none() {
+                request.queued_epoch = Some(epoch);
+            }
+            request.result.take()
+        };
+        let Some(matched) = matched else {
+            self.apply.set_sensitive(false);
+            self.info.set_text("正在匹配，完成后应用选区…");
+            return;
+        };
+        self.request.take();
+        let bits = gtk::Bitset::new_empty();
+        for (start, end) in matched.runs {
+            bits.add_range_closed(start, end);
         }
-        SelectMode::Add => {
-            let next = selection.selection().copy();
-            next.union(&matched_bits);
-            selection.set_selection(&next, &full);
-            copy_ui::notice(status, &format!("已追加选中 {} 项。", indices.len()));
-        }
-        SelectMode::Remove => {
-            let next = selection.selection().copy();
-            next.subtract(&matched_bits);
-            selection.set_selection(&next, &full);
-            copy_ui::notice(status, &format!("已取消选中 {} 项。", indices.len()));
-        }
+        let current = self.selection.selection();
+        let (target, verb, count) = match self.mode.selected() {
+            1 => {
+                let next = current.copy();
+                next.union(&bits);
+                let added = next.size() - current.size();
+                (next, "已追加选中", added)
+            }
+            2 => {
+                let next = current.copy();
+                next.subtract(&bits);
+                let removed = current.size() - next.size();
+                (next, "已取消选中", removed)
+            }
+            _ => (bits, "已按通配符选中", u64::from(matched.count)),
+        };
+        self.selection.set_selection(
+            &target,
+            &gtk::Bitset::new_range(0, self.selection.n_items()),
+        );
+        copy_ui::notice(&self.status, &format!("{verb} {count} 项。"));
+        dialog.close();
+    }
+
+    fn bind(self: &Rc<Self>, dialog: &gtk::Window) {
+        let weak = Rc::downgrade(self);
+        self.entry.connect_changed(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel.refresh();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.case_check.connect_toggled(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel.refresh();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.mode.connect_selected_notify(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                let queued = panel
+                    .request
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|r| r.queued_epoch.take());
+                if queued.is_some() {
+                    panel.info.set_text("正在匹配…");
+                    panel.apply.set_sensitive(true);
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let submit = move || {
+            if let Some(panel) = weak.upgrade() {
+                panel.submit();
+            }
+        };
+        self.entry.connect_activate({
+            let submit = submit.clone();
+            move |_| submit()
+        });
+        self.apply.connect_clicked(move |_| submit());
+        let panel = self.clone();
+        dialog.connect_hide(move |_| {
+            panel.request.take();
+        });
     }
 }
 
@@ -153,7 +235,15 @@ fn show(
     state: &Shared,
     selection: &gtk::MultiSelection,
     status: &gtk::Label,
-) -> gtk::Window {
+) -> Option<gtk::Window> {
+    let model = selection.model()?.downcast::<FileRowModel>().ok()?;
+    let (scope, path) = {
+        let browser = state.try_borrow().ok()?;
+        if browser.remote_pending.is_some() || browser.tabs.active().remote.is_some() {
+            return None;
+        }
+        (Scope::observe(&browser, &model)?, browser.path().clone())
+    };
     let dialog = gtk::Window::builder()
         .title(TITLE)
         .transient_for(parent)
@@ -207,7 +297,7 @@ fn show(
     opts.append(&case_check);
     root.append(&opts);
 
-    let match_info = gtk::Label::new(Some("输入通配符以预览匹配数量"));
+    let match_info = gtk::Label::new(Some(PROMPT));
     match_info.set_widget_name("jwm-files-select-pattern-count");
     match_info.add_css_class("dim-label");
     match_info.set_xalign(0.0);
@@ -226,80 +316,21 @@ fn show(
 
     dialog.set_child(Some(&root));
 
-    let refresh_count = {
-        let (state, selection, entry, case_check, match_info, apply_btn) = (
-            state.clone(),
-            selection.clone(),
-            entry.clone(),
-            case_check.clone(),
-            match_info.clone(),
-            apply_btn.clone(),
-        );
-        move || {
-            let pat = entry.text();
-            if pat.trim().is_empty() {
-                match_info.set_text("输入通配符以预览匹配数量");
-                apply_btn.set_sensitive(false);
-                return;
-            }
-            let (matched, total) =
-                count_matches(&state, &selection, pat.as_str(), case_check.is_active());
-            match_info.set_text(&format!("匹配 {matched} / {total} 项"));
-            apply_btn.set_sensitive(true);
-        }
-    };
-
-    entry.connect_changed({
-        let refresh = refresh_count.clone();
-        move |_| refresh()
+    let panel = Rc::new(Panel {
+        scope,
+        path,
+        browser: state.clone(),
+        dialog: dialog.downgrade(),
+        selection: selection.clone(),
+        status: status.clone(),
+        entry,
+        case_check,
+        mode: mode_drop,
+        info: match_info,
+        apply: apply_btn,
+        request: RefCell::default(),
     });
-    case_check.connect_toggled({
-        let refresh = refresh_count.clone();
-        move |_| refresh()
-    });
-
-    let commit = {
-        let (state, selection, status, entry, case_check, mode_drop, dialog) = (
-            state.clone(),
-            selection.clone(),
-            status.clone(),
-            entry.clone(),
-            case_check.clone(),
-            mode_drop.clone(),
-            dialog.downgrade(),
-        );
-        move || {
-            let pat = entry.text();
-            if pat.trim().is_empty() {
-                return;
-            }
-            let mode = match mode_drop.selected() {
-                1 => SelectMode::Add,
-                2 => SelectMode::Remove,
-                _ => SelectMode::Replace,
-            };
-            apply_pattern(
-                &state,
-                &selection,
-                &status,
-                pat.as_str(),
-                case_check.is_active(),
-                mode,
-            );
-            if let Some(d) = dialog.upgrade() {
-                d.close();
-            }
-        }
-    };
-
-    entry.connect_activate({
-        let commit = commit.clone();
-        move |_| commit()
-    });
-    apply_btn.connect_clicked({
-        let commit = commit.clone();
-        move |_| commit()
-    });
+    panel.bind(&dialog);
     cancel_btn.connect_clicked({
         let dialog = dialog.downgrade();
         move |_| {
@@ -326,8 +357,8 @@ fn show(
     dialog.add_controller(keys);
 
     dialog.present();
-    entry.grab_focus();
-    dialog
+    panel.entry.grab_focus();
+    Some(dialog)
 }
 
 pub(super) fn install(
@@ -344,7 +375,16 @@ pub(super) fn install(
         selection.clone(),
         status.clone(),
     );
-    let active = glib::WeakRef::<gtk::Window>::new();
+    let active = Rc::new(glib::WeakRef::<gtk::Window>::new());
+    // The dialog is non-modal. A changed listing must not inherit its selection intent.
+    selection.connect_items_changed({
+        let active = active.clone();
+        move |_, _, _, _| {
+            if let Some(panel) = active.upgrade().filter(|panel| panel.is_visible()) {
+                panel.close();
+            }
+        }
+    });
     action.connect_activate(move |_, _| {
         if state.borrow().in_knowledge() || state.borrow().tabs.active().remote.is_some() {
             return;
@@ -356,27 +396,13 @@ pub(super) fn install(
             return;
         }
         if let Some(win) = weak_win.upgrade() {
-            let panel = show(&win, &state, &selection, &status);
-            active.set(Some(&panel));
+            if let Some(panel) = show(&win, &state, &selection, &status) {
+                active.set(Some(&panel));
+            } else {
+                copy_ui::notice(&status, "请等目录加载完成，再按通配符选择。");
+            }
         }
     });
     window.add_action(&action);
     app.set_accels_for_action("win.select-by-pattern", &["<Control>m"]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn glob_and_multi_pattern_matching_work_accurately() {
-        assert!(glob_match("*.png", "Photo.PNG", false));
-        assert!(!glob_match("*.png", "Photo.PNG", true));
-        assert!(glob_match("test_??.rs", "test_01.rs", true));
-        assert!(!glob_match("test_??.rs", "test_1.rs", true));
-        assert!(matches_patterns("*.png, *.rs", "main.rs", false));
-        assert!(matches_patterns("*.png; *.rs", "pic.png", false));
-        assert!(!matches_patterns("*.png, *.rs", "notes.txt", false));
-        assert!(!matches_patterns("   ", "notes.txt", false));
-    }
 }

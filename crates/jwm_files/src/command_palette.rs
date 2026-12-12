@@ -72,7 +72,7 @@ const STATIC_COMMANDS: &[StaticCommand] = &[
         category: "查找",
         icon: "edit-find-symbolic",
         shortcut: Some("Ctrl+F"),
-        keywords: "find filter search folder 查找 过滤 筛选",
+        keywords: "find filter search folder size modified tag 查找 过滤 筛选 大小 修改时间 颜色标签",
         action: "win.find-in-folder",
     },
     StaticCommand {
@@ -80,7 +80,7 @@ const STATIC_COMMANDS: &[StaticCommand] = &[
         category: "查找",
         icon: "system-search-symbolic",
         shortcut: Some("Ctrl+Shift+F"),
-        keywords: "recursive index search subdirectories 子目录 递归 搜索",
+        keywords: "recursive index search subdirectories size modified tags 子目录 递归 搜索 大小 修改时间 颜色标签",
         action: "win.search-subdirectories",
     },
     StaticCommand {

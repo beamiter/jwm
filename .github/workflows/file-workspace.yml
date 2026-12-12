@@ -325,9 +325,23 @@ jobs:
         working-directory: crates/jwm_files
         timeout-minutes: 2
         run: |
-          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
-            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-            cargo test --locked find_selection_acceptance::native_find_selects_all_exact_matches_and_rejects_stale_intent -- --exact --ignored --nocapture
+          set -o pipefail
+          for test in find_selection_acceptance::native_find_selects_all_exact_matches_and_rejects_stale_intent \
+                      find_selection_acceptance::native_live_filter_keeps_exact_selection_and_rejects_stale_results \
+                      find_selection_acceptance::metadata::native_combined_filters_follow_tag_edits_and_restore_exact_rows \
+                      find_selection_acceptance::tabs::native_tab_filters_isolate_and_restore_each_local_view \
+                      select_pattern_ui::tests::native_pattern_selection_reuses_preview_and_rejects_stale_requests \
+                      inspector_ui::acceptance::native_large_inspector_summary_yields_and_rejects_stale_results \
+                      index_native_name_acceptance::conditions::native_recursive_filters_follow_folder_query_and_metadata_changes; do
+            profile=$(mktemp -d)
+            XDG_RUNTIME_DIR="$profile" XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" \
+              XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache" \
+              GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+              dbus-run-session --config-file=tests/fixtures/private-search-bus.conf -- \
+              xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              cargo test --locked --bin jwm-files "$test" -- --exact --ignored --nocapture | tee "$profile/result"
+            grep -q '^test result: ok. 1 passed;' "$profile/result"
+          done
       - name: Measure genuine X11 directory search input and verify the exact row
         working-directory: crates/jwm_files
         timeout-minutes: 3

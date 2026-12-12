@@ -1,4 +1,8 @@
 //! Docked right-side live preview and metadata inspector sidebar (Alt+P).
+#[cfg(test)]
+mod acceptance;
+mod multi;
+
 use crate::{
     Shared, browser_chrome, properties_ui,
     row_model::{FileIcon, FileRowModel},
@@ -366,6 +370,7 @@ impl Inspector {
         body.append(&title);
 
         let subtitle = gtk::Label::new(None);
+        subtitle.set_widget_name("jwm-files-inspector-subtitle");
         subtitle.add_css_class("dim-label");
         subtitle.set_xalign(0.0);
         subtitle.set_wrap(true);
@@ -429,6 +434,16 @@ impl Inspector {
         window.add_action(&toggle);
         app.set_accels_for_action("win.toggle-inspector", &["<Alt>p"]);
 
+        selection.connect_items_changed({
+            let inspector = Rc::downgrade(&inspector);
+            move |selection, _, _, _| {
+                if selection.selection().is_empty()
+                    && let Some(inspector) = inspector.upgrade()
+                {
+                    inspector.refresh();
+                }
+            }
+        });
         selection.connect_selection_changed({
             let inspector = Rc::downgrade(&inspector);
             move |_, _, _| {
@@ -469,7 +484,18 @@ impl Inspector {
             return;
         };
         let (entries, parent, current_path) = {
-            let browser = browser_rc.borrow();
+            let Ok(browser) = browser_rc.try_borrow() else {
+                // Invalidation can clear the selection while holding the browser.
+                let weak = Rc::downgrade(self);
+                glib::idle_add_local_once(move || {
+                    if let Some(inspector) = weak.upgrade()
+                        && inspector.generation.get() == generation
+                    {
+                        inspector.refresh();
+                    }
+                });
+                return;
+            };
             let model_matches = self
                 .selection
                 .model()
@@ -548,49 +574,8 @@ impl Inspector {
             self.preview_stack.set_visible_child_name("icon");
             self.title.set_text(&format!("已选中 {count} 个项目"));
 
-            let mut files = 0u64;
-            let mut dirs = 0u64;
-            let mut links = 0u64;
-            let mut total_bytes = 0u64;
-            if let Some((mut iter, mut pos)) = gtk::BitsetIter::init_first(&selected) {
-                loop {
-                    if let Some(entry) = entries.get(pos as usize) {
-                        match entry.kind {
-                            FileKind::Regular => {
-                                files += 1;
-                                total_bytes = total_bytes.saturating_add(entry.bytes.unwrap_or(0));
-                            }
-                            FileKind::Directory => dirs += 1,
-                            FileKind::Symlink => links += 1,
-                            FileKind::Other => {}
-                        }
-                    }
-                    match iter.next() {
-                        Some(next) => pos = next,
-                        None => break,
-                    }
-                }
-            }
-            let mut summary_parts = Vec::new();
-            if files > 0 {
-                summary_parts.push(format!("{files} 个文件"));
-            }
-            if dirs > 0 {
-                summary_parts.push(format!("{dirs} 个文件夹"));
-            }
-            if links > 0 {
-                summary_parts.push(format!("{links} 个链接"));
-            }
-            self.subtitle.set_text(&summary_parts.join(" · "));
             add_meta_row(&self.meta_rows, "选中数量", &format!("{count} 项"), false);
-            if files > 0 {
-                add_meta_row(
-                    &self.meta_rows,
-                    "文件总大小",
-                    &format!("{}（{total_bytes} 字节）", format_bytes(total_bytes)),
-                    false,
-                );
-            }
+            self.summarize_selection(&entries, &selected, generation);
             let row1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             row1.append(&action_button(
                 "批量重命名",
@@ -683,11 +668,17 @@ impl Inspector {
             toggle.add_css_class("flat");
             toggle.add_css_class("jwm-tag-pill");
             let tag_path = path.clone();
+            let caption = self.subtitle.downgrade();
             toggle.connect_toggled(move |btn| {
                 let want = btn.is_active();
                 let has = crate::file_tags::tags_for(&tag_path).contains(&color);
-                if want != has {
-                    crate::file_tags::toggle_tag(&tag_path, color);
+                if want != has
+                    && let Err(error) = crate::file_tags::toggle_tag(&tag_path, color)
+                {
+                    btn.set_active(has);
+                    if let Some(caption) = caption.upgrade() {
+                        caption.set_text(&error);
+                    }
                 }
             });
             tag_box.insert(&toggle, -1);

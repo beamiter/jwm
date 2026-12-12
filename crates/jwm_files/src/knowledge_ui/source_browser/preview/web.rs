@@ -77,7 +77,7 @@ impl DocumentFormat {
 enum Target {
     Local {
         space: SpaceId,
-        file: SourceFile,
+        file: Box<SourceFile>,
     },
     Remote {
         root: RemoteLocation,
@@ -96,7 +96,7 @@ impl Source {
         Some(Self {
             target: Target::Local {
                 space,
-                file: file.clone(),
+                file: Box::new(file.clone()),
             },
             format,
         })
@@ -1220,11 +1220,11 @@ impl Pane {
 // native capabilities. The outer receiver accepts messages from its own frame.
 fn comparison_document(mut html: String) -> String {
     const INNER: &str = r#"<script>(()=>{const send=()=>parent.postMessage({tag:'jwm-comparison-scroll',fraction:window.scrollY/Math.max(1,document.documentElement.scrollHeight-innerHeight)},'*');addEventListener('scroll',send,{passive:true});addEventListener('message',e=>{if(e.source!==parent||e.data?.tag!=='jwm-comparison-scroll')return;if(e.data.action==='write'&&Number.isFinite(e.data.fraction))scrollTo(0,Math.max(0,Math.min(1,e.data.fraction))*Math.max(0,document.documentElement.scrollHeight-innerHeight));send();});})();</script>"#;
-    if let Some(start) = html.find("srcdoc=\"").map(|start| start + 8) {
-        if let Some(end) = html[start..].find('"').map(|end| start + end) {
-            html.insert_str(end, &glib::markup_escape_text(INNER));
-            html.push_str(r#"<script>addEventListener('message',e=>{const f=document.querySelector('iframe');if(f&&e.source===f.contentWindow&&e.data?.tag==='jwm-comparison-scroll'&&Number.isFinite(e.data.fraction))window.__jwmComparisonScroll=Math.max(0,Math.min(1,e.data.fraction));});</script>"#);
-        }
+    if let Some(start) = html.find("srcdoc=\"").map(|start| start + 8)
+        && let Some(end) = html[start..].find('"').map(|end| start + end)
+    {
+        html.insert_str(end, &glib::markup_escape_text(INNER));
+        html.push_str(r#"<script>addEventListener('message',e=>{const f=document.querySelector('iframe');if(f&&e.source===f.contentWindow&&e.data?.tag==='jwm-comparison-scroll'&&Number.isFinite(e.data.fraction))window.__jwmComparisonScroll=Math.max(0,Math.min(1,e.data.fraction));});</script>"#);
     }
     html
 }

@@ -69,10 +69,8 @@ enum Body {
     Image(ImagePreview),
     Media {
         input: File,
-        path: PathBuf,
-        video: bool,
         space: SpaceId,
-        file: SourceFile,
+        file: Box<SourceFile>,
         version: jwm_file_core::PreviewVersion,
     },
 }
@@ -214,15 +212,14 @@ impl Pane {
             }
             Body::Media {
                 input,
-                path,
-                video,
                 space,
                 file,
                 version,
             } => {
-                self.media_path.replace(Some(path));
+                let video = file.category == FileCategory::Video;
+                self.media_path.replace(Some(file.full.clone()));
                 self.stack.set_visible_child_name("media");
-                self.media.show(input, video, space, file, version);
+                self.media.show(input, video, space, *file, version);
             }
         }
     }
@@ -382,10 +379,8 @@ fn load_body(
         return Ok((
             Body::Media {
                 input,
-                path: file.full.clone(),
-                video: file.category == FileCategory::Video,
                 space,
-                file: file.clone(),
+                file: Box::new(file.clone()),
                 version: source.version(),
             },
             coverage.into(),

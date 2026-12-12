@@ -3,11 +3,11 @@ mod mount_table;
 
 use super::{OPTIONS, ROOT_SLOT};
 use jwm_file_core::{
-    Cancellation, FileIdentity, FileKind, IndexChanges, IndexWatchSet, ListError, WalkOptions,
-    WalkSummary, WatchedDirectory, check_index_root, validate_indexed_entry, visit_index_children,
+    Cancellation, FileIdentity, IndexChanges, IndexWatchSet, ListError, WalkOptions, WalkSummary,
+    WatchedDirectory, check_index_root, validate_indexed_entry,
 };
 use jwm_file_index::{
-    DirectoryDelta, IndexError, IndexScope, IndexedItem, NameIndex, SearchCursor, SearchKind,
+    DirectoryDelta, IndexError, IndexScope, IndexedItem, NameIndex, SearchCursor, SearchFilter,
     SearchOrder, SearchPage,
 };
 use std::ffi::OsStr;
@@ -74,7 +74,7 @@ impl RootIndex {
         let before = mount_table::read(&self.root);
         let mut db = NameIndex::memory_deferred_trigrams()?;
         let base = db.register(ROOT_SLOT, &self.root, self.identity)?;
-        let mut watches = IndexWatchSet::new().ok();
+        let mut watches = IndexWatchSet::new_metadata().ok();
         let mut result = if let Some(watch) = &mut watches {
             db.rebuild_watched(ROOT_SLOT, base, self.options, cancel, watch)
         } else {
@@ -118,44 +118,34 @@ impl RootIndex {
         let mut path_bytes = 0usize;
         // Subtract all previous counts before adding the replacements: a move
         // across two dirty parents should not spuriously exhaust the root budget.
-        for dir in &dirty {
+        for dir in dirty.iter().filter(|dir| !dir.metadata_only()) {
             total.observed_names -= dir.observed_names;
             total.excluded_mounts -= dir.excluded_mounts;
         }
         for dir in dirty {
             let mut entries = Vec::new();
-            let counts = visit_index_children(
-                &self.root,
-                self.identity,
-                (&dir.relative, dir.identity),
-                self.options,
-                cancel,
-                |entry| {
+            let counts = dir
+                .visit_changes(&self.root, self.identity, self.options, cancel, |entry| {
                     path_bytes = path_bytes.saturating_add(entry.relative.as_os_str().len());
                     if path_bytes <= 32 * 1024 * 1024 {
-                        entries.push((
-                            entry.relative.to_owned(),
-                            IndexedItem {
-                                regular: entry.kind == FileKind::Regular,
-                                directory: entry.kind == FileKind::Directory,
-                                identity: entry.identity,
-                                parent_identity: entry.parent_identity,
-                            },
-                        ));
+                        entries.push((entry.relative.to_owned(), IndexedItem::from(entry)));
                     }
-                },
-            )
-            .map_err(IndexError::Walk)?;
+                })
+                .map_err(IndexError::Walk)?;
             if path_bytes > 32 * 1024 * 1024 {
                 return Err(IndexError::ByteBudget);
             }
-            total.observed_names += counts.observed_names;
-            total.excluded_mounts += counts.excluded_mounts;
+            if !dir.metadata_only() {
+                total.observed_names += counts.observed_names;
+                total.excluded_mounts += counts.excluded_mounts;
+                summaries.push((dir.descriptor, counts));
+            }
             if counts.incomplete || total.observed_names > self.options.entries {
                 return Err(IndexError::Incomplete);
             }
-            summaries.push((dir.descriptor, counts));
             deltas.push(DirectoryDelta {
+                metadata_only: dir.metadata_only(),
+                modified: counts.directory_modified,
                 parent: dir.relative,
                 identity: dir.identity,
                 entries,
@@ -286,7 +276,7 @@ impl RootIndex {
         order: SearchOrder,
         cancel: &Cancellation,
     ) -> Result<SearchPage, IndexError> {
-        self.query_filtered(literal, after, order, SearchKind::Any, cancel)
+        self.query_filtered(literal, after, order, SearchFilter::default(), cancel)
     }
 
     pub fn query_filtered(
@@ -294,12 +284,12 @@ impl RootIndex {
         literal: &str,
         after: Option<&SearchCursor>,
         order: SearchOrder,
-        kind: SearchKind,
+        filter: SearchFilter,
         cancel: &Cancellation,
     ) -> Result<SearchPage, IndexError> {
         self.sync(false, false, cancel)?;
         self.db
-            .query_page_filtered(ROOT_SLOT, self.scope, literal, after, order, kind, cancel)
+            .query_page_filtered(ROOT_SLOT, self.scope, literal, after, order, filter, cancel)
     }
 
     pub fn reveal(
@@ -332,6 +322,112 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn metadata_deltas_refresh_writes_hard_links_and_parent_times_without_rebuilding() {
+        use std::{fs, io::Write};
+
+        let root = std::env::temp_dir().join(format!(
+            "jwm-metadata-delta-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = root.join("sub");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("needle");
+        fs::write(&file, b"abc").unwrap();
+        fs::hard_link(&file, root.join("alias")).unwrap();
+        fs::write(folder.join("other"), b"other").unwrap();
+        fs::write(folder.join(".hidden"), b"hidden").unwrap();
+        let meta = fs::metadata(&root).unwrap();
+        let mut index = RootIndex::new(
+            root.clone(),
+            FileIdentity {
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
+            false,
+        )
+        .unwrap();
+        let cancel = Cancellation::default();
+        let initial = index.sync(false, true, &cancel).unwrap();
+        let observed = |cache: &RootIndex, key: &[u8]| {
+            cache
+                .db
+                .observed_revealable(ROOT_SLOT, cache.scope, key)
+                .unwrap()
+                .unwrap()
+        };
+        let original = observed(&index, b"sub/needle");
+        assert_eq!(original.bytes, Some(3));
+        assert_eq!(
+            original.modified,
+            fs::metadata(&file).unwrap().modified().ok()
+        );
+        assert_eq!(observed(&index, b"sub").bytes, None);
+        let scope = index.scope;
+        let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writer.write_all(b"defg").unwrap();
+        let IndexChanges::Directories(dirs) = index.watches.as_mut().unwrap().changes().unwrap()
+        else {
+            panic!("write required a full scan");
+        };
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].metadata_only());
+        let delta = dirs[0]
+            .visit_changes(&root, index.identity, index.options, &cancel, |_| {})
+            .unwrap();
+        assert_eq!(delta.observed_names, 1);
+        index.apply_changes(dirs, &cancel).unwrap();
+        assert_ne!(scope, index.scope);
+        assert_eq!(index.summary, initial);
+        assert_eq!(observed(&index, b"sub/needle").bytes, Some(7));
+        assert_eq!(observed(&index, b"alias").bytes, Some(7));
+        assert_eq!(observed(&index, b"sub/other").bytes, Some(5));
+
+        // The close alone must not invalidate cursors a second time.
+        let scope = index.scope;
+        drop(writer);
+        assert!(index.reconcile_once(&cancel).unwrap());
+        assert_eq!(scope, index.scope);
+        let past = UNIX_EPOCH + Duration::new(1_234_567_890, 123_456_789);
+        for (path, key) in [(&file, b"sub/needle".as_slice()), (&folder, b"sub")] {
+            let scope = index.scope;
+            fs::File::open(path).unwrap().set_modified(past).unwrap();
+            assert!(index.reconcile_once(&cancel).unwrap());
+            assert_ne!(scope, index.scope);
+            assert_eq!(
+                observed(&index, key).modified,
+                fs::metadata(path).unwrap().modified().ok()
+            );
+            assert_eq!(index.summary, initial);
+        }
+        assert_eq!(
+            observed(&index, b"alias").modified,
+            observed(&index, b"sub/needle").modified
+        );
+
+        // Creating a child updates the folder's timestamp without a separate
+        // metadata notification for the folder in its parent.
+        fs::write(folder.join("created"), b"yes").unwrap();
+        assert!(index.reconcile_once(&cancel).unwrap());
+        assert_eq!(index.summary.observed_names, initial.observed_names + 1);
+        let changed = observed(&index, b"sub");
+        assert_eq!(
+            changed.modified,
+            fs::metadata(&folder).unwrap().modified().ok()
+        );
+        let new_item = observed(&index, b"sub/created");
+        let edited = observed(&index, b"sub/needle");
+        index.sync(true, false, &cancel).unwrap();
+        assert_eq!(changed, observed(&index, b"sub"));
+        assert_eq!(new_item, observed(&index, b"sub/created"));
+        assert_eq!(edited, observed(&index, b"sub/needle"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn monitored_index_age_alone_does_not_reset_pagination() {

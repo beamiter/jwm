@@ -1,6 +1,6 @@
 //! Independent tab records; one shared view reloads the newly active tab.
 use crate::{
-    knowledge_ui,
+    find_in_folder, knowledge_ui,
     navigation::Navigation,
     remote_location::{RemoteLocation, RemoteTab},
     saved_session::{SavedTabs, remote_token},
@@ -30,6 +30,7 @@ pub(super) struct Tab {
     pub(super) navigation: Navigation,
     pub(super) first_open: Option<jwm_file_core::ObservedListedDirectory>,
     pub(super) observed_directory: Option<jwm_file_core::ObservedDirectory>,
+    pub(super) finder: find_in_folder::TabState,
     pub(super) knowledge: knowledge_ui::TabState,
     // Remote tabs have their own location and never supply a native path or handle.
     pub(super) remote: Option<RemoteTab>,
@@ -43,6 +44,7 @@ impl Tab {
             navigation: Navigation::default(),
             first_open: None,
             observed_directory: None,
+            finder: find_in_folder::TabState::default(),
             knowledge: knowledge_ui::TabState::default(),
             remote: None,
         }

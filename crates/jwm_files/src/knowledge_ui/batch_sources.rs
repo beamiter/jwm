@@ -68,12 +68,10 @@ fn present(view: &Rc<View>, space: SpaceId, revision: i64) {
     save.add_css_class("suggested-action");
     let content = dialog.content_area();
     content.set_spacing(8);
-    for margin in [6] {
-        content.set_margin_top(margin);
-        content.set_margin_bottom(margin);
-        content.set_margin_start(margin);
-        content.set_margin_end(margin);
-    }
+    content.set_margin_top(6);
+    content.set_margin_bottom(6);
+    content.set_margin_start(6);
+    content.set_margin_end(6);
     let hint = gtk::Label::new(Some(
         "每行一个本地绝对目录路径。现有目录会保留；全部核对成功后一起加入并建立索引。本地与 SSH 来源合计最多 20 个。",
     ));

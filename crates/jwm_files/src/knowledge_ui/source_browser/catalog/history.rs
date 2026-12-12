@@ -95,9 +95,7 @@ pub(in crate::knowledge_ui) fn visit_history(
                 if let Some(file) = observe_file(
                     root,
                     root_identity,
-                    entry.relative,
-                    entry.parent_identity,
-                    entry.identity,
+                    entry,
                     category,
                     tracked,
                     collected.get(&full).map(|id| (*id).clone()),
@@ -177,9 +175,14 @@ pub(in crate::knowledge_ui) fn visit_history(
                 if let Some(file) = observe_file(
                     root,
                     root_identity,
-                    relative,
-                    parent_identity,
-                    item,
+                    IndexEntry {
+                        relative,
+                        parent_identity,
+                        identity: item,
+                        kind: FileKind::Regular,
+                        bytes: None,
+                        modified: None,
+                    },
                     category,
                     true,
                     collected.get(&full).map(|id| (*id).clone()),

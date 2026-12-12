@@ -103,10 +103,9 @@ impl Controls {
     }
     fn update(self: &Rc<Self>) {
         self.media.refresh_streams();
-        if self.text_pair.borrow().is_none() {
-            if let (Some(a), Some(b)) = (self.sides[0].text(), self.sides[1].text()) {
-                self.text_pair.replace(Some([a, b]));
-            }
+        let needs_text = self.text_pair.borrow().is_none();
+        if needs_text && let (Some(a), Some(b)) = (self.sides[0].text(), self.sides[1].text()) {
+            self.text_pair.replace(Some([a, b]));
         }
         self.diff.set_sensitive(
             self.text_pair.borrow().is_some()

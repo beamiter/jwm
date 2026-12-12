@@ -1,3 +1,4 @@
+mod conditions;
 use crate::{copy_ui, row_model::FileRowModel, selection};
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{

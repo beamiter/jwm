@@ -320,7 +320,7 @@ enum Saved {
     Unified {
         local_root: Option<PathBuf>,
         local_preferences: Preferences,
-        saved: unified_preferences::Saved,
+        saved: Box<unified_preferences::Saved>,
         ssh_folder: Option<PathBuf>,
     },
 }
@@ -352,7 +352,7 @@ impl Saved {
                 Some(Self::Unified {
                     local_root,
                     local_preferences,
-                    saved,
+                    saved: Box::new(saved),
                     ssh_folder,
                 })
             }

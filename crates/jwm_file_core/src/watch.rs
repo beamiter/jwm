@@ -3,7 +3,12 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
 use std::{
-    collections::BTreeSet, ffi::OsStr, io, mem::MaybeUninit, os::unix::ffi::OsStrExt, time::Instant,
+    collections::BTreeSet,
+    ffi::{CString, OsStr},
+    io,
+    mem::MaybeUninit,
+    os::unix::ffi::OsStrExt,
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,8 +154,9 @@ impl DirectoryWatch {
     }
 }
 
-/// Directory-level reconciliation ignores event pathnames. These keys were
-/// produced by a completed fd-constrained walk before any events were read.
+/// The directory itself was identified by a constrained walk. Only the
+/// metadata watcher uses event basenames, and always reopens them under the
+/// same witnessed directory before updating the index.
 #[derive(Clone, Debug)]
 pub struct WatchedDirectory {
     pub descriptor: i32,
@@ -159,6 +165,14 @@ pub struct WatchedDirectory {
     pub observed_names: usize,
     pub excluded_mounts: usize,
     pub namespace_changed: bool,
+    pub(crate) metadata_names: Option<BTreeSet<CString>>,
+}
+
+impl WatchedDirectory {
+    /// A subset of existing rows, not a replacement for the child inventory.
+    pub fn metadata_only(&self) -> bool {
+        self.metadata_names.is_some()
+    }
 }
 
 pub enum IndexChanges {
@@ -177,8 +191,9 @@ pub enum IndexContentChanges {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IndexWatchMode {
     Names,
+    Metadata,
     Content,
-    ContentInvalidated,
+    Invalidated,
 }
 
 const CONTENT_CHILD_EVENTS: ReadFlags = ReadFlags::MODIFY
@@ -194,7 +209,8 @@ const CONTENT_INVALIDATION: ReadFlags = ReadFlags::ISDIR
     .union(ReadFlags::MOVE_SELF)
     .union(ReadFlags::UNMOUNT)
     .union(ReadFlags::IGNORED);
-const CONTENT_MAX_EVENTS: usize = 4096;
+const MAX_DIRTY_DIRECTORIES: usize = 128;
+const MAX_INDEX_EVENTS: usize = 4096;
 const CONTENT_MAX_FILES: usize = 128;
 
 pub struct IndexWatchSet {
@@ -202,11 +218,18 @@ pub struct IndexWatchSet {
     directories: std::collections::HashMap<i32, WatchedDirectory>,
     unavailable: bool,
     mode: IndexWatchMode,
+    pending_timestamps: Vec<i32>,
 }
 
 impl IndexWatchSet {
     pub fn new() -> io::Result<Self> {
         Self::with_mode(IndexWatchMode::Names)
+    }
+
+    /// Track filename, size and timestamp changes. Pure writes are coalesced
+    /// into per-directory hints and do not require a complete directory read.
+    pub fn new_metadata() -> io::Result<Self> {
+        Self::with_mode(IndexWatchMode::Metadata)
     }
 
     /// Opt in to per-file dirty hints, including in-place writes. Arm during
@@ -221,6 +244,7 @@ impl IndexWatchSet {
             directories: Default::default(),
             unavailable: false,
             mode,
+            pending_timestamps: Vec::new(),
         })
     }
 
@@ -231,17 +255,20 @@ impl IndexWatchSet {
 
     pub(crate) fn begin_index_walk(&mut self) -> bool {
         if self.mode == IndexWatchMode::Names
-            || (self.mode == IndexWatchMode::Content && self.directories.is_empty())
+            || (matches!(
+                self.mode,
+                IndexWatchMode::Content | IndexWatchMode::Metadata
+            ) && self.directories.is_empty())
         {
             return true;
         }
-        self.invalidate_content();
+        self.invalidate_hints();
         false
     }
 
-    pub(crate) fn invalidate_content(&mut self) {
+    pub(crate) fn invalidate_hints(&mut self) {
         if self.mode != IndexWatchMode::Names {
-            self.mode = IndexWatchMode::ContentInvalidated;
+            self.mode = IndexWatchMode::Invalidated;
         }
     }
 
@@ -277,9 +304,10 @@ impl IndexWatchSet {
             observed_names: 0,
             excluded_mounts: 0,
             namespace_changed: false,
+            metadata_names: (self.mode == IndexWatchMode::Metadata).then(BTreeSet::new),
         };
         if self.directories.insert(wd, entry).is_some() {
-            self.invalidate_content();
+            self.invalidate_hints();
             return Err(io::Error::other(
                 "index directory changed while installing watches",
             ));
@@ -294,17 +322,30 @@ impl IndexWatchSet {
         }
     }
 
+    pub(crate) fn refresh_timestamp(&mut self, wd: i32) {
+        if self.mode == IndexWatchMode::Metadata {
+            if self.pending_timestamps.len() < MAX_DIRTY_DIRECTORIES {
+                self.pending_timestamps.push(wd);
+            } else {
+                self.invalidate_hints();
+            }
+        }
+    }
+
     pub fn changes(&mut self) -> io::Result<IndexChanges> {
-        if self.mode != IndexWatchMode::Names {
-            self.mode = IndexWatchMode::ContentInvalidated;
+        if !matches!(self.mode, IndexWatchMode::Names | IndexWatchMode::Metadata) {
+            self.mode = IndexWatchMode::Invalidated;
             return Ok(IndexChanges::Full);
         }
         let mut buf = [MaybeUninit::uninit(); 8192];
         let mut reader = Reader::new(&self.fd, &mut buf);
         let mut seen = std::collections::BTreeMap::new();
+        for wd in self.pending_timestamps.drain(..) {
+            seen.insert(wd, self.directories[&wd].clone());
+        }
         // An event storm must yield to the caller; it may discard this watch
         // set and install a new complete one rather than trust a partial drain.
-        for _ in 0..4096 {
+        for _ in 0..MAX_INDEX_EVENTS {
             match reader.next() {
                 Ok(event) => {
                     if !self.directories.contains_key(&event.wd())
@@ -323,21 +364,31 @@ impl IndexWatchSet {
                             | ReadFlags::MOVED_FROM
                             | ReadFlags::MOVED_TO,
                     );
-                    *seen.entry(event.wd()).or_insert(false) |= namespace;
-                    if seen.len() > 128 {
+                    let dir = seen
+                        .entry(event.wd())
+                        .or_insert_with(|| self.directories[&event.wd()].clone());
+                    dir.namespace_changed |= namespace;
+                    if let Some(names) = &mut dir.metadata_names {
+                        // A namespace change, a directory permission change or
+                        // too many hints requires the existing whole-parent delta.
+                        if !namespace
+                            && let Some(name) = event.file_name()
+                            && is_index_basename(name.to_bytes())
+                        {
+                            names.insert(name.to_owned());
+                            if names.len() > CONTENT_MAX_FILES {
+                                dir.metadata_names = None;
+                            }
+                        } else {
+                            dir.metadata_names = None;
+                        }
+                    }
+                    if seen.len() > MAX_DIRTY_DIRECTORIES {
                         return Ok(IndexChanges::Full);
                     }
                 }
                 Err(rustix::io::Errno::WOULDBLOCK) => {
-                    return Ok(IndexChanges::Directories(
-                        seen.iter()
-                            .map(|(wd, changed)| {
-                                let mut dir = self.directories[wd].clone();
-                                dir.namespace_changed = *changed;
-                                dir
-                            })
-                            .collect(),
-                    ));
+                    return Ok(IndexChanges::Directories(seen.into_values().collect()));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -358,7 +409,7 @@ impl IndexWatchSet {
             self.read_content_changes()
         };
         if matches!(changes, IndexContentChanges::Full) {
-            self.invalidate_content();
+            self.invalidate_hints();
         }
         Ok(changes)
     }
@@ -367,7 +418,7 @@ impl IndexWatchSet {
         let mut buf = [MaybeUninit::uninit(); 8192];
         let mut reader = Reader::new(&self.fd, &mut buf);
         let mut seen = BTreeSet::new();
-        for _ in 0..CONTENT_MAX_EVENTS {
+        for _ in 0..MAX_INDEX_EVENTS {
             match reader.next() {
                 Ok(event) => {
                     let flags = event.events();

@@ -693,15 +693,50 @@ Press Enter or **下一个** to select the next match, and **Shift+Enter** or
 **上一个** to go back. Choose **全选匹配项** or press **Ctrl+Shift+A** in the
 search box to select every match in the current snapshot, including rows
 outside the viewport. Files moves focus to the file view so you can run the
-next operation. Choose **子目录搜索…** to open recursive filename search with
-the current query prefilled. The search never opens a file or walks other folders.
-It does no filesystem I/O or indexing and stores no search history on disk.
+next operation. Local matching reads only the displayed directory snapshot.
+Choose **子目录搜索…** to run the current name and conditions across the tree.
+
+Each local tab keeps its own search text, filters, selection and scroll offsets
+in memory. A new tab starts with no filters. Duplicating a tab or reopening
+a recently closed one in the same window restores its search. Saved sessions
+omit these search settings and terms.
 
 A result from a previous directory or an older snapshot is never applied.
 If a search is still running, Files remembers the latest explicit search
 action for that query. Editing the query, changing directories, or closing
 search discards it. Selecting all matches uses the full result; each file
 operation still applies its own item limit.
+
+#### Combine filters in a local folder
+
+Turn on **仅显示匹配** to hide other names. Choosing a type or a condition
+under **更多条件** also starts live filtering. All active conditions must
+match. For example, choose **文档**, **最近 7 天** and **重要** to see
+recently modified documents marked important. Type filters use the filename
+extension. A size condition requires a regular file with a known size.
+Time windows use elapsed 24-hour days measured when the search starts.
+They exclude unknown or future timestamps.
+
+The list and icon view share results. Enter, Shift+Enter and **全选匹配项**
+work within the displayed matches. Sorting and watched refreshes keep selected
+items that still match their original names and identities. **清除筛选**
+resets all conditions and keeps the remaining selection. The same button is
+available on the empty results screen. An explicit request to reveal a file
+clears active filters so the requested row can be selected and scrolled into
+view.
+
+Use the inspector or the **颜色标签** context menu to change tags. On a
+mixed selection, choosing a color adds it to all items. Choosing it again
+removes it from all of them. Files saves one change per batch and updates
+active tag filters in other windows of the same process. Tags are associated
+with local paths in `$XDG_CONFIG_HOME/jwm-files/tags.json` (normally
+`~/.config/jwm-files/tags.json`). UTF-8 paths keep their existing keys.
+Version 2 stores paths containing invalid UTF-8 as separate byte arrays.
+Older tags saved under a replacement character cannot be mapped back to
+their original bytes automatically.
+
+The [10,000-entry live filter benchmark](../benchmarks/baselines/2026-12-12/live-filter/README.md)
+measures both callback return time and model readiness on a private X11 display.
 
 ### Select and operate on multiple items
 
@@ -714,10 +749,24 @@ and symbolic links. Open the destination and press **Ctrl+V**. Each item is
 processed separately. A same-name destination is skipped and its source is
 kept. **Ctrl+Shift+V** chooses a new sibling name for one regular file.
 
+Press **Ctrl+M** to select displayed names by wildcard. Use `*` for any
+sequence and `?` for one character. Separate alternatives with commas or
+semicolons, for example `*.rs, *.py`. Matching ignores case unless **区分大小写**
+is checked. The dialog previews a count without changing the selection.
+Choose **替换当前选区**, **追加到选区** or **从选区移除** and press Enter.
+If matching is still in progress, an edit to the pattern, case, operation
+or selection cancels the pending action. A changed listing invalidates the
+dialog. Open it again to act on the current rows.
+
+The [10,000-entry wildcard benchmark](../benchmarks/baselines/2026-12-12/pattern-selection/README.md)
+checks preview counts, exact selected names and the time to apply a selection.
+
 The status bar counts every selected entry and sums the listed logical
 sizes of selected regular files. An unknown regular-file size is shown as
 an incomplete total. Large selections show their count while the size is
-being calculated from the displayed listing.
+being calculated from the displayed listing. The **Alt+P** inspector breaks
+down a selection by kind and counts regular file bytes in batches. It marks
+unknown sizes and leaves folders and symbolic links out of the byte total.
 
 Right-click empty space in the main list or icon view for **粘贴**,
 **新建文件夹**, **新建文件…**, **在此处打开终端**, and **刷新**. The menu targets the directory visible when
@@ -1157,12 +1206,21 @@ From the query field, **Alt+↓** focuses the selected result, or the first
 displayed result if none is selected. It does not open a file or rerun the
 query, and it leaves focus in the entry during input-method composition
 or when there are no current results. **Ctrl+F** returns to the query.
+A new panel carries over the active **Ctrl+F** query, type and extra
+conditions. A retained panel keeps its existing search and page. With an
+empty name, choose a type or open **更多条件** to search by size, modification
+time or color tag alone. The extension categories and ranges match **Ctrl+F**.
+**清除条件** keeps the filename, sort order and hidden-item setting. Select a
+row to see its size, modification time and tags when available. Hover over the
+details to read the exact byte count.
+
 Path order compares the original relative path bytes. Relevance puts exact names
 first, followed by prefixes and other substrings, with depth and raw path
 as tie breakers. **上一页** and **下一页** navigate 50-row pages. Changing
-the query or order starts a new search. Choose **普通文件** or **文件夹** to
-filter by type. The filter applies before pagination and uses the current
-index. Switching it starts from page one and clears the old selection.
+the query or order starts a new search. Filters apply before pagination.
+Each search fixes the time reference and tag snapshot across all pages.
+Changing a condition or editing tags in the same process while filtering by
+tag resets the results to page one and clears the old selection.
 Escape can cancel a running query. The most recent root retains separate
 indexes for the two hidden-item settings briefly after use.
 
@@ -1172,6 +1230,12 @@ while turning a page, Files returns to page one. Search text, order, type
 and hidden-item settings carry over. A selection on the new first page is
 restored only if its original name, type and identity still match. Use
 **刷新此目录** to refresh the search folder explicitly.
+
+Size and modification time come from the same directory walk as file identity.
+The local watcher rechecks changed names after in-place writes. Updates reach
+other indexed hard links to the same file. Changes without a watch event,
+such as writes through a hard link outside the watched tree, may require a
+manual refresh. The panel reports when monitoring is limited.
 
 The index observes mounts at or below the search root and mounts enclosing
 it. Mounting an unrelated volume leaves the active search usable. In a

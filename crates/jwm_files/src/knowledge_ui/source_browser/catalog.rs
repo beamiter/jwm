@@ -4,7 +4,7 @@ use super::super::{code_workspace, image_workspace, media_workspace, pdf, text_w
 use super::tracked::Classifier;
 use jwm_content_index::RESEARCH_WALK_OPTIONS;
 use jwm_file_core::{
-    Cancellation, FileIdentity, FileKind, open_indexed_preview, visit_local_index,
+    Cancellation, FileIdentity, FileKind, IndexEntry, open_indexed_preview, visit_local_index,
 };
 use jwm_knowledge::{
     local_source,
@@ -377,9 +377,7 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
                 match observe_file(
                     root,
                     root_identity,
-                    entry.relative,
-                    entry.parent_identity,
-                    entry.identity,
+                    entry,
                     category,
                     git_tracked,
                     collected.get(&full).map(|id| (*id).clone()),
@@ -450,9 +448,14 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
             if let Some(file) = observe_file(
                 root,
                 root_identity,
-                relative,
-                parent_identity,
-                item,
+                IndexEntry {
+                    relative,
+                    parent_identity,
+                    identity: item,
+                    kind: FileKind::Regular,
+                    bytes: None,
+                    modified: None,
+                },
                 category,
                 true,
                 collected.get(&full).map(|id| (*id).clone()),
@@ -513,9 +516,14 @@ pub(in crate::knowledge_ui) fn observe_path(
     let source = observe_file(
         root,
         root_identity,
-        relative,
-        parent_identity,
-        expected,
+        IndexEntry {
+            relative,
+            parent_identity,
+            identity: expected,
+            kind: FileKind::Regular,
+            bytes: None,
+            modified: None,
+        },
         FileCategory::of_path(relative).unwrap_or(FileCategory::Code),
         false,
         collected_id,
@@ -530,14 +538,18 @@ pub(in crate::knowledge_ui) fn observe_path(
 fn observe_file(
     root: &Root,
     root_identity: FileIdentity,
-    relative: &Path,
-    parent_identity: FileIdentity,
-    identity: FileIdentity,
+    entry: IndexEntry<'_>,
     category: FileCategory,
     git_tracked: bool,
     collected_id: Option<String>,
     cancel: &Cancellation,
 ) -> Option<SourceFile> {
+    let IndexEntry {
+        relative,
+        parent_identity,
+        identity,
+        ..
+    } = entry;
     let source = open_indexed_preview(
         &root.path,
         root_identity,
@@ -632,7 +644,8 @@ mod tests {
             path: folder.clone(),
             identity: identity.key_bytes().to_vec(),
         };
-        let mut outcome = scan_roots(&[root.clone()], &[], &Cancellation::default()).unwrap();
+        let mut outcome =
+            scan_roots(std::slice::from_ref(&root), &[], &Cancellation::default()).unwrap();
         assert!(!outcome.truncated);
         assert_eq!(outcome.files.len(), 2_011);
         assert_eq!(

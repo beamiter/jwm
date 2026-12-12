@@ -234,6 +234,21 @@ impl FileRowModel {
         )
     }
 
+    /// Filtered rows are new objects. On a combined remove/add GTK searches
+    /// the entire new model for each view's old anchors. Split large swaps so
+    /// list and grid only have to materialize their visible working sets.
+    pub(crate) fn replace_filtered(&self, entries: Arc<Vec<FileEntry>>) {
+        if self.n_items() != 0 && entries.len() > 1024 {
+            let empty = Arc::default();
+            self.replace(Arc::clone(&empty));
+            // An items-changed listener can synchronously navigate elsewhere.
+            if !self.represents(&empty) {
+                return;
+            }
+        }
+        self.replace(entries);
+    }
+
     pub(crate) fn replace(&self, entries: Arc<Vec<FileEntry>>) {
         use glib::subclass::prelude::ObjectSubclassIsExt;
 
@@ -310,6 +325,30 @@ mod tests {
         }
         assert!(model.imp().state.borrow().live.len() <= 512);
         assert_eq!(Some(last.upcast::<glib::Object>()), model.item(99_999));
+    }
+
+    #[test]
+    fn large_filter_swaps_retire_old_rows_and_respect_reentrant_navigation() {
+        let model = FileRowModel::new();
+        model.replace(Arc::new(vec![entry("old".into(), FileKind::Regular)]));
+        let next = Arc::new(
+            (0..10_000)
+                .map(|i| entry(format!("entry-{i}"), FileKind::Regular))
+                .collect(),
+        );
+        let replacement = Arc::new(vec![entry("other".into(), FileKind::Regular)]);
+        model.connect_items_changed({
+            let replacement = replacement.clone();
+            move |model, _, removed, added| {
+                assert!(removed == 0 || added == 0);
+                if removed != 0 {
+                    assert_eq!(model.n_items(), 0);
+                    model.replace(replacement.clone());
+                }
+            }
+        });
+        model.replace_filtered(next);
+        assert!(model.represents(&replacement));
     }
 
     #[test]

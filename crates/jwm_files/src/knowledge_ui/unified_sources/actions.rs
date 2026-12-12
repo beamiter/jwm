@@ -55,7 +55,7 @@ impl Actions {
             };
             match target {
                 model::Target::Local { file, .. } => {
-                    super::super::source_browser::tools::system_open_file(&view, space, file);
+                    super::super::source_browser::tools::system_open_file(&view, space, *file);
                 }
                 model::Target::Sftp { root, target } => {
                     if !pane
@@ -91,7 +91,7 @@ impl Actions {
             };
             pane.exit_fullscreen();
             match target {
-                model::Target::Local { file, .. } => view.locate_unified_local(space, file),
+                model::Target::Local { file, .. } => view.locate_unified_local(space, *file),
                 model::Target::Sftp { root, target } => pane.reveal_remote(&view, root, target),
             }
         });
