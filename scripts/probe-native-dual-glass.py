@@ -12,6 +12,51 @@ import time
 from pathlib import Path
 from PIL import Image
 
+def pointer_witness(connector, state_path):
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gtk
+    app = Gtk.Application(application_id="org.jwm.PrivateDualPointerWitness")
+
+    def start(app):
+        monitors = Gdk.Display.get_default().get_monitors()
+        matches = [monitors.get_item(i) for i in range(monitors.get_n_items())
+                   if monitors.get_item(i).get_connector() == connector]
+        assert len(matches) == 1, connector
+        win = Gtk.ApplicationWindow(application=app)
+        win.set_title("Private mixed-DPI pointer witness")
+        area = Gtk.DrawingArea()
+
+        def paint(_area, canvas, width, height):
+            canvas.set_source_rgb(.06, .29, .37)
+            canvas.paint()
+            canvas.set_source_rgb(.8, .37, .12)
+            canvas.rectangle(20, 20, width / 4, height / 5)
+            canvas.fill()
+
+        area.set_draw_func(paint)
+        sensor = Gtk.EventControllerMotion.new()
+
+        def motion(_sensor, x, y):
+            sample = [connector, x, y, area.get_width(), area.get_height(), time.monotonic()]
+            temp = state_path.with_suffix(".tmp")
+            temp.write_text(json.dumps(sample))
+            temp.replace(state_path)
+
+        sensor.connect("motion", motion)
+        sensor.connect("enter", motion)
+        area.add_controller(sensor)
+        win.set_child(area)
+        win.fullscreen_on_monitor(matches[0])
+        win.present()
+
+    app.connect("activate", start)
+    return app.run([sys.argv[0]])
+
+
+if len(sys.argv) == 4 and sys.argv[1] == "--pointer-witness":
+    raise SystemExit(pointer_witness(sys.argv[2], Path(sys.argv[3])))
+
 sock, out, info = map(Path, sys.argv[1:])
 heads = os.environ["JWM_EXPECTED_VKMS_HEADS"].split()
 assert len(set(heads)) == 2 and all(re.fullmatch(r"Virtual-\d+", h) for h in heads)
@@ -56,14 +101,17 @@ tool = Path(__file__).with_name(".probe-vkms-dual-layout")
 time.sleep(.6)
 layout = snapshot("mixed", {a: [1.0, 0, 0], b: [1.5, 1024, 0]})
 
-def private_move(x, y=0):
-    assert abs(x) <= 180 and abs(y) <= 180
+def private_input(request):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(3)
         client.connect(os.environ["JWM_POINTER_FIXTURE_SOCKET"])
-        client.sendall(f"move {x} {y}\n".encode())
+        client.sendall((request + "\n").encode())
         with client.makefile("rb") as stream:
             assert stream.readline() == b"ok\n"
+
+def private_move(x, y=0):
+    assert abs(x) <= 180 and abs(y) <= 180
+    private_input(f"move {x} {y}")
 
 context = ipc("query", "get_execution_context")
 (out / "execution-context.json").write_text(json.dumps(context, indent=2))
@@ -113,6 +161,79 @@ def capture_phase(label, expected):
     assert not ipc("query", "get_system_ui")["active"]
     return {"captures": captures, "panel_output": expected, "title_row_heights": glyphs}
 
+
+def named_box(tsv, label):
+    matches = [row for row in csv.DictReader(io.StringIO(tsv), delimiter="\t")
+               if row["text"] == label]
+    assert len(matches) == 1, (label, matches)
+    return {key: int(matches[0][key]) for key in ("left", "top", "width", "height")}
+
+def wait_value(callback, label):
+    end = time.monotonic() + 12
+    while time.monotonic() < end:
+        if value := callback():
+            return value
+        time.sleep(.08)
+    raise RuntimeError(f"No verified {label}")
+
+def click_right_output(head):
+    pointer_file = out / "pointer-witness.json"
+    box = named_box((out / f"right-focused-{head}-ocr.tsv").read_text(), "Notifications")
+    midpoint = (box["left"] + box["width"]/2, box["top"] + box["height"]/2)
+    log = out / "pointer-witness.log"
+    with log.open("w") as stream:
+        witness = subprocess.Popen([sys.executable, __file__, "--pointer-witness", head, str(pointer_file)],
+                                   env={**os.environ, "GDK_BACKEND":"wayland", "GTK_A11Y":"none"},
+                                   stdout=stream, stderr=stream)
+        try:
+            def sample(newer=0):
+                assert witness.poll() is None, log.read_text()
+                if not pointer_file.exists():
+                    return None
+                name, x, y, width, height, epoch = json.loads(pointer_file.read_text())
+                assert name == head and abs(width-683) <= 2 and abs(height-512) <= 2, (name, width, height)
+                return (x, y, width, height, epoch) if epoch > newer else None
+
+            for _ in range(30):
+                if sample():
+                    break
+                private_move(12, 12)
+                time.sleep(.15)
+            position = wait_value(sample, "monitor-local GTK pointer coordinates")
+            for _ in range(42):
+                x, y, width, height, epoch = position
+                ex, ey = midpoint[0] * width / 1024 - x, midpoint[1] * height / 768 - y
+                if max(abs(ex), abs(ey)) <= 3.5:
+                    break
+                step = lambda e: max(-60, min(60, round(e*.45))) if abs(e) > 3 else 0
+                private_move(step(ex), step(ey))
+                position = wait_value(lambda: sample(epoch), "fresh GTK pointer event")
+            else:
+                raise RuntimeError(f"Pointer did not reach screenshot target: {position}, {midpoint}")
+
+            x, y, width, height, _ = position
+            pixels = [x * 1024 / width, y * 768 / height]
+            assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
+            ipc("command", "control_center")
+            assert ipc("query", "get_system_ui")["kind"] == "control_center"
+            time.sleep(.65)
+            shot = out / f"{head}-before-native-click.png"
+            command("grim", "-s", "1.5", "-o", head, str(shot))
+            fresh = named_box(command("tesseract", str(shot), "stdout", "--psm", "11", "tsv"), "Notifications")
+            assert fresh["left"] <= pixels[0] < fresh["left"] + fresh["width"]
+            assert fresh["top"] <= pixels[1] < fresh["top"] + fresh["height"]
+            private_input("click")
+            reply = wait_value(lambda: (ui if (ui := ipc("query", "get_system_ui"))["kind"] == "notifications" else None),
+                               "Notifications after one native click")
+            (out / "native-click-receipt.json").write_text(json.dumps(
+                {"expected_head": head, "pointer_physical_in_output": pixels, "ocr_box": fresh, "target": reply}, indent=2))
+            command("grim", "-s", "1.5", "-o", head, str(out / f"{head}-notifications.png"))
+            ipc("command", "control_center")
+            assert not ipc("query", "get_system_ui")["active"]
+        finally:
+            witness.terminate()
+            witness.wait(timeout=5)
+
 move_to(a, -160)
 private_move(100, 110)
 left = capture_phase("left-focused", a)
@@ -121,8 +242,9 @@ right = capture_phase("right-focused", b)
 for word, height in left["title_row_heights"].items():
     ratio = right["title_row_heights"][word] / height
     assert 1.20 <= ratio <= 1.80, (word, left, right, ratio)
+click_right_output(b)
 move_to(a, -180)
-report = {"status": "passed", "scope": "isolated dual-output VKMS with software GL; real relative pointer focus and panel paints, no click or hardware",
-          "layout": layout, "left": left, "right": right, "focus_restored": a}
+report = {"status": "passed", "scope": "isolated dual-output VKMS with software GL; real relative pointer focus, panel paints and one private evdev click, no hardware",
+          "layout": layout, "left": left, "right": right, "focus_restored": a, "native_click": json.loads((out / "native-click-receipt.json").read_text())}
 (out / "dual-glass.json").write_text(json.dumps(report, indent=2) + "\n")
 print(json.dumps(report))
