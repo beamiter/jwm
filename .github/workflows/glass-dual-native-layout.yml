@@ -1,4 +1,4 @@
-name: Glass dual Wayland output layout and pixels
+name: Glass mixed-scale Notification Center readability
 on:
   pull_request:
     paths:
@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "ec89e4469fb697554db375258690c1e92fc08a8c"
+          test "$(git rev-parse HEAD^)" = "c8c465cdc0dbb4df4b3950cab3389a1799207ef5"
           git merge-base --is-ancestor "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD
           test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/probe-native-dual-glass.py')"
           git merge-base --is-ancestor "61649b30800280408b04ff867e25c37e417c964c" HEAD
@@ -57,6 +57,12 @@ jobs:
           git -C "$product" apply --check "$patch"
           git -C "$product" apply "$patch"
           test "$(git -C "$product" diff --name-only)" = src/backend/wayland_udev/backend.rs
+          git show -s --format=%P c7ac3707c9c5654aed06157f58788c3ed81dc273 | grep -Fx f1b5f5ee98d88eef7d382fc7429a6010a575251b
+          test "$(git diff --name-only f1b5f5ee98d88eef7d382fc7429a6010a575251b c7ac3707c9c5654aed06157f58788c3ed81dc273)" = src/jwm/features/system_ui.rs
+          git diff --binary f1b5f5ee98d88eef7d382fc7429a6010a575251b c7ac3707c9c5654aed06157f58788c3ed81dc273 -- src/jwm/features/system_ui.rs > "$root/notification-only.patch"
+          git -C "$product" apply --check "$root/notification-only.patch"
+          git -C "$product" apply "$root/notification-only.patch"
+          test "$(git -C "$product" diff --name-only)" = "$(printf '%s\n' src/backend/wayland_udev/backend.rs src/jwm/features/system_ui.rs)"
           git -C "$product" diff --check
           git -C "$product" diff > "$root/isolated-fixture.diff"
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \

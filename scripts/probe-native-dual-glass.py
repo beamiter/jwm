@@ -302,7 +302,14 @@ def click_right_output(head):
                                "Notifications after one native click")
             (out / "native-click-receipt.json").write_text(json.dumps(
                 {"expected_head": head, "pointer_physical_in_output": pixels, "ocr_box": fresh, "target": reply}, indent=2))
-            command("grim", "-s", "1.5", "-o", head, str(out / f"{head}-notifications.png"))
+            empty = out / f"{head}-notifications.png"
+            command("grim", "-s", "1.5", "-o", head, str(empty))
+            empty_text = command("tesseract", str(empty), "stdout", "--psm", "11")
+            (out / "empty-notifications-ocr.txt").write_text(empty_text)
+            words = " ".join(empty_text.casefold().split())
+            assert "no notifications" in words and "esc close" in words, empty_text
+            assert words.split().count("notifications") >= 2, empty_text
+            assert all(text not in words for text in ("click","enter","dismiss","action","clear","?")), empty_text
             ipc("command", "control_center")
             assert not ipc("query", "get_system_ui")["active"]
         finally:
