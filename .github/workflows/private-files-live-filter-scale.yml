@@ -1,4 +1,4 @@
-name: Files model removal and insertion phase split
+name: Files native row materialization and factory counters
 on:
   pull_request:
     paths:
@@ -27,7 +27,7 @@ jobs:
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
           baseline=f1b5f5ee98d88eef7d382fc7429a6010a575251b
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^)" = "c3e62b6a897598f777fb96e1c820a642e7cd991c"
+          test "$(git rev-parse HEAD^)" = "c922ccb04e0b9a78c0e19688f0ad0112adbc059d"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$master^")" = "$baseline"
@@ -106,9 +106,76 @@ jobs:
               "                    (main-finished).as_micros(), (swap-main).as_micros(), (swapped-swap).as_micros(), (end-swapped).as_micros());\n"
               "            }\n        });")
           p.write_text(s)
+          patches=list(difflib.unified_diff(original.splitlines(True),s.splitlines(True),str(p),str(p)))
+          row=root/"crates/jwm_files/src/row_model.rs"
+          unmodified=row.read_text()
+          text=unmodified
+          def exact(s,old,new):
+              assert s.count(old)==1,old
+              return s.replace(old,new,1)
+          text=exact(text,"#[derive(Default)]\nstruct CutVisuals",'''// Temporary isolated measurement. Nested callback durations are not additive.
+          thread_local! {
+              static FACTORY_COST: std::cell::Cell<Option<[[u64; 2]; 8]>> =
+                  const { std::cell::Cell::new(None) };
+          }
+
+          pub(crate) struct FactoryCost(
+              Option<(usize, std::time::Instant)>
+          );
+
+          pub(crate) fn factory_cost(index: usize) -> FactoryCost {
+              FactoryCost(FACTORY_COST.with(|slot| slot.get().is_some())
+                  .then(|| (index, std::time::Instant::now())))
+          }
+
+          impl Drop for FactoryCost {
+              fn drop(&mut self) {
+                  if let Some((i, start)) = self.0 {
+                      FACTORY_COST.with(|slot| {
+                          if let Some(mut metrics) = slot.get() {
+                              metrics[i][0] += 1;
+                              metrics[i][1] += start.elapsed().as_nanos() as u64;
+                              slot.set(Some(metrics));
+                          }
+                      });
+                  }
+              }
+          }
+
+          #[derive(Default)]
+          struct CutVisuals''')
+          text=exact(text,"        fn item(&self, position: u32) -> Option<glib::Object> {",
+                          "        fn item(&self, position: u32) -> Option<glib::Object> {\n            let _cost = super::factory_cost(0);")
+          text=exact(text,"            let entry = state.entries.get(position as usize)?;",
+                          "            let entry = state.entries.get(position as usize)?;\n            let _miss = super::factory_cost(1);")
+          text=exact(text,"            self.items_changed(0, old_count, new_count);",
+                          "            let measure = started.is_some() && FACTORY_COST.with(|slot| {\n"
+                          "                if slot.get().is_some() { return false; }\n"
+                          "                slot.set(Some([[0; 2]; 8]));\n"
+                          "                true\n"
+                          "            });\n"
+                          "            self.items_changed(0, old_count, new_count);\n"
+                          "            if measure {\n"
+                          "                let metrics = FACTORY_COST.with(|slot| slot.take().unwrap());\n"
+                          "                eprintln!(\"files-list-cost old_rows={old_count} new_rows={new_count} metrics={metrics:?}\");\n"
+                          "            }")
+          row.write_text(text)
+          patches.extend(difflib.unified_diff(unmodified.splitlines(True),text.splitlines(True),str(row),str(row)))
+          for module,start_index in (("primary_list.rs",2),("grid.rs",5)):
+              path=root/f"crates/jwm_files/src/{module}"
+              source=path.read_text()
+              text=source
+              for i,event in enumerate(("setup","bind","unbind"),start_index):
+                  needle=f"factory.connect_{event}("
+                  assert text.count(needle)==1,(module,event)
+                  offset=text.index("move |_, object| {",text.index(needle))+len("move |_, object| {")
+                  text=text[:offset]+f"\n            let _cost = crate::row_model::factory_cost({i});"+text[offset:]
+              path.write_text(text)
+              patches.extend(difflib.unified_diff(source.splitlines(True),text.splitlines(True),str(path),str(path)))
+          (evidence/"factory-instrumentation.diff").write_text("".join(patches))
           (evidence/"phase-instrumentation.diff").write_text("".join(difflib.unified_diff(original.splitlines(True),s.splitlines(True),str(p),str(p))))
           PY
-          diff -u <(printf '%s\n' crates/jwm_files/src/find_in_folder.rs "$rel") <(git -C "$ws" diff --name-only)
+          diff -u <(printf '%s\n' crates/jwm_files/src/find_in_folder.rs "$rel" crates/jwm_files/src/grid.rs crates/jwm_files/src/primary_list.rs crates/jwm_files/src/row_model.rs) <(git -C "$ws" diff --name-only)
           (cd "$ws/crates/jwm_files"; cargo test --locked --release --bin jwm-files --no-run \
               --target-dir "$root/target" --message-format json) > "$evidence/candidate-build.jsonl"
           exe=$(python3 -c 'import json,sys; a=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="jwm-files" and x.get("executable")]; assert len(a)==1,a; print(a[0])' "$evidence/candidate-build.jsonl")
@@ -153,24 +220,33 @@ jobs:
                       records+=data
                       observed=[]
                       notes=[]
+                      costs=[]
                       notification=re.compile(r"^files-list-model old_rows=(\d+) new_rows=(\d+) replace_notify_ms=([\d.]+)$")
+                      cost_line=re.compile(r"^files-list-cost old_rows=(\d+) new_rows=(\d+) metrics=(\[.*\])$")
                       for line in text.splitlines():
+                          if m:=cost_line.fullmatch(line):
+                              a,b,values=m.groups()
+                              metrics=json.loads(values)
+                              assert len(metrics)==8 and all(len(x)==2 and min(x)>=0 for x in metrics)
+                              costs.append((int(a),int(b),metrics))
                           if m:=notification.fullmatch(line):
                               a,b,value=m.groups()
                               notes.append((int(a),int(b),round(float(value)*1000)))
                           if m:=phase_pattern.fullmatch(line):
                               steps=tuple(notes[-2:])
-                              observed.append((tuple(map(int,m.groups())),steps))
+                              observed.append((tuple(map(int,m.groups())),steps,tuple(costs[-2:])))
                               notes=[]
+                              costs=[]
                       if arm=="off":
-                          assert not observed and not notes
+                          assert not observed and not notes and not costs
                       else:
                           assert len(observed)==18, (size,block,len(observed),text[-3500:])
                           before=size
-                          for k,((n,count,*durations),steps) in enumerate(observed):
+                          for k,((n,count,*durations),steps,costs) in enumerate(observed):
                               kind=("code","documents")[k%2]
                               assert n==size and count==size*(2 if kind=="code" else 3)//5
                               assert len(steps)==2 and steps[0][:2]==(before,0) and steps[1][:2]==(0,count), (steps,before,count)
+                              assert len(costs)==2 and [x[:2] for x in costs]==[x[:2] for x in steps], (costs,steps)
                               before=count
                               remove_us,add_us=steps[0][2],steps[1][2]
                               if k>=2:
@@ -179,7 +255,7 @@ jobs:
                                   timing=dict(zip(("queue_us","classify_us","wake_us","validate_us","swap_us","publish_us"),durations,strict=True))
                                   assert remove_us+add_us<=timing["swap_us"]+3, (timing,steps)
                                   phases.append({**sample,**timing,"remove_us":remove_us,"add_us":add_us,
-                                                 "swap_other_us":max(0,timing["swap_us"]-remove_us-add_us)})
+                                                 "swap_other_us":max(0,timing["swap_us"]-remove_us-add_us),"remove_cost":costs[0][2],"add_cost":costs[1][2]})
           (evidence/"phases.jsonl").write_text("".join(json.dumps(x)+"\n" for x in phases))
           (evidence/"raw.jsonl").write_text("".join(json.dumps(x)+"\n" for x in records))
           groups=collections.defaultdict(list)
@@ -200,13 +276,15 @@ jobs:
               assert len(v)==32
               phase_summary["/".join(map(str,group))]={k:statistics.median(r[k] for r in v)
                   for k in ("queue_us","classify_us","wake_us","validate_us","swap_us","publish_us","usable_us","remove_us","add_us","swap_other_us")}
-          data={"scope":"single release Xvfb binary, phase tracing off/on; no physical input/paint","cpus":cpus,"groups":result,"phases":phase_summary}
+          names=("row_item","row_miss","list_setup","list_bind","list_unbind","grid_setup","grid_bind","grid_unbind")
+          factory_summary={"/".join(map(str,g)):{name:{"count_p50":statistics.median(r["add_cost"][i][0] for r in v),"time_us_p50":statistics.median(r["add_cost"][i][1] for r in v)/1000} for i,name in enumerate(names)} for g,v in phase_groups.items()}
+          data={"scope":"single release Xvfb binary, phase tracing off/on; no physical input/paint","factories":factory_summary,"cpus":cpus,"groups":result,"phases":phase_summary}
           (evidence/"summary.json").write_text(json.dumps(data,indent=2)+"\n")
           print(json.dumps(data,indent=2))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-live-filter-model-notify-split
+          name: files-live-filter-row-factory-cost
           path: ${{ runner.temp }}/files-live-scale/receipt
           if-no-files-found: warn
