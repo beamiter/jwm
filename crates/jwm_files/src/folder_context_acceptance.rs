@@ -772,8 +772,8 @@ fn native_empty_folder_reveals_hidden_items_and_creates_a_folder() {
             .unwrap()
     };
     until(
-        || panel.is_mapped() && title.text() == "没有可见项目",
-        "hidden-only listing",
+        || panel.is_mapped() && title.text() == "此文件夹只有 1 个隐藏项",
+        "hidden-only listing with one actually omitted name",
     );
 
     let id = xdo(&[
@@ -807,6 +807,11 @@ fn native_empty_folder_reveals_hidden_items_and_creates_a_folder() {
         || !panel.is_mapped() && has_name(&model, OsStr::new(".notes")),
         "revealed hidden file",
     );
+    gtk::prelude::WidgetExt::activate_action(&window, "win.show-hidden", None).unwrap();
+    until(
+        || panel.is_mapped() && title.text() == "此文件夹只有 1 个隐藏项",
+        "hide the file again before testing a genuinely empty directory",
+    );
     fs::remove_file(directory.join(".notes")).unwrap();
     gtk::prelude::WidgetExt::activate_action(&window, "win.refresh", None).unwrap();
     until(
@@ -838,6 +843,7 @@ fn native_empty_folder_reveals_hidden_items_and_creates_a_folder() {
     );
     assert!(directory.join("第一项").is_dir());
     window.close();
+    println!("GTK4 X11 empty folder: hidden-only and genuinely empty folders are distinct");
 }
 
 #[test]

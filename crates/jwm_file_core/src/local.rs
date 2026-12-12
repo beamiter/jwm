@@ -356,6 +356,7 @@ fn list_local(
     })?;
     let mut entries = Vec::new();
     let mut skipped_entries = 0;
+    let mut hidden_entries = 0;
     for next in read_dir {
         cancellation.check()?;
         let Ok(entry) = next else {
@@ -364,6 +365,7 @@ fn list_local(
         };
         let name = entry.file_name();
         if !options.show_hidden && name.as_encoded_bytes().starts_with(b".") {
+            hidden_entries += 1;
             continue;
         }
         let path = entry.path();
@@ -398,6 +400,7 @@ fn list_local(
         location: location.clone(),
         entries,
         skipped_entries,
+        hidden_entries,
     })
 }
 
@@ -484,6 +487,7 @@ fn list_linux(
     let mut entries = Vec::new();
     let mut staged = publish.map(|publish| (progressive::Names::new(), publish));
     let mut skipped_entries = 0;
+    let mut hidden_entries = 0;
     for next in dir {
         cancellation.check()?;
         let Ok(entry) = next else {
@@ -492,7 +496,11 @@ fn list_linux(
         };
         let raw_name = entry.file_name();
         let bytes = raw_name.to_bytes();
-        if bytes == b"." || bytes == b".." || (!options.show_hidden && bytes.starts_with(b".")) {
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        if !options.show_hidden && bytes.starts_with(b".") {
+            hidden_entries += 1;
             continue;
         }
         if tree && !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
@@ -530,6 +538,7 @@ fn list_linux(
         location: location.clone(),
         entries,
         skipped_entries,
+        hidden_entries,
         local_parent: Some(Arc::new(parent)),
         local_watch,
         storage_space,

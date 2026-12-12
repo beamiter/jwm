@@ -308,6 +308,8 @@ pub struct DirectorySnapshot {
     pub location: Location,
     pub entries: Vec<FileEntry>,
     pub skipped_entries: usize,
+    /// Dot-prefixed entries intentionally omitted by this listing. Not scan errors.
+    pub hidden_entries: usize,
     /// Linux local provider only: the exact directory actually enumerated.
     #[cfg(target_os = "linux")]
     pub local_parent: Option<Arc<DirectoryHandle>>,
