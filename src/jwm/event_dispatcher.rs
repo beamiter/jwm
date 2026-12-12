@@ -394,6 +394,13 @@ impl WMController for Jwm {
                 error!("Error handling ScreenLayoutChanged: {:?}", e);
             }
         }
+        // Wayland output scale can change without moving or resizing the
+        // physical monitor rectangle, so updategeom() can report no change.
+        // Re-publish the active Shell Hub before the next pointer event
+        // uses its old layout: this also covers restoring the output to 1×.
+        if self.features.system_ui.shell_hub_uses_output_scale() {
+            self.sync_system_ui(backend);
+        }
     }
 
     fn on_child_process_exited(&mut self, backend: &mut dyn Backend) {
@@ -3012,6 +3019,7 @@ mod tests {
         system_ui_scroll_t: Option<f32>,
         system_ui_hover_updates: Vec<Option<usize>>,
         system_ui_updates: Vec<Option<crate::backend::api::SystemUiOverlay>>,
+        system_ui_scale: Option<f32>,
         /// Every lock-shade payload pushed, newest last.
         monitor_shade_pushes: Vec<Vec<crate::backend::api::MonitorShade>>,
         x11_client_list: bool,
@@ -3083,6 +3091,7 @@ mod tests {
                 system_ui_scroll_t: None,
                 system_ui_hover_updates: Vec::new(),
                 system_ui_updates: Vec::new(),
+                system_ui_scale: None,
                 monitor_shade_pushes: Vec::new(),
                 x11_client_list: false,
                 track_drags: false,
@@ -3232,6 +3241,13 @@ mod tests {
         }
     }
     impl CompositorWorkspaceEffects for RenderSpyBackend {
+        fn compositor_control_center_scale(
+            &self,
+            _viewport: crate::backend::api::SystemUiViewport,
+        ) -> Option<f32> {
+            self.system_ui_scale
+        }
+
         fn compositor_expose_select(&mut self, window: Option<WindowId>) {
             self.expose_selected = window;
         }
@@ -7005,6 +7021,47 @@ mod tests {
     }
 
     #[test]
+    fn shell_hub_republishes_on_scale_only_layout_event() {
+        use crate::jwm::features::system_ui::{
+            ControlEntry, ControlKind, SHELL_HUB_VISIBLE_LINES, SystemUiState,
+        };
+
+        let (mut jwm, _, _, _) = jwm_with_tab_group();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.system_ui = SystemUiState::ControlCenter {
+            entries: vec![ControlEntry {
+                kind: ControlKind::Volume,
+                percent: 50,
+                enabled: false,
+                label: String::new(),
+            }],
+            selected: 0,
+            armed: false,
+            shell_hub: true,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
+        };
+        jwm.sync_system_ui(&mut backend);
+        let initial = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        let viewport = initial.viewport;
+        assert_eq!(initial.content_scale, None);
+
+        for scale in [Some(1.25), Some(1.5), None] {
+            backend.system_ui_scale = scale;
+            let before = backend.system_ui_updates.len();
+            jwm.handle_event(&mut backend, BackendEvent::ScreenLayoutChanged)
+                .unwrap();
+            assert!(backend.system_ui_updates.len() > before);
+            let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+            assert_eq!(overlay.viewport, viewport);
+            assert_eq!(overlay.content_scale, scale);
+            assert_eq!(
+                jwm.features.system_ui.selected_control(),
+                Some(ControlKind::Volume)
+            );
+        }
+    }
+
+    #[test]
     fn clicking_outside_the_keybinding_viewer_closes_it() {
         use crate::backend::api::SystemUiHitTarget;
 
@@ -7228,6 +7285,7 @@ mod tests {
             selected: 0,
             armed: false,
             shell_hub: false,
+            visible_lines: crate::jwm::features::system_ui::SHELL_HUB_VISIBLE_LINES,
         };
         backend.system_ui_hit = SystemUiHitTarget::Item(0, 0.0);
         send_test_scroll(

@@ -6034,6 +6034,9 @@ impl WaylandCompositor {
         let size = crate::backend::compositor_font::ui_font_pixel_size(description);
         let ui = ui_theme::palette();
         let viewport = overlay.effective_viewport(self.screen_w as i32, self.screen_h as i32);
+        let space = Self::panel_content_space(overlay);
+        let viewport = space.map_or(viewport, |space| space.local_rect());
+        let output_scale = space.map_or(1.0, |space| space.scale());
         let content_width = panel::max_content_width(viewport[2]);
         let query_width = panel::max_query_text_width(viewport[2]);
         // A list with an icon column fits its text into what the column
@@ -6090,10 +6093,11 @@ impl WaylandCompositor {
                 unsafe { gl.DeleteTextures(1, &old) };
             }
             let Some(text) = text else { continue };
-            let (pixels, w, h) = crate::backend::compositor_font::render_ui_text_to_rgba(
+            let (pixels, w, h) = crate::backend::compositor_font::render_ui_text_to_rgba_at_scale(
                 text,
                 description,
                 size,
+                output_scale,
                 colors[slot],
             );
             if w == 0 || h == 0 {
@@ -6277,6 +6281,14 @@ impl WaylandCompositor {
     }
 
     fn island_dock_in(&self, viewport: [f32; 4]) -> IslandDock {
+        self.island_dock_in_space(viewport, None)
+    }
+
+    fn island_dock_in_space(
+        &self,
+        viewport: [f32; 4],
+        space: Option<crate::backend::compositor_common::panel_scale::PanelSpace>,
+    ) -> IslandDock {
         let cfg = crate::config::CONFIG.load();
         let bar_name = cfg.status_bar_name();
         let bar = self
@@ -6296,7 +6308,13 @@ impl WaylandCompositor {
             // Only bars intersecting this output remain. Prefer its topmost
             // segment if a client exposed more than one dock-like surface.
             .min_by(|left, right| left[1].total_cmp(&right[1]));
-        IslandDock::for_bar(bar, viewport)
+        match space {
+            Some(space) => IslandDock::for_bar(
+                bar.map(|rect| space.rect_to_local(rect)),
+                space.local_rect(),
+            ),
+            None => IslandDock::for_bar(bar, viewport),
+        }
     }
 
     pub(super) fn ensure_glass_backdrop(
@@ -7824,9 +7842,24 @@ impl WaylandCompositor {
         viewport: [f32; 4],
         scene_linear: bool,
     ) {
+        let physical_viewport = viewport;
+        let physical_projection = projection;
+        let space = Self::panel_content_space(overlay);
+        let local_projection = space.map(|space| space.projection(physical_projection));
+        let projection = local_projection.as_ref().unwrap_or(physical_projection);
+        let viewport = space.map_or(physical_viewport, |space| space.local_rect());
+        let map_clip = |rect: Option<[f32; 4]>| match (space, rect) {
+            (Some(space), Some(clip)) => Some(
+                space
+                    .clip_to_framebuffer(clip.map(f64::from))
+                    .map_or([0.0; 4], |rect| rect.map(|v| v as f32)),
+            ),
+            (_, rect) => rect,
+        };
+        let texture_scale = space.map_or(1.0, |space| space.scale());
         let dims = |slot: usize| -> (f32, f32) {
             self.sysui_textures[slot]
-                .map(|(_, w, h)| (w as f32, h as f32))
+                .map(|(_, w, h)| (w as f32 / texture_scale, h as f32 / texture_scale))
                 .unwrap_or((0.0, 0.0))
         };
         let (title_w, title_h) = dims(0);
@@ -7867,7 +7900,7 @@ impl WaylandCompositor {
 
         // The lock card owns the whole screen and centres on its own opaque
         // backdrop; every other panel drops out of the bar like the OSD.
-        let dock = self.island_dock_in(viewport);
+        let dock = self.island_dock_in_space(physical_viewport, space);
         let motion_enabled = crate::config::CONFIG.load().motion_enabled();
         let (panel_w, panel_h, radius_top, radius, content_a) = if overlay.locked {
             (panel_w, panel_h, radius, radius, 1.0)
@@ -7963,7 +7996,7 @@ impl WaylandCompositor {
         // after it — otherwise the glass would show an undimmed desktop inside
         // a dimmed one. Forced rather than lazy for the same reason.
         if !overlay.locked {
-            self.capture_glass_backdrop(gl, ui, projection, scene_linear);
+            self.capture_glass_backdrop(gl, ui, physical_projection, scene_linear);
         }
 
         unsafe {
@@ -8086,7 +8119,7 @@ impl WaylandCompositor {
             gl.GetIntegerv(ffi::SCISSOR_BOX, highlight_scissor.as_mut_ptr());
             self.sysui_apply_list_clip(
                 gl,
-                layout.list_clip,
+                map_clip(layout.list_clip),
                 highlight_scissor,
                 highlight_scissor_enabled,
             );
@@ -8258,7 +8291,11 @@ impl WaylandCompositor {
 
                 log::debug!(
                     target: "ui_frame_trace",
-                    "dnd_switch on={on} x={sx} y={sy} w={sw} h={sh} progress={progress}",
+                    "dnd_switch on={on} x={} y={} w={} h={} progress={progress}",
+                    space.map_or(sx, |map| map.to_framebuffer([sx.into(), sy.into()])[0] as f32),
+                    space.map_or(sy, |map| map.to_framebuffer([sx.into(), sy.into()])[1] as f32),
+                    sw * space.map_or(1.0, |map| map.scale()),
+                    sh * space.map_or(1.0, |map| map.scale()),
                 );
             } else if dnd_state.is_none() {
                 self.system_ui_dnd_slide = Default::default();
@@ -8450,13 +8487,14 @@ impl WaylandCompositor {
                 } else {
                     vec![([tx, ty], None)]
                 };
+                let (w, h) = (w as f32 / texture_scale, h as f32 / texture_scale);
                 for ([px, py], clip) in passes {
-                    gl.Uniform4f(text_rect, px, py, w as f32, h as f32);
+                    gl.Uniform4f(text_rect, px, py, w, h);
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
                     let draw = |region| {
                         self.sysui_apply_list_clip(
                             gl,
-                            region,
+                            map_clip(region),
                             previous_scissor,
                             previous_scissor_enabled,
                         );
@@ -8465,9 +8503,7 @@ impl WaylandCompositor {
                     if slot == 2 {
                         let cutouts = [&controls[0], &controls[1]]
                             .map(|rail| rail.as_ref().map(|(geom, _)| geom.ink_cutout));
-                        for region in
-                            panel::control_text_clips([px, py, w as f32, h as f32], clip, cutouts)
-                        {
+                        for region in panel::control_text_clips([px, py, w, h], clip, cutouts) {
                             draw(region);
                         }
                     } else {
@@ -8498,7 +8534,7 @@ impl WaylandCompositor {
                     };
                     self.sysui_apply_list_clip(
                         gl,
-                        clip,
+                        map_clip(clip),
                         previous_scissor,
                         previous_scissor_enabled,
                     );
