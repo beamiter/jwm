@@ -74,13 +74,24 @@ def main():
         if name in ("get_system_ui","get_ui_theme"):(out/("last-"+name+".json")).write_text(json.dumps(data,indent=2))
         return data
     def key(*keys):subprocess.run(["xdotool","key","--clearmodifiers",*keys],env=env,check=True,timeout=5);time.sleep(.08)
-    def choose(index):
+    choices = (
+        "material", "glass", "glass-dark", "aurora", "nord", "tokyo-night", "paper",
+        "@density:compact", "@density:comfortable", "@density:spacious",
+        "@font:11", "@font:14", "@font:18", "@font:20",
+        "@surface:0.85", "@surface:0.95", "@surface:1",
+        "@motion:reduced", "@motion:normal", "@effects:low", "@effects:balanced", "@effects:rich",
+        "@save", "@keep", "@cancel",
+    )
+    def choose(choice):
+        index = choices.index(choice)
         key("Home")
-        if index:subprocess.run(["xdotool","key","--clearmodifiers","--repeat",str(index),"--delay","30","Down"],env=env,check=True,timeout=5)
+        if index:
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "--repeat", str(index),
+                            "--delay", "30", "Down"], env=env, check=True, timeout=5)
         key("Return")
-        choices=["material","glass","glass-dark","aurora","nord","tokyo-night","paper","@density:compact","@density:comfortable","@density:spacious","@font:11","@font:14","@font:18","@surface:0.85","@surface:0.95","@surface:1","@motion:reduced","@motion:normal","@effects:low","@effects:balanced","@effects:rich","@save","@keep","@cancel"]
-        if index not in (21,22,23):
-            wait(lambda:query("get_ui_theme")["appearance_selection"]==choices[index],"stable appearance selection after preview")
+        if choice not in ("@save", "@keep", "@cancel"):
+            wait(lambda: query("get_ui_theme")["appearance_selection"] == choice,
+                 "stable appearance selection after preview")
     def open_theme():
         key("alt+F10");wait(lambda:query("get_system_ui")["kind"]=="control_center","Hub")
         key("t");wait(lambda:query("get_system_ui")["kind"]=="theme_picker","Theme settings")
@@ -134,22 +145,22 @@ def main():
                 subprocess.run(["import","-window","root",str(out/"warm-reopen-0.6.png")],env=env,check=True,capture_output=True,timeout=5)
                 report["warm_after_metrics"]=query("get_metrics");report["warm_elapsed_seconds"]=time.monotonic()-start_warm
             return
-        open_theme();capture("saved-global-defaults");choose(7);wait(lambda:query("get_config")["gap_px"]==4,"density preview")
-        choose(12);wait(lambda:query("get_config")["system_ui_font"]=="Sans 18","font preview")
-        choose(13);theme=wait(lambda:(j if (j:=query("get_ui_theme"))["surface_opacity"]<.9 else None),"surface preview")
+        open_theme();capture("saved-global-defaults");choose("@density:compact");wait(lambda:query("get_config")["gap_px"]==4,"density preview")
+        choose("@font:20");wait(lambda:query("get_config")["system_ui_font"]=="Sans 20","extra-large font preview")
+        choose("@surface:0.85");theme=wait(lambda:(j if (j:=query("get_ui_theme"))["surface_opacity"]<.9 else None),"surface preview")
         assert theme["scope"]=="preview" and theme["tokens"]["text"]==original_tokens["text"]
         assert config.read_text()==disk,"preview wrote the config file"
-        capture("large-text-preview")
+        capture("extra-large-text-preview")
         key("Escape");wait(lambda:query("get_config")["system_ui_font"]==baseline["system_ui_font"],"cancel font rollback")
         assert query("get_config")["gap_px"]==baseline["gap_px"] and config.read_text()==disk
         key("Escape");report["steps"].append("multiple preset preview and Escape restore owned values without writing")
-        open_theme();choose(9);choose(12);choose(16);choose(21)
+        open_theme();choose("@density:spacious");choose("@font:18");choose("@motion:reduced");choose("@save")
         wait(lambda:not query("get_system_ui")["active"],"explicit Save")
         saved=query("get_config");assert saved["gap_px"]==12 and saved["status_bar_height"]==44 and saved["system_ui_font"]=="Sans 18" and not saved["animation_enabled"]
         assert abs(saved["ui_density"]-1.2)<1e-6
         written=config.read_text();assert "# retained personal configuration note" in written and re.search(r'system_ui_font\s*=\s*"Sans 18"',written)
         report["steps"].append("explicit Save persists density, font and motion atomically and retains comments")
-        open_theme();choose(11)
+        open_theme();choose("@font:14")
         fixture.command(path,"set_config",{"key":"appearance.gap_px","value":31})
         key("Escape");wait(lambda:query("get_config")["gap_px"]==31,"newer revision retained")
         assert config.read_text()==written
