@@ -346,7 +346,13 @@ impl WaylandCompositor {
     }
 
     pub(crate) fn set_system_ui(&mut self, overlay: Option<crate::backend::api::SystemUiOverlay>) {
-        if overlay.is_none() || overlay.as_ref().is_some_and(|ui| ui.filmstrip.is_some()) {
+        // The cached hit rectangles describe the painted frame, not the
+        // newly submitted coordinate space. Until the new frame is drawn,
+        // clicks and wheel events must not select a row using the old grid.
+        if overlay.is_none()
+            || overlay.as_ref().is_some_and(|ui| ui.filmstrip.is_some())
+            || Self::system_ui_hit_space_changed(self.system_ui.as_deref(), overlay.as_ref())
+        {
             self.system_ui_hit_geometry = None;
         }
         let viewport_changed = matches!(
@@ -480,6 +486,13 @@ impl WaylandCompositor {
             overlay.viewport.rect(),
             overlay.content_scale,
         )
+    }
+
+    fn system_ui_hit_space_changed(
+        old: Option<&crate::backend::api::SystemUiOverlay>,
+        new: Option<&crate::backend::api::SystemUiOverlay>,
+    ) -> bool {
+        old.and_then(Self::panel_content_space) != new.and_then(Self::panel_content_space)
     }
 
     pub(crate) fn system_ui_hit_test(
@@ -2982,6 +2995,31 @@ mod tests {
     use crate::backend::compositor_common::genie::GenieDirection;
     use crate::backend::wayland_udev::color_pipeline::TransferKind;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn scaled_shell_hub_hit_cache_invalidates_between_coordinate_spaces() {
+        use super::WaylandCompositor;
+        use crate::backend::api::{SystemUiOverlay, SystemUiViewport};
+
+        let legacy = SystemUiOverlay {
+            viewport: SystemUiViewport { x: 0, y: 0, width: 1024, height: 768 },
+            ..Default::default()
+        };
+        let mut scaled = legacy.clone();
+        scaled.content_scale = Some(2.0);
+        let mut selection_only = scaled.clone();
+        selection_only.selected = Some(1);
+        let mut moved = scaled.clone();
+        moved.viewport.x = -1024;
+        let invalidate = |old, new| {
+            WaylandCompositor::system_ui_hit_space_changed(Some(old), Some(new))
+        };
+        assert!(invalidate(&legacy, &scaled));
+        assert!(invalidate(&scaled, &legacy));
+        assert!(invalidate(&scaled, &moved));
+        assert!(!invalidate(&scaled, &selection_only));
+        assert!(!invalidate(&legacy, &legacy));
+    }
 
     fn retained_context(
         render_path_enabled: bool,
