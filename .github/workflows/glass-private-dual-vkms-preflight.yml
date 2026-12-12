@@ -24,7 +24,8 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "61649b30800280408b04ff867e25c37e417c964c"
+          test "$(git rev-parse HEAD^)" = "4c0b44dd3ba807bfbe365edcea4aa31adf70ddef"
+          git merge-base --is-ancestor "61649b30800280408b04ff867e25c37e417c964c" HEAD
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/glass-private-dual-vkms-preflight.yml'
           root="$RUNNER_TEMP/dual-vkms-proof"
           mkdir -p "$root"
@@ -89,7 +90,8 @@ jobs:
           card="$(cat "$root/drm-new.txt" | grep -E '^card[0-9]+$')"
           test -c "/dev/dri/$card"
           readlink -f "/sys/class/drm/$card" | tee "$root/card-path.txt"
-          grep -qi 'vkms' "$root/card-path.txt"
+          owned_name="$(basename -- "$instance")"
+          test "$(cat "$root/card-path.txt")" = "/sys/devices/faux/$owned_name/drm/$card"
           count=0
           while IFS= read -r conn; do
             case "$conn" in
@@ -97,15 +99,22 @@ jobs:
                 state="$(cat "/sys/class/drm/$conn/status")"
                 printf '%s\t%s\n' "$conn" "$state" | tee -a "$root/connectors.tsv"
                 if test "$state" = connected; then
-                  test -s "/sys/class/drm/$conn/modes"
                   cat "/sys/class/drm/$conn/modes" > "$root/$conn-modes.txt"
+                  test -s "$root/$conn-modes.txt"
                   count=$((count + 1))
                 fi
                 ;;
             esac
           done < "$root/drm-new.txt"
           test "$count" -eq 2
-          printf 'private-dual-vkms card=%s connected=%d\n' "$card" "$count" | tee "$root/verified.txt"
+          cleanup
+          trap - EXIT
+          set -e
+          udevadm settle --timeout=10
+          test ! -e "/sys/class/drm/$card"
+          test ! -e /sys/module/vkms
+          test ! -e "$config"
+          printf 'private-dual-vkms card=%s connected=%d cleanup=verified\n' "$card" "$count" | tee "$root/verified.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
