@@ -227,12 +227,11 @@ mod route_icon_fallback_tests {
 /// One Theme picker row: the canonical theme id, marked when it is current.
 #[must_use]
 pub fn theme_picker_row(theme: &str, current: &str) -> String {
-    let marker = if theme == current {
-        "\u{f00c}" // fa-check
+    if theme == current {
+        format!("{theme} [current]")
     } else {
-        " "
-    };
-    format!("{} {marker} {theme}", ShellHubRoute::Theme.icon())
+        theme.to_string()
+    }
 }
 
 fn compact_status(text: &str) -> String {
@@ -301,8 +300,8 @@ mod tests {
 
     #[test]
     fn theme_picker_row_marks_the_current_theme() {
-        assert!(theme_picker_row("glass", "glass").contains('\u{f00c}'));
-        assert!(!theme_picker_row("nord", "glass").contains('\u{f00c}'));
-        assert!(theme_picker_row("paper", "nord").contains("paper"));
+        assert_eq!(theme_picker_row("glass", "glass"), "glass [current]");
+        assert_eq!(theme_picker_row("nord", "glass"), "nord");
+        assert_eq!(theme_picker_row("paper", "nord"), "paper");
     }
 }

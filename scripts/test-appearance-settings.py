@@ -8,11 +8,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location("private_desktop",ROOT/"eva/tests/desktop-ipc.py")
@@ -62,7 +62,9 @@ def main():
         report["explicit_fixture_font_dirs"]=[str(path.resolve())for path in args.font_dir]
     (private/"config/jwm").mkdir(mode=0o700)
     subprocess.run([str(binary),"--backend","x11rb","--gen-config"],env=env,check=True,capture_output=True,timeout=30)
-    config=next((private/"config/jwm").glob("config_*.toml"))
+    config=private/"config/jwm/config_x11.toml"
+    inactive=private/"config/jwm/config_wayland.toml"
+    inactive_baseline=inactive.read_bytes()
     text=fixture.edit_setting(config.read_text(),"status_bar","show_bar","false")
     text=fixture.edit_setting(text,"desktop_shell","enabled","false",required=False)
     text=fixture.edit_setting(text,"behavior","compositor","true")
@@ -74,13 +76,27 @@ def main():
         if name in ("get_system_ui","get_ui_theme"):(out/("last-"+name+".json")).write_text(json.dumps(data,indent=2))
         return data
     def key(*keys):subprocess.run(["xdotool","key","--clearmodifiers",*keys],env=env,check=True,timeout=5);time.sleep(.08)
-    def choose(index):
+    choices = (
+        "material", "glass", "glass-dark", "aurora", "nord", "tokyo-night", "paper",
+        "@density:compact", "@density:comfortable", "@density:spacious",
+        "@font:11", "@font:14", "@font:18", "@font:20",
+        "@surface:0.85", "@surface:0.95", "@surface:1",
+        "@motion:reduced", "@motion:normal", "@effects:low", "@effects:balanced", "@effects:rich",
+        "@save", "@keep", "@cancel",
+    )
+    def choose(choice):
+        index = choices.index(choice)
         key("Home")
-        if index:subprocess.run(["xdotool","key","--clearmodifiers","--repeat",str(index),"--delay","30","Down"],env=env,check=True,timeout=5)
+        for _ in range(index):
+            key("Down")
+        actual=query("get_ui_theme")["appearance_selection"]
+        if choice in ("@save", "@keep", "@cancel"):
+            report["action_selection_before_enter"]={"expected":choice,"actual":actual}
+        assert actual==choice, f"selected {actual!r} before Enter, expected {choice!r}"
         key("Return")
-        choices=["material","glass","glass-dark","aurora","nord","tokyo-night","paper","@density:compact","@density:comfortable","@density:spacious","@font:11","@font:14","@font:18","@surface:0.85","@surface:0.95","@surface:1","@motion:reduced","@motion:normal","@effects:low","@effects:balanced","@effects:rich","@save","@keep","@cancel"]
-        if index not in (21,22,23):
-            wait(lambda:query("get_ui_theme")["appearance_selection"]==choices[index],"stable appearance selection after preview")
+        if choice not in ("@save", "@keep", "@cancel"):
+            wait(lambda: query("get_ui_theme")["appearance_selection"] == choice,
+                 "stable appearance selection after preview")
     def open_theme():
         key("alt+F10");wait(lambda:query("get_system_ui")["kind"]=="control_center","Hub")
         key("t");wait(lambda:query("get_system_ui")["kind"]=="theme_picker","Theme settings")
@@ -102,6 +118,9 @@ def main():
         subprocess.run(["xdotool","windowactivate","--sync",window],env=env,check=True,timeout=5)
         wait(lambda:query("get_execution_context")["focus_token"],"native input focus")
         time.sleep(max(0,min(args.startup_settle_ms,5000))/1000)
+        active_config=query("get_config_status")
+        report["config_path_identity"]={"matches_x11_fixture":active_config["path"]==str(config),"exists":active_config["exists"]}
+        assert report["config_path_identity"]=={"matches_x11_fixture":True,"exists":True}, active_config
         baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
         if args.probe_initial:
             before=query("get_metrics")
@@ -134,25 +153,43 @@ def main():
                 subprocess.run(["import","-window","root",str(out/"warm-reopen-0.6.png")],env=env,check=True,capture_output=True,timeout=5)
                 report["warm_after_metrics"]=query("get_metrics");report["warm_elapsed_seconds"]=time.monotonic()-start_warm
             return
-        open_theme();capture("saved-global-defaults");choose(7);wait(lambda:query("get_config")["gap_px"]==4,"density preview")
-        choose(12);wait(lambda:query("get_config")["system_ui_font"]=="Sans 18","font preview")
-        choose(13);theme=wait(lambda:(j if (j:=query("get_ui_theme"))["surface_opacity"]<.9 else None),"surface preview")
+        open_theme();capture("saved-global-defaults");choose("@density:compact");wait(lambda:query("get_config")["gap_px"]==4,"density preview")
+        choose("@font:20");wait(lambda:query("get_config")["system_ui_font"]=="Sans 20","extra-large font preview")
+        choose("@surface:0.85");theme=wait(lambda:(j if (j:=query("get_ui_theme"))["surface_opacity"]<.9 else None),"surface preview")
         assert theme["scope"]=="preview" and theme["tokens"]["text"]==original_tokens["text"]
         assert config.read_text()==disk,"preview wrote the config file"
-        capture("large-text-preview")
+        capture("extra-large-text-preview")
         key("Escape");wait(lambda:query("get_config")["system_ui_font"]==baseline["system_ui_font"],"cancel font rollback")
         assert query("get_config")["gap_px"]==baseline["gap_px"] and config.read_text()==disk
         key("Escape");report["steps"].append("multiple preset preview and Escape restore owned values without writing")
-        open_theme();choose(9);choose(12);choose(16);choose(21)
+        open_theme();choose("@density:spacious");choose("@font:18");choose("@motion:reduced");choose("@save")
         wait(lambda:not query("get_system_ui")["active"],"explicit Save")
         saved=query("get_config");assert saved["gap_px"]==12 and saved["status_bar_height"]==44 and saved["system_ui_font"]=="Sans 18" and not saved["animation_enabled"]
         assert abs(saved["ui_density"]-1.2)<1e-6
-        written=config.read_text();assert "# retained personal configuration note" in written and re.search(r'system_ui_font\s*=\s*"Sans 18"',written)
+        written=config.read_text()
+        on_disk=tomllib.loads(written)
+        written_appearance=on_disk.get("appearance", {})
+        persisted={
+            "retained_comment": "# retained personal configuration note" in written,
+            "system_ui_font": written_appearance.get("system_ui_font"),
+            "gap_px": written_appearance.get("gap_px"),
+            "status_bar_height": written_appearance.get("status_bar_height"),
+            "ui_density": written_appearance.get("ui_density"),
+            "animation_enabled": on_disk.get("animation", {}).get("enabled"),
+        }
+        report["save_file_receipt"]=persisted
+        density=persisted["ui_density"]
+        assert isinstance(density,float) and abs(density-1.2)<1e-6, persisted
+        assert {key:value for key,value in persisted.items() if key!="ui_density"}=={
+            "retained_comment": True, "system_ui_font": "Sans 18", "gap_px": 12,
+            "status_bar_height": 44, "animation_enabled": False,
+        }, persisted
         report["steps"].append("explicit Save persists density, font and motion atomically and retains comments")
-        open_theme();choose(11)
+        open_theme();choose("@font:14")
         fixture.command(path,"set_config",{"key":"appearance.gap_px","value":31})
         key("Escape");wait(lambda:query("get_config")["gap_px"]==31,"newer revision retained")
         assert config.read_text()==written
+        assert inactive.read_bytes()==inactive_baseline,"X11 Save modified the Wayland template"
         report["steps"].append("cancelling an invalidated preview preserves a newer IPC configuration revision")
         report["status"]="passed";report["saved_config"]={key:saved[key] for key in ("gap_px","status_bar_height","system_ui_font","animation_enabled","ui_surface_opacity","ui_density")}
     except Exception as error:
