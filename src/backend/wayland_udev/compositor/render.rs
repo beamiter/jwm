@@ -6034,8 +6034,9 @@ impl WaylandCompositor {
         let size = crate::backend::compositor_font::ui_font_pixel_size(description);
         let ui = ui_theme::palette();
         let viewport = overlay.effective_viewport(self.screen_w as i32, self.screen_h as i32);
-        let viewport = Self::panel_content_space(overlay)
-            .map_or(viewport, |space| space.local_rect());
+        let space = Self::panel_content_space(overlay);
+        let viewport = space.map_or(viewport, |space| space.local_rect());
+        let output_scale = space.map_or(1.0, |space| space.scale());
         let content_width = panel::max_content_width(viewport[2]);
         let query_width = panel::max_query_text_width(viewport[2]);
         // A list with an icon column fits its text into what the column
@@ -6092,10 +6093,11 @@ impl WaylandCompositor {
                 unsafe { gl.DeleteTextures(1, &old) };
             }
             let Some(text) = text else { continue };
-            let (pixels, w, h) = crate::backend::compositor_font::render_ui_text_to_rgba(
+            let (pixels, w, h) = crate::backend::compositor_font::render_ui_text_to_rgba_at_scale(
                 text,
                 description,
                 size,
+                output_scale,
                 colors[slot],
             );
             if w == 0 || h == 0 {
@@ -7853,9 +7855,10 @@ impl WaylandCompositor {
             ),
             (_, rect) => rect,
         };
+        let texture_scale = space.map_or(1.0, |space| space.scale());
         let dims = |slot: usize| -> (f32, f32) {
             self.sysui_textures[slot]
-                .map(|(_, w, h)| (w as f32, h as f32))
+                .map(|(_, w, h)| (w as f32 / texture_scale, h as f32 / texture_scale))
                 .unwrap_or((0.0, 0.0))
         };
         let (title_w, title_h) = dims(0);
@@ -8483,8 +8486,9 @@ impl WaylandCompositor {
                 } else {
                     vec![([tx, ty], None)]
                 };
+                let (w, h) = (w as f32 / texture_scale, h as f32 / texture_scale);
                 for ([px, py], clip) in passes {
-                    gl.Uniform4f(text_rect, px, py, w as f32, h as f32);
+                    gl.Uniform4f(text_rect, px, py, w, h);
                     gl.BindTexture(ffi::TEXTURE_2D, tex);
                     let draw = |region| {
                         self.sysui_apply_list_clip(
@@ -8499,7 +8503,7 @@ impl WaylandCompositor {
                         let cutouts = [&controls[0], &controls[1]]
                             .map(|rail| rail.as_ref().map(|(geom, _)| geom.ink_cutout));
                         for region in
-                            panel::control_text_clips([px, py, w as f32, h as f32], clip, cutouts)
+                            panel::control_text_clips([px, py, w, h], clip, cutouts)
                         {
                             draw(region);
                         }
