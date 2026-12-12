@@ -104,6 +104,25 @@ context=(env -i "PATH=$audio:$mock:/usr/bin:/bin" "JWM_BRIGHTNESS_FIXTURE_ROOT=$
          "JWM_DRM_DEVICE=$card" "LIBSEAT_BACKEND=seatd" "SEATD_SOCK=/run/seatd.sock"
          "LIBGL_ALWAYS_SOFTWARE=1" "XDG_SESSION_TYPE=wayland" "RUST_LOG=info,ui_frame_trace=debug")
 runuser -u "$runner" -- "${context[@]}" "$binary" --backend wayland-udev --gen-config >"$proof/generate-config.log" 2>&1
+# Only the generated config inside this isolated dual-output fixture opts in.
+# The default policy's denial was independently observed; never modify it.
+runuser -u "$runner" -- /usr/bin/python3 - "$home/config/jwm/config_wayland.toml" <<'PY'
+import re, sys, tomllib
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text()
+before = tomllib.loads(text)
+assert before["behavior"]["wlr_output_mgmt_allow_modeset"] is False
+updated, count = re.subn(r"(?m)^wlr_output_mgmt_allow_modeset\s*=\s*false\s*$",
+                         "wlr_output_mgmt_allow_modeset = true", text)
+assert count == 1
+expected = tomllib.loads(text)
+expected["behavior"]["wlr_output_mgmt_allow_modeset"] = True
+assert tomllib.loads(updated) == expected
+path.write_text(updated)
+PY
+printf 'Only isolated generated profile opts in for framebuffer envelope growth.\n' >"$proof/fixture-opt-in.txt"
+
 runuser -u "$runner" -- "${context[@]}" "$binary" --backend wayland-udev >"$proof/jwm.log" 2>&1 &
 jwm_pid=$!
 display=
