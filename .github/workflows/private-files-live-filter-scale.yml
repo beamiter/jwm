@@ -1,4 +1,4 @@
-name: Files native list bind breakdown with observer controls
+name: Files native icon and label setters with observer controls
 on:
   pull_request:
     paths:
@@ -27,7 +27,7 @@ jobs:
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
           baseline=f1b5f5ee98d88eef7d382fc7429a6010a575251b
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^)" = "8d130796acaba3fb17a009cbf36fc1f91bb54e45"
+          test "$(git rev-parse HEAD^)" = "b4e6c1c1c7d096e88425dabf7b9e730eeee9df28"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$master^")" = "$baseline"
@@ -115,7 +115,7 @@ jobs:
               return s.replace(old,new,1)
           text=exact(text,"#[derive(Default)]\nstruct CutVisuals",'''// Temporary isolated measurement. Nested callback durations are not additive.
           thread_local! {
-              static FACTORY_COST: std::cell::Cell<Option<[[u64; 2]; 13]>> =
+              static FACTORY_COST: std::cell::Cell<Option<[[u64; 2]; 18]>> =
                   const { std::cell::Cell::new(None) };
           }
 
@@ -156,7 +156,7 @@ jobs:
           text=exact(text,"            self.items_changed(0, old_count, new_count);",
                           "            let measure = started.is_some() && FACTORY_COST.with(|slot| {\n"
                           "                if slot.get().is_some() { return false; }\n"
-                          "                slot.set(Some([[0; 2]; 13]));\n"
+                          "                slot.set(Some([[0; 2]; 18]));\n"
                           "                true\n"
                           "            });\n"
                           "            self.items_changed(0, old_count, new_count);\n"
@@ -164,6 +164,12 @@ jobs:
                           "                let metrics = FACTORY_COST.with(|slot| slot.take().unwrap());\n"
                           "                eprintln!(\"files-list-cost old_rows={old_count} new_rows={new_count} metrics={metrics:?}\");\n"
                           "            }")
+          text=exact(text,'        image.set_css_classes(&["jwm-file-icon", self.class]);\n        image.set_icon_name(Some(self.name));',
+                          '        let _css = factory_cost(13);\n'
+                          '        image.set_css_classes(&["jwm-file-icon", self.class]);\n'
+                          '        drop(_css);\n'
+                          '        let _name = factory_cost(14);\n'
+                          '        image.set_icon_name(Some(self.name));')
           row.write_text(text)
           patches.extend(difflib.unified_diff(unmodified.splitlines(True),text.splitlines(True),str(row),str(row)))
           for module,start_index in (("primary_list.rs",2),("grid.rs",5)):
@@ -190,6 +196,17 @@ jobs:
                       assert func.count(needle)==1,(bucket,needle)
                       finish=f"    drop(_section_{bucket-1});\n" if bucket>8 else ""
                       func=func.replace(needle,finish+f"    let _section_{bucket} = crate::row_model::factory_cost({bucket});\n"+needle,1)
+                  pair='    name.set_text(&row.list_label());\n    name.set_tooltip_text(Some(&row.name));'
+                  funcs=('    let _derive_name = crate::row_model::factory_cost(15);\n'
+                         '    let list_label = row.list_label();\n'
+                         '    drop(_derive_name);\n'
+                         '    let _label_set = crate::row_model::factory_cost(16);\n'
+                         '    name.set_text(&list_label);\n'
+                         '    drop(_label_set);\n'
+                         '    let _tooltip = crate::row_model::factory_cost(17);\n'
+                         '    name.set_tooltip_text(Some(&row.name));\n'
+                         '    drop(_tooltip);')
+                  func=exact(func,pair,funcs)
                   text=text[:before]+func+text[end:]
               path.write_text(text)
               patches.extend(difflib.unified_diff(source.splitlines(True),text.splitlines(True),str(path),str(path)))
@@ -248,7 +265,7 @@ jobs:
                           if m:=cost_line.fullmatch(line):
                               a,b,values=m.groups()
                               metrics=json.loads(values)
-                              assert len(metrics)==13 and all(len(x)==2 and min(x)>=0 for x in metrics)
+                              assert len(metrics)==18 and all(len(x)==2 and min(x)>=0 for x in metrics)
                               if arm=="coarse": assert not any(n for pair in metrics[8:] for n in pair)
                               costs.append((int(a),int(b),metrics))
                           if m:=notification.fullmatch(line):
@@ -279,7 +296,8 @@ jobs:
                                   if arm=="full":
                                       measured=costs[1][2]
                                       assert measured[3][0]>0 and all(0<item[0]<=measured[3][0] for item in measured[8:]),measured
-                                      assert sum(item[1] for item in measured[8:])<=measured[3][1],measured
+                                      assert sum(item[1] for item in measured[8:13])<=measured[3][1],measured
+                                      assert sum(item[1] for item in measured[13:])<=measured[10][1],measured
                                   phases.append({**sample,**timing,"remove_us":remove_us,"add_us":add_us,
                                                  "swap_other_us":max(0,timing["swap_us"]-remove_us-add_us),"remove_cost":costs[0][2],"add_cost":costs[1][2]})
           (evidence/"phases.jsonl").write_text("".join(json.dumps(x)+"\n" for x in phases))
@@ -302,7 +320,7 @@ jobs:
               assert len(v)==48
               phase_summary["/".join(map(str,group))]={k:statistics.median(r[k] for r in v)
                   for k in ("queue_us","classify_us","wake_us","validate_us","swap_us","publish_us","usable_us","remove_us","add_us","swap_other_us")}
-          names=("row_item","row_miss","list_setup","list_bind","list_unbind","grid_setup","grid_bind","grid_unbind","style","cut","icon_and_name","details_and_kind","tag_dots")
+          names=("row_item","row_miss","list_setup","list_bind","list_unbind","grid_setup","grid_bind","grid_unbind","style","cut","icon_and_name","details_and_kind","tag_dots","icon_css_classes","icon_name","derive_label","set_label","set_tooltip")
           factory_summary={"/".join(map(str,g)):{name:{"count_p50":statistics.median(r["add_cost"][i][0] for r in v),"time_us_p50":statistics.median(r["add_cost"][i][1] for r in v)/1000} for i,name in enumerate(names)} for g,v in phase_groups.items()}
           data={"scope":"single release Xvfb binary, phase tracing off/coarse/full; no physical input/paint","factories":factory_summary,"cpus":cpus,"groups":result,"phases":phase_summary}
           (evidence/"summary.json").write_text(json.dumps(data,indent=2)+"\n")
@@ -311,6 +329,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-live-filter-native-bind-breakdown
+          name: files-live-filter-native-icon-label-setters
           path: ${{ runner.temp }}/files-live-scale/receipt
           if-no-files-found: warn
