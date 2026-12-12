@@ -27,7 +27,7 @@ jobs:
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
           baseline=f1b5f5ee98d88eef7d382fc7429a6010a575251b
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^)" = "7820e57655b509175f999ac855395dcd6c61ff9e"
+          test "$(git rev-parse HEAD^)" = "7b1e404ec1473c594c0d0f295cde2933e6581fe7"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$master^")" = "$baseline"
@@ -86,10 +86,34 @@ jobs:
               let geom = run(&["getwindowgeometry", "--shell", id]);
               let (wx,wy,ww,wh)=(value(&geom,"X"),value(&geom,"Y"),value(&geom,"WIDTH"),value(&geom,"HEIGHT"));
               let native_point = if placement=="inside" {
-                  let point=list.compute_point(&window,&gtk::graphene::Point::new(55.0, 40.0)).unwrap();
-                  let (x,y)=(point.x().round() as i32,point.y().round() as i32);
-                  let picked=window.pick(f64::from(x),f64::from(y),gtk::PickFlags::DEFAULT).unwrap();
-                  assert!(picked==list.clone().upcast::<gtk::Widget>() || picked.is_ancestor(&list));
+                  fn visible_name(widget: &gtk::Widget) -> Option<gtk::Label> {
+                      if !widget.is_mapped() { return None; }
+                      if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                          if label.text().starts_with("sample-") && label.width()>6 && label.height()>4 {
+                              return Some(label.clone());
+                          }
+                      }
+                      let mut child = widget.first_child();
+                      while let Some(widget) = child {
+                          if let Some(name) = visible_name(&widget) { return Some(name); }
+                          child = widget.next_sibling();
+                      }
+                      None
+                  }
+                  let mut target = None;
+                  until(|| {
+                      let Some(label) = visible_name(list.upcast_ref()) else { return false; };
+                      let x = (label.width()/2).min(30);
+                      let y = label.height()/2;
+                      let Some(point) = label.compute_point(&window,&gtk::graphene::Point::new(x as f32,y as f32)) else { return false; };
+                      let (x,y)=(point.x().round() as i32,point.y().round() as i32);
+                      let Some(picked)=window.pick(f64::from(x), f64::from(y), gtk::PickFlags::DEFAULT) else { return false; };
+                      if picked!=label.clone().upcast::<gtk::Widget>() && !picked.is_ancestor(&list) { return false; }
+                      if !(0..ww).contains(&x) || !(0..wh).contains(&y) { return false; }
+                      target=Some((x,y));
+                      true
+                  }, "mapped file name and native hit after GTK layout");
+                  let (x,y)=target.unwrap();
                   (wx+x,wy+y)
               } else {
                   assert_eq!(placement,"outside");
