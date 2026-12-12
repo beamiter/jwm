@@ -347,6 +347,7 @@ pub enum SystemUiState {
         /// scrolling viewport. Tests and compact callers can retain the legacy
         /// flat control list by leaving this false.
         shell_hub: bool,
+        visible_lines: usize,
     },
     /// Notifications, Wi-Fi networks, Bluetooth devices, and wallpapers are
     /// all the same panel: a scrolling list with a status line and an
@@ -828,6 +829,28 @@ pub struct BarControls {
 }
 
 const SHELL_HUB_VISIBLE_LINES: usize = 18;
+
+fn shell_hub_row_budget(logical_height: Option<f32>, font_px: f32) -> usize {
+    let Some(height) = logical_height.filter(|h| h.is_finite() && *h > 0.0) else {
+        return SHELL_HUB_VISIBLE_LINES;
+    };
+    let font = if font_px.is_finite() { font_px.clamp(8.0, 96.0) } else { 18.0 };
+    // Reserve title, footer, card padding and dock before the rows.
+    let row = (font * 1.4).ceil();
+    let non_list = 3.0 * row + 46.0;
+    (((height - non_list).max(0.0) / row).floor() as usize).clamp(1, SHELL_HUB_VISIBLE_LINES)
+}
+
+#[cfg(test)]
+#[test]
+fn shell_hub_height_budget_preserves_1x_and_bounds_compact_scaled_height() {
+    assert_eq!(shell_hub_row_budget(None, 18.0), SHELL_HUB_VISIBLE_LINES);
+    assert_eq!(shell_hub_row_budget(Some(384.0), 18.0), 10);
+    assert_eq!(shell_hub_row_budget(Some(384.0), 25.0), 6);
+    assert_eq!(shell_hub_row_budget(Some(32.0), 18.0), 1);
+    assert_eq!(shell_hub_row_budget(Some(f32::INFINITY), 18.0), SHELL_HUB_VISIBLE_LINES);
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlSection {
@@ -1408,11 +1431,13 @@ impl Clone for SystemUiState {
                 selected,
                 armed,
                 shell_hub,
+                visible_lines,
             } => Self::ControlCenter {
                 entries: entries.clone(),
                 selected: *selected,
                 armed: *armed,
                 shell_hub: *shell_hub,
+                visible_lines: *visible_lines,
             },
             Self::ListPanel {
                 list_scroll,
@@ -2062,6 +2087,7 @@ impl SystemUiState {
             selected: 0,
             armed: false,
             shell_hub,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
         }
     }
 
@@ -4019,6 +4045,16 @@ impl SystemUiState {
 
     /// Whether the control center is the panel on screen.
     #[must_use]
+    pub(crate) fn shell_hub_uses_output_scale(&self) -> bool {
+        matches!(self, Self::ControlCenter { shell_hub: true, .. })
+    }
+
+    pub(crate) fn set_shell_hub_height_budget(&mut self, logical_height: Option<f32>, font_px: f32) {
+        if let Self::ControlCenter { shell_hub: true, visible_lines, .. } = self {
+            *visible_lines = shell_hub_row_budget(logical_height, font_px);
+        }
+    }
+
     pub fn is_control_center(&self) -> bool {
         matches!(self, Self::ControlCenter { .. })
     }
@@ -4595,10 +4631,11 @@ impl SystemUiState {
                 entries,
                 selected,
                 shell_hub,
+                visible_lines,
                 ..
             } => {
                 if *shell_hub {
-                    shell_hub_entry_at_visible_row(entries, *selected, visual_row, SHELL_HUB_VISIBLE_LINES)
+                    shell_hub_entry_at_visible_row(entries, *selected, visual_row, *visible_lines)
                 } else {
                     (visual_row < entries.len()).then_some(visual_row)
                 }
@@ -4951,10 +4988,11 @@ impl SystemUiState {
                 selected,
                 armed,
                 shell_hub,
+                visible_lines,
             } => {
                 *armed = false;
                 let rows = if *shell_hub {
-                    SHELL_HUB_VISIBLE_LINES / 2
+                    (*visible_lines / 2).max(1)
                 } else {
                     entries.len().max(1)
                 };
@@ -5584,9 +5622,10 @@ impl SystemUiState {
                 selected,
                 armed,
                 shell_hub,
+                visible_lines,
             } => {
                 let (items, visual_selection, scroll) = if *shell_hub {
-                    shell_hub_rows(entries, *selected, *armed, SHELL_HUB_VISIBLE_LINES)
+                    shell_hub_rows(entries, *selected, *armed, *visible_lines)
                 } else {
                     (
                         entries
@@ -8231,6 +8270,7 @@ mod tests {
             selected: 0,
             armed: false,
             shell_hub: true,
+            visible_lines: SHELL_HUB_VISIBLE_LINES,
         };
 
         // SOUND & DISPLAY heading, Volume, SYSTEM heading, Battery.

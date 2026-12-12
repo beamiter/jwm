@@ -1196,6 +1196,8 @@ pub struct SystemUiOverlay {
     /// virtual screen. Locked overlays always ignore this field and use the
     /// full screen, preserving the lock's security boundary.
     pub viewport: SystemUiViewport,
+    /// Effective output scale for unlocked Shell Hub contents, or legacy 1×.
+    pub content_scale: Option<f32>,
     /// Set by the layout picker, which is drawn as a film strip of layout
     /// thumbnails instead of the list card.
     pub filmstrip: Option<LayoutFilmstrip>,
@@ -3799,6 +3801,10 @@ mod mic_indicator_api_tests {
 /// Workspace transition and interactive preview effects.
 pub trait CompositorWorkspaceEffects: Send {
     fn compositor_set_system_ui(&mut self, _overlay: Option<SystemUiOverlay>) {}
+
+    fn compositor_control_center_scale(&self, _viewport: SystemUiViewport) -> Option<f32> {
+        None
+    }
 
     /// Queued scroll packets must belong to the current modal owner.
     fn compositor_scroll_epoch(&self) -> u64 {
