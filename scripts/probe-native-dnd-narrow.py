@@ -576,8 +576,12 @@ def main():
                 _, x, y, _, h, _ = geom
                 with Image.open(out / (name + ".png")) as panel:
                     assert panel.size == (800,600), panel.size
-                    left = max(0, round(x)-380)
-                    crop = panel.crop((left, int(y)-3, round(x)-4, int(y+h)+3))
+                    # The 18-point label is wider and taller than its track.
+                    # Include the whole visible row rather than a fixed crop
+                    # measured back from the switch, which cut the leading D.
+                    left = 34
+                    pad = 6 if args.dnd_font_size == 18 else 3
+                    crop = panel.crop((left, int(y)-pad, round(x)-4, int(y+h)+pad))
                     prepared = crop.resize((crop.width*3, crop.height*3))
                     path = out / (name + "-ocr.png")
                     prepared.save(path)
