@@ -652,15 +652,25 @@ pub(super) fn bind_details(
         let size_tip = regular_bytes.map(|bytes| format!("{bytes} 字节"));
         size.set_tooltip_text(size_tip.as_deref());
         if let Some(time) = size.next_sibling().and_downcast::<gtk::Label>() {
-            let compact = modified.and_then(|t| format_modified(t, "%Y-%m-%d %H:%M"));
-            let full_modified = modified.and_then(|t| format_modified(t, "%Y-%m-%d %H:%M:%S"));
+            let (compact, full_modified) = modified_labels(modified);
             time.set_text(compact.as_deref().unwrap_or("—"));
             time.set_tooltip_text(full_modified.as_deref());
         }
     }
 }
 
-pub(super) fn format_modified(time: SystemTime, format: &str) -> Option<glib::GString> {
+fn modified_labels(modified: Option<SystemTime>) -> (Option<glib::GString>, Option<glib::GString>) {
+    let local = modified.and_then(local_modified_datetime);
+    let compact = local
+        .as_ref()
+        .and_then(|date| date.format("%Y-%m-%d %H:%M").ok());
+    let full = local
+        .as_ref()
+        .and_then(|date| date.format("%Y-%m-%d %H:%M:%S").ok());
+    (compact, full)
+}
+
+fn local_modified_datetime(time: SystemTime) -> Option<glib::DateTime> {
     let seconds = match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_secs()).ok()?,
         Err(error) => {
@@ -668,8 +678,30 @@ pub(super) fn format_modified(time: SystemTime, format: &str) -> Option<glib::GS
             -i64::try_from(duration.as_secs()).ok()? - i64::from(duration.subsec_nanos() != 0)
         }
     };
-    glib::DateTime::from_unix_local(seconds)
-        .ok()?
-        .format(format)
-        .ok()
+    glib::DateTime::from_unix_local(seconds).ok()
+}
+
+pub(super) fn format_modified(time: SystemTime, format: &str) -> Option<glib::GString> {
+    local_modified_datetime(time)?.format(format).ok()
+}
+
+#[cfg(test)]
+mod modified_label_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn paired_modified_labels_match_independent_timestamp_formats() {
+        assert_eq!(modified_labels(None), (None, None));
+        for time in [
+            UNIX_EPOCH - Duration::from_millis(1),
+            UNIX_EPOCH - Duration::from_secs(3600),
+            UNIX_EPOCH,
+            UNIX_EPOCH + Duration::from_secs(1_767_225_599),
+        ] {
+            let (label, tip) = modified_labels(Some(time));
+            assert_eq!(label, format_modified(time, "%Y-%m-%d %H:%M"));
+            assert_eq!(tip, format_modified(time, "%Y-%m-%d %H:%M:%S"));
+        }
+    }
 }
