@@ -28,29 +28,15 @@ def pointer_witness(connector, state_path):
         win = Gtk.ApplicationWindow(application=app)
         win.set_title("Private mixed-DPI pointer witness")
         area = Gtk.DrawingArea()
-        pointer = [None, None]
-
-        def paint(_area, canvas, width, height):
+        # Flat witness: only the actual cursor moves between captures.
+        def paint(_area, canvas, _width, _height):
             canvas.set_source_rgb(.06, .29, .37)
             canvas.paint()
-            canvas.set_source_rgb(.8, .37, .12)
-            canvas.rectangle(20, 20, width / 4, height / 5)
-            canvas.fill()
-            markers = [(width / 4, height / 4, (0, 1, 1)),
-                       (width * 3 / 4, height * 3 / 4, (1, 1, 0))]
-            if pointer[0] is not None:
-                markers.append((pointer[0], pointer[1], (1, 0, 1)))
-            for x, y, color in markers:
-                canvas.set_source_rgb(*color)
-                canvas.rectangle(int(x) - 4, int(y) - 4, 9, 9)
-                canvas.fill()
 
         area.set_draw_func(paint)
         sensor = Gtk.EventControllerMotion.new()
 
         def motion(_sensor, x, y):
-            pointer[:] = [x, y]
-            area.queue_draw()
             sample = [connector, x, y, area.get_width(), area.get_height(), time.monotonic()]
             temp = state_path.with_suffix(".tmp")
             temp.write_text(json.dumps(sample))
@@ -215,56 +201,102 @@ def click_right_output(head):
                 time.sleep(.15)
             position = wait_value(sample, "monitor-local GTK pointer coordinates")
 
-            def colored_center(path, color):
-                with Image.open(path) as img:
-                    assert img.size == (1024, 768), img.size
-                    hits = [(index % 1024, index // 1024)
-                            for index, rgb in enumerate(img.convert("RGB").getdata())
-                            if all(abs(a-b) <= 16 for a, b in zip(rgb, color, strict=True))]
-                assert 20 <= len(hits) <= 300, (color, len(hits), path)
-                return [sum(x for x, _ in hits) / len(hits), sum(y for _, y in hits) / len(hits)]
+            def shot(label):
+                path = out / f"{head}-{label}.png"
+                command("grim", "-s", "1.5", "-o", head, str(path))
+                with Image.open(path) as source:
+                    assert source.size == (1024, 768), source.size
+                    return path, source.convert("RGB")
 
-            image = out / f"{head}-static-pointer-calibration.png"
-            time.sleep(.2)
-            command("grim", "-s", "1.5", "-o", head, str(image))
-            lo = colored_center(image, (0, 255, 255))
-            hi = colored_center(image, (255, 255, 0))
-            width, height = position[2:4]
-            axes = [(hi[i]-lo[i]) / (n/2) for i, n in enumerate((width, height))]
-            offsets = [lo[i]-axes[i]*n/4 for i,n in enumerate((width,height))]
-            assert all(v > 0 for v in axes) and all(abs(o) <= 6 for o in offsets), (axes, offsets)
-            assert all(abs(offsets[i]+axes[i]*n-extent) <= 6
-                       for i,(n,extent) in enumerate(((width,1024),(height,768)))), (axes, offsets)
-            for _ in range(42):
-                x, y, width, height, epoch = position
-                ex, ey = [(midpoint[i]-offsets[i])/axes[i]-pointer for i,pointer in enumerate((x,y))]
-                if max(abs(ex), abs(ey)) <= 3.5:
+            def rough(receipt):
+                x,y,w,h,_ = receipt
+                return (round(x*1024/w), round(y*768/h))
+
+            # Isolate the real cursor stencil at two positions on a static GTK witness.
+            _, first = shot("cursor-template-a")
+            old = position
+            private_move(105 if old[0]<old[2]/2 else -105,
+                         96 if old[1]<old[3]/2 else -96)
+            position = wait_value(lambda: sample(old[-1]), "second native cursor event")
+            time.sleep(.35)
+            _, second = shot("cursor-template-b")
+            seeds = [rough(old), rough(position)]
+            assert max(abs(x-y) for x,y in zip(*seeds,strict=True)) > 70, seeds
+
+            def signature(src, reference, seed):
+                sx,sy = seed
+                hits = []
+                for y in range(max(0,sy-34),min(768,sy+35)):
+                    for x in range(max(0,sx-34),min(1024,sx+35)):
+                        px, other = src.getpixel((x,y)), reference.getpixel((x,y))
+                        if max(abs(a-b) for a,b in zip(px,other,strict=True)) < 36:
+                            continue
+                        if min(px) >= 240:
+                            hits.append((x,y,1))
+                        elif max(px) <= 12:
+                            hits.append((x,y,0))
+                assert 30 <= len(hits) <= 1200, (seed,len(hits))
+                x0,y0 = min(x for x,_,_ in hits),min(y for _,y,_ in hits)
+                assert 5 <= max(x for x,_,_ in hits)-x0 <= 41
+                assert 7 <= max(y for _,y,_ in hits)-y0 <= 47
+                return [x0,y0], {(x-x0,y-y0,v) for x,y,v in hits}
+
+            tip1, sig1 = signature(first,second,seeds[0])
+            tip2, sig2 = signature(second,first,seeds[1])
+            stencil = sorted(sig1 & sig2)
+            assert len(stencil) >= 24 and min(sum(v==k for _,_,v in stencil) for k in (0,1)) >= 8, (tip1,tip2,len(stencil))
+            bias1 = [tip1[i]-seeds[0][i] for i in range(2)]
+            bias2 = [tip2[i]-seeds[1][i] for i in range(2)]
+            assert all(abs(a-b)<=10 for a,b in zip(bias1,bias2,strict=True)), (bias1,bias2)
+            bias = [(a+b)/2 for a,b in zip(bias1,bias2,strict=True)]
+
+            # GTK coordinates are a rough positioning aid only. The final target
+            # is measured from actual images and verified by the resulting IPC state.
+            for _ in range(50):
+                guess = rough(position)
+                ex,ey = [midpoint[i]-bias[i]-guess[i] for i in range(2)]
+                if max(abs(ex),abs(ey)) <= 4:
                     break
-                step = lambda e: max(-60, min(60, round(e*.45))) if abs(e) > 3 else 0
-                private_move(step(ex), step(ey))
+                step = lambda e: max(-60,min(60,round(e*.45))) if abs(e)>3 else 0
+                epoch = position[-1]
+                private_move(step(ex),step(ey))
                 position = wait_value(lambda: sample(epoch), "fresh GTK pointer event")
             else:
                 raise RuntimeError(f"Pointer did not reach screenshot target: {position}, {midpoint}")
 
-            x, y, width, height, _ = position
-            time.sleep(.2)
-            rendered_cursor = out / f"{head}-measured-pointer.png"
-            command("grim", "-s", "1.5", "-o", head, str(rendered_cursor))
-            pixels = colored_center(rendered_cursor, (255, 0, 255))
-            projected = [offsets[i]+axes[i]*v for i,v in enumerate((x,y))]
-            assert all(abs(a-b) <= 3 for a,b in zip(pixels,projected,strict=True)), (pixels, projected)
-            (out / "pointer-calibration.json").write_text(json.dumps(
-                {"widget_size": [width,height], "axes": axes, "offsets": offsets,
-                 "actual_pointer_pixels": pixels, "projected_pointer_pixels": projected}, indent=2))
+            def locate(frame, seed):
+                sx,sy = seed
+                scores=[]
+                for y in range(max(0,sy-28),min(768-48,sy+29)):
+                    for x in range(max(0,sx-28),min(1024-42,sx+29)):
+                        score=0
+                        for dx,dy,white in stencil:
+                            px=frame.getpixel((x+dx,y+dy))
+                            score += (min(px)>=235 if white else max(px)<=18)
+                        scores.append((score,x,y))
+                score,x,y=max(scores)
+                far=max(v for v,tx,ty in scores if max(abs(x-tx),abs(y-ty))>3)
+                assert score >= len(stencil)*.83 and score-far >= max(4,len(stencil)*.1), (score,far,len(stencil))
+                return [x,y],score
+
+            time.sleep(.28)
+            _, frame = shot("cursor-target-witness")
+            witness_tip, witness_score = locate(frame,[round(x+b) for x,b in zip(rough(position),bias,strict=True)])
             assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
             ipc("command", "control_center")
             assert ipc("query", "get_system_ui")["kind"] == "control_center"
             time.sleep(.65)
-            shot = out / f"{head}-before-native-click.png"
-            command("grim", "-s", "1.5", "-o", head, str(shot))
-            fresh = named_box(command("tesseract", str(shot), "stdout", "--psm", "11", "tsv"), "Notifications")
-            assert fresh["left"] <= pixels[0] < fresh["left"] + fresh["width"]
-            assert fresh["top"] <= pixels[1] < fresh["top"] + fresh["height"]
+            before, frame = shot("before-native-click")
+            pixels, product_score = locate(frame,witness_tip)
+            assert all(abs(a-b)<=2 for a,b in zip(pixels,witness_tip,strict=True)), (pixels,witness_tip)
+            fresh = box
+            assert fresh["left"] <= pixels[0] < fresh["left"]+fresh["width"], (pixels,fresh)
+            assert fresh["top"] <= pixels[1] < fresh["top"]+fresh["height"], (pixels,fresh)
+            assert "JWM" in command("tesseract",str(before),"stdout","--psm","11").split()
+            (out / "pointer-calibration.json").write_text(json.dumps(
+                {"widget_sample":position,"template_points":len(stencil),"template_tips":[tip1,tip2],
+                 "witness_tip":witness_tip,"product_tip":pixels,"witness_score":witness_score,
+                 "product_score":product_score,"source":"actual composited pointer differential"},indent=2))
             private_input("click")
             reply = wait_value(lambda: (ui if (ui := ipc("query", "get_system_ui")) == {"active": True, "kind": "notification_center"} else None),
                                "Notifications after one native click")
