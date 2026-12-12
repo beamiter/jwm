@@ -8238,14 +8238,15 @@ impl WaylandCompositor {
                         scene_linear,
                     );
                 }
-                self.sysui_fill_rounded(
+                self.sysui_stroke_rounded(
                     gl,
                     knob_x,
                     sy + 2.0,
                     size,
                     size,
                     size * 0.5,
-                    UiPalette::ink(ui.item_ink, content_a * 0.18),
+                    1.6,
+                    UiPalette::faded(ui.dnd_thumb_edge(on), content_a),
                 );
 
                 log::debug!(

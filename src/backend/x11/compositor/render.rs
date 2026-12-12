@@ -3423,13 +3423,14 @@ impl<C: CompositorConnection> Compositor<C> {
                         content_a * 0.58,
                     );
                 }
-                self.sysui_fill_rounded(
+                self.sysui_stroke_rounded(
                     knob_x,
                     sy + 2.0,
                     size,
                     size,
                     size * 0.5,
-                    UiPalette::ink(ui.item_ink, content_a * 0.18),
+                    1.6,
+                    UiPalette::faded(ui.dnd_thumb_edge(on), content_a),
                 );
 
                 log::debug!(
