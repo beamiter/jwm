@@ -64,6 +64,7 @@ fn core_does_not_depend_on_concrete_platforms() {
             "backend::wayland_udev",
             "backend::wayland_x11",
             "backend::wayland_winit",
+            "backend::wayland::nested",
         ],
     );
 }
@@ -80,6 +81,7 @@ fn policy_and_wayland_do_not_reach_into_the_x11_tree_for_shared_algorithms() {
         "src/backend/wayland_udev",
         "src/backend/wayland_x11",
         "src/backend/wayland_winit",
+        "src/backend/wayland_nested",
     ] {
         assert_files_exclude(root, &["x11::compositor_common"]);
     }

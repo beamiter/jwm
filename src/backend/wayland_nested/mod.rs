@@ -1,0 +1,124 @@
+//! Shared integration for JWM's windowed Wayland compositors.
+
+mod input;
+mod output;
+mod server;
+mod window;
+
+pub(crate) use input::{ImeTarget, PointerRouting, input_ops, process_input, set_system_ui};
+pub(crate) use output::Host;
+pub(crate) use server::Server;
+pub(crate) use window::NestedState;
+
+use crate::backend::common_define::{KeySym, Mods};
+use crate::sync_ext::MutexExt;
+use output::NestedOutput;
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::output::Output;
+use smithay::reexports::wayland_server::{Resource, Weak, protocol::wl_surface::WlSurface};
+use std::collections::{HashSet, VecDeque};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// State shared by the host callbacks and the policy adapters. Only winit
+/// needs additional state for host focus and IME pointer grabs.
+pub(crate) struct SharedState<H> {
+    pub(crate) host: H,
+    pointer_x: f64,
+    pointer_y: f64,
+    mods_state: u16,
+    /// The WM owns the keyboard while an overlay is up, including releases.
+    pub(crate) system_ui_grab_active: bool,
+    key_bindings: Vec<(Mods, KeySym)>,
+    keysym_table: [KeySym; 256],
+    suppressed_keycodes: HashSet<u8>,
+    output: Option<NestedOutput>,
+}
+
+fn binding_mods(mods: Mods) -> Mods {
+    mods & (Mods::SHIFT
+        | Mods::CONTROL
+        | Mods::ALT
+        | Mods::SUPER
+        | Mods::MOD2
+        | Mods::MOD3
+        | Mods::MOD5)
+}
+
+fn bindings_for_lookup(bindings: impl Iterator<Item = (Mods, KeySym)>) -> Vec<(Mods, KeySym)> {
+    bindings
+        .map(|(mods, key)| (binding_mods(mods), key))
+        .collect()
+}
+
+impl<H> SharedState<H> {
+    pub(crate) fn new(host: H) -> Self {
+        Self {
+            host,
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            mods_state: 0,
+            system_ui_grab_active: false,
+            key_bindings: bindings_for_lookup(
+                crate::config::CONFIG
+                    .load()
+                    .get_keys()
+                    .into_iter()
+                    .map(|k| (k.mask, k.key_sym)),
+            ),
+            keysym_table: [0; 256],
+            suppressed_keycodes: HashSet::new(),
+            output: None,
+        }
+    }
+
+    fn replace_key_bindings(&mut self, bindings: &[(Mods, KeySym)]) {
+        // Releases still belong to intercepted presses after a reload.
+        self.key_bindings = bindings_for_lookup(bindings.iter().copied());
+    }
+
+    fn suppresses_key_binding(&self, keycode: u8, clean_mods: Mods) -> bool {
+        let keysym = self.keysym_table[keycode as usize];
+        self.key_bindings
+            .iter()
+            .any(|&(mods, symbol)| symbol == keysym && mods == clean_mods)
+    }
+}
+
+// Return an owned event, never a queue guard across a policy callback.
+pub(crate) fn pop_pending_event<T>(queue: &Mutex<VecDeque<T>>) -> Option<T> {
+    queue.lock_safe().pop_front()
+}
+
+/// Host connections may remain readable even when there is no policy
+/// input. Use the same refresh interval for pacing and frame callbacks.
+pub(crate) fn frame_interval(output: &Output) -> Option<Duration> {
+    let refresh = output.current_mode()?.refresh;
+    (refresh > 0).then(|| Duration::from_secs_f64(1_000f64 / refresh as f64))
+}
+
+/// Only a successful submit earns frame callbacks for visible surfaces.
+#[allow(
+    clippy::mutable_key_type,
+    reason = "Wayland Weak hashes by stable protocol-object identity"
+)]
+pub(crate) fn send_frames(
+    output: &Output,
+    roots: &[WlSurface],
+    visible: &HashSet<Weak<WlSurface>>,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    let throttle = frame_interval(output);
+    for root in roots {
+        send_frames_surface_tree(root, output, now, throttle, |surface, states| {
+            let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
+            data.lock_safe().view()?;
+            visible
+                .contains(&surface.downgrade())
+                .then(|| output.clone())
+        });
+    }
+}

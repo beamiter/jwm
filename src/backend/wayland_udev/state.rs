@@ -999,6 +999,26 @@ impl JwmWaylandState {
             })
     }
 
+    /// Fullscreen changes are published immediately, including to taskbars.
+    pub(crate) fn set_window_fullscreen(&mut self, win: WindowId, on: bool) {
+        self.window_is_fullscreen.insert(win, on);
+        self.update_foreign_toplevel_fullscreen(win, on);
+        if let Some(toplevel) = self.try_lookup_toplevel(win) {
+            toplevel.with_pending_state(|s| {
+                if on {
+                    Self::set_toplevel_tiled_state(s, false);
+                    s.states.set(xdg_toplevel::State::Fullscreen);
+                } else {
+                    s.states.unset(xdg_toplevel::State::Fullscreen);
+                    s.fullscreen_output = None;
+                }
+            });
+            toplevel.send_configure();
+        } else if let Some(x11) = self.x11_surfaces.get(&win) {
+            let _ = x11.set_fullscreen(on);
+        }
+    }
+
     /// Publish the maximize state shared policy accepted for `win`.
     ///
     /// XWayland gets `_NET_WM_STATE` through `X11Surface::set_maximized`,
@@ -5746,11 +5766,34 @@ impl JwmWaylandState {
         order_clipboard_captures(finished, &mut self.clipboard_delivered_generation)
     }
 
+    pub(crate) fn offer_clipboard_with_receipt(
+        &mut self,
+        offer: crate::backend::clipboard_offer::CapturedClipboard,
+    ) -> crate::backend::clipboard_offer::ClipboardReceipt {
+        use crate::backend::clipboard_offer::{
+            CapturedClipboard, ClipboardReceipt, MAX_IMAGE_HISTORY_BYTES, MAX_TEXT_BYTES,
+        };
+        let receipt = ClipboardReceipt::pending();
+        let owned = match offer {
+            CapturedClipboard::Text(text) if text.len() <= MAX_TEXT_BYTES => {
+                self.offer_clipboard_text_owned(text)
+            }
+            CapturedClipboard::Png(png) if png.len() <= MAX_IMAGE_HISTORY_BYTES => {
+                self.offer_clipboard_png(png)
+            }
+            _ => false,
+        };
+        receipt.complete(owned);
+        receipt
+    }
+
     /// Offer `text` to clients as the clipboard selection.
     pub fn offer_clipboard_text(&mut self, text: &str) -> bool {
-        self.clipboard_offered = Some(crate::backend::clipboard_offer::ClipboardOffer::Text(
-            text.to_string(),
-        ));
+        self.offer_clipboard_text_owned(text.to_owned())
+    }
+
+    fn offer_clipboard_text_owned(&mut self, text: String) -> bool {
+        self.clipboard_offered = Some(crate::backend::clipboard_offer::ClipboardOffer::Text(text));
         self.publish_clipboard_offer(&CLIPBOARD_OFFER_MIMES);
         true
     }
@@ -6957,6 +7000,7 @@ mod xwayland_legacy_assoc_tests {
         // is the duplicate this test exists to keep out.
         for backend in [
             include_str!("backend.rs"),
+            include_str!("../wayland_nested/window.rs"),
             include_str!("../wayland_x11/backend.rs"),
             include_str!("../wayland_winit/backend.rs"),
         ] {
@@ -9610,13 +9654,18 @@ mod popup_input_authority_tests {
     fn all_three_real_backend_key_paths_record_delivery() {
         for (source, count) in [
             (include_str!("backend.rs"), 2),
-            (include_str!("../wayland_winit/backend.rs"), 1),
-            (include_str!("../wayland_x11/backend.rs"), 1),
+            (include_str!("../wayland_nested/input.rs"), 1),
         ] {
             assert_eq!(
                 source.matches("state.keyboard_input_for_popup(").count(),
                 count
             );
+        }
+        for source in [
+            include_str!("../wayland_winit/backend.rs"),
+            include_str!("../wayland_x11/backend.rs"),
+        ] {
+            assert_eq!(source.matches("nested::process_input(").count(), 1);
         }
     }
     #[test]

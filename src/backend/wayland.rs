@@ -25,3 +25,7 @@ pub(crate) mod eva;
 #[cfg(feature = "backend-wayland-nested")]
 #[path = "wayland_terminal_visual.rs"]
 pub(crate) mod terminal_visual;
+
+#[cfg(feature = "backend-wayland-nested")]
+#[path = "wayland_nested/mod.rs"]
+pub(crate) mod nested;

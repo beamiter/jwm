@@ -1,6 +1,6 @@
 use crate::backend::wayland::state::JwmWaylandState;
 use crate::backend::wayland_dummy_ops::*;
-use crate::backend::wayland_key_ops::UdevKeyOps;
+use crate::backend::wayland_key_ops::{UdevKeyOps, mods_from_smithay, pointer_button_detail};
 use crate::backend::wayland_udev::color_management::ParametricParams;
 use crate::backend::wayland_udev::color_pipeline::ColorTransform;
 use crate::sync_ext::MutexExt;
@@ -69,14 +69,13 @@ use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier}
 use smithay::backend::udev::{UdevBackend as SmithayUdevBackend, UdevEvent, primary_gpu};
 use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::bbox_from_surface_tree;
-use smithay::input::keyboard::{FilterResult, ModifiersState};
+use smithay::input::keyboard::FilterResult;
 use smithay::input::pointer::{ButtonEvent, MotionEvent, RelativeMotionEvent};
 use smithay::reexports::calloop::channel::{self, Sender};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
 use smithay::reexports::input::Libinput;
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
 use smithay::utils::{Logical, Point, SERIAL_COUNTER as SCOUNTER};
@@ -1534,24 +1533,7 @@ impl PropertyOps for WaylandPropertyOps {
 
     fn set_fullscreen_state(&self, win: WindowId, on: bool) -> Result<(), BackendError> {
         unsafe {
-            self.with_state_mut(|state| {
-                state.window_is_fullscreen.insert(win, on);
-                state.update_foreign_toplevel_fullscreen(win, on);
-                if let Some(toplevel) = state.try_lookup_toplevel(win) {
-                    toplevel.with_pending_state(|s| {
-                        if on {
-                            JwmWaylandState::set_toplevel_tiled_state(s, false);
-                            s.states.set(xdg_toplevel::State::Fullscreen);
-                        } else {
-                            s.states.unset(xdg_toplevel::State::Fullscreen);
-                            s.fullscreen_output = None;
-                        }
-                    });
-                    toplevel.send_configure();
-                } else if let Some(x11) = state.x11_surfaces.get(&win) {
-                    let _ = x11.set_fullscreen(on);
-                }
-            });
+            self.with_state_mut(|state| state.set_window_fullscreen(win, on));
         }
         self.request_flush();
         Ok(())
@@ -3415,17 +3397,7 @@ impl UdevBackend {
                             let button_code = event.button_code();
                             let pressed = matches!(event.state(), smithay::backend::input::ButtonState::Pressed);
 
-                            // libinput / evdev button codes are Linux input codes (e.g. BTN_LEFT=272),
-                            // while JWM expects X11-like button numbers (1=left, 2=middle, 3=right).
-                            // Map the common codes explicitly.
-                            let detail_btn: u8 = match button_code {
-                                272 => 1, // BTN_LEFT
-                                273 => 3, // BTN_RIGHT
-                                274 => 2, // BTN_MIDDLE
-                                275 => 8, // BTN_SIDE
-                                276 => 9, // BTN_EXTRA
-                                _ => (button_code & 0xFF) as u8,
-                            };
+                            let detail_btn = pointer_button_detail(button_code);
                             let (x, y, output, in_screenshot, on_toast_card) = {
                                 let s = shared.lock_safe();
                                 let x = s.pointer_x;
@@ -4079,7 +4051,7 @@ impl UdevBackend {
                                 (mode, x, y, output_at(s.enabled_outputs(), x, y), s.mods_state)
                             };
                             crate::backend::wayland_scroll::axis(
-                                state, &event, mode, true, &pending_events,
+                                state, &event, mode, true,
                                 HitTarget::Background { output }, mods, x, y,
                             );
                         }
@@ -4550,31 +4522,6 @@ impl UdevBackend {
             last_output_vrr_poll: Instant::now(),
         })
     }
-}
-
-fn mods_from_smithay(mods: &ModifiersState) -> Mods {
-    let mut out = Mods::empty();
-
-    if mods.shift {
-        out |= Mods::SHIFT;
-    }
-    if mods.ctrl {
-        out |= Mods::CONTROL;
-    }
-    if mods.alt {
-        out |= Mods::ALT;
-    }
-    if mods.logo {
-        out |= Mods::SUPER;
-    }
-    if mods.caps_lock {
-        out |= Mods::CAPS;
-    }
-    if mods.num_lock {
-        out |= Mods::NUMLOCK;
-    }
-
-    out
 }
 
 fn output_bounds<'a>(outputs: impl IntoIterator<Item = &'a OutputInfo>) -> (i32, i32, i32, i32) {
@@ -6135,21 +6082,7 @@ impl Backend for UdevBackend {
         &mut self,
         offer: crate::backend::clipboard_offer::CapturedClipboard,
     ) -> Option<crate::backend::clipboard_offer::ClipboardReceipt> {
-        use crate::backend::clipboard_offer::{
-            CapturedClipboard, ClipboardReceipt, MAX_IMAGE_HISTORY_BYTES, MAX_TEXT_BYTES,
-        };
-        let receipt = ClipboardReceipt::pending();
-        let owned = match offer {
-            CapturedClipboard::Text(text) if text.len() <= MAX_TEXT_BYTES => {
-                self.state.offer_clipboard_text(&text)
-            }
-            CapturedClipboard::Png(png) if png.len() <= MAX_IMAGE_HISTORY_BYTES => {
-                self.state.offer_clipboard_png(png)
-            }
-            _ => false,
-        };
-        receipt.complete(owned);
-        Some(receipt)
+        Some(self.state.offer_clipboard_with_receipt(offer))
     }
 
     fn set_clipboard_png(&mut self, png: &[u8]) -> bool {

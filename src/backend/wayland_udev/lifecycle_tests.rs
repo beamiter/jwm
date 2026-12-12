@@ -615,6 +615,164 @@ fn xdg_maximize_wire_requests_enter_shared_policy_and_owe_exactly_one_reply() {
 }
 
 #[test]
+fn wayland_fullscreen_updates_xdg_state_immediately_and_clears_tile_edges() {
+    const XDG_STATE_FULLSCREEN: u32 = 2;
+    let mut fixture = XdgWireFixture::new("fullscreen-test");
+    let win = fixture.window;
+    fixture.stage_size(800, 600);
+    fixture.state.toplevels[&win].with_pending_state(|pending| {
+        JwmWaylandState::set_toplevel_tiled_state(pending, true);
+    });
+    fixture.state.set_window_fullscreen(win, true);
+    assert!(fixture.state.window_is_fullscreen[&win]);
+    let replies = fixture.configures_since_last_sync();
+    assert_eq!(replies.len(), 1);
+    let states = &replies[0].2;
+    assert!(states.contains(&XDG_STATE_FULLSCREEN));
+    for edge in [
+        XDG_STATE_TILED_LEFT,
+        XDG_STATE_TILED_RIGHT,
+        XDG_STATE_TILED_TOP,
+        XDG_STATE_TILED_BOTTOM,
+    ] {
+        assert!(!states.contains(&edge));
+    }
+    fixture.state.set_window_fullscreen(win, false);
+    assert!(!fixture.state.window_is_fullscreen[&win]);
+    let replies = fixture.configures_since_last_sync();
+    assert_eq!(replies.len(), 1);
+    assert!(!replies[0].2.contains(&XDG_STATE_FULLSCREEN));
+}
+
+#[test]
+fn wayland_clipboard_receipts_reject_oversized_offers_without_replacing_selection() {
+    use crate::backend::clipboard_offer::{
+        CapturedClipboard, ClipboardOffer, ClipboardReceiptStatus, MAX_IMAGE_HISTORY_BYTES,
+        MAX_TEXT_BYTES,
+    };
+    let mut fixture = XdgWireFixture::new("clipboard-test");
+    let state = &mut fixture.state;
+    let text = "a".repeat(MAX_TEXT_BYTES);
+    let receipt = state.offer_clipboard_with_receipt(CapturedClipboard::Text(text));
+    assert_eq!(receipt.status(), ClipboardReceiptStatus::Owned);
+    let receipt =
+        state.offer_clipboard_with_receipt(CapturedClipboard::Text("b".repeat(MAX_TEXT_BYTES + 1)));
+    assert_eq!(receipt.status(), ClipboardReceiptStatus::Failed);
+    assert!(
+        matches!(&state.clipboard_offered, Some(ClipboardOffer::Text(text)) if text.len() == MAX_TEXT_BYTES && text.starts_with('a'))
+    );
+
+    let receipt = state
+        .offer_clipboard_with_receipt(CapturedClipboard::Png(vec![7; MAX_IMAGE_HISTORY_BYTES]));
+    assert_eq!(receipt.status(), ClipboardReceiptStatus::Owned);
+    let receipt = state.offer_clipboard_with_receipt(CapturedClipboard::Png(vec![
+        0;
+        MAX_IMAGE_HISTORY_BYTES
+            + 1
+    ]));
+    assert_eq!(receipt.status(), ClipboardReceiptStatus::Failed);
+    assert!(
+        matches!(&state.clipboard_offered, Some(ClipboardOffer::Png(bytes)) if bytes.len() == MAX_IMAGE_HISTORY_BYTES && bytes[0] == 7)
+    );
+}
+
+#[cfg(feature = "backend-wayland-nested")]
+#[test]
+fn nested_window_ops_publish_the_client_pid_and_configure_maximize_on_the_wire() {
+    use crate::backend::api::{PropertyOps, WindowOps};
+    use crate::backend::wayland::nested::NestedState;
+
+    let mut fixture = XdgWireFixture::new("nested-configure");
+    let win = fixture.window;
+    fixture.send_toplevel_requests(&[9]); // xdg_toplevel.set_maximized
+    let state = NestedState::new(fixture.state);
+    let ops = state.ops();
+    assert_eq!(ops.get_window_pid(win), Some(std::process::id()));
+    ops.set_maximized_state(win, MaximizeAxes::BOTH).unwrap();
+    ops.configure(win, 0, 0, 1280, 690, 0).unwrap();
+    // Unlike KMS, a repeated nested configure must resend even an unchanged size.
+    ops.configure(win, 0, 0, 1280, 690, 0).unwrap();
+    fixture.state = state.into_inner();
+    assert!(!fixture.state.flush_owed_xdg_state_replies());
+    let replies = fixture.configures_since_last_sync();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    for (width, height, states) in replies {
+        assert_eq!((width, height), (1280, 690));
+        assert!(states.contains(&XDG_STATE_MAXIMIZED));
+    }
+}
+
+#[cfg(feature = "backend-wayland-nested")]
+#[test]
+fn nested_window_ops_round_trip_borders_and_partial_changes() {
+    use crate::backend::api::{WindowChanges, WindowOps};
+    use crate::backend::wayland::nested::NestedState;
+
+    let state = NestedState::new(headless_state().0);
+    let ops = state.ops();
+    let win = WindowId::from_raw(22);
+    ops.configure(win, -80, 9, 640, 480, 3).unwrap();
+    ops.map_window(win).unwrap();
+    assert!(ops.get_window_attributes(win).unwrap().map_state_viewable);
+    let geo = state.borrow().window_geometry[&win];
+    assert_eq!((geo.x, geo.y), (-77, 12));
+    ops.set_position(win, 23, -45).unwrap();
+    ops.apply_window_changes(
+        win,
+        WindowChanges {
+            width: Some(321),
+            border_width: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let geo = ops.get_geometry(win).unwrap();
+    assert_eq!(
+        (geo.x, geo.y, geo.w, geo.h, geo.border),
+        (23, -45, 321, 480, 1)
+    );
+    let geo = state.borrow().window_geometry[&win];
+    assert_eq!((geo.x, geo.y), (24, -44));
+    ops.unmap_window(win).unwrap();
+    assert!(!ops.get_window_attributes(win).unwrap().map_state_viewable);
+}
+
+#[cfg(feature = "backend-wayland-nested")]
+#[test]
+fn nested_window_properties_distinguish_shell_layers_from_apps() {
+    use crate::backend::api::{LayerSurfaceInfo, PropertyOps};
+    use crate::backend::wayland::nested::NestedState;
+
+    let mut state = NestedState::new(headless_state().0);
+    let win = WindowId::from_raw(22);
+    assert_eq!(state.ops().get_title(win), "Wayland Window");
+    assert_eq!(state.ops().get_class(win), ("app".into(), "app".into()));
+    state
+        .get_mut()
+        .window_app_id
+        .insert(win, "jwm-shell-side".into());
+    state.get_mut().window_title.insert(win, String::new());
+    assert_eq!(state.ops().get_title(win), "jwm-shell-side");
+    assert_eq!(state.ops().get_window_types(win), [WindowType::Normal]);
+    state
+        .get_mut()
+        .window_layer_info
+        .insert(win, LayerSurfaceInfo::default());
+    assert_eq!(state.ops().get_window_types(win), [WindowType::Dock]);
+    state.get_mut().window_app_id.insert(win, "example".into());
+    assert_eq!(state.ops().get_window_types(win), [WindowType::Normal]);
+    state.get_mut().window_title.insert(win, "Title".into());
+    assert_eq!(state.ops().get_title(win), "Title");
+    state
+        .get_mut()
+        .window_layer_info
+        .get_mut(&win)
+        .unwrap()
+        .exclusive_zone = -1;
+    assert_eq!(state.ops().get_window_types(win), [WindowType::Dock]);
+}
+
+#[test]
 fn xdg_maximized_state_rides_the_policy_configure_and_refusals_still_reply() {
     let mut fixture = XdgWireFixture::new("maximize-reply-seat");
     let window = fixture.window;
@@ -1259,23 +1417,24 @@ fn every_wayland_run_loop_flushes_owed_xdg_state_replies() {
             drain_at < flush_at,
             "{name}: owed replies are paid only after policy saw the queued requests"
         );
-
-        let window_ops = source
-            .split_once("impl WindowOps for WaylandWindowOps")
-            .unwrap_or_else(|| panic!("{name}: WindowOps impl"))
-            .1;
-        let configure = window_ops
-            .split_once("fn configure(")
-            .unwrap_or_else(|| panic!("{name}: WindowOps::configure"))
-            .1;
-        let configure_body = configure
-            .split_once("\n    fn ")
-            .map_or(configure, |(body, _)| body);
-        assert!(
-            configure_body.contains(&configure_send),
-            "{name}: WindowOps::configure must send through send_toplevel_configure"
-        );
     }
+
+    // The nested implementation is exercised directly by the xdg wire
+    // test, including identical resends with an owed state transition.
+    let configure = include_str!("backend.rs")
+        .split_once("impl WindowOps for WaylandWindowOps")
+        .unwrap()
+        .1
+        .split_once("fn configure(")
+        .unwrap()
+        .1
+        .split_once("\n    fn ")
+        .unwrap()
+        .0;
+    assert!(
+        configure.contains(&configure_send),
+        "wayland_udev: WindowOps::configure must send through send_toplevel_configure"
+    );
 }
 
 /// The interfaces a fresh client is advertised by a state initialized the
@@ -1467,19 +1626,26 @@ fn managed_xwayland_windows_reach_foreign_toplevel_managers() {
 #[test]
 fn every_wayland_property_ops_has_get_window_pid() {
     let method = format!("fn {}(", "get_window_pid");
-    let helper = format!("state.{}(win)", "get_window_pid");
-    for (name, source) in [
-        ("wayland_udev", include_str!("backend.rs")),
-        ("wayland_x11", include_str!("../wayland_x11/backend.rs")),
-        ("wayland_winit", include_str!("../wayland_winit/backend.rs")),
+    let helper = format!(".{}(win)", "get_window_pid");
+    for (name, source, implementation) in [
+        (
+            "wayland_udev",
+            include_str!("backend.rs"),
+            "WaylandPropertyOps",
+        ),
+        (
+            "nested",
+            include_str!("../wayland_nested/window.rs"),
+            "PolicyOps",
+        ),
     ] {
         let ops = production(source)
-            .split_once("impl PropertyOps for WaylandPropertyOps")
+            .split_once(&format!("impl PropertyOps for {implementation}"))
             .unwrap_or_else(|| panic!("{name}: PropertyOps impl"))
             .1;
         let body = ops
             .split_once(&method)
-            .unwrap_or_else(|| panic!("{name}: WaylandPropertyOps must override get_window_pid"))
+            .unwrap_or_else(|| panic!("{name}: {implementation} must override get_window_pid"))
             .1;
         let body = body.split_once("\n    fn ").map_or(body, |(body, _)| body);
         assert!(
@@ -1498,7 +1664,7 @@ fn every_wayland_property_ops_has_get_window_pid() {
 
 #[test]
 fn every_wayland_backend_publishes_monitors_to_workspace_managers() {
-    let sync_call = format!("{}(monitors)", "self.state.sync_workspace_monitors");
+    let sync_call = format!(".{}(monitors)", "sync_workspace_monitors");
     for (name, source) in [
         ("wayland_udev", include_str!("backend.rs")),
         ("wayland_x11", include_str!("../wayland_x11/backend.rs")),
