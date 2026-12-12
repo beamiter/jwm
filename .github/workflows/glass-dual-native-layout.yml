@@ -24,20 +24,31 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "14de683ae2ea115f249e7e3010237b62aaa268c6"
+          test "$(git rev-parse HEAD^)" = "74e7b853847f3f83cbbae5989c0544a14ef65cd5"
           git merge-base --is-ancestor "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/glass-dual-native-layout.yml'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/probe-native-dual-glass.py' 'scripts/probe-vkms-dual-layout.c')"
           git merge-base --is-ancestor "61649b30800280408b04ff867e25c37e417c964c" HEAD
-          test "$(git diff --name-only "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/fixtures/private-brightnessctl.py' 'scripts/fixtures/private-glass-evdev.py' 'scripts/fixtures/private-wpctl-volume.py' 'scripts/fixtures/vkms-authorized-output-metadata.patch' 'scripts/probe-jwm-dual-vkms-session.sh' 'scripts/probe-native-dual-glass.py')"
+          test "$(git diff --name-only "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/fixtures/private-brightnessctl.py' 'scripts/fixtures/private-glass-evdev.py' 'scripts/fixtures/private-wpctl-volume.py' 'scripts/fixtures/vkms-authorized-output-metadata.patch' 'scripts/probe-jwm-dual-vkms-session.sh' 'scripts/probe-native-dual-glass.py' 'scripts/probe-vkms-dual-layout.c')"
           root="$RUNNER_TEMP/dual-vkms-proof"
           mkdir -p "$root"
           bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libjpeg-dev \
             libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev \
             libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
             libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev wlr-randr=0.3.0-1 \
+            libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
             seatd xwayland grim python3-pil python3-evdev tesseract-ocr fonts-dejavu-core
           command -v Xwayland
+          protocol="$RUNNER_TEMP/wlr-output-protocol"
+          mkdir "$protocol"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+             https://archive.ubuntu.com/ubuntu/pool/universe/w/wlroots/wlroots_0.17.1.orig.tar.gz -o "$protocol/wlroots.tar.gz"
+          (cd "$protocol" && echo 'b4b1b08daf0728cd2648fb57660493e5b3eafe4fcc081c138de864895181cdfe  wlroots.tar.gz' | sha256sum --check)
+          tar -xzf "$protocol/wlroots.tar.gz" -C "$protocol" wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml
+          xml="$protocol/wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml"
+          wayland-scanner client-header "$xml" "$protocol/output-client.h"
+          wayland-scanner private-code "$xml" "$protocol/output-client.c"
+          cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-dual-layout.c \
+             "$protocol/output-client.c" -o scripts/.probe-vkms-dual-layout $(pkg-config --cflags --libs wayland-client)
           product="$RUNNER_TEMP/dual-vkms-product"
           git worktree add --detach "$product" "61649b30800280408b04ff867e25c37e417c964c"
           test "$(git -C "$product" rev-parse HEAD)" = "61649b30800280408b04ff867e25c37e417c964c"

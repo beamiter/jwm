@@ -48,8 +48,9 @@ def snapshot(label, expected):
 before = info.read_text()
 assert set(re.findall(r"(?m)^\s+name: (Virtual-\d+)$", before)) == set(heads)
 a, b = heads
-command("wlr-randr", "--output", a, "--mode", "1024x768", "--pos", "0,0", "--scale", "1",
-        "--output", b, "--mode", "1024x768", "--pos", "1024,0", "--scale", "1.5")
+(out / "before-layout-wlr-randr.txt").write_text(command("wlr-randr"))
+tool = Path(__file__).with_name(".probe-vkms-dual-layout")
+(out / "position-and-scale-receipt.txt").write_text(command(str(tool), a, b))
 time.sleep(.6)
 layout = snapshot("mixed", {a: [1.0, 0, 0], b: [1.5, 1024, 0]})
 context = ipc("query", "get_execution_context")
