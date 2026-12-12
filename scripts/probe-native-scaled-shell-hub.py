@@ -158,11 +158,29 @@ def exercise():
     def position_pointer(target_x, target_y, scale):
         point_file = output / "pointer-position.json"
         initial = time.monotonic()
+        def fullscreen_geometry():
+            windows = [w for w in ipc("query", "get_windows") if w["name"] == "Private VKMS Glass Fixture"]
+            if len(windows) != 1:
+                return None
+            window = windows[0]
+            actual = [window[k] for k in ("x", "y", "w", "h")]
+            return actual if window["is_fullscreen"] and actual == [0, 0, 1024, 768] else None
+
+        output_rect = wait("owned GTK fullscreen geometry", fullscreen_geometry)
+        (output / "pointer-fullscreen-geometry.json").write_text(json.dumps(output_rect) + "\n")
+
         def current():
             if point_file.is_file():
                 x, y, width, height, stamp = json.loads(point_file.read_text())
-                if stamp > initial and (width, height) == (1024 // scale, 768 // scale):
-                    return x * scale, y * scale
+                # Advertised output logical dimensions and the client
+                # configure dimensions are separate. The first native run
+                # recorded a 1024×768 fullscreen GTK area on the 2× head.
+                # Normalize to physical pixels using the verified client
+                # bounds, not the independently checked output scale.
+                valid = ((1024, 768), (1024 // scale, 768 // scale))
+                if (stamp > initial and (width, height) in valid
+                        and 0 <= x < width and 0 <= y < height):
+                    return x * 1024 / width, y * 768 / height
             return None
         # The full-output GTK fixture records input independently of JWM.
         # No button or wheel is sent until the position is measured.
