@@ -142,6 +142,31 @@ def exercise():
         with Image.open(png) as image:
             assert image.size == (1024, 768), image.size
             return image.convert("RGB")
+    def settled_trace(wanted, name):
+        """Require the geometry to belong to two new frames, not stale panel-entry traces."""
+        samples = []
+        for phase in (1, 0):
+            offset = log.stat().st_size
+            new_phase = output / "scene-phase-next"
+            new_phase.write_text(str(phase))
+            new_phase.replace(output / "scene-phase")
+            def visible_phase():
+                mark = capture(name, f"phase-{phase}").crop((23, 84, 58, 100))
+                colors = mark.getcolors(mark.width * mark.height)
+                counts = [
+                    sum(n for n, (r, g, b) in colors if r >= g + 65 and r >= b + 50),
+                    sum(n for n, (r, g, b) in colors if g >= r + 55 and b >= r + 50),
+                ]
+                return counts if counts[phase] >= 400 and counts[1 - phase] < 20 else None
+            wait(f"fresh scene marker {phase}", visible_phase)
+            samples.append(wait(
+                f"switch stationary on fresh scene {phase}",
+                lambda: next((f for f in reversed(frames(offset))
+                              if f[0] is wanted and f[-1] == float(wanted)), None),
+            ))
+        assert tuple(round(c) for c in samples[0][1:5]) == tuple(round(c) for c in samples[1][1:5]), samples
+        return samples[-1]
+
     def label_gap(image, geom, name):
         _, x, y, _, h, _ = geom
         left = max(0, round(x) - 400)
@@ -183,7 +208,7 @@ def exercise():
         paper = theme == "paper"
         time.sleep(.65)
         if not paper:
-            initial = wait("switch start", lambda: next((f for f in reversed(frames(start)) if f[0] is False and f[-1] == 0), None))
+            initial = settled_trace(False, label + "-off-anchor")
         off = capture(label, "off")
         off_repeat = capture(label, "off-repeat")
         offset = log.stat().st_size
@@ -192,6 +217,8 @@ def exercise():
         if not paper:
             enabled = wait("endpoint", lambda: next((f for f in reversed(frames(offset)) if f[0] and f[-1] == 1), None))
         time.sleep(.65)
+        if not paper:
+            enabled = settled_trace(True, label + "-on-anchor")
         on = capture(label, "on")
         observed = [f[-1] for f in frames(offset) if f[0]]
         ipc("command", "toggle_dnd")
