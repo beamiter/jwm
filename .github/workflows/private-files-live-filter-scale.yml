@@ -28,7 +28,7 @@ jobs:
           baseline=037f2040b215b68b76d52b479f2d94eef321b5b3
           candidate=925f7033c533910945fb1bdbe93a9575060ec5fb
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git show -s --format=%P HEAD)" = "86b7747582e5b0a5084774700594f5091090a098 $candidate"
+          test "$(git show -s --format=%P HEAD)" = "6685c6ebbae922a3b7d8e390f94b86e8739a320a $candidate"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$candidate^")" = "$baseline"
@@ -64,7 +64,8 @@ jobs:
                 'start.elapsed() < Duration::from_secs(8)', 'start.elapsed() < Duration::from_secs(30)')
           before='    let (_, selection, model) = primary(&window);'
           assert code.count(before)==1
-          code=code.replace(before,'''    let details = window.lookup_action("listing-details").expect("details action missing");
+          code=code.replace(before,'''    let owner = window.downcast_ref::<gtk::ApplicationWindow>().expect("Files window is not a GtkApplicationWindow");
+              let details = owner.lookup_action("listing-details").expect("details action missing");
               if !details.state().and_then(|v|v.get::<bool>()).unwrap() {
                   action(&window,"win.listing-details");
               }
