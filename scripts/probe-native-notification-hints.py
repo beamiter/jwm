@@ -175,6 +175,23 @@ try:
         token = later[0]
         xy = [int(token["left"]) + int(token["width"]) // 2 + 30,
               int(token["top"]) + int(token["height"]) // 2 + 10]
+        # A motion and click in a single xdotool invocation did not prove
+        # when the nested server delivered the pointer to the product.
+        run(["xdotool", "mousemove", "780", "240"])
+        run(["xdotool", "mousemove", "--sync", str(xy[0]), str(xy[1])])
+        needle = re.compile(r"[*]\s*2\s+Later\b", re.I)
+        for attempt in range(3):
+            probed = shot(f"{theme}-hover-{attempt}")
+            if needle.search(probed):
+                break
+        else:
+            raise AssertionError(("Later hover did not visibly settle", xy, probed))
+        pointer = dict(line.split("=",1) for line in run(["xdotool","getmouselocation","--shell"]).splitlines() if "=" in line)
+        assert [int(pointer[k]) for k in ("X","Y")] == xy, (pointer, xy)
+        assert query("get_system_ui") == {"active": True, "kind": "notification_center"}
+        (out / (theme + "-hover-receipt.json")).write_text(json.dumps({
+            "pointer": xy, "target_token": token, "selected_action": "later", "attempt": attempt
+        },indent=2) + "\n")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as events:
             events.settimeout(5)
             events.connect(str(sock))
@@ -182,8 +199,19 @@ try:
             with events.makefile("rb") as stream:
                 ack = json.loads(stream.readline(8192))
                 assert ack["success"], ack
-                run(["xdotool", "mousemove", str(xy[0]), str(xy[1]), "click", "1"])
-                observed = json.loads(stream.readline(8192))
+                run(["xdotool","mousedown","1"])
+                try:
+                    time.sleep(.09)
+                finally:
+                    run(["xdotool","mouseup","1"])
+                try:
+                    observed = json.loads(stream.readline(8192))
+                except TimeoutError:
+                    (out / (theme+"-action-timeout-state.json")).write_text(json.dumps({
+                        "ui":query("get_system_ui"), "notifications":query("get_notifications"),
+                        "pointer":run(["xdotool","getmouselocation","--shell"])
+                    },indent=2)+"\n")
+                    raise
         (out / (theme + "-action-receipt.json")).write_text(json.dumps({
             "pointer": xy, "expected_id": action_id, "observed": observed
         }, indent=2) + "\n")

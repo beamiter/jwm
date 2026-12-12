@@ -36,8 +36,8 @@ jobs:
           set -euo pipefail
           expected=81db2ccea617347d79a87b1eee37f4effea8cf12
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "f193be80d304ebb141cebd11943539bba43bed27"
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/native-notification-hints-x11.yml'
+          test "$(git rev-parse HEAD^)" = "9bc3d56d84bd6b2e8b5e87bad741c06a6e5ebe79"
+          diff -u <(printf '%s\n' .github/workflows/native-notification-hints-x11.yml scripts/probe-native-notification-hints.py) <(git diff --name-only HEAD^ HEAD | sort)
           diff -u <(printf '%s\n' .github/workflows/native-notification-hints-x11.yml scripts/probe-native-notification-hints.py) <(git diff --name-only "$expected" HEAD | sort)
           product="$RUNNER_TEMP/notification-product"
           target="$RUNNER_TEMP/notification-target"
