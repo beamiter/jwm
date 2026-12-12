@@ -492,9 +492,11 @@ fn save(draft: &Draft) -> Result<Draft, String> {
         *space,
         &root,
         &file.relative,
-        expected,
-        &draft.original,
-        &draft.text,
+        jwm_knowledge::local_source::editor::TextEdit {
+            expected,
+            original: &draft.original,
+            edited: &draft.text,
+        },
         limit(draft.source.format),
         &cancel,
     )
