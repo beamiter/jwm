@@ -8,11 +8,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location("private_desktop",ROOT/"eva/tests/desktop-ipc.py")
@@ -158,7 +158,22 @@ def main():
         wait(lambda:not query("get_system_ui")["active"],"explicit Save")
         saved=query("get_config");assert saved["gap_px"]==12 and saved["status_bar_height"]==44 and saved["system_ui_font"]=="Sans 18" and not saved["animation_enabled"]
         assert abs(saved["ui_density"]-1.2)<1e-6
-        written=config.read_text();assert "# retained personal configuration note" in written and re.search(r'system_ui_font\s*=\s*"Sans 18"',written)
+        written=config.read_text()
+        on_disk=tomllib.loads(written)
+        written_appearance=on_disk.get("appearance", {})
+        persisted={
+            "retained_comment": "# retained personal configuration note" in written,
+            "system_ui_font": written_appearance.get("system_ui_font"),
+            "gap_px": written_appearance.get("gap_px"),
+            "status_bar_height": written_appearance.get("status_bar_height"),
+            "ui_density": written_appearance.get("ui_density"),
+            "animation_enabled": on_disk.get("animation", {}).get("enabled"),
+        }
+        report["save_file_receipt"]=persisted
+        assert persisted=={
+            "retained_comment": True, "system_ui_font": "Sans 18", "gap_px": 12,
+            "status_bar_height": 44, "ui_density": 1.2, "animation_enabled": False,
+        }, persisted
         report["steps"].append("explicit Save persists density, font and motion atomically and retains comments")
         open_theme();choose("@font:14")
         fixture.command(path,"set_config",{"key":"appearance.gap_px","value":31})
