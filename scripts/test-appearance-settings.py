@@ -178,9 +178,11 @@ def main():
             "animation_enabled": on_disk.get("animation", {}).get("enabled"),
         }
         report["save_file_receipt"]=persisted
-        assert persisted=={
+        density=persisted["ui_density"]
+        assert isinstance(density,float) and abs(density-1.2)<1e-6, persisted
+        assert {key:value for key,value in persisted.items() if key!="ui_density"}=={
             "retained_comment": True, "system_ui_font": "Sans 18", "gap_px": 12,
-            "status_bar_height": 44, "ui_density": 1.2, "animation_enabled": False,
+            "status_bar_height": 44, "animation_enabled": False,
         }, persisted
         report["steps"].append("explicit Save persists density, font and motion atomically and retains comments")
         open_theme();choose("@font:14")
