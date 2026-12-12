@@ -246,14 +246,28 @@ def exercise():
             "thumb_before": start_thumb, "thumb_scrolled": moved_thumb, "thumb_restored": restored_thumb
         }, indent=2) + "\n")
         pointer_request("click")
-        panel = wait("notification center opened by native click", lambda:
-                     ipc("query", "get_system_ui")["kind"] == "notification_center")
-        capture("after-notification-click", scale)
+        def actual_notification_panel():
+            state = ipc("query", "get_system_ui")
+            return state if state["active"] and state["kind"] == "notification_center" else None
+        panel = wait("notification center opened by native click", actual_notification_panel)
+        after_click = capture("after-notification-click", scale)
+        assert bounds_for(after_click, "Notifications"), "notification panel did not paint"
+        evidence = {"target": aim, "observed": position, "wheel_down": 7, "wheel_up": 7, "notification_center": panel}
+        (output / "pointer-click-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+
+        # The command dismisses an active system panel; it does not promise
+        # to replace it with a Hub. Observe the actual state before cleanup.
         ipc("command", "control_center")
-        wait("returned to Shell Hub", lambda: ipc("query", "get_system_ui")["kind"] == "control_center")
-        ipc("command", "control_center")
-        wait("closed Shell Hub after pointer acceptance", lambda: not ipc("query", "get_system_ui")["active"])
-        return {"target": aim, "observed": position, "wheel_down": 7, "wheel_up": 7, "notification_center": panel}
+        def left_notifications():
+            state = ipc("query", "get_system_ui")
+            return state if state["kind"] != "notification_center" else None
+        after_command = wait("notification panel dismissed or replaced", left_notifications)
+        (output / "after-close-command.json").write_text(json.dumps(after_command) + "\n")
+        if after_command["active"]:
+            assert after_command["kind"] == "control_center", after_command
+            ipc("command", "control_center")
+        wait("system UI inactive before scale restore", lambda: not ipc("query", "get_system_ui")["active"])
+        return evidence
 
     def measure(label, scale):
         listing = subprocess.check_output(["wlr-randr"], text=True, timeout=8)
