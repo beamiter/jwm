@@ -94,6 +94,15 @@ class PrerollEvidence:
             "last_transition": self.last,
         }
 
+
+def verify_fresh_player(pid, owner, closed_players):
+    """X11 may recycle an XID after a window closes. Check the process and bus connection."""
+    if type(pid) is not int or pid <= 0 or not isinstance(owner, str) or not owner.startswith(":"):
+        raise ValueError("Video needs a process and a unique D-Bus owner")
+    if any(pid == old_pid or owner == old_owner for old_pid, old_owner in closed_players):
+        raise ValueError("Video reused a previous player process or D-Bus connection")
+
+
 def verify_player_state(launch, owner_pid, properties):
     """MPRIS must attest this window's process, not a still-playing original."""
     if owner_pid != launch.pid:

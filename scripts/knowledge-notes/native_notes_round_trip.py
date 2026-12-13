@@ -19,7 +19,9 @@ import time
 from editor_window_receipt import reader_receipt
 from notes_key_sequence import SaveObservation, follow_citation, persist_before_follow, send_key, xdotool
 from video_capture_receipt import captured_note_uri, inspect_capture_launch
-from video_launch_receipt import PrerollEvidence, inspect_launch, verify_player_state, verify_selected_tracks
+from video_launch_receipt import (
+    PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
+)
 
 
 class ReceiptNotReady(RuntimeError):
@@ -367,6 +369,15 @@ def main():
         selected = verify_selected_tracks(track_rows, launch)
         return window, owner, launch, state | {"repeat": repeat, "selected": selected}
 
+    closed_players = []
+
+    def wait_for_video_exit(pid, owner):
+        until("the owned Video player exited and released MPRIS", lambda: (
+            not video_windows() and not bus_call("NameHasOwner", mpris)
+            and not bus_call("NameHasOwner", owner) and not Path(f"/proc/{pid}").exists()
+        ), (GLib.Error,))
+        closed_players.append((pid, owner))
+
     def close_video(video):
         window, owner, launch, _ = video
         if bus_call("GetConnectionUnixProcessID", owner) != launch.pid or pid_for_window(window) != launch.pid:
@@ -375,9 +386,7 @@ def main():
             owner, mpris_path, "org.mpris.MediaPlayer2", "Quit", None,
             None, Gio.DBusCallFlags.NONE, 3000, None,
         )
-        until("the owned Video window closed and released MPRIS", lambda: (
-            not video_windows() and not bus_call("NameHasOwner", mpris)
-        ), (GLib.Error,))
+        wait_for_video_exit(launch.pid, owner)
 
     if args.video and bus_call("NameHasOwner", mpris):
         raise RuntimeError("the private session already has a Video MPRIS owner")
@@ -524,10 +533,9 @@ def main():
                 view = app(pid)
                 return (window, view, proof, owner) if view is not None else None
 
-            capture_window, draft_player, opened_capture, capture_owner = until(
+            _, draft_player, opened_capture, capture_owner = until(
                 "Video launched by this Notes draft", capture_player, (*transient, ValueError))
-            if opened_capture["pid"] == initial_video[2].pid or capture_window == initial_video[0]:
-                raise RuntimeError("captured from setup player instead of the Notes child")
+            verify_fresh_player(opened_capture["pid"], capture_owner, closed_players)
 
             def player_call(method, params=None, interface=player_iface):
                 return conn.call_sync(capture_owner, mpris_path, interface, method, params,
@@ -621,9 +629,7 @@ def main():
             before_send = time.monotonic_ns()
             activate(controls("Send A–B to Notes"))
             try:
-                until("scoped Video closes after sending", lambda: (
-                    not video_windows() and not bus_call("NameHasOwner", mpris)
-                ), transient)
+                wait_for_video_exit(opened_capture["pid"], capture_owner)
             except RuntimeError:
                 # Read only after the original gate fails. This neither sends a
                 # second request nor changes the timing of the original action.
@@ -716,10 +722,8 @@ def main():
 
             new_window = until("new Files window from Notes", lambda: new_files_window(original_windows))
             video = until("new, independently witnessed paused Video", lambda: owned_video(expected_reopen), (*transient, ValueError))
-            video_window, _, launch, state = video
-            if (launch.pid == initial_video[2].pid or video_window == initial_video[0]
-                or (opened_capture and launch.pid == opened_capture["pid"])):
-                raise RuntimeError("observed the setup player instead of a new citation player")
+            video_window, owner, launch, state = video
+            verify_fresh_player(launch.pid, owner, closed_players)
             receipt = {"window": video_window, "launch": asdict(launch), "state": state}
             close_video(video)
 

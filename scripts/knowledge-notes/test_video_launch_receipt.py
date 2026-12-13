@@ -4,7 +4,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from video_launch_receipt import PrerollEvidence, inspect_launch, verify_player_state, verify_selected_tracks
+from video_launch_receipt import (
+    PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
+)
 
 
 class VideoLaunchReceiptTest(unittest.TestCase):
@@ -50,6 +52,14 @@ class VideoLaunchReceiptTest(unittest.TestCase):
         self.command()
         self.assertEqual(self.check().subtitle_ordinal, 1)
         self.assertEqual(self.check().start_ns, 1_200_000_000)
+
+    def test_both_process_and_dbus_connection_must_be_fresh(self):
+        closed = [(17, ":1.12"), (23, ":1.17")]
+        verify_fresh_player(31, ":1.22", closed)
+        for pid, owner in ((17, ":1.22"), (23, ":1.22"), (31, ":1.12"), (31, ":1.17"),
+                           (0, ":1.22"), (31, "org.mpris.MediaPlayer2.jwm_video")):
+            with self.subTest(pid=pid, owner=owner), self.assertRaises(ValueError):
+                verify_fresh_player(pid, owner, closed)
 
     def test_identical_playback_status_from_original_process_is_not_evidence(self):
         self.command()
