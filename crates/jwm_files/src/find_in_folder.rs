@@ -392,6 +392,7 @@ pub(super) struct Finder {
     clearing: Cell<bool>,
     selection: gtk::MultiSelection,
     views: glib::WeakRef<gtk::Stack>,
+    grid_initializer: Rc<crate::grid::GridInitializer>,
 }
 
 impl Finder {
@@ -537,7 +538,7 @@ impl Finder {
     fn swap_projection(&self, next: Option<filters::Projection>) -> Option<Arc<Vec<FileEntry>>> {
         let state = self.browser.upgrade()?;
         let model = self.selection.model().and_downcast::<FileRowModel>()?;
-        let (entries, selection, scroll) = {
+        let (entries, prior, selection, scroll) = {
             let mut browser = state.borrow_mut();
             if !model.represents(&browser.entries) {
                 return None;
@@ -575,11 +576,23 @@ impl Finder {
             if Arc::ptr_eq(&browser.entries, &entries) {
                 return Some(entries);
             }
-            browser.entries = entries.clone();
-            (entries, selection, scroll.zip(browser.active_scan))
+            let prior = std::mem::replace(&mut browser.entries, entries.clone());
+            (entries, prior, selection, scroll.zip(browser.active_scan))
         };
         // items_changed synchronously notifies the inspector and selection
         // actions, which must already see the same rows as the list model.
+        if model.n_items() > 1024 || entries.len() > 1024 {
+            let list_active = self
+                .views
+                .upgrade()
+                .is_some_and(|views| views.visible_child_name().as_deref() == Some("list"));
+            if list_active {
+                self.grid_initializer.park_hidden_factory();
+                if !model.represents(&prior) || !Arc::ptr_eq(&state.borrow().entries, &entries) {
+                    return None;
+                }
+            }
+        }
         model.replace_filtered(entries.clone());
         if !model.represents(&entries) {
             return None;
@@ -966,6 +979,7 @@ pub(super) fn install(
     state: &Shared,
     selection: &gtk::MultiSelection,
     views: &gtk::Stack,
+    grid_initializer: Rc<crate::grid::GridInitializer>,
 ) -> Rc<Finder> {
     bar.set_transition_type(gtk::RevealerTransitionType::None);
     bar.bind_property("reveal-child", &bar, "visible")
@@ -1083,6 +1097,7 @@ pub(super) fn install(
         clearing: Cell::new(false),
         selection: selection.clone(),
         views: views.downgrade(),
+        grid_initializer,
     });
     for button in [
         &finder.clear_filter,
