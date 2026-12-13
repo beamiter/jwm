@@ -311,6 +311,7 @@ impl<C: CompositorConnection> Compositor<C> {
             self.system_ui_identity = identity.to_string();
             self.system_ui_width_floor = 0.0;
             self.system_ui_highlight.reset();
+            self.system_ui_dnd_slide = Default::default();
             self.system_ui_hovered = None;
         }
         // Row icons belong to one panel surface the way the width floor does:
