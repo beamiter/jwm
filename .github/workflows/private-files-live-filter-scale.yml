@@ -1,4 +1,4 @@
-name: Files bounded metadata helper on current native Wayland
+name: Attribute Files filter churn to the list and previously used icon view
 on:
   pull_request:
     paths:
@@ -17,91 +17,150 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-      - name: Pin both trees and compare native Sway with four and two CPUs
+      - name: Count GTK factory lifecycle events with and without the hidden icon factory
         shell: bash
         env:
           EXACT: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          master=dacb3d8bbc4b5fc8fbba390f1872f0a286503c78
-          candidate=4286d8723fcbd9b4e37f8f40e2693bdf78949f24
-          merge=c557a672c69f5c3337bc126f93476a19d2ad4b51
+          master=dad882e0906c8728571eb4ade23c840c7a5fd513
           diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^1)" = 4fe9c654a0e2390fac6adb0224e3825ea61b556b
-          test "$(git rev-parse HEAD^2)" = "$master"
+          test "$(git show -s --format=%P HEAD)" = "745f20a21a73a65a3c8c8851a2212e20cd80ac90 $master"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 sway fonts-noto-cjk
-          root="$RUNNER_TEMP/files-tail-wayland"
+          root="$RUNNER_TEMP/files-filter-visibility"
+          ws="$root/source"
           proof="$root/proof"
-          ws="$root/worktree"
           mkdir -p "$proof"
           git worktree add --detach "$ws" "$master"
+          test "$(git -C "$ws" rev-parse HEAD)" = "$master"
           test -z "$(git -C "$ws" status --porcelain)"
-          rel=crates/jwm_file_core/src/local/progressive.rs
-          old=3f102cf8e48d5fcc259b71edb36980a24fe437fa
-          new=28f66946ffb5d665199b5c04c9bc8346eb5e5198
-          test "$(git rev-parse "$master:$rel")" = "$old"
-          test "$(git rev-parse "$candidate:$rel")" = "$new"
-          { printf '%s\n' "$master" "$candidate" "$merge" "$EXACT" "$old" "$new"; rustc -Vv; lscpu; } > "$proof/provenance.txt"
-          package="$ws/crates/jwm_files/Cargo.toml"
-          build_client() {
-            cargo test --locked --release --manifest-path "$package" --target-dir "$root/target" \
-              --bin jwm-files --no-run --message-format=json |
-            python3 -c '
-          import json, sys
-          names=[]
-          for line in sys.stdin:
-              row=json.loads(line)
-              if row.get("reason")=="compiler-message" and row["message"].get("rendered"):
-                  sys.stderr.write(row["message"]["rendered"])
-              if row.get("reason")=="compiler-artifact" and row["target"]["name"]=="jwm-files" and row["profile"]["test"] and row.get("executable"):
-                  names.append(row["executable"])
-          assert len(names)==1,names
-          print(names[0])'
-          }
-          bin="$(build_client)"
-          cp "$bin" "$root/baseline.bin"
-          git show "$candidate:$rel" > "$ws/$rel"
-          test "$(git -C "$ws" hash-object "$rel")" = "$new"
+          printf '%s\n' "$master" "$EXACT" > "$proof/source.txt"
+          rustc -Vv >> "$proof/source.txt"
+          pkg-config --modversion gtk4 >> "$proof/source.txt"
+          rel=crates/jwm_files/src/find_selection_acceptance/live_filter_bench.rs
+          python3 - "$ws/$rel" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          t=p.read_text()
+          def tweak(a,b):
+              global t
+              assert t.count(a)==1,a
+              t=t.replace(a,b)
+          tweak("    const TOTAL: u32 = 10_000;", "    const TOTAL: u32 = 100_000;")
+          tweak('    let (_, selection, model) = primary(&window);',
+          '''    let (list, selection, model) = primary(&window);
+              let grid: gtk::GridView = named(&window, "jwm-files-grid");
+              let warmed = std::env::var("JWM_VISIBILITY_CASE").unwrap() == "visited";
+              until(|| list.is_mapped() && !grid.is_mapped(), "initial list mapped");
+              assert!(grid.factory().is_none());
+              if warmed {
+                  action(&window, "win.show-grid");
+                  until(|| grid.is_mapped() && grid.factory().is_some(), "real grid first map");
+                  action(&window, "win.show-list");
+                  until(|| list.is_mapped() && !grid.is_mapped(), "return to list");
+              }
+              assert_eq!(grid.factory().is_some(), warmed);
+
+              fn counters(f: gtk::ListItemFactory) -> std::rc::Rc<[std::cell::Cell<u32>; 4]> {
+                  let f = f.downcast::<gtk::SignalListItemFactory>().unwrap();
+                  let c = std::rc::Rc::new(std::array::from_fn(|_| std::cell::Cell::new(0)));
+                  let a = c.clone();
+                  f.connect_setup(move |_,_| a[0].set(a[0].get()+1));
+                  let a = c.clone();
+                  f.connect_bind(move |_,_| a[1].set(a[1].get()+1));
+                  let a = c.clone();
+                  f.connect_unbind(move |_,_| a[2].set(a[2].get()+1));
+                  let a = c.clone();
+                  f.connect_teardown(move |_,_| a[3].set(a[3].get()+1));
+                  c
+              }
+              let primary_events = counters(list.factory().unwrap());
+              let inactive_events = grid.factory().map(counters);
+          ''')
+          tweak('            let start = Instant::now();',
+          '''            for count in primary_events.iter().chain(inactive_events.iter().flat_map(|x| x.iter())) {
+                          count.set(0);
+                      }
+                      let start = Instant::now();''')
+          tweak('            let usable = start.elapsed();',
+          '''            let usable = start.elapsed();
+                      // Give both factories a bounded, identical frame budget
+                      // after the selection-model commit, without extending
+                      // the original interactive latency clock.
+                      let stamp = Instant::now();
+                      while stamp.elapsed() < Duration::from_millis(65) {
+                          if !context.iteration(false) {
+                              std::thread::sleep(Duration::from_millis(1));
+                          }
+                      }
+                      assert!(list.is_mapped() && !grid.is_mapped());
+                      let observed: [u32;4] = std::array::from_fn(|i| primary_events[i].get());
+                      let inactive: [u32;4] = std::array::from_fn(|i| inactive_events.as_ref().map_or(0, |x| x[i].get()));
+                      assert!(observed[1] > 0);
+                      if sample != 0 {
+                          println!("visible-events kind={kind} sample={sample} warm={warmed} list={observed:?} hidden={inactive:?}");
+                      }''')
+          p.write_text(t)
+          PY
           test "$(git -C "$ws" diff --name-only)" = "$rel"
           git -C "$ws" diff --check
-          git -C "$ws" diff > "$proof/bounded-helper.diff"
-          bin="$(build_client)"
-          cp "$bin" "$root/candidate.bin"
-          sha256sum "$root/baseline.bin" "$root/candidate.bin" > "$proof/binary.sha256"
-          test "$(cut -d ' ' -f 1 "$proof/binary.sha256" | sort -u | wc -l)" -eq 2
-          for count in 4 2; do
-            cpus="$(python3 -c 'import os,sys; n=int(sys.argv[1]); a=sorted(os.sched_getaffinity(0)); assert len(a)>=n; print(",".join(map(str,a[:n])))' "$count")"
-            printf '%s %s\n' "$count" "$cpus" >> "$proof/affinity.txt"
-            args=(--baseline "$root/baseline.bin" --baseline-revision "$master"
-                  --candidate "$root/candidate.bin" --candidate-revision "$merge"
-                  --entries 100000 --samples 30 --trace)
-            env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
-              taskset -c "$cpus" dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-              bash "$ws/benchmarks/run-files-bench-wayland.sh" \
-              python3 "$ws/benchmarks/jwm-files-gtk-ab" "${args[@]}" --backend wayland --output "$proof/wayland-$count"
+          git -C "$ws" diff > "$proof/fixture-only.diff"
+          bin="$(cargo test --locked --release --manifest-path "$ws/crates/jwm_files/Cargo.toml" --target-dir "$root/target" \
+              --bin jwm-files --no-run --message-format=json | python3 -c '
+          import json,sys
+          items=[json.loads(line) for line in sys.stdin]
+          names=[r["executable"] for r in items if r.get("reason")=="compiler-artifact" and r["target"]["name"]=="jwm-files" and r["profile"]["test"] and r.get("executable")]
+          for r in items:
+              if r.get("reason")=="compiler-message" and r["message"].get("rendered"):
+                  sys.stderr.write(r["message"]["rendered"])
+          assert len(names)==1,names
+          print(names[0])')"
+          sha256sum "$bin" > "$proof/binary.sha256"
+          "$bin" --list | grep native_live_filter_timing > "$proof/test.txt"
+          test "$(wc -l < "$proof/test.txt")" -eq 1
+          testname="$(cut -d' ' -f1 "$proof/test.txt" | sed 's/:$//')"
+          for pair in 0 1 2; do
+            cases=(cold visited)
+            if test $((pair % 2)) = 1; then cases=(visited cold); fi
+            for case_name in "${cases[@]}"; do
+              config="$root/cfg-$pair-$case_name"
+              mkdir -p "$config"
+              env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
+                XDG_CONFIG_HOME="$config" JWM_VISIBILITY_CASE="$case_name" \
+                dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+                bash "$ws/benchmarks/run-files-bench-wayland.sh" \
+                "$bin" --exact "$testname" --ignored --nocapture 2>&1 | tee "$proof/run-$pair-$case_name.log"
+            done
           done
           python3 - "$proof" <<'PY'
-          import json, pathlib, sys
-          proof=pathlib.Path(sys.argv[1])
-          for cpus in (4,2):
-              directory=proof/f"wayland-{cpus}"
-              report=json.loads((directory/"report.json").read_text())
-              assert report["status"]=="passed" and report["backend"]=="wayland"
-              assert report["samples_per_arm"]==30
-              count={"baseline":0,"candidate":0}
-              for arm in count:
-                  logs=list(directory.rglob(f"*-{arm}.stderr"))
-                  assert len(logs)>=30
-                  count[arm]=sum("files-list-tail-two-worker active=true" in f.read_text(errors="replace") for f in logs)
-              assert count["baseline"]==0 and (count["candidate"]>=30 if cpus==4 else count["candidate"]==0)
-              print(json.dumps({"cpus":cpus,"active":count,"results":report.get("results"),"summary":report.get("summary")}))
+          import json,pathlib,re,statistics,sys
+          root=pathlib.Path(sys.argv[1])
+          totals={}
+          int_list=lambda x: list(map(int,x.split(',')))
+          pattern=re.compile(r"visible-events kind=(\w+) sample=(\d+) warm=(\w+) list=\[(.*?)\] hidden=\[(.*?)\]")
+          for case in ("cold","visited"):
+              found=[]
+              for f in sorted(root.glob(f"run-*-{case}.log")):
+                  s=f.read_text()
+                  rows=pattern.findall(s)
+                  assert len(rows)==16 and s.count(" exact=1")==16,(f,rows)
+                  assert all(m[2]==("true" if case=="visited" else "false") for m in rows)
+                  found.extend((int_list(row[3]),int_list(row[4])) for row in rows)
+              assert len(found)==48
+              totals[case]={"samples":48,"list_setup_bind_unbind_teardown":[statistics.median(x[0][i] for x in found) for i in range(4)],
+                            "hidden_setup_bind_unbind_teardown":[statistics.median(x[1][i] for x in found) for i in range(4)],
+                            "hidden_nonzero_samples":[sum(x[1][i] != 0 for x in found) for i in range(4)]}
+          (root/"factory-counts.json").write_text(json.dumps(totals,indent=2))
+          print(json.dumps(totals))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-native-wayland-bounded-tail-exact-master
-          path: ${{ runner.temp }}/files-tail-wayland/proof
+          name: files-native-list-hidden-grid-attribution
+          path: ${{ runner.temp }}/files-filter-visibility/proof
           if-no-files-found: warn
