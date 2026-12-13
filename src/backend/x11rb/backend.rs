@@ -189,6 +189,18 @@ fn commit_owned_root_pixmap(
 }
 
 impl X11rbBackend {
+    /// No cadence is armed for an idle compositor. The clock comes from
+    /// cached RandR state, so this path issues no X requests.
+    fn pending_frame_interval(&self, handler_needs_tick: bool) -> Option<std::time::Duration> {
+        (handler_needs_tick || self.compositor_needs_render()).then(|| {
+            self.compositor
+                .as_ref()
+                .map(|c| c.frame_clock())
+                .unwrap_or_default()
+                .period
+        })
+    }
+
     fn resize_cursor_kind(edge: ResizeEdge) -> StdCursorKind {
         match edge {
             ResizeEdge::Top | ResizeEdge::Bottom => StdCursorKind::VDoubleArrow,
@@ -2007,8 +2019,9 @@ impl Backend for X11rbBackend {
                 if data.handler.should_exit() {
                     data.should_exit = true;
                 }
-                let frame_work_pending =
-                    data.handler.needs_tick() || data.backend.compositor_needs_render();
+                let frame_interval = data
+                    .backend
+                    .pending_frame_interval(data.handler.needs_tick());
                 let handler_wakeup = data.handler.next_wakeup();
                 let idle_poll_required = scheduling::idle_poll_required(
                     data.backend.has_compositor(),
@@ -2018,7 +2031,7 @@ impl Backend for X11rbBackend {
                 TimeoutAction::ToInstant(scheduling::next_update_deadline(
                     deadline,
                     std::time::Instant::now(),
-                    frame_work_pending,
+                    frame_interval,
                     idle_poll_required,
                     handler_wakeup,
                 ))
@@ -2120,13 +2133,14 @@ impl Backend for X11rbBackend {
             loop_data.compositor_frame_consumed_this_dispatch = false;
             loop_data.update_ran_this_dispatch = false;
             // Core handler work (layout animation, overview, deferred grabs)
-            // and continuous compositor work follow a 16 ms frame cadence.
+            // and continuous compositor work follow the RandR frame clock.
             // Ordinary X damage still renders immediately after dispatch, so
             // it needs no millisecond poll. Recording contributes its own
             // deadline when the loop is otherwise idle.
             let timeout = scheduling::dispatch_timeout(
-                loop_data.handler.needs_tick(),
-                loop_data.backend.compositor_needs_render(),
+                loop_data
+                    .backend
+                    .pending_frame_interval(loop_data.handler.needs_tick()),
                 loop_data.backend.compositor_frame_deadline(),
             );
             event_loop
@@ -2179,8 +2193,9 @@ impl Backend for X11rbBackend {
 
             if !loop_data.should_exit {
                 let now = std::time::Instant::now();
-                let frame_work_pending =
-                    loop_data.handler.needs_tick() || loop_data.backend.compositor_needs_render();
+                let frame_interval = loop_data
+                    .backend
+                    .pending_frame_interval(loop_data.handler.needs_tick());
                 let handler_wakeup = loop_data.handler.next_wakeup();
                 let idle_poll_required = scheduling::idle_poll_required(
                     loop_data.backend.has_compositor(),
@@ -2191,7 +2206,7 @@ impl Backend for X11rbBackend {
                     || {
                         scheduling::requested_update_deadline(
                             now,
-                            frame_work_pending,
+                            frame_interval,
                             idle_poll_required,
                             handler_wakeup,
                         )
@@ -2200,7 +2215,7 @@ impl Backend for X11rbBackend {
                         scheduling::next_update_deadline(
                             anchor,
                             now,
-                            frame_work_pending,
+                            frame_interval,
                             idle_poll_required,
                             handler_wakeup,
                         )

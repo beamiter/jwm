@@ -1,4 +1,4 @@
-name: Files Knowledge narrow guidance visibility and clean format
+name: Files native CLI first paint and keyboard startup
 on:
   pull_request:
     paths:
@@ -17,167 +17,373 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-      - name: Build one exact Files release probe and split work by phase
+      - name: Build exact Files CLI with a diagnostic GDK after-paint witness
         shell: bash
         env:
           EXACT: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          master=74b58d821beedfdfa4888fcfdc068d57e4ffe86a
-          diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
-          candidate=29c03e71f42fe585c82ce15260e65ca4014f0f73
+          master=fa8802a7574101e7bae0fa049aaf6d44b18401ff
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^1)" = "fcf28b84d6521e0d770f15f3ca0370c8d345d081"
-          test "$(git rev-parse HEAD^2)" = "$candidate"
-          test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
-          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
-          test "$(git rev-parse "$candidate^")" = "$master"
+          test "$(git rev-parse HEAD^1)" = "98afdf705286e9a34a551b1e6359b06faed49527"
+          test "$(git rev-parse HEAD^2)" = "$master"
+          test "$(git diff --name-only HEAD^2 HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 xdotool
           pkg-config --exists 'gstreamer-1.0 >= 1.20' gstreamer-app-1.0 gstreamer-video-1.0
-          root="$RUNNER_TEMP/files-live-scale"
-          evidence="$root/receipt"
-          mkdir -p "$evidence"
-          { printf '%s\n' "$master" "$candidate" "$EXACT"; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$evidence/provenance.txt"
-          rel=crates/jwm_files/src/knowledge_ui/search.rs
-          ws="$root/current"
-          test "$(git diff --name-only "$master" "$candidate")" = "$rel"
-          git diff --check "$master" "$candidate"
-          git worktree add --detach "$ws" "$candidate"
-          test "$(git -C "$ws" rev-parse HEAD)" = "$candidate"
+          root="$RUNNER_TEMP/files-startup"
+          ws="$root/product"
+          proof="$root/proof"
+          mkdir -p "$proof"
+          git worktree add --detach "$ws" "$master"
+          test "$(git -C "$ws" rev-parse HEAD)" = "$master"
           test -z "$(git -C "$ws" status --porcelain)"
-          rustfmt --edition 2024 --config skip_children=true --check "$ws/$rel"
-          cat > "$root/boundary.rs" <<'RS'
-              #[test]
-              #[ignore = "private GTK X11 and XDG dirs"]
-              fn diagnostic_knowledge_distinguishes_index_from_reader_span() {
-                  let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
-                  assert!(data.starts_with(std::env::temp_dir()));
-                  gtk::init().unwrap();
-                  let source = data.join("coverage");
-                  fs::create_dir_all(&source).unwrap();
-                  let cut = TEXT_BODY_INDEX_BYTES;
-                  let prefix = "prefixwordzeta";
-                  let middle = "middleworddelta";
-                  let tail = "tailwordomega";
-                  let mut content = format!("{prefix}\n");
-                  while content.len() < 128 * 1024 + 1024 { content.push_str("filler line for a bounded text index\n"); }
-                  assert!(content.len() < cut / 2);
-                  content.push_str(middle);
-                  content.push('\n');
-                  while content.len() < cut + 2048 { content.push_str("filler line for a bounded text index\n"); }
-                  assert!(content.len() > cut);
-                  content.push_str(tail);
-                  content.push('\n');
-                  fs::write(source.join("boundary.txt"), &content).unwrap();
-                  let mut store = Store::from_environment().unwrap();
-                  let space = store.create_space("Text boundary fixture").unwrap();
-                  text_workspace::attach_root(&mut store, space, &source).unwrap();
-                  let root = store.roots(space).unwrap().remove(0);
-                  assert_eq!(TextIndex::from_environment().unwrap()
-                      .rebuild(&store, space, &root, &Cancellation::default()).unwrap().indexed, 1);
-                  let app = gtk::Application::builder()
-                      .application_id("org.jwm.Files.IndexReaderBoundary")
-                      .flags(gio::ApplicationFlags::NON_UNIQUE).build();
-                  app.register(gio::Cancellable::NONE).unwrap();
-                  crate::open_window(&app, &source, &source, &[], &crate::copy_ui::CopyBuffer::default());
-                  let window = app.active_window().unwrap();
-                  gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
-                  window.set_default_size(800, 600);
-                  let widget = window.upcast_ref::<gtk::Widget>();
-                  let find = |name| named(widget, name).unwrap();
-                  let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
-                  let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
-                  let summary: gtk::Label = find("jwm-knowledge-search-summary").downcast().unwrap();
-                  let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
-                  until(|| spaces.active_text().as_deref()==Some("Text boundary fixture"),"space ready");
-                  entry.set_text(prefix);
-                  entry.emit_activate();
-                  until(|| results.row_at_index(0).is_some() && summary.text().contains("1 个命中"),"inside prefix hit");
-                  assert!(results.row_at_index(0).unwrap().tooltip_text().unwrap().ends_with("boundary.txt"));
-                  let guidance = "到「来源文件」打开原文";
-                  assert!(!summary.text().contains(guidance));
-                  entry.set_text(middle);
-                  entry.emit_activate();
-                  until(|| results.row_at_index(0).is_some() && summary.text().contains("1 个命中"), "middle searchable");
-                  assert!(!summary.text().contains(guidance));
-                  entry.set_text(tail);
-                  entry.emit_activate();
-                  let bound = format!("前 {} KiB",cut/1024);
-                  until(|| summary.text().contains("没有命中") && summary.text().contains(&bound)
-                      && summary.text().contains(guidance)
-                      && results.row_at_index(0).is_none(),"outside index bound misses with route to reader");
-                  until(|| summary.is_mapped() && summary.width() > 0, "miss status visible");
-                  assert_eq!(summary.tooltip_text().as_deref(),Some(summary.text().as_str()));
-                  let visible = summary.text();
-                  let start = visible.find(guidance).unwrap();
-                  let end = start + guidance.len();
-                  let probe = summary.create_pango_layout(Some(&format!("{}…", &visible[..end])));
-                  let (route_width, _) = probe.pixel_size();
-                  let (layout_width, _) = summary.layout().pixel_size();
-                  println!("knowledge-route-geometry window={} label={} layout={} guidance_with_ellipsis={}",window.width(),summary.width(),layout_width,route_width);
-                  assert!(layout_width >= route_width && summary.width() >= route_width,
-                      "guidance not fully visible before the ellipsis");
-                  let browse: gtk::ToggleButton = find("jwm-knowledge-mode-browse").downcast().unwrap();
-                  if browse.is_active() {
-                      browse.emit_clicked();
-                  } else {
-                      browse.set_active(true);
-                  }
-                  until(|| browse.is_active() && !results.is_mapped(), "native browse toggle retires submitted search");
-                  let list: gtk::ListBox = find("jwm-knowledge-source-files").downcast().unwrap();
-                  until(|| list.is_mapped() && list.row_at_index(0).is_some(), "source browser open");
-                  list.unselect_all();
-                  list.select_row(list.row_at_index(0).as_ref());
-                  let preview: gtk::TextView = find("jwm-knowledge-source-preview-text").downcast().unwrap();
-                  let detail: gtk::Label = find("jwm-knowledge-source-preview-detail").downcast().unwrap();
-                  until(|| {
-                      let b=preview.buffer();
-                      preview.is_mapped() && detail.text().contains("预览前 128 KiB")
-                          && b.text(&b.start_iter(),&b.end_iter(),true).contains(prefix)
-                  },"bounded preview shows prefix and coverage");
-                  let b=preview.buffer();
-                  assert!(!b.text(&b.start_iter(),&b.end_iter(),true).contains(tail));
-                  assert!(!b.text(&b.start_iter(),&b.end_iter(),true).contains(middle));
-                  list.emit_by_name::<()>("row-activated", &[&list.row_at_index(0).unwrap()]);
-                  let reader: gtk::TextView = find("jwm-knowledge-reader").downcast().unwrap();
-                  until(|| {
-                      let b=reader.buffer();
-                      reader.is_mapped() && b.text(&b.start_iter(),&b.end_iter(),true).contains(tail)
-                  },"full reader contains tail beyond both preview and search");
-                  let b=reader.buffer();
-                  let displayed=b.text(&b.start_iter(),&b.end_iter(),true);
-                  assert!(displayed.contains(prefix) && displayed.contains(middle));
-                  println!("knowledge-miss indexed_prefix_hit=true indexed_middle_hit=true tail_search_miss=true inline_route=true bounded_preview=true full_reader_contains_all=true bytes={}",content.len());
-                  window.destroy();
+          { printf '%s\n' "$master" "$EXACT"; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$proof/provenance.txt"
+          cat > "$proof/startup_probe.rs" <<'EMBEDDED_SOURCE'
+          // Temporary diagnostic module; place beside main.rs in a detached worktree.
+          // Attach immediately BEFORE window.present() on the ordinary CLI path.
+          use gtk4::{self as gtk, prelude::*};
+          use std::cell::Cell;
+
+          fn has_marker(widget: &gtk::Widget, marker: &str) -> bool {
+              if !widget.is_mapped() || widget.width() <= 0 || widget.height() <= 0 {
+                  return false;
               }
-          RS
-          python3 - "$ws/$rel" "$root/boundary.rs" <<'PY'
+              if widget
+                  .downcast_ref::<gtk::Label>()
+                  .is_some_and(|label| label.text().as_str() == marker)
+              {
+                  return true;
+              }
+              let mut child = widget.first_child();
+              while let Some(current) = child {
+                  child = current.next_sibling();
+                  if has_marker(&current, marker) {
+                      return true;
+                  }
+              }
+              false
+          }
+
+          pub(super) fn attach(window: &gtk::Window) {
+              let Ok(nonce) = std::env::var("JWM_FILES_STARTUP_PROBE_NONCE") else { return };
+              if !(12..=32).contains(&nonce.len()) || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+                  return;
+              }
+              let start = format!("000000-start-{nonce}");
+              let end = format!("000000-target-{nonce}");
+              window.connect_realize(move |window| {
+                  let Some(clock) = window.frame_clock() else { return };
+                  let window = window.downgrade();
+                  let phase = Cell::new(0);
+                  let start = start.clone();
+                  let end = end.clone();
+                  let nonce = nonce.clone();
+                  clock.connect_after_paint(move |_| {
+                      let Some(window) = window.upgrade() else { return };
+                      let (marker, label) = match phase.get() {
+                          0 => (&start, "initial_paint"),
+                          1 => (&end, "destination_paint"),
+                          _ => return,
+                      };
+                      if !has_marker(window.upcast_ref(), marker) {
+                          return;
+                      }
+                      phase.set(phase.get() + 1);
+                      use std::io::Write;
+                      let mut out = std::io::stdout().lock();
+                      let _ = writeln!(out, "FILES_STARTUP {nonce} {} {label} {marker}", std::process::id());
+                      let _ = out.flush();
+                  });
+              });
+          }
+          EMBEDDED_SOURCE
+          cat > "$proof/driver.py" <<'EMBEDDED_SOURCE'
+          #!/usr/bin/env python3
+          """Single-action native startup for an isolated Xvfb/D-Bus/GTK desktop."""
+          import argparse
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import queue
+          import random
+          import re
+          import secrets
+          import subprocess as sp
+          import tempfile
+          import threading
+          import time
+
+          from validate import COUNTS, validate
+
+
+          def checked(*args):
+              out = sp.run(args, capture_output=True, text=True, timeout=5, check=False)
+              if out.returncode:
+                  raise RuntimeError(f"{args[0]} exited {out.returncode}: {out.stderr.strip()[:200]}")
+              return out.stdout.strip()
+
+
+          def verify_private():
+              env = os.environ
+              assert env["DISPLAY"] == env["JWM_STARTUP_OWNED_DISPLAY"]
+              assert re.fullmatch(r":\d+", env["DISPLAY"])
+              assert env["DBUS_SESSION_BUS_ADDRESS"].startswith("unix:")
+              assert not env.get("WAYLAND_DISPLAY") and not env.get("WAYLAND_SOCKET")
+              xauth = Path(env["XAUTHORITY"]).resolve(strict=True)
+              assert xauth.is_file() and xauth.stat().st_uid == os.getuid()
+              assert env["GDK_BACKEND"] == "x11"
+              checked("xdotool", "getdisplaygeometry")
+
+
+          def read_lines(stream, events):
+              try:
+                  for line in stream:
+                      ts = time.monotonic_ns()
+                      if line.startswith("FILES_STARTUP "):
+                          events.put((ts, line.rstrip("\n")))
+              finally:
+                  events.put(None)
+
+
+          def trial(binary, directory, target, profiles, log, n):
+              nonce = secrets.token_hex(8)
+              start, end = f"000000-start-{nonce}", f"000000-target-{nonce}"
+              start_path, end_path = directory / start, target / end
+              start_path.touch(exist_ok=False)
+              end_path.touch(exist_ok=False)
+              sample = {"entries": n, "nonce": nonce, "events": [], "ctrl_l_attempts": 0,
+                        "return_attempts": 0}
+              env = os.environ.copy()
+              profile = profiles / nonce
+              for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                          "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMPDIR"):
+                  p = profile / key
+                  p.mkdir(mode=0o700, parents=True)
+                  env[key] = str(p)
+              env.update(JWM_FILES_STARTUP_PROBE_NONCE=nonce, GSETTINGS_BACKEND="keyfile",
+                         GSK_RENDERER="cairo", GDK_SCALE="1", LANG="C.UTF-8")
+              env.pop("XDG_CURRENT_DESKTOP", None)
+              env.pop("DESKTOP_SESSION", None)
+              env.pop("GTK_MODULES", None)
+              child = reader = None
+              receipts = queue.Queue()
+
+              def stamp(name, ts=None):
+                  sample["events"].append({"kind": name, "observed_monotonic_ns":
+                                           ts if ts is not None else time.monotonic_ns()})
+
+              def receive(kind, marker):
+                  try:
+                      result = receipts.get(timeout=8)
+                  except queue.Empty as err:
+                      raise TimeoutError(f"{kind} not observed in eight seconds") from err
+                  if result is None:
+                      raise RuntimeError(f"early child exit before {kind}: {child.poll()}")
+                  ts, line = result
+                  if line != f"FILES_STARTUP {nonce} {child.pid} {kind} {marker}":
+                      raise RuntimeError(f"unexpected paint receipt: {line}")
+                  stamp(kind, ts)
+
+              try:
+                  # Warm directory metadata but never reuse the GUI process or runtime profile.
+                  for folder in (directory, target):
+                      with os.scandir(folder) as listing:
+                          for entry in listing:
+                              entry.stat(follow_symlinks=False)
+                  with log.open("w", encoding="utf-8") as stderr:
+                      stamp("spawn")
+                      child = sp.Popen([str(binary), str(directory)], env=env, cwd=env["HOME"],
+                                       stderr=stderr, stdout=sp.PIPE, text=True, start_new_session=True)
+                      sample["pid"] = child.pid
+                      reader = threading.Thread(target=read_lines, args=(child.stdout, receipts), daemon=True)
+                      reader.start()
+                      receive("initial_paint", start)
+                      sample["initial_marker"] = start
+                      wins = checked("xdotool", "search", "--onlyvisible", "--pid", str(child.pid)).splitlines()
+                      matching = [w for w in wins if checked("xdotool", "getwindowname", w)
+                                  == f"JWM Files · {directory}"]
+                      if len(matching) != 1:
+                          raise RuntimeError(f"expected exact native Files listing window, got {len(matching)}")
+                      win = matching[0]
+                      checked("xdotool", "windowfocus", "--sync", win)
+                      observed = checked("xdotool", "getwindowfocus")
+                      actual_pid = int(checked("xdotool", "getwindowpid", observed))
+                      if observed != win or actual_pid != child.pid:
+                          raise RuntimeError("X11 focus did not belong to the fresh process")
+                      sample["focus_pid"] = actual_pid
+                      stamp("focused")
+                      stamp("ctrl_l")
+                      sample["ctrl_l_attempts"] += 1
+                      checked("xdotool", "key", "--clearmodifiers", "ctrl+l", "ctrl+a", "BackSpace")
+                      checked("xdotool", "type", "--clearmodifiers", "--delay", "0", target.as_uri())
+                      stamp("return")
+                      sample["return_attempts"] += 1
+                      checked("xdotool", "key", "--clearmodifiers", "Return")
+                      receive("destination_paint", end)
+                      sample["destination_marker"] = end
+                      if checked("xdotool", "getwindowname", win) != f"JWM Files · {target}":
+                          raise RuntimeError("target marker painted without the expected window title")
+              except Exception as err:
+                  sample["error"] = str(err)
+              finally:
+                  if child is not None:
+                      if child.poll() is None:
+                          child.terminate()
+                          try:
+                              child.wait(timeout=3)
+                          except sp.TimeoutExpired:
+                              child.kill()
+                              child.wait(timeout=3)
+                              sample["error"] = "child needed forced teardown"
+                      reader.join(3)
+                      if reader.is_alive():
+                          sample["error"] = "paint receipt pipe failed to close"
+                      else:
+                          for extra in list(receipts.queue):
+                              if extra is not None:
+                                  sample["error"] = "unexpected duplicate paint receipt"
+                  start_path.unlink()
+                  end_path.unlink()
+              return sample
+
+
+          def main():
+              p = argparse.ArgumentParser()
+              p.add_argument("binary", type=Path)
+              p.add_argument("product_sha")
+              p.add_argument("output", type=Path)
+              p.add_argument("--samples", type=int, default=30)
+              args = p.parse_args()
+              if not 30 <= args.samples <= 100 or not re.fullmatch("[0-9a-f]{40}", args.product_sha):
+                  p.error("expected 30–100 samples and exact master SHA")
+              verify_private()
+              binary = args.binary.resolve(strict=True)
+              out = args.output.resolve()
+              out.mkdir(parents=True, exist_ok=True)
+              logs = out / "child-logs"
+              logs.mkdir()
+              doc = {"schema": "jwm-files-production-startup-v1", "product_sha": args.product_sha,
+                     "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                     "conditions": "private-x11,release,fresh-process,warm-filesystem,diagnostic-paint-hook",
+                     "samples_per_size": args.samples, "trials": []}
+              with tempfile.TemporaryDirectory(prefix="jwm-files-startup-") as tmp:
+                  root = Path(tmp).resolve()
+                  target = root / "destination with spaces 文件"
+                  target.mkdir()
+                  folders = {}
+                  for n in COUNTS:
+                      folder = root / f"fixture-{n}"
+                      folder.mkdir()
+                      for i in range(n - 1):
+                          (folder / f"entry-{i:06d}.txt").touch()
+                      folders[n] = folder
+                  rng = random.Random(500200)
+                  for i in range(args.samples):
+                      sizes = list(COUNTS)
+                      rng.shuffle(sizes)
+                      for size in sizes:
+                          row = trial(binary, folders[size], target, root / "profiles",
+                                      logs / f"{i:02d}-{size}.log", size)
+                          doc["trials"].append(row)
+                          (out / "trials.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+                          print(json.dumps(row), flush=True)
+              summary = validate(doc)
+              (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+              print(json.dumps(summary), flush=True)
+              return 0 if all(group["pass"] for group in summary.values()) else 1
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          EMBEDDED_SOURCE
+          cat > "$proof/validate.py" <<'EMBEDDED_SOURCE'
+          #!/usr/bin/env python3
+          """Fail closed on duplicate, reordered, unmatched, or missing startup receipts."""
+          import json
+          import math
+          import re
+          import sys
+
+          COUNTS = (100, 10_000)
+          REQUIRED = ("spawn", "initial_paint", "focused", "ctrl_l", "return", "destination_paint")
+
+
+          def validate(doc):
+              assert doc["schema"] == "jwm-files-production-startup-v1"
+              assert re.fullmatch("[0-9a-f]{40}", doc["product_sha"])
+              assert re.fullmatch("[0-9a-f]{64}", doc["binary_sha256"])
+              assert doc["conditions"] == "private-x11,release,fresh-process,warm-filesystem,diagnostic-paint-hook"
+              planned = doc["samples_per_size"]
+              assert type(planned) is int and 30 <= planned <= 100
+              observations = {n: [] for n in COUNTS}
+              errors = {n: [] for n in COUNTS}
+              seen = set()
+              for row in doc["trials"]:
+                  n = row["entries"]
+                  assert type(n) is int and n in observations
+                  nonce = row["nonce"]
+                  assert re.fullmatch("[0-9a-f]{12,32}", nonce) and nonce not in seen
+                  seen.add(nonce)
+                  if row.get("error"):
+                      errors[n].append(str(row["error"]))
+                      continue
+                  assert row["pid"] == row["focus_pid"] and type(row["pid"]) is int and row["pid"] > 0
+                  assert row["ctrl_l_attempts"] == row["return_attempts"] == 1
+                  assert row["initial_marker"] == f"000000-start-{nonce}"
+                  assert row["destination_marker"] == f"000000-target-{nonce}"
+                  events = row["events"]
+                  assert [e["kind"] for e in events] == list(REQUIRED)
+                  ts = [e["observed_monotonic_ns"] for e in events]
+                  assert all(type(t) is int and t > 0 for t in ts)
+                  assert all(a < b for a, b in zip(ts, ts[1:]))
+                  observations[n].append(tuple((ts[b] - ts[a]) / 1e6 for a, b in ((0, 1), (0, 5), (3, 5), (4, 5))))
+              result = {}
+              for n in COUNTS:
+                  rows = observations[n]
+                  assert len(rows) + len(errors[n]) == planned
+                  stats = {}
+                  if len(rows) >= 30:
+                      for metric, values in zip(("launch_paint", "launch_proven_navigation", "ctrl_l_to_paint", "return_to_paint"), zip(*rows)):
+                          a = sorted(values)
+                          stats[metric] = {f"p{q}_ms": round(a[math.ceil(len(a)*q/100)-1], 3) for q in (50, 95)}
+                  result[n] = {"valid": len(rows), "failures": errors[n], "duration": stats,
+                               "pass": len(rows) == planned}
+              return result
+
+
+          if __name__ == "__main__":
+              with open(sys.argv[1], encoding="utf-8") as receipt:
+                  result = validate(json.load(receipt))
+              print(json.dumps(result, indent=2))
+              sys.exit(not all(group["pass"] for group in result.values()))
+          EMBEDDED_SOURCE
+          cp "$proof/startup_probe.rs" "$ws/crates/jwm_files/src/startup_probe.rs"
+          python3 - "$ws/crates/jwm_files/src/main.rs" <<'PYTHON'
           import pathlib,sys
-          main,test=map(pathlib.Path,sys.argv[1:]); source=main.read_text()
-          assert source.endswith("}\n") and source.count("mod tests {")==1
-          main.write_text(source[:-2]+"\n"+test.read_text()+"}\n")
-          PY
-          test "$(git -C "$ws" diff --name-only)" = "$rel"
+          p=pathlib.Path(sys.argv[1]); s=p.read_text()
+          key="    if !receiving_transfer {\n        window.present();\n    }\n}\n\nfn launch_directory("
+          assert s.count(key)==1
+          s=s.replace(key,key.replace("        window.present();",
+              "        startup_probe::attach(window.upcast_ref());\n        window.present();"))
+          p.write_text("mod startup_probe;\n"+s)
+          PYTHON
           git -C "$ws" diff --check
-          git -C "$ws" diff > "$evidence/harness.diff"
-          (cd "$ws/crates/jwm_files"; cargo test --locked --release --bin jwm-files --no-run \
-              --target-dir "$root/target" --message-format json) > "$evidence/build.jsonl"
-          exe=$(python3 -c 'import json,sys; a=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="jwm-files" and x.get("executable")]; assert len(a)==1,a; print(a[0])' "$evidence/build.jsonl")
-          sha256sum "$exe" > "$evidence/binary.sha256"
-          for trial in 1 2 3; do
-            profile=$(mktemp -d "$root/profile-XXXX")
-            TMPDIR="$root" HOME="$profile" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_DATA_HOME="$profile/data" \
-              GTK_A11Y=none GDK_BACKEND=x11 GSK_RENDERER=cairo GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
-              timeout 90s dbus-run-session -- xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp -noreset' \
-              "$exe" knowledge_ui::search::tests::diagnostic_knowledge_distinguishes_index_from_reader_span --exact --ignored --nocapture \
-              | tee "$evidence/trial-$trial.txt"
-            grep -F 'knowledge-miss indexed_prefix_hit=true indexed_middle_hit=true tail_search_miss=true inline_route=true bounded_preview=true full_reader_contains_all=true' "$evidence/trial-$trial.txt"
-            grep -F '1 passed; 0 failed' "$evidence/trial-$trial.txt"
-          done
+          test "$(git -C "$ws" status --porcelain | wc -l)" -eq 2
+          git -C "$ws" diff > "$proof/diagnostic-hook.diff"
+          (cd "$ws/crates/jwm_files"; cargo build --locked --release --bin jwm-files --target-dir "$root/target")
+          bin="$root/target/release/jwm-files"
+          test -x "$bin"
+          sha256sum "$bin" > "$proof/binary.sha256"
+          env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
+            GDK_BACKEND=x11 GTK_A11Y=none timeout 14m dbus-run-session -- \
+            xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -noreset' \
+            bash -c 'set -euo pipefail; export JWM_STARTUP_OWNED_DISPLAY="$DISPLAY"; exec python3 "$@"' \
+            bash "$proof/driver.py" "$bin" "$master" "$proof"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-knowledge-visible-guidance-geometry
-          path: ${{ runner.temp }}/files-live-scale/receipt
+          name: files-native-cli-startup-private-x11
+          path: ${{ runner.temp }}/files-startup/proof
           if-no-files-found: warn

@@ -211,24 +211,42 @@ impl EventSource for LibSeatSessionNotifier {
     where
         F: FnMut(SessionEvent, &mut ()),
     {
+        let internal = &self.internal;
+        let mut deliver = |event| match event {
+            SeatEvent::Enable => {
+                internal.active.store(true, Ordering::SeqCst);
+                callback(SessionEvent::ActivateSession, &mut ());
+            }
+            SeatEvent::Disable => {
+                internal.active.store(false, Ordering::SeqCst);
+                // Pause even when acknowledging the handoff fails. The
+                // device can already have been revoked by the seat manager.
+                if let Err(err) = internal.seat.borrow_mut().disable() {
+                    tracing::error!(?err, "failed to acknowledge seat disable");
+                }
+                callback(SessionEvent::PauseSession, &mut ());
+            }
+        };
         if Some(token) == self.token {
-            self.internal.seat.borrow_mut().dispatch(0).unwrap();
+            internal
+                .seat
+                .borrow_mut()
+                .dispatch(0)
+                .map_err(|_| Error::SessionLost)?;
+            // The channel's ping has a different calloop token. Waiting for
+            // that token leaves a whole dispatch turn in which the seat may
+            // have revoked DRM master but the compositor still sees it active.
+            // Deliver after releasing the seat borrow so callbacks can close
+            // or reopen devices. A later ping finds these events consumed.
+            while let Ok(event) = self.rx.try_recv() {
+                deliver(event);
+            }
+            return Ok(PostAction::Continue);
         }
 
-        let internal = &self.internal;
         self.rx
             .process_events(readiness, token, |event, _| match event {
-                channel::Event::Msg(event) => match event {
-                    SeatEvent::Enable => {
-                        internal.active.store(true, Ordering::SeqCst);
-                        callback(SessionEvent::ActivateSession, &mut ());
-                    }
-                    SeatEvent::Disable => {
-                        internal.active.store(false, Ordering::SeqCst);
-                        internal.seat.borrow_mut().disable().unwrap();
-                        callback(SessionEvent::PauseSession, &mut ());
-                    }
-                },
+                channel::Event::Msg(event) => deliver(event),
                 channel::Event::Closed => {
                     // Tx is stored inside of Seat, and Rc<Seat> is stored in LibSeatSessionNotifier so this is unreachable
                 }

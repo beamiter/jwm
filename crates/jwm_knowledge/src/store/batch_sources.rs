@@ -45,10 +45,10 @@ impl Store {
             if root.identity.is_empty() {
                 return Err(StoreError::Invalid("Missing root identity"));
             }
-            if let Some(previous) = unique.insert(path, &root.identity) {
-                if previous != &root.identity {
-                    return Err(StoreError::SourceChanged);
-                }
+            if let Some(previous) = unique.insert(path, &root.identity)
+                && previous != &root.identity
+            {
+                return Err(StoreError::SourceChanged);
             }
         }
         if unique.len() > 20 {

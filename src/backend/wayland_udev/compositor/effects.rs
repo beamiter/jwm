@@ -702,7 +702,6 @@ impl WaylandCompositor {
         }
         self.pending_window_urgency.discard(window_id);
         self.predictive_render_mgr.remove_window(window_id);
-        self.is_game_window.remove(&window_id);
         if live.is_some() {
             self.refresh_any_color_transform_active();
         }

@@ -325,6 +325,11 @@ jobs:
           python3 scripts/test-restart-x11.py --jwm target/debug/jwm --compositor off \
             --triggers hotkey --two-outputs --windows 2 --inactive-tag-focus
 
+      - name: Frame timing and virtual KMS evidence checks
+        run: |
+          python3 scripts/test-private-perf-harness.py -v
+          python3 scripts/test-virtual-kms-harness.py -v
+
       - name: Terminal exit full-animation overlap pixels
         timeout-minutes: 5
         run: |
@@ -344,13 +349,15 @@ jobs:
           path: artifacts/terminal-exit-*
           if-no-files-found: ignore
 
-      - name: Recycled drawable and live remap pixel regressions
+      - name: Recycled drawable, live remap pixels and swap timing regressions
         run: |
           for backend in x11rb xcb; do
             for lifecycle in reopen remap; do
+              timing=()
+              if [[ "$lifecycle" == remap ]]; then timing=(--check-timing); fi
               python3 scripts/test-private-perf.py --jwm target/debug/jwm --tool target/debug/jwm-tool \
-                --backend "$backend" --samples 2 --seconds 2 --warmup-seconds 1 --idle-seconds 0 \
-                --"$lifecycle"-producer --output "artifacts/native-lifecycle-$backend-$lifecycle"
+                --backend "$backend" --samples 2 --seconds 2 --warmup-seconds 1 --idle-seconds 0 --require-recorded \
+                --"$lifecycle"-producer "${timing[@]}" --output "artifacts/native-lifecycle-$backend-$lifecycle"
             done
           done
         env:

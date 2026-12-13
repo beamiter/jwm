@@ -278,7 +278,9 @@ fn decode_path(path: &str) -> Option<PathBuf> {
     }
     let bytes = path
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect::<Option<Vec<_>>>()?;
     if bytes.contains(&0) {

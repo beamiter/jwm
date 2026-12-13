@@ -704,6 +704,48 @@ fn nested_window_ops_publish_the_client_pid_and_configure_maximize_on_the_wire()
 
 #[cfg(feature = "backend-wayland-nested")]
 #[test]
+fn nested_animation_translations_do_not_force_client_repaints() {
+    use crate::backend::api::{Geometry, WindowOps};
+    use crate::backend::wayland::nested::NestedState;
+
+    let mut fixture = XdgWireFixture::new("nested-animation");
+    let win = fixture.window;
+    let state = NestedState::new(fixture.state);
+    let mut frame = Geometry {
+        x: 0,
+        y: 0,
+        w: 640,
+        h: 480,
+        border: 3,
+    };
+    for step in 0..60 {
+        frame.x = -step;
+        frame.y = step;
+        state.ops().configure_animation_frame(win, frame).unwrap();
+    }
+    let placed = state.borrow().window_geometry[&win];
+    assert_eq!((placed.x, placed.y), (-56, 62));
+    frame.w = 800;
+    state.ops().configure_animation_frame(win, frame).unwrap();
+    fixture.state = state.into_inner();
+    let replies = fixture.configures_since_last_sync();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!((replies[0].0, replies[0].1), (640, 480));
+    assert_eq!((replies[1].0, replies[1].1), (800, 480));
+
+    // Refusing a maximize still owes a configure even without a size change.
+    fixture.send_toplevel_requests(&[9]);
+    let state = NestedState::new(fixture.state);
+    state.ops().configure_animation_frame(win, frame).unwrap();
+    fixture.state = state.into_inner();
+    assert!(!fixture.state.flush_owed_xdg_state_replies());
+    let replies = fixture.configures_since_last_sync();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(!replies[0].2.contains(&XDG_STATE_MAXIMIZED));
+}
+
+#[cfg(feature = "backend-wayland-nested")]
+#[test]
 fn nested_window_ops_round_trip_borders_and_partial_changes() {
     use crate::backend::api::{WindowChanges, WindowOps};
     use crate::backend::wayland::nested::NestedState;

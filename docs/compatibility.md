@@ -195,30 +195,26 @@ they do depends on the backend:
   the enable was undone by the very next page flip while the call reported
   success.)
 
-  `wp_tearing_control_manager_v1` is published when
-  `wayland_enable_tearing_control` is on (default true). Hints are
-  double-buffered and latched at `wl_surface.commit`, and the same policy
-  decides per output whether the frame would be flipped asynchronously —
-  but it never is, and the reason is reported rather than implied: JWM's
-  frame submission goes through Smithay's `DrmCompositor::queue_frame`, whose
-  submission step hardcodes its atomic commit flags and offers no way to
-  request `PAGE_FLIP_ASYNC`. `jwm-tool msg get_tearing_hints` and
-  `render_decisions.tearing` name that blocker
-  (`submission_cannot_request_async_flip`) per output, alongside the ones
-  that would apply anyway: a driver without
-  `DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP`, a frame that needs composition, a
-  colour-delivery retry, or pending surface state that forces a modesetting
-  commit.
+  `wayland_enable_tearing_control` (default true) publishes
+  `wp_tearing_control_manager_v1`. Its double-buffered hints take effect on
+  `wl_surface.commit`. A separate `wayland_allow_async_flip` opt-in (default
+  false) permits an immediate atomic primary framebuffer replacement for the
+  same eligible fullscreen surface. `jwm-tool msg get_tearing_hints` and
+  `render_decisions.tearing` distinguish client demand, blockers and accepted
+  async submissions. `submission_cannot_request_async_flip` applies to legacy
+  KMS. Driver refusals and synchronous retries are reported separately.
+
+  `wayland_mixed_refresh` (default false) lets a ready fast output advance
+  while slower outputs coalesce redraws. Both controls and the per-output
+  completion counters are described in [Frame pacing and presentation](wayland/frame-pacing.md).
 - **X11:** the X server owns DRM master, so no per-output VRR toggle is
   reachable through RandR or any X extension; the X11 backends therefore
   refuse a VRR toggle with an explicit "unsupported" error instead of
-  pretending, and JWM never switches VRR itself. While `vrr_enabled` is on,
-  `get_wayland_status` reports `outputs[].vrr.supported` from the output's
-  RandR `vrr_capable` property, with `current_enabled` always false. The flags
-  only drive the HUD/metrics "VRR active" indicator. Real VRR for games comes
-  from `fullscreen_unredirect` (default true) letting the game present
-  directly, plus driver-side configuration such as amdgpu's `VariableRefresh`
-  xorg.conf option.
+  changing the HUD or metrics. `get_wayland_status` can expose the output's
+  RandR `vrr_capable` property. JWM reports `current_enabled` and
+  `vrr_active` as false. Driver-side configuration and
+  `fullscreen_unredirect` can still let a game present directly. X11 frame
+  pacing uses the fastest active RandR mode, independently of VRR policy.
 
 ## Independent component SemVer
 

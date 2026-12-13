@@ -727,11 +727,6 @@ impl WaylandCompositor {
         self.direct_scanout_mgr
             .set_enabled(b.direct_scanout_enabled && b.fullscreen_unredirect);
 
-        // --- VRR ---
-        // `game_window_focused` is managed by update_vrr_state() and
-        // `output_vrr_active` by the KMS presentation status; the config value
-        // itself is read straight from CONFIG where it is reported.
-
         // --- Temporal blur ---
         self.temporal_blur_enabled = b.blur_temporal_enabled;
         self.temporal_blur_mix_ratio = b.blur_temporal_mix_ratio;
@@ -989,11 +984,7 @@ impl WaylandCompositor {
         self.needs_render = true;
     }
 
-    /// Record the VRR state KMS actually programmed for the last presented
-    /// frame. The class-name guess in `update_vrr_state` answers a different
-    /// question (does the focused window look like a game), and the two
-    /// disagree in both directions — a windowed game, a fullscreen video —
-    /// so the HUD row and `get_metrics().vrr_active` read this one.
+    /// The HUD and metrics use the VRR state KMS actually programmed.
     pub(crate) fn set_output_vrr_active(&mut self, active: bool) {
         if self.output_vrr_active != active {
             self.output_vrr_active = active;
@@ -2184,8 +2175,19 @@ impl WaylandCompositor {
         self.needs_render = true;
     }
 
+    /// A client replaced its own plane while the retained FBO stood still.
+    /// Do not schedule an immediate draw, but repair every pixel when
+    /// composition resumes (including a capture of the direct client).
+    pub(crate) fn invalidate_after_scanout(&mut self) {
+        self.force_full_damage_next = true;
+    }
+
     pub(crate) fn fps(&self) -> f32 {
-        self.fps
+        if self.last_frame_time.elapsed() < std::time::Duration::from_secs(1) {
+            self.fps
+        } else {
+            0.0
+        }
     }
 
     /// Detach a resource-bearing live entry but retain its semantic state for
@@ -2358,7 +2360,6 @@ impl WaylandCompositor {
             // closed window would otherwise stay until the manager's cap
             // evicts it.
             self.subpixel_mgr.remove_window(window_id);
-            self.is_game_window.remove(&window_id);
             return;
         }
 
@@ -2473,7 +2474,6 @@ impl WaylandCompositor {
         // A minimized window re-registers from its preserved metadata when it
         // is adopted again, so dropping it here is safe on both paths.
         self.subpixel_mgr.remove_window(window_id);
-        self.is_game_window.remove(&window_id);
         self.needs_render = true;
     }
 

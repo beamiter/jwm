@@ -9,6 +9,7 @@ use crate::backend::compositor_common::border_style::{
     WindowBorderInputs, counts_for_smart_borders, window_border_style,
 };
 use crate::backend::compositor_common::capture::clip_region;
+use crate::backend::compositor_common::client_edges::{CLIENT_RING, ShadowCaster};
 use crate::backend::compositor_common::debug_hud as hud;
 use crate::backend::compositor_common::dynamic_island::{
     IslandDock, clip_bar_to_viewport, open_envelope,
@@ -2671,22 +2672,7 @@ impl WaylandCompositor {
         }
     }
 
-    /// Bounding box (top-left logical px) of everything that changed since the
-    /// previous frame, or `None` to request a full redraw.
-    ///
-    /// SAFETY INVARIANT: the returned box must be a *superset* of every pixel of
-    /// `output_fbo` that differs from the previous frame. Pixels outside it are
-    /// left persisted from prior frames, so under-reporting shows stale content.
-    /// Callers only invoke this on provably "calm" frames (no animation, blur,
-    /// or effect overlays); here we additionally cover window geometry changes,
-    /// content updates, and focus-driven border/opacity changes.
-    fn compute_partial_damage_box(
-        &self,
-        scene: &[(u64, i32, i32, u32, u32)],
-        focused: Option<u64>,
-    ) -> Option<dirty_region::DirtyRect> {
-        use dirty_region::DirtyRect;
-
+    pub(super) fn window_decoration_margin(&self) -> f32 {
         // Expand each window rect to cover every compositor decoration.
         // Every ring a calm frame can hold: ordinary, PiP and the attention
         // pulse's two-pixel floor (the focus pulse animates, so it never
@@ -2704,7 +2690,26 @@ impl WaylandCompositor {
             let config = crate::config::CONFIG.load();
             WindowGlowSettings::from_behavior(config.behavior()).damage_margin() as f32
         };
-        let margin = border_and_shadow_margin.max(glow_margin);
+        border_and_shadow_margin.max(glow_margin)
+    }
+
+    /// Bounding box (top-left logical px) of everything that changed since the
+    /// previous frame, or `None` to request a full redraw.
+    ///
+    /// SAFETY INVARIANT: the returned box must be a *superset* of every pixel of
+    /// `output_fbo` that differs from the previous frame. Pixels outside it are
+    /// left persisted from prior frames, so under-reporting shows stale content.
+    /// Callers only invoke this on provably "calm" frames (no animation, blur,
+    /// or effect overlays); here we additionally cover window geometry changes,
+    /// content updates, and focus-driven border/opacity changes.
+    fn compute_partial_damage_box(
+        &self,
+        scene: &[(u64, i32, i32, u32, u32)],
+        focused: Option<u64>,
+    ) -> Option<dirty_region::DirtyRect> {
+        use dirty_region::DirtyRect;
+
+        let margin = self.window_decoration_margin();
 
         fn fold(acc: &mut Option<DirtyRect>, r: DirtyRect) {
             *acc = Some(match *acc {
@@ -2844,7 +2849,13 @@ impl WaylandCompositor {
             self.screen_w as f32,
             self.screen_h as f32,
         );
-        if let Some(reason) = self.direct_scanout_block_reason(diagnostic_output_rect) {
+        let candidate = match scene {
+            [(id, ..)] => Some(*id),
+            _ => None,
+        };
+        if let Some(reason) =
+            self.direct_scanout_block_reason(diagnostic_output_rect, candidate, focused)
+        {
             self.direct_scanout_mgr.block_for_composition(reason);
             return;
         }
@@ -2874,18 +2885,10 @@ impl WaylandCompositor {
                 let (has_shadow, corner_radius) = drawn_window_decorations(
                     ws.is_shaped || ws.is_fullscreen,
                     self.shadow_enabled && self.shadow_radius > 0.0,
-                    ws.corner_radius_override.unwrap_or(self.corner_radius),
+                    self.window_draw_radius(ws),
                 );
-                let base_opacity = if focused == Some(win_id) {
-                    self.active_opacity
-                } else {
-                    self.inactive_opacity
-                };
-                let opacity = ws
-                    .opacity_override
-                    .or_else(|| self.lookup_opacity_rule(&ws.class_name))
-                    .unwrap_or(base_opacity)
-                    * ws.fade_opacity;
+                let opacity =
+                    self.window_rule_opacity(ws, focused == Some(win_id)) * ws.fade_opacity;
                 scanout_windows.push((
                     win_id,
                     direct_scanout::WindowScanoutInfo {
@@ -3087,7 +3090,7 @@ impl WaylandCompositor {
             self.frame_profiler.set_enabled(false);
             self.benchmark_enabled_profiler = false;
         }
-        let bench_frame_start = self.benchmark.is_running().then(Instant::now);
+        let frame_start = Instant::now();
         self.frame_profiler.begin_frame();
         self.gl_state_tracker.reset();
         self.gl_state_tracker.reset_stats();
@@ -3120,20 +3123,24 @@ impl WaylandCompositor {
         // 1. Frame timing
         // =================================================================
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame_time).as_secs_f32();
+        let elapsed = now.duration_since(self.last_frame_time);
+        let dt = elapsed.as_secs_f32();
         self.last_frame_time = now;
         let effect_dt = crate::backend::compositor_common::effects::continuing_effect_dt(
             self.effect_clock_active,
             dt,
         );
 
-        // Update FPS counter and perf metrics
-        self.frame_count += 1;
-        if self.frame_count % 60 == 0 {
-            self.fps = if dt > 0.0 { 1.0 / dt } else { 0.0 };
+        // The first frame has no predecessor. Do not mix initialization
+        // time into the rolling cadence or sample one arbitrary interval
+        // every 60 frames. These are render starts, distinct from DRM flips.
+        if self.frame_count != 0 && !elapsed.is_zero() {
+            self.perf_metrics.record_frame(elapsed);
+            self.fps = self.perf_metrics.recent_fps();
         }
-        self.perf_metrics
-            .record_frame(std::time::Duration::from_secs_f32(dt));
+        self.frame_count += 1;
+        self.blur_budget
+            .update(self.perf_metrics.work_percent(self.frame_clock.period));
 
         // =================================================================
         // 1b. Dirty region tracking: compare current scene vs previous frame
@@ -3657,9 +3664,6 @@ impl WaylandCompositor {
             );
         }
 
-        // VRR: update state based on focused window
-        self.update_vrr_state(focused);
-
         // =================================================================
         // 6. Occlusion culling - find lowest fully-opaque window covering screen
         // =================================================================
@@ -3670,28 +3674,14 @@ impl WaylandCompositor {
                 let Some(ws) = self.windows.get(&win_id) else {
                     continue;
                 };
+                // The window pass cannot occlude anything until an import
+                // succeeded, even if policy has already made it fullscreen.
+                if ws.gl_texture.is_none() {
+                    continue;
+                }
                 let is_focused = focused == Some(win_id);
-                let base_opacity = if is_focused {
-                    self.active_opacity
-                } else {
-                    self.inactive_opacity
-                };
-                let effective_opacity = ws
-                    .opacity_override
-                    .or_else(|| self.lookup_opacity_rule(&ws.class_name))
-                    .unwrap_or(base_opacity)
-                    * ws.fade_opacity;
-                let corner_radius = if ws.is_shaped || ws.is_fullscreen {
-                    0.0
-                } else if !ws.class_name.is_empty()
-                    && Self::class_matches_exclude(&ws.class_name, &self.rounded_corners_exclude)
-                {
-                    0.0
-                } else {
-                    ws.corner_radius_override
-                        .or_else(|| self.lookup_corner_radius_rule(&ws.class_name))
-                        .unwrap_or(self.corner_radius)
-                };
+                let effective_opacity = self.window_rule_opacity(ws, is_focused) * ws.fade_opacity;
+                let corner_radius = self.window_draw_radius(ws);
                 let focused_tilt_active =
                     is_focused && (self.tilt_x.abs() > 0.001 || self.tilt_y.abs() > 0.001);
 
@@ -3724,6 +3714,14 @@ impl WaylandCompositor {
         // =================================================================
         // 7. Draw shadows
         // =================================================================
+        // Test the same blur consumers that will sample the shadow pass.
+        let has_frosted = visible_scene.iter().any(|&(win_id, _, _, w, h)| {
+            self.windows
+                .get(&win_id)
+                .and_then(|ws| self.window_backdrop_blur_strength(ws, w, h))
+                .is_some()
+        });
+
         self.frame_profiler.zone_start("shadows");
         if self.shadow_enabled && self.shadow_radius > 0.0 {
             unsafe {
@@ -3791,7 +3789,26 @@ impl WaylandCompositor {
                     self.set_rect_uniform(gl, self.shadow_uniforms.rect, sx, sy, sw, sh);
                     gl.Uniform2f(self.shadow_uniforms.size, size_w, size_h);
 
-                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                    let caster = ShadowCaster {
+                        opaque_buffer: wt.gl_texture.is_some() && !wt.has_alpha,
+                        opacity: self.window_rule_opacity(wt, focused == Some(win_id)) * fade,
+                        animation: anim,
+                        transformed: wt.scale != 1.0
+                            || wt.wobbly.is_some()
+                            || wt.ripple_active
+                            || wt.is_genie_minimizing
+                            || wt.is_genie_restoring
+                            || (focused == Some(win_id)
+                                && (self.tilt_x != 0.0 || self.tilt_y != 0.0)),
+                        backdrop_sampled: self.blur_enabled && has_frosted,
+                        corner_radius: self.window_draw_radius(wt),
+                        shadow_radius: win_radius,
+                        spread,
+                        offset: [ox, oy],
+                        bottom_extra: self.shadow_bottom_extra,
+                    };
+                    let (first, count) = caster.vertices();
+                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, first, count);
                 }
 
                 gl.BindVertexArray(0);
@@ -3876,7 +3893,7 @@ impl WaylandCompositor {
                         draw_w + 2.0 * style.radius,
                         draw_h + 2.0 * style.radius,
                     );
-                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, CLIENT_RING.0, CLIENT_RING.1);
                 }
 
                 // Avoid leaking the negative glow-mode sentinel into later
@@ -3892,13 +3909,6 @@ impl WaylandCompositor {
         // 8. Blur pass (for frosted/translucent windows)
         // =================================================================
         self.frame_profiler.zone_start("blur");
-        let has_frosted = visible_scene.iter().any(|&(win_id, _, _, w, h)| {
-            self.windows
-                .get(&win_id)
-                .and_then(|ws| self.window_backdrop_blur_strength(ws, w, h))
-                .is_some()
-        });
-
         let blur_result_tex = if self.blur_enabled && has_frosted && !self.blur_fbos.is_empty() {
             self.temporal_blur_total_count += 1;
 
@@ -3936,10 +3946,20 @@ impl WaylandCompositor {
                 }
                 if any_visible { hash } else { 0 }
             };
-            let current_hash = self
-                .compute_window_positions_hash()
-                .wrapping_mul(FNV_PRIME)
-                .wrapping_add(glow_hash);
+            // The chosen depth can change on focus, a mode change, config
+            // reload or a change in work pressure without moving any window.
+            let blur_quality = self.compute_max_visible_blur_quality(visible_scene, focused);
+            let current_hash = [
+                glow_hash,
+                blur_quality as u64,
+                u64::from(self.blur_strength),
+                u64::from(self.frosted_glass_strength),
+                u64::from(self.status_bar_frosted()),
+            ]
+            .into_iter()
+            .fold(self.compute_window_positions_hash(), |hash, word| {
+                (hash ^ word).wrapping_mul(FNV_PRIME)
+            });
             let can_reuse = self.temporal_blur_enabled
                 && current_hash == self.prev_window_positions_hash
                 && self.prev_blur_fbo.is_some()
@@ -3965,7 +3985,6 @@ impl WaylandCompositor {
                 // pick the highest quality among visible frosted windows so
                 // focused windows stay sharp while unfocused/off-screen ones
                 // don't drive cost up.
-                let blur_quality = self.compute_max_visible_blur_quality(visible_scene, focused);
                 self.run_blur_passes(gl, self.scene_texture, &projection, blur_quality);
 
                 // Record blur operation for cache warmup statistics
@@ -4131,16 +4150,7 @@ impl WaylandCompositor {
                 }
 
                 // --- Compute effective opacity (per-window rules override) ---
-                let base_opacity = if is_focused {
-                    self.active_opacity
-                } else {
-                    self.inactive_opacity
-                };
-                let class_opacity = self.lookup_opacity_rule(&wt.class_name);
-                let rule_opacity = wt
-                    .opacity_override
-                    .or(class_opacity)
-                    .unwrap_or(base_opacity);
+                let rule_opacity = self.window_rule_opacity(wt, is_focused);
                 let has_explicit_transparency = rule_opacity < 1.0;
                 let use_texture_alpha =
                     wt.has_alpha && !(wt.is_moving && !has_explicit_transparency);
@@ -4161,17 +4171,7 @@ impl WaylandCompositor {
                 };
 
                 // --- Compute corner radius (per-window rules override) ---
-                let radius = if wt.is_shaped || wt.is_fullscreen {
-                    0.0
-                } else if !wt.class_name.is_empty()
-                    && Self::class_matches_exclude(&wt.class_name, &self.rounded_corners_exclude)
-                {
-                    0.0
-                } else {
-                    wt.corner_radius_override
-                        .or_else(|| self.lookup_corner_radius_rule(&wt.class_name))
-                        .unwrap_or(self.corner_radius)
-                };
+                let radius = self.window_draw_radius(wt);
 
                 // --- Compute scale from animation ---
                 let anim = self.window_animation_frame_for(wt);
@@ -4914,8 +4914,10 @@ impl WaylandCompositor {
                     self.screen_w as f32,
                     self.screen_h as f32,
                 );
-                // Use frame_count as a time proxy (at ~60fps, 1 frame = ~16.6ms)
-                gl.Uniform1f(self.edge_glow_uniforms.time, self.frame_count as f32 / 60.0);
+                gl.Uniform1f(
+                    self.edge_glow_uniforms.time,
+                    now.duration_since(self.compositor_start_time).as_secs_f32(),
+                );
                 gl.Uniform1i(
                     self.edge_glow_uniforms.scene_linear,
                     i32::from(tail_draws_linear),
@@ -5470,31 +5472,32 @@ impl WaylandCompositor {
         // =================================================================
         // 22. Performance infrastructure - frame end
         // =================================================================
-        let frame_ms = self.frame_profiler.end_frame();
-        if let Some(start) = bench_frame_start {
-            let frame_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        self.frame_profiler.end_frame();
+        // Keep this independent of optional profiling. Idle time between
+        // frames and the wait for the output are not rendering work.
+        let render_work = frame_start.elapsed();
+        if self.benchmark.is_running() {
+            let frame_us = render_work.as_micros().min(u128::from(u64::MAX)) as u64;
             self.benchmark.finish_frame(frame_us, |benchmark| {
                 benchmark.record_window_count(self.windows.len());
+                benchmark.record_boundary(
+                    crate::backend::compositor_common::benchmark::FrameBoundary::WaylandRenderStart,
+                    frame_start,
+                );
                 // Benchmark fresh frame totals, not the HUD's rolling averages.
                 for (zone, duration_ms) in self.frame_profiler.frame_zone_times() {
                     benchmark.record_zone(zone, duration_ms);
                 }
             });
         }
-        self.perf_metrics
-            .record_compositor(std::time::Duration::from_secs_f32(frame_ms / 1000.0));
-        self.adaptive_scheduler
-            .on_frame_completed(std::time::Duration::from_secs_f32(frame_ms / 1000.0));
+        self.perf_metrics.record_compositor(render_work);
+        self.adaptive_scheduler.on_frame_completed(render_work);
         // Sampling is internally throttled and makes the IPC metric useful
         // even when the debug HUD is off.
         self.sys_stats.maybe_sample();
         self.perf_metrics
             .set_cpu_load(self.sys_stats.cpu_pct().clamp(0.0, 100.0) as u32);
-        self.perf_metrics.set_gpu_load(
-            self.perf_metrics
-                .estimate_gpu_load(self.frame_rate_limiter.target_fps() as f32)
-                .min(100),
-        );
+
         self.dirty_region_tracker.clear();
         self.content_dirty_ids.clear();
         self.prev_focused = focused;
@@ -5536,8 +5539,6 @@ impl WaylandCompositor {
             self.needs_render = true;
         }
 
-        // Mark frame for rate limiter
-        self.frame_rate_limiter.mark_frame();
         self.last_draw_calls = self.frame_draw_calls.get();
         self.last_gl_state_changes_avoided = self
             .gl_state_tracker
@@ -5756,12 +5757,7 @@ impl WaylandCompositor {
             "wayland"
         };
         unsafe { self.update_hud_textures(gl, &title, chip, &rows) };
-        let target = self
-            .monitor_refresh_rates
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(60) as f32;
+        let target = self.frame_clock.hz as f32;
         let (meter, tone) = hud::fps_meter(self.fps, target);
         unsafe { self.render_debug_hud_card(gl, projection, meter, tone, scene_linear) };
     }
@@ -6567,7 +6563,10 @@ impl WaylandCompositor {
                 is_pip: wt.is_pip,
                 focus_highlight_progress,
                 attention,
-                ordinary_enabled: ordinary_borders,
+                // Ordinary fullscreen borders lie outside the client. On
+                // adjacent outputs that would paint a strip on another head.
+                // PiP and attention remain independent signal paths.
+                ordinary_enabled: ordinary_borders && !wt.is_fullscreen,
                 ordinary_width: self.border_width,
                 focused_color: self.border_color_focused,
                 unfocused_color: self.border_color_unfocused,
@@ -6633,7 +6632,7 @@ impl WaylandCompositor {
                     bdr_w,
                     bdr_h,
                 );
-                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, CLIENT_RING.0, CLIENT_RING.1);
                 // Restore the flat border program; its projection and
                 // scene_linear uniforms are per-program state and stay
                 // valid from the pre-loop setup.
@@ -6652,7 +6651,7 @@ impl WaylandCompositor {
                 gl.Uniform2f(self.border_uniforms.size, bdr_w, bdr_h);
                 self.set_rect_uniform(gl, self.border_uniforms.rect, bdr_x, bdr_y, bdr_w, bdr_h);
 
-                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, CLIENT_RING.0, CLIENT_RING.1);
             }
             Some(outer_radius.max(border_width))
         }

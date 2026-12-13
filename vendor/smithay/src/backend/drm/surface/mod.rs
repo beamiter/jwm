@@ -21,6 +21,22 @@ use crate::utils::{Buffer, Physical, Point, Rectangle, Transform};
 use atomic::AtomicDrmSurface;
 use legacy::LegacyDrmSurface;
 
+/// Submission result for an individual queue operation. Only a completion
+/// event can establish that the submitted buffer reached the display engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSubmission {
+    /// Another frame is pending. The deferred frame will use the normal path.
+    Deferred,
+    /// Submitted without PAGE_FLIP_ASYNC (including full updates).
+    Synchronous,
+    /// The kernel accepted PAGE_FLIP_ASYNC. A driver may still synchronize
+    /// the first flip when entering asynchronous mode.
+    AsyncAccepted,
+    /// The async request was refused with this errno. The same framebuffer
+    /// and fences were then accepted without PAGE_FLIP_ASYNC.
+    AsyncFallback(i32),
+}
+
 /// One application-owned CRTC/connector property bound to a specific frame.
 ///
 /// The caller must keep referenced property blobs alive until the frame has
@@ -49,30 +65,86 @@ pub struct DrmSurface {
 }
 
 #[derive(Debug)]
-struct PlaneDamageInner {
-    drm: DrmDeviceFd,
-    blob: Option<drm::control::property::Value<'static>>,
+struct PropertyBlob<D: ControlDevice = DrmDeviceFd> {
+    drm: D,
+    blob: drm::control::property::Value<'static>,
 }
 
-impl Drop for PlaneDamageInner {
+impl<D: ControlDevice> Drop for PropertyBlob<D> {
     fn drop(&mut self) {
-        // There is nothing we can do if that fails
-        if let Some(drm::control::property::Value::Blob(id)) = self.blob.take() {
-            let _ = self.drm.destroy_property_blob(id);
+        if let drm::control::property::Value::Blob(id) = self.blob {
+            if id != 0 {
+                if let Err(error) = self.drm.destroy_property_blob(id) {
+                    tracing::debug!(id, ?error, "Failed to destroy DRM property blob");
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod property_blob_tests {
+    use super::*;
+    use drm::control::property::Value;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<u64>>>);
+
+    impl AsFd for Recorder {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            unreachable!("the recorder never accesses a real DRM device")
+        }
+    }
+
+    impl BasicDevice for Recorder {}
+
+    impl ControlDevice for Recorder {
+        fn destroy_property_blob(&self, id: u64) -> io::Result<()> {
+            self.0.lock().unwrap().push(id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_blob_survives_failed_and_superseded_modesets_until_its_last_owner() {
+        let drm = Recorder::default();
+        let create = |id| {
+            Arc::new(PropertyBlob {
+                drm: drm.clone(),
+                blob: Value::Blob(id),
+            })
+        };
+        let mut pending = create(7);
+        let mut current = pending.clone();
+        pending = create(8);
+        assert!(drm.0.lock().unwrap().is_empty());
+        drop(create(9)); // Failed TEST_ONLY drops the candidate only.
+        assert_eq!(*drm.0.lock().unwrap(), [9]);
+        assert_eq!(u64::from(pending.blob), 8);
+        pending = create(10);
+        assert_eq!(*drm.0.lock().unwrap(), [9, 8]);
+        assert_eq!(u64::from(current.blob), 7);
+        current = pending.clone(); // Successful real commit.
+        assert_eq!(*drm.0.lock().unwrap(), [9, 8, 7]);
+        drop(pending);
+        assert_eq!(*drm.0.lock().unwrap(), [9, 8, 7]);
+        drop(current);
+        drop(create(0));
+        assert_eq!(*drm.0.lock().unwrap(), [9, 8, 7, 10]);
     }
 }
 
 #[derive(Debug)]
 /// Helper for `FB_DAMAGE_CLIPS`
 pub struct PlaneDamageClips {
-    inner: Arc<PlaneDamageInner>,
+    inner: Arc<PropertyBlob>,
 }
 
 impl PlaneDamageClips {
     /// Returns the underlying blob
     pub fn blob(&self) -> drm::control::property::Value<'_> {
-        self.inner.blob.unwrap()
+        self.inner.blob
     }
 }
 
@@ -127,9 +199,9 @@ impl PlaneDamageClips {
         let blob = drm_ffi::mode::create_property_blob(device.as_fd(), data)?;
 
         Ok(Some(PlaneDamageClips {
-            inner: Arc::new(PlaneDamageInner {
+            inner: Arc::new(PropertyBlob {
                 drm: device.clone(),
-                blob: Some(drm::control::property::Value::Blob(blob.blob_id as u64)),
+                blob: drm::control::property::Value::Blob(blob.blob_id as u64),
             }),
         }))
     }
@@ -472,11 +544,20 @@ impl DrmSurface {
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         event: bool,
     ) -> Result<(), Error> {
+        self.page_flip_with_mode(planes, event, false).map(|_| ())
+    }
+
+    pub(super) fn page_flip_with_mode<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        event: bool,
+        prefer_async: bool,
+    ) -> Result<FrameSubmission, Error> {
         match &*self.internal {
-            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, event),
+            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, event, prefer_async),
             DrmSurfaceInternal::Legacy(surf) => {
                 let fb = ensure_legacy_planes(self, planes)?;
-                surf.page_flip(fb, event)
+                surf.page_flip(fb, event).map(|_| FrameSubmission::Synchronous)
             }
         }
     }
