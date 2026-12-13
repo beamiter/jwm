@@ -1,4 +1,4 @@
-name: Files large projection native exact identity
+name: Files Knowledge native text index and preview coverage
 on:
   pull_request:
     paths:
@@ -27,7 +27,7 @@ jobs:
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
           baseline=f1b5f5ee98d88eef7d382fc7429a6010a575251b
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^)" = "dfdeda4ab5c3dd6aea312c3b4f34690067952b3a"
+          test "$(git rev-parse HEAD^)" = "5f3097c70e2e80879fb94a6708fed6f8885c68c3"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$master^")" = "$baseline"
@@ -37,43 +37,81 @@ jobs:
           evidence="$root/receipt"
           mkdir -p "$evidence"
           { printf '%s\n' "$master" "$baseline" "$EXACT"; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$evidence/provenance.txt"
-          rel=crates/jwm_files/src/find_selection_acceptance.rs
+          rel=crates/jwm_files/src/knowledge_ui/search.rs
           ws="$root/current"
           git worktree add --detach "$ws" "$master"
           test "$(git -C "$ws" rev-parse HEAD)" = "$master"
           test -z "$(git -C "$ws" status --porcelain)"
-          python3 - "$ws/$rel" <<'PY'
-          import pathlib,sys
-          p=pathlib.Path(sys.argv[1]); text=p.read_text()
-          a=text.index("#[test]\n#[ignore",text.index("fn native_find_selects_all_exact_matches_and_rejects_stale_intent()"))
-          b=text.index("#[test]\n#[ignore",a+10)
-          block=text[a:b]
-          def sub(a,b):
-              global block
-              assert block.count(a)==1,a
-              block=block.replace(a,b,1)
-          sub("fn native_live_filter_keeps_exact_selection_and_rejects_stale_results()", "fn diagnostic_large_filter_keeps_exact_selection()")
-          sub('    let app = gtk::Application::builder()', '''    let fillers = (0..3000).map(|i| OsString::from(format!("zz-{i:05}.rs"))).collect::<Vec<_>>();
-              for name in &fillers {
-                  fs::File::create_new(source.join(name)).unwrap();
+          cat > "$root/boundary.rs" <<'RS'
+              #[test]
+              #[ignore = "private GTK X11 and XDG dirs"]
+              fn diagnostic_knowledge_distinguishes_index_from_reader_span() {
+                  let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+                  assert!(data.starts_with(std::env::temp_dir()));
+                  gtk::init().unwrap();
+                  let source = data.join("coverage");
+                  fs::create_dir_all(&source).unwrap();
+                  let cut = TEXT_BODY_INDEX_BYTES;
+                  let prefix = "prefixwordzeta";
+                  let tail = "tailwordomega";
+                  let mut content = format!("{prefix}\n");
+                  while content.len() < cut + 2048 { content.push_str("filler line for a bounded text index\n"); }
+                  assert!(content.len() > cut);
+                  content.push_str(tail);
+                  content.push('\n');
+                  fs::write(source.join("boundary.txt"), &content).unwrap();
+                  let mut store = Store::from_environment().unwrap();
+                  let space = store.create_space("Text boundary fixture").unwrap();
+                  text_workspace::attach_root(&mut store, space, &source).unwrap();
+                  let root = store.roots(space).unwrap().remove(0);
+                  assert_eq!(TextIndex::from_environment().unwrap()
+                      .rebuild(&store, space, &root, &Cancellation::default()).unwrap().indexed, 1);
+                  let app = gtk::Application::builder()
+                      .application_id("org.jwm.Files.IndexReaderBoundary")
+                      .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+                  app.register(gio::Cancellable::NONE).unwrap();
+                  crate::open_window(&app, &source, &source, &[], &crate::copy_ui::CopyBuffer::default());
+                  let window = app.active_window().unwrap();
+                  gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+                  let widget = window.upcast_ref::<gtk::Widget>();
+                  let find = |name| named(widget, name).unwrap();
+                  let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
+                  let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
+                  let summary: gtk::Label = find("jwm-knowledge-search-summary").downcast().unwrap();
+                  let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
+                  until(|| spaces.active_text().as_deref()==Some("Text boundary fixture"),"space ready");
+                  entry.set_text(prefix);
+                  entry.emit_activate();
+                  until(|| results.row_at_index(0).is_some() && summary.text().contains("1 个命中"),"inside prefix hit");
+                  assert!(results.row_at_index(0).unwrap().tooltip_text().unwrap().ends_with("boundary.txt"));
+                  entry.set_text(tail);
+                  entry.emit_activate();
+                  let bound = format!("前 {} KiB",cut/1024);
+                  until(|| summary.text().contains("没有命中") && summary.text().contains(&bound)
+                      && results.row_at_index(0).is_none(),"outside index bound misses with reason");
+                  let browse = find("jwm-knowledge-source-browser");
+                  let stack: gtk::Stack = browse.parent().unwrap().downcast().unwrap();
+                  stack.set_visible_child_name("browse");
+                  let list: gtk::ListBox = find("jwm-knowledge-source-files").downcast().unwrap();
+                  until(|| list.is_mapped() && list.row_at_index(0).is_some(), "source browser open");
+                  list.unselect_all();
+                  list.select_row(list.row_at_index(0).as_ref());
+                  let preview: gtk::TextView = find("jwm-knowledge-source-preview-text").downcast().unwrap();
+                  until(|| {
+                      let b=preview.buffer();
+                      preview.is_mapped() && b.text(&b.start_iter(),&b.end_iter(),true).contains(tail)
+                  },"reader contains tail beyond search");
+                  let b=preview.buffer();
+                  assert!(b.text(&b.start_iter(),&b.end_iter(),true).contains(prefix));
+                  println!("knowledge-coverage indexed_prefix_hit=true tail_search_miss=true scope_visible=true preview_contains_both=true bytes={}",content.len());
+                  window.destroy();
               }
-              let app = gtk::Application::builder()''')
-          sub("model.n_items() == 5 &&", "model.n_items() == 3005 &&")
-          sub('    let matching = [raw.to_owned(), peer.to_owned(), last.to_owned()];',
-              '''    let mut matching = vec![raw.to_owned(), peer.to_owned(), last.to_owned()];
-              matching.extend(fillers);''')
-          sub("已筛选 3 / 5 项", "已筛选 3003 / 3005 项")
-          sub('|| selected(&selection, &model) == [last.to_owned()],', '|| selected(&selection, &model) == [matching.last().unwrap().clone()],')
-          sub("&& model.n_items() == 5,", "&& model.n_items() == 3005,")
-          sub('    let added = OsStr::new("aa.rs");', '''    let added = OsStr::new("aa.rs");
-              let next = std::iter::once(added.to_owned()).chain(matching.iter().cloned()).collect::<Vec<_>>();''')
-          assert block.count("已筛选 4 / 6 项")==2
-          block=block.replace("已筛选 4 / 6 项","已筛选 3004 / 3006 项")
-          sub("names() == [added, raw, peer, last].map(OsStr::to_owned)", "names() == next")
-          sub("names() == [last, peer, raw, added].map(OsStr::to_owned)", "names() == next.iter().rev().cloned().collect::<Vec<_>>()")
-          sub("assert_eq!(model.n_items(), 6);", "assert_eq!(model.n_items(), 3006);")
-          sub("    window.close();", '    println!("large-projection checked raw identity, stale intent, watcher, sort and reveal");\n    window.close();')
-          p.write_text(text+"\n"+block.rstrip()+"\n")
+          RS
+          python3 - "$ws/$rel" "$root/boundary.rs" <<'PY'
+          import pathlib,sys
+          main,test=map(pathlib.Path,sys.argv[1:]); source=main.read_text()
+          assert source.endswith("}\n") and source.count("mod tests {")==1
+          main.write_text(source[:-2]+"\n"+test.read_text()+"}\n")
           PY
           test "$(git -C "$ws" diff --name-only)" = "$rel"
           git -C "$ws" diff --check
@@ -87,14 +125,14 @@ jobs:
             HOME="$profile" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_DATA_HOME="$profile/data" \
               GTK_A11Y=none GDK_BACKEND=x11 GSK_RENDERER=cairo GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
               timeout 90s dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-              "$exe" find_selection_acceptance::diagnostic_large_filter_keeps_exact_selection --exact --ignored --nocapture \
+              "$exe" knowledge_ui::search::tests::diagnostic_knowledge_distinguishes_index_from_reader_span --exact --ignored --nocapture \
               | tee "$evidence/trial-$trial.txt"
-            grep -F 'large-projection checked raw identity, stale intent, watcher, sort and reveal' "$evidence/trial-$trial.txt"
+            grep -F 'knowledge-coverage indexed_prefix_hit=true tail_search_miss=true scope_visible=true preview_contains_both=true' "$evidence/trial-$trial.txt"
             grep -F '1 passed; 0 failed' "$evidence/trial-$trial.txt"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-large-projection-native-identity
+          name: files-knowledge-native-text-coverage
           path: ${{ runner.temp }}/files-live-scale/receipt
           if-no-files-found: warn
