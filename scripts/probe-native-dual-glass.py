@@ -367,6 +367,52 @@ def click_right_output(head):
             witness.terminate()
             witness.wait(timeout=5)
 
+
+def capture_volume_track(head):
+    """Read-only mixed-scale calibration before a separate drag experiment."""
+    audio = Path(os.environ["JWM_VOLUME_FIXTURE_ROOT"]).resolve(strict=True)
+    assert audio.name == "volume-fixture" and audio.parent.name.startswith("jwm-appearance-")
+    state = audio / "state.json"
+    expected = {"level": 75, "muted": False, "writes": []}
+    assert json.loads(state.read_text()) == expected
+    assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
+    assert not ipc("query", "get_system_ui")["active"]
+    ipc("command", "control_center")
+    try:
+        assert ipc("query", "get_system_ui") == {"active": True, "kind": "control_center"}
+        for attempt in range(7):
+            time.sleep(.30)
+            screenshot = out / f"{head}-volume-track-{attempt}.png"
+            command("grim", "-s", "1.5", "-o", head, str(screenshot))
+            with Image.open(screenshot) as pixels:
+                assert pixels.size == (1024, 768)
+            tsv = command("tesseract", str(screenshot), "stdout", "--psm", "11", "tsv")
+            (out / f"{head}-volume-track-{attempt}.tsv").write_text(tsv)
+            rows = [row for row in csv.DictReader(io.StringIO(tsv), delimiter="\t") if row["text"]]
+            matches = [row for row in rows if row["text"].casefold() == "volume"]
+            for label in matches:
+                y = float(label["top"]) + float(label["height"]) / 2
+                same_line = [row for row in rows
+                             if abs(float(row["top"]) + float(row["height"]) / 2 - y) <= 7]
+                suffixes = [row for row in same_line if row["text"] == "75%"]
+                if len(suffixes) == 1 and int(suffixes[0]["left"]) > int(label["left"]):
+                    assert ipc("query","get_execution_context")["selected_monitor_token"] == tokens[head]
+                    assert json.loads(state.read_text()) == expected
+                    receipt = {"head": head, "scale": 1.5, "frame": screenshot.name,
+                               "volume_label": {k: int(label[k]) for k in ("left","top","width","height")},
+                               "volume_percent": {k: int(suffixes[0][k]) for k in ("left","top","width","height")},
+                               "fixture_state": expected, "wheel_steps": attempt}
+                    (out/"volume-calibration.json").write_text(json.dumps(receipt, indent=2)+"\n")
+                    return receipt
+            if attempt < 6:
+                private_input("wheel -1")
+        raise RuntimeError("could not prove 75% and Volume were rendered in the same native right-output row")
+    finally:
+        ipc("command", "control_center")
+        assert not ipc("query", "get_system_ui")["active"]
+        assert json.loads(state.read_text()) == expected
+
+
 move_to(a, -160)
 private_move(100, 110)
 left = capture_phase("left-focused", a)
@@ -376,8 +422,9 @@ for word, height in left["title_row_heights"].items():
     ratio = right["title_row_heights"][word] / height
     assert 1.20 <= ratio <= 1.80, (word, left, right, ratio)
 click_right_output(b)
+volume_calibration = capture_volume_track(b)
 move_to(a, -180)
 report = {"status": "passed", "scope": "isolated dual-output VKMS with software GL; real relative pointer focus, panel paints and one private evdev click, no hardware",
-          "layout": layout, "left": left, "right": right, "focus_restored": a, "native_click": json.loads((out / "native-click-receipt.json").read_text())}
+          "layout": layout, "left": left, "right": right, "focus_restored": a, "volume_calibration": volume_calibration, "native_click": json.loads((out / "native-click-receipt.json").read_text())}
 (out / "dual-glass.json").write_text(json.dumps(report, indent=2) + "\n")
 print(json.dumps(report))
