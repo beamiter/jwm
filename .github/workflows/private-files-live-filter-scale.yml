@@ -1,4 +1,4 @@
-name: Files Knowledge native text index and preview coverage
+name: Files Knowledge native search miss guidance
 on:
   pull_request:
     paths:
@@ -25,22 +25,25 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
-          baseline=f1b5f5ee98d88eef7d382fc7429a6010a575251b
+          candidate=076568468954e499ac15df922a102b60e6617ed2
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^)" = "f91c07318d93f23e7120ef2bd896b5f31828a7d9"
+          test "$(git rev-parse HEAD^1)" = "23c44944800492e48949835300533bbfe0e97234"
+          test "$(git rev-parse HEAD^2)" = "$candidate"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
-          test "$(git rev-parse "$master^")" = "$baseline"
+          test "$(git rev-parse "$candidate^")" = "$master"
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 xdotool
           pkg-config --exists 'gstreamer-1.0 >= 1.20' gstreamer-app-1.0 gstreamer-video-1.0
           root="$RUNNER_TEMP/files-live-scale"
           evidence="$root/receipt"
           mkdir -p "$evidence"
-          { printf '%s\n' "$master" "$baseline" "$EXACT"; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$evidence/provenance.txt"
+          { printf '%s\n' "$master" "$candidate" "$EXACT"; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$evidence/provenance.txt"
           rel=crates/jwm_files/src/knowledge_ui/search.rs
           ws="$root/current"
-          git worktree add --detach "$ws" "$master"
-          test "$(git -C "$ws" rev-parse HEAD)" = "$master"
+          test "$(git diff --name-only "$master" "$candidate")" = "$rel"
+          git diff --check "$master" "$candidate"
+          git worktree add --detach "$ws" "$candidate"
+          test "$(git -C "$ws" rev-parse HEAD)" = "$candidate"
           test -z "$(git -C "$ws" status --porcelain)"
           cat > "$root/boundary.rs" <<'RS'
               #[test]
@@ -53,8 +56,13 @@ jobs:
                   fs::create_dir_all(&source).unwrap();
                   let cut = TEXT_BODY_INDEX_BYTES;
                   let prefix = "prefixwordzeta";
+                  let middle = "middleworddelta";
                   let tail = "tailwordomega";
                   let mut content = format!("{prefix}\n");
+                  while content.len() < 128 * 1024 + 1024 { content.push_str("filler line for a bounded text index\n"); }
+                  assert!(content.len() < cut / 2);
+                  content.push_str(middle);
+                  content.push('\n');
                   while content.len() < cut + 2048 { content.push_str("filler line for a bounded text index\n"); }
                   assert!(content.len() > cut);
                   content.push_str(tail);
@@ -73,6 +81,7 @@ jobs:
                   crate::open_window(&app, &source, &source, &[], &crate::copy_ui::CopyBuffer::default());
                   let window = app.active_window().unwrap();
                   gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+                  window.set_default_size(800, 600);
                   let widget = window.upcast_ref::<gtk::Widget>();
                   let find = |name| named(widget, name).unwrap();
                   let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
@@ -84,11 +93,20 @@ jobs:
                   entry.emit_activate();
                   until(|| results.row_at_index(0).is_some() && summary.text().contains("1 个命中"),"inside prefix hit");
                   assert!(results.row_at_index(0).unwrap().tooltip_text().unwrap().ends_with("boundary.txt"));
+                  let guidance = "到「来源文件」打开原文";
+                  assert!(!summary.text().contains(guidance));
+                  entry.set_text(middle);
+                  entry.emit_activate();
+                  until(|| results.row_at_index(0).is_some() && summary.text().contains("1 个命中"), "middle searchable");
+                  assert!(!summary.text().contains(guidance));
                   entry.set_text(tail);
                   entry.emit_activate();
                   let bound = format!("前 {} KiB",cut/1024);
                   until(|| summary.text().contains("没有命中") && summary.text().contains(&bound)
-                      && results.row_at_index(0).is_none(),"outside index bound misses with reason");
+                      && summary.text().contains(guidance)
+                      && results.row_at_index(0).is_none(),"outside index bound misses with route to reader");
+                  until(|| summary.is_mapped() && summary.width() > 0, "miss status visible");
+                  assert_eq!(summary.tooltip_text().as_deref(),Some(summary.text().as_str()));
                   let browse: gtk::ToggleButton = find("jwm-knowledge-mode-browse").downcast().unwrap();
                   if browse.is_active() {
                       browse.emit_clicked();
@@ -109,6 +127,7 @@ jobs:
                   },"bounded preview shows prefix and coverage");
                   let b=preview.buffer();
                   assert!(!b.text(&b.start_iter(),&b.end_iter(),true).contains(tail));
+                  assert!(!b.text(&b.start_iter(),&b.end_iter(),true).contains(middle));
                   list.emit_by_name::<()>("row-activated", &[&list.row_at_index(0).unwrap()]);
                   let reader: gtk::TextView = find("jwm-knowledge-reader").downcast().unwrap();
                   until(|| {
@@ -117,8 +136,8 @@ jobs:
                   },"full reader contains tail beyond both preview and search");
                   let b=reader.buffer();
                   let displayed=b.text(&b.start_iter(),&b.end_iter(),true);
-                  assert!(displayed.contains(prefix));
-                  println!("knowledge-coverage indexed_prefix_hit=true tail_search_miss=true scope_visible=true bounded_preview=true full_reader_contains_both=true bytes={}",content.len());
+                  assert!(displayed.contains(prefix) && displayed.contains(middle));
+                  println!("knowledge-miss indexed_prefix_hit=true indexed_middle_hit=true tail_search_miss=true inline_route=true bounded_preview=true full_reader_contains_all=true bytes={}",content.len());
                   window.destroy();
               }
           RS
@@ -139,15 +158,15 @@ jobs:
             profile=$(mktemp -d "$root/profile-XXXX")
             TMPDIR="$root" HOME="$profile" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_DATA_HOME="$profile/data" \
               GTK_A11Y=none GDK_BACKEND=x11 GSK_RENDERER=cairo GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
-              timeout 90s dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              timeout 90s dbus-run-session -- xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp -noreset' \
               "$exe" knowledge_ui::search::tests::diagnostic_knowledge_distinguishes_index_from_reader_span --exact --ignored --nocapture \
               | tee "$evidence/trial-$trial.txt"
-            grep -F 'knowledge-coverage indexed_prefix_hit=true tail_search_miss=true scope_visible=true bounded_preview=true full_reader_contains_both=true' "$evidence/trial-$trial.txt"
+            grep -F 'knowledge-miss indexed_prefix_hit=true indexed_middle_hit=true tail_search_miss=true inline_route=true bounded_preview=true full_reader_contains_all=true' "$evidence/trial-$trial.txt"
             grep -F '1 passed; 0 failed' "$evidence/trial-$trial.txt"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-knowledge-native-text-coverage
+          name: files-knowledge-native-miss-guidance
           path: ${{ runner.temp }}/files-live-scale/receipt
           if-no-files-found: warn
