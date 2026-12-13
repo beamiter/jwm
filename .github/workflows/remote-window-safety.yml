@@ -1,6 +1,10 @@
 name: Remote window safety
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/remote-window-safety.yml'
+      - 'scripts/test-remote-window-resize-e2e.py'
   push:
     branches: [master, ci/rust-preflight, dot/remote-window-plan, dot/remote-readback-snapshot, dot/remote-popup-v2, dot/remote-popup-adapter, dot/remote-popup-action, dot/remote-popup-network, dot/remote-popup-cancel, dot/remote-popup-terminal, dot/remote-viewer-damage, dot/seamless-input]
   workflow_dispatch:
