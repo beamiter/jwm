@@ -27,7 +27,7 @@ jobs:
           master=e8f6d866767562d4bbde586c4638d0c1e812369a
           diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^1)" = "8815e34282452c15a7999c5fae0d578fac8bff12"
+          test "$(git rev-parse HEAD^1)" = "f7aeffb9853af4a12bbf01b0086a31e6b8b8d47a"
           test "$(git rev-parse HEAD^2)" = "$master"
           test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 xdotool
@@ -373,10 +373,9 @@ jobs:
           python3 - "$ws/crates/jwm_files/src/main.rs" <<'PYTHON'
           import pathlib,sys
           p=pathlib.Path(sys.argv[1]); s=p.read_text()
-          key="    if !receiving_transfer {\n        window.present();\n    }\n}\n\nfn launch_directory("
+          key="    let process = move || {\n        let Some(window) = weak_window.upgrade() else {"
           assert s.count(key)==1
-          s=s.replace(key,key.replace("        window.present();",
-              "        startup_probe::attach(window.upcast_ref(), &address);\n        window.present();"))
+          s=s.replace(key,"    if !receiving_transfer {\n        startup_probe::attach(window.upcast_ref(), &address);\n    }\n"+key)
           p.write_text("mod startup_probe;\n"+s)
           PYTHON
           git -C "$ws" diff --check
