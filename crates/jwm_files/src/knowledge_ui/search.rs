@@ -1883,6 +1883,7 @@ mod tests {
             || summary.text().contains("没有命中"),
             "refreshed previous query",
         );
+        assert!(summary.text().contains("到「来源文件」打开原文"));
         assert!(results.row_at_index(0).is_none());
 
         entry.set_text("marker-after-restart");

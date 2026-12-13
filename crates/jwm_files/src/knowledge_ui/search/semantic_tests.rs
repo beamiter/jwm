@@ -309,7 +309,7 @@ fn native_semantic_search_builds_ranks_and_opens_verified_passages() {
     until(
         "the existing semantic cache is bypassed in model-free browsing",
         || {
-            summary.text().contains("已索引来源没有命中")
+            summary.text().starts_with("没有命中。")
                 && !summary.text().contains("语义")
                 && results.row_at_index(0).is_none()
         },
