@@ -36,6 +36,7 @@ def main():
     parser.add_argument("--jwm",type=Path,required=True)
     parser.add_argument("--evidence-dir",type=Path,required=True)
     parser.add_argument("--probe-compact-panel-cost",action="store_true")
+    parser.add_argument("--damage-driver",type=Path)
     parser.add_argument("--perf-order",choices=("forward","reverse"),default="forward")
     parser.add_argument("--probe-initial",action="store_true",help="Capture idle initial modal at 0.1/0.6/1.5 seconds with software frame counters")
     parser.add_argument("--probe-entry",choices=("rpc","hotkey"),default="rpc")
@@ -759,7 +760,12 @@ def main():
                           coverage="owned X11 real launcher, keyboard and Escape; image evidence for visual review")
             return
         if args.probe_compact_panel_cost:
-            report["mode"]="X11 GLX software; live overlay CPU only; controlled pointer wakes outside the panel"
+            assert args.damage_driver is not None
+            driver=args.damage_driver.resolve(strict=True)
+            log=out/"damage-driver.log"
+            pump=children.spawn([str(driver)],env,log)
+            wait(lambda:log.exists() and "damage=1" in log.read_text(),"independent XDamage fixture")
+            report["mode"]="X11 GLX software; CPU only; identically sized repeating damage outside the panel"
             frames,warmup=60,15
             result=[]
             order=[("glass",False),("glass",True),("paper",False),("paper",True)]
@@ -777,18 +783,17 @@ def main():
                 fixture.command(path,"benchmark",{"action":"start","frames":frames,"warmup":warmup})
                 try:
                     raw=None
-                    for i in range(360):
-                        subprocess.run(["xdotool","mousemove",str(8+i%2),"577"],env=env,check=True,timeout=3)
-                        time.sleep(.015)
-                        if i%8==7:
-                            try:
-                                raw=query("benchmark_report")
-                            except RuntimeError as error:
-                                if "not complete" not in str(error):
-                                    raise
-                                continue
-                            if raw:
-                                break
+                    for i in range(100):
+                        assert pump.poll() is None, log.read_text()
+                        time.sleep(.12)
+                        try:
+                            raw=query("benchmark_report")
+                        except RuntimeError as error:
+                            if "not complete" not in str(error):
+                                raise
+                            continue
+                        if raw:
+                            break
                     assert raw is not None, (theme,panel,"benchmark timed out")
                     assert raw["frame_time"]["count"]==frames, raw["frame_time"]
                     assert raw["zones"]["overlays"]["count"]==frames, raw["zones"]

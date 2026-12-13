@@ -39,7 +39,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/integrated-glass-x11-narrow.yml scripts/probe-native-dnd-narrow.py)"
-          test "$(git show -s --format=%P HEAD)" = "a294ffefa6110d561b21817418e573f08cabf227 d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
+          test "$(git show -s --format=%P HEAD)" = "86bcec3ef2c8af122eb2dcc42f9188b3cbcf62f3 d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
           test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/integrated-glass-x11-narrow.yml' 'scripts/probe-native-dnd-narrow.py')"
           product="$RUNNER_TEMP/glass-x11-product"
           target="$RUNNER_TEMP/glass-x11-target"
@@ -63,10 +63,38 @@ jobs:
           test -z "$(git -C "$baseline" status --porcelain)"
           for arm in baseline product; do
             src="${!arm}"
-            cargo build --locked --release --manifest-path "$src/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
-            cp "$target/release/jwm" "$receipt/jwm-$arm"
+            cargo build --locked --release --manifest-path "$src/Cargo.toml" --target-dir "$target-$arm" --no-default-features --features backend-x11rb --bin jwm
           done
-          sha256sum "$receipt/jwm-baseline" "$receipt/jwm-product" > "$receipt/binaries.sha256"
+          left="$target-baseline/release/jwm"
+          right="$target-product/release/jwm"
+          sha256sum "$left" "$right" > "$receipt/binaries.sha256"
+          test "$(cut -d ' ' -f 1 "$receipt/binaries.sha256" | sort -u | wc -l)" -eq 2
+          cat > "$receipt/damage-driver.c" <<'C'
+          #define _POSIX_C_SOURCE 200809L
+          #include <X11/Xlib.h>
+          #include <stdio.h>
+          #include <time.h>
+          int main(void) {
+              Display *d = XOpenDisplay(NULL);
+              if (!d) return 1;
+              int screen = DefaultScreen(d);
+              XSetWindowAttributes attrs = {.override_redirect = True, .background_pixel = 0x18304c};
+              Window w = XCreateWindow(d, RootWindow(d, screen), 10, 560, 48, 24, 0,
+                                       CopyFromParent, InputOutput, CopyFromParent,
+                                       CWOverrideRedirect | CWBackPixel, &attrs);
+              XMapWindow(d, w);
+              XSync(d, False);
+              for (unsigned i = 0; ; ++i) {
+                  XSetWindowBackground(d, w, i % 2 ? 0x204648 : 0x18304c);
+                  XClearWindow(d, w);
+                  XFlush(d);
+                  if (i % 50 == 0) { printf("damage=%u\n", i + 1); fflush(stdout); }
+                  const struct timespec delay = {.tv_sec = 0, .tv_nsec = 14000000};
+                  nanosleep(&delay, NULL);
+              }
+          }
+          C
+          cc -std=c11 -O2 -Wall -Wextra -Werror "$receipt/damage-driver.c" -o "$target-damage-driver" -lX11
           sed 's/1280x800/800x600/g' "$baseline/eva/tests/desktop-ipc.py" > scripts/.dnd-private-800x600.py
           grep -q "'800x600x24'" scripts/.dnd-private-800x600.py
           grep -q "'800x600'" scripts/.dnd-private-800x600.py
@@ -74,12 +102,11 @@ jobs:
             arms=(baseline product); order=forward
             if (( i % 2 == 0 )); then arms=(product baseline); order=reverse; fi
             for arm in "${arms[@]}"; do
-              python3 scripts/probe-native-dnd-narrow.py --jwm "$receipt/jwm-$arm" \
-                --probe-compact-panel-cost --perf-order "$order" --dnd-font-size 14 \
+              python3 scripts/probe-native-dnd-narrow.py --jwm "$target-$arm/release/jwm" \
+                --damage-driver "$target-damage-driver" --probe-compact-panel-cost --perf-order "$order" --dnd-font-size 14 \
                 --evidence-dir "$receipt/trial-$i-$arm"
             done
           done
-          rm "$receipt/jwm-baseline" "$receipt/jwm-product"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
