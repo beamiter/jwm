@@ -4023,6 +4023,15 @@ impl Jwm {
         _arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.do_not_disturb = !self.do_not_disturb;
+        // IPC, key bindings, and panel activation must repaint the same row.
+        if self.features.system_ui.is_control_center() {
+            self.features.system_ui.update_control(
+                crate::jwm::features::ControlKind::DoNotDisturb,
+                0,
+                self.do_not_disturb,
+            );
+            self.mark_system_ui_dirty();
+        }
         log::info!("DND {}", if self.do_not_disturb { "ON" } else { "OFF" });
         self.broadcast_ipc_event(
             "dnd/toggle",

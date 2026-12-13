@@ -328,6 +328,39 @@ pub(crate) struct UiPalette {
 }
 
 impl UiPalette {
+    /// Keep the thumb's boundary visible without flattening the lens face.
+    /// The light theme needs a darker edge on the pale inactive track.
+    pub(crate) fn dnd_thumb_edge(&self, on: bool) -> [f32; 4] {
+        if on || self.panel[0] < 0.5 {
+            [0.96, 0.98, 1.0, 0.95]
+        } else {
+            [0.16, 0.22, 0.29, 0.93]
+        }
+    }
+
+    /// Reuse the card's captured backdrop for an inset control, with a
+    /// shallow bevel sized to the shorter side. Movement adds bounded lens
+    /// depth but does not ask the compositor to capture or animate anything.
+    pub(crate) fn control_lens(&self, short_side: f32, motion: f32) -> Option<Self> {
+        if !short_side.is_finite() || short_side < 12.0 || !motion.is_finite() {
+            return None;
+        }
+        let material = self.glass?;
+        let bevel = (short_side * 0.2).clamp(2.0, 8.0).min(material.bevel_width);
+        let bend = (bevel * (0.85 + 0.35 * motion.clamp(0.0, 1.0))).min(material.refraction);
+        Some(Self {
+            glass: Some(GlassParams {
+                bevel_width: bevel,
+                refraction: bend,
+                rim_width: material.rim_width.min(bevel * 0.4),
+                rim_intensity: material.rim_intensity * 1.18,
+                sheen: material.sheen * 0.82,
+                ..material
+            }),
+            ..*self
+        })
+    }
+
     pub(crate) fn effective_pad(&self) -> f32 {
         self.pad * crate::config::CONFIG.load().ui_density()
     }

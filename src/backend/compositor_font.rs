@@ -368,6 +368,23 @@ fn source_for_char(primary: &FontArc, ch: char, budget: &mut FontLookupBudget) -
     GlyphSource::Fallback(fonts.len() - 1)
 }
 
+/// Resolve the compositor-owned decorations of one panel with one fallback
+/// budget, not a new 250 ms search window per icon.
+pub(crate) fn ui_glyph_coverage(font_description: &str) -> impl FnMut(char) -> bool {
+    let font = load_ui_font(font_description);
+    let mut budget = FontLookupBudget::new();
+    move |ch| {
+        font.as_ref()
+            .is_some_and(|font| source_for_char(font, ch, &mut budget) != GlyphSource::Missing)
+    }
+}
+
+/// Stable coverage of the configured font itself for decorations that also
+/// affect input geometry. Do not depend on fallback timing or budget here.
+pub(crate) fn configured_ui_font_covers(font_description: &str, ch: char) -> bool {
+    load_ui_font(font_description).is_some_and(|font| font.glyph_id(ch).0 != 0)
+}
+
 /// The font behind a source, cloned out of the cache.
 fn font_for_source(primary: &FontArc, source: GlyphSource) -> Option<FontArc> {
     match source {
@@ -792,11 +809,26 @@ pub fn render_ui_text_to_rgba(
     pixel_size: f32,
     fg: [u8; 4],
 ) -> (Vec<u8>, u32, u32) {
+    render_ui_text_to_rgba_at_scale(text, font_description, pixel_size, 1.0, fg)
+}
+
+/// Rasterize at output resolution without changing logical advances, padding
+/// or line heights. This keeps Shell Hub text and control/hit spans aligned.
+pub(crate) fn render_ui_text_to_rgba_at_scale(
+    text: &str,
+    font_description: &str,
+    pixel_size: f32,
+    output_scale: f32,
+    fg: [u8; 4],
+) -> (Vec<u8>, u32, u32) {
+    if !output_scale.is_finite() || !(1.0..=4.0).contains(&output_scale) {
+        return (Vec::new(), 0, 0);
+    }
     if text.len() > MAX_TEXT_INPUT_BYTES {
         return (Vec::new(), 0, 0);
     }
     let Some(font) = load_ui_font(font_description) else {
-        return render_text_to_rgba(text, 2, fg);
+        return render_text_to_rgba(text, (2.0 * output_scale).round() as u32, fg);
     };
     if text.is_empty() {
         return (Vec::new(), 0, 0);
@@ -837,6 +869,10 @@ pub fn render_ui_text_to_rgba(
         .saturating_add(TEXT_PAD * 2);
     let height =
         ((line_height * lines.len().max(1) as f32).ceil() as u32).saturating_add(TEXT_PAD * 2);
+    // Keep floor/rounding in the logical metric first. Only the texture
+    // allocation and glyph outline coverage use the higher output density.
+    let width = (width as f32 * output_scale).ceil() as u32;
+    let height = (height as f32 * output_scale).ceil() as u32;
     if width == 0 || height == 0 {
         return (Vec::new(), 0, 0);
     }
@@ -850,7 +886,10 @@ pub fn render_ui_text_to_rgba(
         let mut previous = None;
         for &(font_index, id) in &line.glyphs {
             x += kern(previous, font_index, id);
-            let glyph = id.with_scale_and_position(pixel_size, point(x, baseline));
+            let glyph = id.with_scale_and_position(
+                pixel_size * output_scale,
+                point(x * output_scale, baseline * output_scale),
+            );
             if let Some(outlined) = fonts[font_index].outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 outlined.draw(|gx, gy, coverage| {
@@ -872,6 +911,24 @@ pub fn render_ui_text_to_rgba(
         }
     }
     (pixels, width, height)
+}
+
+#[cfg(test)]
+#[test]
+fn shell_hub_hidpi_raster_doubles_texture_size_and_keeps_logical_metrics() {
+    let message = "JWM Shell\nDo Not Disturb";
+    let fg = [255, 255, 255, 255];
+    let standard = render_ui_text_to_rgba(message, "DejaVu Sans 11", 18.0, fg);
+    let explicit = render_ui_text_to_rgba_at_scale(message, "DejaVu Sans 11", 18.0, 1.0, fg);
+    let doubled = render_ui_text_to_rgba_at_scale(message, "DejaVu Sans 11", 18.0, 2.0, fg);
+    assert_eq!(standard, explicit);
+    let (pixels, width, height) = doubled;
+    assert_eq!((width, height), (standard.1 * 2, standard.2 * 2));
+    assert!(pixels.chunks_exact(4).any(|p| p[3] != 0));
+    assert_eq!(
+        render_ui_text_to_rgba_at_scale(message, "DejaVu Sans 11", 18.0, f32::NAN, fg),
+        (Vec::new(), 0, 0)
+    );
 }
 
 /// Glyph width in pixels (before scaling).
