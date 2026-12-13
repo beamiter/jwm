@@ -244,7 +244,17 @@ def click_right_output(head):
             tip1, sig1 = signature(first,second,seeds[0])
             tip2, sig2 = signature(second,first,seeds[1])
             stencil = sorted(sig1 & sig2)
-            assert len(stencil) >= 24 and min(sum(v==k for _,_,v in stencil) for k in (0,1)) >= 8, (tip1,tip2,len(stencil))
+            counts = [sum(v == k for _, _, v in stencil) for k in (0, 1)]
+            # A real fractional-scale cursor may have a dark fill and very
+            # few pure-white pixels after filtering. Retain independent
+            # position sampling, shape extent, and distinct-match rejection.
+            balanced = min(counts) >= 8
+            dark_dominant = counts[0] >= 48 and 4 <= counts[1] < 8
+            assert len(stencil) >= 24 and (balanced or dark_dominant), (tip1, tip2, counts)
+            (out / "cursor-stencil.json").write_text(json.dumps(
+                {"dark": counts[0], "light": counts[1], "tips": [tip1, tip2],
+                 "mode": "balanced" if balanced else "dark-dominant"}))
+
             bias1 = [tip1[i]-seeds[0][i] for i in range(2)]
             bias2 = [tip2[i]-seeds[1][i] for i in range(2)]
             assert all(abs(a-b)<=10 for a,b in zip(bias1,bias2,strict=True)), (bias1,bias2)
