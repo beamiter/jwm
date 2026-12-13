@@ -35,6 +35,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jwm",type=Path,required=True)
     parser.add_argument("--evidence-dir",type=Path,required=True)
+    parser.add_argument("--probe-compact-panel-cost",action="store_true")
+    parser.add_argument("--perf-order",choices=("forward","reverse"),default="forward")
     parser.add_argument("--probe-initial",action="store_true",help="Capture idle initial modal at 0.1/0.6/1.5 seconds with software frame counters")
     parser.add_argument("--probe-entry",choices=("rpc","hotkey"),default="rpc")
     parser.add_argument("--startup-settle-ms",type=int,default=0)
@@ -755,6 +757,50 @@ def main():
             assert config.read_text()==disk,"fixture theme preview wrote config"
             report.update(status="launcher_pixels_captured",themes=samples,physical_display=False,
                           coverage="owned X11 real launcher, keyboard and Escape; image evidence for visual review")
+            return
+        if args.probe_compact_panel_cost:
+            report["mode"]="X11 GLX software; live overlay CPU only; controlled pointer wakes outside the panel"
+            frames,warmup=60,15
+            result=[]
+            order=[("glass",False),("glass",True),("paper",False),("paper",True)]
+            if args.perf_order=="reverse":
+                order.reverse()
+            for theme,panel in order:
+                fixture.command(path,"set_config",{"key":"appearance.ui_theme","value":theme})
+                wait(lambda:query("get_ui_theme")["theme"]==theme,"benchmark theme")
+                assert not query("get_system_ui")["active"]
+                if panel:
+                    fixture.command(path,"control_center",{})
+                    wait(lambda:query("get_system_ui")["kind"]=="control_center","benchmark panel")
+                subprocess.run(["xdotool","mousemove","8","577"],env=env,check=True,timeout=5)
+                capture(theme+("-open" if panel else "-closed"))
+                fixture.command(path,"benchmark",{"action":"start","frames":frames,"warmup":warmup})
+                try:
+                    raw=None
+                    for i in range(360):
+                        subprocess.run(["xdotool","mousemove",str(8+i%2),"577"],env=env,check=True,timeout=3)
+                        time.sleep(.015)
+                        if i%8==7:
+                            try:
+                                raw=query("benchmark_report")
+                            except RuntimeError as error:
+                                if "not complete" not in str(error):
+                                    raise
+                                continue
+                            if raw:
+                                break
+                    assert raw is not None, (theme,panel,"benchmark timed out")
+                    assert raw["frame_time"]["count"]==frames, raw["frame_time"]
+                    assert raw["zones"]["overlays"]["count"]==frames, raw["zones"]
+                    assert raw["cadence"]["measurement_kind"]=="x11_swap_return" and raw["cadence"]["count"]==frames-1, raw["cadence"]
+                    assert query("get_system_ui")["active"]==panel
+                    result.append({"theme":theme,"panel_open":panel,"report":raw})
+                finally:
+                    if not raw:
+                        fixture.command(path,"benchmark",{"action":"stop"},expect=False)
+                if panel:
+                    key("Escape");wait(lambda:not query("get_system_ui")["active"],"settled closed panel")
+            report.update(status="compact_panel_cost_measured",physical_display=False,measurements=result)
             return
         if args.probe_initial:
             before=query("get_metrics")

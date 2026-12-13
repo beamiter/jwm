@@ -1,4 +1,4 @@
-name: Combined Glass native X11 compact-screen interaction
+name: Compare compact Glass overlay CPU cost on the same X11 host
 on:
   pull_request:
     paths:
@@ -39,38 +39,47 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/integrated-glass-x11-narrow.yml scripts/probe-native-dnd-narrow.py)"
-          test "$(git show -s --format=%P HEAD)" = "0c344ad171df9fac5a6fb2bbc7adfec1f72c6ea5 161e60e77e36bd0729d9054332d974bf817a8de7"
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
+          test "$(git show -s --format=%P HEAD)" = "a294ffefa6110d561b21817418e573f08cabf227 d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/integrated-glass-x11-narrow.yml' 'scripts/probe-native-dnd-narrow.py')"
           product="$RUNNER_TEMP/glass-x11-product"
           target="$RUNNER_TEMP/glass-x11-target"
           receipt="$RUNNER_TEMP/dnd-switch"
           mkdir -p "$receipt"
-          git merge-base --is-ancestor "161e60e77e36bd0729d9054332d974bf817a8de7" HEAD
-          git worktree add --detach "$product" "161e60e77e36bd0729d9054332d974bf817a8de7"
-          test "$(git -C "$product" rev-parse HEAD)" = "161e60e77e36bd0729d9054332d974bf817a8de7"
-          test "$(git -C "$product" rev-parse HEAD^)" = "5cd79b8fbe2554f9777fb85b2746b111c63c0dd6"
-          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "66ea446d9216fa0c3d8aedad456745da276b0e2b"
+          git merge-base --is-ancestor "d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b" HEAD
+          git worktree add --detach "$product" "d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
+          test "$(git -C "$product" rev-parse HEAD)" = "d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
+          test "$(git -C "$product" rev-parse HEAD^)" = "06120a23dac6a64f1d8f8f3eeab3300e7cfaec04"
+          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "d1ab5143aa45627b61575a1454805d301fd2075c"
           test -z "$(git -C "$product" status --porcelain)"
           test -z "$(git -C "$product" diff --name-only HEAD^ HEAD -- .github/workflows crates/jwm_apps)"
           git -C "$product" diff --check HEAD^ HEAD
           (cd "$product"; cargo fmt --all --check)
           { git -C "$product" rev-parse HEAD^; git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; } > "$receipt/exact-product.txt"
           python3 -m py_compile scripts/probe-native-dnd-narrow.py
-          cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib dnd_switch_decoration_stays_in_its_row_and_leaves_room_for_text
-          cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib dnd_label_width_reserves_the_wider_text_state
-          cargo build --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
-          sha256sum "$target/debug/jwm" > "$receipt/binary.sha256"
-          sed 's/1280x800/800x600/g' "$product/eva/tests/desktop-ipc.py" > scripts/.dnd-private-800x600.py
+          baseline="$RUNNER_TEMP/glass-x11-baseline"
+          master=06120a23dac6a64f1d8f8f3eeab3300e7cfaec04
+          git worktree add --detach "$baseline" "$master"
+          test "$(git -C "$baseline" rev-parse HEAD)" = "$master"
+          test -z "$(git -C "$baseline" status --porcelain)"
+          for arm in baseline product; do
+            src="${!arm}"
+            cargo build --locked --release --manifest-path "$src/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
+            cp "$target/release/jwm" "$receipt/jwm-$arm"
+          done
+          sha256sum "$receipt/jwm-baseline" "$receipt/jwm-product" > "$receipt/binaries.sha256"
+          sed 's/1280x800/800x600/g' "$baseline/eva/tests/desktop-ipc.py" > scripts/.dnd-private-800x600.py
           grep -q "'800x600x24'" scripts/.dnd-private-800x600.py
           grep -q "'800x600'" scripts/.dnd-private-800x600.py
-          for font in 14 18; do
-            if python3 scripts/probe-native-dnd-narrow.py --jwm "$target/debug/jwm" \
-              --probe-dnd-switch --dnd-font-size "$font" --evidence-dir "$RUNNER_TEMP/dnd-switch/font-$font"; then
-              touch "$RUNNER_TEMP/dnd-switch/font-$font.ok"
-            fi
+          for i in {1..4}; do
+            arms=(baseline product); order=forward
+            if (( i % 2 == 0 )); then arms=(product baseline); order=reverse; fi
+            for arm in "${arms[@]}"; do
+              python3 scripts/probe-native-dnd-narrow.py --jwm "$receipt/jwm-$arm" \
+                --probe-compact-panel-cost --perf-order "$order" --dnd-font-size 14 \
+                --evidence-dir "$receipt/trial-$i-$arm"
+            done
           done
-          test -f "$RUNNER_TEMP/dnd-switch/font-14.ok"
-          test -f "$RUNNER_TEMP/dnd-switch/font-18.ok"
+          rm "$receipt/jwm-baseline" "$receipt/jwm-product"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
