@@ -412,13 +412,21 @@ impl DrmDevice {
     /// Note that calls directly utilizing the underlying file descriptor, like the traits of the `drm-rs` crate,
     /// will ignore this state. Use [`DrmDevice::is_active`] to guard these calls.
     pub fn pause(&mut self) {
-        self.set_active(false);
-        self.surfaces.retain(|surface| surface.strong_count() != 0);
+        self.pause_after_master_revocation();
         if self.device_fd().is_privileged() {
             if let Err(err) = self.release_master_lock() {
                 error!("Failed to drop drm master state Error: {}", err);
             }
         }
+    }
+
+    /// Marks the device inactive after a seat manager has already revoked DRM master.
+    ///
+    /// Use only for a session-managed file whose master lock is released by
+    /// the session controller. For a self-managed file use [`Self::pause`].
+    pub fn pause_after_master_revocation(&mut self) {
+        self.set_active(false);
+        self.surfaces.retain(|surface| surface.strong_count() != 0);
     }
 
     /// Activates a previously paused device.

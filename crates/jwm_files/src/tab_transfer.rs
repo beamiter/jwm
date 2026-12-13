@@ -79,6 +79,7 @@ impl Drop for Transfer {
 struct Source {
     id: TabId,
     path: PathBuf,
+    finder: crate::find_in_folder::TabState,
     navigation_revision: u64,
     first_open: Option<ObservedListedDirectory>,
     active: TabId,
@@ -109,6 +110,7 @@ impl Source {
                 .eq(self.order.iter().copied())
             && browser.tabs.tab(self.id).is_some_and(|tab| {
                 tab.path == self.path
+                    && tab.finder == self.finder
                     && tab.navigation.revision() == self.navigation_revision
                     && tab.first_open == self.first_open
             })
@@ -222,6 +224,7 @@ pub(super) fn install(
             let source = Source {
                 id,
                 path: tab.path.clone(),
+                finder: tab.finder.clone(),
                 navigation_revision: tab.navigation.revision(),
                 first_open: tab.first_open.clone(),
                 active,

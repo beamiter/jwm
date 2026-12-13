@@ -1,5 +1,6 @@
 //! Verified local sources for the knowledge workspace.
 
+pub mod editor;
 pub(crate) mod rename;
 
 use jwm_content_core::FileVersion;

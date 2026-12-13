@@ -1,0 +1,9 @@
+{
+  "scope": "Attribution-only erratum. Frozen questions, expected answers, source hashes and runtime inputs unchanged.",
+  "legacy_cohort_labels": {
+    "human_adjudicated_official_pdf": "assistant_authored_visually_adjudicated_official_pdf",
+    "human_adjudicated_revision_diagnostic": "assistant_authored_visually_adjudicated_revision_diagnostic"
+  },
+  "reason": "These diagnostics were authored and visually checked by the assistant against physical official PDF pages. No human reviewer or independent expert labeling is claimed for these authored cases. Only original QASPER annotations have independently published expert provenance.",
+  "fixed33_fixture_sha256_unchanged": "38cd546d02e3b501f5a669167cf2e0d0a95cfb0a2f7d306f2a315faee3fd7ed4"
+}

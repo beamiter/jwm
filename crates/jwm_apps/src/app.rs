@@ -44,6 +44,7 @@ enum Action {
     Save,
     History,
     Attach,
+    CaptureVideo,
     HistoryPick(usize),
     HistoryRestore(usize),
     KeepConflictCopy,
@@ -122,6 +123,7 @@ enum PickerMode {
     Notes,
     Images,
     Attachment,
+    VideoCitation,
     Template,
     Save(bool),
     CropExport,
@@ -795,13 +797,36 @@ impl App {
                     cr.clip();
                     let keep_painted = n.painted_refresh();
                     if n.search_pending() && !keep_painted {
+                        let provisional = n.provisional_titles();
+                        if !provisional.is_empty() {
+                            n.trace_visible_search_preview();
+                        }
                         ui::text(
                             cr,
-                            "正在搜索…",
-                            Rect::new(20., body.y + 60., sidebar - 40., 40.),
+                            if provisional.is_empty() {
+                                "正在搜索…"
+                            } else {
+                                "预览 · 正在核对…"
+                            },
+                            Rect::new(20., body.y + 60., sidebar - 40., 32.),
                             13.,
                             ui::muted(),
                         );
+                        // These labels never become hit targets, keyboard or
+                        // accessibility result nodes. Only final rows may open.
+                        for (index, title) in provisional.iter().enumerate() {
+                            let y = body.y + 92. + index as f64 * 44.;
+                            if y >= body.y + body.h {
+                                break;
+                            }
+                            ui::text(
+                                cr,
+                                title,
+                                Rect::new(20., y, sidebar - 40., 40.),
+                                14.,
+                                ui::muted(),
+                            );
+                        }
                     }
                     let generation = n.current_rows();
                     let rows = if generation.is_some() || keep_painted {
@@ -1066,6 +1091,7 @@ impl App {
                     PickerMode::Notes => "打开 UTF-8 文本文件",
                     PickerMode::Images => "打开图片",
                     PickerMode::Attachment => "插入笔记本附件",
+                    PickerMode::VideoCitation => "选择已收录的 Video 文件",
                     PickerMode::Template => "从只读模板新建笔记",
                     PickerMode::CropExport => "另存裁剪 PNG",
                     PickerMode::Save(_) => "导出 / 另存为文本文件",
@@ -1642,6 +1668,14 @@ impl App {
                     }
                 }
             }
+            PickerMode::VideoCitation => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.capture_video_citation(path) {
+                        Ok(()) => self.focus = Focus::Editor,
+                        Err(error) => self.show_save_error(error),
+                    }
+                }
+            }
             PickerMode::Notes => {
                 self.effects.push(Effect::OpenNote(path));
             }
@@ -1911,6 +1945,7 @@ impl App {
             }
             Action::CaptureField => (),
             Action::Attach => self.picker(PickerMode::Attachment),
+            Action::CaptureVideo => self.picker(PickerMode::VideoCitation),
             Action::History => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.history_view() {

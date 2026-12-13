@@ -4,8 +4,10 @@ mod cache;
 
 use futures_channel::oneshot;
 use jwm_file_core::{Cancellation, FileIdentity, WalkOptions, WalkSummary};
+#[cfg(test)]
+use jwm_file_index::SearchKind;
 use jwm_file_index::{
-    IndexError, IndexScope, IndexedItem, SearchCursor, SearchKind, SearchOrder, SearchPage,
+    IndexError, IndexScope, IndexedItem, SearchCursor, SearchFilter, SearchOrder, SearchPage,
 };
 use std::cell::RefCell;
 use std::io;
@@ -31,7 +33,7 @@ enum Request {
         literal: String,
         after: Option<SearchCursor>,
         order: SearchOrder,
-        kind: SearchKind,
+        filter: SearchFilter,
         cancel: Cancellation,
         reply: oneshot::Sender<SearchReply>,
     },
@@ -324,7 +326,7 @@ impl IndexWorker {
         literal: String,
         after: Option<SearchCursor>,
         order: SearchOrder,
-        kind: SearchKind,
+        filter: impl Into<SearchFilter>,
     ) -> Result<oneshot::Receiver<SearchReply>, Busy> {
         self.cancel_query();
         let cancel = Cancellation::default();
@@ -333,7 +335,7 @@ impl IndexWorker {
             literal,
             after,
             order,
-            kind,
+            filter: filter.into(),
             cancel: cancel.clone(),
             reply,
         })?;
@@ -469,11 +471,11 @@ fn serve(
                 literal,
                 after,
                 order,
-                kind,
+                filter,
                 cancel,
                 reply,
             } => {
-                let result = index.query_filtered(&literal, after.as_ref(), order, kind, &cancel);
+                let result = index.query_filtered(&literal, after.as_ref(), order, filter, &cancel);
                 publish(index);
                 let _ = reply.send(result);
             }

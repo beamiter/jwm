@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use std::{cell::RefCell, collections::VecDeque};
 
 pub mod gapless;
 pub mod lyrics;
@@ -42,7 +43,7 @@ INSERT OR IGNORE INTO queue_state(singleton,cursor) VALUES(1,NULL);
 PRAGMA user_version=2;
 "#;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Track {
     pub path: String,
     pub title: String,
@@ -81,8 +82,47 @@ pub struct ScanSummary {
     pub removed: usize,
     pub diagnostics: Vec<String>,
 }
+type SearchRevision = (i64, u64);
+const SEARCH_CACHE_SLOTS: usize = 4;
+const SEARCH_CACHE_ENTRY_BYTES: usize = 128 * 1024;
+
+#[derive(Default)]
+struct SearchCache {
+    revision: Option<SearchRevision>,
+    rows: VecDeque<(String, i64, Vec<Track>)>,
+}
+
+impl SearchCache {
+    fn at(&mut self, revision: SearchRevision) {
+        if self.revision != Some(revision) {
+            self.rows.clear();
+            self.revision = Some(revision);
+        }
+    }
+
+    fn remember(&mut self, terms: String, limit: i64, rows: &[Track]) {
+        let bytes = rows.iter().fold(
+            std::mem::size_of_val(rows).saturating_add(terms.capacity()),
+            |n, row| {
+                n.saturating_add(row.path.capacity())
+                    .saturating_add(row.title.capacity())
+                    .saturating_add(row.artist.capacity())
+                    .saturating_add(row.album.capacity())
+            },
+        );
+        if bytes > SEARCH_CACHE_ENTRY_BYTES {
+            return;
+        }
+        if self.rows.len() == SEARCH_CACHE_SLOTS {
+            self.rows.pop_back();
+        }
+        self.rows.push_front((terms, limit, rows.to_vec()));
+    }
+}
+
 pub struct Library {
     connection: Connection,
+    search_cache: RefCell<SearchCache>,
 }
 impl Library {
     pub fn open(path: &Path) -> Result<Self> {
@@ -164,7 +204,10 @@ impl Library {
             transaction.commit()?;
         }
         connection.busy_timeout(Duration::from_secs(5))?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            search_cache: RefCell::default(),
+        })
     }
     pub fn open_default() -> Result<Self> {
         let root = std::env::var_os("XDG_STATE_HOME")
@@ -420,20 +463,62 @@ impl Library {
             return Err("Music query exceeds 4096 bytes".into());
         }
         let limit = limit.clamp(1, 200) as i64;
-        let columns = "t.path,t.title,t.artist,t.album,t.duration";
-        let sql = if query.trim().is_empty() {
-            format!("SELECT {columns} FROM tracks t ORDER BY t.path LIMIT ?2")
-        } else {
-            format!(
-                "SELECT {columns} FROM search JOIN tracks t ON t.id=search.rowid WHERE search MATCH ?1 ORDER BY rank,t.path LIMIT ?2"
-            )
-        };
         // Treat user input as literal words, never raw FTS operators.
         let terms = query
             .split_whitespace()
             .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" AND ");
+        if terms.is_empty() || !self.connection.is_autocommit() {
+            return self.search_sql(&terms, limit);
+        }
+        let revision = self.search_revision()?;
+        {
+            let mut cache = self.search_cache.borrow_mut();
+            cache.at(revision);
+            if let Some(index) = cache
+                .rows
+                .iter()
+                .position(|(key, cap, _)| *key == terms && *cap == limit)
+            {
+                let item = cache
+                    .rows
+                    .remove(index)
+                    .expect("cache index was just found");
+                let hit = item.2.clone();
+                cache.rows.push_front(item);
+                return Ok(hit);
+            }
+        }
+        let started = Instant::now();
+        let rows = self.search_sql(&terms, limit)?;
+        // A concurrent publication can race with a miss. Never memoize a
+        // result across the boundary, even if its visible rows are unchanged.
+        if started.elapsed() >= Duration::from_millis(5) && self.search_revision()? == revision {
+            self.search_cache.borrow_mut().remember(terms, limit, &rows);
+        }
+        Ok(rows)
+    }
+
+    fn search_revision(&self) -> Result<SearchRevision> {
+        // data_version observes committed changes on other connections.
+        // total_changes separately covers this connection, including triggers.
+        Ok((
+            self.connection
+                .pragma_query_value(None, "data_version", |row| row.get(0))?,
+            self.connection.total_changes(),
+        ))
+    }
+
+    fn search_sql(&self, terms: &str, limit: i64) -> Result<Vec<Track>> {
+        let columns = "t.path,t.title,t.artist,t.album,t.duration";
+        let sql = if terms.is_empty() {
+            format!("SELECT {columns} FROM tracks t ORDER BY t.path LIMIT ?2")
+        } else {
+            format!(
+                "SELECT {columns} FROM search JOIN tracks t ON t.id=search.rowid WHERE search MATCH ?1 ORDER BY rank,t.path LIMIT ?2"
+            )
+        };
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map(params![terms, limit], |row| {
             Ok(Track {
@@ -1266,3 +1351,6 @@ mod initialization_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod search_performance;

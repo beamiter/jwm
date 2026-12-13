@@ -25,7 +25,8 @@ a codec job panic releases its permit without killing the pool worker.
 
 Regular files and symlinks to regular files are accepted. FIFO and directory
 inputs are rejected without waiting for a FIFO writer. Extension-based format
-selection is retained. Ordinary source files are capped at 64 MiB, each dimension
+selection is retained. HEIC bundles allow 256 MiB of compressed input and cache the selected
+frame separately at each requested size. Ordinary source files are capped at 64 MiB, each dimension
 at 16,384 pixels, and decoded/RGBA output at 256 MiB. Embedded orientation is
 applied before layout; copying quarter-turns reserve additional allocation.
 Sky textures retain their stricter caller-provided source/dimension limits and

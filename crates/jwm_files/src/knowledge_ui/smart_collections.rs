@@ -111,6 +111,7 @@ impl View {
             state.pdf_page = None;
             state.query = Query::default();
             if inbox {
+                state.show_collected = true;
                 state.collection = None;
                 state.root = None;
             }

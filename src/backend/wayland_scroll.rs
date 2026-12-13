@@ -9,8 +9,6 @@ use smithay::backend::input::{Axis, AxisSource, Device, InputBackend, PointerAxi
 use smithay::input::pointer::{AxisFrame, MotionEvent, PointerHandle, PointerTarget};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 
 fn send_stop(state: &mut JwmWaylandState, termination: ScrollTermination<WlSurface>) {
     if termination.wm_owned {
@@ -109,7 +107,6 @@ pub(crate) fn axis<B: InputBackend>(
     event: &impl PointerAxisEvent<B>,
     mode: ScrollMode,
     native: bool,
-    pending: &Arc<Mutex<VecDeque<BackendEvent>>>,
     target: HitTarget,
     modifiers: u16,
     x: f64,
@@ -153,7 +150,8 @@ pub(crate) fn axis<B: InputBackend>(
         return;
     }
     if mode.belongs_to_wm() {
-        pending
+        state
+            .pending_events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(BackendEvent::PointerScroll {

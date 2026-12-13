@@ -160,7 +160,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let shadow_program = shader_cache.get_or_compile(
             &gl,
             "shadow",
-            shaders::VERTEX_SHADER,
+            shaders::SHADOW_VERTEX_SHADER,
             shaders::SHADOW_FRAGMENT_SHADER,
         )?;
 
@@ -241,7 +241,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let border_program = shader_cache.get_or_compile(
             &gl,
             "border",
-            shaders::VERTEX_SHADER,
+            shaders::BORDER_VERTEX_SHADER,
             shaders::BORDER_FRAGMENT_SHADER,
         )?;
         let border_uniforms = unsafe {
@@ -261,7 +261,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let gradient_border_program = shader_cache.get_or_compile(
             &gl,
             "gradient_border",
-            shaders::VERTEX_SHADER,
+            shaders::BORDER_VERTEX_SHADER,
             shaders::GRADIENT_BORDER_FRAGMENT_SHADER,
         )?;
         let gradient_border_uniforms = unsafe {
@@ -1451,8 +1451,7 @@ impl<C: CompositorConnection> Compositor<C> {
             is_game_window: HashMap::new(),
             vrr_active: false,
             vrr_last_check: std::time::Instant::now(),
-            last_gpu_load: 0,
-            last_gpu_load_update: std::time::Instant::now(),
+            blur_budget: Default::default(),
             frame_draw_calls: Cell::new(0),
             terminal_slide_clip: None,
             last_draw_calls: 0,
@@ -1460,7 +1459,10 @@ impl<C: CompositorConnection> Compositor<C> {
             // P4: Per-monitor and temporal blur
             blur_strength_by_hz,
             blur_quality_by_monitor,
-            monitor_rects,         // P5B Phase 1: Real monitor geometry
+            monitor_rects, // P5B Phase 1: Real monitor geometry
+            frame_clock: crate::backend::compositor_common::frame_clock::FrameClock::from_rates(
+                monitor_refresh_rates.values().copied(),
+            ),
             monitor_refresh_rates, // P5B Phase 2: Per-monitor refresh rates
             window_blur_caches: HashMap::new(),
             temporal_blur_fbo: None,

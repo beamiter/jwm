@@ -12,6 +12,7 @@ const RESULTS: NodeId = NodeId(3);
 const MODAL: NodeId = NodeId(4);
 const REFRESH: NodeId = NodeId(5);
 const RELOAD: NodeId = NodeId(6);
+const SEARCH_PHASE: NodeId = NodeId(7);
 
 type PaletteControls = (u64, u64, Vec<(NodeId, Action)>);
 
@@ -83,7 +84,7 @@ impl Default for Semantics {
             row_generation: None,
             conflict_controls: None,
             palette_controls: None,
-            next_id: 7,
+            next_id: 8,
             previous: None,
         }
     }
@@ -198,6 +199,11 @@ impl Semantics {
                     }
                     nodes.push((*id, node));
                 }
+            } else if matches!(
+                &app.dialog,
+                Some(Dialog::Picker(picker)) if matches!(picker.mode, super::PickerMode::VideoCitation)
+            ) {
+                modal.set_label("选择已收录的 Video 文件");
             } else if let Some(Dialog::ImageMetadata(view)) = &app.dialog {
                 modal.set_label("图片信息");
                 modal.set_description(format!("{}\n{}", view.title, view.details));
@@ -290,6 +296,16 @@ impl Semantics {
                     result.set_bounds(bounds(hit.rect, scale));
                     result_ids.push(id);
                     nodes.push((id, result));
+                }
+                if !notes.provisional_titles().is_empty() {
+                    // Announce work without exposing an unverified path or
+                    // creating a focusable or actionable result.
+                    // AccessKit takes a Label's accessible name from its value.
+                    let mut phase = Node::new(Role::Label);
+                    phase.set_value("预览 · 正在核对…");
+                    phase.set_live(accesskit::Live::Polite);
+                    result_ids.push(SEARCH_PHASE);
+                    nodes.push((SEARCH_PHASE, phase));
                 }
                 let mut results = named(Role::Group, "搜索结果");
                 results.set_children(result_ids);

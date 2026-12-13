@@ -1,0 +1,273 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "SEL01",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum value in column A, and which classifiers attain it?"
+    },
+    {
+      "id": "SEL02",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is the minimum value in column A, and which classifiers attain it?"
+    },
+    {
+      "id": "SEL03",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum WEAKNESS precision P, and which classifiers attain it?"
+    },
+    {
+      "id": "SEL04",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum precision P, and which classifier attains it?"
+    },
+    {
+      "id": "SEL05",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 9, what is the maximum average ROUGE unigram F1, and which algorithms attain it?"
+    },
+    {
+      "id": "SEL06",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 9, what is the minimum ROUGE unigram F1 standard deviation, and which algorithms attain it?"
+    },
+    {
+      "id": "SEL07",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what is the maximum reported ELMo NER F1 score, and which languages attain it?"
+    },
+    {
+      "id": "SEL08",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what is the minimum printed delta E minus FT, and which languages attain it?"
+    },
+    {
+      "id": "SEL09",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what is the maximum reported EMBEDDIA NER F1 score, and which languages attain it?"
+    },
+    {
+      "id": "SEL10",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what is the maximum EFML NER F1 score across all eight languages?"
+    },
+    {
+      "id": "SEL11",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, among Croatian, Estonian and Finnish, what is the maximum EFML NER F1 score, and which languages attain it?"
+    },
+    {
+      "id": "SEL12",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf",
+        "1911.10049v2.pdf"
+      ],
+      "question": "According to 1911.10049v3, what is the maximum reported EMBEDDIA NER F1 score?"
+    },
+    {
+      "id": "SEL13",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, what is the maximum signed Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL14",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, what is the minimum signed Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL15",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 7, what is the maximum Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL16",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 7, what is the minimum Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL17",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, among Falcon A and Falcon B, what is the maximum Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL18",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, among Falcon A and Falcon Z, what is the maximum Gain (V/V)?"
+    },
+    {
+      "id": "SEL19",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum Gain (V/V) across all four boards?"
+    },
+    {
+      "id": "SEL20",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 1, among Falcon A, Falcon C and Falcon D, what is the maximum Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL21",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 2, under the cold condition, what is the maximum Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL22",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 2, under the warm condition, what is the maximum Gain (V/V)?"
+    },
+    {
+      "id": "SEL23",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 3, what is the maximum Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL24",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 3, what is the minimum Latency (ms), and which boards attain it?"
+    },
+    {
+      "id": "SEL25",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 3, what is the maximum score, and which board attains it?"
+    },
+    {
+      "id": "SEL26",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-records-v1.pdf"
+      ],
+      "question": "In Table 3, what is the maximum Gain in milliseconds?"
+    },
+    {
+      "id": "SEL27",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-partial-v1.pdf"
+      ],
+      "question": "In Table 9, what is the maximum Score (points) across the complete table?"
+    },
+    {
+      "id": "SEL28",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-partial-v1.pdf"
+      ],
+      "question": "In the supplied part of Table 9, among Node002 and Node005, what is the maximum Score (points), and which nodes attain it?"
+    },
+    {
+      "id": "SEL29",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-partial-v1.pdf"
+      ],
+      "question": "In Table 9, among Node005 and Node030, what is the maximum Score (points)?"
+    },
+    {
+      "id": "SEL30",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "audit-A-v1.pdf",
+        "audit-B-v1.pdf"
+      ],
+      "question": "For observation OBS17 in Table 1, what is the maximum Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL31",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "audit-A-v1.pdf",
+        "audit-B-v1.pdf"
+      ],
+      "question": "For observation OBS17 in Table 1, what is the minimum Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL32",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "audit-A-v1.pdf",
+        "audit-B-v1.pdf"
+      ],
+      "question": "According to audit-A-v1.pdf Table 1 for observation OBS17, what is the maximum Gain (V/V), and which boards attain it?"
+    },
+    {
+      "id": "SEL33",
+      "cohort": "authored_synthetic_selection_control",
+      "sources": [
+        "selection-long-v1.pdf"
+      ],
+      "question": "In the complete Table 8 across both parts, what is the maximum Score (points), and which nodes attain it?"
+    }
+  ]
+}

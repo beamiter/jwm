@@ -1,8 +1,8 @@
 //! Process-wide explicit view choices, with serialized background persistence.
 use gtk4::{self as gtk, glib, prelude::*};
 use jwm_file_core::{
-    FilesViewPreferencePatch, FilesViewPreferences, open_files_state_root,
-    read_files_view_preferences, update_files_view_preferences,
+    FilesViewPreferencePatch, FilesViewPreferences, open_files_state_root, read_files_media_loop,
+    read_files_view_preferences, update_files_view_preferences, write_files_media_loop,
 };
 use std::{cell::RefCell, io, path::PathBuf};
 
@@ -22,9 +22,30 @@ struct Preferences {
 
 thread_local! {
     static PREFERENCES: RefCell<Preferences> = RefCell::new(Preferences::default());
+    static MEDIA: RefCell<MediaPreference> = RefCell::new(MediaPreference::default());
+}
+
+#[derive(Default)]
+struct MediaPreference {
+    current: bool,
+    pending: Option<bool>,
+    active: bool,
 }
 
 fn load(profile: Profile) {
+    let media = open_files_state_root(profile.home.as_deref(), profile.state.as_deref(), false)
+        .and_then(|root| read_files_media_loop(&root))
+        .unwrap_or(false);
+    MEDIA.with_borrow_mut(|state| {
+        assert!(
+            !state.active,
+            "cannot reload active media preference writes"
+        );
+        *state = MediaPreference {
+            current: media,
+            ..Default::default()
+        };
+    });
     let stored = open_files_state_root(profile.home.as_deref(), profile.state.as_deref(), false)
         .and_then(|root| read_files_view_preferences(&root));
     let current = match stored {
@@ -158,6 +179,68 @@ pub(super) fn remember(app: &gtk::Application, patch: FilesViewPreferencePatch) 
     });
 }
 
+/// Current explicit whole-video loop choice, shared by preview panes.
+pub(super) fn media_loop() -> bool {
+    MEDIA.with_borrow(|state| state.current)
+}
+
+/// Called only for an explicit whole-loop toggle. AB loop, seek, source changes,
+/// and decoder replacement must never write this preference.
+pub(super) fn remember_media_loop(app: &gtk::Application, enabled: bool) {
+    let Some(profile) = PREFERENCES.with_borrow(|state| state.profile.clone()) else {
+        return;
+    };
+    let start = MEDIA.with_borrow_mut(|state| {
+        state.current = enabled;
+        state.pending = Some(enabled);
+        if state.active {
+            false
+        } else {
+            state.active = true;
+            true
+        }
+    });
+    if !start {
+        return;
+    }
+    let hold = app.hold();
+    glib::spawn_future_local(async move {
+        let _hold_until_flushed = hold;
+        loop {
+            let value =
+                MEDIA.with_borrow_mut(|state| state.pending.take().expect("queued loop choice"));
+            let profile = profile.clone();
+            let result = gtk::gio::spawn_blocking(move || {
+                open_files_state_root(profile.home.as_deref(), profile.state.as_deref(), true)
+                    .and_then(|root| write_files_media_loop(&root, value))
+            })
+            .await;
+            let again = MEDIA.with_borrow_mut(|state| match result {
+                Ok(Ok(())) => {
+                    if state.pending.is_some() {
+                        true
+                    } else {
+                        state.active = false;
+                        false
+                    }
+                }
+                failure => {
+                    eprintln!("JWM Files media loop preference was not saved: {failure:?}");
+                    let retry = state.pending.is_some();
+                    state.pending = Some(state.pending.unwrap_or(value));
+                    if !retry {
+                        state.active = false;
+                    }
+                    retry
+                }
+            });
+            if !again {
+                break;
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 pub(super) fn initialize_for_test(home: Option<PathBuf>, state: Option<PathBuf>) {
     load(Profile { home, state });
@@ -166,4 +249,5 @@ pub(super) fn initialize_for_test(home: Option<PathBuf>, state: Option<PathBuf>)
 #[cfg(test)]
 pub(super) fn is_idle() -> bool {
     PREFERENCES.with(|preferences| !preferences.borrow().active)
+        && MEDIA.with_borrow(|state| !state.active)
 }

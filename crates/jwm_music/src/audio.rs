@@ -1122,7 +1122,10 @@ mod gapless_guard_tests {
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
             while !engine.playing() || engine.gapless.lock().unwrap().pending.is_none() {
-                assert!(Instant::now() < deadline);
+                assert!(
+                    Instant::now() < deadline,
+                    "cycle {cycle}: pending URI not ready"
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
             if cycle % 2 == 0 {
@@ -1130,9 +1133,16 @@ mod gapless_guard_tests {
             } else {
                 engine.seek(0.1).unwrap();
                 while engine.position() < 0.12 {
-                    assert!(engine.poll().is_none());
+                    let poll = engine.poll();
+                    assert!(
+                        poll.is_none(),
+                        "cycle {cycle}: playback poll after seek: {poll:?}"
+                    );
                     assert!(engine.take_handover().is_none());
-                    assert!(Instant::now() < deadline);
+                    assert!(
+                        Instant::now() < deadline,
+                        "cycle {cycle}: seek did not advance"
+                    );
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 engine.stop();

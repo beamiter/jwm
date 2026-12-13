@@ -4,6 +4,72 @@ use std::collections::HashMap;
 
 use crate::renderer::types::BlurQuality;
 
+/// One decision per desktop frame. Leave headroom for scheduling and
+/// presentation, and recover at a lower threshold to avoid alternating the
+/// blur depth every time the cheaper pass brings us just under budget.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlurBudget(BlurQuality);
+
+impl Default for BlurBudget {
+    fn default() -> Self {
+        Self(BlurQuality::Full)
+    }
+}
+
+impl BlurBudget {
+    pub(crate) fn update(&mut self, work_percent: u32) {
+        use BlurQuality::*;
+        self.0 = match (self.0, work_percent) {
+            (_, 80..) | (Minimal, 70..) => Minimal,
+            (_, 70..) | (Reduced | Minimal, 60..) => Reduced,
+            _ => Full,
+        };
+    }
+
+    pub(crate) fn global(self) -> BlurQuality {
+        self.0
+    }
+
+    pub(crate) fn window(self, focused: bool, visible: bool, cap: BlurQuality) -> BlurQuality {
+        if focused {
+            cap
+        } else if visible {
+            self.0.min(BlurQuality::Reduced).min(cap)
+        } else {
+            BlurQuality::Minimal
+        }
+    }
+}
+
+#[cfg(test)]
+mod blur_budget_tests {
+    use super::{BlurBudget, BlurQuality::*};
+
+    #[test]
+    fn overload_and_recovery_have_separate_thresholds() {
+        let mut budget = BlurBudget::default();
+        for (work, quality) in [
+            (69, Full),
+            (70, Reduced),
+            (68, Reduced),
+            (80, Minimal),
+            (79, Minimal),
+            (70, Minimal),
+            (69, Reduced),
+            (60, Reduced),
+            (59, Full),
+        ] {
+            budget.update(work);
+            assert_eq!(budget.global(), quality);
+            assert_eq!(budget.window(true, true, Full), Full);
+            assert_eq!(budget.window(true, true, Reduced), Reduced);
+            assert_eq!(budget.window(false, false, Full), Minimal);
+            assert_eq!(budget.window(false, true, Full), quality.min(Reduced));
+            assert_eq!(budget.window(false, true, Minimal), Minimal);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OpacityRule {
     pub(crate) opacity: f32,

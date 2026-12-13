@@ -665,6 +665,15 @@ impl Default for MonitorLayout {
 }
 
 impl WMMonitor {
+    /// Persistent per-tag preference. Temporary occlusion by a fullscreen
+    /// client must not start or stop the frontend process.
+    pub(crate) fn wants_status_bar(&self) -> bool {
+        self.pertag
+            .as_ref()
+            .and_then(|pertag| pertag.show_bars.get(pertag.cur_tag).copied())
+            .unwrap_or(true)
+    }
+
     pub fn new() -> Self {
         Self {
             num: 0,

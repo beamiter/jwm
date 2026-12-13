@@ -134,6 +134,7 @@ fn actual_scroll_copy_preserves_exact_interior_and_repairs_exposed_edges() {
             follow_source_size: false,
             window_size: None,
             window_position: None,
+            quality: Default::default(),
             x11_parent_window: None,
             frame_limits: Default::default(),
             address: address.to_string(),

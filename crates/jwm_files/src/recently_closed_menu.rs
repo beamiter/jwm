@@ -1,4 +1,4 @@
-//! Refresh the operations submenu only when its popup is opened.
+//! Refresh the operations menu when its popup is opened.
 use crate::Shared;
 use gtk4::{self as gtk, gio, prelude::*};
 use std::rc::Rc;
@@ -14,6 +14,28 @@ pub(super) fn append(menu: &gio::Menu) -> gio::Menu {
     placeholder(&recent, "暂无关闭的标签页");
     menu.append_submenu(Some("最近关闭的标签页"), &recent);
     recent
+}
+
+// GTK 4.14 uses a presentation label as the target of labelled-by.
+// Give that label its text role so AT-SPI can read the menu item's name.
+// The gtk-rs role accessors require the optional v4_10 feature.
+fn expose_menu_labels(widget: &gtk::Widget) {
+    use gtk::AccessibleRole::{Label, MenuItem, MenuItemCheckbox, MenuItemRadio, Presentation};
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        child = node.next_sibling();
+        if node.is::<gtk::Label>()
+            && node.property::<gtk::AccessibleRole>("accessible-role") == Presentation
+            && matches!(
+                widget.property::<gtk::AccessibleRole>("accessible-role"),
+                MenuItem | MenuItemCheckbox | MenuItemRadio
+            )
+        {
+            node.set_property("accessible-role", Label);
+        } else {
+            expose_menu_labels(&node);
+        }
+    }
 }
 
 pub(super) fn install(button: &gtk::MenuButton, recent: &gio::Menu, state: &Shared) {
@@ -63,4 +85,5 @@ pub(super) fn install(button: &gtk::MenuButton, recent: &gio::Menu, state: &Shar
             }
         }
     });
+    popup.connect_show(|popup| expose_menu_labels(popup.upcast_ref()));
 }

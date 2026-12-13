@@ -31,7 +31,8 @@ jobs:
       - name: Install private desktop and app build dependencies
         timeout-minutes: 8
         run: |
-          bash scripts/ci-install-deps.sh build-essential pkg-config libcairo2-dev libpango1.0-dev libgtk-4-dev libjpeg-dev libglib2.0-dev libxkbcommon-dev libxkbcommon-x11-dev xvfb xauth xdotool x11-utils dbus-x11 at-spi2-core libatk-adaptor gir1.2-atspi-2.0 python3-gi
+          bash scripts/ci-install-deps.sh build-essential pkg-config libcairo2-dev libpango1.0-dev libgtk-4-dev libjpeg-dev libglib2.0-dev libxkbcommon-dev libxkbcommon-x11-dev xvfb xauth xdotool x11-utils dbus-x11 at-spi2-core libatk-adaptor gir1.2-atspi-2.0 python3-gi \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - name: Open Notes from Files, save and return to the exact source excerpt
         run: bash scripts/knowledge-notes/run_native_notes_round_trip.sh . "$RUNNER_TEMP/knowledge-notes-receipt.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

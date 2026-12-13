@@ -4,7 +4,45 @@ use crate::backend::api::KeyOps;
 use crate::backend::common_define::{KeySym, Mods, WindowId};
 use crate::backend::error::BackendError;
 
+use smithay::input::keyboard::ModifiersState;
 use xkbcommon::xkb;
+
+// JWM expects X11-like button numbers for shortcuts.
+pub(crate) fn pointer_button_detail(button_code: u32) -> u8 {
+    match button_code {
+        272 => 1, // BTN_LEFT
+        273 => 3, // BTN_RIGHT
+        274 => 2, // BTN_MIDDLE
+        275 => 8, // BTN_SIDE
+        276 => 9, // BTN_EXTRA
+        _ => (button_code & 0xFF) as u8,
+    }
+}
+
+pub(crate) fn mods_from_smithay(mods: &ModifiersState) -> Mods {
+    let mut out = Mods::empty();
+
+    if mods.shift {
+        out |= Mods::SHIFT;
+    }
+    if mods.ctrl {
+        out |= Mods::CONTROL;
+    }
+    if mods.alt {
+        out |= Mods::ALT;
+    }
+    if mods.logo {
+        out |= Mods::SUPER;
+    }
+    if mods.caps_lock {
+        out |= Mods::CAPS;
+    }
+    if mods.num_lock {
+        out |= Mods::NUMLOCK;
+    }
+
+    out
+}
 
 /// Keeps a nested backend's suppression snapshot in step with policy's grabs.
 /// Publish only a successful replacement; clearing grabs during a reload must

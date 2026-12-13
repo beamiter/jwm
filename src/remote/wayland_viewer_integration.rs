@@ -1031,6 +1031,7 @@ fn actual_wayland_viewer_tcp_ack_waits_for_presented_not_release() {
         follow_source_size: false,
         window_size: None,
         window_position: None,
+        quality: Default::default(),
         x11_parent_window: None,
         frame_limits: Default::default(),
         address: address.clone(),

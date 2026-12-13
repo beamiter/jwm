@@ -11,6 +11,7 @@ use jwm_knowledge::{
 };
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::Rc,
     time::Duration,
 };
@@ -27,6 +28,10 @@ pub(super) struct RefreshJobs {
 impl RefreshJobs {
     pub(super) fn idle(&self) -> bool {
         self.active.borrow().is_none()
+    }
+
+    pub(super) fn reset_attempt(&self) {
+        self.attempted.set(None);
     }
 
     fn cancel(&self) {
@@ -47,11 +52,17 @@ impl Drop for RefreshJobs {
 }
 
 enum Work {
-    Request(Root),
+    Request(Vec<Root>),
     Resume {
         jobs: Vec<IndexRefreshJob>,
         refresh_query: bool,
     },
+}
+
+#[derive(Default)]
+struct Queued {
+    jobs: Vec<IndexRefreshJob>,
+    failures: Vec<String>,
 }
 
 #[derive(Default)]
@@ -162,24 +173,39 @@ impl View {
             return;
         }
         let Some(state) = self.current() else { return };
-        let (Some(space), Some(path)) = (state.space, state.root.as_ref()) else {
-            return;
-        };
-        let Some(root) = self
+        let Some(space) = state.space else { return };
+        let roots: Vec<_> = self
             .catalog
             .borrow()
             .roots
             .iter()
-            .find(|root| &root.path == path)
+            .filter(|root| state.root.as_ref().is_none_or(|path| &root.path == path))
             .cloned()
-        else {
+            .collect();
+        if roots.is_empty() {
             return;
-        };
-        let Some(hold) = self.hold(&root.path) else {
+        }
+        let mut holds = Vec::new();
+        let mut ready = Vec::new();
+        let mut skipped = 0;
+        for root in roots {
+            if let Some(hold) = self.hold(&root.path) {
+                holds.push(hold);
+                ready.push(root);
+            } else {
+                skipped += 1;
+            }
+        }
+        if skipped != 0 {
+            self.status.set_text(&format!(
+                "{skipped} 个来源正在释放设备，恢复后可再次更新索引。"
+            ));
+        }
+        if ready.is_empty() {
             return;
-        };
+        }
         self.search.index_status.set_text("正在更新来源索引…");
-        self.start_index_jobs(space, Work::Request(root), vec![hold]);
+        self.start_index_jobs(space, Work::Request(ready), holds);
     }
 
     fn start_index_jobs(self: &Rc<Self>, space: SpaceId, work: Work, holds: Vec<TransferGuard>) {
@@ -199,18 +225,35 @@ impl View {
         glib::spawn_future_local(async move {
             let _holds = holds;
             let queued = match work {
-                Work::Request(root) => {
+                Work::Request(roots) => {
                     let cancel = cancel.clone();
-                    gio::spawn_blocking(move || queue_request(space, &root, &cancel)).await
+                    gio::spawn_blocking(move || queue_request(space, &roots, &cancel)).await
                 }
-                Work::Resume { jobs, .. } => Ok(Ok(jobs)),
+                Work::Resume { jobs, .. } => Ok(Ok(Queued {
+                    jobs,
+                    ..Queued::default()
+                })),
             };
             let result = match queued {
-                Ok(Ok(jobs)) => {
-                    if !jobs.is_empty() {
+                Ok(Ok(queued)) => {
+                    if !queued.jobs.is_empty() {
                         launch_content_service();
                     }
-                    gio::spawn_blocking(move || run(space, jobs, &cancel)).await
+                    gio::spawn_blocking(move || {
+                        let mut receipt = run(space, queued.jobs, &cancel)?;
+                        if !queued.failures.is_empty() {
+                            let failures = queued.failures.join(" ");
+                            match &mut receipt.failure {
+                                Some(failure) => {
+                                    failure.push(' ');
+                                    failure.push_str(&failures);
+                                }
+                                None => receipt.failure = Some(failures),
+                            }
+                        }
+                        Ok(receipt)
+                    })
+                    .await
                 }
                 Ok(Err(message)) => Ok(Err(message)),
                 Err(error) => Err(error),
@@ -256,6 +299,13 @@ impl View {
         }
         self.search.index_status.set_text(&status);
         if updated {
+            let mut catalog = self.catalog.borrow_mut();
+            let still_pending =
+                |path: &PathBuf| !receipt.revisions.iter().any(|(root, _)| &root.path == path);
+            catalog.unindexed_roots.retain(still_pending);
+            catalog.unavailable_roots.retain(still_pending);
+            drop(catalog);
+            self.render_setup_hint();
             self.reprobe_live_index(space);
         }
         if !updated || self.pending.borrow().is_some() {
@@ -276,17 +326,20 @@ impl View {
     }
 }
 
-fn queue_request(
-    space: SpaceId,
-    root: &Root,
-    cancel: &Cancellation,
-) -> Result<Vec<IndexRefreshJob>, String> {
+fn queue_request(space: SpaceId, roots: &[Root], cancel: &Cancellation) -> Result<Queued, String> {
     cancel.check().map_err(|error| error.to_string())?;
     let store = Store::from_environment().map_err(|error| error.to_string())?;
-    store
-        .request_index_refresh(space, root)
-        .map(|job| vec![job])
-        .map_err(|error| error.to_string())
+    let mut queued = Queued::default();
+    for root in roots {
+        cancel.check().map_err(|error| error.to_string())?;
+        match store.request_index_refresh(space, root) {
+            Ok(job) => queued.jobs.push(job),
+            Err(error) => queued
+                .failures
+                .push(format!("{}：{error}", root.path.display())),
+        }
+    }
+    Ok(queued)
 }
 
 fn run(

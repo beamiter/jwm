@@ -199,6 +199,12 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                         Some("Ctrl+Shift+A"),
                     ),
                     command(
+                        Action::CaptureVideo,
+                        "插入 Video A–B 片段",
+                        &["video", "citation", "片段"],
+                        None,
+                    ),
+                    command(
                         Action::Search,
                         "搜索笔记本",
                         &["search", "find", "搜索"],

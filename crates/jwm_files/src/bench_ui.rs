@@ -6,6 +6,8 @@ use std::{
 };
 
 mod thumbnail_probe;
+mod two_window;
+pub(crate) mod wheel_probe;
 
 const COUNTS: [usize; 4] = [100, 1_000, 10_000, 100_000];
 const MILLION_ENTRIES: usize = 1_000_000;
@@ -753,6 +755,17 @@ fn fresh_window_child() {
         }
         grid
     });
+    if std::env::var_os("JWM_FILE_FRESH_NATIVE_WHEEL_DISPLAY").is_some() {
+        assert_eq!(
+            scroll_frames, 0,
+            "native and adjustment-driven scroll modes are separate"
+        );
+        assert!(
+            grid.is_none(),
+            "native wheel pilot is scoped to the list view"
+        );
+        wheel_probe::measure(&window, &list, expected);
+    }
     if scroll_frames > 0 {
         let intervals = if let Some(grid) = grid {
             client_scroll_intervals(&grid, scroll_frames)

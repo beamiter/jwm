@@ -48,7 +48,9 @@ float sky_hash(vec2 p) {
     return fract((q.x + q.y) * q.z);
 }
 float sky_noise(vec2 p) {
-    vec2 cell = floor(p), f = fract(p);
+    vec2 cell = floor(p);
+    // Use one cell for both the hash corners and the interpolation fraction.
+    vec2 f = clamp(p - cell, vec2(0.0), vec2(1.0));
     f = f*f*(3.0-2.0*f);
     return mix(mix(sky_hash(cell), sky_hash(cell+vec2(1,0)), f.x),
                mix(sky_hash(cell+vec2(0,1)), sky_hash(cell+vec2(1,1)), f.x), f.y);

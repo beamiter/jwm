@@ -1158,7 +1158,14 @@ impl Engine {
             control.saved_interval = saved_interval;
             previous
         };
-        if let Err(error) = self.seek_clock(a) {
+        // A saved interval is applied after track selection has settled.
+        // Keep its final flushing seek paused at the exact citation start.
+        let seek = if saved_interval {
+            self.send_seek(a, true)
+        } else {
+            self.seek_clock(a)
+        };
+        if let Err(error) = seek {
             *self
                 .inner
                 .playback
@@ -1560,7 +1567,7 @@ impl Engine {
         )
         .seqnum(seq)
         .build();
-        if !self.inner.pipeline.send_event(event) {
+        if !subtitle_timing::send_seek(&self.inner.pipeline, event, flushing) {
             return Err("Playback seek was rejected".into());
         }
         let mut control = self

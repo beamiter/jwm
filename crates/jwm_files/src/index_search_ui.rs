@@ -1,6 +1,10 @@
 //! Explicit, read-only filename lookup below the currently loaded directory.
+mod conditions;
+
+use crate::find_in_folder::{Finder, filters::Filter};
 use crate::index_worker::{Busy, IndexWorker, Ready};
 use crate::{IndexedReveal, RevealRequest, Shared, native_path, tabs::TabId, trash_ui};
+use conditions::Conditions;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
@@ -9,7 +13,7 @@ use jwm_file_core::{
     open_indexed_preview, validate_indexed_regular,
 };
 use jwm_file_index::{
-    IndexError, IndexScope, IndexedItem, SearchCursor, SearchKind, SearchOrder, SearchPage,
+    IndexError, IndexScope, IndexedItem, SearchCursor, SearchFilter, SearchOrder, SearchPage,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -133,8 +137,10 @@ pub(super) fn install(
     state: &Shared,
     status: &gtk::Label,
     primary_views: &gtk::Stack,
+    finder: &Rc<Finder>,
     reveal_in_folder: impl Fn(PathBuf, RevealRequest) + 'static,
 ) {
+    let finder = Rc::downgrade(finder);
     let action = gio::SimpleAction::new("search-subdirectories", None);
     let window_ref = window.downgrade();
     let state_ref = Rc::downgrade(state);
@@ -195,6 +201,7 @@ pub(super) fn install(
             &status,
             &primary_views,
             &reveal_in_folder,
+            finder.upgrade().and_then(|finder| finder.recursive_seed()),
         ) {
             panel_ref.replace(Rc::downgrade(&ui));
         }
@@ -295,7 +302,9 @@ struct SearchPanel {
     entry: gtk::Entry,
     entry_preedit: Cell<bool>,
     sort: gtk::CheckButton,
-    kind: gtk::DropDown,
+    conditions: Conditions,
+    details: gtk::Label,
+    submitted: RefCell<Option<SearchFilter>>,
     show_hidden: gtk::CheckButton,
     search: gtk::Button,
     previous: gtk::Button,
@@ -390,7 +399,7 @@ impl SearchPanel {
                 NameQuery::MAX_BYTES
             ));
         }
-        let can_search = idle && self.ready.get() && !text.is_empty() && !overlong;
+        let can_search = idle && self.ready.get() && self.has_query();
         let usable = can_search && !self.stale.get();
         let pages = self.pages.borrow();
         self.search.set_sensitive(can_search);
@@ -401,14 +410,22 @@ impl SearchPanel {
         let editable_scope =
             !self.revealing.get() && self.opening.borrow().is_none() && root_current;
         self.show_hidden.set_sensitive(editable_scope);
-        self.kind.set_sensitive(editable_scope);
-        let selected = usable && pages.scope.is_some() && self.list.selected_row().is_some();
-        self.copy.set_sensitive(selected);
-        let kind = self
+        self.conditions.sync(editable_scope);
+        let selected_row = self
             .list
             .selected_row()
-            .and_then(|row| pages.items.get(row.index() as usize))
-            .and_then(|item| item.reveal_kind());
+            .filter(|_| usable && pages.scope.is_some())
+            .map(|row| row.index() as usize);
+        let selected = selected_row.is_some();
+        self.copy.set_sensitive(selected);
+        let item = selected_row.and_then(|i| {
+            pages
+                .items
+                .get(i)
+                .zip(pages.paths.get(i).map(Vec::as_slice))
+        });
+        self.update_details(item);
+        let kind = item.and_then(|(item, _)| item.reveal_kind());
         self.open
             .set_sensitive(selected && root_current && kind == Some(FileKind::Regular));
         self.reveal.set_sensitive(selected && kind.is_some());
@@ -439,6 +456,7 @@ impl SearchPanel {
     }
 
     fn invalidate(&self) {
+        self.submitted.take();
         self.clear_preview();
         self.cancel_open();
         self.epoch.set(self.epoch.get().wrapping_add(1));
@@ -449,7 +467,9 @@ impl SearchPanel {
         self.refresh_selection.take();
         self.pages.replace(Pages::default());
         self.clear_rows();
-        if self.ready.get() && !self.stale.get() {
+        if self.ready.get() && !self.has_query() {
+            self.info.set_text("输入文件名或选择筛选条件。");
+        } else if self.ready.get() && !self.stale.get() {
             self.info.set_text("按 Enter 或点击「查找」。");
         }
         self.controls();
@@ -551,9 +571,7 @@ impl SearchPanel {
         self.querying.set(false);
         self.invalidate();
         self.worker.take();
-        let literal = self.entry.text();
-        self.queued
-            .set(!literal.is_empty() && literal.len() <= NameQuery::MAX_BYTES);
+        self.queued.set(self.has_query());
         match IndexWorker::start_with_hidden(self.browser.path.clone(), identity, include) {
             Ok((worker, answer)) => {
                 self.worker.replace(Some(worker));
@@ -595,9 +613,7 @@ impl SearchPanel {
         self.epoch.set(self.epoch.get().wrapping_add(1));
         self.stale.set(true);
         self.remember_selection();
-        let literal = self.entry.text();
-        self.queued
-            .set(!literal.is_empty() && literal.len() <= NameQuery::MAX_BYTES);
+        self.queued.set(self.has_query());
         self.ready.set(false);
         self.reading.set(true);
         self.info.set_text("正在刷新搜索范围…");
@@ -667,7 +683,7 @@ impl SearchPanel {
             return;
         }
         let literal = self.entry.text().to_string();
-        if literal.is_empty() {
+        if literal.is_empty() && self.conditions.read() == Filter::default() {
             return;
         }
         if literal.len() > NameQuery::MAX_BYTES {
@@ -721,18 +737,21 @@ impl SearchPanel {
         };
         let epoch = self.epoch.get();
         let generation = self.worker_generation.get();
-        let kind = match self.kind.selected() {
-            1 => SearchKind::Regular,
-            2 => SearchKind::Directory,
-            _ => SearchKind::Any,
+        // The first page fixes the age cutoff and tag revision for every
+        // subsequent cursor, including Previous returning to a cursorless page.
+        let filter = if direction == Direction::First {
+            self.conditions.read().for_index(&self.browser.path)
+        } else if let Some(filter) = self.submitted.borrow().clone() {
+            filter
+        } else {
+            return;
         };
-        let answer = self
-            .worker
-            .borrow()
-            .as_ref()
-            .map(|worker| worker.query_filtered(literal, target.start.clone(), order, kind));
+        let answer = self.worker.borrow().as_ref().map(|worker| {
+            worker.query_filtered(literal, target.start.clone(), order, filter.clone())
+        });
         let answer = match answer {
             Some(Ok(answer)) => {
+                self.submitted.replace(Some(filter));
                 #[cfg(test)]
                 TEST_SUBMITTED_QUERIES.set(TEST_SUBMITTED_QUERIES.get() + 1);
                 answer
@@ -879,7 +898,12 @@ impl SearchPanel {
             .take()
             .and_then(|(raw, saved, scroll)| {
                 let i = pages.paths.iter().position(|key| key == &raw)?;
-                (pages.items.get(i) == Some(&saved)).then_some((i, scroll))
+                let item = pages.items.get(i)?;
+                (item.identity == saved.identity
+                    && item.parent_identity == saved.parent_identity
+                    && item.regular == saved.regular
+                    && item.directory == saved.directory)
+                    .then_some((i, scroll))
             });
         drop(pages);
         self.list.unselect_all();
@@ -1505,7 +1529,10 @@ fn show(
     status: &gtk::Label,
     primary_views: &glib::WeakRef<gtk::Stack>,
     reveal_in_folder: &RevealInFolder,
+    seed: Option<(String, Filter)>,
 ) -> Option<Rc<SearchPanel>> {
+    let (text, filter) = seed.unwrap_or_default();
+    let text = text.trim(); // Match the local NameQuery parser at handoff only.
     let root = &browser.path;
     let held = browser.held.borrow();
     let identity = held.as_ref()?.identity();
@@ -1523,8 +1550,8 @@ fn show(
         .destroy_with_parent(true)
         .modal(true)
         .title(TITLE)
-        .default_width(690)
-        .default_height(390)
+        .default_width(860)
+        .default_height(500)
         .build();
     let column = gtk::Box::new(gtk::Orientation::Vertical, 8);
     column.set_margin_start(16);
@@ -1539,26 +1566,36 @@ fn show(
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let entry = gtk::Entry::builder()
         .hexpand(true)
-        .max_length(NameQuery::MAX_BYTES as i32)
-        .placeholder_text("输入文件名的一部分")
+        .max_length(NameQuery::MAX_BYTES.max(text.chars().count()) as i32)
+        .placeholder_text("输入文件名，或直接选择筛选条件")
         .build();
     entry.set_widget_name("jwm-files-index-query");
+    entry.set_text(text);
     entry.set_tooltip_text(Some(
         r"按显示名称查找，原始字节显示为 \xNN，字面反斜杠显示为 \\。",
     ));
     let search = page_button("查找", "jwm-files-index-search");
-    let kind = gtk::DropDown::from_strings(&["全部类型", "普通文件", "文件夹"]);
-    kind.set_widget_name("jwm-files-index-kind");
     let sort = gtk::CheckButton::with_label("相关度排序");
     sort.set_widget_name("jwm-files-index-relevance");
     let show_hidden = gtk::CheckButton::with_label("包含隐藏项");
     show_hidden.set_widget_name("jwm-files-index-show-hidden");
     row.append(&entry);
     row.append(&search);
-    row.append(&kind);
     row.append(&sort);
     row.append(&show_hidden);
     column.append(&row);
+    let conditions_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    column.append(&conditions_row);
+    let conditions = Conditions::new(&column, &conditions_row, filter);
+    let details = gtk::Label::builder()
+        .hexpand(true)
+        .xalign(1.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .build();
+    details.set_widget_name("jwm-files-index-details");
+    details.add_css_class("dim-label");
+    details.add_css_class("jwm-numeric");
+    conditions_row.append(&details);
     let info = gtk::Label::new(Some("正在读取此目录和子目录，索引不会写入磁盘…"));
     info.set_widget_name("jwm-files-index-status");
     info.set_xalign(0.0);
@@ -1644,12 +1681,16 @@ fn show(
         opening: RefCell::new(None),
         ready: Cell::new(false),
         stale: Cell::new(false),
-        queued: Cell::new(false),
+        queued: Cell::new(
+            text.len() <= NameQuery::MAX_BYTES && (!text.is_empty() || filter != Filter::default()),
+        ),
         closed: Cell::new(false),
         entry,
         entry_preedit: Cell::new(true),
         sort,
-        kind,
+        conditions,
+        details,
+        submitted: RefCell::default(),
         show_hidden,
         search,
         previous,
@@ -1704,13 +1745,7 @@ fn show(
             ui.change_hidden();
         }
     });
-    let weak = Rc::downgrade(&ui);
-    ui.kind.connect_selected_notify(move |_| {
-        if let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) {
-            ui.invalidate();
-            ui.submit(Direction::First);
-        }
-    });
+    ui.conditions.connect(&ui);
     let weak = Rc::downgrade(&ui);
     ui.sort.connect_toggled(move |_| {
         if let Some(ui) = weak.upgrade() {

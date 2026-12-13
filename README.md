@@ -41,6 +41,10 @@ not a new tiling paradigm and not a feature-count race.
 - Tags, per-monitor state, overview/expose, display layout UI, screenshots,
   screen/audio recording, session restore, gestures, accessibility filters,
   HDR/VRR/color-management plumbing, and direct-scanout diagnostics.
+- [Frame pacing and presentation](docs/wayland/frame-pacing.md) with
+  per-output KMS completion timings, experimental mixed-refresh scheduling
+  and opt-in asynchronous flips. Both X11 backends follow RandR refresh
+  changes and report [swap and input timings](docs/performance.md).
 - [Music and video playback](docs/media-playback.md) from the Shell Hub, with
   searchable local libraries, playlists, a native player window, and shared
   media keys / now-playing controls (`mpv` runtime).
@@ -166,6 +170,12 @@ a changed JWM-specific file is backed up as `jwm-mimeapps.list.bak`. Both X11
 and Wayland session entries set `XDG_CURRENT_DESKTOP=jwm`; log out and select
 the updated JWM session after installing if your current session lacks it.
 
+The source installer also builds **JWM Files**, its index service
+`jwm-contentd`, and the native `jwm-video` executable used to reopen Knowledge
+citations with selected audio or subtitle tracks. These use the checked-out
+source and each crate's lockfile. The Debian/Ubuntu bootstrap installs the
+GStreamer development libraries and playback plugins, Poppler tools, and qpdf.
+
 JWM can initialize **JWM Files** as its local-folder default when a JWM session
 starts and Files is installed. The folder preference lives in `jwm-mimeapps.list`.
 Existing user directory choices take precedence. Turning automatic association
@@ -198,6 +208,8 @@ Wayland physical-output acceptance is tracked separately from nested tests.
 The source installer also installs all 14 bundled static PNG wallpapers into
 `~/.config/jwm/wallpapers/` (or `$XDG_CONFIG_HOME/jwm/wallpapers/`). Open the
 wallpaper picker with **Alt+Ctrl+W** to choose them alongside your own images.
+Choose **Import 24-hour wallpaper folder…** to pack 24 images into a
+[time-based Dynamic Desktop HEIC](docs/wallpaper.md#24-hour-dynamic-desktop).
 To install or refresh only those pictures without compiling:
 
 ```bash
@@ -465,6 +477,10 @@ jwm-remote ssh user@desktop --grab-input --monitor DP-0
 
 Click the viewer to take control; press **Ctrl+Super+F12** (Super is the Win
 key) to release the local keyboard and pointer.
+
+Press **Alt+R** and open **Remote Control**. Set a computer’s **Image quality**
+with the row arrows, then press **Enter** to connect. The Shell Hub opens the same list of saved and recently seen
+computers with their TCP reachability. See [binding it to Super+R](docs/remote-control.md#remote-control-hub).
 
 Nothing is copied, kept or opened on the LAN, and closing the viewer stops the
 host. Both machines need the same `jwm-remote` version. For a standing host

@@ -23,9 +23,14 @@ CREATE TABLE entries(
     parent_identity BLOB NOT NULL CHECK (typeof(parent_identity) = 'blob' AND length(parent_identity)=16),
     directory INTEGER NOT NULL CHECK (directory in (0, 1)),
     regular INTEGER NOT NULL CHECK (regular in (0, 1)),
+    bytes INTEGER CHECK (bytes IS NULL OR (regular AND bytes>=0)),
+    mtime_sec INTEGER,
+    mtime_nsec INTEGER CHECK (mtime_nsec BETWEEN 0 AND 999999999),
+    CHECK ((mtime_sec IS NULL) = (mtime_nsec IS NULL)),
     UNIQUE (root_id, raw_key)
 );
 CREATE INDEX entries_by_parent ON entries(root_id, parent_key);
+CREATE INDEX entries_by_identity ON entries(root_id, item_identity);
 CREATE VIRTUAL TABLE names USING fts5(
     folded, content='entries', content_rowid='id', tokenize='trigram case_sensitive 1'
 );

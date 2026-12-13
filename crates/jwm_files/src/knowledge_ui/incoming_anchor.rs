@@ -21,6 +21,7 @@ impl TabState {
     pub(crate) fn for_excerpt(id: String) -> Self {
         Self {
             active: true,
+            show_collected: true,
             incoming_excerpt: Some(id),
             ..Self::default()
         }

@@ -8,6 +8,7 @@ use std::{
         fs::{PermissionsExt, symlink},
     },
     path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -19,10 +20,20 @@ impl Fixture {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("jwm-trash-test-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        // Parallel fixtures may observe the same clock tick.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let pid = std::process::id();
+        let parent = std::env::temp_dir();
+        for _ in 0..32 {
+            let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("jwm-trash-test-{pid}-{nonce}-{ticket}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("failed to create trash test fixture: {error}"),
+            }
+        }
+        panic!("failed to allocate a unique trash test fixture");
     }
 
     fn populate(&self) {

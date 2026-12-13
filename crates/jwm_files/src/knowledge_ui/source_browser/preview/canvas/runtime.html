@@ -1,0 +1,3461 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root {
+  --bg: #ffffff;
+  --surface: #f8fafc;
+  --surface-2: #f1f5f9;
+  --ink: #0f172a;
+  --ink-2: #334155;
+  --muted: #64748b;
+  --line: #e2e8f0;
+  --line-strong: #cbd5e1;
+  --accent: #087f74;
+  --accent-soft: #e6f4f1;
+  --accent-ink: #ffffff;
+  --blue: #2563eb;
+  --green: #16a34a;
+  --amber: #d97706;
+  --red: #dc2626;
+  --diff-added: rgba(22, 163, 74, 0.14);
+  --diff-removed: rgba(220, 38, 38, 0.14);
+  --violet: #7c3aed;
+  --cyan: #0891b2;
+  --radius: 10px;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+[data-theme="dark"] {
+  --bg: #0f161d;
+  --surface: #151f29;
+  --surface-2: #1c2936;
+  --ink: #eef4fa;
+  --ink-2: #cbd5e1;
+  --muted: #94a3b8;
+  --line: #243342;
+  --line-strong: #334659;
+  --accent: #2dd4bf;
+  --accent-soft: rgba(45, 212, 191, 0.14);
+  --accent-ink: #042f2e;
+  --blue: #60a5fa;
+  --green: #4ade80;
+  --amber: #fbbf24;
+  --red: #f87171;
+  --diff-added: rgba(74, 222, 128, 0.14);
+  --diff-removed: rgba(248, 113, 113, 0.14);
+  --violet: #a78bfa;
+  --cyan: #22d3ee;
+}
+* { box-sizing: border-box; }
+/* Do NOT set `overscroll-behavior: contain/none` on html or body inside this iframe:
+   WebKitGTK (Tauri Linux) drops subframe mouse-wheel scrolling when root/body has
+   overscroll-behavior containment, leaving only scrollbar dragging working.
+   Scroll chaining into the parent library page is contained on the host preview pane. */
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
+}
+html[data-scale="sm"] body { font-size: 12.8px; }
+html[data-scale="sm"] .cc-text { font-size: 12.6px; }
+html[data-scale="sm"] .cc-table { font-size: 11.8px; }
+html[data-scale="lg"] body { font-size: 15.5px; }
+html[data-scale="lg"] .cc-text { font-size: 15px; }
+html[data-scale="lg"] .cc-table { font-size: 13.8px; }
+#root {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 20px 24px 44px;
+  transition: max-width .16s ease;
+}
+html[data-width="full"] #root {
+  max-width: none;
+}
+.cc-h1 { font-size: 23px; font-weight: 700; line-height: 1.3; margin: 0; letter-spacing: -0.02em; color: var(--ink); }
+.cc-h2 { font-size: 17px; font-weight: 670; line-height: 1.35; margin: 4px 0 0; padding-bottom: 6px; border-bottom: 1px solid var(--line); color: var(--ink); }
+.cc-h3 { font-size: 14.5px; font-weight: 650; line-height: 1.4; margin: 2px 0 0; color: var(--ink); }
+.cc-h4 { font-size: 13px; font-weight: 650; line-height: 1.4; margin: 0; color: var(--ink-2); }
+.cc-text { margin: 0; font-size: 13.8px; line-height: 1.65; color: var(--ink-2); }
+.cc-text.tone-primary { color: var(--ink); }
+.cc-text.tone-secondary, .cc-text.tone-muted, .cc-text.tone-dimmed { color: var(--muted); font-size: 12.6px; }
+.cc-text.tone-tertiary, .cc-text.tone-quaternary { color: var(--muted); opacity: 0.82; font-size: 12px; }
+.cc-text.tone-accent { color: var(--accent); }
+.cc-text.tone-success { color: var(--green); }
+.cc-text.tone-warning { color: var(--amber); }
+.cc-text.tone-danger, .cc-text.tone-error { color: var(--red); }
+.cc-text.is-mono { font-family: var(--mono); }
+
+.cc-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font: 500 12.5px/1.2 var(--sans);
+  padding: 6px 12px;
+  min-height: 30px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: background .14s, border-color .14s, color .14s, box-shadow .14s;
+  white-space: nowrap;
+}
+.cc-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--ink);
+  background: var(--surface-2);
+}
+.cc-btn.variant-primary, .cc-btn.variant-filled, .cc-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(8, 127, 116, 0.22);
+}
+.cc-btn.variant-primary:hover:not(:disabled), .cc-btn.variant-filled:hover:not(:disabled) {
+  filter: brightness(1.06);
+  color: var(--accent-ink);
+}
+.cc-btn.variant-ghost, .cc-btn.variant-subtle {
+  background: transparent;
+  border-color: transparent;
+}
+.cc-btn.variant-ghost:hover:not(:disabled), .cc-btn.variant-subtle:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.cc-btn.variant-danger {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+.cc-btn.size-sm, .cc-btn.size-xs { padding: 4px 9px; min-height: 26px; font-size: 12px; }
+.cc-btn.size-lg { padding: 8px 16px; min-height: 36px; font-size: 13.5px; }
+.cc-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.cc-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+.cc-card.is-borderless {
+  background: transparent;
+  border-color: transparent;
+  padding: 0;
+}
+.cc-card-head {
+  font-weight: 650;
+  font-size: 13.5px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cc-card-head.is-collapsible { cursor: pointer; user-select: none; }
+.cc-card-head.is-collapsed { margin-bottom: 0; padding-bottom: 0; border-bottom: 0; }
+.cc-card-head-main { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.cc-card-head-trailing { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--muted); font-weight: 500; font-size: 12px; }
+.cc-card-foot {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.cc-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg);
+}
+.cc-table-wrap.is-sticky-scroll {
+  max-height: 70vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.cc-table-wrap.is-unframed {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.cc-row-tone-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  margin-right: 7px;
+  vertical-align: middle;
+}
+.cc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.8px;
+  line-height: 1.5;
+}
+.cc-table th.is-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.cc-table th {
+  text-align: left;
+  padding: 9px 12px;
+  font-weight: 650;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.cc-table th.is-sortable { cursor: pointer; user-select: none; }
+.cc-table th.is-sortable:hover { color: var(--ink); }
+.cc-table td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-2);
+  vertical-align: top;
+}
+.cc-table.is-striped tbody tr:nth-child(even) td { background: rgba(148, 163, 184, 0.04); }
+.cc-table tbody tr:last-child td { border-bottom: 0; }
+.cc-table tbody tr:hover td { background: var(--accent-soft); }
+.cc-float-bar {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.cc-scroll-top {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink);
+  font: 600 11.5px/1.3 var(--sans);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+  cursor: pointer;
+  opacity: 0.92;
+  transition: border-color .14s, color .14s, transform .14s;
+}
+.cc-scroll-top:hover { border-color: var(--accent); color: var(--accent); transform: translateY(-1px); }
+.cc-scroll-top[hidden] { display: none; }
+.cc-toc-pop {
+  position: fixed;
+  right: 16px;
+  bottom: 52px;
+  z-index: 35;
+  width: min(300px, calc(100vw - 32px));
+  max-height: 55vh;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cc-toc-pop[hidden] { display: none; }
+.cc-toc-item {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font: 500 12px/1.35 var(--sans);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cc-toc-item.is-h3 { padding-left: 18px; font-size: 11.5px; color: var(--muted); }
+.cc-toc-item:hover { background: var(--surface-2); color: var(--accent); }
+.cc-find-bar {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+}
+.cc-find-bar[hidden] { display: none; }
+.cc-find-bar input {
+  width: 190px;
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font: 12.5px/1.3 var(--sans);
+}
+.cc-find-bar input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+.cc-find-count { font: 500 11px/1 var(--mono); color: var(--muted); min-width: 44px; text-align: center; }
+mark.cc-find-hl { background: rgba(250, 204, 21, 0.42); color: inherit; border-radius: 2px; padding: 0 1px; }
+mark.cc-find-hl.is-cur { background: #f59e0b; color: #0f172a; box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.6); }
+#root img:not([data-no-zoom]) { cursor: zoom-in; }
+.cc-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.82);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  cursor: zoom-out;
+}
+.cc-lightbox[hidden] { display: none; }
+.cc-lightbox img {
+  max-width: 94vw;
+  max-height: 84vh;
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+  cursor: default;
+}
+.cc-lightbox-cap { color: #e2e8f0; font: 500 12.5px/1.4 var(--sans); text-align: center; max-width: 80vw; }
+.cc-table td.is-num, .cc-table th.is-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-family: var(--mono);
+  font-size: 12.2px;
+}
+.cc-table td:first-child { font-weight: 500; color: var(--ink); }
+
+.cc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  border: 1px solid var(--line);
+}
+.cc-badge.tone-accent, .cc-badge.tone-info { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.cc-badge.tone-success { background: rgba(22, 163, 74, 0.14); color: var(--green); border-color: transparent; }
+.cc-badge.tone-warning { background: rgba(217, 119, 6, 0.14); color: var(--amber); border-color: transparent; }
+.cc-badge.tone-danger, .cc-badge.tone-error { background: rgba(220, 38, 38, 0.14); color: var(--red); border-color: transparent; }
+.cc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font: 500 12px/1.3 var(--sans);
+  background: var(--surface);
+  color: var(--ink-2);
+  border: 1px solid var(--line-strong);
+  white-space: nowrap;
+}
+button.cc-pill { cursor: pointer; transition: background .14s, border-color .14s, color .14s; }
+button.cc-pill:hover:not(:disabled) { border-color: var(--accent); color: var(--ink); background: var(--surface-2); }
+.cc-pill.is-active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.cc-pill.size-sm { padding: 1px 7px; font-size: 11px; border-color: transparent; background: var(--surface-2); }
+.cc-pill:disabled { opacity: 0.45; cursor: not-allowed; }
+.cc-pill-kbd { font: 500 10.5px/1 var(--mono); opacity: 0.7; margin-left: 2px; }
+.cc-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.cc-icon-btn.size-sm { width: 18px; height: 18px; font-size: 11px; }
+.cc-icon-btn.variant-circle { border-radius: 999px; background: var(--surface-2); }
+.cc-icon-btn:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
+.cc-icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.cc-collapsible-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font: 500 13px/1.4 var(--sans);
+  cursor: pointer;
+  text-align: left;
+}
+.cc-collapsible-head:hover { background: var(--surface-2); }
+.cc-collapsible-body { padding: 4px 0 6px 20px; }
+.cc-diff { font: 12px/1.55 var(--mono); overflow-x: auto; }
+.cc-diff-line { display: flex; align-items: baseline; padding: 0 10px 0 0; white-space: pre; }
+.cc-diff-line.is-added { background: var(--diff-added); }
+.cc-diff-line.is-removed { background: var(--diff-removed); }
+.cc-diff-strip { width: 3px; align-self: stretch; flex: none; margin-right: 6px; }
+.cc-diff-line.is-added .cc-diff-strip { background: var(--green); }
+.cc-diff-line.is-removed .cc-diff-strip { background: var(--red); }
+.cc-diff-ln { width: 40px; text-align: right; padding-right: 10px; color: var(--muted); user-select: none; flex: none; font-variant-numeric: tabular-nums; }
+.cc-diff-line.is-added .cc-diff-ln.is-colored { color: var(--green); }
+.cc-diff-line.is-removed .cc-diff-ln.is-colored { color: var(--red); }
+.cc-diff-code { flex: 1; color: var(--ink); }
+.cc-todo-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font: 13px/1.45 var(--sans);
+  text-align: left;
+  cursor: pointer;
+}
+.cc-todo-row:hover { background: var(--surface-2); }
+.cc-todo-row.is-dimmed { opacity: 0.45; }
+.cc-usage-track { display: flex; gap: 2px; width: 100%; height: 8px; border-radius: 999px; overflow: hidden; background: var(--surface-2); }
+
+.cc-callout {
+  padding: 11px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-left: 3.5px solid var(--accent);
+  background: var(--surface);
+  font-size: 13px;
+}
+.cc-callout.tone-warning { border-left-color: var(--amber); }
+.cc-callout.tone-danger, .cc-callout.tone-error { border-left-color: var(--red); }
+.cc-callout.tone-success { border-left-color: var(--green); }
+.cc-callout-title { font-weight: 650; margin-bottom: 4px; color: var(--ink); }
+
+.cc-stat {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cc-stat-label { font-size: 11.5px; color: var(--muted); font-weight: 550; }
+.cc-stat-value { font-size: 22px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; line-height: 1.25; }
+.cc-stat-value.tone-success { color: var(--green); }
+.cc-stat-value.tone-warning { color: var(--amber); }
+.cc-stat-value.tone-danger, .cc-stat-value.tone-error { color: var(--red); }
+.cc-stat-value.tone-info, .cc-stat-value.tone-accent { color: var(--blue); }
+.cc-stat-delta { font-size: 12px; font-weight: 600; color: var(--muted); }
+.cc-stat-delta.tone-success, .cc-stat-delta.tone-up { color: var(--green); }
+.cc-stat-delta.tone-danger, .cc-stat-delta.tone-down { color: var(--red); }
+
+.cc-divider { border: 0; border-top: 1px solid var(--line); margin: 4px 0; width: 100%; }
+.cc-code {
+  font: 12.2px/1.45 var(--mono);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 1px 5px;
+  color: var(--ink);
+}
+.cc-pre-wrap {
+  position: relative;
+}
+.cc-pre-copy {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+}
+.cc-pre {
+  font: 12.2px/1.55 var(--mono);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 0;
+  color: var(--ink);
+}
+
+.cc-input, .cc-select, .cc-textarea {
+  font: 13px/1.4 var(--sans);
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink);
+  min-height: 31px;
+}
+.cc-input:focus, .cc-select:focus, .cc-textarea:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+.cc-progress {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.cc-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width .2s ease;
+}
+
+.cc-chart-box {
+  position: relative;
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 12px 14px 10px;
+}
+.cc-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.cc-chart-title { font-size: 13px; font-weight: 650; color: var(--ink); }
+.cc-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+}
+.cc-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.8px;
+  color: var(--ink-2);
+  background: transparent;
+  border: 0;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.cc-legend-item:hover { background: var(--surface-2); }
+.cc-legend-item.is-hidden { opacity: 0.38; text-decoration: line-through; }
+.cc-legend-swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.cc-chart-svg-wrap { position: relative; width: 100%; }
+.cc-chart-svg { width: 100%; display: block; overflow: visible; }
+.cc-chart-tip {
+  position: absolute;
+  pointer-events: none;
+  z-index: 10;
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  padding: 7px 10px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+  font-size: 11.8px;
+  min-width: 130px;
+  white-space: nowrap;
+}
+[data-theme="dark"] .cc-chart-tip {
+  background: #131d27;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.cc-chart-tip-head { font-weight: 650; color: var(--ink); margin-bottom: 4px; border-bottom: 1px solid var(--line); padding-bottom: 3px; }
+.cc-chart-tip-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; line-height: 1.55; }
+.cc-chart-tip-name { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-2); }
+.cc-chart-tip-val { font-family: var(--mono); font-weight: 600; color: var(--ink); }
+
+.cc-table-head-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 4px 8px 0;
+}
+.cc-mini-action {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font: 500 11px/1.35 var(--sans);
+  cursor: pointer;
+  transition: border-color .14s, color .14s, background .14s;
+}
+.cc-mini-action:hover { border-color: var(--accent); color: var(--ink); background: var(--surface-2); }
+.cc-chart-tools { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+@media print {
+  .cc-float-bar, .cc-toc-pop, .cc-find-bar, .cc-lightbox, .cc-scroll-top, .cc-mini-action, .cc-chart-tools { display: none !important; }
+  html, body { background: #fff !important; color: #0f172a !important; }
+  #root { max-width: none !important; padding: 0 !important; }
+  .cc-table-wrap.is-sticky-scroll { max-height: none !important; overflow: visible !important; }
+  .cc-card, .cc-chart-box, .cc-stat { break-inside: avoid; page-break-inside: avoid; }
+}
+.cc-error-box {
+  margin: 16px;
+  padding: 14px 16px;
+  border-radius: 9px;
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  background: rgba(220, 38, 38, 0.06);
+  color: var(--red);
+  font-size: 13px;
+}
+.cc-error-box pre {
+  margin: 8px 0 0;
+  font: 11.8px/1.5 var(--mono);
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+
+(function(){
+  'use strict';
+
+  // ---- Minimal Reactive VDOM + Hooks Runtime ----
+  const __Fragment = Symbol('Fragment');
+  const SVG_TAGS = new Set(['svg','path','circle','ellipse','rect','line','polyline','polygon','g','text','tspan','defs','linearGradient','radialGradient','stop','clipPath','marker','use','mask','pattern']);
+  const SVG_CAMEL_ATTRS = new Set([
+    'viewBox','preserveAspectRatio','gradientUnits','gradientTransform','patternUnits','patternContentUnits',
+    'patternTransform','clipPathUnits','maskUnits','maskContentUnits','markerUnits','markerWidth','markerHeight',
+    'refX','refY','stdDeviation','baseFrequency','numOctaves','targetX','targetY','kernelMatrix','edgeMode',
+    'tableValues','spreadMethod','startOffset','textLength','lengthAdjust','pathLength'
+  ]);
+  function normalizeSvgAttr(k) {
+    if (SVG_CAMEL_ATTRS.has(k) || k.includes('-') || k.includes(':')) return k;
+    return k.replace(/[A-Z]/g, m => '-' + m.toLowerCase());
+  }
+  const UNITLESS_CSS = new Set(['opacity','zIndex','fontWeight','lineHeight','flex','flexGrow','flexShrink','order','zoom','fillOpacity','strokeOpacity','strokeWidth']);
+  const CHART_COLORS = ['#087f74','#2563eb','#e11d48','#d97706','#7c3aed','#0891b2','#16a34a','#db2777','#4f46e5','#ea580c'];
+
+  function __h(type, props) {
+    const rawChildren = [];
+    for (let i = 2; i < arguments.length; i++) rawChildren.push(arguments[i]);
+    const children = flattenChildren(rawChildren);
+    const p = props ? Object.assign({}, props) : {};
+    if (children.length === 1) p.children = children[0];
+    else if (children.length > 1) p.children = children;
+    return { $$vnode: true, type, props: p, children };
+  }
+
+  function flattenChildren(arr, out = []) {
+    for (const item of arr) {
+      if (item === null || item === undefined || typeof item === 'boolean') continue;
+      if (Array.isArray(item)) flattenChildren(item, out);
+      else out.push(item);
+    }
+    return out;
+  }
+
+  // Hook state store keyed by component instance path
+  const hookStore = new Map();
+  let currentPath = '';
+  let currentHookIdx = 0;
+  let pendingEffects = [];
+  let renderScheduled = false;
+  let rootComponent = null;
+  let rootEl = null;
+  let activeAssetBaseUrl = '';
+
+  function resolveAssetUrl(rawSrc) {
+    const s = String(rawSrc ?? '').trim();
+    if (!s || !activeAssetBaseUrl) return s;
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(s)) return s;
+    try {
+      return new URL(s, activeAssetBaseUrl).href;
+    } catch {
+      return s;
+    }
+  }
+
+  function scheduleRender() {
+    if (renderScheduled) return;
+    renderScheduled = true;
+    queueMicrotask(() => {
+      renderScheduled = false;
+      renderApp();
+    });
+  }
+
+  function getHooks(path) {
+    let entry = hookStore.get(path);
+    if (!entry) { entry = { hooks: [], active: true }; hookStore.set(path, entry); }
+    entry.active = true;
+    return entry.hooks;
+  }
+
+  function useState(initial) {
+    const path = currentPath;
+    const idx = currentHookIdx++;
+    const hooks = getHooks(path);
+    if (!(idx in hooks)) {
+      const val = typeof initial === 'function' ? initial() : initial;
+      const setter = (next) => {
+        const h = getHooks(path);
+        const slot = h[idx];
+        if (!slot) return;
+        const prev = slot.value;
+        const nextVal = typeof next === 'function' ? next(prev) : next;
+        if (!Object.is(prev, nextVal)) {
+          slot.value = nextVal;
+          scheduleRender();
+        }
+      };
+      hooks[idx] = { value: val, setter };
+    }
+    return [hooks[idx].value, hooks[idx].setter];
+  }
+
+  function useReducer(reducer, initArg, initFn) {
+    const reducerRef = useRef(reducer);
+    reducerRef.current = reducer;
+    const [state, setState] = useState(() => initFn ? initFn(initArg) : initArg);
+    const dispatchRef = useRef(null);
+    if (!dispatchRef.current) {
+      dispatchRef.current = (action) => setState(prev => reducerRef.current(prev, action));
+    }
+    return [state, dispatchRef.current];
+  }
+
+  function depsChanged(prev, next) {
+    if (!prev || !next || prev.length !== next.length) return true;
+    for (let i = 0; i < prev.length; i++) if (!Object.is(prev[i], next[i])) return true;
+    return false;
+  }
+
+  function useMemo(factory, deps) {
+    const hooks = getHooks(currentPath);
+    const idx = currentHookIdx++;
+    const prev = hooks[idx];
+    if (!prev || depsChanged(prev.deps, deps)) {
+      const value = factory();
+      hooks[idx] = { value, deps };
+      return value;
+    }
+    return prev.value;
+  }
+
+  function useCallback(fn, deps) {
+    return useMemo(() => fn, deps);
+  }
+
+  function useRef(initial) {
+    const hooks = getHooks(currentPath);
+    const idx = currentHookIdx++;
+    if (!(idx in hooks)) hooks[idx] = { current: initial };
+    return hooks[idx];
+  }
+
+  function useEffect(fn, deps) {
+    const hooks = getHooks(currentPath);
+    const idx = currentHookIdx++;
+    const prev = hooks[idx];
+    if (!prev || !deps || depsChanged(prev.deps, deps)) {
+      pendingEffects.push(() => {
+        if (prev && typeof prev.cleanup === 'function') { try { prev.cleanup(); } catch {} }
+        const cleanup = fn();
+        hooks[idx] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null };
+      });
+    }
+  }
+
+  function useId() {
+    const path = currentPath;
+    const idx = currentHookIdx++;
+    return 'cc-id-' + path.replace(/[^a-zA-Z0-9_-]/g, '_') + '-' + idx;
+  }
+
+  function useCanvasState(key, initial) {
+    // Supports both useCanvasState(initial) and useCanvasState(key, initial)
+    return arguments.length >= 2 ? useState(initial) : useState(key);
+  }
+
+  function dispatchCanvasAction(action) {
+    if (!action || typeof action !== 'object') return;
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'tsx-preview-action', id: activePreviewId, action }, '*');
+      }
+    } catch {}
+  }
+
+  function useCanvasAction() {
+    return dispatchCanvasAction;
+  }
+
+  function mergeStyle(base, override) {
+    return Object.assign({}, base, override);
+  }
+
+  function createContext(defaultValue) {
+    const ctx = { _value: defaultValue, Provider: function Provider(props) {
+      const prev = ctx._value;
+      ctx._value = props.value;
+      const out = props.children;
+      // Restore after children render in mountVNode via marker
+      return { $$vnode: true, type: __Fragment, props: {}, children: flattenChildren([out]), _ctxRestore: [ctx, prev] };
+    }};
+    return ctx;
+  }
+  function useContext(ctx) { return ctx ? ctx._value : undefined; }
+  function memo(comp) { return comp; }
+  function forwardRef(fn) { return (props) => fn(props, props && props.ref); }
+  function useTransition() { return [false, (fn) => { if (typeof fn === 'function') fn(); }]; }
+  function useDeferredValue(value) { return value; }
+  function isValidElement(el) { return Boolean(el && typeof el === 'object' && el.$$vnode); }
+  function cloneElement(el, extraProps) {
+    if (!isValidElement(el)) return el;
+    const nextProps = Object.assign({}, el.props, extraProps || {});
+    const extraChildren = [];
+    for (let i = 2; i < arguments.length; i++) extraChildren.push(arguments[i]);
+    const children = extraChildren.length ? flattenChildren(extraChildren) : el.children;
+    if (extraChildren.length) {
+      if (children.length === 1) nextProps.children = children[0];
+      else if (children.length > 1) nextProps.children = children;
+      else delete nextProps.children;
+    }
+    return { $$vnode: true, type: el.type, props: nextProps, children };
+  }
+  class Component {
+    constructor(props) { this.props = props || {}; this.state = {}; }
+    setState(partial, cb) {
+      const next = typeof partial === 'function' ? partial(this.state, this.props) : partial;
+      if (next && typeof next === 'object') this.state = Object.assign({}, this.state, next);
+      scheduleRender();
+      if (typeof cb === 'function') queueMicrotask(cb);
+    }
+    forceUpdate(cb) { scheduleRender(); if (typeof cb === 'function') queueMicrotask(cb); }
+  }
+  Component.prototype.isReactComponent = {};
+  class PureComponent extends Component {}
+
+  function applyStyle(el, style) {
+    if (!style) return;
+    if (typeof style === 'string') { el.setAttribute('style', style); return; }
+    for (const [k, v] of Object.entries(style)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k.startsWith('--')) { el.style.setProperty(k, String(v)); continue; }
+      const val = typeof v === 'number' && !UNITLESS_CSS.has(k) ? v + 'px' : String(v);
+      el.style[k] = val;
+    }
+  }
+
+  function mountVNode(vnode, path, inSvg) {
+    if (vnode === null || vnode === undefined || typeof vnode === 'boolean') return null;
+    if (typeof vnode === 'string' || typeof vnode === 'number') return document.createTextNode(String(vnode));
+    if (Array.isArray(vnode)) {
+      const frag = document.createDocumentFragment();
+      vnode.forEach((child, idx) => {
+        const key = child && child.props && child.props.key != null ? 'k:' + child.props.key : idx;
+        const dom = mountVNode(child, path + '/' + key, inSvg);
+        if (dom) frag.appendChild(dom);
+      });
+      return frag;
+    }
+    if (!vnode.$$vnode) return document.createTextNode(String(vnode));
+
+    const { type, props, children } = vnode;
+    if (type === __Fragment) {
+      const frag = document.createDocumentFragment();
+      children.forEach((child, idx) => {
+        const key = child && child.props && child.props.key != null ? 'k:' + child.props.key : idx;
+        const dom = mountVNode(child, path + '/' + key, inSvg);
+        if (dom) frag.appendChild(dom);
+      });
+      if (vnode._ctxRestore) vnode._ctxRestore[0]._value = vnode._ctxRestore[1];
+      return frag;
+    }
+
+    if (typeof type === 'function') {
+      const prevPath = currentPath, prevIdx = currentHookIdx;
+      const fnName = type.name || 'Comp';
+      currentPath = path + ':' + fnName;
+      currentHookIdx = 0;
+      let rendered;
+      let classInst = null;
+      try {
+        if (type.prototype && type.prototype.isReactComponent) {
+          const hooks = getHooks(currentPath);
+          classInst = hooks[0] && hooks[0].__classInst;
+          if (!classInst || !(classInst instanceof type)) {
+            classInst = new type(props || {});
+            hooks[0] = { __classInst: classInst };
+          } else {
+            classInst.props = props || {};
+          }
+          rendered = typeof classInst.render === 'function' ? classInst.render() : null;
+        } else {
+          rendered = type(props || {});
+        }
+      } finally {
+        currentPath = prevPath;
+        currentHookIdx = prevIdx;
+      }
+      const isBoundary = Boolean(classInst && (typeof type.getDerivedStateFromError === 'function' || typeof classInst.componentDidCatch === 'function'));
+      if (isBoundary) {
+        try {
+          return mountVNode(rendered, path + ':' + fnName, inSvg);
+        } catch (err) {
+          if (typeof type.getDerivedStateFromError === 'function') {
+            const nextState = type.getDerivedStateFromError(err);
+            if (nextState && typeof nextState === 'object') {
+              classInst.state = Object.assign({}, classInst.state, nextState);
+            }
+          }
+          if (typeof classInst.componentDidCatch === 'function') {
+            try { classInst.componentDidCatch(err, { componentStack: path + ':' + fnName }); } catch {}
+          }
+          const fallback = typeof classInst.render === 'function' ? classInst.render() : null;
+          return mountVNode(fallback, path + ':' + fnName + ':fallback', inSvg);
+        }
+      }
+      return mountVNode(rendered, path + ':' + fnName, inSvg);
+    }
+
+    const isSvg = inSvg || type === 'svg' || SVG_TAGS.has(type);
+    const el = isSvg
+      ? document.createElementNS('http://www.w3.org/2000/svg', type)
+      : document.createElement(type);
+
+    let deferredSelectValue;
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (k === 'children' || k === 'key' || v === undefined || v === null) continue;
+        if (k === 'ref') {
+          if (typeof v === 'function') v(el);
+          else if (typeof v === 'object') v.current = el;
+          continue;
+        }
+        if (k === 'style') { applyStyle(el, v); continue; }
+        if (k === 'className' || k === 'class') {
+          if (isSvg) el.setAttribute('class', String(v));
+          else el.className = String(v);
+          continue;
+        }
+        if (k === 'htmlFor') { el.setAttribute('for', String(v)); continue; }
+        if (k === 'dangerouslySetInnerHTML' && v && v.__html != null) {
+          el.innerHTML = String(v.__html);
+          continue;
+        }
+        if (k.startsWith('on') && typeof v === 'function') {
+          const ev = k.slice(2).toLowerCase();
+          if (ev === 'doubleclick') el.addEventListener('dblclick', v);
+          else if (ev === 'change' && (type === 'input' || type === 'textarea') && props.type !== 'checkbox' && props.type !== 'radio') {
+            el.addEventListener('input', v);
+            el.addEventListener('change', v);
+          } else {
+            el.addEventListener(ev, v);
+          }
+          continue;
+        }
+        if (typeof v === 'boolean') {
+          if (k === 'defaultChecked') {
+            try { el.defaultChecked = v; el.checked = v; } catch {}
+            if (v) el.setAttribute('checked', '');
+            continue;
+          }
+          if (v) el.setAttribute(k, '');
+          if (!isSvg && k in el) { try { el[k] = v; } catch {} }
+          continue;
+        }
+        if (!isSvg && (k === 'value' || k === 'checked' || k === 'selected' || k === 'defaultValue')) {
+          if (type === 'select' && (k === 'value' || k === 'defaultValue')) {
+            deferredSelectValue = String(v);
+            continue;
+          }
+          if (k === 'defaultValue') { el.defaultValue = String(v); continue; }
+          try { el[k] = v; } catch {}
+          if (k === 'value') el.setAttribute('value', String(v));
+          continue;
+        }
+        const attrName = isSvg ? normalizeSvgAttr(k) : k.toLowerCase();
+        const attrVal = (!isSvg && (attrName === 'src' || attrName === 'poster') && (type === 'img' || type === 'video' || type === 'audio' || type === 'source'))
+          ? resolveAssetUrl(v)
+          : String(v);
+        el.setAttribute(attrName, attrVal);
+      }
+    }
+
+    children.forEach((child, idx) => {
+      const key = child && child.props && child.props.key != null ? 'k:' + child.props.key : idx;
+      const dom = mountVNode(child, path + '/' + key, isSvg);
+      if (dom) el.appendChild(dom);
+    });
+    if (deferredSelectValue !== undefined) {
+      try { el.value = deferredSelectValue; } catch {}
+      const opts = el.children || [];
+      for (let oi = 0; oi < opts.length; oi++) {
+        const opt = opts[oi];
+        const optVal = opt && typeof opt.getAttribute === 'function' ? opt.getAttribute('value') : (opt ? opt.value : undefined);
+        if (optVal === deferredSelectValue) {
+          try { opt.selected = true; } catch {}
+          if (typeof opt.setAttribute === 'function') opt.setAttribute('selected', '');
+        }
+      }
+    }
+    return el;
+  }
+
+  function captureFocusState(container) {
+    try {
+      const ae = document.activeElement;
+      if (!ae || !container || typeof container.querySelectorAll !== 'function') return null;
+      const tag = ae.tagName ? ae.tagName.toUpperCase() : '';
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return null;
+      const nodes = container.querySelectorAll(tag);
+      let idx = -1;
+      for (let i = 0; i < nodes.length; i++) {
+        if (nodes[i] === ae) { idx = i; break; }
+      }
+      if (idx < 0) return null;
+      return {
+        tag,
+        idx,
+        selStart: typeof ae.selectionStart === 'number' ? ae.selectionStart : null,
+        selEnd: typeof ae.selectionEnd === 'number' ? ae.selectionEnd : null,
+        selDir: ae.selectionDirection || undefined,
+      };
+    } catch { return null; }
+  }
+
+  function restoreFocusState(container, state) {
+    if (!state || !container || typeof container.querySelectorAll !== 'function') return;
+    try {
+      const nodes = container.querySelectorAll(state.tag);
+      const target = nodes[state.idx];
+      if (!target || typeof target.focus !== 'function') return;
+      target.focus({ preventScroll: true });
+      if (state.selStart !== null && state.selEnd !== null && typeof target.setSelectionRange === 'function') {
+        try { target.setSelectionRange(state.selStart, state.selEnd, state.selDir); } catch {}
+      }
+    } catch {}
+  }
+
+  function captureScrollStates(container) {
+    if (!container || typeof container.querySelectorAll !== 'function') return [];
+    try {
+      const wraps = container.querySelectorAll('.cc-table-wrap');
+      const states = [];
+      for (let i = 0; i < wraps.length; i++) {
+        const w = wraps[i];
+        if (w.scrollTop || w.scrollLeft) states.push([i, w.scrollTop || 0, w.scrollLeft || 0]);
+      }
+      return states;
+    } catch { return []; }
+  }
+
+  function restoreScrollStates(container, states) {
+    if (!states || !states.length || !container || typeof container.querySelectorAll !== 'function') return;
+    try {
+      const wraps = container.querySelectorAll('.cc-table-wrap');
+      for (const [idx, top, left] of states) {
+        if (wraps[idx]) { wraps[idx].scrollTop = top; wraps[idx].scrollLeft = left; }
+      }
+    } catch {}
+  }
+
+  function captureCanvasSnapshots(container) {
+    if (!container || typeof container.querySelectorAll !== 'function') return [];
+    try {
+      const nodes = container.querySelectorAll('canvas');
+      const snaps = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const c = nodes[i];
+        if (c && c.width > 0 && c.height > 0 && typeof c.getContext === 'function') snaps.push([i, c]);
+      }
+      return snaps;
+    } catch { return []; }
+  }
+
+  function restoreCanvasSnapshots(container, snaps) {
+    if (!snaps || !snaps.length || !container || typeof container.querySelectorAll !== 'function') return;
+    try {
+      const nodes = container.querySelectorAll('canvas');
+      for (const [idx, oldC] of snaps) {
+        const nextC = nodes[idx];
+        if (nextC && nextC !== oldC && nextC.width === oldC.width && nextC.height === oldC.height && typeof nextC.getContext === 'function') {
+          const ctx2d = nextC.getContext('2d');
+          if (ctx2d && typeof ctx2d.drawImage === 'function') ctx2d.drawImage(oldC, 0, 0);
+        }
+      }
+    } catch {}
+  }
+
+  let syncTocOutline = null;
+  let clearFindHighlights = null;
+
+  function renderApp() {
+    if (!rootComponent || !rootEl) return false;
+    if (typeof clearFindHighlights === 'function') clearFindHighlights();
+    const scrollX = window.scrollX, scrollY = window.scrollY;
+    const focusState = captureFocusState(rootEl);
+    const tableScrolls = captureScrollStates(rootEl);
+    const canvasSnaps = captureCanvasSnapshots(rootEl);
+    for (const entry of hookStore.values()) entry.active = false;
+    pendingEffects = [];
+    try {
+      const dom = mountVNode(__h(rootComponent, null), 'root', false);
+      rootEl.innerHTML = '';
+      if (dom) rootEl.appendChild(dom);
+      restoreCanvasSnapshots(rootEl, canvasSnaps);
+      restoreScrollStates(rootEl, tableScrolls);
+      restoreFocusState(rootEl, focusState);
+      if (typeof syncTocOutline === 'function') syncTocOutline();
+      // Garbage-collect unmounted component hooks
+      for (const [k, entry] of hookStore.entries()) {
+        if (!entry.active) {
+          for (const h of entry.hooks) {
+            if (h && typeof h.cleanup === 'function') { try { h.cleanup(); } catch {} }
+          }
+          hookStore.delete(k);
+        }
+      }
+      const effects = pendingEffects.slice();
+      pendingEffects = [];
+      for (const ef of effects) ef();
+      window.scrollTo(scrollX, scrollY);
+      return true;
+    } catch (err) {
+      showRuntimeError('render', err);
+      return false;
+    }
+  }
+
+  // ---- Spacing / Style Helpers ----
+  const GAP_MAP = { none: 0, xs: 4, sm: 8, md: 12, lg: 18, xl: 24 };
+  function resolveSpace(v, fallback) {
+    if (v === undefined || v === null) return fallback;
+    if (typeof v === 'number') return v;
+    if (v in GAP_MAP) return GAP_MAP[v];
+    return v;
+  }
+  function resolveAlign(v) {
+    if (v === 'start') return 'flex-start';
+    if (v === 'end') return 'flex-end';
+    if (v === 'between') return 'space-between';
+    if (v === 'around') return 'space-around';
+    if (v === 'evenly') return 'space-evenly';
+    return v;
+  }
+  const TONE_COLORS = {
+    success: 'var(--green)',
+    danger: 'var(--red)',
+    error: 'var(--red)',
+    warning: 'var(--amber)',
+    info: 'var(--blue)',
+    accent: 'var(--accent)',
+    neutral: 'var(--muted)',
+  };
+  function resolveToneColor(tone) {
+    return tone ? TONE_COLORS[String(tone).toLowerCase()] : undefined;
+  }
+  function resolveColor(c, idx, tone) {
+    if (!c && tone) return resolveToneColor(tone) || CHART_COLORS[idx % CHART_COLORS.length];
+    if (!c) return CHART_COLORS[idx % CHART_COLORS.length];
+    const map = {
+      teal: '#087f74', indigo: '#4f46e5', blue: '#2563eb', red: '#dc2626',
+      rose: '#e11d48', green: '#16a34a', emerald: '#059669', amber: '#d97706',
+      orange: '#ea580c', violet: '#7c3aed', purple: '#9333ea', cyan: '#0891b2',
+      gray: '#64748b', slate: '#64748b', pink: '#db2777', yellow: '#d97706'
+    };
+    const base = String(c).split('.')[0].toLowerCase();
+    return map[base] || c;
+  }
+
+  const usageColorSequence = ['gray', 'purple', 'green', 'yellow', 'cyan', 'pink', 'blue', 'orange', 'red'];
+  const categoryPaletteLight = {
+    gray: '#64748b', purple: '#7c3aed', green: '#16a34a', yellow: '#d97706',
+    cyan: '#0891b2', pink: '#db2777', blue: '#2563eb', orange: '#ea580c', red: '#dc2626',
+  };
+  const categoryPaletteDark = {
+    gray: '#94a3b8', purple: '#a78bfa', green: '#4ade80', yellow: '#fbbf24',
+    cyan: '#22d3ee', pink: '#f472b6', blue: '#60a5fa', orange: '#fb923c', red: '#f87171',
+  };
+  const colorPalette = categoryPaletteDark;
+  function buildTokensFromPalette(palette, category) {
+    return {
+      bg: { editor: palette.editor, chrome: palette.chrome, elevated: palette.elevated },
+      text: {
+        primary: palette.foreground, secondary: palette.foregroundSecondary,
+        tertiary: palette.foregroundTertiary, quaternary: palette.foregroundQuaternary,
+        link: palette.link, onAccent: palette.buttonForeground,
+      },
+      fill: {
+        primary: palette.fillPrimary, secondary: palette.fillSecondary,
+        tertiary: palette.fillTertiary, quaternary: palette.fillQuaternary,
+      },
+      stroke: {
+        primary: palette.strokePrimary, secondary: palette.strokeSecondary,
+        tertiary: palette.strokeTertiary, focused: palette.strokeFocused,
+      },
+      accent: { primary: palette.accent, control: palette.buttonBackground, controlHover: palette.buttonHoverBackground },
+      diff: {
+        insertedLine: palette.diffInsertedLine, removedLine: palette.diffRemovedLine,
+        stripAdded: palette.diffStripAdded, stripRemoved: palette.diffStripRemoved,
+      },
+      category,
+    };
+  }
+  const canvasPaletteLight = {
+    foreground: '#0f172a', foregroundSecondary: '#334155', foregroundTertiary: '#64748b', foregroundQuaternary: '#94a3b8',
+    editor: '#ffffff', chrome: '#f8fafc', sidebar: '#f8fafc', elevated: '#f1f5f9',
+    fillPrimary: '#e2e8f0', fillSecondary: '#f1f5f9', fillTertiary: '#f8fafc', fillQuaternary: '#ffffff',
+    strokePrimary: '#cbd5e1', strokeSecondary: '#e2e8f0', strokeTertiary: '#f1f5f9', strokeFocused: '#087f74',
+    accent: '#087f74', buttonBackground: '#087f74', buttonForeground: '#ffffff', buttonHoverBackground: '#06665d',
+    link: '#2563eb', diffInsertedLine: 'rgba(22, 163, 74, 0.14)', diffRemovedLine: 'rgba(220, 38, 38, 0.14)',
+    diffStripAdded: '#16a34a', diffStripRemoved: '#dc2626',
+  };
+  const canvasPaletteDark = {
+    foreground: '#eef4fa', foregroundSecondary: '#cbd5e1', foregroundTertiary: '#94a3b8', foregroundQuaternary: '#64748b',
+    editor: '#0f161d', chrome: '#151f29', sidebar: '#151f29', elevated: '#1c2936',
+    fillPrimary: '#243342', fillSecondary: '#1c2936', fillTertiary: '#151f29', fillQuaternary: '#0f161d',
+    strokePrimary: '#334659', strokeSecondary: '#243342', strokeTertiary: '#1c2936', strokeFocused: '#2dd4bf',
+    accent: '#2dd4bf', buttonBackground: '#2dd4bf', buttonForeground: '#042f2e', buttonHoverBackground: '#5eead4',
+    link: '#60a5fa', diffInsertedLine: 'rgba(74, 222, 128, 0.14)', diffRemovedLine: 'rgba(248, 113, 113, 0.14)',
+    diffStripAdded: '#4ade80', diffStripRemoved: '#f87171',
+  };
+  const canvasPaletteGrokLight = Object.assign({}, canvasPaletteLight, { accent: '#070707', buttonBackground: '#070707', buttonForeground: '#ffffff' });
+  const canvasPaletteGrokDark = Object.assign({}, canvasPaletteDark, { accent: '#fafafa', buttonBackground: '#fafafa', buttonForeground: '#070707' });
+  const canvasTokens = buildTokensFromPalette(canvasPaletteDark, categoryPaletteDark);
+  const canvasTokensLight = buildTokensFromPalette(canvasPaletteLight, categoryPaletteLight);
+
+  function computeDAGLayout(options) {
+    const opts = options || {};
+    const nodes = Array.isArray(opts.nodes) ? opts.nodes : [];
+    const edges = Array.isArray(opts.edges) ? opts.edges : [];
+    const direction = opts.direction === 'horizontal' ? 'horizontal' : 'vertical';
+    const nodeWidth = Number(opts.nodeWidth) || 160;
+    const nodeHeight = Number(opts.nodeHeight) || 40;
+    const rankGap = Number(opts.rankGap) || 64;
+    const nodeGap = Number(opts.nodeGap) || 48;
+    const padding = Number(opts.padding) || 24;
+    const idSet = new Set(nodes.map(n => n.id));
+    const adj = new Map(nodes.map(n => [n.id, []]));
+    edges.forEach((e, idx) => {
+      if (idSet.has(e.from) && idSet.has(e.to)) adj.get(e.from).push({ to: e.to, idx });
+    });
+    const state = new Map();
+    const backEdgeSet = new Set();
+    function dfs(u) {
+      state.set(u, 1);
+      for (const { to, idx } of (adj.get(u) || [])) {
+        const st = state.get(to) || 0;
+        if (st === 1) backEdgeSet.add(idx);
+        else if (st === 0) dfs(to);
+      }
+      state.set(u, 2);
+    }
+    for (const n of nodes) if (!state.get(n.id)) dfs(n.id);
+
+    const rankMap = new Map(nodes.map(n => [n.id, 0]));
+    const inDeg = new Map(nodes.map(n => [n.id, 0]));
+    const dagAdj = new Map(nodes.map(n => [n.id, []]));
+    edges.forEach((e, idx) => {
+      if (backEdgeSet.has(idx) || !idSet.has(e.from) || !idSet.has(e.to)) return;
+      dagAdj.get(e.from).push(e.to);
+      inDeg.set(e.to, (inDeg.get(e.to) || 0) + 1);
+    });
+    const queue = nodes.filter(n => (inDeg.get(n.id) || 0) === 0).map(n => n.id);
+    while (queue.length) {
+      const u = queue.shift();
+      const ur = rankMap.get(u) || 0;
+      for (const v of (dagAdj.get(u) || [])) {
+        if (ur + 1 > (rankMap.get(v) || 0)) rankMap.set(v, ur + 1);
+        const nextDeg = (inDeg.get(v) || 1) - 1;
+        inDeg.set(v, nextDeg);
+        if (nextDeg === 0) queue.push(v);
+      }
+    }
+
+    const groups = new Map();
+    for (const n of nodes) {
+      const r = rankMap.get(n.id) || 0;
+      if (!groups.has(r)) groups.set(r, []);
+      groups.get(r).push(n.id);
+    }
+    const sortedRanks = Array.from(groups.keys()).sort((a, b) => a - b);
+    const maxCount = Math.max(1, ...sortedRanks.map(r => groups.get(r).length));
+    const maxCrossSpan = direction === 'vertical'
+      ? maxCount * nodeWidth + Math.max(0, maxCount - 1) * nodeGap
+      : maxCount * nodeHeight + Math.max(0, maxCount - 1) * nodeGap;
+
+    const posMap = new Map();
+    const layoutNodes = [];
+    const layoutRanks = [];
+    sortedRanks.forEach((r, ri) => {
+      const ids = groups.get(r);
+      const span = direction === 'vertical'
+        ? ids.length * nodeWidth + Math.max(0, ids.length - 1) * nodeGap
+        : ids.length * nodeHeight + Math.max(0, ids.length - 1) * nodeGap;
+      const offset = (maxCrossSpan - span) / 2;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      ids.forEach((id, order) => {
+        const x = direction === 'vertical'
+          ? padding + offset + order * (nodeWidth + nodeGap)
+          : padding + ri * (nodeWidth + rankGap);
+        const y = direction === 'vertical'
+          ? padding + ri * (nodeHeight + rankGap)
+          : padding + offset + order * (nodeHeight + nodeGap);
+        const item = { id, x, y, rank: r, order };
+        posMap.set(id, item);
+        layoutNodes.push(item);
+        minX = Math.min(minX, x); minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x + nodeWidth); maxY = Math.max(maxY, y + nodeHeight);
+      });
+      layoutRanks.push({ rank: r, x: minX, y: minY, width: maxX - minX, height: maxY - minY, nodeIds: ids.slice() });
+    });
+
+    const layoutEdges = edges.map((e, idx) => {
+      const src = posMap.get(e.from) || { x: padding, y: padding };
+      const dst = posMap.get(e.to) || { x: padding, y: padding };
+      return {
+        from: e.from,
+        to: e.to,
+        sourceX: direction === 'vertical' ? src.x + nodeWidth / 2 : src.x + nodeWidth,
+        sourceY: direction === 'vertical' ? src.y + nodeHeight : src.y + nodeHeight / 2,
+        targetX: direction === 'vertical' ? dst.x + nodeWidth / 2 : dst.x,
+        targetY: direction === 'vertical' ? dst.y : dst.y + nodeHeight / 2,
+        isBackEdge: backEdgeSet.has(idx),
+      };
+    });
+    const width = direction === 'vertical'
+      ? padding * 2 + maxCrossSpan
+      : padding * 2 + sortedRanks.length * nodeWidth + Math.max(0, sortedRanks.length - 1) * rankGap;
+    const height = direction === 'vertical'
+      ? padding * 2 + sortedRanks.length * nodeHeight + Math.max(0, sortedRanks.length - 1) * rankGap
+      : padding * 2 + maxCrossSpan;
+    return { nodes: layoutNodes, edges: layoutEdges, ranks: layoutRanks, direction, width, height };
+  }
+
+  // Match the Canvas SDK token paths using the preview's light and dark colors.
+  let hostTheme;
+  function useHostTheme() {
+    const root = document.documentElement;
+    const kind = root.dataset.theme === 'dark' ? 'dark' : 'light';
+    if (hostTheme?.kind === kind) return hostTheme;
+
+    const style = window.getComputedStyle(root);
+    const color = name => style.getPropertyValue(name).trim();
+    const palette = {
+      foreground: color('--ink'), foregroundSecondary: color('--ink-2'),
+      foregroundTertiary: color('--muted'), foregroundQuaternary: color('--muted'),
+      editor: color('--bg'), chrome: color('--surface'), sidebar: color('--surface'), elevated: color('--surface-2'),
+      fillPrimary: color('--line'), fillSecondary: color('--surface-2'),
+      fillTertiary: color('--surface'), fillQuaternary: color('--bg'),
+      strokePrimary: color('--line-strong'), strokeSecondary: color('--line'),
+      strokeTertiary: color('--surface-2'), strokeFocused: color('--accent'),
+      accent: color('--accent'), buttonBackground: color('--accent'),
+      buttonForeground: color('--accent-ink'), buttonHoverBackground: color('--accent'),
+      link: color('--blue'), diffInsertedLine: color('--diff-added'), diffRemovedLine: color('--diff-removed'),
+      diffStripAdded: color('--green'), diffStripRemoved: color('--red'),
+    };
+    const category = {
+      gray: palette.foregroundTertiary, purple: color('--violet'), green: color('--green'),
+      yellow: color('--amber'), cyan: color('--cyan'), pink: resolveColor('pink'),
+      blue: palette.link, orange: resolveColor('orange'), red: color('--red'),
+    };
+    const tokens = {
+      bg: { editor: palette.editor, chrome: palette.chrome, elevated: palette.elevated },
+      text: {
+        primary: palette.foreground, secondary: palette.foregroundSecondary,
+        tertiary: palette.foregroundTertiary, quaternary: palette.foregroundQuaternary,
+        link: palette.link, onAccent: palette.buttonForeground,
+      },
+      fill: {
+        primary: palette.fillPrimary, secondary: palette.fillSecondary,
+        tertiary: palette.fillTertiary, quaternary: palette.fillQuaternary,
+      },
+      stroke: {
+        primary: palette.strokePrimary, secondary: palette.strokeSecondary,
+        tertiary: palette.strokeTertiary, focused: palette.strokeFocused,
+      },
+      accent: { primary: palette.accent, control: palette.buttonBackground, controlHover: palette.buttonHoverBackground },
+      diff: {
+        insertedLine: palette.diffInsertedLine, removedLine: palette.diffRemovedLine,
+        stripAdded: palette.diffStripAdded, stripRemoved: palette.diffStripRemoved,
+      },
+      category,
+    };
+    hostTheme = {
+      ...tokens, tokens, palette, kind, brand: 'cursor',
+      radius: { none: 0, xs: 2, sm: 4, md: 6, lg: 8, xl: 12, full: 9999 },
+      typography: {
+        fontFamily: 'inherit',
+        h1: { fontSize: '24px', lineHeight: '30px', fontWeight: 590 },
+        h2: { fontSize: '18px', lineHeight: '24px', fontWeight: 590 },
+        h3: { fontSize: '16px', lineHeight: '22px', fontWeight: 590 },
+        body: { fontSize: '14px', lineHeight: '20px', fontWeight: 400 },
+        small: { fontSize: '12px', lineHeight: '16px', fontWeight: 400 },
+      },
+      chart: {
+        sequence: CHART_COLORS.slice(),
+        palette: {
+          green: category.green, darkGreen: resolveColor('emerald'), lightGreen: category.green, mintGreen: category.cyan,
+          blue: category.blue, lightBlue: category.blue, indigo: resolveColor('indigo'), lightIndigo: category.purple,
+          purple: category.purple, lightPurple: category.purple, warmPink: category.pink, lightPink: category.pink,
+          brightOrange: category.orange, deepOrange: category.orange, goldenYellow: category.yellow, darkAmber: category.red,
+          warmPeach: category.orange, vibrantTeal: palette.accent, muted: category.gray, neutralLine: category.gray,
+        },
+      },
+    };
+    return hostTheme;
+  }
+
+  // ---- Cursor Canvas Built-in Components ----
+  function Stack(props) {
+    const gap = resolveSpace(props.gap ?? props.spacing, 12);
+    const style = Object.assign({
+      display: 'flex',
+      flexDirection: 'column',
+      gap,
+      alignItems: resolveAlign(props.align),
+      justifyContent: resolveAlign(props.justify),
+      padding: resolveSpace(props.padding ?? props.p, undefined),
+    }, props.style);
+    return __h('div', { className: props.className, style }, props.children);
+  }
+
+  function Row(props) {
+    const gap = resolveSpace(props.gap ?? props.spacing, 8);
+    const style = Object.assign({
+      display: 'flex',
+      flexDirection: 'row',
+      flexWrap: props.wrap ? 'wrap' : 'nowrap',
+      gap,
+      alignItems: resolveAlign(props.align || 'center'),
+      justifyContent: resolveAlign(props.justify),
+      padding: resolveSpace(props.padding ?? props.p, undefined),
+    }, props.style);
+    return __h('div', { className: props.className, style }, props.children);
+  }
+
+  function Grid(props) {
+    const cols = props.cols ?? props.columns;
+    const minW = props.minWidth || 220;
+    const gap = resolveSpace(props.gap ?? props.spacing, 12);
+    const style = Object.assign({
+      display: 'grid',
+      gridTemplateColumns: typeof cols === 'number' ? 'repeat(' + cols + ', minmax(0, 1fr))' : (cols || 'repeat(auto-fit, minmax(' + minW + 'px, 1fr))'),
+      gap,
+      alignItems: resolveAlign(props.align),
+    }, props.style);
+    return __h('div', { className: props.className, style }, props.children);
+  }
+
+  function Box(props) {
+    const style = Object.assign({
+      padding: resolveSpace(props.padding ?? props.p, undefined),
+    }, props.style);
+    return __h('div', { className: props.className, style }, props.children);
+  }
+
+  function H1(props) { return __h('h1', { className: 'cc-h1 ' + (props.className || ''), style: props.style }, props.children); }
+  function H2(props) { return __h('h2', { className: 'cc-h2 ' + (props.className || ''), style: props.style }, props.children); }
+  function H3(props) { return __h('h3', { className: 'cc-h3 ' + (props.className || ''), style: props.style }, props.children); }
+  function H4(props) { return __h('h4', { className: 'cc-h4 ' + (props.className || ''), style: props.style }, props.children); }
+
+  function Text(props) {
+    const tone = props.tone || props.color || '';
+    const cls = ['cc-text', tone ? 'tone-' + tone : '', props.mono ? 'is-mono' : '', props.className || ''].filter(Boolean).join(' ');
+    const style = Object.assign({}, props.style);
+    if (props.size) style.fontSize = typeof props.size === 'number' ? props.size : ({ xs: 11.5, sm: 12.5, small: 12, body: 14, md: 14, lg: 16, xl: 18 }[props.size] || props.size);
+    if (props.weight) style.fontWeight = ({ normal: 400, medium: 500, semibold: 600, bold: 700 }[props.weight] || props.weight);
+    if (props.italic) style.fontStyle = 'italic';
+    if (props.align) style.textAlign = props.align;
+    if (props.truncate) {
+      style.overflow = 'hidden';
+      style.textOverflow = 'ellipsis';
+      style.whiteSpace = 'nowrap';
+      if (props.truncate === 'start') { style.direction = 'rtl'; style.textAlign = 'left'; }
+    }
+    const tag = props.as || (props.inline ? 'span' : 'p');
+    return __h(tag, { className: cls, style }, props.children);
+  }
+
+  function Button(props) {
+    const variant = props.variant || 'secondary';
+    const size = props.size ? 'size-' + props.size : '';
+    const cls = ['cc-btn', 'variant-' + variant, size, props.active ? 'is-active' : '', props.className || ''].filter(Boolean).join(' ');
+    return __h('button', {
+      type: props.type || 'button',
+      className: cls,
+      disabled: Boolean(props.disabled),
+      title: props.title,
+      style: props.style,
+      onClick: props.onClick,
+    }, props.children ?? props.label);
+  }
+
+  function IconButton(props) {
+    const cls = ['cc-icon-btn', props.variant === 'circle' ? 'variant-circle' : '', props.size === 'sm' ? 'size-sm' : '', props.className || ''].filter(Boolean).join(' ');
+    return __h('button', {
+      type: 'button',
+      className: cls,
+      disabled: Boolean(props.disabled),
+      title: props.title,
+      'aria-label': props.title,
+      style: props.style,
+      onClick: props.onClick,
+    }, props.children);
+  }
+
+  const CardContext = createContext(null);
+  function Card(props) {
+    const [uncontrolledOpen, setUncontrolledOpen] = useState(props.defaultOpen !== false);
+    const collapsible = Boolean(props.collapsible);
+    const isOpen = collapsible ? (props.open !== undefined ? Boolean(props.open) : uncontrolledOpen) : true;
+    const toggle = () => {
+      const next = !isOpen;
+      if (props.open === undefined) setUncontrolledOpen(next);
+      if (typeof props.onOpenChange === 'function') props.onOpenChange(next);
+    };
+    const cls = ['cc-card', props.variant === 'borderless' ? 'is-borderless' : '', props.className || ''].filter(Boolean).join(' ');
+    return __h(CardContext.Provider, { value: { collapsible, open: isOpen, toggle } },
+      __h('div', { className: cls, style: props.style },
+        props.title ? __h(CardHeader, null, props.title) : null,
+        props.children
+      )
+    );
+  }
+  function CardHeader(props) {
+    const ctx = useContext(CardContext);
+    const collapsible = Boolean(ctx && ctx.collapsible);
+    const open = !ctx || ctx.open;
+    const cls = ['cc-card-head', collapsible ? 'is-collapsible' : '', collapsible && !open ? 'is-collapsed' : '', props.className || ''].filter(Boolean).join(' ');
+    return __h('div', { className: cls, style: props.style, onClick: collapsible ? ctx.toggle : undefined },
+      __h('span', { className: 'cc-card-head-main' },
+        collapsible ? __h('span', { style: { fontSize: 10, color: 'var(--muted)' } }, open ? '▾' : '▸') : null,
+        props.children
+      ),
+      props.trailing !== undefined && props.trailing !== null ? __h('span', { className: 'cc-card-head-trailing' }, props.trailing) : null
+    );
+  }
+  function CardBody(props) {
+    const ctx = useContext(CardContext);
+    if (ctx && ctx.collapsible && !ctx.open) return null;
+    return __h('div', { className: props.className, style: props.style }, props.children);
+  }
+  function CardFooter(props) { return __h('div', { className: 'cc-card-foot ' + (props.className || ''), style: props.style }, props.children); }
+
+  function Badge(props) {
+    const tone = props.tone || props.variant || props.color || '';
+    return __h('span', { className: ['cc-badge', tone ? 'tone-' + tone : '', props.className || ''].filter(Boolean).join(' '), style: props.style }, props.children ?? props.label);
+  }
+
+  function Pill(props) {
+    const clickable = typeof props.onClick === 'function';
+    const cls = ['cc-pill', props.active ? 'is-active' : '', props.size === 'sm' ? 'size-sm' : '', props.className || ''].filter(Boolean).join(' ');
+    const elProps = {
+      className: cls,
+      title: props.title,
+      style: props.style,
+      onClick: props.onClick,
+    };
+    if (clickable) {
+      elProps.type = 'button';
+      elProps.disabled = Boolean(props.disabled);
+    }
+    return __h(clickable ? 'button' : 'span', elProps,
+      props.leadingContent ?? null,
+      props.children ?? props.label,
+      props.keyboardHint ? __h('span', { className: 'cc-pill-kbd' }, props.keyboardHint) : null
+    );
+  }
+
+  function Callout(props) {
+    const tone = props.tone || props.variant || 'info';
+    return __h('div', { className: 'cc-callout tone-' + tone + ' ' + (props.className || ''), style: props.style },
+      (props.title || props.icon) ? __h('div', { className: 'cc-callout-title', style: { display: 'flex', alignItems: 'center', gap: 6 } },
+        props.icon ?? null,
+        props.title ?? null
+      ) : null,
+      props.children
+    );
+  }
+
+  function Stat(props) {
+    const label = props.label ?? props.title ?? '';
+    const val = props.value ?? '';
+    const unit = props.unit ?? props.suffix ?? '';
+    const delta = props.delta ?? props.change;
+    const tone = props.trend || props.tone || '';
+    return __h('div', { className: 'cc-stat ' + (props.className || ''), style: props.style },
+      label ? __h('div', { className: 'cc-stat-label' }, label) : null,
+      __h('div', { className: 'cc-stat-value ' + (props.tone ? 'tone-' + props.tone : '') },
+        val && val.$$vnode ? val : (String(val) + (unit ? ' ' + unit : ''))
+      ),
+      delta != null ? __h('div', { className: 'cc-stat-delta ' + (tone ? 'tone-' + tone : '') }, String(delta)) : null,
+      props.description ? __h('div', { className: 'cc-text tone-secondary' }, props.description) : null,
+      props.children
+    );
+  }
+
+  function Divider(props) { return __h('hr', { className: 'cc-divider ' + (props.className || ''), style: props.style }); }
+  function Code(props) { return __h('code', { className: 'cc-code ' + (props.className || ''), style: props.style }, props.children); }
+  function CodeBlock(props) {
+    const codeText = props.code !== undefined ? String(props.code) : extractVNodeText(props.children);
+    const copyCode = (e) => {
+      const btn = e && e.currentTarget;
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(codeText).then(() => {
+          if (btn) { btn.textContent = '✓ 已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1400); }
+        }).catch(() => {});
+      }
+    };
+    return __h('div', { className: 'cc-pre-wrap' },
+      codeText ? __h('button', { type: 'button', className: 'cc-mini-action cc-pre-copy', title: '复制代码', onClick: copyCode }, '复制') : null,
+      __h('pre', { className: 'cc-pre ' + (props.className || ''), style: props.style }, __h('code', null, props.code ?? props.children))
+    );
+  }
+
+  function renderInlineMd(text) {
+    const out = [];
+    const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\((https?:\/\/[^)\s]+)\))/g;
+    let last = 0, m, key = 0;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) out.push(text.slice(last, m.index));
+      const tok = m[0];
+      if (tok.startsWith('`')) out.push(__h(Code, { key: key++ }, tok.slice(1, -1)));
+      else if (tok.startsWith('**')) out.push(__h('strong', { key: key++ }, tok.slice(2, -2)));
+      else if (tok.startsWith('*')) out.push(__h('em', { key: key++ }, tok.slice(1, -1)));
+      else if (m[2]) {
+        const label = tok.slice(1, tok.indexOf(']('));
+        out.push(__h('a', { key: key++, href: m[2], target: '_blank', rel: 'noopener', style: { color: 'var(--accent)' } }, label));
+      }
+      last = m.index + tok.length;
+    }
+    if (last < text.length) out.push(text.slice(last));
+    return out;
+  }
+
+  function Markdown(props) {
+    const raw = String(props.content ?? props.source ?? (typeof props.children === 'string' ? props.children : extractVNodeText(props.children)) ?? '');
+    const lines = raw.split(/\r?\n/);
+    const blocks = [];
+    let i = 0, bk = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      if (line.trim().startsWith('```')) {
+        const buf = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) { buf.push(lines[i]); i++; }
+        if (i < lines.length) i++;
+        blocks.push(__h(CodeBlock, { key: bk++, code: buf.join('\n') }));
+        continue;
+      }
+      const hm = line.match(/^(#{1,4})\s+(.+)$/);
+      if (hm) {
+        const HComp = [H1, H2, H3, H4][hm[1].length - 1] || H4;
+        blocks.push(__h(HComp, { key: bk++ }, renderInlineMd(hm[2].trim())));
+        i++;
+        continue;
+      }
+      if (/^\s*[-*]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+          items.push(__h('li', { key: items.length }, renderInlineMd(lines[i].replace(/^\s*[-*]\s+/, ''))));
+          i++;
+        }
+        blocks.push(__h('ul', { key: bk++, style: { margin: 0, paddingLeft: 20 } }, items));
+        continue;
+      }
+      blocks.push(__h(Text, { key: bk++ }, renderInlineMd(line)));
+      i++;
+    }
+    return __h(Stack, { gap: 8, className: props.className, style: props.style }, blocks);
+  }
+
+  function Progress(props) {
+    const max = Number(props.max) || 100;
+    const val = Number(props.value) || 0;
+    const pct = Math.max(0, Math.min(100, (val / max) * 100));
+    return __h('div', { style: Object.assign({ display: 'flex', flexDirection: 'column', gap: 4, width: '100%' }, props.style) },
+      (props.label || props.showValue) ? __h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)' } },
+        __h('span', null, props.label || ''),
+        props.showValue ? __h('span', { style: { fontFamily: 'var(--mono)' } }, pct.toFixed(0) + '%') : null
+      ) : null,
+      __h('div', { className: 'cc-progress' }, __h('div', { className: 'cc-progress-fill', style: { width: pct + '%' } }))
+    );
+  }
+
+  function Select(props) {
+    const opts = Array.isArray(props.options) ? props.options : [];
+    const onChange = (e) => {
+      if (typeof props.onChange === 'function') {
+        props.onChange(props.rawEvent ? e : e.target.value, e);
+      }
+    };
+    const sel = __h('select', { className: 'cc-select ' + (props.className || ''), value: props.value ?? '', disabled: Boolean(props.disabled), style: props.style, onChange },
+      props.placeholder && (props.value === undefined || props.value === '') ? __h('option', { value: '', disabled: true }, String(props.placeholder)) : null,
+      opts.map((o, i) => {
+        const val = typeof o === 'object' ? o.value : o;
+        const lbl = typeof o === 'object' ? (o.label ?? o.value) : o;
+        const dis = typeof o === 'object' ? Boolean(o.disabled) : false;
+        return __h('option', { key: i, value: val, disabled: dis }, String(lbl));
+      })
+    );
+    if (!props.label) return sel;
+    return __h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--muted)' } }, props.label, sel);
+  }
+
+  function Input(props) {
+    const onChange = (e) => {
+      if (typeof props.onChange === 'function') props.onChange(e.target.value, e);
+    };
+    return __h('input', {
+      type: props.type || 'text',
+      className: 'cc-input ' + (props.className || ''),
+      value: props.value ?? '',
+      placeholder: props.placeholder || '',
+      disabled: Boolean(props.disabled),
+      style: props.style,
+      onChange
+    });
+  }
+
+  function TextArea(props) {
+    const onChange = (e) => {
+      if (typeof props.onChange === 'function') props.onChange(e.target.value, e);
+    };
+    return __h('textarea', {
+      className: 'cc-textarea ' + (props.className || ''),
+      value: props.value ?? '',
+      placeholder: props.placeholder || '',
+      disabled: Boolean(props.disabled),
+      rows: props.rows || 3,
+      style: props.style,
+      onChange
+    });
+  }
+
+  function Slider(props) {
+    const min = props.min ?? 0, max = props.max ?? 100, step = props.step ?? 1;
+    const val = props.value ?? min;
+    const onChange = (e) => { if (typeof props.onChange === 'function') props.onChange(Number(e.target.value), e); };
+    return __h('label', { style: Object.assign({ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--ink-2)' }, props.style) },
+      props.label ? __h('span', null, props.label) : null,
+      __h('input', { type: 'range', min, max, step, value: val, disabled: Boolean(props.disabled), onInput: onChange, onChange }),
+      props.showValue !== false ? __h('span', { style: { fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--muted)' } }, String(val)) : null
+    );
+  }
+
+  function Toggle(props) {
+    const checked = Boolean(props.checked ?? props.value);
+    const onChange = (e) => { if (typeof props.onChange === 'function') props.onChange(e.target.checked, e); };
+    return __h('label', { style: Object.assign({ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: props.disabled ? 'not-allowed' : 'pointer', opacity: props.disabled ? 0.55 : 1, fontSize: 13, color: 'var(--ink-2)' }, props.style) },
+      __h('input', { type: 'checkbox', checked, disabled: Boolean(props.disabled), onChange }),
+      props.label ?? props.children
+    );
+  }
+
+  function CollapsibleSection(props) {
+    const [open, setOpen] = useState(Boolean(props.defaultOpen));
+    return __h('div', { className: props.className, style: props.style },
+      __h('button', { type: 'button', className: 'cc-collapsible-head', onClick: () => setOpen(v => !v) },
+        __h('span', { style: { fontSize: 10, color: 'var(--muted)', width: 12, flex: 'none' } }, open ? '▾' : '▸'),
+        props.leading ?? null,
+        __h('span', { style: { fontWeight: 550 } }, String(props.title ?? '')),
+        props.count !== undefined && props.count !== null ? __h('span', { style: { fontSize: 11.5, color: 'var(--muted)', fontFamily: 'var(--mono)' } }, String(props.count)) : null,
+        __h('span', { style: { flex: 1 } }),
+        props.trailing !== undefined && props.trailing !== null ? __h('span', { style: { color: 'var(--muted)', fontSize: 12 } }, props.trailing) : null
+      ),
+      open ? __h('div', { className: 'cc-collapsible-body' }, props.children) : null
+    );
+  }
+
+  function Swatch(props) {
+    const theme = useHostTheme();
+    const bg = (theme && theme.category && theme.category[props.color]) || resolveColor(props.color, 0);
+    return __h('span', {
+      className: props.className,
+      style: Object.assign({ display: 'inline-block', width: 16, height: 16, borderRadius: 4, background: bg, flex: 'none' }, props.style)
+    });
+  }
+
+  function UsageBar(props) {
+    const theme = useHostTheme();
+    const segments = Array.isArray(props.segments) ? props.segments : [];
+    const total = Math.max(1e-9, Number(props.total) || segments.reduce((acc, s) => acc + Math.max(0, Number(s.value) || 0), 0) || 1);
+    return __h('div', { className: props.className, style: Object.assign({ display: 'flex', flexDirection: 'column', gap: 5, width: '100%' }, props.style) },
+      (props.topLeftLabel || props.topRightLabel) ? __h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: 'var(--muted)' } },
+        __h('span', null, props.topLeftLabel ?? ''),
+        __h('span', { style: { fontFamily: 'var(--mono)' } }, props.topRightLabel ?? '')
+      ) : null,
+      __h('div', { className: 'cc-usage-track' },
+        segments.map((seg, idx) => {
+          const val = Number(seg.value);
+          if (!Number.isFinite(val) || val <= 0) return null;
+          const pct = Math.min(100, (val / total) * 100);
+          const colorKey = seg.color || usageColorSequence[idx % usageColorSequence.length];
+          const bg = (theme && theme.category && theme.category[colorKey]) || resolveColor(colorKey, idx);
+          return __h('div', { key: seg.id ?? idx, title: (seg.id ? seg.id + ': ' : '') + val, style: { width: pct + '%', height: '100%', background: bg } });
+        })
+      )
+    );
+  }
+
+  function DiffStats(props) {
+    const add = Number(props.additions) || 0;
+    const del = Number(props.deletions) || 0;
+    if (!add && !del) return null;
+    return __h('span', { className: props.className, style: Object.assign({ display: 'inline-flex', alignItems: 'center', gap: 6, fontFamily: 'var(--mono)', fontSize: 12, fontWeight: 600, fontVariantNumeric: 'tabular-nums' }, props.style) },
+      add ? __h('span', { style: { color: 'var(--green)' } }, '+' + add) : null,
+      del ? __h('span', { style: { color: 'var(--red)' } }, '-' + del) : null
+    );
+  }
+
+  function DiffView(props) {
+    const lines = Array.isArray(props.lines) ? props.lines : [];
+    const showLn = props.showLineNumbers !== false;
+    const coloredLn = props.coloredLineNumbers !== false;
+    const showStrip = props.showAccentStrip !== false;
+    return __h('div', { className: 'cc-diff ' + (props.className || ''), style: props.style },
+      lines.map((line, idx) => {
+        const type = line && line.type ? line.type : 'unchanged';
+        const prefix = type === 'added' ? '+' : type === 'removed' ? '-' : ' ';
+        return __h('div', { key: idx, className: 'cc-diff-line is-' + type },
+          showStrip ? __h('span', { className: 'cc-diff-strip' }) : null,
+          showLn ? __h('span', { className: 'cc-diff-ln ' + (coloredLn ? 'is-colored' : '') }, line.lineNumber != null ? String(line.lineNumber) : '') : null,
+          __h('span', { className: 'cc-diff-code' }, prefix + ' ' + String(line.content ?? ''))
+        );
+      })
+    );
+  }
+
+  function TodoList(props) {
+    const todos = Array.isArray(props.todos) ? props.todos : [];
+    if (!todos.length) return null;
+    const dimmed = props.dimmedTodoIds;
+    const glyph = { pending: '○', in_progress: '◔', completed: '●', cancelled: '✕' };
+    const color = { pending: 'var(--muted)', in_progress: 'var(--amber)', completed: 'var(--green)', cancelled: 'var(--muted)' };
+    return __h('div', { className: props.className, style: Object.assign({ display: 'flex', flexDirection: 'column', gap: 2 }, props.style) },
+      todos.map((todo, idx) => {
+        const isDim = dimmed && typeof dimmed.has === 'function' ? dimmed.has(todo.id) : false;
+        const st = todo.status || 'pending';
+        return __h('button', {
+          key: todo.id ?? idx,
+          type: 'button',
+          className: 'cc-todo-row ' + (isDim ? 'is-dimmed' : ''),
+          onClick: () => typeof props.onTodoClick === 'function' && props.onTodoClick(todo)
+        },
+          __h('span', { style: { color: color[st] || 'var(--muted)', flex: 'none', width: 14, textAlign: 'center' } }, glyph[st] || '○'),
+          __h('span', { style: st === 'cancelled' || st === 'completed' ? { textDecoration: st === 'cancelled' ? 'line-through' : 'none', color: st === 'completed' ? 'var(--muted)' : 'inherit' } : null }, String(todo.content ?? ''))
+        );
+      })
+    );
+  }
+
+  function TodoListCard(props) {
+    const todos = Array.isArray(props.todos) ? props.todos : [];
+    if (!todos.length) return null;
+    const done = todos.filter(t => t.status === 'completed').length;
+    return __h(Card, { collapsible: true, defaultOpen: props.defaultExpanded !== false, style: props.style },
+      __h(CardHeader, { trailing: done + ' of ' + todos.length + ' Done' }, 'Tasks'),
+      __h(CardBody, null, __h(TodoList, { todos, dimmedTodoIds: props.dimmedTodoIds, onTodoClick: props.onTodoClick }))
+    );
+  }
+
+  function Tabs(props) {
+    const items = Array.isArray(props.items) ? props.items : (Array.isArray(props.tabs) ? props.tabs : null);
+    if (!items) return __h('div', { className: props.className, style: props.style }, props.children);
+    const [inner, setInner] = useState(props.defaultValue ?? (typeof items[0] === 'object' ? (items[0].value ?? items[0].id ?? items[0].label) : items[0]));
+    const active = props.value !== undefined ? props.value : inner;
+    const choose = (v) => { setInner(v); if (typeof props.onChange === 'function') props.onChange(v); };
+    const activeObj = items.find(it => (typeof it === 'object' ? (it.value ?? it.id ?? it.label) : it) === active);
+    return __h(Stack, { gap: 10 },
+      __h(Row, { wrap: true, gap: 6 },
+        items.map((it, idx) => {
+          const val = typeof it === 'object' ? (it.value ?? it.id ?? it.label) : it;
+          const lbl = typeof it === 'object' ? (it.label ?? it.title ?? val) : it;
+          return __h(Button, { key: idx, variant: val === active ? 'primary' : 'secondary', onClick: () => choose(val) }, String(lbl));
+        })
+      ),
+      activeObj && typeof activeObj === 'object' && activeObj.content ? __h('div', null, activeObj.content) : null
+    );
+  }
+
+  function Details(props) {
+    return __h('details', { open: Boolean(props.defaultOpen || props.open), className: 'cc-card', style: props.style },
+      __h('summary', { style: { cursor: 'pointer', fontWeight: 600, color: 'var(--ink)' } }, props.title || props.summary || '展开详情'),
+      __h('div', { style: { marginTop: 10 } }, props.children)
+    );
+  }
+
+  function KeyValue(props) {
+    const entries = Array.isArray(props.items)
+      ? props.items.map(it => [it.label ?? it.key, it.value])
+      : Object.entries(props.data || {});
+    return __h(Table, { headers: [props.keyHeader || '属性', props.valueHeader || '值'], rows: entries });
+  }
+
+  // ---- Table Component (supports Cursor Canvas headers/rows + Mantine data.{head,body} + columns/data) ----
+  function extractVNodeText(v) {
+    if (v === null || v === undefined || typeof v === 'boolean') return '';
+    if (typeof v === 'string' || typeof v === 'number') return String(v);
+    if (Array.isArray(v)) return v.map(extractVNodeText).join('');
+    if (typeof v === 'object' && v.$$vnode) {
+      return (v.children || []).map(extractVNodeText).join('');
+    }
+    return String(v);
+  }
+
+  function isNumericCell(v) {
+    if (typeof v === 'number') return true;
+    const s = extractVNodeText(v).trim();
+    if (!s) return false;
+    return /^[+-]?\d+(\.\d+)?(\s*(%|°|rad|rad\/s|cm|mm|m|s|ms|N·m|Nm|Hz|x|×))?$/.test(s);
+  }
+
+  function parseSortVal(v) {
+    if (typeof v === 'number') return v;
+    const text = extractVNodeText(v).trim();
+    const m = text.match(/^[+-]?\d+(\.\d+)?(?=\s*(?:%|°|rad|rad\/s|cm|mm|m|s|ms|N·m|Nm|Hz|x|×)?$)/);
+    return m ? parseFloat(m[0]) : text;
+  }
+
+  function Table(props) {
+    const [sortCol, setSortCol] = useState(-1);
+    const [sortAsc, setSortAsc] = useState(true);
+
+    let headers = [];
+    let rows = [];
+    if (Array.isArray(props.headers) || Array.isArray(props.rows)) {
+      headers = Array.isArray(props.headers) ? props.headers : [];
+      rows = Array.isArray(props.rows) ? props.rows : [];
+    } else if (props.data && Array.isArray(props.data.head)) {
+      headers = props.data.head;
+      rows = Array.isArray(props.data.body) ? props.data.body : [];
+    } else if (Array.isArray(props.columns) && Array.isArray(props.data)) {
+      headers = props.columns.map(c => typeof c === 'string' ? c : (c.label ?? c.header ?? c.key));
+      rows = props.data.map(row => props.columns.map(c => {
+        const key = typeof c === 'string' ? c : c.key;
+        return typeof c === 'object' && typeof c.render === 'function' ? c.render(row[key], row) : row[key];
+      }));
+    } else if (Array.isArray(props.data) && props.data.length && typeof props.data[0] === 'object') {
+      headers = Object.keys(props.data[0]);
+      rows = props.data.map(row => headers.map(h => row[h]));
+    }
+
+    const colNumeric = headers.map((_, ci) => {
+      if (ci === 0) return false;
+      let numCount = 0, nonEmpty = 0;
+      for (const r of rows) {
+        const cell = Array.isArray(r) ? r[ci] : null;
+        if (cell !== null && cell !== undefined && String(cell).trim() !== '') {
+          nonEmpty++;
+          if (isNumericCell(cell)) numCount++;
+        }
+      }
+      return nonEmpty > 0 && numCount / nonEmpty >= 0.6;
+    });
+
+    const colAlign = Array.isArray(props.columnAlign) ? props.columnAlign : [];
+    const rowTones = Array.isArray(props.rowTone) ? props.rowTone : [];
+    const framed = props.framed !== false;
+    const striped = props.striped !== false;
+    const stickyHeader = props.stickyHeader !== false;
+
+    const displayRows = useMemo(() => {
+      const indexed = rows.map((row, origIdx) => ({ row, origIdx }));
+      if (sortCol < 0) return indexed;
+      return indexed.slice().sort((a, b) => {
+        const av = parseSortVal(Array.isArray(a.row) ? a.row[sortCol] : '');
+        const bv = parseSortVal(Array.isArray(b.row) ? b.row[sortCol] : '');
+        let cmp = (typeof av === 'number' && typeof bv === 'number') ? av - bv : String(av).localeCompare(String(bv), 'zh-Hans-CN');
+        return sortAsc ? cmp : -cmp;
+      });
+    }, [rows, sortCol, sortAsc]);
+
+    const toggleSort = (ci) => {
+      if (sortCol === ci) {
+        if (sortAsc) setSortAsc(false);
+        else { setSortCol(-1); setSortAsc(true); }
+      } else {
+        setSortCol(ci);
+        setSortAsc(true);
+      }
+    };
+
+    const renderCell = (cell) => (cell && (cell.$$vnode || Array.isArray(cell)) ? cell : String(cell ?? ''));
+    const useStickyScroll = Boolean(props.stickyHeader === true || props.maxHeight);
+    const wrapStyle = props.maxHeight ? Object.assign({ maxHeight: typeof props.maxHeight === 'number' ? props.maxHeight + 'px' : props.maxHeight, overflow: 'auto' }, props.style) : props.style;
+    const copyTableTsv = (e) => {
+      const btn = e && e.currentTarget;
+      const lines = [];
+      if (headers.length) lines.push(headers.map(h => extractVNodeText(h).replace(/[\t\r\n]+/g, ' ').trim()).join('\t'));
+      for (const { row } of displayRows) {
+        const cells = Array.isArray(row) ? row : [row];
+        lines.push(cells.map(c => extractVNodeText(c).replace(/[\t\r\n]+/g, ' ').trim()).join('\t'));
+      }
+      const text = lines.join('\n');
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text).then(() => {
+          if (btn) { btn.textContent = '✓ 已复制'; setTimeout(() => { btn.textContent = '复制 TSV'; }, 1400); }
+        }).catch(() => {});
+      }
+    };
+
+    const copyTableMarkdown = (e) => {
+      const btn = e && e.currentTarget;
+      const escCell = (v) => extractVNodeText(v).replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').trim();
+      const cols = headers.length || (displayRows[0] && Array.isArray(displayRows[0].row) ? displayRows[0].row.length : 1);
+      const headCells = headers.length ? headers.map(escCell) : Array.from({ length: cols }, (_, i) => 'Col ' + (i + 1));
+      const sepCells = Array.from({ length: headCells.length }, (_, ci) => {
+        const a = colAlign[ci] || (colNumeric[ci] ? 'right' : 'left');
+        return a === 'right' ? '---:' : (a === 'center' ? ':---:' : '---');
+      });
+      const lines = [
+        '| ' + headCells.join(' | ') + ' |',
+        '| ' + sepCells.join(' | ') + ' |',
+      ];
+      for (const { row } of displayRows) {
+        const cells = Array.isArray(row) ? row : [row];
+        const padded = Array.from({ length: headCells.length }, (_, ci) => escCell(cells[ci]));
+        lines.push('| ' + padded.join(' | ') + ' |');
+      }
+      const text = lines.join('\n');
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text).then(() => {
+          if (btn) { btn.textContent = '✓ 已复制'; setTimeout(() => { btn.textContent = '复制 MD'; }, 1400); }
+        }).catch(() => {});
+      }
+    };
+
+    return __h('div', { className: 'cc-table-wrap ' + (framed ? '' : 'is-unframed ') + (useStickyScroll ? 'is-sticky-scroll ' : '') + (props.className || ''), style: wrapStyle },
+      displayRows.length > 0 && props.showCopy !== false ? __h('div', { className: 'cc-table-head-bar' },
+        __h('button', { type: 'button', className: 'cc-mini-action', title: '复制为 Markdown 表格', onClick: copyTableMarkdown }, '复制 MD'),
+        __h('button', { type: 'button', className: 'cc-mini-action', title: '复制当前表格（TSV，可直接粘贴到 Excel / 飞书）', onClick: copyTableTsv }, '复制 TSV')
+      ) : null,
+      __h('table', { className: 'cc-table' + (striped ? ' is-striped' : '') },
+        headers.length ? __h('thead', null,
+          __h('tr', null, headers.map((h, ci) =>
+            __h('th', {
+              key: ci,
+              className: (colNumeric[ci] && !colAlign[ci] ? 'is-num ' : '') + (stickyHeader ? 'is-sticky ' : '') + 'is-sortable',
+              style: colAlign[ci] ? { textAlign: colAlign[ci] } : undefined,
+              title: '点击排序（升序 / 降序 / 默认）',
+              onClick: () => toggleSort(ci)
+            }, renderCell(h), sortCol === ci ? (sortAsc ? ' ▲' : ' ▼') : null)
+          ))
+        ) : null,
+        __h('tbody', null,
+          displayRows.length === 0 && props.emptyMessage != null
+            ? __h('tr', null, __h('td', { colSpan: Math.max(1, headers.length), style: { textAlign: 'center', color: 'var(--muted)' } }, renderCell(props.emptyMessage)))
+            : displayRows.map(({ row, origIdx }, ri) => {
+              const toneColor = resolveToneColor(rowTones[origIdx]);
+              const cells = Array.isArray(row) ? row : [row];
+              const colCount = headers.length ? headers.length : cells.length;
+              return __h('tr', { key: ri },
+                Array.from({ length: colCount }, (_, ci) => {
+                  const cell = cells[ci];
+                  const cellTitle = (typeof cell === 'string' && cell.length > 36) ? cell : undefined;
+                  return __h('td', {
+                    key: ci,
+                    className: colNumeric[ci] && !colAlign[ci] ? 'is-num' : '',
+                    style: colAlign[ci] ? { textAlign: colAlign[ci] } : undefined,
+                    title: cellTitle,
+                  },
+                    ci === 0 && toneColor ? __h('span', { className: 'cc-row-tone-dot', style: { background: toneColor } }) : null,
+                    renderCell(cell)
+                  );
+                })
+              );
+            })
+        )
+      )
+    );
+  }
+
+  // ---- Shared Chart Normalization & Nice Ticks ----
+  function normalizeChartInput(props) {
+    let categories = Array.isArray(props.categories) ? props.categories.map(String) : [];
+    let series = [];
+
+    if (Array.isArray(props.series) && props.series.length && Array.isArray(props.series[0]?.data)) {
+      series = props.series.map((s, idx) => ({
+        name: String(s.name ?? ('Series ' + (idx + 1))),
+        data: (s.data || []).map(v => (v === null || v === undefined || v === '' ? null : Number(v))),
+        color: resolveColor(s.color, idx, s.tone),
+        dashed: Boolean(s.dashed || s.strokeDasharray),
+      }));
+      if (!categories.length) {
+        const maxLen = Math.max(0, ...series.map(s => s.data.length));
+        categories = Array.from({ length: maxLen }, (_, i) => String(i));
+      }
+    } else if (Array.isArray(props.data) && props.data.length && typeof props.data[0] === 'object') {
+      const xKey = props.dataKey || props.xKey || props.categoryKey || Object.keys(props.data[0])[0];
+      categories = props.data.map(d => String(d[xKey] ?? ''));
+      const seriesDefs = Array.isArray(props.series) && props.series.length
+        ? props.series
+        : Object.keys(props.data[0]).filter(k => k !== xKey).map(k => ({ name: k, key: k }));
+      series = seriesDefs.map((s, idx) => {
+        const key = s.key || s.dataKey || s.name;
+        return {
+          name: String(s.label || s.name || key),
+          data: props.data.map(d => {
+            const v = d[key];
+            return v === null || v === undefined || v === '' ? null : Number(v);
+          }),
+          color: resolveColor(s.color, idx, s.tone),
+          dashed: Boolean(s.dashed),
+        };
+      });
+    }
+    return { categories, series };
+  }
+
+  function computeNiceTicks(minVal, maxVal, tickCount) {
+    let lo = minVal, hi = maxVal;
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { min: 0, max: 1, ticks: [0, 0.5, 1] };
+    if (lo === hi) {
+      const pad = lo === 0 ? 1 : Math.abs(lo) * 0.15;
+      lo -= pad; hi += pad;
+    }
+    const span = hi - lo;
+    const rawStep = span / Math.max(2, tickCount - 1);
+    const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    const norm = rawStep / mag;
+    const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+    const step = niceNorm * mag;
+    const niceMin = Math.floor(lo / step) * step;
+    const niceMax = Math.ceil(hi / step) * step;
+    const ticks = [];
+    for (let v = niceMin; v <= niceMax + step * 0.001; v += step) {
+      ticks.push(Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(10)));
+      if (ticks.length > 16) break;
+    }
+    return { min: niceMin, max: niceMax, ticks };
+  }
+
+  function formatChartNum(v, prefix, suffix) {
+    if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+    const abs = Math.abs(v);
+    const str = abs >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: 1 })
+      : abs >= 10 ? Number(v.toFixed(2)).toString()
+      : Number(v.toFixed(3)).toString();
+    return (prefix || '') + str + (suffix || '');
+  }
+
+  function updateChartTipDom(tipEl, headText, rows, posStyle) {
+    if (!tipEl) return;
+    tipEl.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'cc-chart-tip-head';
+    head.textContent = String(headText ?? '');
+    tipEl.appendChild(head);
+    for (const r of rows) {
+      const rowEl = document.createElement('div');
+      rowEl.className = 'cc-chart-tip-row';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'cc-chart-tip-name';
+      if (r.color) {
+        const sw = document.createElement('span');
+        sw.className = 'cc-legend-swatch';
+        sw.style.background = r.color;
+        nameEl.appendChild(sw);
+      }
+      nameEl.appendChild(document.createTextNode(String(r.name ?? '')));
+      const valEl = document.createElement('span');
+      valEl.className = 'cc-chart-tip-val';
+      valEl.textContent = String(r.value ?? '');
+      rowEl.appendChild(nameEl);
+      rowEl.appendChild(valEl);
+      tipEl.appendChild(rowEl);
+    }
+    tipEl.style.left = posStyle.left || '';
+    tipEl.style.right = posStyle.right || '';
+    tipEl.style.top = posStyle.top || '8px';
+    tipEl.style.display = 'block';
+  }
+
+  function buildResolvedSvgString(svgEl) {
+    if (!svgEl) return '';
+    const rootStyle = window.getComputedStyle(document.documentElement);
+    const raw = svgEl.outerHTML || '';
+    if (!raw) return '';
+    const resolved = raw.replace(/var\((--[a-zA-Z0-9_-]+)\)/g, (_, v) => {
+      const val = rootStyle.getPropertyValue(v).trim();
+      return val || '#64748b';
+    });
+    return resolved.includes('xmlns=') ? resolved : resolved.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+
+  function exportSvgNode(svgEl, title) {
+    if (!svgEl || typeof Blob === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return;
+    try {
+      const svgDoc = buildResolvedSvgString(svgEl);
+      if (!svgDoc) return;
+      const blob = new Blob([svgDoc], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = (String(title || 'chart').replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]+/g, '_').slice(0, 48) || 'chart') + '.svg';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {}
+  }
+
+  function exportPngNode(svgEl, title) {
+    if (!svgEl || typeof Blob === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL || typeof Image === 'undefined') return;
+    try {
+      const svgDoc = buildResolvedSvgString(svgEl);
+      if (!svgDoc) return;
+      const vb = String(svgEl.getAttribute('viewBox') || '').trim().split(/\s+/).map(Number);
+      const w = (vb.length === 4 && vb[2] > 0) ? vb[2] : (Number(svgEl.getAttribute('width')) || 760);
+      const h = (vb.length === 4 && vb[3] > 0) ? vb[3] : (Number(svgEl.getAttribute('height')) || 260);
+      const scale = 2;
+      const blob = new Blob([svgDoc], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(w * scale);
+          canvas.height = Math.round(h * scale);
+          const ctx2d = canvas.getContext('2d');
+          const bg = window.getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#ffffff';
+          ctx2d.fillStyle = bg;
+          ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+          ctx2d.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const a = document.createElement('a');
+          a.href = canvas.toDataURL('image/png');
+          a.download = (String(title || 'chart').replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]+/g, '_').slice(0, 48) || 'chart') + '.png';
+          a.click();
+        } catch {}
+        URL.revokeObjectURL(url);
+      };
+      img.onerror = () => URL.revokeObjectURL(url);
+      img.src = url;
+    } catch {}
+  }
+
+  // ---- Interactive LineChart & AreaChart ----
+  function LineOrAreaChart(props, isArea) {
+    const { categories, series } = normalizeChartInput(props);
+    const [hiddenSet, setHiddenSet] = useState(() => new Set());
+    const svgRef = useRef(null);
+    const tipRef = useRef(null);
+    const guideRef = useRef(null);
+    const dotRefs = useRef([]);
+    const lastHoverRef = useRef(-1);
+
+    const toggleSeries = (name) => {
+      setHiddenSet(prev => {
+        const next = new Set(prev);
+        if (next.has(name)) next.delete(name);
+        else if (next.size < series.length - 1) next.add(name);
+        return next;
+      });
+    };
+
+    const visibleSeries = series.filter(s => !hiddenSet.has(s.name));
+    const hasAnyPoint = visibleSeries.some(s => s.data.some(v => v !== null && Number.isFinite(v)));
+    if (!series.length || !hasAnyPoint) {
+      return __h('div', { className: 'cc-chart-box', style: props.style },
+        props.title ? __h('div', { className: 'cc-chart-head' }, __h('div', { className: 'cc-chart-title' }, props.title)) : null,
+        __h('div', { style: { padding: '28px 12px', textAlign: 'center', color: 'var(--muted)', fontSize: 12.5 } }, props.emptyMessage || '暂无图表数据')
+      );
+    }
+    const filled = Boolean(isArea || props.fill);
+    const refLines = Array.isArray(props.referenceLines) ? props.referenceLines.filter(r => r && Number.isFinite(Number(r.value))) : [];
+    const prefix = props.valuePrefix || '';
+    const suffix = props.valueSuffix || '';
+    const xAxisTitle = props.xAxisLabel || props.xLabel || '';
+    const yAxisTitle = props.yAxisLabel || props.yLabel || '';
+    const height = Number(props.height ?? props.h) || 260;
+    const W = 760, H = Math.max(150, height);
+    const padL = yAxisTitle ? 72 : 58, padR = 18, padT = 14, padB = xAxisTitle ? 42 : 30;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+
+    let minV = Infinity, maxV = -Infinity;
+    for (const s of visibleSeries) {
+      for (const v of s.data) {
+        if (v !== null && Number.isFinite(v)) {
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+      }
+    }
+    for (const r of refLines) {
+      const rv = Number(r.value);
+      if (rv < minV) minV = rv;
+      if (rv > maxV) maxV = rv;
+    }
+    if (props.beginAtZero === true) {
+      if (minV > 0) minV = 0;
+      if (maxV < 0) maxV = 0;
+    }
+    if (props.yMin !== undefined) minV = Number(props.yMin);
+    if (props.yMax !== undefined) maxV = Number(props.yMax);
+    if (!Number.isFinite(minV)) { minV = 0; maxV = 1; }
+    const { min, max, ticks } = computeNiceTicks(minV, maxV, 5);
+    const spanY = Math.max(1e-12, max - min);
+    const count = Math.max(1, categories.length);
+    const xAt = (i) => count === 1 ? padL + plotW / 2 : padL + (i / (count - 1)) * plotW;
+    const yAt = (v) => padT + (1 - (v - min) / spanY) * plotH;
+
+    const maxXTicks = Math.min(count, 9);
+    const xStep = count <= maxXTicks ? 1 : Math.ceil((count - 1) / (maxXTicks - 1));
+    const xIndices = [];
+    for (let i = 0; i < count; i += xStep) xIndices.push(i);
+    if (xIndices[xIndices.length - 1] !== count - 1) xIndices.push(count - 1);
+
+    const hideHover = () => {
+      lastHoverRef.current = -1;
+      if (tipRef.current) tipRef.current.style.display = 'none';
+      if (guideRef.current) guideRef.current.style.display = 'none';
+      for (const dot of dotRefs.current) if (dot) dot.style.display = 'none';
+    };
+
+    const showHover = (idx) => {
+      if (idx === lastHoverRef.current) return;
+      lastHoverRef.current = idx;
+      const gx = xAt(idx);
+      if (guideRef.current && props.showHoverGuide !== false) {
+        guideRef.current.setAttribute('x1', gx);
+        guideRef.current.setAttribute('x2', gx);
+        guideRef.current.style.display = '';
+      }
+      visibleSeries.forEach((s, si) => {
+        const dot = dotRefs.current[si];
+        if (!dot) return;
+        const v = s.data[idx];
+        if (v !== null && Number.isFinite(v)) {
+          dot.setAttribute('cx', gx);
+          dot.setAttribute('cy', yAt(v));
+          dot.style.display = '';
+        } else {
+          dot.style.display = 'none';
+        }
+      });
+      const tipLeftPct = (gx / W) * 100;
+      const posStyle = tipLeftPct > 62
+        ? { right: (100 - tipLeftPct + 2).toFixed(1) + '%', top: '8px' }
+        : { left: (tipLeftPct + 2).toFixed(1) + '%', top: '8px' };
+      updateChartTipDom(
+        tipRef.current,
+        categories[idx] || ('#' + idx),
+        visibleSeries.map(s => ({ color: s.color, name: s.name, value: formatChartNum(s.data[idx], prefix, suffix) })),
+        posStyle
+      );
+    };
+
+    const onMouseMove = (e) => {
+      const svg = e.currentTarget;
+      const rect = svg && typeof svg.getBoundingClientRect === 'function' ? svg.getBoundingClientRect() : null;
+      if (!rect || !rect.width) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * W;
+      const ratio = (svgX - padL) / plotW;
+      const idx = Math.max(0, Math.min(count - 1, Math.round(ratio * (count - 1))));
+      showHover(idx);
+    };
+
+    dotRefs.current = [];
+    return __h('div', { className: 'cc-chart-box', style: props.style },
+      __h('div', { className: 'cc-chart-head' },
+        props.title ? __h('div', { className: 'cc-chart-title' }, props.title) : __h('span', null),
+        __h('div', { className: 'cc-chart-tools' },
+          props.showLegend !== false && series.length > 0 ? __h('div', { className: 'cc-chart-legend' },
+            series.map((s, idx) => __h('button', {
+              key: idx,
+              type: 'button',
+              className: 'cc-legend-item ' + (hiddenSet.has(s.name) ? 'is-hidden' : ''),
+              title: '点击显示/隐藏该曲线',
+              onClick: () => toggleSeries(s.name)
+            }, __h('span', { className: 'cc-legend-swatch', style: { background: s.color } }), s.name))
+          ) : null,
+          __h('button', { type: 'button', className: 'cc-mini-action', title: '导出 2x PNG 图片', onClick: () => exportPngNode(svgRef.current, props.title || 'line-chart') }, 'PNG'),
+          __h('button', { type: 'button', className: 'cc-mini-action', title: '导出矢量 SVG 图表', onClick: () => exportSvgNode(svgRef.current, props.title || 'line-chart') }, 'SVG')
+        )
+      ),
+      __h('div', { className: 'cc-chart-svg-wrap' },
+        __h('svg', {
+          ref: svgRef,
+          className: 'cc-chart-svg',
+          viewBox: '0 0 ' + W + ' ' + H,
+          style: { height: H + 'px' },
+          onMouseMove,
+          onMouseLeave: hideHover
+        },
+          // Grid lines & Y labels
+          ticks.map((t, ti) => {
+            const y = yAt(t);
+            const isZero = t === 0;
+            return __h('g', { key: 'y-' + ti },
+              __h('line', {
+                x1: padL, y1: y, x2: W - padR, y2: y,
+                stroke: isZero ? 'var(--line-strong)' : 'var(--line)',
+                'stroke-width': isZero ? 1.3 : 1,
+                'stroke-dasharray': isZero ? '' : '3 3'
+              }),
+              __h('text', {
+                x: padL - 8, y: y + 4,
+                'text-anchor': 'end',
+                fill: 'var(--muted)',
+                'font-size': 11,
+                'font-family': 'var(--mono)'
+              }, formatChartNum(t, prefix, suffix))
+            );
+          }),
+          // X labels
+          xIndices.map(i => __h('text', {
+            key: 'x-' + i,
+            x: xAt(i),
+            y: padT + plotH + 18,
+            'text-anchor': i === 0 ? 'start' : (i === count - 1 ? 'end' : 'middle'),
+            fill: 'var(--muted)',
+            'font-size': 11,
+            'font-family': 'var(--mono)'
+          }, categories[i] || '')),
+          xAxisTitle ? __h('text', { x: padL + plotW / 2, y: H - 4, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 11, 'font-weight': 550 }, String(xAxisTitle)) : null,
+          yAxisTitle ? __h('text', { x: 14, y: padT + plotH / 2, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 11, 'font-weight': 550, transform: 'rotate(-90 14 ' + (padT + plotH / 2) + ')' }, String(yAxisTitle)) : null,
+          // Area fills & Polylines
+          visibleSeries.map((s, si) => {
+            const segments = [];
+            let cur = [];
+            for (let i = 0; i < s.data.length; i++) {
+              const v = s.data[i];
+              if (v !== null && Number.isFinite(v)) cur.push([xAt(i), yAt(v), v, i]);
+              else if (cur.length) { segments.push(cur); cur = []; }
+            }
+            if (cur.length) segments.push(cur);
+            const baseY = yAt(Math.max(min, Math.min(max, 0)));
+            return __h('g', { key: 's-' + si },
+              segments.map((seg, gi) => {
+                const d = seg.map((pt, k) => (k === 0 ? 'M' : 'L') + pt[0].toFixed(1) + ',' + pt[1].toFixed(1)).join(' ');
+                const areaD = filled && seg.length > 1
+                  ? d + ' L' + seg[seg.length - 1][0].toFixed(1) + ',' + baseY.toFixed(1) + ' L' + seg[0][0].toFixed(1) + ',' + baseY.toFixed(1) + ' Z'
+                  : '';
+                return __h(__Fragment, { key: gi },
+                  areaD ? __h('path', { d: areaD, fill: s.color, 'fill-opacity': 0.14 }) : null,
+                  __h('path', {
+                    d,
+                    fill: 'none',
+                    stroke: s.color,
+                    'stroke-width': 2.1,
+                    'stroke-linejoin': 'round',
+                    'stroke-linecap': 'round',
+                    'stroke-dasharray': s.dashed ? '6 4' : ''
+                  }),
+                  seg.length === 1 ? __h('circle', { cx: seg[0][0], cy: seg[0][1], r: 3.4, fill: s.color }) : null
+                );
+              }),
+              // Optional static value labels when showValues={true} and small point count
+              props.showValues && s.data.length <= 24 ? s.data.map((v, i) => v === null ? null : __h('text', {
+                key: 'v-' + i,
+                x: xAt(i), y: yAt(v) - 7,
+                'text-anchor': 'middle',
+                fill: s.color,
+                'font-size': 10,
+                'font-family': 'var(--mono)'
+              }, formatChartNum(v, '', ''))) : null,
+              // Hover dot (updated directly without full re-render)
+              __h('circle', {
+                ref: el => { dotRefs.current[si] = el; },
+                cx: 0, cy: 0, r: 4.2, fill: s.color, stroke: 'var(--bg)', 'stroke-width': 1.8,
+                style: { display: 'none' }
+              })
+            );
+          }),
+          // Reference lines
+          refLines.map((rl, ri) => {
+            const ry = yAt(Number(rl.value));
+            const rc = resolveToneColor(rl.tone) || 'var(--muted)';
+            return __h('g', { key: 'rl-' + ri },
+              __h('line', { x1: padL, y1: ry, x2: W - padR, y2: ry, stroke: rc, 'stroke-width': 1.2, 'stroke-dasharray': '5 4' }),
+              rl.label ? __h('text', { x: W - padR - 4, y: ry - 4, 'text-anchor': 'end', fill: rc, 'font-size': 10.5, 'font-family': 'var(--mono)' }, String(rl.label)) : null
+            );
+          }),
+          // Hover vertical crosshair (updated directly without full re-render)
+          __h('line', {
+            ref: guideRef,
+            x1: padL, y1: padT, x2: padL, y2: padT + plotH,
+            stroke: 'var(--muted)', 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: 0.75,
+            style: { display: 'none' }
+          })
+        ),
+        __h('div', { ref: tipRef, className: 'cc-chart-tip', style: { display: 'none' } })
+      )
+    );
+  }
+
+  function LineChart(props) { return LineOrAreaChart(props, false); }
+  function AreaChart(props) { return LineOrAreaChart(props, true); }
+
+  // ---- Interactive BarChart ----
+  function BarChart(props) {
+    const { categories, series } = normalizeChartInput(props);
+    const [hiddenSet, setHiddenSet] = useState(() => new Set());
+    const svgRef = useRef(null);
+    const tipRef = useRef(null);
+    const bandRefs = useRef([]);
+    const toggleSeries = (name) => {
+      setHiddenSet(prev => {
+        const next = new Set(prev);
+        if (next.has(name)) next.delete(name);
+        else if (next.size < series.length - 1) next.add(name);
+        return next;
+      });
+    };
+    const visibleSeries = series.filter(s => !hiddenSet.has(s.name));
+    const hasAnyBar = visibleSeries.some(s => s.data.some(v => v !== null && Number.isFinite(v)));
+    if (!series.length || !hasAnyBar) {
+      return __h('div', { className: 'cc-chart-box', style: props.style },
+        props.title ? __h('div', { className: 'cc-chart-head' }, __h('div', { className: 'cc-chart-title' }, props.title)) : null,
+        __h('div', { style: { padding: '28px 12px', textAlign: 'center', color: 'var(--muted)', fontSize: 12.5 } }, props.emptyMessage || '暂无图表数据')
+      );
+    }
+    const isHorizontal = props.orientation === 'horizontal' || props.layout === 'horizontal';
+    const isNormalized = Boolean(props.normalized);
+    const isStacked = Boolean(props.stacked || isNormalized);
+    const refLines = Array.isArray(props.referenceLines) ? props.referenceLines.filter(r => r && Number.isFinite(Number(r.value))) : [];
+    const prefix = isNormalized ? '' : (props.valuePrefix || '');
+    const suffix = isNormalized ? '%' : (props.valueSuffix || '');
+    const xAxisTitle = props.xAxisLabel || props.xLabel || '';
+    const yAxisTitle = props.yAxisLabel || props.yLabel || '';
+    const count = Math.max(1, categories.length);
+    const height = Number(props.height ?? props.h) || (isHorizontal ? Math.max(180, count * 38 + 46) : 260);
+    const W = 760, H = Math.max(160, height);
+    const padL = isHorizontal ? 132 : (yAxisTitle ? 72 : 58), padR = isHorizontal && props.showValues ? 48 : 18, padT = props.showValues && !isHorizontal ? 22 : 16, padB = xAxisTitle ? 44 : 34;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+
+    const chartSeries = isNormalized
+      ? visibleSeries.map(s => ({
+        ...s,
+        data: s.data.map((v, i) => {
+          const sum = visibleSeries.reduce((acc, it) => acc + Math.max(0, Number(it.data[i]) || 0), 0);
+          return v === null || !Number.isFinite(v) ? null : (sum > 0 ? (Math.max(0, v) / sum) * 100 : 0);
+        })
+      }))
+      : visibleSeries;
+
+    let minV = props.beginAtZero === false && !isStacked ? Infinity : 0;
+    let maxV = props.beginAtZero === false && !isStacked ? -Infinity : 0;
+    for (let i = 0; i < count; i++) {
+      if (isStacked) {
+        let posSum = 0, negSum = 0;
+        for (const s of chartSeries) {
+          const v = s.data[i] || 0;
+          if (v >= 0) posSum += v; else negSum += v;
+        }
+        if (posSum > maxV) maxV = posSum;
+        if (negSum < minV) minV = negSum;
+      } else {
+        for (const s of chartSeries) {
+          const v = s.data[i];
+          if (v !== null && Number.isFinite(v)) {
+            if (v > maxV) maxV = v;
+            if (v < minV) minV = v;
+          }
+        }
+      }
+    }
+    for (const r of refLines) {
+      const rv = Number(r.value);
+      if (rv < minV) minV = rv;
+      if (rv > maxV) maxV = rv;
+    }
+    if (!isStacked) {
+      if (props.yMin !== undefined) minV = Number(props.yMin);
+      if (props.yMax !== undefined) maxV = Number(props.yMax);
+    }
+    if (!Number.isFinite(minV)) { minV = 0; maxV = 1; }
+    const { min, max, ticks } = computeNiceTicks(minV, maxV, 5);
+    const spanY = Math.max(1e-12, max - min);
+    const yAt = (v) => padT + (1 - (v - min) / spanY) * plotH;
+    const xAtVal = (v) => padL + ((v - min) / spanY) * plotW;
+    const zeroY = yAt(Math.max(min, Math.min(max, 0)));
+    const zeroX = xAtVal(Math.max(min, Math.min(max, 0)));
+    const groupW = plotW / count;
+    const innerPad = Math.min(10, groupW * 0.16);
+    const availW = Math.max(4, groupW - innerPad * 2);
+    const barW = isStacked ? availW : Math.max(3, availW / Math.max(1, chartSeries.length) - 2);
+    const groupH = plotH / count;
+    const innerPadY = Math.min(8, groupH * 0.16);
+    const availH = Math.max(4, groupH - innerPadY * 2);
+    const barH = isStacked ? availH : Math.max(3, availH / Math.max(1, chartSeries.length) - 2);
+
+    const setBarHover = (ci) => {
+      bandRefs.current.forEach((b, idx) => {
+        if (b) b.setAttribute('fill', idx === ci ? 'var(--surface-2)' : 'transparent');
+      });
+      if (ci < 0) {
+        if (tipRef.current) tipRef.current.style.display = 'none';
+        return;
+      }
+      const posStyle = (!isHorizontal && ((ci + 0.5) / count) > 0.62)
+        ? { right: '14px', top: '8px' }
+        : { right: isHorizontal ? '14px' : '', left: isHorizontal ? '' : '64px', top: '8px' };
+      updateChartTipDom(
+        tipRef.current,
+        categories[ci],
+        chartSeries.map(s => ({ color: s.color, name: s.name, value: formatChartNum(s.data[ci], prefix, suffix) })),
+        posStyle
+      );
+    };
+
+    bandRefs.current = [];
+    return __h('div', { className: 'cc-chart-box', style: props.style },
+      __h('div', { className: 'cc-chart-head' },
+        props.title ? __h('div', { className: 'cc-chart-title' }, props.title) : __h('span', null),
+        __h('div', { className: 'cc-chart-tools' },
+          props.showLegend !== false && series.length > 0 ? __h('div', { className: 'cc-chart-legend' },
+            series.map((s, idx) => __h('button', {
+              key: idx, type: 'button',
+              className: 'cc-legend-item ' + (hiddenSet.has(s.name) ? 'is-hidden' : ''),
+              onClick: () => toggleSeries(s.name)
+            }, __h('span', { className: 'cc-legend-swatch', style: { background: s.color } }), s.name))
+          ) : null,
+          __h('button', { type: 'button', className: 'cc-mini-action', title: '导出 2x PNG 图片', onClick: () => exportPngNode(svgRef.current, props.title || 'bar-chart') }, 'PNG'),
+          __h('button', { type: 'button', className: 'cc-mini-action', title: '导出矢量 SVG 图表', onClick: () => exportSvgNode(svgRef.current, props.title || 'bar-chart') }, 'SVG')
+        )
+      ),
+      __h('div', { className: 'cc-chart-svg-wrap' },
+        __h('svg', { ref: svgRef, className: 'cc-chart-svg', viewBox: '0 0 ' + W + ' ' + H, style: { height: H + 'px' }, onMouseLeave: () => setBarHover(-1) },
+          isHorizontal
+            ? ticks.map((t, ti) => {
+              const x = xAtVal(t);
+              return __h('g', { key: 'x-' + ti },
+                __h('line', { x1: x, y1: padT, x2: x, y2: padT + plotH, stroke: t === 0 ? 'var(--line-strong)' : 'var(--line)', 'stroke-dasharray': t === 0 ? '' : '3 3' }),
+                __h('text', { x, y: H - 10, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 11, 'font-family': 'var(--mono)' }, formatChartNum(t, prefix, suffix))
+              );
+            })
+            : ticks.map((t, ti) => {
+              const y = yAt(t);
+              return __h('g', { key: 'y-' + ti },
+                __h('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: t === 0 ? 'var(--line-strong)' : 'var(--line)', 'stroke-dasharray': t === 0 ? '' : '3 3' }),
+                __h('text', { x: padL - 8, y: y + 4, 'text-anchor': 'end', fill: 'var(--muted)', 'font-size': 11, 'font-family': 'var(--mono)' }, formatChartNum(t, prefix, suffix))
+              );
+            }),
+          isHorizontal
+            ? categories.map((cat, ci) => {
+              const gy = padT + ci * groupH;
+              let posAcc = 0, negAcc = 0;
+              return __h('g', { key: 'g-' + ci, onMouseEnter: () => setBarHover(ci) },
+                __h('rect', { ref: el => { bandRefs.current[ci] = el; }, x: padL, y: gy, width: plotW, height: groupH, fill: 'transparent', opacity: 0.45 }),
+                chartSeries.map((s, si) => {
+                  const v = s.data[ci];
+                  if (v === null || !Number.isFinite(v)) return null;
+                  let x, y, w;
+                  if (isStacked) {
+                    y = gy + innerPadY;
+                    if (v >= 0) { x = xAtVal(posAcc); w = Math.max(1, xAtVal(posAcc + v) - x); posAcc += v; }
+                    else { x = xAtVal(negAcc + v); w = Math.max(1, xAtVal(negAcc) - x); negAcc += v; }
+                  } else {
+                    y = gy + innerPadY + si * (barH + 2);
+                    x = v >= 0 ? zeroX : xAtVal(v);
+                    w = Math.max(1, Math.abs(xAtVal(v) - zeroX));
+                  }
+                  return __h('g', { key: 'b-' + si },
+                    __h('rect', { x, y, width: w, height: barH, rx: 3, fill: s.color, opacity: 0.92 }),
+                    props.showValues && !isStacked ? __h('text', { x: v >= 0 ? x + w + 5 : x - 5, y: y + barH / 2 + 3.5, 'text-anchor': v >= 0 ? 'start' : 'end', fill: 'var(--ink-2)', 'font-size': 10, 'font-family': 'var(--mono)' }, formatChartNum(v, '', '')) : null
+                  );
+                }),
+                __h('text', { x: padL - 8, y: gy + groupH / 2 + 4, 'text-anchor': 'end', fill: 'var(--muted)', 'font-size': 11 }, cat.length > 18 ? cat.slice(0, 17) + '…' : cat)
+              );
+            })
+            : categories.map((cat, ci) => {
+              const gx = padL + ci * groupW;
+              let posAcc = 0, negAcc = 0;
+              return __h('g', { key: 'g-' + ci, onMouseEnter: () => setBarHover(ci) },
+                __h('rect', { ref: el => { bandRefs.current[ci] = el; }, x: gx, y: padT, width: groupW, height: plotH, fill: 'transparent', opacity: 0.45 }),
+                chartSeries.map((s, si) => {
+                  const v = s.data[ci];
+                  if (v === null || !Number.isFinite(v)) return null;
+                  let x, y, h;
+                  if (isStacked) {
+                    x = gx + innerPad;
+                    if (v >= 0) { y = yAt(posAcc + v); h = Math.max(1, yAt(posAcc) - y); posAcc += v; }
+                    else { y = yAt(negAcc); h = Math.max(1, yAt(negAcc + v) - y); negAcc += v; }
+                  } else {
+                    x = gx + innerPad + si * (barW + 2);
+                    y = v >= 0 ? yAt(v) : zeroY;
+                    h = Math.max(1, Math.abs(yAt(v) - zeroY));
+                  }
+                  return __h('g', { key: 'b-' + si },
+                    __h('rect', { x, y, width: barW, height: h, rx: 3, fill: s.color, opacity: 0.92 }),
+                    props.showValues && !isStacked ? __h('text', { x: x + barW / 2, y: v >= 0 ? y - 4 : y + h + 11, 'text-anchor': 'middle', fill: 'var(--ink-2)', 'font-size': 10, 'font-family': 'var(--mono)' }, formatChartNum(v, '', '')) : null
+                  );
+                }),
+                __h('text', { x: gx + groupW / 2, y: H - 10, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 11 }, cat.length > 14 ? cat.slice(0, 13) + '…' : cat)
+              );
+            }),
+          refLines.map((rl, ri) => {
+            const rc = resolveToneColor(rl.tone) || 'var(--muted)';
+            if (isHorizontal) {
+              const rx = xAtVal(Number(rl.value));
+              return __h('g', { key: 'rl-' + ri },
+                __h('line', { x1: rx, y1: padT, x2: rx, y2: padT + plotH, stroke: rc, 'stroke-width': 1.2, 'stroke-dasharray': '5 4' }),
+                rl.label ? __h('text', { x: rx + 4, y: padT + 11, 'text-anchor': 'start', fill: rc, 'font-size': 10.5, 'font-family': 'var(--mono)' }, String(rl.label)) : null
+              );
+            }
+            const ry = yAt(Number(rl.value));
+            return __h('g', { key: 'rl-' + ri },
+              __h('line', { x1: padL, y1: ry, x2: W - padR, y2: ry, stroke: rc, 'stroke-width': 1.2, 'stroke-dasharray': '5 4' }),
+              rl.label ? __h('text', { x: W - padR - 4, y: ry - 4, 'text-anchor': 'end', fill: rc, 'font-size': 10.5, 'font-family': 'var(--mono)' }, String(rl.label)) : null
+            );
+          }),
+          xAxisTitle ? __h('text', { x: padL + plotW / 2, y: H - 4, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 11, 'font-weight': 550 }, String(xAxisTitle)) : null,
+          !isHorizontal && yAxisTitle ? __h('text', { x: 14, y: padT + plotH / 2, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 11, 'font-weight': 550, transform: 'rotate(-90 14 ' + (padT + plotH / 2) + ')' }, String(yAxisTitle)) : null
+        ),
+        __h('div', { ref: tipRef, className: 'cc-chart-tip', style: { display: 'none' } })
+      )
+    );
+  }
+
+  // ---- Interactive PieChart / DonutChart ----
+  function PieChart(props) {
+    const svgRef = useRef(null);
+    const sliceRefs = useRef([]);
+    const rowRefs = useRef([]);
+    const items = (Array.isArray(props.data) ? props.data : []).map((d, i) => ({
+      name: String(d.name ?? d.label ?? ('#' + (i + 1))),
+      value: Math.max(0, Number(d.value ?? d.y ?? 0)),
+      color: resolveColor(d.color, i, d.tone)
+    }));
+    const rawTotal = items.reduce((a, b) => a + b.value, 0);
+    if (!items.length || rawTotal <= 0) {
+      return __h('div', { className: 'cc-chart-box', style: props.style },
+        props.title ? __h('div', { className: 'cc-chart-head' }, __h('div', { className: 'cc-chart-title' }, props.title)) : null,
+        __h('div', { style: { padding: '28px 12px', textAlign: 'center', color: 'var(--muted)', fontSize: 12.5 } }, props.emptyMessage || '暂无图表数据')
+      );
+    }
+    const total = rawTotal;
+    const size = Number(props.size ?? props.height ?? props.h) || 210;
+    const r = size * 0.42, cx = size / 2, cy = size / 2;
+    const innerR = props.donut || props.innerRadius ? r * 0.56 : 0;
+    let angle = -Math.PI / 2;
+
+    const setPieHover = (idx) => {
+      sliceRefs.current.forEach((el, i) => {
+        if (el) el.setAttribute('opacity', idx === -1 || idx === i ? '1' : '0.52');
+      });
+      rowRefs.current.forEach((el, i) => {
+        if (el) el.style.opacity = idx === -1 || idx === i ? '1' : '0.52';
+      });
+    };
+
+    sliceRefs.current = [];
+    rowRefs.current = [];
+    return __h('div', { className: 'cc-chart-box', style: props.style },
+      __h('div', { className: 'cc-chart-head' },
+        props.title ? __h('div', { className: 'cc-chart-title' }, props.title) : __h('span', null),
+        __h('div', { className: 'cc-chart-tools' },
+          __h('button', { type: 'button', className: 'cc-mini-action', title: '导出 2x PNG 图片', onClick: () => exportPngNode(svgRef.current, props.title || 'pie-chart') }, 'PNG'),
+          __h('button', { type: 'button', className: 'cc-mini-action', title: '导出矢量 SVG 图表', onClick: () => exportSvgNode(svgRef.current, props.title || 'pie-chart') }, 'SVG')
+        )
+      ),
+      __h('div', { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 20 } },
+        __h('svg', { ref: svgRef, width: size, height: size, viewBox: '0 0 ' + size + ' ' + size, onMouseLeave: () => setPieHover(-1) },
+          items.map((it, idx) => {
+            if (it.value <= 0) return null;
+            const rawSweep = (it.value / total) * Math.PI * 2;
+            const sweep = Math.min(rawSweep, Math.PI * 2 - 1e-4);
+            const a0 = angle, a1 = angle + sweep;
+            angle += rawSweep;
+            const large = sweep > Math.PI ? 1 : 0;
+            const x0 = cx + r * Math.cos(a0), y0 = cy + r * Math.sin(a0);
+            const x1 = cx + r * Math.cos(a1), y1 = cy + r * Math.sin(a1);
+            let d;
+            if (innerR > 0) {
+              const ix0 = cx + innerR * Math.cos(a1), iy0 = cy + innerR * Math.sin(a1);
+              const ix1 = cx + innerR * Math.cos(a0), iy1 = cy + innerR * Math.sin(a0);
+              d = 'M' + x0 + ',' + y0 + ' A' + r + ',' + r + ' 0 ' + large + ' 1 ' + x1 + ',' + y1 +
+                  ' L' + ix0 + ',' + iy0 + ' A' + innerR + ',' + innerR + ' 0 ' + large + ' 0 ' + ix1 + ',' + iy1 + ' Z';
+            } else {
+              d = 'M' + cx + ',' + cy + ' L' + x0 + ',' + y0 + ' A' + r + ',' + r + ' 0 ' + large + ' 1 ' + x1 + ',' + y1 + ' Z';
+            }
+            return __h('path', {
+              key: idx, ref: el => { sliceRefs.current[idx] = el; }, d, fill: it.color, stroke: 'var(--bg)', 'stroke-width': 1.5,
+              opacity: 1,
+              onMouseEnter: () => setPieHover(idx),
+              onMouseLeave: () => setPieHover(-1)
+            });
+          }),
+          innerR > 0 && props.centerLabel != null ? __h('text', {
+            x: cx, y: cy + 5, 'text-anchor': 'middle', fill: 'var(--ink)', 'font-size': 15, 'font-weight': 700, 'font-family': 'var(--mono)'
+          }, String(props.centerLabel)) : null
+        ),
+        __h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, flex: 1, minWidth: 160 } },
+          items.map((it, idx) => __h('div', {
+            key: idx,
+            ref: el => { rowRefs.current[idx] = el; },
+            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, fontSize: 12.5, opacity: 1, cursor: 'default' },
+            onMouseEnter: () => setPieHover(idx),
+            onMouseLeave: () => setPieHover(-1)
+          },
+            __h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 7 } }, __h('span', { className: 'cc-legend-swatch', style: { background: it.color } }), it.name),
+            __h('span', { style: { fontFamily: 'var(--mono)', fontWeight: 600 } }, formatChartNum(it.value, props.valuePrefix, props.valueSuffix) + ' (' + ((it.value / total) * 100).toFixed(1) + '%)')
+          ))
+        )
+      )
+    );
+  }
+
+  // ---- Interactive ScatterChart ----
+  function ScatterChart(props) {
+    const [hiddenSet, setHiddenSet] = useState(() => new Set());
+    const svgRef = useRef(null);
+    const tipRef = useRef(null);
+    const rawSeries = Array.isArray(props.series) ? props.series : (Array.isArray(props.data) ? [{ name: 'Data', data: props.data }] : []);
+    const allSeries = rawSeries.map((s, si) => ({
+      name: String(s.name || ('Series ' + (si + 1))),
+      color: resolveColor(s.color, si, s.tone),
+      points: (s.data || []).map(pt => Array.isArray(pt) ? { x: Number(pt[0]), y: Number(pt[1]) } : { x: Number(pt.x), y: Number(pt.y), label: pt.label })
+        .filter(pt => Number.isFinite(pt.x) && Number.isFinite(pt.y))
+    }));
+    const toggleSeries = (name) => {
+      setHiddenSet(prev => {
+        const next = new Set(prev);
+        if (next.has(name)) next.delete(name);
+        else if (next.size < allSeries.length - 1) next.add(name);
+        return next;
+      });
+    };
+    const series = allSeries.filter(s => !hiddenSet.has(s.name));
+    if (!allSeries.length || !series.some(s => s.points.length > 0)) {
+      return __h('div', { className: 'cc-chart-box', style: props.style },
+        props.title ? __h('div', { className: 'cc-chart-head' }, __h('div', { className: 'cc-chart-title' }, props.title)) : null,
+        __h('div', { style: { padding: '28px 12px', textAlign: 'center', color: 'var(--muted)', fontSize: 12.5 } }, props.emptyMessage || '暂无图表数据')
+      );
+    }
+    const xAxisTitle = props.xAxisLabel || props.xLabel || '';
+    const yAxisTitle = props.yAxisLabel || props.yLabel || '';
+    const height = Number(props.height ?? props.h) || 260;
+    const W = 760, H = Math.max(160, height), padL = yAxisTitle ? 72 : 58, padR = 18, padT = 16, padB = xAxisTitle ? 42 : 30;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const s of series) {
+      for (const p of s.points) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+    }
+    if (!Number.isFinite(minX)) { minX = 0; maxX = 1; }
+    if (!Number.isFinite(minY)) { minY = 0; maxY = 1; }
+    if (props.beginAtZero === true) {
+      if (minY > 0) minY = 0;
+      if (maxY < 0) maxY = 0;
+    }
+    if (props.xMin !== undefined) minX = Number(props.xMin);
+    if (props.xMax !== undefined) maxX = Number(props.xMax);
+    if (props.yMin !== undefined) minY = Number(props.yMin);
+    if (props.yMax !== undefined) maxY = Number(props.yMax);
+    const tx = computeNiceTicks(minX, maxX, 5);
+    const ty = computeNiceTicks(minY, maxY, 5);
+    const xAt = v => padL + ((v - tx.min) / Math.max(1e-12, tx.max - tx.min)) * plotW;
+    const yAt = v => padT + (1 - (v - ty.min) / Math.max(1e-12, ty.max - ty.min)) * plotH;
+
+    const showScatterTip = (s, pt) => {
+      updateChartTipDom(
+        tipRef.current,
+        pt.label || s.name,
+        [
+          { color: s.color, name: props.xLabel || 'X', value: formatChartNum(pt.x, '', props.xSuffix) },
+          { color: s.color, name: props.yLabel || 'Y', value: formatChartNum(pt.y, '', props.ySuffix) },
+        ],
+        { right: '14px', top: '8px' }
+      );
+    };
+    const hideScatterTip = () => {
+      if (tipRef.current) tipRef.current.style.display = 'none';
+    };
+
+    return __h('div', { className: 'cc-chart-box', style: props.style },
+      __h('div', { className: 'cc-chart-head' },
+        props.title ? __h('div', { className: 'cc-chart-title' }, props.title) : __h('span', null),
+        __h('div', { className: 'cc-chart-tools' },
+          allSeries.length > 0 ? __h('div', { className: 'cc-chart-legend' }, allSeries.map((s, si) => __h('button', {
+            key: si, type: 'button',
+            className: 'cc-legend-item ' + (hiddenSet.has(s.name) ? 'is-hidden' : ''),
+            onClick: () => toggleSeries(s.name)
+          }, __h('span', { className: 'cc-legend-swatch', style: { background: s.color } }), s.name))) : null,
+          __h('button', { type: 'button', className: 'cc-mini-action', title: '导出 2x PNG 图片', onClick: () => exportPngNode(svgRef.current, props.title || 'scatter-chart') }, 'PNG'),
+          __h('button', { type: 'button', className: 'cc-mini-action', title: '导出矢量 SVG 图表', onClick: () => exportSvgNode(svgRef.current, props.title || 'scatter-chart') }, 'SVG')
+        )
+      ),
+      __h('div', { className: 'cc-chart-svg-wrap' },
+        __h('svg', { ref: svgRef, className: 'cc-chart-svg', viewBox: '0 0 ' + W + ' ' + H, style: { height: H + 'px' }, onMouseLeave: hideScatterTip },
+          ty.ticks.map((t, i) => __h('g', { key: 'y-' + i },
+            __h('line', { x1: padL, y1: yAt(t), x2: W - padR, y2: yAt(t), stroke: 'var(--line)', 'stroke-dasharray': '3 3' }),
+            __h('text', { x: padL - 8, y: yAt(t) + 4, 'text-anchor': 'end', fill: 'var(--muted)', 'font-size': 11, 'font-family': 'var(--mono)' }, formatChartNum(t, '', props.ySuffix))
+          )),
+          tx.ticks.map((t, i) => __h('text', { key: 'x-' + i, x: xAt(t), y: padT + plotH + 18, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 11, 'font-family': 'var(--mono)' }, formatChartNum(t, '', props.xSuffix))),
+          xAxisTitle ? __h('text', { x: padL + plotW / 2, y: H - 4, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 11, 'font-weight': 550 }, String(xAxisTitle)) : null,
+          yAxisTitle ? __h('text', { x: 14, y: padT + plotH / 2, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 11, 'font-weight': 550, transform: 'rotate(-90 14 ' + (padT + plotH / 2) + ')' }, String(yAxisTitle)) : null,
+          series.map((s, si) => s.points.map((pt, pi) => __h('circle', {
+            key: si + '-' + pi, cx: xAt(pt.x), cy: yAt(pt.y), r: 4.2, fill: s.color, opacity: 0.82,
+            onMouseEnter: () => showScatterTip(s, pt),
+            onMouseLeave: hideScatterTip
+          })))
+        ),
+        __h('div', { ref: tipRef, className: 'cc-chart-tip', style: { display: 'none' } })
+      )
+    );
+  }
+
+  function Sparkline(props) {
+    const data = (Array.isArray(props.data) ? props.data : []).map(Number).filter(Number.isFinite);
+    const w = Number(props.width) || 120, h = Number(props.height) || 28;
+    if (!data.length) return null;
+    const lo = Math.min(...data), hi = Math.max(...data), span = Math.max(1e-9, hi - lo);
+    const pts = data.map((v, i) => (data.length === 1 ? w / 2 : (i / (data.length - 1)) * w).toFixed(1) + ',' + (h - 3 - ((v - lo) / span) * (h - 6)).toFixed(1)).join(' ');
+    return __h('svg', { width: w, height: h, viewBox: '0 0 ' + w + ' ' + h, style: { verticalAlign: 'middle' } },
+      __h('polyline', { fill: 'none', stroke: resolveColor(props.color, 0), 'stroke-width': 1.8, points: pts })
+    );
+  }
+
+  // ---- Module Registry ----
+  const ReactRuntime = {
+    __esModule: true,
+    createElement: __h,
+    Fragment: __Fragment,
+    Component, PureComponent,
+    cloneElement, isValidElement,
+    useState, useReducer, useMemo, useCallback, useRef, useEffect, useLayoutEffect: useEffect,
+    useId, useTransition, useDeferredValue, createContext, useContext, memo, forwardRef,
+    Children: { toArray: c => flattenChildren([c]), map: (c, fn) => flattenChildren([c]).map(fn) }
+  };
+  ReactRuntime.default = ReactRuntime;
+
+  const CanvasBase = {
+    // Hooks
+    useState, useReducer, useMemo, useCallback, useRef, useEffect, useLayoutEffect: useEffect,
+    useId, useTransition, useDeferredValue, useCanvasState, useCanvasAction, useHostTheme, createContext, useContext, Fragment: __Fragment,
+    // Helpers & Tokens
+    mergeStyle, computeDAGLayout,
+    categoryPaletteDark, categoryPaletteLight, colorPalette, usageColorSequence,
+    canvasPaletteDark, canvasPaletteLight, canvasPaletteGrokDark, canvasPaletteGrokLight,
+    canvasTokens, canvasTokensLight,
+    // Layout
+    Stack, VStack: Stack, Column: Stack,
+    Row, HStack: Row,
+    Grid, SimpleGrid: Grid,
+    Box, Container: Box, Section: Box, Panel: Card, Surface: Card,
+    ScrollArea: (p) => __h('div', { className: p.className, style: Object.assign({ overflow: 'auto', maxHeight: p.maxHeight ?? p.height }, p.style) }, p.children),
+    Card, CardHeader, CardBody, CardFooter, CardTitle: H3,
+    Divider, Separator: Divider,
+    Spacer: (props) => __h('div', { style: { flex: 1, minHeight: resolveSpace(props.size, 8), minWidth: resolveSpace(props.size, 8) } }),
+    // Typography
+    H1, H2, H3, H4, Title: H1, Heading: H2, Subheading: H3,
+    Text, Paragraph: Text, Caption: (p) => __h(Text, Object.assign({ tone: 'secondary' }, p)),
+    Label: (p) => __h(Text, Object.assign({ tone: 'secondary', inline: true }, p)),
+    Code, CodeBlock, Pre: CodeBlock, Markdown,
+    Kbd: (p) => __h('kbd', { className: 'cc-code ' + (p.className || ''), style: p.style }, p.children),
+    // Interactive
+    Button, IconButton, Tabs, SegmentedControl: Tabs, Select,
+    Input, TextInput: Input, SearchInput: Input, NumberInput: (p) => __h(Input, Object.assign({ type: 'number' }, p)),
+    TextArea, Textarea: TextArea,
+    Slider, Range: Slider, Switch: Toggle, Toggle, Checkbox: Toggle,
+    Details, Accordion: Details, Collapsible: Details, CollapsibleSection,
+    Tooltip: (p) => __h('span', { title: typeof p.content === 'string' ? p.content : (typeof p.label === 'string' ? p.label : ''), style: p.style }, p.children),
+    Spinner: (p) => __h('span', { className: 'cc-text tone-secondary', style: p.style }, p.label || '加载中…'),
+    EmptyState: (p) => __h('div', { className: 'cc-card', style: Object.assign({ textAlign: 'center', padding: 24, color: 'var(--muted)' }, p.style) }, p.title ? __h('div', { style: { fontWeight: 600, color: 'var(--ink)', marginBottom: 4 } }, p.title) : null, p.description || p.children || '暂无数据'),
+    // Data display
+    Table, Stat, Metric: Stat, KPI: Stat, StatCard: Stat, MetricCard: Stat,
+    Badge, Tag: Badge, Pill, Chip: Badge, Swatch, UsageBar,
+    DiffStats, DiffView, TodoList, TodoListCard,
+    Callout, Alert: Callout, Banner: Callout, Note: Callout,
+    Progress, ProgressBar: Progress, KeyValue,
+    List: (p) => __h('ul', { style: Object.assign({ margin: 0, paddingLeft: 20 }, p.style) }, p.children),
+    ListItem: (p) => __h('li', { style: p.style }, p.children),
+    Link: (p) => __h('a', { href: p.href || '#', target: '_blank', rel: 'noopener', style: Object.assign({ color: 'var(--accent)' }, p.style) }, p.children),
+    Image: (p) => __h('img', { src: p.src, alt: p.alt || '', style: Object.assign({ maxWidth: '100%', borderRadius: 8 }, p.style) }),
+    // Charts
+    LineChart, AreaChart, BarChart, PieChart, DonutChart: (p) => __h(PieChart, Object.assign({ donut: true }, p)),
+    ScatterChart, Sparkline,
+  };
+
+  // Proxy fallback so any unrecognized capitalized component degrades gracefully instead of throwing
+  const CanvasProxy = new Proxy(CanvasBase, {
+    get(target, prop, receiver) {
+      if (prop === '__esModule') return true;
+      if (prop === 'default') return receiver;
+      if (prop in target) return target[prop];
+      if (typeof prop === 'symbol') return target[prop];
+      if (/^[A-Z]/.test(String(prop))) {
+        return function UnknownCanvasComponent(props) {
+          return __h('div', { className: 'cc-card', style: props && props.style },
+            props && (props.title || props.label) ? __h('div', { className: 'cc-card-head' }, props.title || props.label) : null,
+            props && props.children
+          );
+        };
+      }
+      return undefined;
+    }
+  });
+
+  const IconsProxy = new Proxy({}, {
+    get(_, prop, receiver) {
+      if (prop === '__esModule') return true;
+      if (prop === 'default') return receiver;
+      if (typeof prop === 'symbol') return undefined;
+      return function IconStub(props) {
+        const s = (props && props.size) || 14;
+        return __h('span', { style: { display: 'inline-block', width: s, height: s, textAlign: 'center', lineHeight: s + 'px', fontSize: Math.max(10, s - 2) }, title: String(prop) }, '•');
+      };
+    }
+  });
+
+  function clsxHelper() {
+    const out = [];
+    const walk = (x) => {
+      if (!x) return;
+      if (typeof x === 'string' || typeof x === 'number') { out.push(String(x)); return; }
+      if (Array.isArray(x)) { for (const item of x) walk(item); return; }
+      if (typeof x === 'object') { for (const [k, v] of Object.entries(x)) if (v) out.push(k); }
+    };
+    for (let i = 0; i < arguments.length; i++) walk(arguments[i]);
+    return out.join(' ');
+  }
+  const ClsxModule = { __esModule: true, default: clsxHelper, clsx: clsxHelper, classNames: clsxHelper };
+
+  function __require(spec) {
+    const s = String(spec || '').trim();
+    if (s === 'cursor/canvas' || s === '@cursor/canvas' || s === 'canvas') return CanvasProxy;
+    if (s === 'react' || s === 'preact/compat' || s === 'preact/hooks') return ReactRuntime;
+    if (s === 'react/jsx-runtime' || s === 'react/jsx-dev-runtime') {
+      return { __esModule: true, Fragment: __Fragment, jsx: __h, jsxs: __h, jsxDEV: __h };
+    }
+    if (s === 'lucide-react' || s.startsWith('@tabler/icons') || s.startsWith('react-icons/')) return IconsProxy;
+    if (s === 'clsx' || s === 'classnames') return ClsxModule;
+    if (/\.(css|scss|sass|less)$/i.test(s)) return {};
+    throw new Error('原生预览暂不支持外部模块依赖："' + s + '"（可切换至源码视图查看）');
+  }
+  function __requireDefault(spec) {
+    const mod = __require(spec);
+    return mod && mod.default ? mod.default : mod;
+  }
+
+
+  function createMemoryStorage() {
+    const store = new Map();
+    return {
+      get length() { return store.size; },
+      key(i) { return Array.from(store.keys())[i] ?? null; },
+      getItem(k) { const key = String(k); return store.has(key) ? store.get(key) : null; },
+      setItem(k, v) { store.set(String(k), String(v)); },
+      removeItem(k) { store.delete(String(k)); },
+      clear() { store.clear(); },
+    };
+  }
+  function getSafeStorage(prop) {
+    try {
+      const s = window[prop];
+      if (s && typeof s.getItem === 'function' && typeof s.setItem === 'function') {
+        s.getItem('__tsx_probe__');
+        return s;
+      }
+    } catch {}
+    const mem = createMemoryStorage();
+    try { Object.defineProperty(window, prop, { value: mem, configurable: true }); } catch {}
+    return mem;
+  }
+  const safeLocalStorage = getSafeStorage('localStorage');
+  const safeSessionStorage = getSafeStorage('sessionStorage');
+
+  let activePreviewId = "";
+
+  function showRuntimeError(phase, err) {
+    const msg = err && err.message ? err.message : String(err);
+    const stack = err && err.stack ? String(err.stack) : "";
+    if (rootEl) {
+      rootEl.innerHTML = "<div class=\"cc-error-box\"><strong>TSX 预览执行失败</strong><div>" +
+        msg.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;") + "</div>" +
+        (stack ? "<pre>" + stack.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;") + "</pre>" : "") + "</div>";
+    }
+    try { window.parent.postMessage({ type: "tsx-preview-error", id: activePreviewId, phase, message: msg, stack }, "*"); } catch {}
+  }
+
+  function runTranspiledCode(msg) {
+    rootEl = document.getElementById("root");
+    activePreviewId = String(msg.id || "");
+    activeAssetBaseUrl = typeof msg.assetBaseUrl === "string" ? msg.assetBaseUrl : "";
+    if (msg.theme) document.documentElement.dataset.theme = msg.theme === "dark" ? "dark" : "light";
+    if (msg.width) document.documentElement.dataset.width = msg.width === "full" ? "full" : "fit";
+    if (msg.scale) document.documentElement.dataset.scale = msg.scale;
+    // Reset hooks and component state for a fresh run
+    for (const entry of hookStore.values()) {
+      for (const h of entry.hooks) {
+        if (h && typeof h.cleanup === "function") { try { h.cleanup(); } catch {} }
+      }
+    }
+    hookStore.clear();
+    pendingEffects = [];
+    rootComponent = null;
+
+    let factory;
+    try {
+      factory = new Function("__h", "__Fragment", "__require", "__requireDefault", "__exports", "React", "exports", "require", "module", "localStorage", "sessionStorage", String(msg.code || ""));
+    } catch (err) {
+      showRuntimeError("compile", new Error("转译后语法错误：" + (err && err.message ? err.message : String(err))));
+      return;
+    }
+
+    const __exports = {};
+    const __module = { exports: __exports };
+    try {
+      factory(__h, __Fragment, __require, __requireDefault, __exports, ReactRuntime, __exports, __require, __module, safeLocalStorage, safeSessionStorage);
+      const modExports = (__module.exports && (typeof __module.exports === "object" || typeof __module.exports === "function")) ? __module.exports : __exports;
+      let Comp = typeof modExports === "function" ? modExports : (modExports.default || __exports.default);
+      if (!Comp) {
+        const candidates = Object.keys(modExports).filter(k => typeof modExports[k] === "function" && /^[A-Z]/.test(k));
+        if (candidates.length) Comp = modExports[candidates[0]];
+      }
+      if (typeof Comp !== "function") {
+        throw new Error("未找到可渲染的默认导出或大写 React 组件（如 export default function App()）");
+      }
+      rootComponent = Comp;
+      if (!renderApp()) return;
+      const h1 = rootEl.querySelector("h1, h2");
+      try {
+        window.parent.postMessage({
+          type: "tsx-preview-ready",
+          id: activePreviewId,
+          title: h1 ? h1.textContent.trim() : "",
+          componentName: Comp.name || "Component"
+        }, "*");
+      } catch {}
+    } catch (err) {
+      showRuntimeError("eval", err);
+    }
+  }
+
+  window.addEventListener("message", (e) => {
+    if (e.source && window.parent && e.source !== window.parent) return;
+    const d = e && e.data;
+    if (!d || typeof d !== "object") return;
+    if (d.type === "tsx-preview-theme") {
+      const theme = d.theme === "dark" ? "dark" : "light";
+      if (document.documentElement.dataset.theme !== theme) {
+        document.documentElement.dataset.theme = theme;
+        if (hostTheme && rootComponent) scheduleRender();
+      }
+    } else if (d.type === "tsx-preview-width") {
+      document.documentElement.dataset.width = d.width === "full" ? "full" : "fit";
+    } else if (d.type === "tsx-preview-scale") {
+      document.documentElement.dataset.scale = d.scale || "md";
+    } else if (d.type === "tsx-preview-run") {
+      runTranspiledCode(d);
+    }
+  });
+
+  // Forward viewer navigation keys to parent when focus is inside the sandbox iframe.
+  window.addEventListener("keydown", (e) => {
+    const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
+    const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable);
+    if (e.key === "Escape" && !inField) {
+      e.preventDefault();
+      try { window.parent.postMessage({ type: "tsx-preview-key", id: activePreviewId, key: "Escape" }, "*"); } catch {}
+    } else if (e.altKey && !inField && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      e.preventDefault();
+      try { window.parent.postMessage({ type: "tsx-preview-key", id: activePreviewId, key: "Alt" + e.key }, "*"); } catch {}
+    }
+  });
+
+  // Do NOT attach a non-passive `wheel` listener or set `overscroll-behavior: contain/none`
+  // on html/body: in WebKitGTK/Tauri subframes (iframes), either breaks mouse-wheel scrolling
+  // while leaving the scrollbar draggable. Scroll containment is handled on the parent pane.
+
+  const floatBar = document.createElement("div");
+  floatBar.className = "cc-float-bar";
+  const findToggleBtn = document.createElement("button");
+  findToggleBtn.type = "button";
+  findToggleBtn.className = "cc-scroll-top";
+  findToggleBtn.textContent = "⌕ 查找";
+  findToggleBtn.title = "页内查找 (Ctrl/⌘ + F)";
+
+  const tocBtn = document.createElement("button");
+  tocBtn.type = "button";
+  tocBtn.className = "cc-scroll-top";
+  tocBtn.hidden = true;
+  const tocPop = document.createElement("div");
+  tocPop.className = "cc-toc-pop";
+  tocPop.hidden = true;
+  tocBtn.addEventListener("click", () => { tocPop.hidden = !tocPop.hidden; });
+
+  const scrollTopBtn = document.createElement("button");
+  scrollTopBtn.type = "button";
+  scrollTopBtn.className = "cc-scroll-top";
+  scrollTopBtn.textContent = "↑ 顶部";
+  scrollTopBtn.hidden = true;
+  scrollTopBtn.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+  floatBar.appendChild(findToggleBtn);
+  floatBar.appendChild(tocBtn);
+  floatBar.appendChild(scrollTopBtn);
+
+  // Standalone exported HTML extras (shown only when opened directly outside Training Studio iframe)
+  const isStandalone = (function () {
+    try { return window.parent === window; } catch { return false; }
+  })();
+  if (isStandalone) {
+    const themeBtn = document.createElement("button");
+    themeBtn.type = "button";
+    themeBtn.className = "cc-scroll-top";
+    const syncThemeLabel = () => { themeBtn.textContent = document.documentElement.dataset.theme === "dark" ? "☀ 浅色" : "☾ 深色"; };
+    syncThemeLabel();
+    themeBtn.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      syncThemeLabel();
+      if (hostTheme && rootComponent) scheduleRender();
+    });
+    const printBtn = document.createElement("button");
+    printBtn.type = "button";
+    printBtn.className = "cc-scroll-top";
+    printBtn.textContent = "打印/PDF";
+    printBtn.addEventListener("click", () => { if (typeof window.print === "function") window.print(); });
+    floatBar.appendChild(themeBtn);
+    floatBar.appendChild(printBtn);
+  }
+
+  // Built-in in-preview Find Bar (Ctrl/Cmd + F) — works in Tauri WebKitGTK where browser find bar is absent
+  const findBar = document.createElement("div");
+  findBar.className = "cc-find-bar";
+  findBar.hidden = true;
+  const findInput = document.createElement("input");
+  findInput.type = "search";
+  findInput.placeholder = "页内查找…";
+  findInput.setAttribute("aria-label", "页内查找");
+  const findCountEl = document.createElement("span");
+  findCountEl.className = "cc-find-count";
+  const findPrevBtn = document.createElement("button");
+  findPrevBtn.type = "button"; findPrevBtn.className = "cc-mini-action"; findPrevBtn.textContent = "↑"; findPrevBtn.title = "上一个 (Shift+Enter)";
+  const findNextBtn = document.createElement("button");
+  findNextBtn.type = "button"; findNextBtn.className = "cc-mini-action"; findNextBtn.textContent = "↓"; findNextBtn.title = "下一个 (Enter)";
+  const findCloseBtn = document.createElement("button");
+  findCloseBtn.type = "button"; findCloseBtn.className = "cc-mini-action"; findCloseBtn.textContent = "✕"; findCloseBtn.title = "关闭 (Esc)";
+  findBar.appendChild(findInput);
+  findBar.appendChild(findCountEl);
+  findBar.appendChild(findPrevBtn);
+  findBar.appendChild(findNextBtn);
+  findBar.appendChild(findCloseBtn);
+
+  let findMarks = [];
+  let findIdx = -1;
+
+  clearFindHighlights = () => {
+    for (const mark of findMarks) {
+      try {
+        if (mark.parentNode) {
+          const txt = document.createTextNode(mark.textContent || "");
+          if (typeof mark.parentNode.replaceChild === "function") {
+            mark.parentNode.replaceChild(txt, mark);
+          }
+        }
+      } catch {}
+    }
+    findMarks = [];
+    findIdx = -1;
+    findCountEl.textContent = "";
+    try { if (rootEl && typeof rootEl.normalize === "function") rootEl.normalize(); } catch {}
+  };
+
+  function focusFindMatch(nextIdx) {
+    if (!findMarks.length) {
+      findIdx = -1;
+      findCountEl.textContent = findInput.value ? "0 / 0" : "";
+      return;
+    }
+    if (findIdx >= 0 && findMarks[findIdx]) findMarks[findIdx].className = "cc-find-hl";
+    findIdx = ((nextIdx % findMarks.length) + findMarks.length) % findMarks.length;
+    const cur = findMarks[findIdx];
+    cur.className = "cc-find-hl is-cur";
+    findCountEl.textContent = (findIdx + 1) + " / " + findMarks.length;
+    if (typeof cur.scrollIntoView === "function") {
+      try { cur.scrollIntoView({ behavior: "smooth", block: "center" }); } catch {}
+    }
+  }
+
+  function runFind(query) {
+    clearFindHighlights();
+    const q = String(query || "").trim();
+    if (!q || !rootEl) return;
+    const lowerQ = q.toLowerCase();
+    const textNodes = [];
+    const walkText = (node) => {
+      if (!node) return;
+      const tag = node.tagName ? node.tagName.toUpperCase() : "";
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "SVG" || tag === "TEXTAREA" || tag === "INPUT") return;
+      if (node.nodeType === 3 || tag === "#TEXT") {
+        if (node.textContent && node.textContent.toLowerCase().includes(lowerQ)) textNodes.push(node);
+        return;
+      }
+      const kids = node.childNodes || node.children || [];
+      for (let i = 0; i < kids.length; i++) walkText(kids[i]);
+    };
+    walkText(rootEl);
+    for (const tn of textNodes) {
+      const parent = tn.parentNode;
+      if (!parent || typeof parent.replaceChild !== "function") continue;
+      const text = tn.textContent || "";
+      const lower = text.toLowerCase();
+      const frag = document.createDocumentFragment();
+      let pos = 0, hit;
+      while ((hit = lower.indexOf(lowerQ, pos)) !== -1 && findMarks.length < 400) {
+        if (hit > pos) frag.appendChild(document.createTextNode(text.slice(pos, hit)));
+        const mark = document.createElement("mark");
+        mark.className = "cc-find-hl";
+        mark.textContent = text.slice(hit, hit + q.length);
+        frag.appendChild(mark);
+        findMarks.push(mark);
+        pos = hit + q.length;
+      }
+      if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+      parent.replaceChild(frag, tn);
+    }
+    focusFindMatch(0);
+  }
+
+  const openFindBar = () => {
+    findBar.hidden = false;
+    if (typeof findInput.focus === "function") findInput.focus();
+    if (typeof findInput.select === "function") findInput.select();
+    if (findInput.value) runFind(findInput.value);
+  };
+  const closeFindBar = () => {
+    findBar.hidden = true;
+    clearFindHighlights();
+  };
+  findToggleBtn.addEventListener("click", () => { if (findBar.hidden) openFindBar(); else closeFindBar(); });
+  findInput.addEventListener("input", () => runFind(findInput.value));
+  findInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (!findMarks.length) runFind(findInput.value);
+      else focusFindMatch(findIdx + (e.shiftKey ? -1 : 1));
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeFindBar();
+    }
+  });
+  findPrevBtn.addEventListener("click", () => focusFindMatch(findIdx - 1));
+  findNextBtn.addEventListener("click", () => focusFindMatch(findIdx + 1));
+  findCloseBtn.addEventListener("click", closeFindBar);
+
+  const lightbox = document.createElement("div");
+  lightbox.className = "cc-lightbox";
+  lightbox.hidden = true;
+  const lbImg = document.createElement("img");
+  const lbCap = document.createElement("div");
+  lbCap.className = "cc-lightbox-cap";
+  lightbox.appendChild(lbImg);
+  lightbox.appendChild(lbCap);
+  lightbox.addEventListener("click", (ev) => { if (ev.target === lightbox) lightbox.hidden = true; });
+
+  if (document.body && document.body.appendChild) {
+    document.body.appendChild(findBar);
+    document.body.appendChild(tocPop);
+    document.body.appendChild(floatBar);
+    document.body.appendChild(lightbox);
+    document.body.addEventListener && document.body.addEventListener("click", (ev) => {
+      const t = ev && ev.target;
+      if (!t || !t.tagName) return;
+      if (!tocPop.hidden && t !== tocBtn && (!tocPop.contains || !tocPop.contains(t))) tocPop.hidden = true;
+      if (t.tagName.toUpperCase() === "IMG" && t !== lbImg && t.getAttribute && t.getAttribute("data-no-zoom") === null) {
+        if (t.closest && t.closest("a, button")) return;
+        const src = t.currentSrc || t.src || t.getAttribute("src");
+        if (src) {
+          lbImg.src = src;
+          lbCap.textContent = t.alt || "";
+          lightbox.hidden = false;
+        }
+      }
+    });
+  }
+
+  syncTocOutline = () => {
+    if (!rootEl || typeof rootEl.querySelectorAll !== "function") return;
+    const heads = rootEl.querySelectorAll("h2, h3");
+    tocPop.innerHTML = "";
+    tocPop.hidden = true;
+    const valid = [];
+    for (let i = 0; i < heads.length; i++) {
+      const txt = String(heads[i].textContent || "").trim();
+      if (txt) valid.push(heads[i]);
+    }
+    if (valid.length < 2) { tocBtn.hidden = true; return; }
+    tocBtn.textContent = "目录 (" + valid.length + ")";
+    tocBtn.hidden = false;
+    for (const h of valid) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "cc-toc-item" + (h.tagName && h.tagName.toUpperCase() === "H3" ? " is-h3" : "");
+      item.textContent = String(h.textContent || "").trim();
+      item.addEventListener("click", () => {
+        tocPop.hidden = true;
+        if (typeof h.scrollIntoView === "function") h.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      tocPop.appendChild(item);
+    }
+  };
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && String(e.key || "").toLowerCase() === "f") {
+      e.preventDefault();
+      openFindBar();
+      return;
+    }
+    if (e.key === "Escape") {
+      if (!lightbox.hidden) { lightbox.hidden = true; e.stopImmediatePropagation && e.stopImmediatePropagation(); return; }
+      if (!findBar.hidden) { closeFindBar(); e.stopImmediatePropagation && e.stopImmediatePropagation(); return; }
+      if (!tocPop.hidden) { tocPop.hidden = true; e.stopImmediatePropagation && e.stopImmediatePropagation(); return; }
+    }
+  }, true);
+  window.addEventListener("scroll", () => { scrollTopBtn.hidden = (window.scrollY || 0) < 280; }, { passive: true });
+
+  window.addEventListener("error", (ev) => {
+    if (!activePreviewId) return;
+    const err = ev && ev.error ? ev.error : new Error((ev && ev.message) || "未知运行期错误");
+    showRuntimeError("runtime", err);
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    if (!activePreviewId) return;
+    const reason = ev && ev.reason;
+    const err = reason instanceof Error ? reason : new Error(String(reason || "未处理的异步异常"));
+    showRuntimeError("runtime", err);
+  });
+
+  const qId = new URLSearchParams(window.location.search || "").get("id") || "";
+  try { window.parent.postMessage({ type: "tsx-sandbox-boot", id: qId }, "*"); } catch {}
+})();
+</script>
+</body>
+</html>

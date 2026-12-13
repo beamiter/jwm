@@ -22,16 +22,17 @@ Two principles carry the whole contract:
    comparable* instead of quietly passing it. A skip only in the candidate —
    the baseline measured the scenario — is a regression, not a
    not-comparable pair, with two exceptions whose presence depends on how
-   the session was recorded: `input_latency` (the session saw input before
-   or during the window) and `allocation_steady` (a jwm built with
+   the session was recorded: `input_latency` (the compositor sampled input
+   during measured frames) and `allocation_steady` (a jwm built with
    `alloc-counter`). A candidate that lacks only those is reported as not
    comparable.
 
 Recorded scenarios include `measurement_kind`, `source`, `clock_domain` and
-`workload` under `measurement`. X11 latency is a CPU heuristic combined with an
-unvalidated display estimate, and benchmark frame timings are CPU render-pass
-durations (including CPU-side waits), not inter-frame cadence. Neither is
-GPU duration or input-to-photon. `ambient` and `waterlily_paced` workloads differ.
+`workload` under `measurement`. X11 samples use a monotonic CPU clock from
+the latest observed pointer event to the return of a successful swap.
+Benchmark frame timings describe CPU render-pass durations, including CPU
+waits. GPU duration and input-to-photon latency require separate measurements.
+`ambient` and `waterlily_paced` workloads differ.
 Comparison refuses changed semantics, including an older unlabelled sample
 against a newly labelled one: re-record the baseline under matching conditions.
 
@@ -42,6 +43,8 @@ jwm-tool perf record                # writes perf/baselines/<label>.json
 jwm-tool perf record --out my.json --frames 300 --warmup 60 --idle-seconds 10
 jwm-tool perf compare baseline.json candidate.json   # exit 1 on regression
 jwm-tool perf budgets                                # print the budget table
+jwm-tool perf kms --seconds 10                       # native per-output event deltas
+jwm-tool perf kms --output DP-1 --require-direct    # require a fresh client primary flip
 ```
 
 Default baseline names include bounded readable backend/API/GPU prefixes and a
@@ -117,8 +120,10 @@ recording switched it on, whether or not the benchmark then started.
 | --- | --- | --- | --- |
 | `idle` | idle CPU and wakeups | `cpu_percent_avg`, `wakeups_per_s`, `rss_mb` | `/proc/<pid>/stat` + `status` deltas over the idle window |
 | `steady_frame` | CPU render-pass median/p95/p99 | `frame_time_{avg,p50,p95,p99,stddev}_ms`, `fps_avg`, `frame_samples` | compositor benchmark harness (`benchmark` IPC command) |
+| `frame_cadence` | Observed swap returns or render starts | `cadence_hz`, `interval_{avg,p50,p95,p99}_ms`, `interval_samples` | Adjacent measured frames |
+| `swap_duration` | Time inside X11 swap calls | `swap_{avg,p50,p95,p99}_ms`, `swap_samples` | Successful swaps within measured frames |
 | `damage_redraw` | damage-area and redraw ratios | `dirty_fraction_avg_percent`, `dirty_regions_avg`, `dirty_region_merges_avg` | `get_metrics` sampled once per second across the benchmark window |
-| `input_latency` | backend-reported input latency estimate | `input_latency_{p50,p95,p99}_ms` | benchmark harness when it observed input, else the compositor's rolling window |
+| `input_latency` | X11 pointer event to swap return | `input_latency_{p50,p95,p99}_ms`, `input_latency_samples` | fresh benchmark samples only |
 | `allocation_steady` | allocation counts in steady-state frame production | `allocs_per_frame`, `frames_observed` | `allocations` counter deltas (requires a jwm built with `--features alloc-counter`) |
 | `multi_monitor` | multi-monitor refresh-rate and mixed-scale behavior | `monitor_count`, `refresh_hz` | `get_monitors` + `get_metrics` |
 | `direct_scanout` | direct-scanout entry/exit stability | `scanout_toggles_per_minute`, `scanout_active_end` | `direct_scanout_count` deltas across the window |
@@ -129,23 +134,44 @@ It is an inverse CPU-cost indicator, not measured presentation FPS. The live
 observations. A high inverse CPU throughput cannot establish smooth output,
 missed presentation deadlines, or physical latency.
 
+### Cadence and render work
+
+`jwm-tool msg benchmark_report` exposes separate clocks. A run with N
+measured frames has at most N−1 intervals, excluding the gap from warmup.
+
+| Raw field | Boundary | Meaning |
+| --- | --- | --- |
+| `frame_time.fps_avg` | CPU render pass | Inverse mean CPU duration, retained for existing budgets |
+| `cadence` | `x11_swap_return` or `wayland_render_start` | Time between consecutive successful X11 swaps or Wayland render starts |
+| `swap_duration` | `x11_swap_call` | Time inside the X11 platform swap call, including any wait |
+
+Version 1 baselines without the new fields give `n/a` for cadence. When a
+baseline supplies cadence, the candidate must keep at least 90% of its rate,
+with p95 and p99 intervals growing by at most 15% and 25% respectively.
+The swap-duration series is diagnostic only. Vsync may deliberately wait
+longer when rendering finishes earlier.
+
+For live scheduling, the fastest valid active mode sets the target period.
+Whole-Hz rates outside 24–1000 are ignored, with 60 Hz as a fallback.
+`gpu_load_percent` is a compatibility name for a render-work estimate as
+a fraction of that period. It excludes idle gaps and the X11 swap call.
+This estimate guides adaptive blur and cannot measure GPU utilization.
+The native backend also publishes [per-output KMS completion timings](wayland/frame-pacing.md).
+
 ### Input-latency limits
 
-The current X11 `input_latency` values are a heuristic, not measured
-input-to-present latency. They time the latest observed pointer/button event
-until a compositor stage before the final overlays and buffer swap, then add
-an estimated display delay. Keyboard events are not sampled by this path.
-An input that causes no repaint can remain pending until an unrelated frame;
-a high value therefore does not by itself establish a slow visible response.
+Both X11 transports label fresh samples `x11_pointer_to_swap_return`. A
+successful swap consumes the latest pointer or button event once. Rapid
+events can coalesce. An event with no immediate repaint can wait for an
+unrelated frame. Keyboard events, client-side input handling and physical
+scanout are outside the measurement. No estimated vblank delay is added.
 
-The legacy OML estimate also applies a fixed 60 Hz modulo to the absolute
-UST value. [GLX_OML_sync_control](https://registry.khronos.org/OpenGL/extensions/OML/GLX_OML_sync_control.txt)
-defines UST at a refresh boundary with an unspecified initial value, so that
-calculation is not a validated time-to-next-vblank measurement. The fallback
-adds a nominal pipeline delay instead. Do not treat these values as hardware
-presentation measurements or compare them across OML/fallback paths, refresh
-rates or backends. The benchmark records each fresh reported sample once;
-that accounting does not validate the underlying estimator.
+`get_metrics` keeps a separate rolling history of at most 300 samples.
+Read `input_latency_measurement` and `input_latency_samples` before using its
+percentiles. An empty history means unavailable. `perf record` skips the
+scenario when the benchmark saw no fresh input, or when the timing boundary
+is absent or unknown. Older estimates labelled `cpu_heuristic` need a new
+baseline. Record the same input workload, mode and transport on both sides.
 
 ### Zone timing
 
@@ -157,9 +183,39 @@ not a zero-filled average over every frame. The HUD keeps its separate
 rolling history. Older reports sampled those rolling averages and could
 include warmup or repeat a stage that did not run in the measured frame.
 
-These are CPU-side instrumentation intervals, not GPU timer measurements or
-a complete breakdown of presentation time. Only instrumented stages appear;
-the X11 render path currently has no zone probes, so its map can be empty.
+Each zone reports its sample count, mean, minimum, maximum, p50, p95 and
+p99 in milliseconds. These CPU intervals can include driver waits. They do
+not measure GPU execution or physical presentation.
+
+Both X11 transports time nine consecutive stages. `prepare` covers scene
+planning, `textures` covers pixmap refresh and import, and `background`
+includes scissoring and wallpaper. `shadows` includes glow, `windows` includes
+per-window blur, and `effects` covers the remaining client effects and
+post-processing. `overlays` includes the HUD, transitions and recording.
+`snapshot` measures the persistent workspace image copy and preparation up
+to swap entry. The copy may wait for earlier drawing commands. The workspace
+texture uses RGBA8 when all three drawable color channels report 8 bits and
+retains RGB10_A2 otherwise. The scene and blur targets keep their original
+precision. `swap` uses the same successful return boundary as
+`swap_duration`. CPU bookkeeping after the swap is outside these stages.
+Wayland has its own stage boundaries. Compare stages within the same backend.
+
+### Reducing fragment work
+
+The X11 and Wayland renderers share the client outline geometry in
+[`client_edges.vert`](../src/backend/compositor_common/client_edges.vert).
+Borders and edge glow draw a closed strip around the perimeter, retaining
+the original texture coordinates, rounded corners and antialiasing margin.
+Small windows can collapse the opening to zero. A shadow skips interior
+fragments only when the opaque client will cover them and the blur,
+animation, transformation, radius and offset checks allow it. Other shadows
+keep the full quad. The headless tests compare rendered RGBA channels with
+the full-quad reference on desktop GL and GLES and check the omitted area.
+
+To evaluate this change, compare `workload_process.cpu_ms_per_counted_frame`
+under the same software renderer, thread count, viewport and workload. Also
+check interval tails and the `shadows` and `windows` stages. A reduction in
+CPU work on a software renderer cannot predict a hardware GPU speedup.
 
 ### Workload sensitivity
 
@@ -173,7 +229,7 @@ auxiliary or retained closing-window entries may be tracked too. Later window
 changes do not update it, so keep the workload stable when comparing runs.
 Older reports captured the inventory only at benchmark start and can therefore
 under-count startup clients. Correcting this metadata is not a performance
-improvement; the report schema and comparison budgets are unchanged.
+improvement.
 
 `steady_frame`, `damage_redraw`, and `allocation_steady` measure whatever
 damage the desktop produced during the window. Two recordings taken minutes
@@ -241,7 +297,7 @@ recorded — the scenario skipped or absent, or the metric missing — is a
 violation too: it is printed as `[FAIL]` with the candidate's skip reason and
 fails the gate, because a regression that stops the benchmark from running
 must not read as green. The exceptions are `input_latency`, which exists only
-when the session saw input, and `allocation_steady`, which exists only in a
+when the measured frames saw input, and `allocation_steady`, which exists only in a
 jwm built with `alloc-counter`: a candidate that lacks only those is printed
 as `n/a`, and a stalled benchmark still fails the gate through
 `steady_frame`. Every other scenario fails closed. Otherwise `NotComparable`
@@ -274,23 +330,51 @@ evidence recorded through this contract.
 ```sh
 python3 scripts/test-private-perf.py --jwm target/debug/jwm \
   --tool target/debug/jwm-tool --backend x11rb --samples 3 --seconds 30 \
-  --warmup-seconds 5 --refresh-hz 60 --output artifacts/private-perf-candidate
+  --warmup-seconds 5 --refresh-hz 60 --require-recorded --check-timing \
+  --output artifacts/private-perf-candidate
 ```
 
-This owns a 1280×800 Xvfb server, private D-Bus, configuration and the managed `private-scroll-workload.py` producer (a changing
-500×500 region at60Hz, without x11perf calibration/visibility waits). The preflight validates productive rendering; it does not infer a frame-rate
-budget from a cold startup. `seconds × refresh-hz` pins the measured frame count
-for every repeat;
-actual elapsed time and the compositor's observed frame statistics remain in the
-report. The orchestrator annotates each recorded scenario with the fixed workload
-identity; its concurrent procfs sample is explicitly skipped for `idle` because
-scrolling is active. Managed-window registration, frame-count progress and screenshot pixel changes
+The default test owns a 1280×800 Xvfb server, private D-Bus, configuration
+and the managed `private-scroll-workload.py` producer. It updates a 500×500
+region at 60 Hz. For an accelerated run, append
+`--dri3-render-node /dev/dri/renderD128` using an available device.
+This selects a [private headless Sway and Xwayland](native-wayland-terminal-exit.md#private-dri3-host)
+and checks DRI3 availability. Check the actual GPU and driver labels before
+making comparisons. Compare runs on the same host type and render node.
+The headless window's refresh rate does not describe a physical panel.
+
+Preflight checks that the renderer produces new pixels. `seconds × refresh-hz`
+pins the measured frame count for every repeat. The report retains actual
+elapsed time and observed frame statistics. The orchestrator annotates each
+recorded scenario with the workload identity and skips the concurrent
+procfs sample for `idle` because
+scrolling is active. Each run also includes `workload_process`. Its
+`cpu_ms_per_counted_frame` divides the private JWM process's user and system
+CPU ticks by its frame counter delta across the **whole command**, including
+warmup and sampling. It includes all in-process Mesa software renderer threads.
+Several threads can consume more CPU time than elapsed wall time. It excludes
+the X server and scroll producer. Keep the CPU set, Mesa thread count and
+workload identical for comparisons. This diagnostic is outside the v1 budgets.
+Managed-window registration, frame-count progress and screenshot pixel changes
 must pass before sampling. The fixture explicitly disables the optional shared
 Shell table, warps the private pointer to the interior and settles before the
 separate idle sample. Exact source/dependency, executable and config hashes, output
 topology and raw logs accompany all repeats. It does not use the person's display
 or infer physical input-to-photon, multiple physical outputs or LAN latency from this
 isolated workload.
+
+Use `--require-recorded` for regression gates. A skipped compositor sample,
+incomplete measured window or interrupted run then exits nonzero, even when
+the tool successfully wrote a diagnostic file. The optional idle and input
+scenarios may still be skipped.
+
+`--check-timing` also verifies the sample counts and time boundaries, then
+runs two separate 90-frame measurements with a moving and a stationary
+pointer. The first must collect fresh events. The second must skip input
+even if `get_metrics` still has history. See `timing-motion.json`,
+`timing-quiet.json` and `report.json`. Repeat with `--backend xcb` and a
+different output directory. Omit the option for older binaries without
+the timing fields.
 
 Read-only idle sampling is available independently of frame benchmarks:
 

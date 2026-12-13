@@ -508,6 +508,10 @@ impl Jwm {
         self.refresh_layout_picker_context();
         self.system_ui_dirty = false;
         let active = self.features.system_ui.is_active();
+        self.features.dynamic_wallpaper.set_preview(
+            self.features.system_ui.selected_wallpaper(),
+            std::time::Instant::now(),
+        );
         let viewport = self.system_ui_viewport();
         let window_preview = self
             .features

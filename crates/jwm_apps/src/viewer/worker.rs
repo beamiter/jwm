@@ -1,6 +1,7 @@
 //! The viewer's untrusted codec runs in the executable's worker mode.
 use super::{
-    DecodedImage, PREFETCH_IMAGE_BYTES, PREFETCH_WORKING_BYTES, PreparedImage, PreparedPixels,
+    ByteLease, DecodedImage, PREFETCH_IMAGE_BYTES, PREFETCH_WORKING_BYTES, PreparedImage,
+    PreparedPixels,
     crop::{CropPlan, MAX_EXPORT_BYTES},
     decode_source, prepare_image, prepare_surface_pixels,
 };
@@ -128,20 +129,44 @@ pub(super) fn region(
     plan: super::region::Plan,
     cancelled: &AtomicBool,
 ) -> Result<PreparedImage, String> {
+    region_credited(source, plan, cancelled, None)
+}
+
+// Includes the child pixel Vec, input row, and published memfd bytes. Does
+// not charge allocator overhead, code mappings, or the Cairo canvas itself.
+pub(super) fn region_credit_cost(plan: super::region::Plan) -> Option<[u64; 3]> {
+    if !plan.valid() {
+        return None;
+    }
+    let rgba = Purpose::Region(plan).output_bytes(None);
+    Some([rgba, u64::from(plan.width) * 4 + 4096, rgba + HEADER_BYTES])
+}
+
+pub(super) fn region_credited(
+    source: &File,
+    plan: super::region::Plan,
+    cancelled: &AtomicBool,
+    credit: Option<ByteLease>,
+) -> Result<PreparedImage, String> {
     if cancelled.load(Ordering::Relaxed) {
         return Err("Region cancelled".into());
     }
-    if !plan.valid() {
-        return Err("Region plan invalid".into());
+    let cost = region_credit_cost(plan).ok_or("Region plan invalid")?;
+    if credit
+        .as_ref()
+        .is_some_and(|lease| lease.bytes() < cost.into_iter().sum::<u64>())
+    {
+        return Err("Region job exceeded reserved bytes".into());
     }
     #[cfg(not(test))]
     {
-        match decode_isolated(
+        match decode_isolated_credited(
             source,
             std::ffi::OsStr::new(""),
             None,
             Purpose::Region(plan),
             cancelled,
+            credit,
         )? {
             Frame::Cairo(image) => Ok(image),
             _ => Err("Region decoder layout invalid".into()),
@@ -149,9 +174,18 @@ pub(super) fn region(
     }
     #[cfg(test)]
     {
-        super::region::read(source, plan, 1024 * 1024, cancelled).map(prepare_surface_pixels)
+        let mut image = super::region::read(source, plan, 1024 * 1024, cancelled)
+            .map(prepare_surface_pixels)?;
+        if let Some(mut credit) = credit {
+            let retained = credit
+                .split_off(image.pixels.as_ref().len() as u64 + HEADER_BYTES)
+                .ok_or("Region output exceeded reserved bytes")?;
+            image.pixels = PreparedPixels::Charged(Box::new((image.pixels, retained)));
+        }
+        Ok(image)
     }
 }
+
 fn overview(
     source: File,
     path: &Path,
@@ -425,6 +459,24 @@ fn decode_isolated(
     purpose: Purpose,
     cancelled: &AtomicBool,
 ) -> Result<Frame, String> {
+    decode_isolated_credited(
+        source,
+        extension,
+        speculative_budget,
+        purpose,
+        cancelled,
+        None,
+    )
+}
+
+fn decode_isolated_credited(
+    source: &File,
+    extension: &std::ffi::OsStr,
+    speculative_budget: Option<u64>,
+    purpose: Purpose,
+    cancelled: &AtomicBool,
+    mut credit: Option<ByteLease>,
+) -> Result<Frame, String> {
     let slot = WorkerSlot::acquire(speculative_budget.is_some() || purpose == Purpose::Thumbnail)?;
     let clone_source = source.try_clone().map_err(|error| error.to_string())?;
     let mut output = output_file().map_err(|error| format!("无法建立解码缓冲区：{error}"))?;
@@ -471,7 +523,7 @@ fn decode_isolated(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("无法启动独立图片解码器：{error}"))?;
-    let status = wait_for_decoder(child, slot, deadline, cancelled)?;
+    let status = wait_for_decoder(child, slot, deadline, cancelled, &mut credit)?;
     if !status.success() {
         return Err(format!("图片解码器异常终止（{status}）。"));
     }
@@ -504,11 +556,20 @@ fn decode_isolated(
         }));
     }
     let pixels = MappedPixels::new(&output, length as usize).map_err(|error| error.to_string())?;
+    let storage = PreparedPixels::Mapping(pixels);
+    let pixels = if let Some(credit) = &mut credit {
+        let retained = credit
+            .split_off(length)
+            .ok_or("Region output exceeded reserved bytes")?;
+        PreparedPixels::Charged(Box::new((storage, retained)))
+    } else {
+        storage
+    };
     Ok(Frame::Cairo(PreparedImage {
         width,
         height,
         region: None,
-        pixels: PreparedPixels::Mapping(pixels),
+        pixels,
     }))
 }
 
@@ -618,6 +679,7 @@ fn wait_for_decoder(
     slot: WorkerSlot,
     deadline: Instant,
     cancelled: &AtomicBool,
+    credit: &mut Option<ByteLease>,
 ) -> Result<ExitStatus, String> {
     let reason = loop {
         if cancelled.load(Ordering::Relaxed) {
@@ -637,12 +699,23 @@ fn wait_for_decoder(
         // A detached filesystem can leave a killed process in kernel I/O.
         // Return the deadline to the viewer and keep that worker's slot until
         // the kernel lets it exit so repeated clicks cannot grow the backlog.
-        std::thread::spawn(move || {
-            let _slot = slot;
+        reap_decoder_later(slot, credit.take(), move || {
             let _ = child.wait();
         });
     }
     Err(reason)
+}
+
+fn reap_decoder_later(
+    slot: WorkerSlot,
+    credit: Option<ByteLease>,
+    reap: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _slot = slot;
+        let _credit = credit;
+        reap();
+    })
 }
 
 fn read_header(
@@ -1213,13 +1286,76 @@ mod tests {
     }
 
     #[test]
+    fn mapped_surface_owns_output_credit_until_last_cairo_reference() {
+        use jwm_content_image::region_credit::ByteBudget;
+
+        let budget = ByteBudget::new(32);
+        let mut packet = output_file().unwrap();
+        let color = 0xff12_3456_u32.to_ne_bytes();
+        write_packet(&mut packet, IMAGE, 1, 1, &color).unwrap();
+        seal_output(&packet).unwrap();
+        let length = packet.metadata().unwrap().len();
+        assert_eq!(length, 16);
+
+        let mut reservation = budget.reserve(&[16, length]).unwrap();
+        let mapping = MappedPixels::new(&packet, length as usize).unwrap();
+        let pixels = PreparedPixels::Charged(Box::new((
+            PreparedPixels::Mapping(mapping),
+            reservation.split_off(length).unwrap(),
+        )));
+        let first = super::super::surface(PreparedImage {
+            region: None,
+            pixels,
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+        let mut pinned = first.clone();
+        drop(first);
+        drop(reservation);
+        drop(packet);
+        assert_eq!(budget.used(), length);
+        assert!(budget.reserve(&[17]).is_none());
+        assert_eq!(&*pinned.data().unwrap(), &color);
+        drop(pinned);
+        assert_eq!(budget.used(), 0);
+        assert!(budget.reserve(&[32]).is_some());
+    }
+
+    #[test]
+    fn detached_cleanup_keeps_credit_until_the_reap_finishes() {
+        use jwm_content_image::region_credit::ByteBudget;
+        use std::sync::mpsc;
+
+        let budget = ByteBudget::new(32);
+        let lease = budget.reserve(&[32]).unwrap();
+        let (started, running) = mpsc::sync_channel(0);
+        let (release, blocked) = mpsc::sync_channel(0);
+        let reaper = reap_decoder_later(
+            WorkerSlot::acquire(false).unwrap(),
+            Some(lease),
+            move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+            },
+        );
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(budget.used(), 32);
+        assert!(budget.reserve(&[1]).is_none());
+        release.send(()).unwrap();
+        reaper.join().unwrap();
+        assert_eq!(budget.used(), 0);
+        assert!(budget.reserve(&[32]).is_some());
+    }
+
+    #[test]
     fn decoding_deadline_kills_the_child() {
         let child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
         let pid = child.id() as libc::pid_t;
         let start = Instant::now();
         assert!(matches!(
             wait_for_decoder(child, WorkerSlot::acquire(false).unwrap(), start + Duration::from_millis(30),
-                             &AtomicBool::new(false)),
+                             &AtomicBool::new(false), &mut None),
             Err(error) if error.contains("超时")
         ));
         assert!(start.elapsed() < Duration::from_secs(2));

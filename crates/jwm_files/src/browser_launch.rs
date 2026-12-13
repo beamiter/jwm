@@ -22,6 +22,10 @@ const RECENT_ANCHOR_REQUESTS: usize = 128;
 
 enum LaunchRequest<'a> {
     Open(&'a Path),
+    Knowledge {
+        path: &'a Path,
+        profile: (u64, u64),
+    },
     Reveal(&'a Path),
     Remote(RemoteLocation),
     OpenAnchor {
@@ -38,6 +42,7 @@ enum LaunchRequest<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum LaunchLocation {
     Native(PathBuf),
+    Knowledge(Option<PathBuf>),
     Reveal(PathBuf),
     Remote(RemoteLocation),
     OpenAnchor(String),
@@ -53,6 +58,11 @@ impl LaunchLocation {
     ) {
         match self {
             Self::Native(path) => crate::open_window(app, &path, home, special, copy_buffer),
+            Self::Knowledge(path) => {
+                let mut tabs = crate::Tabs::new(path.unwrap_or_else(|| home.to_path_buf()));
+                tabs.active_mut().knowledge.active = true;
+                crate::open_window_with_tabs(app, tabs, home, special, copy_buffer, None);
+            }
             Self::Reveal(path) => {
                 reveal(app, &path, home, special, copy_buffer);
             }
@@ -75,6 +85,21 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
     match arguments {
         [path, _, _, _] if Path::new(path).is_absolute() => {
             Some((LaunchRequest::Open(Path::new(path)), &arguments[1..]))
+        }
+        [verb, path, device, inode, _, _, _]
+            if (verb == "--knowledge" || verb == "--knowledge-preview")
+                && Path::new(path).is_absolute() =>
+        {
+            Some((
+                LaunchRequest::Knowledge {
+                    path: Path::new(path),
+                    profile: (
+                        device.to_str()?.parse().ok()?,
+                        inode.to_str()?.parse().ok()?,
+                    ),
+                },
+                &arguments[4..],
+            ))
         }
         [verb, path, _, _, _]
             if verb == OsStr::new("--reveal") && Path::new(path).is_absolute() =>
@@ -163,8 +188,10 @@ pub(super) fn run(
 ) -> glib::ExitCode {
     // An inherited FD belongs to this process. A bus receiver cannot reuse
     // it, even when its named Wayland display has the same spelling.
-    let local_anchor = matches!(initial, LaunchLocation::OpenAnchor(_))
-        && std::env::var_os("WAYLAND_SOCKET").is_some();
+    let local_knowledge = matches!(
+        initial,
+        LaunchLocation::Knowledge(_) | LaunchLocation::OpenAnchor(_)
+    ) && std::env::var_os("WAYLAND_SOCKET").is_some();
     if let Err(error) = gtk::init() {
         eprintln!("Unable to open the JWM Files display: {error}");
         return glib::ExitCode::FAILURE;
@@ -194,6 +221,19 @@ pub(super) fn run(
     } else {
         match initial {
             LaunchLocation::Native(path) => args.push(path.into_os_string()),
+            LaunchLocation::Knowledge(path) => {
+                let Some((device, inode)) = knowledge_profile() else {
+                    return glib::ExitCode::FAILURE;
+                };
+                args.extend([
+                    // Receivers from before the source landing page reject the
+                    // new verb, so a freshly installed Files opens it locally.
+                    "--knowledge-preview".into(),
+                    path.unwrap_or_else(|| home.to_path_buf()).into_os_string(),
+                    device.to_string().into(),
+                    inode.to_string().into(),
+                ]);
+            }
             LaunchLocation::Reveal(path) => {
                 args.extend([OsString::from("--reveal"), path.into_os_string()]);
             }
@@ -204,12 +244,8 @@ pub(super) fn run(
                 let Some(uri) = excerpt_uri(&id) else {
                     return glib::ExitCode::FAILURE;
                 };
-                let (device, inode) = match Store::profile_witness_from_environment() {
-                    Ok(profile) => profile,
-                    Err(error) => {
-                        eprintln!("Unable to open the private Knowledge profile: {error}");
-                        return glib::ExitCode::FAILURE;
-                    }
+                let Some((device, inode)) = knowledge_profile() else {
+                    return glib::ExitCode::FAILURE;
                 };
                 let request_id = match jwm_knowledge::markdown::new_id() {
                     Ok(id) => id,
@@ -232,18 +268,18 @@ pub(super) fn run(
     args.extend(scope.iter().cloned());
 
     let mut flags = gio::ApplicationFlags::HANDLES_COMMAND_LINE;
-    if local_anchor {
+    if local_knowledge {
         flags |= gio::ApplicationFlags::NON_UNIQUE;
     }
     let result = run_on_display(flags, &args, &scope, home, special);
-    let result = if !local_anchor
+    let result = if !local_knowledge
         && (result == DIFFERENT_DISPLAY
             || result == DIFFERENT_KNOWLEDGE_PROFILE
             || (needs_new_receiver && result == glib::ExitCode::FAILURE))
     {
         // A user session bus can be shared by independent display sessions.
-        // Older ordinary clients also reject the new session-only verb. The
-        // standalone receiver still revalidates its exact session identity.
+        // A receiver left open during an upgrade can reject a new launch verb.
+        // The standalone receiver still validates the display and profile.
         run_on_display(
             flags | gio::ApplicationFlags::NON_UNIQUE,
             &args,
@@ -261,6 +297,16 @@ pub(super) fn run(
         );
     }
     result
+}
+
+fn knowledge_profile() -> Option<(u64, u64)> {
+    match Store::profile_witness_from_environment() {
+        Ok(profile) => Some(profile),
+        Err(error) => {
+            eprintln!("Unable to open the private Knowledge profile: {error}");
+            None
+        }
+    }
 }
 
 fn run_on_display(
@@ -305,6 +351,20 @@ fn run_on_display(
                     return WINDOW_LIMIT_REACHED;
                 }
                 crate::open_window(app, path, &home, &special, &copy_buffer);
+            }
+            LaunchRequest::Knowledge { path, profile } => {
+                if Store::profile_witness_from_environment().ok() != Some(profile) {
+                    return DIFFERENT_KNOWLEDGE_PROFILE;
+                }
+                if crate::browser_window_count(app) >= crate::WINDOW_LIMIT {
+                    return WINDOW_LIMIT_REACHED;
+                }
+                LaunchLocation::Knowledge(Some(path.to_path_buf())).open(
+                    app,
+                    &home,
+                    &special,
+                    &copy_buffer,
+                );
             }
             LaunchRequest::Reveal(path) => return reveal(app, path, &home, &special, &copy_buffer),
             LaunchRequest::Remote(location) => {
@@ -395,6 +455,57 @@ mod tests {
         assert_eq!(scope, &arguments[1..]);
         assert!(request(&arguments[..3]).is_none());
         assert!(request(&["relative".into(), "backend".into(), ":1".into(), "".into()]).is_none());
+    }
+
+    #[test]
+    fn knowledge_wire_scopes_the_launch_and_preserves_native_directory_bytes() {
+        let cwd = Path::new("/tmp");
+        let relative = OsString::from_vec(b"research-\x80".to_vec());
+        let path = cwd.join(&relative);
+        assert_eq!(
+            crate::launch_directory(cwd, ["--knowledge".into()]).unwrap(),
+            LaunchLocation::Knowledge(None)
+        );
+        assert_eq!(
+            crate::launch_directory(cwd, ["--knowledge".into(), relative.clone()]).unwrap(),
+            LaunchLocation::Knowledge(Some(path.clone()))
+        );
+        assert!(
+            crate::launch_directory(cwd, ["--knowledge".into(), "one".into(), "two".into()])
+                .is_err()
+        );
+        let mut arguments = [
+            "--knowledge".into(),
+            path.clone().into_os_string(),
+            "17".into(),
+            "63".into(),
+            "GdkX11Display".into(),
+            ":1".into(),
+            "".into(),
+        ];
+        let (
+            LaunchRequest::Knowledge {
+                path: native,
+                profile,
+            },
+            scope,
+        ) = request(&arguments).unwrap()
+        else {
+            panic!("expected a scoped Knowledge launch");
+        };
+        assert_eq!(native, path);
+        assert_eq!(profile, (17, 63));
+        assert_eq!(scope, &arguments[4..]);
+        arguments[0] = "--knowledge-preview".into();
+        assert!(matches!(
+            request(&arguments),
+            Some((LaunchRequest::Knowledge { .. }, _))
+        ));
+        arguments[1] = relative;
+        assert!(request(&arguments).is_none());
+        arguments[1] = path.into_os_string();
+        arguments[2] = "invalid".into();
+        assert!(request(&arguments).is_none());
     }
 
     #[test]

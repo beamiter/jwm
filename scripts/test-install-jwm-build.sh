@@ -6,7 +6,7 @@ TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/jwm-build-test.XXXXXXXX")
 TEST_HOST_PATH=$PATH
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 REPO="$TEST_ROOT/project space"
-mkdir -p "$REPO/scripts" "$REPO/bars/tao_glow_bar" "$REPO/bars/xilem_bar" "$REPO/bars/tao_pixels_bar" "$REPO/bars/tauri_leptos_bar" "$REPO/crates/jwm_shell" "$REPO/crates/jwm_apps/dist" "$REPO/crates/jwm_files/data" "$REPO/crates/jwm_files/scripts" "$REPO/bridge/dist" "$REPO/eva/dist" "$REPO/assets/wallpapers" "$REPO/packaging" "$TEST_ROOT/bin"
+mkdir -p "$REPO/scripts" "$REPO/bars/tao_glow_bar" "$REPO/bars/xilem_bar" "$REPO/bars/tao_pixels_bar" "$REPO/bars/tauri_leptos_bar" "$REPO/crates/jwm_shell" "$REPO/crates/jwm_apps/dist" "$REPO/crates/jwm_files/data" "$REPO/crates/jwm_files/scripts" "$REPO/crates/jwm_video" "$REPO/bridge/dist" "$REPO/eva/dist" "$REPO/assets/wallpapers" "$REPO/packaging" "$TEST_ROOT/bin"
 cp "$ROOT/packaging/69-jwm-touchpad-gestures.rules" "$REPO/packaging/"
 cp "$ROOT/scripts/install-jwm.sh" "$ROOT/scripts/install-wallpapers.sh" "$ROOT/scripts/jwm-toggle-sidebar-mode" "$ROOT/scripts/jwm-display-preview" "$ROOT/scripts/install-eva.sh" "$REPO/scripts/"
 cp "$ROOT/scripts/set-jwm-defaults.py" "$REPO/scripts/"
@@ -32,7 +32,7 @@ touch "$REPO/bars/tao_glow_bar/Cargo.toml" "$REPO/bridge/Cargo.toml" "$REPO/brid
 touch "$REPO/bars/xilem_bar/Cargo.toml" "$REPO/bars/tao_pixels_bar/Cargo.toml" "$REPO/bars/tauri_leptos_bar/Cargo.toml" "$REPO/crates/jwm_shell/Cargo.toml"
 cp "$ROOT/bridge/dist/jwm-player.desktop" "$ROOT/bridge/dist/jwm-video.desktop" "$REPO/bridge/dist/"
 cp "$ROOT/crates/jwm_apps/dist/"*.desktop "$REPO/crates/jwm_apps/dist/"
-touch "$REPO/crates/jwm_apps/Cargo.toml" "$REPO/crates/jwm_files/Cargo.toml"
+touch "$REPO/crates/jwm_apps/Cargo.toml" "$REPO/crates/jwm_files/Cargo.toml" "$REPO/crates/jwm_video/Cargo.toml"
 cp "$ROOT/crates/jwm_files/data/org.jwm.Files.desktop" "$REPO/crates/jwm_files/data/"
 cp "$ROOT/crates/jwm_files/scripts/jwm-files-default" "$REPO/crates/jwm_files/scripts/"
 cat > "$TEST_ROOT/bin/cargo" <<'STUB'
@@ -53,6 +53,7 @@ while (($#)); do
             case "$2" in
                 */jwm_apps/Cargo.toml) package=jwm-apps ;;
                 */jwm_files/Cargo.toml) package=jwm-files ;;
+                */jwm_video/Cargo.toml) package=jwm-video ;;
             esac
             shift 2 ;;
         *) shift ;;
@@ -65,6 +66,10 @@ if [[ $package == jwm-apps && $SCENARIO == apps-failure ]]; then
 fi
 if [[ $package == jwm-files && $SCENARIO == files-failure ]]; then
     echo 'error: Files compilation failure' >&2
+    exit 101
+fi
+if [[ $package == jwm-video && $SCENARIO == video-failure ]]; then
+    echo 'error: native Video compilation failure' >&2
     exit 101
 fi
 if [[ $package == jwm-bridge && $SCENARIO == bridge-failure ]]; then
@@ -91,10 +96,11 @@ if [[ $package == jwm && $SCENARIO =~ ^(missing|repeated|ordinary|tee-cargo)$ ]]
     fi
 fi
 mkdir -p "$target/$profile"
-for binary in jwm jwm-tool jwm-support jwm-remote jwm-bridge jwm-player jwm-shell jwm-eva jwm-notes jwm-image-viewer jwm-files jwm-contentd; do
+for binary in jwm jwm-tool jwm-support jwm-remote jwm-bridge jwm-player jwm-shell jwm-eva jwm-notes jwm-image-viewer jwm-files jwm-contentd jwm-video; do
     [[ $SCENARIO != player-missing || $binary != jwm-player ]] || continue
     [[ $SCENARIO != apps-missing || $binary != jwm-image-viewer ]] || continue
     [[ $SCENARIO != files-missing || $binary != jwm-files ]] || continue
+    [[ $SCENARIO != video-missing || $binary != jwm-video ]] || continue
     printf '#!/bin/sh\nexit 0\n' > "$target/$profile/$binary"
     chmod +x "$target/$profile/$binary"
 done
@@ -114,6 +120,9 @@ fi
 if [[ $SCENARIO == files-install-failure && $* == *jwm-files* ]]; then
     exit 73
 fi
+if [[ $SCENARIO == video-install-failure && $* == *content-media/*/jwm-video* ]]; then
+    exit 73
+fi
 STUB
 cat > "$TEST_ROOT/bin/install" <<'STUB'
 #!/usr/bin/env bash
@@ -129,11 +138,19 @@ cat > "$TEST_ROOT/bin/pkg-config" <<'STUB'
 if [[ ( $SCENARIO == eva-deps-failure || $SCENARIO == eva-skip ) && $* == *libpulse* ]]; then exit 1; fi
 if [[ $SCENARIO == apps-deps-failure && $* == *pangocairo* ]]; then exit 1; fi
 if [[ $SCENARIO == files-deps-failure && $* == *gtk4* ]]; then exit 1; fi
+if [[ $SCENARIO == video-deps-failure && $* == *gstreamer* ]]; then exit 1; fi
 if [[ $SCENARIO == tauri-webkit-old ]]; then
     case "$*" in
         '--atleast-version=2.52.6 webkit2gtk-4.1') exit 1 ;;
         '--modversion webkit2gtk-4.1') printf '2.52.3\n' ;;
     esac
+fi
+exit 0
+STUB
+cat > "$TEST_ROOT/bin/mpv" <<'STUB'
+#!/usr/bin/env bash
+if [[ $SCENARIO == outdated-mpv && $* == '--no-config --drag-and-drop=no --version' ]]; then
+    exit 2
 fi
 exit 0
 STUB
@@ -186,7 +203,7 @@ run_case() {
     [[ $scenario != xdg-target ]] || data_home="$CASE_DIR/custom data"
     mkdir -p "$CASE_DIR/home/.cargo/bin" "$CASE_DIR/config/jwm"
     local binary
-    for binary in jwm jwm-tool jwm-support jwm-remote jwm-player; do
+    for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-video; do
         printf 'old %s\n' "$binary" > "$CASE_DIR/home/.cargo/bin/$binary"
     done
     printf '[status_bar]\nname = "old"\n' > "$CASE_DIR/config/jwm/config_x11.toml"
@@ -200,7 +217,7 @@ run_case() {
     [[ $status == "$expected" ]] || fail "$scenario/$mode status $status, expected $expected"
     cmp "$CASE_DIR/config/mimeapps.list" "$CASE_DIR/original-mimeapps.list" || fail 'installer changed shared MIME defaults'
     cmp "$CASE_DIR/config/jwm/eva.toml" "$CASE_DIR/original-eva.toml" || fail 'installer changed voice configuration'
-    for binary in jwm jwm-tool jwm-support jwm-remote jwm-player; do
+    for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-video; do
         if [[ $expected == 0 ]]; then
             [[ ! -e $CASE_DIR/home/.cargo/bin/$binary ]] || fail "successful migration retained $binary"
         else
@@ -228,6 +245,15 @@ run_case() {
         grep -Fq "build <--locked> <--manifest-path> <$REPO/crates/jwm_files/Cargo.toml> <--target-dir> <$resolved/files>" "$CASE_DIR/cargo.log" || fail 'Files standalone build missing'
         grep -Fq "install -m755 $resolved/files/$mode/jwm-files /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Files binary missing'
         grep -Fq "install -m755 $resolved/files/$mode/jwm-contentd /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Knowledge index service binary missing'
+        local video_build
+        video_build=$(grep -F "build <--locked> <--manifest-path> <$REPO/crates/jwm_video/Cargo.toml> <--target-dir> <$resolved/content-media>" "$CASE_DIR/cargo.log") || fail 'native Video standalone build missing'
+        [[ $video_build == *'<--bin> <jwm-video>'* && $video_build == *'<-j> <2>'* ]] || fail 'native Video ignored binary selection or jobs'
+        if [[ $mode == release ]]; then
+            [[ $video_build == *'<--release>'* ]] || fail 'native Video ignored release mode'
+        else
+            [[ $video_build != *'<--release>'* ]] || fail 'native Video ignored debug mode'
+        fi
+        grep -Fq "install -m755 $resolved/content-media/$mode/jwm-video /usr/local/bin/" "$CASE_DIR/system.log" || fail 'native Video binary missing'
         grep -Fq "install -m755 $REPO/crates/jwm_files/scripts/jwm-files-default /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Files default helper missing'
         grep -Fq "install -Dm644 $REPO/crates/jwm_files/data/org.jwm.Files.desktop /usr/local/share/applications/org.jwm.Files.desktop" "$CASE_DIR/system.log" || fail 'Files desktop entry missing'
         grep -Fq '69-jwm-touchpad-gestures.rules /usr/lib/udev/rules.d/69-jwm-touchpad-gestures.rules' "$CASE_DIR/system.log" || fail 'touchpad access rule not installed'
@@ -280,11 +306,15 @@ run_case() {
             [[ $(cat "$CASE_DIR/config/jwm/wallpapers/01-fixture.png") == "bundled fixture" ]] || fail 'bundled wallpaper install missing'
         fi
     else
-        if [[ $scenario != bridge-failure && $scenario != install-failure && $scenario != player-missing && $scenario != player-install-failure && $scenario != apps-* && $scenario != files-* && $scenario != eva-* ]]; then
+        if [[ $scenario != bridge-failure && $scenario != install-failure && $scenario != player-missing && $scenario != player-install-failure && $scenario != apps-* && $scenario != files-* && $scenario != video-* && $scenario != eva-* ]]; then
             [[ ! -e $CASE_DIR/system.log ]] || fail 'failed build installed system files'
         fi
-        if [[ $scenario == apps-* || $scenario == files-* ]]; then
+        if [[ $scenario == apps-* || $scenario == files-* || $scenario == video-* ]]; then
             [[ ! -e $CASE_DIR/config/jwm-mimeapps.list ]] || fail 'failed native app install changed defaults'
+        fi
+        if [[ $scenario == video-* ]]; then
+            ! grep -Fq "install -m755 $resolved/files/$mode/jwm-files /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Video failure installed Files without its paired player'
+            ! grep -Fq "install -m755 $resolved/files/$mode/jwm-contentd /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Video failure installed the paired index service'
         fi
     fi
     local cleans
@@ -308,6 +338,9 @@ run_case() {
     if [[ $scenario == reload-failure ]]; then
         grep -Fq '运行中旧进程未能自动重载' "$CASE_DIR/output.log" || fail 'bridge reload failure was hidden'
     fi
+    if [[ $scenario == outdated-mpv ]]; then
+        grep -Fq '当前 PATH 中的 mpv 不支持 --drag-and-drop=no' "$CASE_DIR/output.log" || fail 'outdated mpv compatibility warning was hidden'
+    fi
     if [[ $scenario == repeated ]]; then
         [[ $(cat "$CASE_DIR/count") == 2 ]] || fail 'recovery retried more than once'
     fi
@@ -318,6 +351,7 @@ run_case success debug 'normal target' 0
 run_case sudo-target debug 'sudo target' 0
 run_case xdg-target release 'xdg target' 0
 run_case reload-failure release 'reload degraded target' 0
+run_case outdated-mpv debug 'old mpv target' 0
 run_case ordinary release 'failed target' 101
 run_case repeated release 'repeated target' 101
 run_case tee-cargo release 'tee cargo target' 101
@@ -334,6 +368,10 @@ run_case files-failure release 'Files failed target' 101
 run_case files-missing debug 'Files missing target' 1
 run_case files-install-failure release 'Files install failed target' 73
 run_case files-deps-failure release 'Files missing GTK4 target' 1
+run_case video-failure release 'Video failed target' 101
+run_case video-missing debug 'Video missing target' 1
+run_case video-install-failure release 'Video install failed target' 73
+run_case video-deps-failure debug 'Video missing GStreamer target' 1
 run_case eva-no-bus release 'Eva no session target' 0
 run_case eva-no-graphical debug 'Eva no graphical session target' 0
 run_case eva-skip debug 'Eva skipped target' 0 --skip-eva
@@ -360,6 +398,7 @@ check_bar_selection() {
     grep -Fq "\"$expected_config\"" "$CASE_DIR/config/jwm/config_x11.toml" || fail "$name changed or failed to change the selected bar"
     grep -Fq "\"$expected_config\"" "$CASE_DIR/config/jwm/config_wayland.toml" || fail "$name ignored the Wayland bar configuration"
     [[ ! -e $CASE_DIR/eva-systemctl.log && ! -e $CASE_DIR/eva.log ]] || fail '--skip-jwm touched Eva'
+    ! grep -Fq '/jwm_video/Cargo.toml>' "$CASE_DIR/cargo.log" || fail '--skip-jwm built native Video'
 }
 check_bar_selection default '' xilem_bar
 check_bar_selection environment tao_pixels_bar tao_pixels_bar
@@ -368,12 +407,12 @@ check_bar_selection argument-over-environment tao_pixels_bar tao_glow_bar --bar 
 # A bar-only/no-op invocation must never remove an existing JWM installation.
 export CASE_DIR="$TEST_ROOT/skip-jwm" SCENARIO=success
 mkdir -p "$CASE_DIR/home/.cargo/bin"
-for binary in jwm jwm-tool jwm-support jwm-remote jwm-player; do
+for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-video; do
     printf 'old %s\n' "$binary" > "$CASE_DIR/home/.cargo/bin/$binary"
 done
 PATH="$TEST_ROOT/bin:$PATH" HOME="$CASE_DIR/home" CARGO_HOME="$CASE_DIR/home/.cargo" \
     bash "$REPO/scripts/install-jwm.sh" --skip-jwm --skip-bar > "$CASE_DIR/output.log" 2>&1
-for binary in jwm jwm-tool jwm-support jwm-remote jwm-player; do
+for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-video; do
     [[ $(cat "$CASE_DIR/home/.cargo/bin/$binary") == "old $binary" ]] || fail "--skip-jwm removed $binary"
 done
 # Reject malformed input before any build, installation or config generation.

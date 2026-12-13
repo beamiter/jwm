@@ -12,7 +12,12 @@ const TRANSFER_LIMIT: usize = 1024 * 1024;
 const ITEM_LIMIT: usize = 128;
 
 thread_local! {
-    static PUBLISHED: RefCell<Option<gdk::ContentProvider>> = const { RefCell::new(None) };
+    static PUBLISHED: RefCell<Option<Published>> = const { RefCell::new(None) };
+}
+
+struct Published {
+    content: gdk::ContentProvider,
+    cut: bool,
 }
 
 pub(super) struct Transfer {
@@ -41,15 +46,19 @@ pub(super) fn publish(
     clipboard
         .set_content(Some(&content))
         .map_err(|_| "无法设置系统文件剪贴板。")?;
-    PUBLISHED.with_borrow_mut(|published| *published = Some(content));
+    PUBLISHED.with_borrow_mut(|published| *published = Some(Published { content, cut }));
     Ok(())
 }
 
 pub(super) fn owns(clipboard: &gdk::Clipboard) -> bool {
+    owned_cut(clipboard).is_some()
+}
+
+pub(super) fn owned_cut(clipboard: &gdk::Clipboard) -> Option<bool> {
     PUBLISHED.with_borrow(|published| {
-        clipboard.is_local()
-            && published.is_some()
-            && clipboard.content().as_ref() == published.as_ref()
+        let published = published.as_ref()?;
+        (clipboard.is_local() && clipboard.content().as_ref() == Some(&published.content))
+            .then_some(published.cut)
     })
 }
 

@@ -1,7 +1,7 @@
 use super::{Kind, RESEARCH_TAG_SOURCE_BYTES, TEXT_BODY_INDEX_BYTES};
 pub(crate) mod pdf;
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
-use jwm_file_core::{Cancellation, PreviewSource, TEXT_PREVIEW_LIMIT, decode_preview_text};
+use jwm_file_core::{Cancellation, PreviewSource, TEXT_PREVIEW_LIMIT};
 pub(crate) use pdf::pdf_extract;
 use std::{
     collections::BTreeSet,
@@ -33,7 +33,7 @@ pub(crate) fn extract(kind: Kind, source: PreviewSource, cancel: &Cancellation) 
     match kind {
         Kind::Note | Kind::Code | Kind::Log => source
             .read_text(cancel)
-            .map(|value| text_fields(kind, &value.text))
+            .map(|value| text_fields(kind, &value.text, 64 * 1024, !value.truncated))
             .unwrap_or_default(),
         Kind::Image => source
             .clone_input()
@@ -58,24 +58,67 @@ pub(crate) fn extract(kind: Kind, source: PreviewSource, cancel: &Cancellation) 
     }
 }
 
-/// Keep the usual lexical prefix, while reading tags from the whole supported note.
+/// Read the research body independently of the smaller interactive preview.
+/// The descriptor stays pinned and its version is checked after the bounded read.
+pub(crate) fn research_text(
+    kind: Kind,
+    source: PreviewSource,
+    cancel: &Cancellation,
+) -> Option<Fields> {
+    let length = source.version().byte_len();
+    let text = if length <= TEXT_PREVIEW_LIMIT as u64 {
+        source.read_text(cancel).ok()?.text
+    } else {
+        let bytes = read_prefix(&source, TEXT_BODY_INDEX_BYTES, cancel)?;
+        decode_body(bytes, length > TEXT_BODY_INDEX_BYTES as u64)?
+    };
+    Some(text_fields(
+        kind,
+        &text,
+        TEXT_BODY_INDEX_BYTES,
+        length <= TEXT_BODY_INDEX_BYTES as u64,
+    ))
+}
+
+/// Authored tags retain their complete-note budget, independently of body coverage.
 pub(crate) fn research_markdown(
     source: PreviewSource,
     cancel: &Cancellation,
 ) -> Option<(Fields, BTreeSet<String>)> {
     let length = source.version().byte_len();
     if length <= TEXT_PREVIEW_LIMIT as u64 || length > RESEARCH_TAG_SOURCE_BYTES as u64 {
-        let preview = source.read_text(cancel).ok()?;
-        let tags = if preview.truncated {
-            BTreeSet::new()
+        let fields = research_text(Kind::Note, source, cancel)?;
+        let tags = if length <= TEXT_PREVIEW_LIMIT as u64 {
+            jwm_markdown::metadata::tags(&fields.body)
         } else {
-            jwm_markdown::metadata::tags(&preview.text)
+            BTreeSet::new()
         };
-        return Some((text_fields(Kind::Note, &preview.text), tags));
+        return Some((fields, tags));
     }
 
+    let bytes = read_prefix(&source, RESEARCH_TAG_SOURCE_BYTES, cancel)?;
+    let body_length = bytes.len().min(TEXT_BODY_INDEX_BYTES);
+    let text = decode_body(bytes[..body_length].to_vec(), length > body_length as u64)?;
+    let tags = String::from_utf8(bytes)
+        .ok()
+        .map_or_else(BTreeSet::new, |text| jwm_markdown::metadata::tags(&text));
+    cancel.check().ok()?;
+    Some((
+        text_fields(
+            Kind::Note,
+            &text,
+            TEXT_BODY_INDEX_BYTES,
+            length <= TEXT_BODY_INDEX_BYTES as u64,
+        ),
+        tags,
+    ))
+}
+
+fn read_prefix(source: &PreviewSource, limit: usize, cancel: &Cancellation) -> Option<Vec<u8>> {
+    cancel.check().ok()?;
     let file = source.clone_input().ok()?;
-    let mut bytes = vec![0; length as usize];
+    let length = source.version().byte_len().min(limit as u64) as usize;
+    let mut bytes = vec![0; length];
     let mut offset = 0;
     while offset < bytes.len() {
         cancel.check().ok()?;
@@ -88,16 +131,31 @@ pub(crate) fn research_markdown(
         }
     }
     source.verify(cancel).ok()?;
-    let preview = decode_preview_text(bytes[..=TEXT_PREVIEW_LIMIT].to_vec()).ok()?;
-    let tags = String::from_utf8(bytes)
-        .ok()
-        .map_or_else(BTreeSet::new, |text| jwm_markdown::metadata::tags(&text));
-    cancel.check().ok()?;
-    Some((text_fields(Kind::Note, &preview.text), tags))
+    Some(bytes)
 }
 
-fn text_fields(kind: Kind, text: &str) -> Fields {
-    let body = bounded(text, TEXT_BODY_INDEX_BYTES);
+fn decode_body(bytes: Vec<u8>, truncated: bool) -> Option<String> {
+    if bytes
+        .iter()
+        .any(|byte| *byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t'))
+        || bytes.contains(&0x7f)
+    {
+        return None;
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) if truncated && error.utf8_error().error_len().is_none() => {
+            let edge = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(edge);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+fn text_fields(kind: Kind, text: &str, body_limit: usize, complete: bool) -> Fields {
+    let body = bounded(text, body_limit);
     let lines = || body.lines().map(str::trim).filter(|line| !line.is_empty());
     let (title, source_title, first_detail) = if kind == Kind::Note {
         let line = body.split_inclusive('\n').find(|line| {
@@ -109,12 +167,13 @@ fn text_fields(kind: Kind, text: &str) -> Fields {
             .trim()
             .trim_start_matches('#')
             .trim();
-        let source_title =
-            if line.is_some_and(|line| line.ends_with('\n') || body.len() == text.len()) {
-                title.to_owned()
-            } else {
-                String::new()
-            };
+        let source_title = if line
+            .is_some_and(|line| line.ends_with('\n') || (complete && body.len() == text.len()))
+        {
+            title.to_owned()
+        } else {
+            String::new()
+        };
         (
             label(title, 180),
             source_title,

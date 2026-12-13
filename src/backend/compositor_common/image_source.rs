@@ -13,6 +13,14 @@ const WALLPAPER_MAX_DIMENSION: u32 = 16_384;
 const WALLPAPER_MAX_OUTPUT: u64 = 256 * 1024 * 1024;
 const WALLPAPER_MAX_ALLOC: u64 = 512 * 1024 * 1024;
 
+fn wallpaper_byte_limit(path: &Path) -> u64 {
+    if super::dynamic_wallpaper::is_heif(path) {
+        super::dynamic_wallpaper::MAX_BUNDLE_BYTES
+    } else {
+        WALLPAPER_MAX_BYTES
+    }
+}
+
 /// Keep image::open's extension-based format selection, but never wait for a
 /// FIFO writer. Checking the opened descriptor also closes a metadata/open
 /// replacement race; symlinks to ordinary image files remain supported.
@@ -24,7 +32,7 @@ pub(crate) fn open_regular_image(
         path.as_ref(),
         WALLPAPER_MAX_DIMENSION,
         WALLPAPER_MAX_DIMENSION,
-        WALLPAPER_MAX_BYTES,
+        wallpaper_byte_limit(path.as_ref()),
         WALLPAPER_MAX_OUTPUT,
         WALLPAPER_MAX_ALLOC,
     )
@@ -40,7 +48,7 @@ pub(crate) fn open_regular_image_detected(
         path.as_ref(),
         WALLPAPER_MAX_DIMENSION,
         WALLPAPER_MAX_DIMENSION,
-        WALLPAPER_MAX_BYTES,
+        wallpaper_byte_limit(path.as_ref()),
         WALLPAPER_MAX_OUTPUT,
         WALLPAPER_MAX_ALLOC,
         true,
@@ -59,7 +67,7 @@ pub(crate) fn open_regular_image_with_metadata(
         path.as_ref(),
         WALLPAPER_MAX_DIMENSION,
         WALLPAPER_MAX_DIMENSION,
-        WALLPAPER_MAX_BYTES,
+        wallpaper_byte_limit(path.as_ref()),
         WALLPAPER_MAX_OUTPUT,
         WALLPAPER_MAX_ALLOC,
     )
@@ -144,6 +152,17 @@ fn open_image_source_with_format_policy(
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > max_bytes {
         return Err(invalid_source("image source is not a bounded regular file"));
+    }
+    if super::dynamic_wallpaper::is_heif(path) {
+        let bytes = read_bounded(file, max_bytes)?;
+        let image = super::dynamic_wallpaper::decode(
+            path,
+            &bytes,
+            max_width,
+            max_height,
+            max_output.min(max_alloc / 2),
+        )?;
+        return Ok((image, metadata));
     }
     let format = if detect_format {
         image::ImageFormat::from_path(path).ok()

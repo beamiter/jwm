@@ -55,6 +55,7 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
     let reader_pane = named("jwm-knowledge-reader-pane");
     let list: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
     let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let collected: gtk::ToggleButton = named("jwm-knowledge-mode-collected").downcast().unwrap();
     let switch: gtk::Button = named("jwm-knowledge-switch-pane").downcast().unwrap();
     let list_scroll = list
         .ancestor(gtk::ScrolledWindow::static_type())
@@ -67,6 +68,11 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
         .unwrap()
         .vadjustment();
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    until(
+        || collected.is_mapped() && collected.is_sensitive(),
+        "the source browser is ready",
+    );
+    collected.set_active(true);
 
     window.set_default_size(660, 680);
     until(

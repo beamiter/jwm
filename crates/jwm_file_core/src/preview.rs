@@ -256,6 +256,25 @@ impl DirectoryHandle {
             .read_text(cancel)
     }
 
+    /// Read a capped raw byte slice for safe hex preview without following symlinks.
+    pub fn read_hex_preview(
+        &self,
+        displayed_parent: &Path,
+        name: &OsStr,
+        expected: FileIdentity,
+        limit: usize,
+        cancel: &Cancellation,
+    ) -> Result<(Vec<u8>, bool), PreviewError> {
+        let mut bytes = self
+            .open_preview_source(displayed_parent, name, expected, cancel)?
+            .read(limit, cancel)?;
+        let truncated = bytes.len() > limit;
+        if truncated {
+            bytes.truncate(limit);
+        }
+        Ok((bytes, truncated))
+    }
+
     /// Read a bounded, render-only WAVE preview from the pinned regular file.
     pub fn read_wave_preview(
         &self,

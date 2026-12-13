@@ -405,77 +405,48 @@ mod tests {
         assert_eq!(DummyInputOps.query_pointer_root().unwrap(), (0, 0, 0, 0));
     }
 
-    /// Neither nested backend can be constructed in a unit test — each needs
-    /// a live X11 / winit session — so the two halves the switcher depends on
-    /// are pinned against their source instead: the constructor must end up
-    /// installing [`SharedInputOps`] rather than leaving the zero-mask
-    /// placeholder in place, and the input handler must queue key releases.
+    /// The common input tests exercise the real mask and release delivery.
+    /// Both host event sources must be wired to those same operations.
     #[cfg(feature = "backend-wayland-nested")]
     #[test]
     fn the_nested_backends_publish_the_mask_and_queue_key_releases() {
-        // Needles are assembled here so this test cannot pass by matching
-        // itself, and each haystack is narrowed to the region that has to
-        // carry it.
-        let field = format!("input{}ops", "_");
-        let placeholder = format!("Dummy{}Ops", "Input");
-        let live = format!("Shared{}Ops::new", "Input");
-        let gate = format!("mirrors_key_{}_to_wm", "release");
-        let release = format!("BackendEvent::Key{}", "Release");
-
         for (name, source) in [
             ("wayland_x11", include_str!("wayland_x11/backend.rs")),
             ("wayland_winit", include_str!("wayland_winit/backend.rs")),
         ] {
-            let start = source
-                .find("let mut backend = Self {")
-                .unwrap_or_else(|| panic!("{name}: no constructor to scan"));
-            let end = start
-                + source[start..]
-                    .find("Ok(backend)")
-                    .unwrap_or_else(|| panic!("{name}: the constructor never returns"));
-            let installed = source[start..end]
-                .rfind(&format!("{field} = "))
-                .map(|at| &source[start + at..end])
-                .unwrap_or_else(|| panic!("{name}: the constructor never re-installs {field}"));
+            let constructor = source
+                .split_once("pub fn new()")
+                .unwrap()
+                .1
+                .split_once("impl CompositorBenchmark")
+                .unwrap()
+                .0;
             assert!(
-                installed.contains(&live),
-                "{name}: {field} must end up answering from the shared state"
+                constructor.contains(".set_cursor_visible(false)"),
+                "{name}: the compositor draws its own cursor, so the host cursor must be hidden"
             );
             assert!(
-                !installed.contains(&placeholder),
-                "{name}: {field} is left on the zero-mask placeholder, which reads to \
-                 the window switcher as nothing held"
+                constructor.contains("nested::input_ops(&shared)?"),
+                "{name}: missing live modifier snapshot"
             );
-
-            // The handler is a free function, so its body ends at the first
-            // closing brace in column 0. Stopping there matters: everything
-            // after it is `impl` blocks that also mention `KeyRelease`, and a
-            // haystack running to the end of the file would keep passing
-            // after the mirror was moved out of the handler that has to make
-            // it — the drift this test exists to catch.
-            let handler_at = source
-                .find("fn process_input_event_windowed")
-                .unwrap_or_else(|| panic!("{name}: no input handler to scan"));
-            let handler_end = source[handler_at..]
-                .find("\n}\n")
-                .unwrap_or_else(|| panic!("{name}: the input handler never closes"));
-            let handler = &source[handler_at..handler_at + handler_end];
             assert!(
-                handler.contains(&gate) && handler.contains(&release),
-                "{name}: releases never reach the WM, so a held modifier can never come up"
+                constructor.contains("nested::process_input("),
+                "{name}: host events must reach the common handler"
             );
-
-            // The wheel is the other input the host compositor only delivers
-            // as an axis event: without this arm it reached neither the
-            // clients nor, during a panel grab, the WM.
-            let axis_arm = format!("InputEvent::Pointer{}", "Axis");
-            let precision_router = format!("wayland_{}::axis(", "scroll");
             assert!(
-                handler.contains(&axis_arm) && handler.contains(&precision_router),
-                "{name}: host axes must reach the common precision router, \
-                 which preserves client frames and compositor UI scroll packets"
+                !constructor.contains("DummyInputOps"),
+                "{name}: placeholder ignores held keys"
             );
         }
+        let input = include_str!("wayland_nested/input.rs")
+            .split_once("\n#[cfg(test)]")
+            .unwrap()
+            .0;
+        assert!(input.contains("InputEvent::Keyboard") && input.contains("keyboard_input(state,"));
+        assert!(
+            input.contains("InputEvent::PointerAxis") && input.contains("wayland_scroll::axis("),
+            "host axes must reach the precision scroll router"
+        );
     }
 
     #[test]

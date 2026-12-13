@@ -175,7 +175,7 @@ use crate::{
 };
 
 use super::{
-    DrmSurface, Framebuffer, PlaneClaim, PlaneInfo, Planes,
+    DrmSurface, FrameSubmission, Framebuffer, PlaneClaim, PlaneInfo, Planes,
     error::AccessError,
     exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter, gbm::NodeFilter},
     surface::VrrSupport,
@@ -743,18 +743,38 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         )
     }
 
+    // The first normal flip establishes the plane state. Only allow a
+    // replacement buffer for the same client element on the same primary,
+    // with no secondary plane in use or being disabled by this update.
+    fn async_replacement(&self, current: &Self, primary: plane::Handle) -> bool {
+        let (Some(next), Some(old)) = (self.plane_state(primary), current.plane_state(primary)) else {
+            return false;
+        };
+        !next.skip
+            && next.is_compatible(old)
+            && matches!(next.buffer().map(|b| &b.buffer), Some(ScanoutBuffer::Wayland(_)))
+            && matches!(
+                (&next.element_state, &old.element_state),
+                (Some(a), Some(b)) if a.id == b.id
+            )
+            && self.planes.iter().all(|(handle, state)| {
+                *handle == primary || (state.skip && state.config.is_none() && !current.is_assigned(*handle))
+            })
+    }
+
     #[profiling::function]
     fn page_flip(
         &mut self,
         surface: &DrmSurface,
         supports_fencing: bool,
         allow_partial_update: bool,
-        event: bool,
-    ) -> Result<(), crate::backend::drm::error::Error> {
+        prefer_async: bool,
+    ) -> Result<FrameSubmission, crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
-        surface.page_flip(
+        surface.page_flip_with_mode(
             self.build_planes(surface, supports_fencing, allow_partial_update),
-            event,
+            true,
+            prefer_async,
         )
     }
 
@@ -2455,6 +2475,23 @@ where
         user_data: U,
         properties: Vec<super::FrameProperty>,
     ) -> FrameResult<(), A, F> {
+        self.queue_prepared_frame(user_data, properties, false)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::queue_frame`], but prefer an atomic asynchronous flip for
+    /// an immediately submittable primary-plane replacement. The preference
+    /// cannot carry across a queued frame, color transition or modeset.
+    pub fn queue_frame_prefer_async(&mut self, user_data: U) -> FrameResult<FrameSubmission, A, F> {
+        self.queue_prepared_frame(user_data, Vec::new(), true)
+    }
+
+    fn queue_prepared_frame(
+        &mut self,
+        user_data: U,
+        properties: Vec<super::FrameProperty>,
+        prefer_async: bool,
+    ) -> FrameResult<FrameSubmission, A, F> {
         if !self.surface.is_active() {
             return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
         }
@@ -2492,9 +2529,10 @@ where
             properties,
         });
         if self.pending_frame.is_none() {
-            self.submit()?;
+            self.submit(prefer_async)
+        } else {
+            Ok(FrameSubmission::Deferred)
         }
-        Ok(())
     }
 
     /// Commits the current frame for scan-out.
@@ -2564,7 +2602,7 @@ where
     }
 
     #[profiling::function]
-    fn submit(&mut self) -> FrameResult<(), A, F> {
+    fn submit(&mut self, prefer_async: bool) -> FrameResult<FrameSubmission, A, F> {
         let QueuedFrame {
             mut prepared_frame,
             user_data,
@@ -2573,21 +2611,33 @@ where
 
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
         let flip = if !properties.is_empty() {
-            self.surface.commit_with_properties(
-                prepared_frame
-                    .frame
-                    .build_planes(&self.surface, self.supports_fencing, false),
-                true,
-                &properties,
-            )
+            self.surface
+                .commit_with_properties(
+                    prepared_frame
+                        .frame
+                        .build_planes(&self.surface, self.supports_fencing, false),
+                    true,
+                    &properties,
+                )
+                .map(|_| FrameSubmission::Synchronous)
         } else if self.surface.commit_pending() {
             prepared_frame
                 .frame
                 .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
+                .map(|_| FrameSubmission::Synchronous)
         } else {
-            prepared_frame
-                .frame
-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
+            let try_async = prefer_async
+                && allow_partial_update
+                && !self.reset_pending
+                && prepared_frame
+                    .frame
+                    .async_replacement(&self.current_frame, self.surface.plane());
+            prepared_frame.frame.page_flip(
+                &self.surface,
+                self.supports_fencing,
+                allow_partial_update,
+                try_async,
+            )
         };
 
         let res = self.handle_flip(&prepared_frame, flip);
@@ -2602,11 +2652,11 @@ where
         res
     }
 
-    fn handle_flip(
+    fn handle_flip<T>(
         &mut self,
         prepared_frame: &PreparedFrame<A, F>,
-        flip: Result<(), crate::backend::drm::error::Error>,
-    ) -> FrameResult<(), A, F> {
+        flip: Result<T, crate::backend::drm::error::Error>,
+    ) -> FrameResult<T, A, F> {
         match flip {
             Ok(_) => {
                 if prepared_frame.kind == PreparedFrameKind::Full {
@@ -2654,7 +2704,7 @@ where
         if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
             std::mem::swap(&mut frame, &mut self.current_frame);
             if self.queued_frame.is_some() {
-                self.submit()?;
+                self.submit(false)?;
             }
             Ok(Some(user_data))
         } else {

@@ -1,7 +1,15 @@
 //! Optional local hybrid retrieval for version-checked research catalogs.
 
 mod cache;
+mod facets;
 mod ollama;
+mod pdf_columns;
+mod pdf_rerank;
+mod pdf_tables;
+mod pdf_text;
+#[cfg(test)]
+mod rebuild_tests;
+mod scope_witness;
 
 use super::{
     Catalog, Kind, PdfCoverage, RootGeneration, RootState, TextHit, TextIndex, TextIndexError,
@@ -9,25 +17,54 @@ use super::{
 };
 use crate::store::{Root, SpaceId, Store};
 use cache::{Candidate, DocumentKey, Publication};
-use jwm_content_index::{SEARCH_RESULT_LIMIT, TEXT_BODY_INDEX_BYTES, research_terms};
+use facets::Facets;
+use jwm_content_index::{
+    QuestionTokenizer, ResearchRank, SEARCH_RESULT_LIMIT, english_question_evidence_batch,
+};
 use jwm_file_core::Cancellation;
 use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap, ffi::OsStr, fmt, io, ops::Range, os::unix::ffi::OsStrExt, path::Path,
+    collections::{BTreeMap, HashSet, VecDeque},
+    ffi::OsStr,
+    fmt, io,
+    ops::Range,
+    os::unix::ffi::OsStrExt,
+    os::unix::fs::FileExt,
+    path::Path,
     time::UNIX_EPOCH,
 };
 
 pub use ollama::{LocalOllama, OLLAMA_MODEL, OLLAMA_MODEL_DIGEST};
+pub(crate) use pdf_rerank::RerankCandidate;
 
 const MAX_DOCUMENTS: usize = 20_000;
 const MAX_CHUNKS: usize = 32_000;
 const MAX_CANDIDATES: usize = SEARCH_RESULT_LIMIT * 2;
 const CHUNK_BYTES: usize = 1200;
+const TABLE_WITNESS_BYTES: usize = 24 * 1024;
 const OVERLAP_BYTES: usize = 192;
 const MAX_DOCUMENT_CHUNKS: usize = 64;
+const SEMANTIC_PREFIX_BYTES: usize = 64 * 1024;
 const EMBEDDING_BATCH: usize = 16;
+// Changes to source selection or passage offsets invalidate both publication
+// reads and reuse of vectors from a previous build.
+const SOURCE_PLAN_REVISION: u8 = 5;
+
+#[derive(Clone, Copy)]
+struct RebuildCapacity {
+    documents: usize,
+    chunks: usize,
+}
+
+struct QueuedPassage {
+    root: usize,
+    hit: TextHit,
+    page: u32,
+    range: Range<usize>,
+    text: String,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EmbeddingModel {
@@ -183,27 +220,68 @@ pub enum SemanticStatus {
     FilteredLexical,
     NeedsIndex,
     Ready(SemanticCoverage),
+    /// The lexical catalog advanced. This search verified any reused passages
+    /// against its current source versions and authorization.
+    Retained {
+        model: String,
+    },
     Unavailable,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SemanticPart {
-    Text { byte_range: Range<usize> },
-    Pdf { page: u32, byte_range: Range<usize> },
+    Text {
+        byte_range: Range<usize>,
+    },
+    Pdf {
+        page: u32,
+        byte_range: Range<usize>,
+    },
+    /// UTF-8 range in a physically verified reading column on this PDF page.
+    PdfColumn {
+        page: u32,
+        column: u32,
+        byte_range: Range<usize>,
+    },
+    /// UTF-8 range in a visible table's row-ordered text, distinct from page text.
+    PdfTable {
+        page: u32,
+        table: u32,
+        byte_range: Range<usize>,
+    },
 }
 
 impl SemanticPart {
     pub fn page(&self) -> Option<u32> {
         match self {
             Self::Text { .. } => None,
-            Self::Pdf { page, .. } => Some(*page),
+            Self::Pdf { page, .. } | Self::PdfColumn { page, .. } | Self::PdfTable { page, .. } => {
+                Some(*page)
+            }
         }
     }
 
     pub fn byte_range(&self) -> Range<usize> {
         match self {
-            Self::Text { byte_range } | Self::Pdf { byte_range, .. } => byte_range.clone(),
+            Self::Text { byte_range }
+            | Self::Pdf { byte_range, .. }
+            | Self::PdfColumn { byte_range, .. }
+            | Self::PdfTable { byte_range, .. } => byte_range.clone(),
+        }
+    }
+
+    pub fn table_index(&self) -> Option<u32> {
+        match self {
+            Self::PdfTable { table, .. } => Some(*table),
+            _ => None,
+        }
+    }
+
+    pub fn column_index(&self) -> Option<u32> {
+        match self {
+            Self::PdfColumn { column, .. } => Some(*column),
+            _ => None,
         }
     }
 }
@@ -213,6 +291,72 @@ impl SemanticPart {
 pub struct SemanticEvidence {
     hit: TextHit,
     part: SemanticPart,
+}
+
+pub(crate) struct AnswerPassage {
+    pub location: EvidenceLocator,
+    pub text: String,
+    pub matched_terms: usize,
+}
+
+pub(crate) struct AnswerPassages {
+    pub primary: AnswerPassage,
+    pub supplements: Vec<AnswerPassage>,
+    pub reserve: Vec<AnswerPassage>,
+    pub ordered: Vec<AnswerPassage>,
+    pub comparisons: Vec<ComparisonEvidence>,
+    pub training: Option<TrainingEvidence>,
+    pub facts: Vec<FactEvidence>,
+    pub fact_unavailable: bool,
+    pub completions: Vec<PassageCompletion>,
+}
+
+pub(crate) struct FactEvidence {
+    pub passage: AnswerPassage,
+    pub task_binding: Option<(String, String)>,
+}
+
+pub(crate) struct TrainingEvidence {
+    pub required: [AnswerPassage; 2],
+    pub components: Option<AnswerPassage>,
+}
+
+pub(crate) struct ComparisonEvidence {
+    pub binding: Option<AnswerPassage>,
+    pub results: AnswerPassage,
+    pub pair: [String; 2],
+}
+
+pub(crate) struct PassageCompletion {
+    pub original: EvidenceLocator,
+    pub updated: EvidenceLocator,
+    pub text: String,
+}
+
+pub(crate) struct LocatedPdfTable {
+    pub view: jwm_pdf::TableText,
+    pub caption: Option<(EvidenceLocator, String)>,
+}
+
+pub(crate) enum CategoryLookup {
+    Absent,
+    Excluded,
+    Unresolved,
+    Found {
+        table: jwm_pdf::CategoryTable,
+        passages: Vec<AnswerPassage>,
+        pages: Vec<u32>,
+    },
+}
+
+pub(crate) struct NamedPdfTable {
+    pub location: EvidenceLocator,
+    pub table: LocatedPdfTable,
+}
+
+pub(crate) struct MultipartPdfTable {
+    pub parts: Vec<NamedPdfTable>,
+    pub declarations: Vec<(EvidenceLocator, String)>,
 }
 
 /// A durable local citation locator. Raw paths never go to an embedding or
@@ -231,6 +375,29 @@ pub struct EvidenceLocator {
 }
 
 impl EvidenceLocator {
+    fn new(
+        space: SpaceId,
+        authorization: i64,
+        hit: &TextHit,
+        part: SemanticPart,
+    ) -> Result<Self, TextIndexError> {
+        let root = hit.root();
+        let locator = Self {
+            version: 1,
+            space: space.cache_key(),
+            authorization,
+            root_path: root.path.as_os_str().as_bytes().to_vec(),
+            root_identity: root.identity.clone(),
+            relative: hit.relative_path().as_os_str().as_bytes().to_vec(),
+            revision: hit.hit.version_key().to_vec(),
+            part,
+        };
+        if !locator.is_valid() {
+            return Err(TextIndexError::HitExpired);
+        }
+        Ok(locator)
+    }
+
     pub fn root_path(&self) -> &Path {
         Path::new(OsStr::from_bytes(&self.root_path))
     }
@@ -249,14 +416,25 @@ impl EvidenceLocator {
 
     fn is_valid(&self) -> bool {
         let range = self.part.byte_range();
+        let max_bytes = match self.part {
+            SemanticPart::PdfTable { .. } => TABLE_WITNESS_BYTES,
+            SemanticPart::Pdf { .. } | SemanticPart::PdfColumn { .. } => {
+                CHUNK_BYTES + pdf_text::CUT_SENTENCE_BYTES
+            }
+            SemanticPart::Text { .. } => CHUNK_BYTES,
+        };
         self.version == 1
             && self.revision.len() == 56
             && self.part.page() != Some(0)
-            && range.end <= TEXT_BODY_INDEX_BYTES
+            && self
+                .part
+                .column_index()
+                .is_none_or(|column| (1..=2).contains(&column))
+            && range.end <= super::TEXT_BODY_INDEX_BYTES
             && range
                 .end
                 .checked_sub(range.start)
-                .is_some_and(|len| (1..=CHUNK_BYTES).contains(&len))
+                .is_some_and(|len| (1..=max_bytes).contains(&len))
             && !self.relative.is_empty()
             && self
                 .relative
@@ -308,6 +486,28 @@ impl<'a> SemanticIndex<'a> {
         provider: &mut dyn EmbeddingProvider,
         cancel: &Cancellation,
     ) -> Result<SemanticCoverage, SemanticError> {
+        self.rebuild_with_capacity(
+            store,
+            space,
+            roots,
+            provider,
+            cancel,
+            RebuildCapacity {
+                documents: MAX_DOCUMENTS,
+                chunks: MAX_CHUNKS,
+            },
+        )
+    }
+
+    fn rebuild_with_capacity(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        roots: &[Root],
+        provider: &mut dyn EmbeddingProvider,
+        cancel: &Cancellation,
+        capacity: RebuildCapacity,
+    ) -> Result<SemanticCoverage, SemanticError> {
         let snapshot = Snapshot::observe(self.0, store, space, roots, cancel)?;
         let indexed_roots = snapshot
             .generations
@@ -334,113 +534,225 @@ impl<'a> SemanticIndex<'a> {
         };
         let previous = Publication::read(&transaction)?;
         let reuse = previous.as_ref().is_some_and(|previous| {
-            previous.model == publication.model
-                && previous.topology == publication.topology
-                && !previous.coverage.partial
+            previous.model == publication.model && previous.topology == publication.topology
         });
-        let mut cursor = None;
-        'catalog: loop {
-            let page = self.0.search_page_expected_roots(
-                store,
-                space,
-                roots,
-                TextPageRequest {
-                    query: "",
-                    cursor: cursor.as_ref(),
-                    limit: SEARCH_RESULT_LIMIT,
-                },
-                cancel,
-            )?;
-            for hit in page.search.hits {
+        let complete = previous.is_some_and(|previous| !previous.coverage.partial);
+        let mut copy_passage = transaction.prepare(
+            "INSERT INTO next_chunks SELECT * FROM chunks
+             WHERE root=? AND relative=? AND version=? AND page=? AND start=? AND end=?",
+        )?;
+        let mut pending = Vec::<QueuedPassage>::with_capacity(EMBEDDING_BATCH);
+        let mut flush = |pending: &mut Vec<QueuedPassage>| -> Result<(), SemanticError> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let (revision, current_roots) = store
+                .root_authorization(space)
+                .map_err(TextIndexError::from)?;
+            if revision != snapshot.authorization || current_roots != roots {
+                return Err(TextIndexError::RootNotAuthorized.into());
+            }
+            let mut previous = None;
+            for passage in pending.iter() {
+                let key = (passage.root, passage.hit.relative_path());
+                if previous != Some(key) {
+                    // Sources can change while other short documents fill this
+                    // batch. Reconfirm each distinct source before inference.
+                    self.0.confirm(store, space, &passage.hit, cancel)?;
+                    previous = Some(key);
+                }
+            }
+            let inputs: Vec<_> = pending
+                .iter()
+                .map(|passage| passage.text.as_str())
+                .collect();
+            let vectors = encode(provider, &model, EmbeddingInput::Passage, &inputs, cancel)?;
+            let mut insert =
+                transaction.prepare("INSERT INTO next_chunks VALUES (?,?,?,?,?,?,?)")?;
+            let mut record_pdf =
+                transaction.prepare("INSERT INTO next_pdf_witnesses VALUES (?,?,?,?,?,?,?)")?;
+            for (passage, vector) in pending.iter().zip(vectors) {
+                let bytes: Vec<_> = vector.into_iter().flat_map(f32::to_le_bytes).collect();
+                insert.execute(params![
+                    passage.root as i64,
+                    passage.hit.relative_path().as_os_str().as_bytes(),
+                    passage.hit.hit.version_key(),
+                    passage.page,
+                    passage.range.start as i64,
+                    passage.range.end as i64,
+                    bytes
+                ])?;
+                if passage.page != 0 {
+                    let digest: [u8; 32] = Sha256::digest(passage.text.as_bytes()).into();
+                    record_pdf.execute(params![
+                        passage.root as i64,
+                        passage.hit.relative_path().as_os_str().as_bytes(),
+                        passage.hit.hit.version_key(),
+                        passage.page,
+                        passage.range.start as i64,
+                        passage.range.end as i64,
+                        digest,
+                    ])?;
+                }
+            }
+            pending.clear();
+            Ok(())
+        };
+        let mut queue = |ordinal: usize, hit: &TextHit, passages: Vec<Passage<'_>>| {
+            let relative = hit.relative_path().as_os_str().as_bytes();
+            let version = hit.hit.version_key();
+            for passage in passages {
                 check_active(cancel)?;
-                if !matches!(hit.kind(), Kind::Note | Kind::Pdf) {
+                if reuse
+                    && hit.kind() != Kind::Pdf
+                    && copy_passage.execute(params![
+                        ordinal as i64,
+                        relative,
+                        version,
+                        passage.page,
+                        passage.range.start as i64,
+                        passage.range.end as i64,
+                    ])? != 0
+                {
                     continue;
                 }
-                if publication.coverage.documents == MAX_DOCUMENTS
-                    || publication.coverage.chunks == MAX_CHUNKS
-                {
-                    publication.coverage.partial = true;
-                    break 'catalog;
+                pending.push(QueuedPassage {
+                    root: ordinal,
+                    hit: hit.clone(),
+                    page: passage.page,
+                    range: passage.range,
+                    text: passage.text.to_owned(),
+                });
+                if pending.len() == EMBEDDING_BATCH {
+                    flush(&mut pending)?;
                 }
-                let ordinal = roots
-                    .iter()
-                    .position(|root| root == hit.root())
-                    .ok_or(TextIndexError::CursorExpired)?;
-                publication.coverage.documents += 1;
-                let source = match self.0.confirm(store, space, &hit, cancel) {
-                    Ok(source) => source,
-                    Err(TextIndexError::HitExpired) => {
-                        publication.coverage.partial = true;
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
+            }
+            Ok::<(), SemanticError>(())
+        };
+        let mut cursor = None;
+        let mut priority = VecDeque::new();
+        let mut deferred = VecDeque::new();
+        let mut deeper_sources = Vec::new();
+        let mut scanned = false;
+        loop {
+            let hit = if let Some(hit) = priority.pop_front() {
+                hit
+            } else if scanned {
+                let Some(hit) = deferred.pop_front() else {
+                    break;
                 };
-                let relative = hit.relative_path().as_os_str().as_bytes();
-                let version = source.version().cache_key_bytes();
-                let remaining = MAX_CHUNKS - publication.coverage.chunks;
-                if reuse && hit.kind() == Kind::Note {
-                    let copied = transaction.execute(
+                hit
+            } else {
+                let page = self.0.search_page_expected_roots(
+                    store,
+                    space,
+                    roots,
+                    TextPageRequest {
+                        query: "",
+                        cursor: cursor.as_ref(),
+                        limit: SEARCH_RESULT_LIMIT,
+                    },
+                    cancel,
+                )?;
+                for hit in page.search.hits {
+                    if matches!(hit.kind(), Kind::Note | Kind::Pdf) {
+                        priority.push_back(hit);
+                    } else if matches!(hit.kind(), Kind::Code | Kind::Log) {
+                        if deferred.len() < capacity.documents {
+                            deferred.push_back(hit);
+                        } else {
+                            publication.coverage.partial = true;
+                        }
+                    }
+                }
+                cursor = page.next_cursor;
+                scanned = cursor.is_none();
+                continue;
+            };
+            check_active(cancel)?;
+            if publication.coverage.documents == capacity.documents
+                || publication.coverage.chunks == capacity.chunks
+            {
+                publication.coverage.partial = true;
+                break;
+            }
+            let ordinal = roots
+                .iter()
+                .position(|root| root == hit.root())
+                .ok_or(TextIndexError::CursorExpired)?;
+            publication.coverage.documents += 1;
+            let source = match self.0.confirm(store, space, &hit, cancel) {
+                Ok(source) => source,
+                Err(TextIndexError::HitExpired) => {
+                    publication.coverage.partial = true;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let relative = hit.relative_path().as_os_str().as_bytes();
+            let version = source.version().cache_key_bytes();
+            let remaining = capacity.chunks - publication.coverage.chunks;
+            let reuse_source = reuse && matches!(hit.kind(), Kind::Note | Kind::Code | Kind::Log);
+            if reuse_source
+                && complete
+                && source.version().byte_len() <= SEMANTIC_PREFIX_BYTES as u64
+            {
+                let copied = transaction.execute(
                         "INSERT INTO next_chunks SELECT * FROM chunks
                          WHERE root=? AND relative=? AND version=? AND
                          (SELECT count(*) FROM chunks WHERE root=? AND relative=? AND version=?) <= ?",
                         params![ordinal as i64, relative, version, ordinal as i64, relative, version, remaining as i64],
                     )?;
-                    if copied != 0 {
-                        publication.coverage.chunks += copied;
-                        publication.coverage.embedded_documents += 1;
-                        continue;
-                    }
+                if copied != 0 {
+                    publication.coverage.chunks += copied;
+                    publication.coverage.embedded_documents += 1;
+                    continue;
                 }
-                let (parts, partial) = self.source_parts(&hit, source, cancel)?;
-                publication.coverage.partial |= partial;
-                let mut passages = Vec::new();
-                for (page, content) in &parts {
-                    collect_passages(
-                        &mut passages,
-                        *page,
-                        content,
-                        MAX_DOCUMENT_CHUNKS.min(remaining) + 1,
-                    );
-                }
-                let limit = MAX_DOCUMENT_CHUNKS.min(remaining);
-                publication.coverage.partial |= passages.len() > limit;
-                passages.truncate(limit);
-                for batch in passages.chunks(EMBEDDING_BATCH) {
-                    // The pinned read may be followed by edits or revoked access
-                    // before a later inference batch. Check again before sending.
-                    let (revision, current_roots) = store
-                        .root_authorization(space)
-                        .map_err(TextIndexError::from)?;
-                    if revision != snapshot.authorization || current_roots != roots {
-                        return Err(TextIndexError::RootNotAuthorized.into());
-                    }
-                    self.0.confirm(store, space, &hit, cancel)?;
-                    let inputs: Vec<_> = batch.iter().map(|passage| passage.text).collect();
-                    let vectors =
-                        encode(provider, &model, EmbeddingInput::Passage, &inputs, cancel)?;
-                    let mut insert =
-                        transaction.prepare("INSERT INTO next_chunks VALUES (?,?,?,?,?,?,?)")?;
-                    for (passage, vector) in batch.iter().zip(vectors) {
-                        let bytes: Vec<_> = vector.into_iter().flat_map(f32::to_le_bytes).collect();
-                        insert.execute(params![
-                            ordinal as i64,
-                            relative,
-                            version,
-                            passage.page,
-                            passage.range.start as i64,
-                            passage.range.end as i64,
-                            bytes
-                        ])?;
-                    }
-                }
-                publication.coverage.chunks += passages.len();
-                publication.coverage.embedded_documents += usize::from(!passages.is_empty());
             }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                break;
+            let may_extend = hit.kind() == Kind::Pdf
+                || source.version().byte_len() > SEMANTIC_PREFIX_BYTES as u64;
+            let (parts, partial) =
+                self.source_parts_with_limit(&hit, &source, SEMANTIC_PREFIX_BYTES, cancel)?;
+            let mut passages = prefix_passages(&parts);
+            let has_deeper = passages.len() > MAX_DOCUMENT_CHUNKS || (may_extend && partial);
+            publication.coverage.partial |= partial && !has_deeper;
+            passages.truncate(MAX_DOCUMENT_CHUNKS);
+            publication.coverage.partial |= passages.len() > remaining;
+            passages.truncate(remaining);
+            // Include queued chunks in the shared budget before another
+            // document is considered. The queue itself holds at most one batch.
+            let embedded = !passages.is_empty();
+            publication.coverage.chunks += passages.len();
+            publication.coverage.embedded_documents += usize::from(embedded);
+            queue(ordinal, &hit, passages)?;
+            if has_deeper {
+                deeper_sources.push((ordinal, hit, embedded));
             }
         }
+        // Give every admitted source its opening coverage before using spare
+        // vectors for deeper evidence, with a fair share per remaining source.
+        let deeper_count = deeper_sources.len();
+        for (offset, (ordinal, hit, embedded)) in deeper_sources.into_iter().enumerate() {
+            check_active(cancel)?;
+            let remaining = capacity.chunks - publication.coverage.chunks;
+            if remaining == 0 {
+                publication.coverage.partial = true;
+                break;
+            }
+            let source = self.0.confirm(store, space, &hit, cancel)?;
+            let (parts, partial) =
+                self.source_parts_with_limit(&hit, &source, super::TEXT_BODY_INDEX_BYTES, cancel)?;
+            let mut passages = deeper_passages(&parts);
+            let limit = MAX_DOCUMENT_CHUNKS.min((remaining / (deeper_count - offset)).max(1));
+            publication.coverage.partial |= partial || passages.len() > limit;
+            retain_passage_coverage(&mut passages, limit);
+            publication.coverage.chunks += passages.len();
+            publication.coverage.embedded_documents +=
+                usize::from(!embedded && !passages.is_empty());
+            queue(ordinal, &hit, passages)?;
+        }
+        flush(&mut pending)?;
+        drop(copy_passage);
         snapshot.verify(self.0, store, space, roots, cancel)?;
         publication.publish(&transaction)?;
         snapshot.verify(self.0, store, space, roots, cancel)?;
@@ -484,9 +796,13 @@ impl<'a> SemanticIndex<'a> {
         let Some(provider) = provider.filter(|_| !query.trim().is_empty()) else {
             return fallback(SemanticStatus::Disabled);
         };
-        if super::query::parse(query)?.has_filters() {
+        let parsed = super::query::parse(query)?;
+        if parsed.has_filters() && parsed.text.trim().is_empty() {
             return fallback(SemanticStatus::FilteredLexical);
         }
+        let Some(phrases) = super::query::required_phrases(&parsed.text) else {
+            return fallback(SemanticStatus::FilteredLexical);
+        };
         if !(1..=SEARCH_RESULT_LIMIT).contains(&limit) {
             return Err(TextIndexError::InvalidPageSize);
         }
@@ -494,6 +810,16 @@ impl<'a> SemanticIndex<'a> {
             return Err(TextIndexError::QueryTooLong);
         }
         let snapshot = Snapshot::observe(self.0, store, space, roots, cancel)?;
+        let context = SearchContext {
+            index: self.0,
+            store,
+            space,
+            roots,
+            snapshot: &snapshot,
+            kind: parsed.kind,
+            cancel,
+        };
+        let mut facets = Facets::new(store, space, &parsed, &phrases, roots.len())?;
         let model = provider.model();
         let ranked = (|| -> Result<_, SemanticError> {
             let Some(mut db) = cache::open(&self.0.0, space, false)? else {
@@ -501,22 +827,52 @@ impl<'a> SemanticIndex<'a> {
             };
             let read = db.transaction()?;
             let Some(mut publication) = Publication::read(&read)?.filter(|publication| {
-                publication.revision == snapshot.key() && publication.model == model.key()
+                publication.topology == snapshot.topology() && publication.model == model.key()
             }) else {
                 return Ok(None);
             };
+            let retained = publication.revision != snapshot.key();
+            if retained {
+                if !snapshot
+                    .generations
+                    .iter()
+                    .any(|root| root.state == RootState::Indexed)
+                {
+                    return Ok(None);
+                }
+                facets.get_or_insert_with(|| Facets::unfiltered(roots.len()));
+            }
             let candidates = if publication.coverage.chunks == 0 {
                 Vec::new()
             } else {
-                let mut query_vectors =
-                    encode(provider, &model, EmbeddingInput::Query, &[query], cancel)?;
+                let mut query_vectors = encode(
+                    provider,
+                    &model,
+                    EmbeddingInput::Query,
+                    &[&parsed.text],
+                    cancel,
+                )?;
                 let vector = query_vectors.pop().ok_or(EmbeddingError::InvalidOutput)?;
-                cache::nearest(&read, &vector, cancel)?
+                cache::nearest(&read, &vector, parsed.kind, retained, cancel, |candidate| {
+                    if retained {
+                        return context.can_retain(candidate, &mut facets);
+                    }
+                    if let Some(facets) = &mut facets {
+                        Ok(facets
+                            .hit_at(&context, &candidate.key)?
+                            .is_some_and(|hit| hit.hit.version_key() == candidate.version))
+                    } else {
+                        Ok(true)
+                    }
+                })?
             };
+            if retained && candidates.is_empty() {
+                return Ok(None);
+            }
             publication.coverage.model = model.name().to_owned();
-            Ok(Some((publication.coverage, candidates)))
+            Ok(Some((publication.coverage, candidates, retained)))
         })();
-        let (coverage, candidates) = match ranked {
+        let (coverage, candidates, retained) = match ranked {
             Ok(Some(result)) => result,
             Ok(None) => return fallback(SemanticStatus::NeedsIndex),
             Err(SemanticError::Index(error)) => return Err(error),
@@ -533,33 +889,35 @@ impl<'a> SemanticIndex<'a> {
             },
             cancel,
         )?;
-        let context = SearchContext {
-            index: self.0,
-            store,
-            space,
-            roots,
-            snapshot: &snapshot,
-            cancel,
-        };
         let (hits, evidence) = context.fuse(
-            query,
+            &parsed.text,
             std::mem::take(&mut page.search.hits),
             candidates,
             limit,
+            &mut facets,
         )?;
         page.search.hits = hits;
         page.search.has_more = false;
         page.next_cursor = None;
         snapshot.verify(self.0, store, space, roots, cancel)?;
+        if let Some(facets) = facets {
+            facets.verify(store, space)?;
+        }
         Ok(HybridSearch {
             page,
-            status: SemanticStatus::Ready(coverage),
+            status: if retained {
+                SemanticStatus::Retained {
+                    model: coverage.model,
+                }
+            } else {
+                SemanticStatus::Ready(coverage)
+            },
             evidence,
         })
     }
 
     /// Reread a selected retrieval passage against the current, exact source.
-    /// PDF byte ranges refer to the bounded canonical text of the physical page.
+    /// PDF byte ranges refer to the recorded text view of the physical page.
     pub fn read_evidence(
         &self,
         store: &Store,
@@ -567,14 +925,42 @@ impl<'a> SemanticIndex<'a> {
         evidence: &SemanticEvidence,
         cancel: &Cancellation,
     ) -> Result<String, TextIndexError> {
+        let limit = evidence.part.byte_range().end;
+        if limit > super::TEXT_BODY_INDEX_BYTES
+            || evidence.part.page().is_some() != (evidence.hit.kind() == Kind::Pdf)
+        {
+            return Err(TextIndexError::HitExpired);
+        }
         let source = self.0.confirm(store, space, &evidence.hit, cancel)?;
-        let (parts, _) = self.source_parts(&evidence.hit, source, cancel)?;
-        let text = parts
-            .iter()
-            .find(|(page, _)| *page == evidence.part.page().unwrap_or(0))
-            .and_then(|(_, text)| text.get(evidence.part.byte_range()))
-            .ok_or(TextIndexError::HitExpired)?
-            .to_owned();
+        let text = if let SemanticPart::PdfTable {
+            page,
+            table,
+            byte_range,
+        } = &evidence.part
+        {
+            pdf_tables::reread(&source, *page, *table, byte_range.clone(), cancel)?
+        } else if let SemanticPart::PdfColumn {
+            page,
+            column,
+            byte_range,
+        } = &evidence.part
+        {
+            pdf_columns::reread(&source, *page, *column, byte_range.clone(), cancel)?
+        } else if let Some(page) = evidence.part.page() {
+            let catalog = self
+                .0
+                .existing_catalog(evidence.hit.root())?
+                .ok_or(TextIndexError::NotIndexed)?;
+            read_pdf_range(&catalog, &evidence.hit, page, evidence.part.byte_range())?
+                .ok_or(TextIndexError::HitExpired)?
+        } else {
+            let (parts, _) = self.source_parts_with_limit(&evidence.hit, &source, limit, cancel)?;
+            parts
+                .first()
+                .and_then(|(_, text)| text.get(evidence.part.byte_range()))
+                .ok_or(TextIndexError::HitExpired)?
+                .to_owned()
+        };
         self.0.confirm(store, space, &evidence.hit, cancel)?;
         Ok(text)
     }
@@ -588,20 +974,8 @@ impl<'a> SemanticIndex<'a> {
         cancel: &Cancellation,
     ) -> Result<(EvidenceLocator, String), TextIndexError> {
         let (authorization, _) = store.root_authorization(space)?;
-        let root = evidence.hit.root();
-        let locator = EvidenceLocator {
-            version: 1,
-            space: space.cache_key(),
-            authorization,
-            root_path: root.path.as_os_str().as_bytes().to_vec(),
-            root_identity: root.identity.clone(),
-            relative: evidence.hit.relative_path().as_os_str().as_bytes().to_vec(),
-            revision: evidence.hit.hit.version_key().to_vec(),
-            part: evidence.part.clone(),
-        };
-        if !locator.is_valid() {
-            return Err(TextIndexError::HitExpired);
-        }
+        let locator =
+            EvidenceLocator::new(space, authorization, &evidence.hit, evidence.part.clone())?;
         let text = self.read_evidence(store, space, evidence, cancel)?;
         if store.root_authorization(space)?.0 != authorization {
             return Err(TextIndexError::RootNotAuthorized);
@@ -617,6 +991,579 @@ impl<'a> SemanticIndex<'a> {
         locator: &EvidenceLocator,
         cancel: &Cancellation,
     ) -> Result<String, TextIndexError> {
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        let evidence = SemanticEvidence {
+            hit,
+            part: locator.part.clone(),
+        };
+        let text = self.read_evidence(store, space, &evidence, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok(text)
+    }
+
+    /// Reread the enclosing prose to detect qualifications outside a quote.
+    pub(crate) fn read_located_prose_context(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        cancel: &Cancellation,
+    ) -> Result<Option<String>, TextIndexError> {
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        let source = self.0.confirm(store, space, &hit, cancel)?;
+        let text = match locator.part() {
+            SemanticPart::Pdf { page, .. } => {
+                let catalog = self
+                    .0
+                    .existing_catalog(hit.root())?
+                    .ok_or(TextIndexError::NotIndexed)?;
+                catalog
+                    .indexed_pdf_page(&hit.hit, *page)?
+                    .map(|page| page.text)
+            }
+            SemanticPart::Text { .. } => {
+                let (parts, partial) = self.source_parts_with_limit(
+                    &hit,
+                    &source,
+                    super::TEXT_BODY_INDEX_BYTES,
+                    cancel,
+                )?;
+                if partial {
+                    None
+                } else {
+                    parts.into_iter().next().map(|(_, text)| text)
+                }
+            }
+            SemanticPart::PdfColumn { .. } | SemanticPart::PdfTable { .. } => None,
+        };
+        self.0.confirm(store, space, &hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok(text)
+    }
+
+    pub(crate) fn is_pdf_page_tail(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        cancel: &Cancellation,
+    ) -> Result<bool, TextIndexError> {
+        let SemanticPart::Pdf { page, byte_range } = locator.part() else {
+            return Ok(false);
+        };
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        self.0.confirm(store, space, &hit, cancel)?;
+        let catalog = self
+            .0
+            .existing_catalog(hit.root())?
+            .ok_or(TextIndexError::NotIndexed)?;
+        let matches = catalog
+            .indexed_pdf_page(&hit.hit, *page)?
+            .is_some_and(|original| {
+                original
+                    .text
+                    .get(byte_range.end..)
+                    .is_some_and(|tail| tail.trim().is_empty())
+            });
+        self.0.confirm(store, space, &hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok(matches)
+    }
+
+    /// Reopen a native page when its indexed text advertises the requested category.
+    /// Layout is proved independently of the ordinary numeric table view.
+    pub(crate) fn read_table_category(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        request: (&str, Option<u32>, bool, Option<&str>),
+        cancel: &Cancellation,
+    ) -> Result<CategoryLookup, TextIndexError> {
+        let (category, expected, current, report) = request;
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        let source = self.0.confirm(store, space, &hit, cancel)?;
+        let catalog = self
+            .0
+            .existing_catalog(hit.root())?
+            .ok_or(TextIndexError::NotIndexed)?;
+        let pages = catalog.indexed_pdf_pages(&hit.hit)?;
+        let mut named_tables = pages
+            .iter()
+            .filter(|page| jwm_pdf::has_table_category_label(&page.text, category))
+            .flat_map(|page| {
+                page.text
+                    .lines()
+                    .filter_map(jwm_pdf::table_caption_number)
+                    .filter(|number| expected.is_none_or(|wanted| wanted == *number))
+                    .map(move |number| (page, number))
+            });
+        let Some((candidate, number)) = named_tables.next() else {
+            return Ok(CategoryLookup::Absent);
+        };
+        if named_tables.any(|(_, other)| other != number) || !complete_pdf_text(&hit, pages.len()) {
+            return Ok(CategoryLookup::Unresolved);
+        }
+        if let Some(report) = report
+            && let Some(title) = pages.first().and_then(|page| page.text.lines().next())
+            && title.trim_end().to_lowercase().ends_with(" report")
+            && !pdf_tables::report_matches(title, report)
+        {
+            return Ok(CategoryLookup::Excluded);
+        }
+        let prior = |line: &str| {
+            let title = line.to_ascii_lowercase();
+            [
+                "prior reference classifier",
+                "prior classifier",
+                "previous classifier",
+                "earlier classifier",
+                "先前分类器",
+            ]
+            .iter()
+            .any(|scope| title.contains(scope))
+        };
+        if current
+            && candidate.text.lines().enumerate().any(|(index, line)| {
+                (index <= 1 || jwm_pdf::has_table_caption(line, Some(number))) && prior(line)
+            })
+        {
+            return Ok(CategoryLookup::Excluded);
+        }
+        let repeated = pages
+            .iter()
+            .filter(|page| jwm_pdf::has_table_caption(&page.text, Some(number)))
+            .count()
+            > 1;
+        let continued = pages.iter().any(|page| {
+            pdf_tables::has_continued_table(&page.text, number)
+                || page
+                    .text
+                    .lines()
+                    .any(|line| pdf_tables::has_part_marker(line, number))
+        });
+        let (table, mut locations, physical_pages) = if repeated || continued {
+            let Some(assembly) =
+                pdf_tables::read_category_parts(&source, &pages, number, category, report, cancel)?
+            else {
+                return Ok(CategoryLookup::Unresolved);
+            };
+            if current
+                && pages
+                    .iter()
+                    .filter(|page| assembly.pages.contains(&page.page))
+                    .any(|page| {
+                        page.text.lines().enumerate().any(|(index, line)| {
+                            (index <= 1 || jwm_pdf::has_table_caption(line, Some(number)))
+                                && prior(line)
+                        })
+                    })
+            {
+                return Ok(CategoryLookup::Unresolved);
+            }
+            (assembly.table, assembly.evidence, assembly.pages)
+        } else {
+            if report.is_some_and(|report| {
+                !pages
+                    .first()
+                    .and_then(|page| page.text.lines().next())
+                    .is_some_and(|title| pdf_tables::report_matches(title, report))
+            }) {
+                return Ok(CategoryLookup::Unresolved);
+            }
+            let retired = || cancel.check().is_err();
+            let document =
+                pdf_tables::open(&source, &retired).map_err(pdf_tables::map_pdf_error)?;
+            let original = document
+                .extract_page(candidate.page, &retired)
+                .map_err(pdf_tables::map_pdf_error)?;
+            document.verify().map_err(pdf_tables::map_pdf_error)?;
+            if original.text != candidate.text {
+                return Err(TextIndexError::HitExpired);
+            }
+            let Some(table) = original.table_category(category, expected) else {
+                return Ok(CategoryLookup::Unresolved);
+            };
+            let locations = table
+                .evidence
+                .iter()
+                .cloned()
+                .map(|range| (candidate.page, range))
+                .collect();
+            (table, locations, vec![candidate.page])
+        };
+        locations.sort_by_key(|(page, range)| (*page, range.start, range.end));
+        let mut grouped = Vec::<(u32, Range<usize>)>::new();
+        for (page, range) in locations {
+            // Preserve native text order inside each independently verified page.
+            if let Some((prior_page, previous)) = grouped.last_mut()
+                && *prior_page == page
+                && range.start <= previous.end.saturating_add(45)
+                && range.end - previous.start <= 600
+            {
+                previous.end = previous.end.max(range.end);
+            } else {
+                grouped.push((page, range));
+            }
+        }
+        if grouped.len() > 10 || grouped.iter().any(|(_, range)| range.len() > 600) {
+            return Ok(CategoryLookup::Unresolved);
+        }
+        let passages = grouped
+            .into_iter()
+            .map(|(page, range)| {
+                let text = pages
+                    .iter()
+                    .find(|original| original.page == page)
+                    .and_then(|original| original.text.get(range.clone()))
+                    .ok_or(TextIndexError::HitExpired)?
+                    .to_owned();
+                Ok::<_, TextIndexError>(AnswerPassage {
+                    text,
+                    location: EvidenceLocator::new(
+                        space,
+                        authorization,
+                        &hit,
+                        SemanticPart::Pdf {
+                            page,
+                            byte_range: range,
+                        },
+                    )?,
+                    matched_terms: 0,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        self.0.confirm(store, space, &hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok(CategoryLookup::Found {
+            table,
+            passages,
+            pages: physical_pages,
+        })
+    }
+
+    /// Reread the table geometry from the version and authorized source used
+    /// for the selected table passage. Callers must match the prepared bytes.
+    pub(crate) fn read_located_table(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        cancel: &Cancellation,
+    ) -> Result<NamedPdfTable, TextIndexError> {
+        let SemanticPart::PdfTable { page, table, .. } = locator.part else {
+            return Err(TextIndexError::HitExpired);
+        };
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        let source = self.0.confirm(store, space, &hit, cancel)?;
+        let (original, view) = pdf_tables::read_table(&source, page, table, cancel)?;
+        let caption = pdf_tables::caption_extension(&original, &view)
+            .map(|range| {
+                let text = original.text[range.clone()].to_owned();
+                let locator = EvidenceLocator::new(
+                    space,
+                    authorization,
+                    &hit,
+                    SemanticPart::Pdf {
+                        page,
+                        byte_range: range,
+                    },
+                )?;
+                Ok::<_, TextIndexError>((locator, text))
+            })
+            .transpose()?;
+        self.0.confirm(store, space, &hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        let location = EvidenceLocator::new(
+            space,
+            authorization,
+            &hit,
+            SemanticPart::PdfTable {
+                page,
+                table,
+                byte_range: 0..view.text.len(),
+            },
+        )?;
+        Ok(NamedPdfTable {
+            location,
+            table: LocatedPdfTable { view, caption },
+        })
+    }
+
+    /// Check that the selected table has one visible caption in the exact PDF.
+    /// A whole-column claim also requires complete text coverage of the PDF.
+    pub(crate) fn verify_table_scope(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        number: u32,
+        whole_column: bool,
+        cancel: &Cancellation,
+    ) -> Result<bool, TextIndexError> {
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        let catalog = self
+            .0
+            .existing_catalog(hit.root())?
+            .ok_or(TextIndexError::NotIndexed)?;
+        let pages = catalog.indexed_pdf_pages(&hit.hit)?;
+        if whole_column && !complete_pdf_text(&hit, pages.len()) {
+            return Ok(false);
+        }
+        let mut captions = pages.iter().flat_map(|page| {
+            page.text.lines().filter_map(move |line| {
+                jwm_pdf::has_table_caption(line, Some(number)).then_some(page.page)
+            })
+        });
+        let unique = captions.next() == locator.part().page() && captions.next().is_none();
+        let continues = whole_column
+            && pages
+                .iter()
+                .any(|page| pdf_tables::has_continued_table(&page.text, number));
+        self.0.confirm(store, space, &hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok(unique && !continues)
+    }
+
+    /// An unaddressed PDF could be another source for the printed number.
+    /// Incomplete indexing cannot rule out that competing scope.
+    pub(crate) fn could_contain_table(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        number: u32,
+        cancel: &Cancellation,
+    ) -> Result<bool, TextIndexError> {
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        let catalog = self
+            .0
+            .existing_catalog(hit.root())?
+            .ok_or(TextIndexError::NotIndexed)?;
+        let pages = catalog.indexed_pdf_pages(&hit.hit)?;
+        let possible = !complete_pdf_text(&hit, pages.len())
+            || pages.iter().any(|page| {
+                jwm_pdf::has_table_caption(&page.text, Some(number))
+                    || pdf_tables::has_continued_table(&page.text, number)
+            });
+        self.0.confirm(store, space, &hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok(possible)
+    }
+
+    /// Assemble only an explicitly complete, adjacent run of numbered table
+    /// parts, with current physical declarations and identical column paths.
+    pub(crate) fn read_multipart_table(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        number: u32,
+        cancel: &Cancellation,
+    ) -> Result<Option<MultipartPdfTable>, TextIndexError> {
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        if hit.kind() != Kind::Pdf {
+            return Ok(None);
+        }
+        let catalog = self
+            .0
+            .existing_catalog(hit.root())?
+            .ok_or(TextIndexError::NotIndexed)?;
+        let indexed = catalog.indexed_pdf_pages(&hit.hit)?;
+        if !complete_pdf_text(&hit, indexed.len())
+            || indexed
+                .iter()
+                .enumerate()
+                .any(|(index, page)| page.page != index as u32 + 1)
+        {
+            return Ok(None);
+        }
+        let pages = indexed
+            .into_iter()
+            .map(|page| (page.page, page.text))
+            .collect::<Vec<_>>();
+        let source = self.0.confirm(store, space, &hit, cancel)?;
+        let Some(assembled) = pdf_tables::read_multipart(&source, &pages, number, cancel)? else {
+            return Ok(None);
+        };
+        let mut parts = Vec::with_capacity(assembled.parts.len());
+        for table in assembled.parts {
+            let location = EvidenceLocator::new(
+                space,
+                authorization,
+                &hit,
+                SemanticPart::PdfTable {
+                    page: table.page,
+                    table: table.ordinal,
+                    byte_range: 0..table.view.text.len(),
+                },
+            )?;
+            let caption = table
+                .caption
+                .map(|(range, text)| {
+                    EvidenceLocator::new(
+                        space,
+                        authorization,
+                        &hit,
+                        SemanticPart::Pdf {
+                            page: table.page,
+                            byte_range: range,
+                        },
+                    )
+                    .map(|locator| (locator, text))
+                })
+                .transpose()?;
+            parts.push(NamedPdfTable {
+                location,
+                table: LocatedPdfTable {
+                    view: table.view,
+                    caption,
+                },
+            });
+        }
+        let declarations = assembled
+            .declarations
+            .into_iter()
+            .map(|(page, range, text)| {
+                EvidenceLocator::new(
+                    space,
+                    authorization,
+                    &hit,
+                    SemanticPart::Pdf {
+                        page,
+                        byte_range: range,
+                    },
+                )
+                .map(|locator| (locator, text))
+            })
+            .collect::<Result<Vec<_>, TextIndexError>>()?;
+        self.0.confirm(store, space, &hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok(Some(MultipartPdfTable {
+            parts,
+            declarations,
+        }))
+    }
+
+    /// Find two visible numbered tables in the single exact PDF authorized by
+    /// a prepared source. Neither table is admitted from a different edition.
+    pub(crate) fn read_named_table_pair(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        numbers: [u32; 2],
+        cancel: &Cancellation,
+    ) -> Result<Option<[NamedPdfTable; 2]>, TextIndexError> {
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        if hit.kind() != Kind::Pdf {
+            return Ok(None);
+        }
+        let catalog = self
+            .0
+            .existing_catalog(hit.root())?
+            .ok_or(TextIndexError::NotIndexed)?;
+        let mut found = [false; 2];
+        let pages: Vec<_> = catalog
+            .indexed_pdf_pages(&hit.hit)?
+            .into_iter()
+            .filter_map(|page| {
+                let [left, right] =
+                    numbers.map(|number| jwm_pdf::has_table_caption(&page.text, Some(number)));
+                found[0] |= left;
+                found[1] |= right;
+                (left || right).then_some(page.page)
+            })
+            .collect();
+        if found != [true, true] {
+            return Ok(None);
+        }
+        let source = self.0.confirm(store, space, &hit, cancel)?;
+        let Some([left, right]) = pdf_tables::read_pair(&source, &pages, numbers, cancel)? else {
+            return Ok(None);
+        };
+        let locate = |table: pdf_tables::NamedTable| {
+            let location = EvidenceLocator::new(
+                space,
+                authorization,
+                &hit,
+                SemanticPart::PdfTable {
+                    page: table.page,
+                    table: table.ordinal,
+                    byte_range: 0..table.view.text.len(),
+                },
+            )?;
+            let caption = table
+                .caption
+                .map(|(range, text)| {
+                    let source = EvidenceLocator::new(
+                        space,
+                        authorization,
+                        &hit,
+                        SemanticPart::Pdf {
+                            page: table.page,
+                            byte_range: range,
+                        },
+                    )?;
+                    Ok::<_, TextIndexError>((source, text))
+                })
+                .transpose()?;
+            Ok::<_, TextIndexError>(NamedPdfTable {
+                location,
+                table: LocatedPdfTable {
+                    view: table.view,
+                    caption,
+                },
+            })
+        };
+        let pair = [locate(left)?, locate(right)?];
+        self.0.confirm(store, space, &hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok(Some(pair))
+    }
+
+    /// Open the exact original descriptor for a previously verified locator.
+    /// Reading this source does not collect or register a Knowledge document.
+    pub fn confirm_located_source(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        cancel: &Cancellation,
+    ) -> Result<jwm_file_core::PreviewSource, TextIndexError> {
+        let (authorization, hit) = self.located_hit(store, space, locator, cancel)?;
+        let source = self.0.confirm(store, space, &hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        Ok(source)
+    }
+
+    fn located_hit(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        locator: &EvidenceLocator,
+        cancel: &Cancellation,
+    ) -> Result<(i64, TextHit), TextIndexError> {
         check_active(cancel)?;
         if !locator.is_valid() {
             return Err(TextIndexError::HitExpired);
@@ -649,65 +1596,499 @@ impl<'a> SemanticIndex<'a> {
                     && (hit.kind == Kind::Pdf) == locator.part.page().is_some()
             })
             .ok_or(TextIndexError::HitExpired)?;
-        let evidence = SemanticEvidence {
-            hit: TextHit::from_catalog(space, root, hit),
-            part: locator.part.clone(),
-        };
-        let text = self.read_evidence(store, space, &evidence, cancel)?;
-        if store.root_authorization(space)?.0 != authorization {
-            return Err(TextIndexError::RootNotAuthorized);
-        }
-        Ok(text)
+        Ok((authorization, TextHit::from_catalog(space, root, hit)))
     }
 
-    pub(crate) fn evidence_for_hit(
+    /// Preserve a ranked source anchor and add complementary passages from
+    /// the same verified revision.
+    pub(crate) fn answer_passages(
         &self,
         store: &Store,
         space: SpaceId,
         hit: &TextHit,
-        query: &str,
+        query: (&str, &[String]),
+        preferred: Option<&SemanticEvidence>,
         cancel: &Cancellation,
-    ) -> Result<Option<SemanticEvidence>, TextIndexError> {
+    ) -> Result<Option<AnswerPassages>, TextIndexError> {
+        let (question, terms) = query;
+        let (authorization, _) = store.root_authorization(space)?;
         let source = self.0.confirm(store, space, hit, cancel)?;
-        let (parts, _) = self.source_parts(hit, source, cancel)?;
-        let query = super::search_text(query)?;
-        let terms = research_terms(&query);
+        let (parts, _) =
+            self.source_parts_with_limit(hit, &source, super::TEXT_BODY_INDEX_BYTES, cancel)?;
         let mut passages = Vec::new();
+        let english = hit.question_tokenizer() == Some(QuestionTokenizer::EnglishPorter);
         for (page, text) in &parts {
-            collect_passages(&mut passages, *page, text, MAX_DOCUMENT_CHUNKS);
+            check_active(cancel)?;
+            collect_passages(&mut passages, *page, text);
         }
-        let best = passages
-            .into_iter()
-            .enumerate()
-            .max_by_key(|(index, passage)| {
-                let text = passage.text.to_lowercase();
+        let mut page_matches = BTreeMap::new();
+        if english {
+            let texts: Vec<_> = parts.iter().map(|(_, text)| text.as_str()).collect();
+            let matches = english_question_evidence_batch(&texts, terms, cancel);
+            check_active(cancel)?;
+            page_matches.extend(parts.iter().map(|(page, _)| *page).zip(matches?));
+        }
+        let focus = (hit.kind() == Kind::Pdf).then(|| pdf_tables::Focus::parse(question));
+        let preferred = preferred.filter(|evidence| {
+            evidence.hit.root() == hit.root()
+                && evidence.hit.relative_path() == hit.relative_path()
+                && evidence.hit.hit.version_key() == hit.hit.version_key()
+        });
+        let ranked = if focus == Some(pdf_tables::Focus::Ordinary) && english {
+            pdf_text::add_wrapped_matches(&parts, terms, &mut page_matches, cancel)?;
+            let anchor = preferred.map(|evidence| {
                 (
-                    terms
-                        .iter()
-                        .filter(|term| text.contains(term.as_str()))
-                        .count(),
-                    std::cmp::Reverse(*index),
+                    evidence.part.page().unwrap_or(0),
+                    evidence.part.byte_range(),
                 )
             });
-        Ok(best.map(|(_, passage)| SemanticEvidence {
-            hit: hit.clone(),
-            part: if passage.page == 0 {
-                SemanticPart::Text {
-                    byte_range: passage.range,
+            pdf_text::rank(
+                &parts,
+                &passages,
+                &page_matches,
+                question,
+                terms.len(),
+                anchor,
+                cancel,
+            )?
+        } else {
+            pdf_text::Ranked::default()
+        };
+        let mut focused = ranked.initial.into_iter().peekable();
+        let expanded = focused.peek().is_some();
+        let mut covered = vec![false; terms.len()];
+        let mut matches = |page: u32, range: &Range<usize>, text: &str| {
+            if let Some(items) = page_matches.get(&page) {
+                covered.fill(false);
+                let first = items.partition_point(|item| item.range.start < range.start);
+                for item in &items[first..] {
+                    if item.range.start >= range.end {
+                        break;
+                    }
+                    if item.range.end <= range.end {
+                        covered[item.term] = true;
+                    }
                 }
+                return covered.iter().filter(|matched| **matched).count();
+            }
+            let folded = text.to_lowercase();
+            terms
+                .iter()
+                .filter(|term| folded.contains(term.as_str()))
+                .count()
+        };
+        let mut scored = Vec::with_capacity(passages.len());
+        for (offset, passage) in passages.iter().enumerate() {
+            check_active(cancel)?;
+            let count = matches(passage.page, &passage.range, passage.text);
+            scored.push((count, std::cmp::Reverse(offset)));
+        }
+        let Some(&(best_count, std::cmp::Reverse(best))) = scored.iter().max() else {
+            return Ok(None);
+        };
+        let best = &passages[best];
+        let (first_part, first_text, first_count) = if let Some(preferred) = preferred {
+            let part = preferred.part.clone();
+            let page_number = part.page().unwrap_or(0);
+            let range = part.byte_range();
+            let text = parts
+                .iter()
+                .find(|(page, _)| *page == page_number)
+                .and_then(|(_, text)| text.get(range.clone()))
+                .ok_or(TextIndexError::HitExpired)?;
+            (part, text, matches(page_number, &range, text))
+        } else if let Some((passage, count)) = focused.next() {
+            (passage.part(), passage.text, count)
+        } else {
+            (best.part(), best.text, best_count)
+        };
+        let first_range = first_part.byte_range();
+        let minimum = best_count.div_ceil(2).max(1);
+        let mut second = None;
+        for (count, std::cmp::Reverse(offset)) in scored.into_iter().filter(|_| !expanded) {
+            check_active(cancel)?;
+            if count < minimum {
+                continue;
+            }
+            let passage = &passages[offset];
+            // Semantic anchors use overlapping windows. Keep relevant bytes
+            // outside the anchor even when their original windows overlap.
+            let ranges = if passage.page == first_part.page().unwrap_or(0) {
+                [
+                    passage.range.start..passage.range.end.min(first_range.start),
+                    passage.range.start.max(first_range.end)..passage.range.end,
+                ]
             } else {
-                SemanticPart::Pdf {
+                [passage.range.clone(), 0..0]
+            };
+            for range in ranges.into_iter().filter(|range| !range.is_empty()) {
+                let mut count = count;
+                let mut candidate = Passage {
                     page: passage.page,
-                    byte_range: passage.range,
+                    range: passage.range.clone(),
+                    text: passage.text,
+                };
+                if range != passage.range {
+                    let start = range.start - passage.range.start;
+                    let end = range.end - passage.range.start;
+                    let chunk = &passage.text[start..end];
+                    let text = chunk.trim();
+                    let start = range.end - chunk.trim_start().len();
+                    candidate.range = start..start + text.len();
+                    candidate.text = text;
+                    count = matches(candidate.page, &candidate.range, text);
                 }
-            },
+                let score = (
+                    count,
+                    std::cmp::Reverse(offset),
+                    std::cmp::Reverse(candidate.range.start),
+                );
+                if count >= minimum
+                    && candidate.text != first_text
+                    && second
+                        .as_ref()
+                        .is_none_or(|(previous, _)| score > *previous)
+                {
+                    second = Some((score, candidate));
+                }
+            }
+        }
+        let build = |part, text: &str, matched_terms| {
+            Ok::<_, TextIndexError>(AnswerPassage {
+                location: EvidenceLocator::new(space, authorization, hit, part)?,
+                text: text.to_owned(),
+                matched_terms,
+            })
+        };
+        let mut primary = build(first_part, first_text, first_count)?;
+        let mut secondary = second
+            .map(|((count, _, _), next)| build(next.part(), next.text, count))
+            .transpose()?;
+        let mut additional = Vec::new();
+        if let Some(focus) = focus {
+            let mut pages = Vec::new();
+            for (page, text) in &parts {
+                let mut offset = 0;
+                let mut caption_coverage = 0;
+                let mut has_caption = false;
+                for line in text.split_inclusive('\n') {
+                    let end = offset + line.len();
+                    if jwm_pdf::has_table_caption(line, focus.number()) {
+                        has_caption = true;
+                        caption_coverage =
+                            caption_coverage.max(matches(*page, &(offset..end), line));
+                    }
+                    offset = end;
+                }
+                if !has_caption || (focus == pdf_tables::Focus::Ordinary && caption_coverage < 2) {
+                    continue;
+                }
+                let coverage = matches(*page, &(0..text.len()), text);
+                if coverage != 0 || focus.number().is_some() {
+                    pages.push((
+                        std::cmp::Reverse(caption_coverage),
+                        std::cmp::Reverse(coverage),
+                        *page,
+                    ));
+                }
+            }
+            let first_page = primary.location.part().page();
+            pages.sort_unstable_by_key(|(caption, body, page)| {
+                (
+                    focus != pdf_tables::Focus::Ordinary && Some(*page) != first_page,
+                    *caption,
+                    *body,
+                    *page,
+                )
+            });
+            let table_minimum = match focus {
+                pdf_tables::Focus::Ordinary => 2,
+                pdf_tables::Focus::Number(_) => 1,
+                _ => minimum,
+            };
+            if let Some(table) = pdf_tables::best(
+                &source,
+                &pages,
+                pdf_tables::Selection {
+                    terms,
+                    english,
+                    focus,
+                    primary_page: first_page,
+                    minimum: table_minimum,
+                },
+                cancel,
+            )? && table.matched_terms >= table_minimum
+            {
+                let pdf_tables::BestTable {
+                    part,
+                    text,
+                    matched_terms: count,
+                    caption,
+                } = table;
+                if focus.prefers_table(part.page() == first_page) {
+                    // One page in two reading orders invites duplicate source
+                    // ordinals for a quotation that only one view witnesses.
+                    // Use the row order for a question about that page's table.
+                    primary = build(part, &text, count)?;
+                    secondary = None;
+                } else if expanded {
+                    additional.push(build(part, &text, count)?);
+                    if let Some((part, caption)) = caption {
+                        let page = part.page().ok_or(TextIndexError::HitExpired)?;
+                        let range = part.byte_range();
+                        if parts.iter().any(|(number, original)| {
+                            *number == page && original.get(range.clone()) == Some(caption.as_str())
+                        }) && !plain_ranges_overlap(primary.location.part(), &part)
+                        {
+                            additional.push(build(
+                                part,
+                                &caption,
+                                matches(page, &range, &caption),
+                            )?);
+                        }
+                    }
+                } else if focus == pdf_tables::Focus::Ordinary
+                    || secondary
+                        .as_ref()
+                        .is_none_or(|passage| count >= passage.matched_terms)
+                {
+                    secondary = Some(build(part, &text, count)?);
+                }
+            }
+        }
+        additional.extend(secondary);
+        for (passage, count) in focused {
+            if additional.len() >= 3 {
+                break;
+            }
+            let part = passage.part();
+            if additional
+                .iter()
+                .all(|previous| !plain_ranges_overlap(previous.location.part(), &part))
+            {
+                additional.push(build(part, passage.text, count)?);
+            }
+        }
+        self.0.confirm(store, space, hit, cancel)?;
+        if store.root_authorization(space)?.0 != authorization {
+            return Err(TextIndexError::RootNotAuthorized);
+        }
+        let reserve = ranked
+            .reserve
+            .into_iter()
+            .map(|(passage, count)| build(passage.part(), passage.text, count))
+            .collect::<Result<_, _>>()?;
+        let mut completions = Vec::new();
+        if expanded
+            && additional
+                .iter()
+                .all(|passage| passage.location.part().table_index().is_none())
+        {
+            for passage in std::iter::once(&primary).chain(&additional) {
+                check_active(cancel)?;
+                let SemanticPart::Pdf { page, byte_range } = passage.location.part() else {
+                    continue;
+                };
+                let page_text = parts
+                    .iter()
+                    .find(|(number, _)| number == page)
+                    .map(|(_, text)| text.as_str())
+                    .ok_or(TextIndexError::HitExpired)?;
+                let completed = pdf_text::complete_truncated_list(question, page_text, byte_range)
+                    .or_else(|| {
+                        pdf_text::cut_sentence_end(page_text, byte_range.end)
+                            .map(|end| byte_range.start..end)
+                    });
+                if let Some(range) = completed {
+                    let part = SemanticPart::Pdf {
+                        page: *page,
+                        byte_range: range.clone(),
+                    };
+                    completions.push(PassageCompletion {
+                        original: passage.location.clone(),
+                        updated: EvidenceLocator::new(space, authorization, hit, part)?,
+                        text: page_text[range].to_owned(),
+                    });
+                }
+            }
+        }
+        let mut ordered = Vec::new();
+        if focus == Some(pdf_tables::Focus::Ordinary)
+            && let Some(topic) = crate::ordered_evidence::topic(question)
+        {
+            for (page, text) in &parts {
+                check_active(cancel)?;
+                for range in crate::ordered_evidence::ranges(text, &topic) {
+                    let part = SemanticPart::Pdf {
+                        page: *page,
+                        byte_range: range.clone(),
+                    };
+                    ordered.push(build(part, &text[range], 0)?);
+                }
+                if ordered.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        let mut comparisons = Vec::new();
+        if focus == Some(pdf_tables::Focus::Ordinary)
+            && let Some(request) = crate::comparison_evidence::Request::parse(question)
+            && let Some((first_page, opening)) = parts.first()
+        {
+            let alias = crate::comparison_evidence::alias(opening, &request);
+            let alias_text = alias.as_ref().map(|a| &opening[a.range.clone()]);
+            if request.scope_matches(opening, alias_text) {
+                let pair = alias.as_ref().map_or(&request.pair, |a| &a.pair);
+                for (page, text) in &parts {
+                    check_active(cancel)?;
+                    for range in crate::comparison_evidence::results(text, pair) {
+                        let binding = alias
+                            .as_ref()
+                            .map(|a| {
+                                let part = SemanticPart::Pdf {
+                                    page: *first_page,
+                                    byte_range: a.range.clone(),
+                                };
+                                build(part, &opening[a.range.clone()], 0)
+                            })
+                            .transpose()?;
+                        let part = SemanticPart::Pdf {
+                            page: *page,
+                            byte_range: range.clone(),
+                        };
+                        comparisons.push(ComparisonEvidence {
+                            binding,
+                            results: build(part, &text[range], 0)?,
+                            pair: pair.clone(),
+                        });
+                    }
+                    if comparisons.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut training = None;
+        if focus == Some(pdf_tables::Focus::Ordinary)
+            && let Some(request) = crate::training_evidence::Request::parse(question)
+            && parts
+                .first()
+                .is_some_and(|(_, page)| request.matches_heading(page))
+        {
+            let mut supervision = Vec::new();
+            let mut regimes = Vec::new();
+            for (page, text) in &parts {
+                check_active(cancel)?;
+                if supervision.len() <= 1 {
+                    for range in crate::training_evidence::supervision(text, &request) {
+                        supervision.push((*page, text.as_str(), range));
+                    }
+                }
+                if regimes.len() <= 1 {
+                    for range in crate::training_evidence::regimes(text, &request) {
+                        regimes.push((*page, text.as_str(), range));
+                    }
+                }
+                if supervision.len() > 1 || regimes.len() > 1 {
+                    break;
+                }
+            }
+            if let ([(method_page, method_text, method)], [(regime_page, regime_text, regime)]) =
+                (supervision.as_slice(), regimes.as_slice())
+            {
+                let pdf = |page, range| SemanticPart::Pdf {
+                    page,
+                    byte_range: range,
+                };
+                let components =
+                    crate::training_evidence::component_binding(method_text, method.start)
+                        .map(|range| {
+                            build(pdf(*method_page, range.clone()), &method_text[range], 0)
+                        })
+                        .transpose()?;
+                training = Some(TrainingEvidence {
+                    required: [
+                        build(
+                            pdf(*method_page, method.clone()),
+                            &method_text[method.clone()],
+                            0,
+                        )?,
+                        build(
+                            pdf(*regime_page, regime.clone()),
+                            &regime_text[regime.clone()],
+                            0,
+                        )?,
+                    ],
+                    components,
+                });
+            }
+        }
+        let mut facts = Vec::new();
+        let mut fact_unavailable = false;
+        if focus == Some(pdf_tables::Focus::Ordinary)
+            && let Some(request) = crate::fact_evidence::Request::parse(question)
+        {
+            use crate::fact_evidence::{Request, explicitly_unavailable, proofs, task_alias};
+            let binding = if let Request::Dataset { task } = &request {
+                let alias = parts
+                    .iter()
+                    .try_fold(None::<String>, |prior, (_, text)| {
+                        let next = task_alias(text, task)?;
+                        if prior
+                            .as_ref()
+                            .zip(next.as_ref())
+                            .is_some_and(|(one, two)| one != two)
+                        {
+                            return Err("Conflicting task abbreviations");
+                        }
+                        Ok(prior.or(next))
+                    })
+                    .ok()
+                    .flatten();
+                alias.map(|alias| (task.clone(), alias))
+            } else {
+                None
+            };
+            for (page, text) in &parts {
+                check_active(cancel)?;
+                fact_unavailable |= explicitly_unavailable(text, &request);
+                for range in proofs(
+                    text,
+                    &request,
+                    binding.as_ref().map(|(_, alias)| alias.as_str()),
+                ) {
+                    let part = SemanticPart::Pdf {
+                        page: *page,
+                        byte_range: range.clone(),
+                    };
+                    facts.push(FactEvidence {
+                        passage: build(part, &text[range], 0)?,
+                        task_binding: binding.clone(),
+                    });
+                }
+                if facts.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        Ok(Some(AnswerPassages {
+            primary,
+            supplements: additional,
+            reserve,
+            ordered,
+            comparisons,
+            training,
+            facts,
+            fact_unavailable,
+            completions,
         }))
     }
 
-    fn source_parts(
+    fn source_parts_with_limit(
         &self,
         hit: &TextHit,
-        source: jwm_file_core::PreviewSource,
+        source: &jwm_file_core::PreviewSource,
+        limit: usize,
         cancel: &Cancellation,
     ) -> Result<(Vec<(u32, String)>, bool), TextIndexError> {
         if hit.kind() == Kind::Pdf {
@@ -730,7 +2111,7 @@ impl<'a> SemanticIndex<'a> {
             let mut parts = Vec::new();
             for mut page in pages {
                 check_active(cancel)?;
-                let cap = TEXT_BODY_INDEX_BYTES - used;
+                let cap = limit - used;
                 if page.text.len() > cap {
                     page.text.truncate(page.text.floor_char_boundary(cap));
                     partial = true;
@@ -742,48 +2123,155 @@ impl<'a> SemanticIndex<'a> {
             }
             return Ok((parts, partial));
         }
-        match source.read_text(cancel) {
-            Ok(mut preview) => {
-                let partial = preview.truncated || preview.text.len() > TEXT_BODY_INDEX_BYTES;
-                preview
-                    .text
-                    .truncate(preview.text.floor_char_boundary(TEXT_BODY_INDEX_BYTES));
-                Ok((vec![(0, preview.text)], partial))
+        let length = source.version().byte_len();
+        let input = source
+            .clone_input()
+            .map_err(|_| TextIndexError::HitExpired)?;
+        let mut bytes = vec![0; length.min(limit as u64) as usize];
+        let mut offset = 0;
+        while offset < bytes.len() {
+            check_active(cancel)?;
+            let end = (offset + 8192).min(bytes.len());
+            match input.read_at(&mut bytes[offset..end], offset as u64) {
+                Ok(0) => return Err(TextIndexError::HitExpired),
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(TextIndexError::HitExpired),
             }
-            Err(jwm_file_core::PreviewError::NotText) => Ok((Vec::new(), true)),
-            Err(jwm_file_core::PreviewError::Cancelled) => Err(TextIndexError::Cancelled),
-            Err(_) => Err(TextIndexError::HitExpired),
         }
+        source.verify(cancel).map_err(|error| match error {
+            jwm_file_core::PreviewError::Cancelled => TextIndexError::Cancelled,
+            _ => TextIndexError::HitExpired,
+        })?;
+        let partial = length > limit as u64;
+        if bytes
+            .iter()
+            .any(|byte| (*byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t')) || *byte == 0x7f)
+        {
+            return Ok((Vec::new(), true));
+        }
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) if partial && error.utf8_error().error_len().is_none() => {
+                let edge = error.utf8_error().valid_up_to();
+                let mut bytes = error.into_bytes();
+                bytes.truncate(edge);
+                String::from_utf8(bytes).map_err(|_| TextIndexError::HitExpired)?
+            }
+            Err(_) => return Ok((Vec::new(), true)),
+        };
+        Ok((vec![(0, text)], partial))
     }
 }
 
+pub(crate) fn plain_ranges_overlap(left: &SemanticPart, right: &SemanticPart) -> bool {
+    matches!((left, right), (
+        SemanticPart::Pdf { page: a, byte_range: first },
+        SemanticPart::Pdf { page: b, byte_range: second },
+    ) if a == b && first.start < second.end && second.start < first.end)
+}
+
+#[derive(Clone)]
 struct Passage<'a> {
     page: u32,
     range: Range<usize>,
     text: &'a str,
 }
 
-fn collect_passages<'a>(
+impl Passage<'_> {
+    fn part(&self) -> SemanticPart {
+        let byte_range = self.range.clone();
+        if self.page == 0 {
+            SemanticPart::Text { byte_range }
+        } else {
+            SemanticPart::Pdf {
+                page: self.page,
+                byte_range,
+            }
+        }
+    }
+}
+
+fn collect_passages<'a>(passages: &mut Vec<Passage<'a>>, page: u32, content: &'a str) {
+    collect_passages_from(passages, page, content, 0);
+}
+
+fn collect_passages_from<'a>(
     passages: &mut Vec<Passage<'a>>,
     page: u32,
     content: &'a str,
-    limit: usize,
+    offset: usize,
 ) {
     let mut start = 0;
-    while start < content.len() && passages.len() < limit {
+    while start < content.len() {
         let end = content.floor_char_boundary(start + CHUNK_BYTES);
         let chunk = &content[start..end];
         let text = chunk.trim();
         if !text.is_empty() {
-            let first = end - chunk.trim_start().len();
+            let first = offset + end - chunk.trim_start().len();
             let range = first..first + text.len();
-            passages.push(Passage { page, range, text });
+            let passage = Passage { page, range, text };
+            if let Some(previous) = passages.last_mut().filter(|previous| {
+                previous.page == page && previous.range.start == passage.range.start
+            }) {
+                *previous = passage;
+            } else {
+                passages.push(passage);
+            }
         }
         if end == content.len() {
             break;
         }
         start = content.ceil_char_boundary(end - OVERLAP_BYTES);
     }
+}
+
+fn prefix_passages(parts: &[(u32, String)]) -> Vec<Passage<'_>> {
+    let mut budget = SEMANTIC_PREFIX_BYTES;
+    let mut passages = Vec::new();
+    for (page, text) in parts {
+        let prefix = text.floor_char_boundary(budget);
+        collect_passages(&mut passages, *page, &text[..prefix]);
+        budget -= prefix;
+    }
+    passages
+}
+
+fn deeper_passages(parts: &[(u32, String)]) -> Vec<Passage<'_>> {
+    let mut head = prefix_passages(parts);
+    let mut passages = head.split_off(head.len().min(MAX_DOCUMENT_CHUNKS));
+    let mut budget = SEMANTIC_PREFIX_BYTES;
+    for (page, text) in parts {
+        let prefix = text.floor_char_boundary(budget);
+        collect_passages_from(&mut passages, *page, &text[prefix..], prefix);
+        budget -= prefix;
+    }
+    passages.sort_by_key(|passage| (passage.page, passage.range.start));
+    let mut seen: HashSet<_> = head.iter().map(|passage| passage.text).collect();
+    passages.retain(|passage| seen.insert(passage.text));
+    passages
+}
+
+fn retain_passage_coverage(passages: &mut Vec<Passage<'_>>, limit: usize) {
+    if passages.len() <= limit {
+        return;
+    }
+    let total = passages.len();
+    if limit == 1 {
+        let final_passage = passages.pop().unwrap();
+        passages.clear();
+        passages.push(final_passage);
+        return;
+    }
+    let mut selected = (0..limit)
+        .map(|index| index * (total - 1) / (limit - 1))
+        .peekable();
+    let mut position = 0;
+    passages.retain(|_| {
+        let keep = selected.next_if_eq(&position).is_some();
+        position += 1;
+        keep
+    });
 }
 
 fn encode(
@@ -864,6 +2352,7 @@ impl Snapshot {
 
     fn topology(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
+        hash.update([SOURCE_PLAN_REVISION]);
         hash.update(self.authorization.to_le_bytes());
         for generation in &self.generations {
             for value in [
@@ -916,38 +2405,73 @@ struct SearchContext<'a> {
     space: SpaceId,
     roots: &'a [Root],
     snapshot: &'a Snapshot,
+    kind: Option<Kind>,
     cancel: &'a Cancellation,
 }
 
 #[derive(Default)]
 struct Ranked {
     exact: bool,
+    name_rank: Option<ResearchRank>,
     score: usize,
     lexical: Option<TextHit>,
     semantic: Option<Candidate>,
 }
 
 impl SearchContext<'_> {
+    fn can_retain(
+        &self,
+        candidate: &Candidate,
+        facets: &mut Option<Facets<'_>>,
+    ) -> Result<bool, TextIndexError> {
+        // A detached or replaced root cannot donate candidates to the current
+        // rank list. Isolated legacy builds have no witness for a PDF page.
+        let generation = self
+            .snapshot
+            .generations
+            .get(candidate.key.root)
+            .ok_or(TextIndexError::CursorExpired)?;
+        if generation.state != RootState::Indexed
+            || (candidate.part.page().is_some() && candidate.pdf_digest.is_none())
+        {
+            return Ok(false);
+        }
+        let Some(hit) = self.scoped_hit_at(&candidate.key, facets)? else {
+            return Ok(false);
+        };
+        if hit.hit.version_key() != candidate.version {
+            return Ok(false);
+        }
+        match self
+            .index
+            .confirm(self.store, self.space, &hit, self.cancel)
+        {
+            Ok(_) => {}
+            Err(TextIndexError::HitExpired) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        if let Some(page) = candidate.part.page() {
+            let catalog = self.open_catalog(generation)?;
+            let text = read_pdf_range(&catalog, &hit, page, candidate.part.byte_range())?;
+            return Ok(text.is_some_and(|text| {
+                let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+                candidate.pdf_digest == Some(digest)
+            }));
+        }
+        Ok(true)
+    }
+
     fn fuse(
         &self,
         query: &str,
-        mut lexical: Vec<TextHit>,
+        lexical: Vec<TextHit>,
         semantic: Vec<Candidate>,
         limit: usize,
+        facets: &mut Option<Facets<'_>>,
     ) -> Result<(Vec<TextHit>, Vec<SemanticEvidence>), TextIndexError> {
         let mut ranked = BTreeMap::<DocumentKey, Ranked>::new();
-        let terms = research_terms(query);
-        // Keep the lexical match exact. Title matches rank ahead of matches
-        // from the folded document body before reciprocal-rank fusion.
-        lexical.sort_by_cached_key(|hit| {
-            let title = hit.title().to_lowercase();
-            let title_match = terms.iter().all(|term| title.contains(term));
-            (
-                !title_match,
-                hit.root().path.clone(),
-                hit.relative_path().to_path_buf(),
-            )
-        });
+        // The catalog has already ranked exact titles, filenames and tags.
+        // Preserve that order and explicit source-name intent through fusion.
         for (rank, hit) in lexical.into_iter().enumerate() {
             let root = self
                 .roots
@@ -959,6 +2483,7 @@ impl SearchContext<'_> {
                 relative: hit.relative_path().to_path_buf(),
             };
             let entry = ranked.entry(key).or_default();
+            entry.name_rank = hit.is_exact_name_match().then_some(hit.rank);
             entry.lexical = Some(hit);
             entry.score += reciprocal_rank(rank);
         }
@@ -982,10 +2507,12 @@ impl SearchContext<'_> {
                     root: ordinal,
                     relative: relative.to_path_buf(),
                 };
-                if let Some(hit) = self.hit_at(&key)? {
+                if let Some(hit) = self.scoped_hit_at(&key, facets)?
+                    && self.kind.is_none_or(|kind| kind == hit.kind())
+                {
                     let entry = ranked.entry(key).or_default();
                     entry.exact = true;
-                    entry.lexical = Some(hit);
+                    entry.lexical.get_or_insert(hit);
                 }
             }
         }
@@ -994,6 +2521,11 @@ impl SearchContext<'_> {
             right
                 .exact
                 .cmp(&left.exact)
+                .then_with(|| {
+                    left.name_rank
+                        .unwrap_or(ResearchRank::Lexical)
+                        .cmp(&right.name_rank.unwrap_or(ResearchRank::Lexical))
+                })
                 .then_with(|| right.score.cmp(&left.score))
                 .then_with(|| left_key.cmp(right_key))
         });
@@ -1004,11 +2536,14 @@ impl SearchContext<'_> {
             let lexical = ranked.lexical.is_some();
             let hit = match ranked.lexical {
                 Some(hit) => Some(hit),
-                None => self.hit_at(&key)?,
+                None => self.scoped_hit_at(&key, facets)?,
             };
             let Some(hit) = hit else {
                 continue;
             };
+            if self.kind.is_some_and(|kind| kind != hit.kind()) {
+                continue;
+            }
             match self
                 .index
                 .confirm(self.store, self.space, &hit, self.cancel)
@@ -1036,7 +2571,30 @@ impl SearchContext<'_> {
         Ok((hits, evidence))
     }
 
+    fn scoped_hit_at(
+        &self,
+        key: &DocumentKey,
+        facets: &mut Option<Facets<'_>>,
+    ) -> Result<Option<TextHit>, TextIndexError> {
+        if let Some(facets) = facets {
+            facets.hit_at(self, key)
+        } else {
+            self.hit_at(key)
+        }
+    }
+
     fn hit_at(&self, key: &DocumentKey) -> Result<Option<TextHit>, TextIndexError> {
+        let (generation, scope) = self.catalog_scope(key)?;
+        Ok(self
+            .open_catalog(generation)?
+            .research_hit_at(scope, &key.relative)?
+            .map(|hit| TextHit::from_catalog(self.space, generation.root.clone(), hit)))
+    }
+
+    fn catalog_scope(
+        &self,
+        key: &DocumentKey,
+    ) -> Result<(&RootGeneration, &jwm_content_index::Scope), TextIndexError> {
         let generation = self
             .snapshot
             .generations
@@ -1047,14 +2605,31 @@ impl SearchContext<'_> {
             .as_ref()
             .filter(|scope| scope.is_indexed())
             .ok_or(TextIndexError::CursorExpired)?;
-        let catalog: Catalog = self
-            .index
-            .existing_catalog(&generation.root)?
-            .ok_or(TextIndexError::NotIndexed)?;
-        Ok(catalog
-            .research_hit_at(scope, &key.relative)?
-            .map(|hit| TextHit::from_catalog(self.space, generation.root.clone(), hit)))
+        Ok((generation, scope))
     }
+
+    fn open_catalog(&self, generation: &RootGeneration) -> Result<Catalog, TextIndexError> {
+        self.index
+            .existing_catalog(&generation.root)?
+            .ok_or(TextIndexError::NotIndexed)
+    }
+}
+
+fn complete_pdf_text(hit: &TextHit, stored_pages: usize) -> bool {
+    matches!(hit.pdf_coverage(), Some(jwm_content_index::PdfCoverage::Extracted {
+        page_count, examined_pages, text_pages, truncated: false,
+    }) if page_count == examined_pages && page_count == text_pages && stored_pages == page_count as usize)
+}
+
+fn read_pdf_range(
+    catalog: &Catalog,
+    hit: &TextHit,
+    page: u32,
+    range: Range<usize>,
+) -> Result<Option<String>, TextIndexError> {
+    Ok(catalog
+        .indexed_pdf_page(&hit.hit, page)?
+        .and_then(|page| page.text.get(range).map(str::to_owned)))
 }
 
 fn reciprocal_rank(rank: usize) -> usize {

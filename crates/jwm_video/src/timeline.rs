@@ -106,7 +106,7 @@ impl Timeline {
         self.picture.set_paintable(gtk::gdk::Paintable::NONE);
         self.popover.popdown();
     }
-    fn tick(&self, scale: &gtk::Scale) {
+    fn tick(self: &Rc<Self>, scale: &gtk::Scale) {
         if !self.engine.is_local_source() {
             self.hide();
             return;
@@ -166,12 +166,12 @@ impl Timeline {
                         &glib::Bytes::from_owned(frame.rgba),
                         frame.width as usize * 4,
                     );
-                    self.picture.set_paintable(Some(&texture));
-                    self.label.set_text(&format!(
+                    let caption = format!(
                         "Preview {:02}:{:04.1}",
                         (seconds / 60.).floor() as u64,
                         seconds % 60.
-                    ));
+                    );
+                    self.show_preview(texture, caption);
                 }
                 Err(error) => {
                     self.worker.borrow().cancel();
@@ -181,6 +181,25 @@ impl Timeline {
             }
         }
     }
+    fn show_preview(self: &Rc<Self>, texture: gtk::gdk::MemoryTexture, caption: String) {
+        self.picture.set_paintable(Some(&texture));
+        let Some(clock) = self.picture.frame_clock() else {
+            self.label.set_text(&caption);
+            return;
+        };
+        // AT-SPI publishes label changes immediately. Announce the timestamp
+        // after the matching tile has painted, unless a newer hover replaced it.
+        let weak = Rc::downgrade(self);
+        crate::after_paint(&clock, move || {
+            if let Some(state) = weak.upgrade()
+                && state.picture.paintable().as_ref() == Some(texture.upcast_ref())
+            {
+                state.label.set_text(&caption);
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
     pub fn shutdown(&self) {
         self.hide();
         self.worker.borrow_mut().shutdown();

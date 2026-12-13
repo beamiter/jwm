@@ -1356,6 +1356,18 @@ fn commit_owned_root_pixmap(
 }
 
 impl XcbBackend {
+    /// No cadence is armed for an idle compositor. The clock comes from
+    /// cached RandR state, so this path issues no X requests.
+    fn pending_frame_interval(&self, handler_needs_tick: bool) -> Option<std::time::Duration> {
+        (handler_needs_tick || self.compositor_needs_render()).then(|| {
+            self.compositor
+                .as_ref()
+                .map(|c| c.frame_clock())
+                .unwrap_or_default()
+                .period
+        })
+    }
+
     fn resize_cursor_kind(edge: ResizeEdge) -> StdCursorKind {
         match edge {
             ResizeEdge::Top | ResizeEdge::Bottom => StdCursorKind::VDoubleArrow,
@@ -3118,8 +3130,9 @@ impl Backend for XcbBackend {
                 if data.handler.should_exit() {
                     data.should_exit = true;
                 }
-                let frame_work_pending =
-                    data.handler.needs_tick() || data.backend.compositor_needs_render();
+                let frame_interval = data
+                    .backend
+                    .pending_frame_interval(data.handler.needs_tick());
                 let handler_wakeup = data.handler.next_wakeup();
                 let idle_poll_required = scheduling::idle_poll_required(
                     data.backend.has_compositor(),
@@ -3129,7 +3142,7 @@ impl Backend for XcbBackend {
                 TimeoutAction::ToInstant(scheduling::next_update_deadline(
                     deadline,
                     std::time::Instant::now(),
-                    frame_work_pending,
+                    frame_interval,
                     idle_poll_required,
                     handler_wakeup,
                 ))
@@ -3216,8 +3229,8 @@ impl Backend for XcbBackend {
             // X damage renders immediately, and recording supplies its own
             // idle deadline.
             let timeout = scheduling::dispatch_timeout(
-                data.handler.needs_tick(),
-                data.backend.compositor_needs_render(),
+                data.backend
+                    .pending_frame_interval(data.handler.needs_tick()),
                 data.backend.compositor_frame_deadline(),
             );
             event_loop.dispatch(timeout, &mut data)?;
@@ -3255,8 +3268,9 @@ impl Backend for XcbBackend {
             }
             if !data.should_exit {
                 let now = std::time::Instant::now();
-                let frame_work_pending =
-                    data.handler.needs_tick() || data.backend.compositor_needs_render();
+                let frame_interval = data
+                    .backend
+                    .pending_frame_interval(data.handler.needs_tick());
                 let handler_wakeup = data.handler.next_wakeup();
                 let idle_poll_required = scheduling::idle_poll_required(
                     data.backend.has_compositor(),
@@ -3267,7 +3281,7 @@ impl Backend for XcbBackend {
                     || {
                         scheduling::requested_update_deadline(
                             now,
-                            frame_work_pending,
+                            frame_interval,
                             idle_poll_required,
                             handler_wakeup,
                         )
@@ -3276,7 +3290,7 @@ impl Backend for XcbBackend {
                         scheduling::next_update_deadline(
                             anchor,
                             now,
-                            frame_work_pending,
+                            frame_interval,
                             idle_poll_required,
                             handler_wakeup,
                         )

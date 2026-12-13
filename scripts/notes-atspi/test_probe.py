@@ -2,7 +2,8 @@ import unittest
 from types import SimpleNamespace
 import probe
 
-Role = SimpleNamespace(ENTRY=1, TEXT=2, PUSH_BUTTON=3, LIST_ITEM=4, DOCUMENT_TEXT=5)
+Role = SimpleNamespace(ENTRY=1, TEXT=2, PUSH_BUTTON=3, LIST_ITEM=4, DOCUMENT_TEXT=5,
+                       LABEL=6, STATIC=7)
 
 
 class Node:
@@ -95,6 +96,55 @@ class TestProbe(unittest.TestCase):
         self.button.action = None
         with self.assertRaisesRegex(probe.ProbeError, "gtk-positive-control-not-actionable"):
             self.run_probe()
+
+    def preview_lane(self, present, leaking=False):
+        target = "Verified quartz cup"
+        self.target.name = target
+        self.search.focused = True
+        decoy = Node("Prefix only quartz decoy", Role.PUSH_BUTTON)
+        phase = Node("预览 · 正在核对…", Role.LABEL)
+        root = Node(children=[self.search, self.target, decoy])
+        exact = False
+        opened = []
+
+        def current():
+            nonlocal exact
+            if exact:
+                exact = False
+                if present:
+                    root.children = [self.search, phase] + ([self.target] if leaking else [])
+                    return root
+            elif phase in root.children:
+                root.children = [self.search, self.target]
+            return root
+
+        def send(*args):
+            nonlocal exact
+            if args == ("key", "e"):
+                exact = True
+                if not present:
+                    root.children = [self.search, self.target]
+            if args == ("key", "Down", "Return"):
+                opened.append(target)
+
+        def window(title):
+            return title == (opened[-1] if opened else probe.INITIAL)
+
+        outcome = probe.provisional_search(self.atspi, current, window, send, OSError)
+        self.assertEqual(opened, [target])
+        return outcome
+
+    def test_observed_preview_and_final_open(self):
+        self.assertEqual(self.preview_lane(present=True),
+                         "notes-provisional-nonactionable-then-verified-open")
+
+    def test_final_open_is_not_a_preview_pass(self):
+        self.assertEqual(self.preview_lane(present=False),
+                         "notes-verified-open-but-live-preview-not-observed")
+
+    def test_preview_with_actionable_result_is_rejected(self):
+        with self.assertRaisesRegex(probe.ProbeError, "provisional-preview-was-actionable"):
+            self.preview_lane(present=True, leaking=True)
 
     def test_transport_failure_diagnostics_omit_exception_text(self):
         try:

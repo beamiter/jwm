@@ -438,6 +438,14 @@ pub(super) struct Invocation {
     arguments: Vec<OsString>,
 }
 
+fn player_for_request(anchor: Option<MediaAnchor>, inspect: bool) -> &'static str {
+    if !inspect && anchor.is_some_and(MediaAnchor::plays_in_video) {
+        "jwm-video"
+    } else {
+        "jwm-player"
+    }
+}
+
 impl Invocation {
     fn new(
         store: &Store,
@@ -446,12 +454,17 @@ impl Invocation {
         inspect: bool,
         cancel: &Cancellation,
     ) -> Result<Self, String> {
+        let binary = player_for_request(anchor, inspect);
         let program = std::env::current_exe()
             .ok()
-            .and_then(|executable| Some(executable.parent()?.join("jwm-player")))
+            .and_then(|executable| Some(executable.parent()?.join(binary)))
             .filter(|sibling| sibling.is_file())
-            .or_else(|| glib::find_program_in_path("jwm-player"))
-            .ok_or("找不到 JWM 播放器。")?;
+            .or_else(|| glib::find_program_in_path(binary))
+            .ok_or(if binary == "jwm-video" {
+                "找不到 JWM Video，无法恢复已保存的音轨及字幕。"
+            } else {
+                "找不到 JWM 播放器。"
+            })?;
         let input = source.playback_input(store, cancel).map_err(error)?;
         let version = source.playback_version_key();
         let mut witness = String::with_capacity(version.len() * 2);
@@ -623,7 +636,31 @@ fn nanoseconds(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{nanoseconds, seconds};
+    use super::{
+        MediaAnchor, MediaSelection, MediaTimeline, MediaTracks, nanoseconds, player_for_request,
+        seconds,
+    };
+
+    #[test]
+    fn only_video_range_citations_launch_video_and_inspection_stays_on_bridge() {
+        let legacy = MediaAnchor::capture(
+            MediaTimeline::new(4_000_000_000, 2, 2).unwrap(),
+            MediaSelection::Range {
+                start_ns: 1_200_000_000,
+                end_ns: 2_200_000_000,
+            },
+            MediaTracks {
+                audio: Some(1),
+                subtitles: Some(1),
+            },
+        )
+        .unwrap();
+        let video = legacy.for_video().unwrap();
+        assert_eq!(player_for_request(None, false), "jwm-player");
+        assert_eq!(player_for_request(Some(legacy), false), "jwm-player");
+        assert_eq!(player_for_request(Some(video), false), "jwm-video");
+        assert_eq!(player_for_request(Some(video), true), "jwm-player");
+    }
 
     #[test]
     fn converts_decimal_media_times_without_rounding_or_overflow() {

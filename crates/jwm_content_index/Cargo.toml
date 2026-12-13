@@ -15,5 +15,5 @@ jwm_file_core = { path = "../jwm_file_core" }
 jwm_markdown = { path = "../jwm_markdown" }
 jwm_pdf = { path = "../jwm_pdf" }
 libc = "=0.2.191"
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "functions", "pointer"] }
 serde_json = "=1.0.154"

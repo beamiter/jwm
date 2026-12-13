@@ -54,11 +54,17 @@ impl Breadcrumb {
             .hexpand(true)
             .hscrollbar_policy(gtk::PolicyType::External)
             .vscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_width(80)
+            .min_content_width(40)
             .propagate_natural_height(true)
             .child(&children)
             .build();
         container.append(&viewport);
+        let copy_path = gtk::Button::from_icon_name("edit-copy-symbolic");
+        copy_path.set_widget_name("jwm-files-breadcrumb-copy");
+        copy_path.add_css_class("flat");
+        copy_path.set_tooltip_text(Some("复制当前目录路径"));
+        crate::browser_chrome::accessible_text(&copy_path, "复制当前目录路径", None);
+        container.append(&copy_path);
         let edit = gtk::Button::from_icon_name("document-edit-symbolic");
         edit.set_action_name(Some("win.location"));
         edit.set_tooltip_text(Some("输入位置（Ctrl+L）"));
@@ -71,6 +77,19 @@ impl Breadcrumb {
             compact: Cell::new(false),
             navigate: Rc::new(navigate),
             open_in_tab: Rc::new(open_in_tab),
+        });
+        copy_path.connect_clicked({
+            let weak = Rc::downgrade(&bar);
+            move |btn| {
+                if let Some(bar) = weak.upgrade()
+                    && let Some(path) = bar.shown.borrow().as_deref()
+                {
+                    let text = jwm_file_core::display_native_name(path.as_os_str());
+                    gtk::prelude::WidgetExt::display(btn)
+                        .clipboard()
+                        .set_text(&text);
+                }
+            }
         });
         viewport.hadjustment().connect_page_size_notify({
             let weak = Rc::downgrade(&bar);

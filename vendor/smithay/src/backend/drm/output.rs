@@ -742,6 +742,12 @@ where
         self.with_compositor(|compositor| compositor.queue_frame_with_properties(user_data, properties))
     }
 
+    /// Prefer an asynchronous primary-plane replacement for this frame only.
+    /// See [`DrmCompositor::queue_frame_prefer_async`].
+    pub fn queue_frame_prefer_async(&mut self, user_data: U) -> FrameResult<super::FrameSubmission, A, F> {
+        self.with_compositor(|compositor| compositor.queue_frame_prefer_async(user_data))
+    }
+
     /// Commits the current frame for scan-out.
     ///
     /// If `render_frame` has not been called prior to this function or returned no damage

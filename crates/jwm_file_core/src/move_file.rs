@@ -53,6 +53,7 @@ pub enum RegularMoveError {
     SameDirectory,
     ParentChanged,
     ParentNotPrivate,
+    RenameDestinationNotProtected,
     SourceChanged,
     NotRegular,
     DestinationExists,
@@ -75,6 +76,23 @@ fn check(cancel: &Cancellation) -> Result<(), RegularMoveError> {
 }
 
 fn verify_parent(held: &DirectoryHandle, path: &Path) -> Result<(), RegularMoveError> {
+    verify_parent_access(held, path, ParentAccess::Private).map(|_| ())
+}
+
+fn verify_rename_destination(held: &DirectoryHandle, path: &Path) -> Result<(), RegularMoveError> {
+    verify_parent_access(held, path, ParentAccess::RenameDestination).map(|_| ())
+}
+
+enum ParentAccess {
+    Private,
+    RenameDestination,
+}
+
+fn verify_parent_access(
+    held: &DirectoryHandle,
+    path: &Path,
+    access: ParentAccess,
+) -> Result<DirectoryHandle, RegularMoveError> {
     let reopened = DirectoryHandle::open_without_symlinks(path).map_err(|error| {
         if matches!(
             error.kind(),
@@ -89,10 +107,16 @@ fn verify_parent(held: &DirectoryHandle, path: &Path) -> Result<(), RegularMoveE
         return Err(RegularMoveError::ParentChanged);
     }
     let stat = fs::fstat(&held.fd).map_err(|error| RegularMoveError::Io(error.into()))?;
-    if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
-        return Err(RegularMoveError::ParentNotPrivate);
+    // NOREPLACE protects an occupied destination. The source name needs
+    // stronger protection because rename cannot compare its inode atomically.
+    let (disallowed, error) = match access {
+        ParentAccess::Private => (0o022, RegularMoveError::ParentNotPrivate),
+        ParentAccess::RenameDestination => (0o002, RegularMoveError::RenameDestinationNotProtected),
+    };
+    if stat.st_uid != geteuid().as_raw() || stat.st_mode & disallowed != 0 {
+        return Err(error);
     }
-    Ok(())
+    Ok(reopened)
 }
 
 fn identity(stat: &fs::Stat) -> FileIdentity {
@@ -112,7 +136,7 @@ fn source_error(error: Errno) -> RegularMoveError {
 
 /// Move one regular file to the same leaf name in the explicitly selected
 /// destination. There is no copy/delete fallback. Both parents must be owned
-/// by the effective user and not writable by group or others.
+/// by the effective user. Only the destination can allow group writes.
 ///
 /// This is one atomic no-replace rename, not atomic compare-inode-and-rename.
 /// Other writers can race namespace checks; a mismatched postcondition is
@@ -214,7 +238,7 @@ fn move_leaf_observed(
     }
     check(cancel)?;
     verify_parent(source.parent, source.displayed_parent)?;
-    verify_parent(destination, displayed_destination)?;
+    verify_rename_destination(destination, displayed_destination)?;
     if source.parent.identity() == destination.identity() {
         return Err(RegularMoveError::SameDirectory);
     }
@@ -236,7 +260,7 @@ fn move_leaf_observed(
         return Err(RegularMoveError::NotRegular);
     }
     verify_parent(source.parent, source.displayed_parent)?;
-    verify_parent(destination, displayed_destination)?;
+    verify_rename_destination(destination, displayed_destination)?;
     let visible = fs::statat(&source.parent.fd, source.name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(source_error)?;
     if identity(&visible) != source.identity {
@@ -250,7 +274,7 @@ fn move_leaf_observed(
     })?;
     let published = fs::statat(&destination.fd, source.name, AtFlags::SYMLINK_NOFOLLOW);
     let mut verified = published.is_ok_and(|stat| identity(&stat) == identity(&before))
-        && verify_parent(destination, displayed_destination).is_ok();
+        && verify_rename_destination(destination, displayed_destination).is_ok();
     if verified && let Some(observe) = observe {
         verified = observe(&pin).is_ok();
     }
@@ -359,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn move_refuses_stale_source_and_group_writable_target() {
+    fn move_refuses_stale_source_and_world_writable_target() {
         let fixture = Fixture::new();
         let (from, from_path, to, to_path) = fixture.opened();
         let name = OsStr::new("item");
@@ -372,10 +396,10 @@ mod tests {
             move_regular_no_replace(selected, &to, &to_path, &cancel),
             Err(RegularMoveError::SourceChanged)
         ));
-        files::set_permissions(&to_path, files::Permissions::from_mode(0o775)).unwrap();
+        files::set_permissions(&to_path, files::Permissions::from_mode(0o777)).unwrap();
         assert!(matches!(
             move_regular_no_replace(observe(&from, &from_path, name), &to, &to_path, &cancel),
-            Err(RegularMoveError::ParentNotPrivate)
+            Err(RegularMoveError::RenameDestinationNotProtected)
         ));
         assert_eq!(files::read(from_path.join(name)).unwrap(), b"replacement");
         assert!(files::read_dir(to_path).unwrap().next().is_none());

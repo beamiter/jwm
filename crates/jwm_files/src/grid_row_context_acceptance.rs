@@ -159,10 +159,12 @@ fn native_grid_pointer_rejects_watched_stale_anchor_and_rebinds_exact_row() {
         "^JWM Files · ",
     ]);
     let id = ids.lines().next().unwrap();
+    selection.select_item(0, true);
+    let selected = selection.selection().copy();
     let stale = click_row(&window, id, "z-old");
     assert!(stale.menu_model().is_some());
-    assert_eq!(selection.selection().minimum(), 1);
-    // Keep the old popup alive while the real watcher replaces its selected row.
+    assert!(selection.selection().equals(&selected));
+    // Keep the old popup alive while the real watcher replaces its clicked row.
     fs::rename(source.join("z-old"), fixture.0.join("parked-old")).unwrap();
     fs::create_dir(source.join("a-new")).unwrap();
     until(
@@ -181,9 +183,11 @@ fn native_grid_pointer_rejects_watched_stale_anchor_and_rebinds_exact_row() {
     );
     assert_eq!(app.windows().len(), 1);
     assert!(names(&rows, &["a-new", "m-current"]));
+    selection.select_item(0, true);
+    let selected = selection.selection().copy();
     let fresh = click_row(&window, id, "m-current");
     assert_eq!(selection.selection().size(), 1);
-    assert_eq!(selection.selection().minimum(), 1);
+    assert!(selection.selection().equals(&selected));
     assert!(
         fresh
             .activate_action("row.open-folder-in-tab", None)

@@ -4806,18 +4806,77 @@ pub(super) fn decode_bgrx32_rows_reusing(
         .ok_or_else(|| invalid_data("X11 RGB scanline size overflow"))?;
     let mut rgb = buffers.take(width, height)?;
 
-    for row in 0..usize::from(height) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: the runtime check provides SSSE3. Both full image bounds and
+        // row strides were validated above, and the routine stores exactly RGB.
+        unsafe { convert_bgrx32_ssse3(source, &mut rgb, source_row_bytes, stride, rgb_row_bytes) };
+    } else {
+        convert_bgrx32_scalar(source, &mut rgb, source_row_bytes, stride, rgb_row_bytes);
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    convert_bgrx32_scalar(source, &mut rgb, source_row_bytes, stride, rgb_row_bytes);
+
+    RgbImage::from_raw(u32::from(width), u32::from(height), rgb)
+        .ok_or_else(|| invalid_data("X11 capture returned an invalid pixel buffer").into())
+}
+
+fn convert_bgrx32_scalar(
+    source: &[u8],
+    rgb: &mut [u8],
+    source_row_bytes: usize,
+    stride: usize,
+    rgb_row_bytes: usize,
+) {
+    for (row, rgb_row) in rgb.chunks_exact_mut(rgb_row_bytes).enumerate() {
         let source_start = row * stride;
         let source_row = &source[source_start..source_start + source_row_bytes];
-        let rgb_start = row * rgb_row_bytes;
-        let rgb_row = &mut rgb[rgb_start..rgb_start + rgb_row_bytes];
         for (pixel, output) in source_row.chunks_exact(4).zip(rgb_row.chunks_exact_mut(3)) {
             output.copy_from_slice(&[pixel[2], pixel[1], pixel[0]]);
         }
     }
+}
 
-    RgbImage::from_raw(u32::from(width), u32::from(height), rgb)
-        .ok_or_else(|| invalid_data("X11 capture returned an invalid pixel buffer").into())
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn convert_bgrx32_ssse3(
+    source: &[u8],
+    rgb: &mut [u8],
+    source_row_bytes: usize,
+    stride: usize,
+    rgb_row_bytes: usize,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let shuffle = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+    for (row, rgb_row) in rgb.chunks_exact_mut(rgb_row_bytes).enumerate() {
+        let source_start = row * stride;
+        let source_row = &source[source_start..source_start + source_row_bytes];
+        let mut pixels = source_row.chunks_exact(16);
+        let mut output = rgb_row.chunks_exact_mut(12);
+        for (pixels, output) in pixels.by_ref().zip(output.by_ref()) {
+            // SAFETY: each source chunk contains 16 readable bytes. The two
+            // unaligned stores cover 8 + 4 bytes, exactly the destination chunk.
+            unsafe {
+                let packed = _mm_shuffle_epi8(_mm_loadu_si128(pixels.as_ptr().cast()), shuffle);
+                _mm_storel_epi64(output.as_mut_ptr().cast(), packed);
+                ptr::write_unaligned(
+                    output.as_mut_ptr().add(8).cast::<i32>(),
+                    _mm_cvtsi128_si32(_mm_srli_si128::<8>(packed)),
+                );
+            }
+        }
+        for (pixel, output) in pixels
+            .remainder()
+            .chunks_exact(4)
+            .zip(output.into_remainder().chunks_exact_mut(3))
+        {
+            output.copy_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        }
+    }
 }
 
 fn decode_ximage_generic_reusing(
@@ -6646,6 +6705,45 @@ mod tests {
             .unwrap();
             let generic = decode_ximage_generic(&image, width, height, layout).unwrap();
             assert_eq!(fast, generic, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn bgrx_simd_matches_scalar_at_unaligned_padded_row_boundaries() {
+        if !std::arch::is_x86_feature_detected!("ssse3") {
+            return;
+        }
+        for width in 1..=33 {
+            let source_row_bytes = width * 4;
+            let stride = source_row_bytes + 5;
+            let rgb_row_bytes = width * 3;
+            let mut source = vec![0; 1 + stride * 3];
+            for (index, byte) in source.iter_mut().enumerate() {
+                *byte = (index.wrapping_mul(79) ^ (index >> 2)) as u8;
+            }
+            let mut expected = vec![0; rgb_row_bytes * 3];
+            convert_bgrx32_scalar(
+                &source[1..],
+                &mut expected,
+                source_row_bytes,
+                stride,
+                rgb_row_bytes,
+            );
+            let mut actual = vec![0xa5; 2 + expected.len()];
+            // SAFETY: SSSE3 was checked, and the source/destination contain
+            // three complete rows, deliberately starting at unaligned bytes.
+            unsafe {
+                convert_bgrx32_ssse3(
+                    &source[1..],
+                    &mut actual[1..1 + expected.len()],
+                    source_row_bytes,
+                    stride,
+                    rgb_row_bytes,
+                );
+            }
+            assert_eq!(&actual[1..1 + expected.len()], expected, "width {width}");
+            assert_eq!((actual[0], actual[actual.len() - 1]), (0xa5, 0xa5));
         }
     }
 

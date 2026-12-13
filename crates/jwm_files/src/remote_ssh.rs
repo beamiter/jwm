@@ -1,6 +1,7 @@
 //! SFTP access through the desktop's GIO backend.
 
 use crate::{
+    profile_route,
     remote_copy::{Input, RelayWriter},
     remote_download::{self, Target},
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
@@ -29,6 +30,8 @@ const SFTP_ENUMERATION_RETRY_DELAYS: [Duration; 3] = [
 ];
 const PREVIEW_LIMIT: usize = jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT + 1;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
+const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(90);
 const RENAME_TIMEOUT: Duration = Duration::from_secs(20);
 const WITNESS_TIMEOUT: Duration = Duration::from_secs(8);
 const UPLOAD_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -99,6 +102,24 @@ async fn mount(
         Err(error) if error.matches(gio::IOErrorEnum::AlreadyMounted) => Ok(()),
         result => result,
     }
+}
+
+/// Authenticate/mount an exact saved history root before nofollow inspection.
+/// Does not enumerate or expose any rows. Command profiles use their own checked transport.
+pub(super) async fn ensure_history_mount(
+    uri: &str,
+    parent: &gtk::ApplicationWindow,
+    cancel: &gio::Cancellable,
+) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("已取消远程历史查询。".into());
+    }
+    if profile_route::is_profile_uri(uri) {
+        return Ok(());
+    }
+    mount(&gio::File::for_uri(uri), parent, cancel)
+        .await
+        .map_err(error_message)
 }
 
 fn entry(info: gio::FileInfo) -> Result<RemoteEntry, glib::Error> {
@@ -242,6 +263,10 @@ pub(super) async fn list(
     parent: &gtk::ApplicationWindow,
     cancel: &gio::Cancellable,
 ) -> Result<Vec<RemoteEntry>, String> {
+    if profile_route::is_profile_uri(uri) {
+        let uri = uri.to_owned();
+        return worker(cancel, move |cancel| profile_route::list(&uri, cancel)).await;
+    }
     let file = gio::File::for_uri(uri);
     // GVfs can keep a disconnected backend registered while it unmounts.
     // Retry the read-only listing on NotMounted. Partial rows are discarded;
@@ -251,6 +276,134 @@ pub(super) async fn list(
     })
     .await
     .map_err(error_message)
+}
+
+/// Enumerate fresh actual metadata with bounded per-directory buffering. No cache.
+/// False means the visitor stopped before EOF; callers must disclose partial coverage.
+pub(super) async fn visit_directory(
+    uri: &str,
+    parent: &gtk::ApplicationWindow,
+    cancel: &gio::Cancellable,
+    emit: &mut dyn FnMut(RemoteEntry) -> bool,
+) -> Result<bool, String> {
+    let child = gio::Cancellable::new();
+    let linked = child.clone();
+    let handler = cancel.connect_cancelled(move |_| linked.cancel());
+    let guard = PreviewRequest {
+        caller: cancel,
+        handler,
+        cancellable: child.clone(),
+    };
+    if cancel.is_cancelled() {
+        child.cancel();
+    }
+    let cancel = &child;
+    if profile_route::is_profile_uri(uri) {
+        enum Item {
+            Entry(RemoteEntry),
+            Done(Result<bool, String>),
+        }
+        let (send, receive) = mpsc::sync_channel(128);
+        let worker_cancel = child.clone();
+        let uri = uri.to_owned();
+        std::thread::Builder::new()
+            .name("jwm-history-directory".into())
+            .spawn(move || {
+                let result = profile_route::visit_directory(&uri, &worker_cancel, |entry| {
+                    send.send(Item::Entry(entry)).is_ok()
+                });
+                let _ = send.send(Item::Done(result));
+            })
+            .map_err(|_| "无法启动远端目录读取。".to_owned())?;
+        loop {
+            if cancel.is_cancelled() {
+                return Err("已取消远程历史查询。".into());
+            }
+            match receive.try_recv() {
+                Ok(Item::Entry(entry)) => {
+                    if !emit(entry) {
+                        return Ok(false);
+                    }
+                }
+                Ok(Item::Done(result)) => {
+                    drop(guard);
+                    return result;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("远端目录读取意外结束。".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    glib::timeout_future(Duration::from_millis(2)).await
+                }
+            }
+        }
+    }
+    let file = gio::File::for_uri(uri);
+    let enumerator = enumerate_with_mount(&file, parent, cancel)
+        .await
+        .map_err(error_message)?;
+    let result = async {
+        loop {
+            if cancel.is_cancelled() {
+                return Err("已取消远程历史查询。".into());
+            }
+            let batch = wait_for(|send| {
+                enumerator.next_files_async(
+                    BATCH_SIZE,
+                    glib::Priority::DEFAULT,
+                    Some(cancel),
+                    move |result| {
+                        let _ = send.send(result);
+                    },
+                )
+            })
+            .await
+            .map_err(error_message)?;
+            if batch.is_empty() {
+                return Ok(true);
+            }
+            for info in batch {
+                if !emit(entry(info).map_err(error_message)?) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    .await;
+    enumerator.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
+    result
+}
+
+pub(super) async fn nofollow_kind(
+    uri: &str,
+    cancel: &gio::Cancellable,
+) -> Result<Option<RemoteEntryKind>, String> {
+    let uri = uri.to_owned();
+    worker(cancel, move |cancel| {
+        if profile_route::is_profile_uri(&uri) {
+            return profile_route::lstat(&uri, cancel);
+        }
+        let file = gio::File::for_uri(&uri);
+        match file.query_info(
+            "standard::type,standard::is-symlink",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            Some(cancel),
+        ) {
+            Ok(info) => Ok(Some(if info.is_symlink() {
+                RemoteEntryKind::Symlink
+            } else {
+                match info.file_type() {
+                    gio::FileType::Directory => RemoteEntryKind::Directory,
+                    gio::FileType::Regular => RemoteEntryKind::File,
+                    gio::FileType::SymbolicLink => RemoteEntryKind::Symlink,
+                    _ => RemoteEntryKind::Other,
+                }
+            })),
+            Err(error) if error.matches(gio::IOErrorEnum::NotFound) => Ok(None),
+            Err(error) => Err(error_message(error)),
+        }
+    })
+    .await
 }
 
 fn read_preview_on_worker(
@@ -293,6 +446,54 @@ pub(super) async fn read_preview(
     if byte_limit > PREVIEW_LIMIT {
         return Err("SFTP 预览请求超出字节限制".into());
     }
+    let uri = uri.to_owned();
+    read_with_timeout(cancel, PREVIEW_TIMEOUT, move |cancel| {
+        read_preview_on_worker(&uri, byte_limit, cancel)
+    })
+    .await
+}
+
+/// Read the full verified file for a format that cannot use a truncated prefix.
+pub(crate) async fn read_document(
+    uri: &str,
+    max_bytes: usize,
+    cancel: &gio::Cancellable,
+) -> Result<Vec<u8>, String> {
+    if max_bytes > DOCUMENT_LIMIT {
+        return Err("SFTP 文档预览请求超出字节限制。".into());
+    }
+    let uri = uri.to_owned();
+    read_with_timeout(cancel, DOCUMENT_TIMEOUT, move |cancel| {
+        with_regular_reader(&uri, cancel, |reader| {
+            let reader = reader.with_unknown_zero_size();
+            let too_large = || {
+                format!(
+                    "远程文件超过 {} MiB 的预览上限。",
+                    max_bytes / (1024 * 1024)
+                )
+            };
+            if reader.size.is_some_and(|size| size > max_bytes as u64) {
+                return Err(too_large());
+            }
+            let mut bytes = Vec::with_capacity(reader.size.unwrap_or(0) as usize);
+            reader.transfer(Some(max_bytes + 1), |chunk| {
+                if bytes.len() + chunk.len() > max_bytes {
+                    return Err(too_large());
+                }
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            })?;
+            Ok(bytes)
+        })
+    })
+    .await
+}
+
+async fn read_with_timeout(
+    cancel: &gio::Cancellable,
+    timeout: Duration,
+    read: impl FnOnce(&gio::Cancellable) -> Result<Vec<u8>, String> + Send + 'static,
+) -> Result<Vec<u8>, String> {
     let cancellable = gio::Cancellable::new();
     let request = PreviewRequest {
         caller: cancel,
@@ -302,15 +503,9 @@ pub(super) async fn read_preview(
         }),
         cancellable,
     };
-    let uri = uri.to_owned();
-    glib::future_with_timeout(
-        PREVIEW_TIMEOUT,
-        worker(&request.cancellable, move |cancel| {
-            read_preview_on_worker(&uri, byte_limit, cancel)
-        }),
-    )
-    .await
-    .map_err(|_| "读取 SFTP 预览超时。".to_owned())?
+    glib::future_with_timeout(timeout, worker(&request.cancellable, read))
+        .await
+        .map_err(|_| "读取 SFTP 预览超时。".to_owned())?
 }
 
 fn download_on_worker(
@@ -383,9 +578,200 @@ impl ReadWitness {
 }
 
 struct RegularReader<'a> {
-    stream: &'a gio::FileInputStream,
+    stream: ReadInput<'a>,
     cancel: &'a gio::Cancellable,
     size: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum ReadInput<'a> {
+    Desktop(&'a gio::FileInputStream),
+    Profile(&'a profile_route::Reader),
+}
+
+impl ReadInput<'_> {
+    fn read(
+        self,
+        offset: u64,
+        buffer: &mut [u8],
+        cancel: &gio::Cancellable,
+    ) -> Result<usize, String> {
+        match self {
+            Self::Desktop(stream) => stream.read(buffer, Some(cancel)).map_err(error_message),
+            Self::Profile(stream) => stream.read_at(offset, buffer),
+        }
+    }
+}
+
+/// A pinned SFTP input used by a single media relay worker. Its path and open
+/// handle retain the same witnesses for the lifetime of the relay.
+pub(crate) struct MediaReader(MediaInput);
+
+enum MediaInput {
+    Desktop(Box<DesktopMediaReader>),
+    Profile(Box<profile_route::Reader>),
+}
+
+impl MediaReader {
+    pub(crate) fn open(uri: &str, cancel: &gio::Cancellable) -> Result<Self, String> {
+        if profile_route::is_profile_uri(uri) {
+            // A media relay can be stopped independently while another preview
+            // is still reading the same SSH profile.
+            let input = profile_route::Reader::open(uri, cancel, false)?;
+            if input.len()? == 0 {
+                return Err("远程媒体文件为空。".into());
+            }
+            Ok(Self(MediaInput::Profile(Box::new(input))))
+        } else {
+            let input = DesktopMediaReader::open(uri, cancel)?;
+            Ok(Self(MediaInput::Desktop(Box::new(input))))
+        }
+    }
+
+    pub(crate) fn len(&self) -> Result<u64, String> {
+        match &self.0 {
+            MediaInput::Desktop(input) => input.len(),
+            MediaInput::Profile(input) => input.len(),
+        }
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        match &self.0 {
+            MediaInput::Desktop(input) => input.verify(),
+            MediaInput::Profile(input) => input.verify(),
+        }
+    }
+
+    pub(crate) fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, String> {
+        match &self.0 {
+            MediaInput::Desktop(input) => input.read_at(offset, buffer),
+            MediaInput::Profile(input) => input.read_at(offset, buffer),
+        }
+    }
+}
+
+struct DesktopMediaReader {
+    source: gio::File,
+    stream: gio::FileInputStream,
+    before: ReadWitness,
+    opened: ReadWitness,
+    cancel: gio::Cancellable,
+    attributes: String,
+}
+
+impl DesktopMediaReader {
+    pub(crate) fn open(uri: &str, cancel: &gio::Cancellable) -> Result<Self, String> {
+        check_cancel(cancel)?;
+        let source = gio::File::for_uri(uri);
+        verify_media_route(&source, cancel)?;
+        let attributes = format!(
+            "{WITNESS_ATTRIBUTES},standard::is-symlink,{}",
+            READ_VERSION_ATTRIBUTES.join(",")
+        );
+        let before = ReadWitness::new(
+            source
+                .query_info(
+                    &attributes,
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    Some(cancel),
+                )
+                .map_err(error_message)?,
+        )?;
+        let stream = source.read(Some(cancel)).map_err(error_message)?;
+        let opened = ReadWitness::new(
+            stream
+                .query_info(&attributes, Some(cancel))
+                .map_err(error_message)?,
+        )?;
+        if !before.agrees(&opened) || !stream.can_seek() {
+            let _ = stream.close(gio::Cancellable::NONE);
+            return Err("远程媒体不支持已验证的随机读取。".into());
+        }
+        let reader = Self {
+            source,
+            stream,
+            before,
+            opened,
+            cancel: cancel.clone(),
+            attributes,
+        };
+        reader.verify()?;
+        if reader.len()? == 0 {
+            return Err("远程媒体文件为空。".into());
+        }
+        Ok(reader)
+    }
+
+    pub(crate) fn len(&self) -> Result<u64, String> {
+        self.opened
+            .size
+            .or(self.before.size)
+            .ok_or_else(|| "无法确认远程媒体文件大小。".into())
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        check_cancel(&self.cancel)?;
+        verify_media_route(&self.source, &self.cancel)?;
+        let path = ReadWitness::new(
+            self.source
+                .query_info(
+                    &self.attributes,
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    Some(&self.cancel),
+                )
+                .map_err(error_message)?,
+        )?;
+        let opened = ReadWitness::new(
+            self.stream
+                .query_info(&self.attributes, Some(&self.cancel))
+                .map_err(error_message)?,
+        )?;
+        if path != self.before || opened != self.opened {
+            return Err(READ_FILE_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, String> {
+        check_cancel(&self.cancel)?;
+        let offset = i64::try_from(offset).map_err(|_| "远程媒体偏移超出范围。")?;
+        self.stream
+            .seek(offset, glib::SeekType::Set, Some(&self.cancel))
+            .map_err(error_message)?;
+        self.stream
+            .read(buffer, Some(&self.cancel))
+            .map_err(error_message)
+    }
+}
+
+fn verify_media_route(source: &gio::File, cancel: &gio::Cancellable) -> Result<(), String> {
+    let mut parent = source.parent();
+    let mut depth = 0;
+    while let Some(directory) = parent {
+        check_cancel(cancel)?;
+        if depth >= 48 {
+            return Err("远程媒体目录层级超出读取限制。".into());
+        }
+        let info = directory
+            .query_info(
+                "standard::type,standard::is-symlink",
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                Some(cancel),
+            )
+            .map_err(error_message)?;
+        if info.file_type() != gio::FileType::Directory || info.is_symlink() {
+            return Err("远程媒体目录已改变。".into());
+        }
+        parent = directory.parent();
+        depth += 1;
+    }
+    Ok(())
+}
+
+impl Drop for DesktopMediaReader {
+    fn drop(&mut self) {
+        let _ = self.stream.close(gio::Cancellable::NONE);
+    }
 }
 
 impl RegularReader<'_> {
@@ -416,8 +802,7 @@ impl RegularReader<'_> {
             });
             let read = self
                 .stream
-                .read(&mut buffer[..chunk], Some(self.cancel))
-                .map_err(error_message)?;
+                .read(transferred, &mut buffer[..chunk], self.cancel)?;
             if read == 0 {
                 return if self.size.is_some() {
                     Err(READ_FILE_CHANGED.into())
@@ -432,8 +817,7 @@ impl RegularReader<'_> {
         if prefix.is_none()
             && self
                 .stream
-                .read(&mut buffer[..1], Some(self.cancel))
-                .map_err(error_message)?
+                .read(transferred, &mut buffer[..1], self.cancel)?
                 != 0
         {
             return Err(READ_FILE_CHANGED.into());
@@ -448,6 +832,18 @@ fn with_regular_reader<T>(
     consume: impl FnOnce(&RegularReader<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     check_cancel(cancel)?;
+    if profile_route::is_profile_uri(uri) {
+        let stream = profile_route::Reader::open(uri, cancel, true)?;
+        let result = consume(&RegularReader {
+            stream: ReadInput::Profile(&stream),
+            cancel,
+            size: Some(stream.len()?),
+        })?;
+        stream.verify()?;
+        stream.close()?;
+        check_cancel(cancel)?;
+        return Ok(result);
+    }
     let source = gio::File::for_uri(uri);
     let attributes = format!(
         "{WITNESS_ATTRIBUTES},standard::is-symlink,{}",
@@ -481,7 +877,7 @@ fn with_regular_reader<T>(
             return Err(READ_FILE_CHANGED.into());
         }
         let result = consume(&RegularReader {
-            stream: &stream,
+            stream: ReadInput::Desktop(&stream),
             cancel,
             size: opened.size.or(before.size),
         })?;
@@ -629,6 +1025,9 @@ fn upload_input_on_worker(
     cancel: &gio::Cancellable,
     progress: &Progress,
 ) -> Result<(), String> {
+    if profile_route::is_profile_uri(destination_uri) {
+        return Err("SSH 命令来源以只读方式打开。".into());
+    }
     check_cancel(cancel)?;
     let length = input.length();
     progress.set_total(length);
@@ -718,6 +1117,9 @@ pub(super) async fn upload_stream(
 }
 
 pub(super) async fn make_directory(uri: &str, cancel: &gio::Cancellable) -> Result<(), String> {
+    if profile_route::is_profile_uri(uri) {
+        return Err("SSH 命令来源以只读方式打开。".into());
+    }
     let uri = uri.to_owned();
     worker(cancel, move |cancel| {
         check_cancel(cancel)?;
@@ -1133,6 +1535,9 @@ pub(super) async fn rename(
     expected: &RemoteEntry,
     cancel: &gio::Cancellable,
 ) -> Outcome {
+    if profile_route::is_profile_uri(source) || profile_route::is_profile_uri(target) {
+        return Outcome::Rejected("SSH 命令来源以只读方式打开。".into());
+    }
     let (source, target, expected) = (source.to_owned(), target.to_owned(), expected.clone());
     worker(cancel, move |cancel| {
         Ok(rename_on_worker(&source, &target, &expected, cancel).unwrap_or_else(Outcome::Rejected))
@@ -1573,7 +1978,7 @@ mod tests {
             ] {
                 let stream = file.read(Some(&cancel)).unwrap();
                 let reader = RegularReader {
-                    stream: &stream,
+                    stream: ReadInput::Desktop(&stream),
                     cancel: &cancel,
                     size,
                 };
@@ -1593,7 +1998,7 @@ mod tests {
 
         let stream = file.read(Some(&cancel)).unwrap();
         let reader = RegularReader {
-            stream: &stream,
+            stream: ReadInput::Desktop(&stream),
             cancel: &cancel,
             size: Some(0),
         };

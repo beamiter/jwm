@@ -5,10 +5,10 @@ projection, with native X11 and Wayland backends.
 
 ## Standalone GPUI dependencies
 
-This bar consumes the published `gpui-pre = 0.3.10` and
-`gpui-pre-platform = 0.3.10` packages from crates.io. They package GPUI and its
+This bar consumes the published `gpui-pre = 0.3.16` and
+`gpui-pre-platform = 0.3.16` packages from crates.io. They package GPUI and its
 supporting crates from Zed revision
-`08cbb88a152c3751a43e853425a70e9f631a5918`; Cargo does not clone or update the
+`344bcda06a42124147911e689684d48a8853ef6b`; Cargo does not clone or update the
 Zed editor repository to build this bar. The Rust import names remain `gpui`
 and `gpui_platform` through dependency aliases.
 
@@ -51,6 +51,7 @@ any resolved dependency sourced from the Zed monorepo. It checks both GPUI
 bars. Upgrade the pinned framework/platform pair together with the component
 bar's compatible toolkit version, then verify both graphs.
 
-Graph and compile checks do not exercise a real display. X11/Wayland startup,
-text, four-edge resizing, input and transparent-background behavior still need
-their normal graphical smoke checks when updating the toolkit.
+CI also launches both bars in isolated Xvfb and headless Sway sessions;
+it checks an X11 mapping and a Wayland buffer commit on the bar's own surface.
+Those software-rendered startup checks do not cover physical display output,
+input, four-edge resizing, or composited transparency.

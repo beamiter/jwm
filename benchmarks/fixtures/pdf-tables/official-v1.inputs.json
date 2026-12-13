@@ -1,0 +1,270 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "H01",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what accuracy A is reported for Logistic Regression?"
+    },
+    {
+      "id": "H02",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "For Pattern-based in Table 1, what is WEAKNESS precision P?"
+    },
+    {
+      "id": "H03",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, give the SUGGESTION F score for SVM with ADWSK."
+    },
+    {
+      "id": "H04",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What is the STRENGTH recall R of Linear SVM in Table 1?"
+    },
+    {
+      "id": "H05",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "Which classifiers are listed as rows of Table 1?"
+    },
+    {
+      "id": "H06",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 9, what is the average ROUGE unigram F1 score for TextRank?"
+    },
+    {
+      "id": "H07",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What standard deviation of ROUGE unigram F1 is reported for ILP-based summary in Table 9?"
+    },
+    {
+      "id": "H08",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "List the summarization algorithms in Table 9."
+    },
+    {
+      "id": "H09",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what NER macro-average F1 score is reported for Estonian with EMBEDDIA?"
+    },
+    {
+      "id": "H10",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "What is the Croatian fastText NER F1 score in Table 5?"
+    },
+    {
+      "id": "H11",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what NER score is given for Lithuanian using EFML?"
+    },
+    {
+      "id": "H12",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 3 for the cross-lingual setting, what macro-average F1 score does M-BERT report for French FR?"
+    },
+    {
+      "id": "H13",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 3, what cross-lingual macro-average F1 score is reported for fastText on German DE?"
+    },
+    {
+      "id": "H14",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 5, what Cross-Topic score is reported for the M-BERT row?"
+    },
+    {
+      "id": "H15",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "For the M-BERT row in Table 5, what is the Supervised score?"
+    },
+    {
+      "id": "H16",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1912.10011v1.pdf"
+      ],
+      "question": "In Table 1, what content selection CS precision P% does Wiseman achieve?"
+    },
+    {
+      "id": "H17",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1912.10011v1.pdf"
+      ],
+      "question": "What BLEU score is given for Wiseman in Table 1?"
+    },
+    {
+      "id": "H18",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1912.10011v1.pdf"
+      ],
+      "question": "How many parameters does Li have in Table 1?"
+    },
+    {
+      "id": "N01",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What is the median ROUGE unigram F1 for TextRank in Table 9?"
+    },
+    {
+      "id": "N02",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, which classifier is best?"
+    },
+    {
+      "id": "N03",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 99, what is Logistic Regression accuracy?"
+    },
+    {
+      "id": "N04",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What accuracy does Transformer achieve in Table 1?"
+    },
+    {
+      "id": "N05",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What latency in milliseconds does Logistic Regression have in Table 1?"
+    },
+    {
+      "id": "N06",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 9, what is TextRank weighted-average F1?"
+    },
+    {
+      "id": "N07",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v2.pdf"
+      ],
+      "question": "In Table 5, what ROUGE score does EMBEDDIA achieve for Estonian?"
+    },
+    {
+      "id": "N08",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 3, what accuracy does M-BERT achieve for French?"
+    },
+    {
+      "id": "N09",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "In Table 3, what is the M-BERT cross-topic score?"
+    },
+    {
+      "id": "N10",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1912.10011v1.pdf"
+      ],
+      "question": "In Table 1, what is Wiseman CS recall confidence interval?"
+    },
+    {
+      "id": "N11",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "List the NER languages in Table 9."
+    },
+    {
+      "id": "N12",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "2003.08385v2.pdf"
+      ],
+      "question": "What score does M-BERT achieve?"
+    },
+    {
+      "id": "M01",
+      "cohort": "human_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf",
+        "1912.10011v1.pdf"
+      ],
+      "question": "List the row labels in Table 1."
+    },
+    {
+      "id": "Q-443d2448136364235389039cbead07e80922ec5c",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What summarization algorithms did the authors experiment with?"
+    },
+    {
+      "id": "Q-197b276d0610ebfacd57ab46b0b29f3033c96a40",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What methods were used for sentence classification?"
+    }
+  ]
+}

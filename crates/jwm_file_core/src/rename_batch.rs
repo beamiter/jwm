@@ -209,6 +209,614 @@ fn target(source: &RenameBatchSource, rule: &RenameBatchRule, number: &str) -> O
     OsString::from_vec(name)
 }
 
+/// Case transformation applied to the filename stem (or full name).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RenameCaseMode {
+    #[default]
+    Unchanged,
+    Lowercase,
+    Uppercase,
+    TitleCase,
+}
+
+/// Extended batch rename options preserving full backward compatibility with
+/// [`RenameBatchRule`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RenameBatchOptions {
+    pub base: RenameBatchRule,
+    pub use_regex: bool,
+    pub case_mode: RenameCaseMode,
+    pub date_prefix: Option<String>,
+    pub preserve_extension: bool,
+}
+
+#[derive(Clone, Debug)]
+enum RegexAtom {
+    Any,
+    Literal(char),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+    Group {
+        index: usize,
+        nodes: Vec<RegexNode>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Quantifier {
+    One,
+    ZeroOrOne,
+    ZeroOrMore,
+    OneOrMore,
+}
+
+#[derive(Clone, Debug)]
+struct RegexNode {
+    atom: RegexAtom,
+    quant: Quantifier,
+}
+
+#[derive(Clone, Debug)]
+struct SimpleRegex {
+    anchored_start: bool,
+    anchored_end: bool,
+    nodes: Vec<RegexNode>,
+    group_count: usize,
+}
+
+impl SimpleRegex {
+    fn compile(pattern: &str) -> Result<Self, ()> {
+        let chars: Vec<char> = pattern.chars().collect();
+        if chars.is_empty() || chars.len() > 255 {
+            return Err(());
+        }
+        let mut pos = 0;
+        let anchored_start = if chars.get(pos) == Some(&'^') {
+            pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut group_count = 0usize;
+        let (nodes, anchored_end) = Self::parse_seq(&chars, &mut pos, false, &mut group_count)?;
+        if pos != chars.len() {
+            return Err(());
+        }
+        Ok(Self {
+            anchored_start,
+            anchored_end,
+            nodes,
+            group_count,
+        })
+    }
+
+    fn parse_seq(
+        chars: &[char],
+        pos: &mut usize,
+        in_group: bool,
+        group_count: &mut usize,
+    ) -> Result<(Vec<RegexNode>, bool), ()> {
+        let mut nodes = Vec::new();
+        let mut anchored_end = false;
+        while *pos < chars.len() {
+            let ch = chars[*pos];
+            if in_group && ch == ')' {
+                return Ok((nodes, false));
+            }
+            if !in_group && ch == '$' && *pos + 1 == chars.len() {
+                *pos += 1;
+                anchored_end = true;
+                break;
+            }
+            let atom = match ch {
+                '.' => {
+                    *pos += 1;
+                    RegexAtom::Any
+                }
+                '\\' => {
+                    *pos += 1;
+                    let esc = *chars.get(*pos).ok_or(())?;
+                    *pos += 1;
+                    match esc {
+                        'd' => RegexAtom::Digit(false),
+                        'D' => RegexAtom::Digit(true),
+                        'w' => RegexAtom::Word(false),
+                        'W' => RegexAtom::Word(true),
+                        's' => RegexAtom::Space(false),
+                        'S' => RegexAtom::Space(true),
+                        other => RegexAtom::Literal(other),
+                    }
+                }
+                '[' => {
+                    *pos += 1;
+                    let negated = if chars.get(*pos) == Some(&'^') {
+                        *pos += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    let mut ranges = Vec::new();
+                    let mut closed = false;
+                    while *pos < chars.len() {
+                        if chars[*pos] == ']' && !ranges.is_empty() {
+                            *pos += 1;
+                            closed = true;
+                            break;
+                        }
+                        let start = if chars[*pos] == '\\' {
+                            *pos += 1;
+                            let c = *chars.get(*pos).ok_or(())?;
+                            *pos += 1;
+                            c
+                        } else {
+                            let c = chars[*pos];
+                            *pos += 1;
+                            c
+                        };
+                        if chars.get(*pos) == Some(&'-')
+                            && chars.get(*pos + 1).is_some_and(|&c| c != ']')
+                        {
+                            *pos += 1;
+                            let end = if chars[*pos] == '\\' {
+                                *pos += 1;
+                                let c = *chars.get(*pos).ok_or(())?;
+                                *pos += 1;
+                                c
+                            } else {
+                                let c = chars[*pos];
+                                *pos += 1;
+                                c
+                            };
+                            if start > end {
+                                return Err(());
+                            }
+                            ranges.push((start, end));
+                        } else {
+                            ranges.push((start, start));
+                        }
+                    }
+                    if !closed {
+                        return Err(());
+                    }
+                    RegexAtom::Class { negated, ranges }
+                }
+                '(' => {
+                    *pos += 1;
+                    if *group_count >= 9 {
+                        return Err(());
+                    }
+                    *group_count += 1;
+                    let index = *group_count;
+                    let (sub, _) = Self::parse_seq(chars, pos, true, group_count)?;
+                    if chars.get(*pos) != Some(&')') {
+                        return Err(());
+                    }
+                    *pos += 1;
+                    RegexAtom::Group { index, nodes: sub }
+                }
+                ')' | '*' | '+' | '?' => return Err(()),
+                other => {
+                    *pos += 1;
+                    RegexAtom::Literal(other)
+                }
+            };
+            let quant = match chars.get(*pos) {
+                Some('*') => {
+                    *pos += 1;
+                    Quantifier::ZeroOrMore
+                }
+                Some('+') => {
+                    *pos += 1;
+                    Quantifier::OneOrMore
+                }
+                Some('?') => {
+                    *pos += 1;
+                    Quantifier::ZeroOrOne
+                }
+                _ => Quantifier::One,
+            };
+            nodes.push(RegexNode { atom, quant });
+        }
+        if in_group {
+            return Err(());
+        }
+        Ok((nodes, anchored_end))
+    }
+
+    fn atom_matches(atom: &RegexAtom, ch: char) -> bool {
+        match atom {
+            RegexAtom::Any => true,
+            RegexAtom::Literal(c) => *c == ch,
+            RegexAtom::Digit(neg) => ch.is_ascii_digit() ^ neg,
+            RegexAtom::Word(neg) => (ch.is_ascii_alphanumeric() || ch == '_') ^ neg,
+            RegexAtom::Space(neg) => ch.is_whitespace() ^ neg,
+            RegexAtom::Class { negated, ranges } => {
+                let hit = ranges.iter().any(|(a, b)| ch >= *a && ch <= *b);
+                hit ^ negated
+            }
+            RegexAtom::Group { .. } => false,
+        }
+    }
+
+    fn match_nodes(
+        nodes: &[RegexNode],
+        text: &[char],
+        pos: usize,
+        captures: &mut [Option<(usize, usize)>],
+        steps: &mut usize,
+        must_end: bool,
+    ) -> Option<usize> {
+        const STEP_LIMIT: usize = 8_192;
+        if *steps >= STEP_LIMIT {
+            return None;
+        }
+        *steps += 1;
+        let Some((node, rest)) = nodes.split_first() else {
+            return (!must_end || pos == text.len()).then_some(pos);
+        };
+        match &node.atom {
+            RegexAtom::Group { index, nodes: sub } => {
+                // Non-quantified or simple single/optional group matching.
+                let min = match node.quant {
+                    Quantifier::One | Quantifier::OneOrMore => 1,
+                    Quantifier::ZeroOrOne | Quantifier::ZeroOrMore => 0,
+                };
+                let max = match node.quant {
+                    Quantifier::One | Quantifier::ZeroOrOne => 1,
+                    Quantifier::ZeroOrMore | Quantifier::OneOrMore => {
+                        text.len().saturating_sub(pos) + 1
+                    }
+                };
+                let mut positions = vec![(pos, captures.to_vec())];
+                while positions.len() <= max {
+                    let (cur_pos, cur_caps) = positions.last().unwrap().clone();
+                    let mut next_caps = cur_caps;
+                    if let Some(end) =
+                        Self::match_nodes(sub, text, cur_pos, &mut next_caps, steps, false)
+                    {
+                        next_caps[*index] = Some((cur_pos, end));
+                        if end == cur_pos && positions.len() > min {
+                            break;
+                        }
+                        positions.push((end, next_caps));
+                    } else {
+                        break;
+                    }
+                }
+                for (count, (end_pos, caps_snapshot)) in positions.into_iter().enumerate().rev() {
+                    if count < min {
+                        break;
+                    }
+                    let mut try_caps = caps_snapshot;
+                    if let Some(final_end) =
+                        Self::match_nodes(rest, text, end_pos, &mut try_caps, steps, must_end)
+                    {
+                        captures.copy_from_slice(&try_caps);
+                        return Some(final_end);
+                    }
+                }
+                None
+            }
+            atom => {
+                let min = match node.quant {
+                    Quantifier::One | Quantifier::OneOrMore => 1,
+                    Quantifier::ZeroOrOne | Quantifier::ZeroOrMore => 0,
+                };
+                let max = match node.quant {
+                    Quantifier::One | Quantifier::ZeroOrOne => 1,
+                    Quantifier::ZeroOrMore | Quantifier::OneOrMore => {
+                        text.len().saturating_sub(pos)
+                    }
+                };
+                let mut matched = 0usize;
+                while matched < max
+                    && pos + matched < text.len()
+                    && Self::atom_matches(atom, text[pos + matched])
+                {
+                    matched += 1;
+                }
+                for take in (min..=matched).rev() {
+                    let mut try_caps = captures.to_vec();
+                    if let Some(end) =
+                        Self::match_nodes(rest, text, pos + take, &mut try_caps, steps, must_end)
+                    {
+                        captures.copy_from_slice(&try_caps);
+                        return Some(end);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn replace_all(&self, input: &str, replacement_template: &str) -> String {
+        let chars: Vec<char> = input.chars().collect();
+        let mut out = String::with_capacity(input.len());
+        let mut pos = 0usize;
+        let mut steps = 0usize;
+        while pos <= chars.len() {
+            if self.anchored_start && pos > 0 {
+                break;
+            }
+            let mut captures = vec![None; self.group_count + 1];
+            if let Some(end) = Self::match_nodes(
+                &self.nodes,
+                &chars,
+                pos,
+                &mut captures,
+                &mut steps,
+                self.anchored_end,
+            ) {
+                captures[0] = Some((pos, end));
+                let mut tpl = replacement_template.chars().peekable();
+                while let Some(c) = tpl.next() {
+                    if c == '$'
+                        && let Some(&next) = tpl.peek()
+                        && let Some(digit) = next.to_digit(10)
+                    {
+                        tpl.next();
+                        if let Some(Some((s, e))) = captures.get(digit as usize) {
+                            for &mc in &chars[*s..*e] {
+                                out.push(mc);
+                            }
+                        }
+                        continue;
+                    }
+                    out.push(c);
+                }
+                if self.anchored_start || self.anchored_end {
+                    for &c in &chars[end..] {
+                        out.push(c);
+                    }
+                    return out;
+                }
+                if end == pos {
+                    if let Some(&c) = chars.get(pos) {
+                        out.push(c);
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    pos = end;
+                }
+            } else if let Some(&c) = chars.get(pos) {
+                out.push(c);
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        out
+    }
+}
+
+fn apply_case_transform(bytes: &[u8], mode: RenameCaseMode) -> Vec<u8> {
+    if mode == RenameCaseMode::Unchanged {
+        return bytes.to_vec();
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return bytes.to_vec();
+    };
+    let transformed = match mode {
+        RenameCaseMode::Unchanged => return bytes.to_vec(),
+        RenameCaseMode::Lowercase => text.to_lowercase(),
+        RenameCaseMode::Uppercase => text.to_uppercase(),
+        RenameCaseMode::TitleCase => {
+            let mut out = String::with_capacity(text.len());
+            let mut word_start = true;
+            for ch in text.chars() {
+                if ch.is_alphanumeric() {
+                    if word_start {
+                        for up in ch.to_uppercase() {
+                            out.push(up);
+                        }
+                        word_start = false;
+                    } else {
+                        for low in ch.to_lowercase() {
+                            out.push(low);
+                        }
+                    }
+                } else {
+                    word_start = true;
+                    out.push(ch);
+                }
+            }
+            out
+        }
+    };
+    transformed.into_bytes()
+}
+
+fn split_extension(bytes: &[u8], kind: FileKind) -> (&[u8], &[u8]) {
+    if kind == FileKind::Directory {
+        return (bytes, &[]);
+    }
+    match bytes
+        .iter()
+        .rposition(|byte| *byte == b'.')
+        .filter(|at| *at > 0)
+    {
+        Some(at) => (&bytes[..at], &bytes[at..]),
+        None => (bytes, &[]),
+    }
+}
+
+fn target_with_options(
+    source: &RenameBatchSource,
+    options: &RenameBatchOptions,
+    regex: Option<&SimpleRegex>,
+    number: &str,
+) -> OsString {
+    let replace_bytes = |slice: &[u8]| -> Vec<u8> {
+        if let Some(re) = regex {
+            match (std::str::from_utf8(slice), options.base.replace.to_str()) {
+                (Ok(text), Some(rep)) => re.replace_all(text, rep).into_bytes(),
+                _ => slice.to_vec(),
+            }
+        } else {
+            replacement(
+                slice,
+                options.base.find.as_bytes(),
+                options.base.replace.as_bytes(),
+            )
+        }
+    };
+
+    let (mut stem, ext): (Vec<u8>, Vec<u8>) = if options.preserve_extension {
+        let (orig_stem, orig_ext) = split_extension(source.name.as_bytes(), source.kind);
+        let replaced_stem = replace_bytes(orig_stem);
+        let cased_stem = apply_case_transform(&replaced_stem, options.case_mode);
+        (cased_stem, orig_ext.to_vec())
+    } else {
+        let replaced = replace_bytes(source.name.as_bytes());
+        let (orig_stem, orig_ext) = split_extension(&replaced, source.kind);
+        let cased_stem = apply_case_transform(orig_stem, options.case_mode);
+        let cased_ext = if options.case_mode == RenameCaseMode::Unchanged {
+            orig_ext.to_vec()
+        } else {
+            apply_case_transform(orig_ext, options.case_mode)
+        };
+        (cased_stem, cased_ext)
+    };
+
+    let mut name = Vec::new();
+    if let Some(date) = &options.date_prefix {
+        name.extend_from_slice(date.as_bytes());
+    }
+    name.extend_from_slice(options.base.prefix.as_bytes());
+    name.extend_from_slice(number.as_bytes());
+    name.append(&mut stem);
+    name.extend_from_slice(options.base.suffix.as_bytes());
+    name.extend_from_slice(&ext);
+    OsString::from_vec(name)
+}
+
+/// Pure preview supporting regex find/replace, case transform, date prefix,
+/// and extension preservation, reusing the same dependency ordering and safety
+/// validation as [`plan_rename_batch`].
+pub fn plan_rename_batch_with_options(
+    sources: &[RenameBatchSource],
+    options: &RenameBatchOptions,
+) -> Result<RenameBatchPlan, RenameBatchInputError> {
+    if sources.is_empty() || sources.len() > COPY_BATCH_LIMIT {
+        return Err(RenameBatchInputError::InvalidCount);
+    }
+    let rule = &options.base;
+    let fields = [&rule.prefix, &rule.suffix, &rule.find, &rule.replace];
+    let has_date = options.date_prefix.as_ref().is_some_and(|d| !d.is_empty());
+    if options.date_prefix.as_ref().is_some_and(|d| d.len() > 64)
+        || fields.iter().any(|field| field.len() > 255)
+        || (rule.prefix.is_empty()
+            && rule.suffix.is_empty()
+            && rule.find.is_empty()
+            && rule.numbering.is_none()
+            && options.case_mode == RenameCaseMode::Unchanged
+            && !has_date)
+        || (rule.find.is_empty() && !rule.replace.is_empty())
+    {
+        return Err(RenameBatchInputError::InvalidRule);
+    }
+    let compiled_regex = if options.use_regex && !rule.find.is_empty() {
+        let pattern = rule
+            .find
+            .to_str()
+            .ok_or(RenameBatchInputError::InvalidRule)?;
+        Some(SimpleRegex::compile(pattern).map_err(|_| RenameBatchInputError::InvalidRule)?)
+    } else {
+        None
+    };
+    let numbers = if let Some(numbering) = rule.numbering {
+        if !(1..=10).contains(&numbering.digits) {
+            return Err(RenameBatchInputError::InvalidRule);
+        }
+        let last_offset =
+            u32::try_from(sources.len() - 1).map_err(|_| RenameBatchInputError::InvalidCount)?;
+        let last = numbering
+            .start
+            .checked_add(last_offset)
+            .ok_or(RenameBatchInputError::InvalidRule)?;
+        (numbering.start..=last)
+            .map(|number| format!("{number:0width$}-", width = numbering.digits))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut selected = HashMap::with_capacity(sources.len());
+    for (index, source) in sources.iter().enumerate() {
+        if !valid_name(&source.name) || source.kind == FileKind::Other {
+            return Err(RenameBatchInputError::InvalidSource);
+        }
+        if selected.insert(source.name.clone(), index).is_some() {
+            return Err(RenameBatchInputError::DuplicateSource);
+        }
+    }
+    let mut entries = Vec::with_capacity(sources.len());
+    let mut targets = HashMap::<OsString, usize>::new();
+    for (index, source) in sources.iter().enumerate() {
+        let target = target_with_options(
+            source,
+            options,
+            compiled_regex.as_ref(),
+            numbers.get(index).map_or("", String::as_str),
+        );
+        let status = if !valid_name(&target) {
+            RenameBatchPreview::InvalidName
+        } else if target == source.name {
+            RenameBatchPreview::Unchanged
+        } else {
+            RenameBatchPreview::Ready
+        };
+        if status != RenameBatchPreview::InvalidName {
+            *targets.entry(target.clone()).or_default() += 1;
+        }
+        entries.push(RenameBatchEntry {
+            source: source.clone(),
+            target,
+            status,
+        });
+    }
+    let unchanged = entries
+        .iter()
+        .filter(|entry| entry.status == RenameBatchPreview::Unchanged)
+        .map(|entry| entry.target.clone())
+        .collect::<HashSet<_>>();
+    for entry in &mut entries {
+        if entry.status == RenameBatchPreview::InvalidName {
+            continue;
+        }
+        if targets.get(&entry.target).is_some_and(|count| *count > 1) {
+            if entry.status == RenameBatchPreview::Unchanged {
+                continue;
+            }
+            entry.status = if unchanged.contains(&entry.target) {
+                RenameBatchPreview::OccupiedBySelection
+            } else {
+                RenameBatchPreview::DuplicateTarget
+            };
+        }
+    }
+    let dependencies = entries
+        .iter()
+        .map(|entry| {
+            (entry.status == RenameBatchPreview::Ready)
+                .then(|| selected.get(&entry.target).copied())
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    let execution_order = dependency_order(&mut entries, &dependencies);
+    Ok(RenameBatchPlan {
+        entries,
+        dependencies,
+        execution_order,
+    })
+}
+
 /// Pure preview over native Unix names. Replace all literal matches first,
 /// then add the prefix, optional original-order sequence, and suffix. File/link
 /// suffixes precede the final extension. Directory suffixes append to the full
@@ -1556,5 +2164,72 @@ mod tests {
         assert_eq!(fs::read(fixture.0.join("aa")).unwrap(), b"aa");
         assert_eq!(fs::read(fixture.0.join("ax")).unwrap(), b"x");
         assert!(!fixture.0.join("aaa").exists());
+    }
+
+    #[test]
+    fn advanced_options_support_regex_captures_case_date_and_extension_preservation() {
+        let sources = vec![
+            RenameBatchSource {
+                name: OsString::from("IMG_001.JPG"),
+                identity: FileIdentity {
+                    device: 1,
+                    inode: 10,
+                },
+                kind: FileKind::Regular,
+            },
+            RenameBatchSource {
+                name: OsString::from("IMG_002.JPG"),
+                identity: FileIdentity {
+                    device: 1,
+                    inode: 11,
+                },
+                kind: FileKind::Regular,
+            },
+        ];
+        let options = RenameBatchOptions {
+            base: RenameBatchRule {
+                prefix: OsString::new(),
+                suffix: OsString::new(),
+                find: OsString::from("^IMG_(\\d+)$"),
+                replace: OsString::from("photo_$1"),
+                numbering: None,
+            },
+            use_regex: true,
+            case_mode: RenameCaseMode::TitleCase,
+            date_prefix: Some("2026-12-09-".into()),
+            preserve_extension: true,
+        };
+        let plan = plan_rename_batch_with_options(&sources, &options).unwrap();
+        assert!(plan.can_execute());
+        assert_eq!(
+            plan.entries()[0].target,
+            OsString::from("2026-12-09-Photo_001.JPG")
+        );
+        assert_eq!(
+            plan.entries()[1].target,
+            OsString::from("2026-12-09-Photo_002.JPG")
+        );
+
+        let bad_regex = RenameBatchOptions {
+            base: RenameBatchRule {
+                find: OsString::from("(unclosed"),
+                replace: OsString::from("x"),
+                ..RenameBatchRule::default()
+            },
+            use_regex: true,
+            ..RenameBatchOptions::default()
+        };
+        assert_eq!(
+            plan_rename_batch_with_options(&sources, &bad_regex).unwrap_err(),
+            RenameBatchInputError::InvalidRule
+        );
+
+        let lower_only = RenameBatchOptions {
+            case_mode: RenameCaseMode::Lowercase,
+            preserve_extension: false,
+            ..RenameBatchOptions::default()
+        };
+        let plan = plan_rename_batch_with_options(&sources, &lower_only).unwrap();
+        assert_eq!(plan.entries()[0].target, OsString::from("img_001.jpg"));
     }
 }

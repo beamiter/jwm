@@ -5,6 +5,7 @@ mod fit;
 mod icc;
 #[cfg(jwm_scaled_jpeg)]
 mod native_jpeg;
+pub mod region_credit;
 
 use fit::{fit_image, fit_opaque_image};
 pub use icc::{normalize_srgb, srgb_icc_profile};

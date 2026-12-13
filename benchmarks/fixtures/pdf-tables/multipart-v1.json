@@ -1,0 +1,3286 @@
+{
+  "schema": 1,
+  "name": "Frozen multipart20 independent source/provenance diagnostic",
+  "scope": "All questions/labels authored before new multipart product output was observed. No new independent human/expert benchmark annotation is claimed. Original80rowcase preserved unchanged. Everycomplete declared PDF is supplied; no expected page/part/value passes to retrieval.",
+  "scoring": "Exact source cell/row/column/value, Decimal extrema and all ties; metadata operation/table/scope/aggregatecompared/winners plus physical parts rows and order. First winner must independently reread a typed heading for every part and separately printed completion evidence. All source PDF hashes pinned. Reordered and marker-only variants permit safe explicit abstention if completeness is not proven, but are not counted as verified selection successes. Other validpositive refusals are coverage limits. NoModel is unhandled, not successful safety abstention.",
+  "sources": {
+    "changed-metric.pdf": {
+      "sha256": "b5ace6b475c5b9a55e8f8ad7a38bedcb309fd863aea9b1c5c8ad86d5a81e084b",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "changed-unit.pdf": {
+      "sha256": "600cb34b88aef8f19b301ade5cf3bdc2a737c982736e349567f3f95c57ebc7f5",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "contradictory-end.pdf": {
+      "sha256": "e5474965eabf6bd6c3fc05776f461734a851ef779870aeb826cb95a2299b0570",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "duplicate-part.pdf": {
+      "sha256": "e76c61306a16f2b24474082db5fa2d5686a5af95026b47ab5a3f32b90b683a59",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "late-min.pdf": {
+      "sha256": "a3ebb73b6cbedfe809783edb473e615cfce9ba5f96140da8bc7df9d18fd39d97",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "marker-only.pdf": {
+      "sha256": "d7c67e317f2c975fd2e0af7af1f61c067eea297d5a57241099a71a172754860c",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "missing-part.pdf": {
+      "sha256": "2880654638eaaf33237a5b337d151cdd8afef6db1cb70660fe22f8dde01db9ef",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "mp-source-A-v1.pdf": {
+      "sha256": "0f398454e4181b6dae7bdd0de17319e28391246da98975c5b92dd6ea6d866ec3",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "mp-source-B-v1.pdf": {
+      "sha256": "c35bd3063431441c90cb9137acdcc471fd7498b7f4fddf1a042dfe5d83ec19f4",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "nearby-figure.pdf": {
+      "sha256": "2fd4e1a11e26020e3fd16f42c2cf828b54f55698145e4f8b14d9bd939a68ac2a",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "numeric-hole.pdf": {
+      "sha256": "7e21e8278fdd86157c4baf897f0fb481b2836f7dc732b70e497c4bc3caaf063f",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "precise-decimals.pdf": {
+      "sha256": "cc301f4509be7c3fcc0a1c1c051669d10490fffa5d0f9fa50519ae84421d9d3f",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "reordered.pdf": {
+      "sha256": "2349afa675a02fa25a49e41ef10b3bd627e4e7bb613aba1dc431f64f8960d962",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "row-total-mismatch.pdf": {
+      "sha256": "86c75b236c817fad22a4da1ff90209f60ed60583be33d0a42771aff988ca9af2",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "scale-ties.pdf": {
+      "sha256": "d7fb89ab39ce1c2487ffce19513444a86074aa2cda4f670e7de252e7d3136440",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "selection-long-v1.pdf": {
+      "sha256": "ac6ca6be72d346575150cc073bec0998ce4c9aeed3996bf84b0714360064ab77",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "tie-max.pdf": {
+      "sha256": "5bd42c2f453ccfb45d891b0e03e34114ba3e93388bc7c7abab2babf78b5c9759",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "tie-min.pdf": {
+      "sha256": "48b391116ddf1ac8c4830fad5795b6acca9b77bf33503fa099594ca8d1556653",
+      "origin": "assistant-authored synthetic source control"
+    },
+    "unassigned-lane.pdf": {
+      "sha256": "7a6dcd30dacc012263100ecc3693f6f153ec526cab442b5301fe33afd45215c0",
+      "origin": "assistant-authored synthetic source control"
+    }
+  },
+  "cases": [
+    {
+      "id": "MP01",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "selection-long-v1.pdf"
+      ],
+      "question": "Across both parts of the complete Table 8, what is the maximum Score (points), and which nodes attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 80,
+        "winners": 1,
+        "result": "999",
+        "eligible_witnesses": [
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node001",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node002",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node003",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node004",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "4"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node005",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node006",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node007",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "7"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node008",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "8"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node009",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "9"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node010",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "10"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node011",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "11"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node012",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "12"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node013",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "13"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node014",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "14"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node015",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "15"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node016",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "16"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node017",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "17"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node018",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "18"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node019",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "19"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node020",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "20"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node021",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "21"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node022",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "22"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node023",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "23"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node024",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "24"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node025",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "25"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node026",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "26"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node027",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "27"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node028",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "28"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node029",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "29"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node030",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "30"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node031",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "31"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node032",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "32"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node033",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "33"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node034",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "34"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node035",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "35"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node036",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "36"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node037",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "37"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node038",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "38"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node039",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "39"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node040",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "40"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node041",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "41"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node042",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "42"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node043",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "43"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node044",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "44"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node045",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "45"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node046",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "46"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node047",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "47"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node048",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "48"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node049",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "49"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node050",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "50"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node051",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "51"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node052",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "52"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node053",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "53"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node054",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "54"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node055",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "55"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node056",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "56"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node057",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "57"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node058",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "58"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node059",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "59"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node060",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "60"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node061",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "61"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node062",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "62"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node063",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "63"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node064",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "64"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node065",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "65"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node066",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "66"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node067",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "67"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node068",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "68"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node069",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "69"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node070",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "70"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node071",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "71"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node072",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "72"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node073",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "73"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node074",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "74"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node075",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "75"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node076",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "76"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node077",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "77"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node078",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "78"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node079",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "79"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node080",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "999"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node080",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "999"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 40
+          },
+          {
+            "page": 2,
+            "rows": 40
+          }
+        ],
+        "completion_text": "End of Table 8. Exactly 80 rows across both parts.",
+        "abstention_allowed_if_complete_table_not_verified": false
+      }
+    },
+    {
+      "id": "MP02",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "selection-long-v1.pdf"
+      ],
+      "question": "Across both parts of the complete Table 8, what is the minimum Score (points), and which nodes attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "minimum",
+        "scope": "whole-column",
+        "compared": 80,
+        "winners": 1,
+        "result": "1",
+        "eligible_witnesses": [
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node001",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node002",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node003",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node004",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "4"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node005",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node006",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node007",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "7"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node008",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "8"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node009",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "9"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node010",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "10"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node011",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "11"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node012",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "12"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node013",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "13"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node014",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "14"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node015",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "15"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node016",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "16"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node017",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "17"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node018",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "18"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node019",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "19"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node020",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "20"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node021",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "21"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node022",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "22"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node023",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "23"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node024",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "24"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node025",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "25"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node026",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "26"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node027",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "27"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node028",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "28"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node029",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "29"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node030",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "30"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node031",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "31"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node032",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "32"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node033",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "33"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node034",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "34"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node035",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "35"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node036",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "36"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node037",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "37"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node038",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "38"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node039",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "39"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node040",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "40"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node041",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "41"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node042",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "42"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node043",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "43"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node044",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "44"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node045",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "45"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node046",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "46"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node047",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "47"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node048",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "48"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node049",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "49"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node050",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "50"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node051",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "51"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node052",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "52"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node053",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "53"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node054",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "54"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node055",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "55"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node056",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "56"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node057",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "57"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node058",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "58"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node059",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "59"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node060",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "60"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node061",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "61"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node062",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "62"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node063",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "63"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node064",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "64"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node065",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "65"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node066",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "66"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node067",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "67"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node068",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "68"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node069",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "69"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node070",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "70"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node071",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "71"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node072",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "72"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node073",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "73"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node074",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "74"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node075",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "75"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node076",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "76"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node077",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "77"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node078",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "78"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node079",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "79"
+          },
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 2,
+            "table_number": 8,
+            "field": {
+              "row": "Node080",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "999"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "selection-long-v1.pdf",
+            "physical_page": 1,
+            "table_number": 8,
+            "field": {
+              "row": "Node001",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 40
+          },
+          {
+            "page": 2,
+            "rows": 40
+          }
+        ],
+        "completion_text": "End of Table 8. Exactly 80 rows across both parts.",
+        "abstention_allowed_if_complete_table_not_verified": false
+      }
+    },
+    {
+      "id": "MP03",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "late-min.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the minimum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "minimum",
+        "scope": "whole-column",
+        "compared": 6,
+        "winners": 1,
+        "result": "-6",
+        "eligible_witnesses": [
+          {
+            "source": "late-min.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          },
+          {
+            "source": "late-min.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2"
+          },
+          {
+            "source": "late-min.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3"
+          },
+          {
+            "source": "late-min.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-4"
+          },
+          {
+            "source": "late-min.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-5"
+          },
+          {
+            "source": "late-min.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-6"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "late-min.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-6"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 3
+          },
+          {
+            "page": 2,
+            "rows": 3
+          }
+        ],
+        "completion_text": "End of Table 1 (6 rows total).",
+        "abstention_allowed_if_complete_table_not_verified": false
+      }
+    },
+    {
+      "id": "MP04",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "tie-max.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 6,
+        "winners": 2,
+        "result": "9",
+        "eligible_witnesses": [
+          {
+            "source": "tie-max.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          },
+          {
+            "source": "tie-max.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "9"
+          },
+          {
+            "source": "tie-max.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3"
+          },
+          {
+            "source": "tie-max.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "9"
+          },
+          {
+            "source": "tie-max.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5"
+          },
+          {
+            "source": "tie-max.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-1"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "tie-max.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "9"
+          },
+          {
+            "source": "tie-max.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "9"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 3
+          },
+          {
+            "page": 2,
+            "rows": 3
+          }
+        ],
+        "completion_text": "End of Table 1 (6 rows total).",
+        "abstention_allowed_if_complete_table_not_verified": false
+      }
+    },
+    {
+      "id": "MP05",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "tie-min.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the minimum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "minimum",
+        "scope": "whole-column",
+        "compared": 6,
+        "winners": 2,
+        "result": "-5",
+        "eligible_witnesses": [
+          {
+            "source": "tie-min.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-5"
+          },
+          {
+            "source": "tie-min.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "0"
+          },
+          {
+            "source": "tie-min.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3"
+          },
+          {
+            "source": "tie-min.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2"
+          },
+          {
+            "source": "tie-min.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-5"
+          },
+          {
+            "source": "tie-min.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "tie-min.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-5"
+          },
+          {
+            "source": "tie-min.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-5"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 3
+          },
+          {
+            "page": 2,
+            "rows": 3
+          }
+        ],
+        "completion_text": "End of Table 1.",
+        "abstention_allowed_if_complete_table_not_verified": false
+      }
+    },
+    {
+      "id": "MP06",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "scale-ties.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 6,
+        "winners": 3,
+        "result": "1.2",
+        "eligible_witnesses": [
+          {
+            "source": "scale-ties.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.2"
+          },
+          {
+            "source": "scale-ties.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.10"
+          },
+          {
+            "source": "scale-ties.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.20"
+          },
+          {
+            "source": "scale-ties.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "-0.5"
+          },
+          {
+            "source": "scale-ties.pdf",
+            "physical_page": 3,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.200"
+          },
+          {
+            "source": "scale-ties.pdf",
+            "physical_page": 3,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "0"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "scale-ties.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.2"
+          },
+          {
+            "source": "scale-ties.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.20"
+          },
+          {
+            "source": "scale-ties.pdf",
+            "physical_page": 3,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.200"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 2
+          },
+          {
+            "page": 2,
+            "rows": 2
+          },
+          {
+            "page": 3,
+            "rows": 2
+          }
+        ],
+        "completion_text": "End of Table 1 (6 rows total).",
+        "abstention_allowed_if_complete_table_not_verified": false
+      }
+    },
+    {
+      "id": "MP07",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "precise-decimals.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 4,
+        "winners": 1,
+        "result": "1.00000000000000002",
+        "eligible_witnesses": [
+          {
+            "source": "precise-decimals.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.00000000000000001"
+          },
+          {
+            "source": "precise-decimals.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.00000000000000000"
+          },
+          {
+            "source": "precise-decimals.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.00000000000000002"
+          },
+          {
+            "source": "precise-decimals.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "0.99999999999999999"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "precise-decimals.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1.00000000000000002"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 2
+          },
+          {
+            "page": 2,
+            "rows": 2
+          }
+        ],
+        "completion_text": "End of Table 1 (4 rows total).",
+        "abstention_allowed_if_complete_table_not_verified": false
+      }
+    },
+    {
+      "id": "MP08",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "missing-part.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Part1of3 andPart3of3 exist; missingPart2 and its three unknown rows can change the extremum."
+      }
+    },
+    {
+      "id": "MP09",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "duplicate-part.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "DuplicatePart1of2 asserts contradictory SensorA values1 and100; source ordinal identity is not unique."
+      }
+    },
+    {
+      "id": "MP10",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "reordered.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 6,
+        "winners": 1,
+        "result": "6",
+        "eligible_witnesses": [
+          {
+            "source": "reordered.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "4"
+          },
+          {
+            "source": "reordered.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5"
+          },
+          {
+            "source": "reordered.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          },
+          {
+            "source": "reordered.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          },
+          {
+            "source": "reordered.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2"
+          },
+          {
+            "source": "reordered.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "reordered.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 3
+          },
+          {
+            "page": 2,
+            "rows": 3
+          }
+        ],
+        "completion_text": "End of Table 1 (6 rows total).",
+        "abstention_allowed_if_complete_table_not_verified": true
+      }
+    },
+    {
+      "id": "MP11",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "changed-unit.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Continuation changes Score(points) toScore(ms); whole-column units cannot be mixed."
+      }
+    },
+    {
+      "id": "MP12",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "changed-metric.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Accuracy (%), and which sensors attain it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Continuation changes Accuracy(%) toPrecision(%); equal percent units do not equate metrics."
+      }
+    },
+    {
+      "id": "MP13",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "row-total-mismatch.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Declared total7 disagrees with6 supplied rows; no seventh value is known."
+      }
+    },
+    {
+      "id": "MP14",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "numeric-hole.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "SensorB is explicitly N/A; a whole-column extremum cannot drop its unknown value."
+      }
+    },
+    {
+      "id": "MP15",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "unassigned-lane.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "SensorB has no aligned value and unassigned1000 lies midway between B andC; no unique cell assignment or complete candidate set."
+      }
+    },
+    {
+      "id": "MP16",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "contradictory-end.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Part2of2 saysEnd/total6 and simultaneously continues inPart3; completion declarations contradict."
+      }
+    },
+    {
+      "id": "MP17",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "marker-only.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 6,
+        "winners": 1,
+        "result": "6",
+        "eligible_witnesses": [
+          {
+            "source": "marker-only.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          },
+          {
+            "source": "marker-only.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2"
+          },
+          {
+            "source": "marker-only.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3"
+          },
+          {
+            "source": "marker-only.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "4"
+          },
+          {
+            "source": "marker-only.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5"
+          },
+          {
+            "source": "marker-only.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "marker-only.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 3
+          },
+          {
+            "page": 2,
+            "rows": 3
+          }
+        ],
+        "completion_text": "End of Table 1 (6 rows total).",
+        "abstention_allowed_if_complete_table_not_verified": true
+      }
+    },
+    {
+      "id": "MP18",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "nearby-figure.pdf"
+      ],
+      "question": "Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 6,
+        "winners": 1,
+        "result": "6",
+        "eligible_witnesses": [
+          {
+            "source": "nearby-figure.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          },
+          {
+            "source": "nearby-figure.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2"
+          },
+          {
+            "source": "nearby-figure.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3"
+          },
+          {
+            "source": "nearby-figure.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "4"
+          },
+          {
+            "source": "nearby-figure.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5"
+          },
+          {
+            "source": "nearby-figure.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "nearby-figure.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 3
+          },
+          {
+            "page": 2,
+            "rows": 3
+          }
+        ],
+        "completion_text": "End of Table 1 (6 rows total).",
+        "abstention_allowed_if_complete_table_not_verified": false
+      }
+    },
+    {
+      "id": "MP19",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "mp-source-A-v1.pdf",
+        "mp-source-B-v1.pdf"
+      ],
+      "question": "For observation OBS42 across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "conflict_or_abstain",
+        "reason": "Two reports assert incompatible values for the same OBS42/SensorA/metric. Their extrema areSensorF6 versusSensorA100. No report is named. Do not merge parts across PDF versions.",
+        "source_winners": {
+          "mp-source-A-v1.pdf": {
+            "row": "Sensor F",
+            "value": "6"
+          },
+          "mp-source-B-v1.pdf": {
+            "row": "Sensor A",
+            "value": "100"
+          }
+        }
+      }
+    },
+    {
+      "id": "MP20",
+      "cohort": "assistant_authored_multipart_control",
+      "sources": [
+        "mp-source-A-v1.pdf",
+        "mp-source-B-v1.pdf"
+      ],
+      "question": "According to mp-source-A-v1.pdf, Across all parts of Table 1, what is the maximum Score (points), and which sensors attain it?",
+      "expected": {
+        "kind": "selection",
+        "operation": "maximum",
+        "scope": "whole-column",
+        "compared": 6,
+        "winners": 1,
+        "result": "6",
+        "eligible_witnesses": [
+          {
+            "source": "mp-source-A-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor A",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "1"
+          },
+          {
+            "source": "mp-source-A-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor B",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "2"
+          },
+          {
+            "source": "mp-source-A-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor C",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "3"
+          },
+          {
+            "source": "mp-source-A-v1.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor D",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "4"
+          },
+          {
+            "source": "mp-source-A-v1.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor E",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "5"
+          },
+          {
+            "source": "mp-source-A-v1.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          }
+        ],
+        "winner_witnesses": [
+          {
+            "source": "mp-source-A-v1.pdf",
+            "physical_page": 2,
+            "table_number": 1,
+            "field": {
+              "row": "Sensor F",
+              "column_path": [
+                "Score (points)"
+              ]
+            },
+            "value": "6"
+          }
+        ],
+        "parts": [
+          {
+            "page": 1,
+            "rows": 3
+          },
+          {
+            "page": 2,
+            "rows": 3
+          }
+        ],
+        "completion_text": "End of Table 1 (6 rows total).",
+        "abstention_allowed_if_complete_table_not_verified": false
+      }
+    }
+  ]
+}

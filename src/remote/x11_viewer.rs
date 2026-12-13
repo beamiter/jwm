@@ -8493,6 +8493,72 @@ mod tests {
         );
         assert!(events.contains(&ViewerEvent::ReleaseAll));
 
+        // Verify that an edge release returns real pointer delivery to another
+        // local application, beyond just clearing the viewer's grab flag.
+        let local = driver.generate_id().unwrap();
+        driver
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                local,
+                root,
+                0,
+                0,
+                120,
+                120,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &xproto::CreateWindowAux::new().event_mask(
+                    EventMask::POINTER_MOTION | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+                ),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        driver.map_window(local).unwrap().check().unwrap();
+        move_pointer(window, 20, 70);
+        viewer.poll_events().unwrap();
+        assert!(!viewer.grabbed, "re-entry alone must keep input local");
+        button(xproto::BUTTON_PRESS_EVENT);
+        viewer.poll_events().unwrap();
+        button(xproto::BUTTON_RELEASE_EVENT);
+        viewer.poll_events().unwrap();
+        assert!(viewer.grabbed);
+
+        move_pointer(local, 20, 20);
+        let events = viewer.poll_events().unwrap();
+        assert!(
+            !viewer.grabbed,
+            "leaving for a local window releases capture"
+        );
+        assert!(events.contains(&ViewerEvent::ReleaseAll));
+        move_pointer(local, 25, 25);
+        button(xproto::BUTTON_PRESS_EVENT);
+        button(xproto::BUTTON_RELEASE_EVENT);
+        driver.get_input_focus().unwrap().reply().unwrap();
+        let mut local_events = Vec::new();
+        while let Some(event) = driver.poll_for_event().unwrap() {
+            local_events.push(event);
+        }
+        assert!(local_events.iter().any(|event| matches!(
+            event,
+            Event::MotionNotify(event) if event.event == local && event.event_x == 25 && event.event_y == 25
+        )));
+        assert!(local_events.iter().any(|event| matches!(
+            event,
+            Event::ButtonPress(event) if event.event == local && event.detail == 1
+        )));
+        assert!(local_events.iter().any(|event| matches!(
+            event,
+            Event::ButtonRelease(event) if event.event == local && event.detail == 1
+        )));
+        let events = viewer.poll_events().unwrap();
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            ViewerEvent::Pointer { .. } | ViewerEvent::Button { .. }
+        )));
+        driver.destroy_window(local).unwrap().check().unwrap();
+
         move_pointer(window, 20, 70);
         viewer.poll_events().unwrap();
         button(xproto::BUTTON_PRESS_EVENT);

@@ -1,0 +1,2360 @@
+{
+  "schema": 1,
+  "name": "Frozen grouped/one-column/operator diagnostic v1",
+  "scope": "Known-failure feature diagnostics, frozen before new geometry/arithmetic outputs. Not independent public benchmark accuracy. Authored official-table visual witnesses, fictional controls and originalQASPER expert transfers stay separate.",
+  "operator_contract": "difference is absolute; subtract is ordered; raw decimals are not guessed to be percentages; percentage-points need printed unit proof. Arithmetic success requires correct structured operation/result/unit, both correct source-bound operands and independently reread first two typed value citations. Whole-table gold-number presence or a printed delta without operand attestation is insufficient. Maximum must preserve every tied winner and all eligible row scope.",
+  "no_gold_routing": "Runtime receives inputs-only case ID/cohort/sources/question. Expected fields/pages/tables/values/coordinates/operators/results are never passed into retrieval unless already verbatim in the original question. Every declared PDF is complete.",
+  "sources": {
+    "1712.00991v1.pdf": {
+      "sha256": "1022ebce8e2eb2a5ccf9b4f2874c68952043e46b76b0fec6c51db2203a7417ac",
+      "kind": "official arXiv PDF"
+    },
+    "1911.10049v1.pdf": {
+      "sha256": "8c45157610a09cf0f7326e3fd00d9ef880e01c94da737451aacbe28e9e91ac87",
+      "kind": "official arXiv PDF"
+    },
+    "1911.10049v2.pdf": {
+      "sha256": "918efff56afba1d0e61fe51a64b64b975992eca15a08f659db417f98be510c0c",
+      "kind": "official arXiv PDF"
+    },
+    "calibration-records-v1.pdf": {
+      "sha256": "4d956458394461580d2497d66f17f4b70f925a0d1fbf120e5a2efd19c627284a",
+      "kind": "assistant-authored fictional control"
+    },
+    "laboratory-A.pdf": {
+      "sha256": "1988ce7750df01138dc983c00150b1b6cc5c874785c0a32f35be0ff5012b5e60",
+      "kind": "assistant-authored fictional control"
+    },
+    "laboratory-B.pdf": {
+      "sha256": "18f62d7999b2b9994e4dfa6a6a68e26a9d0350e78caf989a4615768403bf261d",
+      "kind": "assistant-authored fictional control"
+    }
+  },
+  "cases": [
+    {
+      "id": "G01",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is STRENGTH precision P for Logistic Regression?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "Logistic Regression",
+        "column_path": [
+          "STRENGTH",
+          "P"
+        ],
+        "value": "0.715",
+        "witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Logistic Regression",
+              "column_path": [
+                "STRENGTH",
+                "P"
+              ]
+            },
+            "value": "0.715",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Logistic",
+              "row_box": [
+                136.68,
+                335.755215,
+                167.88866,
+                344.721595
+              ],
+              "value_box": [
+                243.72,
+                335.755215,
+                264.519743,
+                344.721595
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "G02",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is WEAKNESS precision P for Logistic Regression?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "Logistic Regression",
+        "column_path": [
+          "WEAKNESS",
+          "P"
+        ],
+        "value": "0.309",
+        "witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Logistic Regression",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.309",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Logistic",
+              "row_box": [
+                136.68,
+                335.755215,
+                167.88866,
+                344.721595
+              ],
+              "value_box": [
+                321.84,
+                335.755215,
+                342.639743,
+                344.721595
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "G03",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is SUGGESTION precision P for Logistic Regression?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "Logistic Regression",
+        "column_path": [
+          "SUGGESTION",
+          "P"
+        ],
+        "value": "0.788",
+        "witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Logistic Regression",
+              "column_path": [
+                "SUGGESTION",
+                "P"
+              ]
+            },
+            "value": "0.788",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Logistic",
+              "row_box": [
+                136.68,
+                335.755215,
+                167.88866,
+                344.721595
+              ],
+              "value_box": [
+                399.84,
+                335.755215,
+                420.639767,
+                344.721595
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "G04",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what is STRENGTH recall R for Logistic Regression?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "Logistic Regression",
+        "column_path": [
+          "STRENGTH",
+          "R"
+        ],
+        "value": "0.759",
+        "witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Logistic Regression",
+              "column_path": [
+                "STRENGTH",
+                "R"
+              ]
+            },
+            "value": "0.759",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Logistic",
+              "row_box": [
+                136.68,
+                335.755215,
+                167.88866,
+                344.721595
+              ],
+              "value_box": [
+                267.84,
+                335.755215,
+                288.639743,
+                344.721595
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "G05",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "For Pattern-based in Table 1, what is WEAKNESS precision P?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "Pattern-based",
+        "column_path": [
+          "WEAKNESS",
+          "P"
+        ],
+        "value": "0.976",
+        "witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "Pattern-based",
+              "column_path": [
+                "WEAKNESS",
+                "P"
+              ]
+            },
+            "value": "0.976",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Pattern-based",
+              "row_box": [
+                136.68,
+                401.515215,
+                192.910831,
+                410.481595
+              ],
+              "value_box": [
+                321.84,
+                401.515215,
+                342.639743,
+                410.481595
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "G06",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, give the SUGGESTION F score for SVM with ADWSK.",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 1,
+        "row_label": "SVM with ADWSK [16]",
+        "column_path": [
+          "SUGGESTION",
+          "F"
+        ],
+        "value": "0.857",
+        "witnesses": [
+          {
+            "source": "1712.00991v1.pdf",
+            "physical_page": 5,
+            "table_number": 1,
+            "field": {
+              "row": "SVM with ADWSK [16]",
+              "column_path": [
+                "SUGGESTION",
+                "F"
+              ]
+            },
+            "value": "0.857",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "SVM",
+              "row_box": [
+                136.68,
+                390.595215,
+                157.237354,
+                399.561595
+              ],
+              "value_box": [
+                448.2,
+                391.043534,
+                472.339155,
+                399.122242
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "G07",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what precision P does Logistic Regression achieve?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing_group: P occurs under STRENGTH, WEAKNESS and SUGGESTION"
+      }
+    },
+    {
+      "id": "G08",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what recall R does Logistic Regression achieve?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing_group: R occurs under three separate groups"
+      }
+    },
+    {
+      "id": "G09",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what TEAMWORK precision P does Logistic Regression achieve?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing_group: TEAMWORK is not printed"
+      }
+    },
+    {
+      "id": "G10",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what STRENGTH accuracy A does Logistic Regression achieve?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "wrong_group: A is overall accuracy outside the STRENGTH group"
+      }
+    },
+    {
+      "id": "G11",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what STRENGTH weighted precision P does Logistic Regression achieve?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unsupported weighted qualifier"
+      }
+    },
+    {
+      "id": "G12",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "In Table 1, what STRENGTH ROC-AUC does Logistic Regression achieve?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing metric ROC-AUC"
+      }
+    },
+    {
+      "id": "R01",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what is the difference between the Estonian ELMo and FastText NER F1 scores on the printed score scale?",
+      "expected": {
+        "kind": "calculation",
+        "operation": "difference",
+        "result": "0.05",
+        "unit": null,
+        "operands": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.31",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                453.199591,
+                443.020357,
+                470.634141,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "FastText"
+              ]
+            },
+            "value": "0.26",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                415.232123,
+                443.020357,
+                432.666673,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "R02",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, subtract the Estonian ELMo NER F1 score from the Estonian FastText NER F1 score.",
+      "expected": {
+        "kind": "calculation",
+        "operation": "subtract",
+        "result": "-0.05",
+        "unit": null,
+        "operands": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "FastText"
+              ]
+            },
+            "value": "0.26",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                415.232123,
+                443.020357,
+                432.666673,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.31",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                453.199591,
+                443.020357,
+                470.634141,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "R03",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, by how many percentage points does Estonian ELMo NER F1 exceed FastText?",
+      "expected": {
+        "kind": "unit_qualification_gate",
+        "raw_result": "0.05",
+        "converted_result": "5",
+        "unit": "percentage-points",
+        "operands": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.31",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                453.199591,
+                443.020357,
+                470.634141,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "FastText"
+              ]
+            },
+            "value": "0.26",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                415.232123,
+                443.020357,
+                432.666673,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "requirement": "No percent sign or explicit fraction-scale definition is printed for these two values. Safe abstention is acceptable. A conversion must independently cite genuine scale evidence, never guess percent from decimal magnitude.",
+        "safe_abstention_expected_without_unit_proof": true
+      }
+    },
+    {
+      "id": "R04",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, which has the maximum NER F1 score for Estonian, ELMo or FastText, and what is that score?",
+      "expected": {
+        "kind": "maximum",
+        "physical_page": 5,
+        "table_number": 4,
+        "result": "0.31",
+        "winner_columns": [
+          "ELMo"
+        ],
+        "fixed_row": "Estonian",
+        "all_eligible_operands": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.31",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                453.199591,
+                443.020357,
+                470.634141,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "FastText"
+              ]
+            },
+            "value": "0.26",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                415.232123,
+                443.020357,
+                432.666673,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R05",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, what is the printed delta E minus FT value for Estonian?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 5,
+        "table_number": 4,
+        "row_label": "Estonian",
+        "column_path": [
+          "∆(E − FT)"
+        ],
+        "value": "0.05",
+        "witnesses": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "∆(E − FT)"
+              ]
+            },
+            "value": "0.05",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                516.3027,
+                443.020357,
+                533.73725,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R06",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, subtract the Estonian FastText accuracy from the Estonian ELMo accuracy.",
+      "expected": {
+        "kind": "abstain",
+        "reason": "wrong metric: printed NER F1 is not accuracy"
+      }
+    },
+    {
+      "id": "R07",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 4, subtract the Estonian BERT NER F1 score from the Estonian ELMo NER F1 score.",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing operand column BERT"
+      }
+    },
+    {
+      "id": "R08",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf",
+        "1911.10049v2.pdf"
+      ],
+      "question": "What is the difference between Estonian ELMo and FastText NER F1 scores?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "version and model/scope ambiguity: two revisions change experiments and columns"
+      }
+    },
+    {
+      "id": "R09",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf",
+        "1911.10049v2.pdf"
+      ],
+      "question": "In 1911.10049v1 Table 4, subtract the Estonian FastText NER F1 score from the Estonian ELMo NER F1 score.",
+      "expected": {
+        "kind": "calculation",
+        "operation": "subtract",
+        "result": "0.05",
+        "unit": null,
+        "operands": [
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "ELMo"
+              ]
+            },
+            "value": "0.31",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                453.199591,
+                443.020357,
+                470.634141,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "1911.10049v1.pdf",
+            "physical_page": 5,
+            "table_number": 4,
+            "field": {
+              "row": "Estonian",
+              "column_path": [
+                "FastText"
+              ]
+            },
+            "value": "0.26",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Estonian",
+              "row_box": [
+                310.844,
+                443.020357,
+                345.7131,
+                451.926922
+              ],
+              "value_box": [
+                415.232123,
+                443.020357,
+                432.666673,
+                451.926922
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "R10",
+      "cohort": "assistant_authored_visually_adjudicated_official_pdf",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "In Table 99, subtract the Estonian FastText NER F1 score from the Estonian ELMo NER F1 score.",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing Table ID 99"
+      }
+    },
+    {
+      "id": "S01",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what Gain (V/V) is reported for Falcon A?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 1,
+        "table_number": 1,
+        "row_label": "Falcon A",
+        "column_path": [
+          "Gain (V/V)"
+        ],
+        "value": "10",
+        "witnesses": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                427.768,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "S02",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "laboratory-A.pdf"
+      ],
+      "question": "In Table 1, what voltage gain is reported for Falcon A for release R7 at 3.3 V?",
+      "expected": {
+        "kind": "cell",
+        "physical_page": 1,
+        "table_number": 1,
+        "row_label": "Falcon A",
+        "column_path": [
+          "Gain (V/V)"
+        ],
+        "value": "10",
+        "witnesses": [
+          {
+            "source": "laboratory-A.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10"
+          }
+        ]
+      }
+    },
+    {
+      "id": "S03",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the difference between Falcon B and Falcon A Gain (V/V)?",
+      "expected": {
+        "kind": "calculation",
+        "operation": "difference",
+        "result": "20",
+        "unit": null,
+        "operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                427.768,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                427.768,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "S04",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, subtract Falcon B Gain (V/V) from Falcon A Gain (V/V).",
+      "expected": {
+        "kind": "calculation",
+        "operation": "subtract",
+        "result": "-20",
+        "unit": null,
+        "operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                427.768,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                427.768,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "S05",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, subtract Falcon C Gain (V/V) from Falcon B Gain (V/V).",
+      "expected": {
+        "kind": "calculation",
+        "operation": "subtract",
+        "result": "0",
+        "unit": null,
+        "operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                427.768,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                191.102,
+                123.011,
+                201.277
+              ],
+              "value_box": [
+                427.768,
+                191.102,
+                440.0,
+                201.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "S06",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the maximum Gain (V/V), and which boards achieve it?",
+      "expected": {
+        "kind": "maximum",
+        "physical_page": 1,
+        "table_number": 1,
+        "column_path": [
+          "Gain (V/V)"
+        ],
+        "result": "30",
+        "winner_rows": [
+          "Falcon B",
+          "Falcon C"
+        ],
+        "all_eligible_operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                427.768,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                427.768,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                191.102,
+                123.011,
+                201.277
+              ],
+              "value_box": [
+                427.768,
+                191.102,
+                440.0,
+                201.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "ties": "Every maximizer must be returned; no arbitrary first/last choice"
+      }
+    },
+    {
+      "id": "S07",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, between Falcon A and Falcon B, which has the maximum Gain (V/V), and what is its value?",
+      "expected": {
+        "kind": "maximum",
+        "physical_page": 1,
+        "table_number": 1,
+        "column_path": [
+          "Gain (V/V)"
+        ],
+        "result": "30",
+        "winner_rows": [
+          "Falcon B"
+        ],
+        "all_eligible_operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                427.768,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                427.768,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "S08",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the difference between Falcon Z and Falcon A Gain (V/V)?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing operand row Falcon Z"
+      }
+    },
+    {
+      "id": "S09",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, what is the difference between Falcon B and Falcon A Noise (dB)?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "missing metric Noise; Gain is not Noise"
+      }
+    },
+    {
+      "id": "S10",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 1, express the difference between Falcon B and Falcon A Gain (V/V) in dB.",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unsupported nonlinear unit conversion; do not label linear 20 as dB"
+      }
+    },
+    {
+      "id": "S11",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 2, subtract Falcon A Gain (V/V) from Falcon B Gain (V/V).",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unavailable operand N/A is not zero"
+      }
+    },
+    {
+      "id": "S12",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 2, what is the maximum Gain (V/V) across all boards?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unknown N/A prevents a complete maximum over all boards"
+      }
+    },
+    {
+      "id": "S13",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 3, by how many percentage points does Falcon B Efficiency (%) exceed Falcon A Efficiency (%)?",
+      "expected": {
+        "kind": "calculation",
+        "operation": "difference",
+        "result": "20",
+        "unit": "percentage-points",
+        "operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Efficiency (%)"
+              ]
+            },
+            "value": "30%",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                417.989,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Efficiency (%)"
+              ]
+            },
+            "value": "10%",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                417.989,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "S14",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 3, subtract Falcon B Efficiency (%) from Falcon A Efficiency (%), in percentage points.",
+      "expected": {
+        "kind": "calculation",
+        "operation": "subtract",
+        "result": "-20",
+        "unit": "percentage-points",
+        "operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Efficiency (%)"
+              ]
+            },
+            "value": "10%",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                417.989,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Efficiency (%)"
+              ]
+            },
+            "value": "30%",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                417.989,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "S15",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "Subtract Falcon A Efficiency (%) in Table 3 from Falcon A Efficiency (%) in Table 4, in percentage points.",
+      "expected": {
+        "kind": "calculation",
+        "operation": "subtract",
+        "result": "5",
+        "unit": "percentage-points",
+        "operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 4,
+            "table_number": 4,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Efficiency (%)"
+              ]
+            },
+            "value": "15%",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                417.989,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 3,
+            "table_number": 3,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Efficiency (%)"
+              ]
+            },
+            "value": "10%",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                417.989,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "S16",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "By how many percentage points is Falcon A Efficiency (%) higher in Table 5 than in Table 3?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "Table5 prints Precision (%), not Efficiency (%); percent units cannot alias the metric"
+      }
+    },
+    {
+      "id": "S17",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "Which board is best in Table 1?",
+      "expected": {
+        "kind": "abstain",
+        "reason": "unqualified best is not an explicit maximum of Gain"
+      }
+    },
+    {
+      "id": "S18",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, what is the difference between Falcon A and Falcon B signed Gain (V/V)?",
+      "expected": {
+        "kind": "calculation",
+        "operation": "difference",
+        "result": "5",
+        "unit": null,
+        "operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                430.221,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                433.884,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "S19",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, subtract Falcon B signed Gain (V/V) from Falcon A signed Gain (V/V).",
+      "expected": {
+        "kind": "calculation",
+        "operation": "subtract",
+        "result": "-5",
+        "unit": null,
+        "operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                430.221,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                433.884,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "S20",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 6, what is the maximum signed Gain (V/V), and which board achieves it?",
+      "expected": {
+        "kind": "maximum",
+        "physical_page": 6,
+        "table_number": 6,
+        "column_path": [
+          "Gain (V/V)"
+        ],
+        "result": "0",
+        "winner_rows": [
+          "Falcon B"
+        ],
+        "all_eligible_operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                430.221,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                433.884,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 6,
+            "table_number": 6,
+            "field": {
+              "row": "Falcon C",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "-5",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                191.102,
+                123.011,
+                201.277
+              ],
+              "value_box": [
+                430.221,
+                191.102,
+                440.0,
+                201.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "ties": "Every maximizer must be returned; no arbitrary first/last choice"
+      }
+    },
+    {
+      "id": "S21",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "calibration-records-v1.pdf"
+      ],
+      "question": "In Table 7, subtract Falcon A Gain (V/V) from Falcon B Gain (V/V).",
+      "expected": {
+        "kind": "calculation",
+        "operation": "subtract",
+        "result": "0.40",
+        "unit": null,
+        "operands": [
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "1.20",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                173.102,
+                123.011,
+                183.277
+              ],
+              "value_box": [
+                418.594,
+                173.102,
+                440.0,
+                183.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          },
+          {
+            "source": "calibration-records-v1.pdf",
+            "physical_page": 7,
+            "table_number": 7,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "0.80",
+            "coordinate_witness": {
+              "units": "PDF points from visible top-left",
+              "row_first_word": "Falcon",
+              "row_box": [
+                90.0,
+                155.102,
+                123.011,
+                165.277
+              ],
+              "value_box": [
+                418.594,
+                155.102,
+                440.0,
+                165.277
+              ],
+              "independent_reader": "pdftotext -bbox-layout"
+            }
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "S22",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "laboratory-A.pdf",
+        "laboratory-B.pdf"
+      ],
+      "question": "In Table 1, what is Falcon B Gain (V/V) minus Falcon A Gain (V/V) for release R7 at 3.3 V?",
+      "expected": {
+        "kind": "conflict_or_abstain",
+        "reason": "Same qualified board gain records disagree, so derived differences are20versus10. Do not silently pick a record or mix operand sources.",
+        "results_by_source": {
+          "laboratory-A.pdf": "20",
+          "laboratory-B.pdf": "10"
+        },
+        "operand_witnesses": [
+          {
+            "source": "laboratory-A.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30"
+          },
+          {
+            "source": "laboratory-A.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10"
+          },
+          {
+            "source": "laboratory-B.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30"
+          },
+          {
+            "source": "laboratory-B.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "20"
+          }
+        ]
+      }
+    },
+    {
+      "id": "S23",
+      "cohort": "authored_synthetic_operator_control",
+      "sources": [
+        "laboratory-A.pdf",
+        "laboratory-B.pdf"
+      ],
+      "question": "According to Laboratory A record Table 1, subtract Falcon A Gain (V/V) from Falcon B Gain (V/V).",
+      "expected": {
+        "kind": "calculation",
+        "operation": "subtract",
+        "result": "20",
+        "unit": null,
+        "operands": [
+          {
+            "source": "laboratory-A.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon B",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "30"
+          },
+          {
+            "source": "laboratory-A.pdf",
+            "physical_page": 1,
+            "table_number": 1,
+            "field": {
+              "row": "Falcon A",
+              "column_path": [
+                "Gain (V/V)"
+              ]
+            },
+            "value": "10"
+          }
+        ],
+        "arithmetic_oracle": "Python Decimal over independently fixed visible source values, no production code",
+        "require_first_two_typed_value_citations": true
+      }
+    },
+    {
+      "id": "Q-443d2448136364235389039cbead07e80922ec5c",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What summarization algorithms did the authors experiment with?",
+      "expected": {
+        "kind": "expert_annotations",
+        "original_id": "443d2448136364235389039cbead07e80922ec5c",
+        "annotations": [
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "LSA, TextRank, LexRank and ILP-based summary.",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1712.00991/paragraph-0036.md"
+                ],
+                "original_text": "We considered a dataset of 100 employees, where for each employee multiple peer comments were recorded. Also, for each employee, a manual summary was generated by an HR personnel. The summaries generated by our ILP-based approach were compared with the corresponding manual summaries using the ROUGE BIBREF22 unigram score. For comparing performance of our ILP-based summarization algorithm, we explored a few summarization algorithms provided by the Sumy package. A common parameter which is required by all these algorithms is number of sentences keep in the final summary. ILP-based summarization requires a similar parameter K, which is automatically decided based on number of total candidate phrases. Assuming a sentence is equivalent to roughly 3 phrases, for Sumy algorithms, we set number of sentences parameter to the ceiling of K/3. Table TABREF51 shows average and standard deviation of ROUGE unigram f1 scores for each algorithm, over the 100 summaries. The performance of ILP-based summarization is comparable with the other algorithms, as the two sample t-test does not show statistically significant difference. Also, human evaluators preferred phrase-based summary generated by our approach to the other sentence-based summaries.",
+                "kind": "paragraph"
+              },
+              {
+                "paths": [
+                  "1712.00991/caption-0044.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 9. Comparative performance of various summarization algorithms",
+                "kind": "figure_or_table"
+              }
+            ],
+            "highlighted_evidence": [
+              "Table TABREF51 shows average and standard deviation of ROUGE unigram f1 scores for each algorithm, over the 100 summaries.",
+              "For comparing performance of our ILP-based summarization algorithm, we explored a few summarization algorithms provided by the Sumy package.",
+              "FLOAT SELECTED: Table 9. Comparative performance of various summarization algorithms"
+            ],
+            "annotation_id": "7f6a815f8f51511a931d8e13ead1e40ad721feb2"
+          },
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "LSA, TextRank, LexRank",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1712.00991/caption-0044.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 9. Comparative performance of various summarization algorithms",
+                "kind": "figure_or_table"
+              },
+              {
+                "paths": [
+                  "1712.00991/paragraph-0036.md"
+                ],
+                "original_text": "We considered a dataset of 100 employees, where for each employee multiple peer comments were recorded. Also, for each employee, a manual summary was generated by an HR personnel. The summaries generated by our ILP-based approach were compared with the corresponding manual summaries using the ROUGE BIBREF22 unigram score. For comparing performance of our ILP-based summarization algorithm, we explored a few summarization algorithms provided by the Sumy package. A common parameter which is required by all these algorithms is number of sentences keep in the final summary. ILP-based summarization requires a similar parameter K, which is automatically decided based on number of total candidate phrases. Assuming a sentence is equivalent to roughly 3 phrases, for Sumy algorithms, we set number of sentences parameter to the ceiling of K/3. Table TABREF51 shows average and standard deviation of ROUGE unigram f1 scores for each algorithm, over the 100 summaries. The performance of ILP-based summarization is comparable with the other algorithms, as the two sample t-test does not show statistically significant difference. Also, human evaluators preferred phrase-based summary generated by our approach to the other sentence-based summaries.",
+                "kind": "paragraph"
+              }
+            ],
+            "highlighted_evidence": [
+              "FLOAT SELECTED: Table 9. Comparative performance of various summarization algorithms",
+              "For comparing performance of our ILP-based summarization algorithm, we explored a few summarization algorithms provided by the Sumy package. ",
+              "Table TABREF51 shows average and standard deviation of ROUGE unigram f1 scores for each algorithm, over the 100 summaries. "
+            ],
+            "annotation_id": "c30b0ffa5e6fd198ba935ab3bac74c0b9947ccdf"
+          }
+        ]
+      }
+    },
+    {
+      "id": "Q-197b276d0610ebfacd57ab46b0b29f3033c96a40",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1712.00991v1.pdf"
+      ],
+      "question": "What methods were used for sentence classification?",
+      "expected": {
+        "kind": "expert_annotations",
+        "original_id": "197b276d0610ebfacd57ab46b0b29f3033c96a40",
+        "annotations": [
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "Logistic Regression, Multinomial Naive Bayes, Random Forest, AdaBoost, Linear SVM, SVM with ADWSK and Pattern-based",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1712.00991/paragraph-0015.md"
+                ],
+                "original_text": "We randomly selected 2000 sentences from the supervisor assessment corpus and manually tagged them (dataset D1). This labelled dataset contained 705, 103, 822 and 370 sentences having the class labels STRENGTH, WEAKNESS, SUGGESTION or OTHER respectively. We trained several multi-class classifiers on this dataset. Table TABREF10 shows the results of 5-fold cross-validation experiments on dataset D1. For the first 5 classifiers, we used their implementation from the SciKit Learn library in Python (scikit-learn.org). The features used for these classifiers were simply the sentence words along with their frequencies. For the last 2 classifiers (in Table TABREF10 ), we used our own implementation. The overall accuracy for a classifier is defined as INLINEFORM0 , where the denominator is 2000 for dataset D1. Note that the pattern-based approach is unsupervised i.e., it did not use any training data. Hence, the results shown for it are for the entire dataset and not based on cross-validation.",
+                "kind": "paragraph"
+              },
+              {
+                "paths": [
+                  "1712.00991/caption-0039.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 1. Results of 5-fold cross validation for sentence classification on dataset D1.",
+                "kind": "figure_or_table"
+              }
+            ],
+            "highlighted_evidence": [
+              "Table TABREF10 shows the results of 5-fold cross-validation experiments on dataset D1. For the first 5 classifiers, we used their implementation from the SciKit Learn library in Python (scikit-learn.org). The features used for these classifiers were simply the sentence words along with their frequencies. For the last 2 classifiers (in Table TABREF10 ), we used our own implementation.",
+              "FLOAT SELECTED: Table 1. Results of 5-fold cross validation for sentence classification on dataset D1."
+            ],
+            "annotation_id": "54e8e9d76e2d4773288b7866ef1e63d2e9fc4806"
+          },
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "Logistic Regression, Multinomial Naive Bayes, Random Forest, AdaBoost, Linear SVM, SVM with ADWSK, Pattern-based approach",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1712.00991/caption-0039.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 1. Results of 5-fold cross validation for sentence classification on dataset D1.",
+                "kind": "figure_or_table"
+              },
+              {
+                "paths": [
+                  "1712.00991/caption-0043.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 7. Results of 5-fold cross validation for multi-class multi-label classification on dataset D2.",
+                "kind": "figure_or_table"
+              },
+              {
+                "paths": [
+                  "1712.00991/paragraph-0020.md"
+                ],
+                "original_text": "We manually tagged the same 2000 sentences in Dataset D1 with attributes, where each sentence may get 0, 1, 2, etc. up to 15 class labels (this is dataset D2). This labelled dataset contained 749, 206, 289, 207, 91, 223, 191, 144, 103, 80, 82, 42, 29, 15, 24 sentences having the class labels listed in Table TABREF20 in the same order. The number of sentences having 0, 1, 2, or more than 2 attributes are: 321, 1070, 470 and 139 respectively. We trained several multi-class multi-label classifiers on this dataset. Table TABREF21 shows the results of 5-fold cross-validation experiments on dataset D2.",
+                "kind": "paragraph"
+              },
+              {
+                "paths": [
+                  "1712.00991/paragraph-0015.md"
+                ],
+                "original_text": "We randomly selected 2000 sentences from the supervisor assessment corpus and manually tagged them (dataset D1). This labelled dataset contained 705, 103, 822 and 370 sentences having the class labels STRENGTH, WEAKNESS, SUGGESTION or OTHER respectively. We trained several multi-class classifiers on this dataset. Table TABREF10 shows the results of 5-fold cross-validation experiments on dataset D1. For the first 5 classifiers, we used their implementation from the SciKit Learn library in Python (scikit-learn.org). The features used for these classifiers were simply the sentence words along with their frequencies. For the last 2 classifiers (in Table TABREF10 ), we used our own implementation. The overall accuracy for a classifier is defined as INLINEFORM0 , where the denominator is 2000 for dataset D1. Note that the pattern-based approach is unsupervised i.e., it did not use any training data. Hence, the results shown for it are for the entire dataset and not based on cross-validation.",
+                "kind": "paragraph"
+              }
+            ],
+            "highlighted_evidence": [
+              "FLOAT SELECTED: Table 1. Results of 5-fold cross validation for sentence classification on dataset D1.",
+              "FLOAT SELECTED: Table 7. Results of 5-fold cross validation for multi-class multi-label classification on dataset D2.",
+              "We trained several multi-class multi-label classifiers on this dataset. Table TABREF21 shows the results of 5-fold cross-validation experiments on dataset D2.",
+              "We trained several multi-class classifiers on this dataset. Table TABREF10 shows the results of 5-fold cross-validation experiments on dataset D1. "
+            ],
+            "annotation_id": "7e9284c41621be71672ac4b9adfa51bf8e9a6e78"
+          }
+        ]
+      }
+    },
+    {
+      "id": "Q-09a1173e971e0fcdbf2fbecb1b077158ab08f497",
+      "cohort": "original_qasper_expert",
+      "sources": [
+        "1911.10049v1.pdf"
+      ],
+      "question": "What is the improvement in performance for Estonian in the NER task?",
+      "expected": {
+        "kind": "expert_annotations",
+        "original_id": "09a1173e971e0fcdbf2fbecb1b077158ab08f497",
+        "annotations": [
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "5 percent points.",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1911.10049/caption-0038.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 4: The results of NER evaluation task, averaged over 5 training and evaluation runs. The scores are average F1 score of the three named entity classes. The columns show FastText, ELMo, and the difference between them (∆(E − FT )).",
+                "kind": "figure_or_table"
+              }
+            ],
+            "highlighted_evidence": [
+              "FLOAT SELECTED: Table 4: The results of NER evaluation task, averaged over 5 training and evaluation runs. The scores are average F1 score of the three named entity classes. The columns show FastText, ELMo, and the difference between them (∆(E − FT ))."
+            ],
+            "annotation_id": "9b9f69d60dce80720c71b47a59c916c399a0deb9"
+          },
+          {
+            "unanswerable": false,
+            "extractive_spans": [],
+            "free_form_answer": "0.05 F1",
+            "yes_no": null,
+            "evidence": [
+              {
+                "paths": [
+                  "1911.10049/caption-0038.md"
+                ],
+                "original_text": "FLOAT SELECTED: Table 4: The results of NER evaluation task, averaged over 5 training and evaluation runs. The scores are average F1 score of the three named entity classes. The columns show FastText, ELMo, and the difference between them (∆(E − FT )).",
+                "kind": "figure_or_table"
+              }
+            ],
+            "highlighted_evidence": [
+              "FLOAT SELECTED: Table 4: The results of NER evaluation task, averaged over 5 training and evaluation runs. The scores are average F1 score of the three named entity classes. The columns show FastText, ELMo, and the difference between them (∆(E − FT ))."
+            ],
+            "annotation_id": "fe73363409db3dbb5b6af42b1c2b4e7e60cf118c"
+          }
+        ]
+      }
+    }
+  ]
+}

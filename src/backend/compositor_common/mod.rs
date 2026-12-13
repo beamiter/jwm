@@ -13,13 +13,17 @@ pub(crate) mod capture_veil;
 pub(crate) mod celestial_catalog;
 #[cfg(feature = "x11-backends")]
 pub(crate) mod celestial_layout;
+pub(crate) mod client_edges;
 pub(crate) mod debug_hud;
 #[cfg(feature = "x11-backends")]
 pub(crate) mod deep_sky;
 pub(crate) mod dynamic_island;
+pub mod dynamic_wallpaper;
 pub mod effects;
 pub mod event_coalescer;
 pub mod expose;
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+pub mod frame_clock;
 pub(crate) mod genie;
 pub(crate) mod image_source;
 #[cfg(feature = "x11-backends")]

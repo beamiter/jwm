@@ -1,18 +1,308 @@
 //! Search the current directory snapshot without reordering its rows.
+pub(crate) mod filters;
+
+use crate::listing_preview::ScrollOffsets;
 use crate::row_model::FileRowModel;
 use crate::selection::PrimarySelectionExt;
 use crate::{Browser, Shared};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4::{gio, glib};
-use jwm_file_core::{Cancellation, FileEntry, NameQuery};
+use jwm_file_core::{Cancellation, FileEntry, FileKind, NameQuery};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    ffi::OsStr,
+    path::Path,
     rc::{Rc, Weak},
     sync::Arc,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum KindFilter {
+    #[default]
+    All,
+    Regular,
+    Tagged,
+    Folders,
+    Images,
+    Documents,
+    Code,
+    Archives,
+    Media,
+}
+
+impl KindFilter {
+    const ALL: [(Self, &'static str, &'static str); 8] = [
+        (Self::All, "全部", "jwm-files-filter-kind-all"),
+        (Self::Tagged, "已加标签", "jwm-files-filter-kind-tagged"),
+        (Self::Folders, "文件夹", "jwm-files-filter-kind-folders"),
+        (Self::Images, "图片", "jwm-files-filter-kind-images"),
+        (Self::Documents, "文档", "jwm-files-filter-kind-documents"),
+        (Self::Code, "代码", "jwm-files-filter-kind-code"),
+        (Self::Archives, "压缩包", "jwm-files-filter-kind-archives"),
+        (Self::Media, "音视频", "jwm-files-filter-kind-media"),
+    ];
+
+    pub(crate) fn matches(self, entry: &FileEntry) -> bool {
+        self.matches_name(Path::new(&entry.name), entry.kind)
+    }
+
+    fn matches_name(self, name: &Path, kind: FileKind) -> bool {
+        match self {
+            // The tag predicate uses the captured store in filters::Criteria.
+            Self::All | Self::Tagged => true,
+            Self::Regular => kind == FileKind::Regular,
+            Self::Folders => kind == FileKind::Directory,
+            Self::Images | Self::Documents | Self::Code | Self::Archives | Self::Media => {
+                if kind != FileKind::Regular {
+                    return false;
+                }
+                let ext = name.extension().and_then(OsStr::to_str).unwrap_or_default();
+                let lower;
+                let ext = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+                    lower = ext.to_ascii_lowercase();
+                    lower.as_str()
+                } else {
+                    ext
+                };
+                match self {
+                    Self::Images => matches!(
+                        ext,
+                        "png"
+                            | "jpg"
+                            | "jpeg"
+                            | "gif"
+                            | "webp"
+                            | "avif"
+                            | "heic"
+                            | "svg"
+                            | "bmp"
+                            | "tif"
+                            | "tiff"
+                    ),
+                    Self::Documents => matches!(
+                        ext,
+                        "pdf"
+                            | "md"
+                            | "markdown"
+                            | "txt"
+                            | "rtf"
+                            | "doc"
+                            | "docx"
+                            | "odt"
+                            | "epub"
+                            | "csv"
+                            | "tsv"
+                            | "xls"
+                            | "xlsx"
+                            | "ods"
+                            | "ppt"
+                            | "pptx"
+                            | "odp"
+                    ),
+                    Self::Code => matches!(
+                        ext,
+                        "rs" | "py"
+                            | "go"
+                            | "sh"
+                            | "bash"
+                            | "zsh"
+                            | "c"
+                            | "h"
+                            | "cpp"
+                            | "hpp"
+                            | "cc"
+                            | "js"
+                            | "jsx"
+                            | "ts"
+                            | "tsx"
+                            | "java"
+                            | "kt"
+                            | "swift"
+                            | "css"
+                            | "scss"
+                            | "html"
+                            | "xml"
+                            | "json"
+                            | "toml"
+                            | "yaml"
+                            | "yml"
+                            | "sql"
+                            | "lua"
+                            | "rb"
+                    ),
+                    Self::Archives => matches!(
+                        ext,
+                        "zip"
+                            | "7z"
+                            | "rar"
+                            | "tar"
+                            | "tgz"
+                            | "gz"
+                            | "bz2"
+                            | "tbz"
+                            | "tbz2"
+                            | "xz"
+                            | "txz"
+                            | "zst"
+                    ),
+                    Self::Media => matches!(
+                        ext,
+                        "mp3"
+                            | "flac"
+                            | "aac"
+                            | "m4a"
+                            | "wav"
+                            | "ogg"
+                            | "opus"
+                            | "mp4"
+                            | "mkv"
+                            | "mov"
+                            | "webm"
+                            | "avi"
+                            | "m4v"
+                            | "mpeg"
+                    ),
+                    Self::All | Self::Regular | Self::Tagged | Self::Folders => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+// Only UI choices belong to a tab. Results and queued actions are scoped to
+// one scan, and the explicit on-disk tab snapshot never includes search text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TabState {
+    open: bool,
+    text: String,
+    live: bool,
+    filter: filters::Filter,
+    expanded: bool,
+}
+
+impl TabState {
+    pub(super) fn needs_projection(&self) -> bool {
+        self.open
+            && (self.filter != filters::Filter::default()
+                || (self.live && !self.text.trim().is_empty()))
+    }
+}
+
+/// The visible listing is an ordered subset of exactly one directory scan.
+/// Keep original positions so changing filters never reuses visible row numbers.
+pub(super) struct FilteredView {
+    pub(super) full: Arc<Vec<FileEntry>>,
+    rows: Vec<usize>,
+    pub(super) deferred: Option<gtk::Bitset>,
+    pub(super) scroll: Option<ScrollOffsets>,
+}
+
+impl FilteredView {
+    pub(super) fn defer(
+        browser: &mut Browser,
+        restore: Option<gtk::Bitset>,
+        scroll: Option<ScrollOffsets>,
+    ) {
+        // Never expose nonmatching rows to Ctrl+A while the new scan is being
+        // filtered. Restore positions from this scan after filtering finishes.
+        browser.folder_filter = Some(Self {
+            full: std::mem::take(&mut browser.entries),
+            rows: Vec::new(),
+            deferred: restore,
+            scroll,
+        });
+    }
+
+    fn original_selection(&self, selected: &gtk::Bitset) -> gtk::Bitset {
+        if let Some(deferred) = &self.deferred {
+            return deferred.clone();
+        }
+        let original = gtk::Bitset::new_empty();
+        for row in crate::selection::positions(selected) {
+            if let Some(&source) = self.rows.get(row as usize)
+                && let Ok(source) = u32::try_from(source)
+            {
+                original.add(source);
+            }
+        }
+        original
+    }
+}
+
+fn visible_selection(rows: &[usize], selected: &gtk::Bitset) -> gtk::Bitset {
+    let visible = gtk::Bitset::new_empty();
+    if selected.size() > rows.len() as u64 / 8 {
+        for (i, &source) in rows.iter().enumerate() {
+            if selected.contains(source as u32) {
+                visible.add(i as u32);
+            }
+        }
+    } else {
+        for source in crate::selection::positions(selected) {
+            if let Ok(i) = rows.binary_search(&(source as usize)) {
+                visible.add(i as u32);
+            }
+        }
+    }
+    visible
+}
+
+enum QueryResult {
+    Found(Vec<usize>),
+    Filtered(filters::Projection),
+}
+
+fn run_query(
+    source: &Arc<Vec<FileEntry>>,
+    query: Option<NameQuery>,
+    candidates: Option<Vec<usize>>,
+    criteria: Option<filters::Criteria>,
+    cancel: &Cancellation,
+) -> Result<QueryResult, jwm_file_core::ListError> {
+    let rows = query
+        .map(|query| match candidates {
+            Some(rows) => query.matching_rows_within(source, &rows, cancel),
+            None => query.matching_rows(source, cancel),
+        })
+        .transpose()?;
+    match criteria {
+        Some(criteria) => criteria
+            .project(source, rows, cancel)
+            .map(QueryResult::Filtered),
+        None => Ok(QueryResult::Found(rows.unwrap_or_default())),
+    }
+}
+
+enum MatchRows {
+    Found(Vec<usize>),
+    Visible(usize),
+}
+
+impl MatchRows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Found(rows) => rows.len(),
+            Self::Visible(count) => *count,
+        }
+    }
+
+    fn position(&self, index: usize) -> usize {
+        match self {
+            Self::Found(rows) => rows[index],
+            Self::Visible(_) => index,
+        }
+    }
+
+    fn bitset(&self, count: u32) -> Option<gtk::Bitset> {
+        match self {
+            Self::Found(rows) => matching_bitset(rows, count),
+            Self::Visible(n) if *n == count as usize => Some(gtk::Bitset::new_range(0, count)),
+            Self::Visible(_) => None,
+        }
+    }
+}
+
 struct Target {
     entries: Arc<Vec<FileEntry>>,
     text: String,
@@ -43,7 +333,7 @@ struct Pending {
 
 struct Matches {
     target: Target,
-    rows: Vec<usize>,
+    rows: MatchRows,
     cursor: Option<usize>,
 }
 
@@ -52,6 +342,7 @@ struct Requests {
     generation: u64,
     pending: Option<Pending>,
     matches: Option<Matches>,
+    refinement: Option<Matches>,
 }
 
 #[cfg(test)]
@@ -63,6 +354,12 @@ struct QueryPause {
 #[cfg(test)]
 thread_local! {
     static PAUSE_NEXT_QUERY: RefCell<Option<QueryPause>> = const { RefCell::new(None) };
+    static REFINEMENT_WITNESS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn take_refinement_witness() -> Option<usize> {
+    REFINEMENT_WITNESS.with(std::cell::Cell::take)
 }
 
 #[cfg(test)]
@@ -87,12 +384,72 @@ pub(super) struct Finder {
     next: gtk::Button,
     prev: gtk::Button,
     select_matches: gtk::Button,
+    filter_mode: gtk::ToggleButton,
+    clear_filter: gtk::Button,
+    kind_filter: Cell<KindFilter>,
+    chips: Vec<(KindFilter, gtk::ToggleButton)>,
+    extra: filters::Controls,
+    clearing: Cell<bool>,
     selection: gtk::MultiSelection,
-    list: glib::WeakRef<gtk::Widget>,
-    grid: glib::WeakRef<gtk::Widget>,
+    views: glib::WeakRef<gtk::Stack>,
 }
 
 impl Finder {
+    fn controls(&self) -> TabState {
+        TabState {
+            open: self.bar.reveals_child(),
+            text: self.entry.text().into(),
+            live: self.filter_mode.is_active(),
+            filter: self.filter(),
+            expanded: self.extra.toggle.is_active(),
+        }
+    }
+
+    fn remember_tab(&self) {
+        if self.clearing.get() {
+            return;
+        }
+        if let Some(state) = self.browser.upgrade() {
+            let mut browser = state.borrow_mut();
+            if browser.tabs.active().remote.is_none() {
+                browser.tabs.active_mut().finder = self.controls();
+            }
+        }
+    }
+
+    fn select_kind(&self, selected: KindFilter) {
+        if let Some((_, chip)) = self.chips.iter().find(|(kind, _)| *kind == selected) {
+            chip.set_active(true);
+        }
+    }
+
+    pub(super) fn activate_tab(&self) {
+        self.reset();
+        let Some(state) = self.browser.upgrade() else {
+            return;
+        };
+        let saved = state.borrow().tabs.active().finder.clone();
+        if self.controls() == saved {
+            return;
+        }
+        self.clearing.set(true);
+        self.bar.set_reveal_child(saved.open);
+        self.filter_mode.set_active(saved.live);
+        self.select_kind(saved.filter.kind);
+        self.extra.set(saved.filter);
+        self.extra.toggle.set_active(saved.expanded);
+        self.entry.set_text(&saved.text);
+        self.clearing.set(false);
+        self.sync_clear_button();
+        self.info.set_text("请等待目录加载完成。");
+    }
+
+    pub(crate) fn recursive_seed(&self) -> Option<(String, filters::Filter)> {
+        let saved = self.controls();
+        (saved.open && (!saved.text.is_empty() || saved.filter != filters::Filter::default()))
+            .then_some((saved.text, saved.filter))
+    }
+
     pub(super) fn cancel_pending_selection(&self) {
         if let Some(pending) = self.requests.borrow_mut().pending.as_mut() {
             pending.intent = None;
@@ -100,11 +457,22 @@ impl Finder {
     }
 
     fn reset(&self) -> u64 {
+        self.reset_requests(false)
+    }
+
+    fn reset_requests(&self, edited: bool) -> u64 {
         let mut r = self.requests.borrow_mut();
         if let Some(pending) = r.pending.take() {
             pending.cancel.cancel();
         }
-        r.matches = None;
+        if edited {
+            if let Some(matches) = r.matches.take() {
+                r.refinement = (matches.rows.len() <= 1024).then_some(matches);
+            }
+        } else {
+            r.matches = None;
+            r.refinement = None;
+        }
         r.generation = r.generation.wrapping_add(1);
         let generation = r.generation;
         drop(r);
@@ -115,10 +483,143 @@ impl Finder {
         generation
     }
 
-    fn close(&self) {
+    fn clear(&self) {
         self.reset();
+        self.clearing.set(true);
+        self.filter_mode.set_active(false);
+        self.select_kind(KindFilter::All);
+        self.extra.clear();
+        self.entry.set_text("");
+        self.clearing.set(false);
+        self.remember_tab();
+        self.restore_unfiltered();
+        self.info.set_text("输入文件名中的文字。");
+        self.sync_clear_button();
+    }
+
+    fn close(&self) {
         self.bar.set_reveal_child(false);
+        self.clear();
+        self.extra.toggle.set_active(false);
         self.focus_primary();
+    }
+
+    fn sync_clear_button(&self) {
+        self.clear_filter
+            .set_visible(self.filtering_active() || !self.entry.text().is_empty());
+    }
+
+    fn filter(&self) -> filters::Filter {
+        self.extra.read(self.kind_filter.get())
+    }
+
+    fn filtering_active(&self) -> bool {
+        self.filter_mode.is_active() || self.filter() != filters::Filter::default()
+    }
+
+    fn needs_projection(&self) -> bool {
+        self.controls().needs_projection()
+    }
+
+    fn filter_changed(self: &Rc<Self>) {
+        if self.clearing.get() {
+            return;
+        }
+        self.remember_tab();
+        self.extra.sync();
+        self.sync_clear_button();
+        self.reset();
+        self.query(None);
+    }
+
+    // Only the visible listing and the directory snapshot that produced it
+    // share these indices. Navigation drops the mapping before changing rows.
+    fn swap_projection(&self, next: Option<filters::Projection>) -> Option<Arc<Vec<FileEntry>>> {
+        let state = self.browser.upgrade()?;
+        let model = self.selection.model().and_downcast::<FileRowModel>()?;
+        let (entries, selection, scroll) = {
+            let mut browser = state.borrow_mut();
+            if !model.represents(&browser.entries) {
+                return None;
+            }
+            if browser.folder_filter.is_none() && next.is_none() {
+                return Some(browser.entries.clone());
+            }
+            let selected = self.selection.selection();
+            let (full, original, scroll) = match browser.folder_filter.take() {
+                Some(view) => {
+                    let rows = view.original_selection(&selected);
+                    (view.full, rows, view.scroll)
+                }
+                None => (browser.entries.clone(), selected, None),
+            };
+            if !full.is_empty() {
+                if next.as_ref().is_some_and(|result| result.rows.is_empty()) {
+                    browser.empty_folder.show_no_matches();
+                } else {
+                    browser.empty_folder.hide();
+                }
+            }
+            let (entries, selection) = if let Some(next) = next {
+                let restored = visible_selection(&next.rows, &original);
+                browser.folder_filter = Some(FilteredView {
+                    full,
+                    rows: next.rows,
+                    deferred: None,
+                    scroll: None,
+                });
+                (next.entries, restored)
+            } else {
+                (full, original)
+            };
+            if Arc::ptr_eq(&browser.entries, &entries) {
+                return Some(entries);
+            }
+            browser.entries = entries.clone();
+            (entries, selection, scroll.zip(browser.active_scan))
+        };
+        // items_changed synchronously notifies the inspector and selection
+        // actions, which must already see the same rows as the list model.
+        model.replace_filtered(entries.clone());
+        if !model.represents(&entries) {
+            return None;
+        }
+        if !selection.is_empty() {
+            self.selection.set_selection(&selection, &selection);
+        }
+        if let Some((offsets, id)) = scroll {
+            self.restore_offsets(offsets, id);
+        }
+        Some(entries)
+    }
+
+    // The projected rows may arrive several frames after a tab switch. Wait
+    // for the final model, then abandon the scroll if the user moved on.
+    pub(super) fn restore_offsets(&self, offsets: ScrollOffsets, id: jwm_file_core::ScanId) {
+        let (Some(state), Some(views)) = (self.browser.upgrade(), self.views.upgrade()) else {
+            return;
+        };
+        let selected = self.selection.selection();
+        let selection = self.selection.downgrade();
+        let state = state.borrow();
+        let entries = Arc::downgrade(&state.entries);
+        let browser = self.browser.clone();
+        state
+            .listing_preview
+            .restore_offsets(&views, offsets, move || {
+                browser.upgrade().is_some_and(|state| {
+                    let state = state.borrow();
+                    state.active_scan == Some(id)
+                        && state.pending.is_none()
+                        && entries.ptr_eq(&Arc::downgrade(&state.entries))
+                }) && selection
+                    .upgrade()
+                    .is_some_and(|selection| selected.equals(&selection.selection()))
+            });
+    }
+
+    fn restore_unfiltered(&self) {
+        self.swap_projection(None);
     }
 
     fn committed_entries(&self) -> Option<Arc<Vec<FileEntry>>> {
@@ -135,29 +636,50 @@ impl Finder {
         .then(|| browser.entries.clone())
     }
 
-    pub(super) fn snapshot_changed(self: &Rc<Self>) {
+    pub(super) fn snapshot_changed(self: &Rc<Self>, revealing: bool) {
+        self.activate_tab();
         if self.bar.reveals_child() {
-            self.reset();
-            self.query(None);
+            // Explicit reveal receipts and scroll anchors refer to full rows.
+            if revealing && self.filtering_active() {
+                self.clear();
+            } else {
+                self.query(None);
+            }
         }
     }
 
     fn query(self: &Rc<Self>, intent: Option<Intent>) {
-        if !self.bar.reveals_child() {
+        if self.clearing.get() || !self.bar.reveals_child() {
             return;
         }
         let text = self.entry.text();
-        let Some(query) = NameQuery::parse(text.as_str()) else {
+        let projecting = self.needs_projection();
+        if !projecting {
+            self.restore_unfiltered();
+        }
+        let query = NameQuery::parse(text.as_str());
+        if query.is_none() && !text.trim().is_empty() {
             self.reset();
-            self.info.set_text("输入文件名中的文字。");
+            self.info
+                .set_text(&format!("查找文字不能超过 {} 字节", NameQuery::MAX_BYTES));
+            self.info.add_css_class("jwm-find-empty");
             return;
-        };
+        }
+        if query.is_none() && !projecting {
+            self.reset();
+            self.info.set_text(if self.filter_mode.is_active() {
+                "输入文字或选择条件以筛选"
+            } else {
+                "输入文件名中的文字。"
+            });
+            return;
+        }
         let Some(entries) = self.committed_entries() else {
             self.reset();
             self.info.set_text("请等待目录加载完成，再按回车查找。");
             return;
         };
-        {
+        let candidates = {
             let mut requests = self.requests.borrow_mut();
             if let Some(pending) = requests.pending.as_mut()
                 && pending.target.is_current(&entries, text.as_str())
@@ -167,88 +689,135 @@ impl Finder {
                 }
                 return;
             }
-            let completed = requests
+            if requests
                 .matches
                 .as_ref()
-                .is_some_and(|ready| ready.target.is_current(&entries, text.as_str()));
-            if completed {
+                .is_some_and(|ready| ready.target.is_current(&entries, text.as_str()))
+            {
                 drop(requests);
                 if let Some(intent) = intent {
                     self.apply(intent);
                 }
                 return;
             }
-        }
-        let generation = self.reset();
-        let target = Target {
-            entries,
-            text: text.to_string(),
+            requests.refinement.take().and_then(|ready| {
+                let same_snapshot = Arc::ptr_eq(&ready.target.entries, &entries);
+                let narrower = query
+                    .as_ref()?
+                    .refines(&NameQuery::parse(&ready.target.text)?);
+                match ready.rows {
+                    MatchRows::Found(rows)
+                        if same_snapshot && narrower && rows.len() <= entries.len() / 8 =>
+                    {
+                        Some(rows)
+                    }
+                    _ => None,
+                }
+            })
         };
-        self.info.set_text("正在查找…");
+        #[cfg(test)]
+        REFINEMENT_WITNESS.with(|witness| witness.set(candidates.as_ref().map(Vec::len)));
+        let generation = self.reset();
+        let Some(state) = self.browser.upgrade() else {
+            return;
+        };
+        let source = state.borrow().full_entries().clone();
+        let criteria = projecting.then(|| self.filter().snapshot());
+        self.info.set_text(if projecting {
+            "正在筛选…"
+        } else {
+            "正在查找…"
+        });
         let cancel = Cancellation::default();
         self.requests.borrow_mut().pending = Some(Pending {
-            target: target.clone(),
+            target: Target {
+                entries,
+                text: text.to_string(),
+            },
             cancel: cancel.clone(),
             intent,
         });
-        let (send, receive) = futures_channel::oneshot::channel();
-        let source = target.entries;
         #[cfg(test)]
         let barrier = PAUSE_NEXT_QUERY.with(RefCell::take);
-        let spawned = std::thread::Builder::new()
-            .name("jwm-files-find".into())
-            .spawn(move || {
-                #[cfg(test)]
-                if let Some(barrier) = &barrier {
-                    let _ = barrier
-                        .resume
-                        .recv_timeout(std::time::Duration::from_secs(3));
-                }
-                let _ = send.send(query.matching_rows(&source, &cancel));
-                #[cfg(test)]
-                if let Some(barrier) = barrier {
-                    let _ = barrier.finished.send(());
-                }
-            });
-        if let Err(error) = spawned {
-            self.requests.borrow_mut().pending = None;
-            self.info.set_text(&format!("查找未启动：{error}"));
-            return;
-        }
+        let total = source.len();
+        let worker = gio::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(barrier) = &barrier {
+                let _ = barrier
+                    .resume
+                    .recv_timeout(std::time::Duration::from_secs(3));
+            }
+            let result = run_query(&source, query, candidates, criteria, &cancel);
+            #[cfg(test)]
+            if let Some(barrier) = barrier {
+                let _ = barrier.finished.send(());
+            }
+            result
+        });
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let received = receive.await;
+            let received = worker.await;
             let Some(finder) = weak.upgrade() else {
                 return;
             };
-            let mut requests = finder.requests.borrow_mut();
-            if requests.generation != generation {
-                return;
-            }
-            let Some(pending) = requests.pending.take() else {
+            let Some(mut pending) = ({
+                let mut requests = finder.requests.borrow_mut();
+                if requests.generation != generation {
+                    return;
+                }
+                requests.pending.take()
+            }) else {
                 return;
             };
-            let current = finder.committed_entries();
-            let text = finder.entry.text();
-            let same = current
-                .as_ref()
-                .is_some_and(|entries| pending.target.is_current(entries, text.as_str()));
-            if !same {
+            if !finder.bar.reveals_child()
+                || !finder.committed_entries().is_some_and(|entries| {
+                    pending
+                        .target
+                        .is_current(&entries, finder.entry.text().as_str())
+                })
+            {
                 finder.info.set_text("目录已更新。按回车重新查找。");
                 return;
             }
-            let Ok(Ok(rows)) = received else {
+            let Ok(Ok(result)) = received else {
                 finder.info.set_text("未收到查找结果。按回车重试。");
                 return;
             };
+            let rows = match result {
+                QueryResult::Found(rows) => MatchRows::Found(rows),
+                QueryResult::Filtered(projection) => {
+                    // Validate intent against the old view before remapping it.
+                    if let Some(Intent::SelectAll(prior)) = &pending.intent
+                        && !prior.equals(&finder.selection.selection())
+                    {
+                        pending.intent = None;
+                    }
+                    let Some(visible) = finder.swap_projection(Some(projection)) else {
+                        return;
+                    };
+                    if let Some(Intent::SelectAll(prior)) = &mut pending.intent {
+                        *prior = finder.selection.selection().copy();
+                    }
+                    let count = visible.len();
+                    pending.target.entries = visible;
+                    MatchRows::Visible(count)
+                }
+            };
+            if finder.requests.borrow().generation != generation {
+                return;
+            }
             let count = rows.len();
-            requests.matches = Some(Matches {
+            finder.requests.borrow_mut().matches = Some(Matches {
                 target: pending.target,
                 rows,
                 cursor: None,
             });
-            drop(requests);
-            finder.info.set_text(&format!("{count} 个匹配项"));
+            let status = if projecting {
+                format!("已筛选 {count} / {total} 项")
+            } else {
+                format!("{count} 个匹配项")
+            };
+            finder.info.set_text(&status);
             if count == 0 {
                 finder.info.add_css_class("jwm-find-empty");
             } else {
@@ -257,8 +826,9 @@ impl Finder {
             finder.next.set_sensitive(count != 0);
             finder.prev.set_sensitive(count != 0);
             finder.select_matches.set_sensitive(count != 0);
-            let current = finder.requests.borrow().generation == generation;
-            if current && let Some(intent) = pending.intent {
+            if finder.requests.borrow().generation == generation
+                && let Some(intent) = pending.intent
+            {
                 finder.apply(intent);
             }
         });
@@ -290,7 +860,7 @@ impl Finder {
             (Some(i), Direction::Next) => (i + 1) % count,
             (Some(i), Direction::Previous) => i.checked_sub(1).unwrap_or(count - 1),
         };
-        let Ok(row) = u32::try_from(matches.rows[next]) else {
+        let Ok(row) = u32::try_from(matches.rows.position(next)) else {
             return;
         };
         matches.cursor = Some(next);
@@ -328,10 +898,10 @@ impl Finder {
             else {
                 return;
             };
-            if matches.rows.is_empty() {
+            if matches.rows.len() == 0 {
                 return;
             }
-            let Some(selected) = matching_bitset(&matches.rows, self.selection.n_items()) else {
+            let Some(selected) = matches.rows.bitset(self.selection.n_items()) else {
                 return;
             };
             let anchor = selected.minimum();
@@ -348,24 +918,15 @@ impl Finder {
     }
 
     fn focus_primary(&self) {
-        for view in [self.list.upgrade(), self.grid.upgrade()]
-            .into_iter()
-            .flatten()
-        {
-            if view.is_mapped() {
-                view.grab_focus();
-                break;
-            }
-        }
+        crate::focus_current_view(&self.views);
     }
 
     fn scroll_to(&self, row: u32) {
-        let views = [self.list.upgrade(), self.grid.upgrade()];
-        for view in views.into_iter().flatten() {
-            if view.is_mapped() {
-                let _ = view.activate_action("list.scroll-to-item", Some(&row.to_variant()));
-                break;
-            }
+        if let Some(views) = self.views.upgrade()
+            && let Some(view) = crate::primary_list::active_view(&views)
+            && view.is_mapped()
+        {
+            let _ = view.activate_action("list.scroll-to-item", Some(&row.to_variant()));
         }
     }
 }
@@ -404,21 +965,28 @@ pub(super) fn install(
     bar: gtk::Revealer,
     state: &Shared,
     selection: &gtk::MultiSelection,
-    list: &gtk::Widget,
-    grid: &gtk::Widget,
+    views: &gtk::Stack,
 ) -> Rc<Finder> {
     bar.set_transition_type(gtk::RevealerTransitionType::None);
     bar.bind_property("reveal-child", &bar, "visible")
         .sync_create()
         .build();
+    let wrapper = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    wrapper.add_css_class("jwm-folder-search");
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    controls.add_css_class("jwm-folder-search");
     let entry = gtk::SearchEntry::new();
     entry.set_hexpand(true);
-    entry.set_placeholder_text(Some(
-        "在当前目录筛选文件名…（Enter 下一个 / Shift+Enter 上一个）",
-    ));
+    entry.set_placeholder_text(Some("在当前目录查找文件名…"));
+    crate::browser_chrome::accessible_text(
+        &entry,
+        "查找文件名",
+        Some("Enter 下一个，Shift+Enter 上一个，Ctrl+Shift+A 全选匹配项"),
+    );
     entry.set_widget_name("jwm-files-folder-find-input");
+    let filter_mode = gtk::ToggleButton::with_label("仅显示匹配");
+    filter_mode.set_widget_name("jwm-files-folder-find-filter-mode");
+    filter_mode.add_css_class("jwm-filter-mode-toggle");
+    filter_mode.set_tooltip_text(Some("开启后实时隐藏不匹配的项目，仅显示符合条件的文件"));
     let step_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     step_group.add_css_class("linked");
     let prev = gtk::Button::from_icon_name("go-up-symbolic");
@@ -435,7 +1003,9 @@ pub(super) fn install(
     select_matches.set_action_name(Some("win.select-find-matches"));
     let recursive = gtk::Button::with_label("子目录搜索…");
     recursive.set_widget_name("jwm-files-folder-find-recursive");
-    recursive.set_tooltip_text(Some("在当前目录及所有子目录中搜索文件名（Ctrl+Shift+F）"));
+    recursive.set_tooltip_text(Some(
+        "在当前目录及子目录中按相同文件名和条件搜索（Ctrl+Shift+F）",
+    ));
     recursive.set_action_name(Some("win.search-subdirectories"));
     let close = gtk::Button::from_icon_name("window-close-symbolic");
     close.add_css_class("flat");
@@ -446,20 +1016,56 @@ pub(super) fn install(
     info.add_css_class("jwm-find-status");
     info.add_css_class("jwm-numeric");
     info.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    info.set_max_width_chars(20);
+    info.set_hexpand(true);
+    info.set_halign(gtk::Align::End);
     info.set_tooltip_text(Some(info.text().as_str()));
     info.connect_label_notify(|label| label.set_tooltip_text(Some(label.text().as_str())));
     for child in [
         entry.upcast_ref::<gtk::Widget>(),
+        filter_mode.upcast_ref(),
         step_group.upcast_ref(),
         select_matches.upcast_ref(),
-        info.upcast_ref(),
         recursive.upcast_ref(),
         close.upcast_ref(),
     ] {
         controls.append(child);
     }
-    bar.set_child(Some(&controls));
+    wrapper.append(&controls);
+
+    let chips_row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    chips_row.add_css_class("jwm-filter-chips");
+    let chips_label = gtk::Label::new(Some("类型："));
+    chips_label.add_css_class("dim-label");
+    chips_row.append(&chips_label);
+    let mut chip_buttons: Vec<(KindFilter, gtk::ToggleButton)> = Vec::new();
+    let mut group_leader: Option<gtk::ToggleButton> = None;
+    for (kind, label, widget_name) in KindFilter::ALL {
+        let chip = gtk::ToggleButton::with_label(label);
+        chip.set_widget_name(widget_name);
+        chip.add_css_class("flat");
+        chip.add_css_class("jwm-filter-chip");
+        if let Some(leader) = &group_leader {
+            chip.set_group(Some(leader));
+        } else {
+            chip.set_active(true);
+            group_leader = Some(chip.clone());
+        }
+        chips_row.append(&chip);
+        chip_buttons.push((kind, chip));
+    }
+    let clear_filter = gtk::Button::with_label("清除筛选");
+    clear_filter.set_widget_name("jwm-files-filter-clear");
+    clear_filter.add_css_class("flat");
+    clear_filter.add_css_class("jwm-filter-chip");
+    clear_filter.set_tooltip_text(Some("重置查找文字、实时筛选和全部条件"));
+    clear_filter.set_visible(false);
+    wrapper.append(&chips_row);
+    let extra = filters::Controls::new(&wrapper);
+    chips_row.append(&extra.toggle);
+    chips_row.append(&clear_filter);
+    chips_row.append(&info);
+
+    bar.set_child(Some(&wrapper));
     let finder = Rc::new(Finder {
         browser: Rc::downgrade(state),
         requests: RefCell::default(),
@@ -469,11 +1075,89 @@ pub(super) fn install(
         next,
         prev,
         select_matches,
+        filter_mode,
+        clear_filter,
+        kind_filter: Cell::new(KindFilter::All),
+        chips: chip_buttons,
+        extra,
+        clearing: Cell::new(false),
         selection: selection.clone(),
-        list: list.downgrade(),
-        grid: grid.downgrade(),
+        views: views.downgrade(),
     });
-    finder.reset();
+    for button in [
+        &finder.clear_filter,
+        &state.borrow().empty_folder.clear_filter,
+    ] {
+        let weak = Rc::downgrade(&finder);
+        button.connect_clicked(move |_| {
+            if let Some(finder) = weak.upgrade() {
+                finder.clear();
+                finder.entry.grab_focus();
+            }
+        });
+    }
+    let escape = gtk::EventControllerKey::new();
+    escape.connect_key_pressed({
+        let weak = Rc::downgrade(&finder);
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape
+                && let Some(finder) = weak.upgrade()
+            {
+                finder.close();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    finder.bar.add_controller(escape);
+    finder.filter_mode.connect_toggled({
+        let weak = Rc::downgrade(&finder);
+        move |_| {
+            if let Some(finder) = weak.upgrade() {
+                finder.filter_changed();
+            }
+        }
+    });
+    for (kind, chip) in &finder.chips {
+        let kind = *kind;
+        let weak = Rc::downgrade(&finder);
+        chip.connect_toggled(move |toggle| {
+            if toggle.is_active()
+                && let Some(finder) = weak.upgrade()
+            {
+                finder.kind_filter.set(kind);
+                finder.filter_changed();
+            }
+        });
+    }
+    finder.extra.toggle.connect_toggled({
+        let weak = Rc::downgrade(&finder);
+        move |_| {
+            if let Some(finder) = weak.upgrade() {
+                finder.remember_tab();
+            }
+        }
+    });
+    for field in &finder.extra.fields {
+        let weak = Rc::downgrade(&finder);
+        field.connect_selected_notify(move |_| {
+            if let Some(finder) = weak.upgrade() {
+                finder.filter_changed();
+            }
+        });
+    }
+    crate::file_tags::watch_tags({
+        let weak = Rc::downgrade(&finder);
+        move || {
+            let Some(finder) = weak.upgrade() else {
+                return false;
+            };
+            if finder.bar.reveals_child() && finder.filter().uses_tags() {
+                finder.filter_changed();
+            }
+            true
+        }
+    });
     let select = gio::SimpleAction::new("select-find-matches", None);
     select.connect_activate({
         let weak = Rc::downgrade(&finder);
@@ -518,9 +1202,19 @@ pub(super) fn install(
     finder.entry.connect_changed({
         let weak = Rc::downgrade(&finder);
         move |_| {
-            if let Some(finder) = weak.upgrade() {
-                finder.reset();
-                finder.info.set_text("输入文件名中的文字。");
+            if let Some(finder) = weak.upgrade()
+                && !finder.clearing.get()
+            {
+                finder.remember_tab();
+                finder.sync_clear_button();
+                finder.reset_requests(true);
+                finder.info.set_text(if finder.needs_projection() {
+                    "正在筛选…"
+                } else if finder.entry.text().is_empty() {
+                    "输入文件名中的文字。"
+                } else {
+                    "正在查找…"
+                });
             }
         }
     });
@@ -608,6 +1302,7 @@ pub(super) fn install(
                 return;
             }
             finder.bar.set_reveal_child(true);
+            finder.remember_tab();
             if !finder.entry.grab_focus() {
                 let weak = Rc::downgrade(&finder);
                 glib::idle_add_local_once(move || {
@@ -623,5 +1318,53 @@ pub(super) fn install(
     });
     window.add_action(&action);
     app.set_accels_for_action("win.find-in-folder", &["<Control>f"]);
+    finder.activate_tab();
     finder
+}
+
+#[cfg(test)]
+mod kind_filter_tests {
+    use super::*;
+    use jwm_file_core::Location;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tab_search_is_memory_only_even_when_saved_explicitly() {
+        let mut tabs = crate::tabs::Tabs::new("/fixture".into());
+        let before = tabs.snapshot().encode().unwrap();
+        tabs.active_mut().finder = TabState {
+            open: true,
+            text: "private-name".into(),
+            live: true,
+            expanded: true,
+            ..Default::default()
+        };
+        assert_eq!(tabs.snapshot().encode().unwrap(), before);
+        let restored = crate::saved_session::SavedTabs::decode(&before).unwrap();
+        let restored = crate::tabs::Tabs::from_saved(restored).unwrap();
+        assert_eq!(restored.active().finder, TabState::default());
+    }
+
+    fn sample(name: &str, kind: FileKind) -> FileEntry {
+        FileEntry {
+            location: Location::Local(PathBuf::from(name)),
+            name: name.into(),
+            kind,
+            identity: None,
+            bytes: Some(12),
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn kind_filter_classifies_common_file_categories() {
+        assert!(KindFilter::Folders.matches(&sample("docs", FileKind::Directory)));
+        assert!(!KindFilter::Folders.matches(&sample("docs.txt", FileKind::Regular)));
+        assert!(KindFilter::Images.matches(&sample("photo.PNG", FileKind::Regular)));
+        assert!(KindFilter::Documents.matches(&sample("report.pdf", FileKind::Regular)));
+        assert!(KindFilter::Code.matches(&sample("main.rs", FileKind::Regular)));
+        assert!(KindFilter::Archives.matches(&sample("backup.tar.gz", FileKind::Regular)));
+        assert!(KindFilter::Media.matches(&sample("clip.mp4", FileKind::Regular)));
+        assert!(!KindFilter::Images.matches(&sample("main.rs", FileKind::Regular)));
+    }
 }

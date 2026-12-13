@@ -5,7 +5,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use gtk::prelude::*;
 use jwm_content_core::FileVersion;
-use jwm_knowledge::media_anchors::{MediaAnchor, MediaTimeline};
+use jwm_knowledge::media_anchors::{MediaAnchor, MediaSelection, MediaTimeline, MediaTracks};
 use std::{
     fs::File,
     os::fd::AsRawFd,
@@ -20,7 +20,13 @@ pub(super) struct PendingAnchor {
     source: u64,
     anchor: MediaAnchor,
     deadline: Instant,
-    seek_started: bool,
+    step: PrerollStep,
+}
+
+enum PrerollStep {
+    Restore,
+    SeekPaused,
+    Verify,
 }
 
 impl PendingAnchor {
@@ -29,7 +35,7 @@ impl PendingAnchor {
             source,
             anchor,
             deadline: Instant::now() + ANCHOR_OPEN_DURATION,
-            seek_started: false,
+            step: PrerollStep::Restore,
         }
     }
 }
@@ -131,6 +137,59 @@ impl Engine {
             .ok_or_else(|| "The media duration is unavailable".into())
     }
 
+    /// Snapshot the current A/B interval for a citation. Call from the same
+    /// event loop that owns source/track controls. The version witness identifies
+    /// these bytes; it does not grant scope or authorize reopening a path.
+    pub fn capture_media_range(&self, generation: u64) -> Result<(MediaAnchor, [u8; 56]), String> {
+        if self.knowledge_media_pending()
+            || self.resuming()
+            || self.step_in_progress()
+            || self.subtitles_loading()
+            || self.inner.pipeline.pending_state() != gst::State::VoidPending
+        {
+            return Err("Wait for the video to finish seeking before capturing its range".into());
+        }
+        let version = self.verify_local_generation_version(generation)?;
+        let timeline = self.verified_media_timeline(generation)?;
+        let (a, b) = {
+            let state = self
+                .inner
+                .playback
+                .lock()
+                .map_err(|error| error.to_string())?;
+            (
+                state.a.ok_or("Mark A and B first")?,
+                state.b.ok_or("Mark A and B first")?,
+            )
+        };
+        let audio = u32::try_from(self.selected_audio()).ok();
+        if timeline.audio_tracks() > 0 && audio.is_none() {
+            return Err("Select an embedded audio track before capturing the range".into());
+        }
+        let subtitles = self
+            .selected_subtitle()
+            .and_then(|index| u32::try_from(index).ok());
+        // V1 anchors use None for default, not explicitly disabled. Do not
+        // make a citation that promises to restore a state it cannot express.
+        if timeline.subtitle_tracks() > 0 && subtitles.is_none() {
+            return Err("Select an embedded subtitle track before capturing the range".into());
+        }
+        let anchor = MediaAnchor::capture(
+            timeline,
+            MediaSelection::Range {
+                start_ns: a.nseconds(),
+                end_ns: b.nseconds(),
+            },
+            MediaTracks { audio, subtitles },
+        )
+        .and_then(MediaAnchor::for_video)
+        .ok_or("The video range or its tracks are no longer available")?;
+        if self.verify_local_generation_version(generation)? != version {
+            return Err("The media file changed while capturing the range".into());
+        }
+        Ok((anchor, version.cache_key_bytes()))
+    }
+
     pub fn verified_media_position_ns(&self, source: u64) -> Result<u64, String> {
         self.verify_local_generation(source)?;
         self.inner
@@ -148,6 +207,10 @@ impl Engine {
     }
 
     fn verify_local_generation(&self, source: u64) -> Result<(), String> {
+        self.verify_local_generation_version(source).map(|_| ())
+    }
+
+    fn verify_local_generation_version(&self, source: u64) -> Result<FileVersion, String> {
         let current = self
             .inner
             .source
@@ -162,7 +225,7 @@ impl Engine {
         if !metadata.is_file() || FileVersion::from(&metadata) != local.version {
             return Err("The verified media file has changed".into());
         }
-        Ok(())
+        Ok(local.version)
     }
 
     pub(super) fn handle_knowledge_preroll(&self) -> Option<Result<(), String>> {
@@ -174,16 +237,7 @@ impl Engine {
             self.retain_knowledge_anchor(pending);
             return Some(Ok(()));
         }
-        let result = if pending.seek_started {
-            self.verified_media_position_ns(pending.source)
-                .map(|current| current == pending.anchor.selection().start_ns())
-        } else {
-            self.apply_knowledge_anchor(&pending).map(|()| {
-                pending.seek_started = true;
-                false
-            })
-        };
-        match result {
+        match self.advance_knowledge_preroll(&mut pending) {
             Ok(true) => Some(Ok(())),
             Ok(false) => {
                 self.retain_knowledge_anchor(pending);
@@ -193,7 +247,37 @@ impl Engine {
         }
     }
 
-    fn apply_knowledge_anchor(&self, pending: &PendingAnchor) -> Result<(), String> {
+    fn advance_knowledge_preroll(&self, pending: &mut PendingAnchor) -> Result<bool, String> {
+        let selection = pending.anchor.selection();
+        let start = gst::ClockTime::from_nseconds(selection.start_ns());
+        match pending.step {
+            PrerollStep::Restore => {
+                if self.restore_knowledge_tracks(pending)? {
+                    // Switching tracks can hold stream locks. Release them with
+                    // the muted seek, then wait for its AsyncDone before the
+                    // final seek. The temporary Playing state can leave a sink
+                    // advancing even after playbin reports Paused.
+                    self.verify_local_generation(pending.source)?;
+                    self.seek_clock(start)?;
+                    pending.step = PrerollStep::SeekPaused;
+                    return Ok(false);
+                }
+            }
+            PrerollStep::SeekPaused => (),
+            PrerollStep::Verify => {
+                return Ok(self.verified_media_position_ns(pending.source)? == selection.start_ns());
+            }
+        }
+        self.verify_local_generation(pending.source)?;
+        match selection.end_ns() {
+            Some(end) => self.set_repeat_times(start, gst::ClockTime::from_nseconds(end), true)?,
+            None => self.send_seek(start, true)?,
+        }
+        pending.step = PrerollStep::Verify;
+        Ok(false)
+    }
+
+    fn restore_knowledge_tracks(&self, pending: &PendingAnchor) -> Result<bool, String> {
         if !pending
             .anchor
             .matches_timeline(self.verified_media_timeline(pending.source)?)
@@ -201,21 +285,22 @@ impl Engine {
             return Err("The playback timeline no longer matches the saved media anchor".into());
         }
         let tracks = pending.anchor.tracks();
+        let mut switched = false;
         if let Some(audio) = tracks.audio {
-            self.select_audio(i32::try_from(audio).map_err(|_| "Invalid audio track")?)?;
+            let audio = i32::try_from(audio).map_err(|_| "Invalid audio track")?;
+            if self.selected_audio() != audio {
+                self.select_audio(audio)?;
+                switched = true;
+            }
         }
         if let Some(subtitle) = tracks.subtitles {
-            self.set_subtitle_track(Some(
-                i32::try_from(subtitle).map_err(|_| "Invalid subtitle track")?,
-            ))?;
+            let subtitle = i32::try_from(subtitle).map_err(|_| "Invalid subtitle track")?;
+            if self.selected_subtitle() != Some(subtitle) {
+                self.set_subtitle_track(Some(subtitle))?;
+                switched = true;
+            }
         }
-        self.verify_local_generation(pending.source)?;
-        let selection = pending.anchor.selection();
-        let start = gst::ClockTime::from_nseconds(selection.start_ns());
-        match selection.end_ns() {
-            Some(end) => self.set_repeat_times(start, gst::ClockTime::from_nseconds(end), true),
-            None => self.seek_clock(start),
-        }
+        Ok(switched)
     }
 
     fn retain_knowledge_anchor(&self, value: PendingAnchor) {
@@ -234,7 +319,7 @@ impl Engine {
             .lock()
             .map_err(|error| error.to_string())?;
         if let Some(pending) = pending.as_mut() {
-            pending.seek_started = false;
+            pending.step = PrerollStep::Restore;
             return Ok(true);
         }
         Ok(false)

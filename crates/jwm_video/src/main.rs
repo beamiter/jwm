@@ -1,3 +1,4 @@
+mod citation_tracks;
 mod knowledge_launch;
 mod palette;
 mod timeline;
@@ -6,6 +7,53 @@ use jwm_video::Engine;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
+
+// GTK publishes accessibility updates immediately, even when the new
+// picture is only queued for drawing. Finish the update after it paints.
+fn after_paint(
+    clock: &gtk::gdk::FrameClock,
+    callback: impl Fn() -> gtk::glib::ControlFlow + 'static,
+) {
+    let handler = Rc::new(Cell::new(None));
+    let remove = handler.clone();
+    handler.set(Some(clock.connect_after_paint(move |clock| {
+        if callback().is_break()
+            && let Some(id) = remove.take()
+        {
+            clock.disconnect(id);
+        }
+    })));
+}
+
+fn wait_for_subtitle_frame(picture: &gtk::Picture, pending: Rc<Cell<bool>>) {
+    let (Some(paintable), Some(clock)) = (picture.paintable(), picture.frame_clock()) else {
+        return;
+    };
+    // A native sink updates its existing paintable. The mapped RGBA
+    // fallback replaces it with a new texture on the next tick.
+    let changed = Rc::new(Cell::new(false));
+    let flag = changed.clone();
+    let handler = Cell::new(Some(
+        paintable.connect_invalidate_contents(move |_| flag.set(true)),
+    ));
+    let picture = picture.downgrade();
+    let started = std::time::Instant::now();
+    pending.set(true);
+    after_paint(&clock, move || {
+        // A failed seek may never deliver a replacement frame.
+        if !changed.get()
+            && picture.upgrade().and_then(|p| p.paintable()).as_ref() == Some(&paintable)
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            return gtk::glib::ControlFlow::Continue;
+        }
+        if let Some(id) = handler.take() {
+            paintable.disconnect(id);
+        }
+        pending.set(false);
+        gtk::glib::ControlFlow::Break
+    });
+}
 
 enum OpenTarget {
     Local(std::path::PathBuf),
@@ -44,11 +92,20 @@ fn main() -> gtk::glib::ExitCode {
             }
         };
     }
-    let verified = args
+    let capture = args
         .get(1)
-        .is_some_and(|arg| arg == knowledge_launch::OPTION);
+        .is_some_and(|arg| arg == knowledge_launch::CAPTURE_OPTION);
+    let verified = capture
+        || args
+            .get(1)
+            .is_some_and(|arg| arg == knowledge_launch::OPTION);
     let launch = if verified {
-        match knowledge_launch::Launch::parse(&args[2..]) {
+        let parsed = if capture {
+            knowledge_launch::Launch::parse_capture(&args[2..])
+        } else {
+            knowledge_launch::Launch::parse(&args[2..])
+        };
+        match parsed {
             Ok(launch) => Some(launch),
             Err(error) => {
                 eprintln!("{error}");
@@ -668,12 +725,21 @@ fn open_window(
             }
         });
     }
+    let resetting_delay = Rc::new(Cell::new(false));
     {
         let engine = engine.clone();
         let status = status.clone();
+        let picture = picture.downgrade();
+        let pending = resetting_delay.clone();
         reset_delay.connect_clicked(move |_| {
+            if pending.get() {
+                return;
+            }
+            let paused = engine.is_paused();
             if let Err(error) = engine.set_subtitle_delay(0.) {
                 status.set_text(&error);
+            } else if paused && let Some(picture) = picture.upgrade() {
+                wait_for_subtitle_frame(&picture, pending.clone());
             }
         });
     }
@@ -734,7 +800,22 @@ fn open_window(
             let label = gtk::Label::new(Some(&text));
             label.set_selectable(true); label.set_wrap(true);
             label.set_margin_top(16); label.set_margin_bottom(16); label.set_margin_start(16); label.set_margin_end(16);
-            let scroll = gtk::ScrolledWindow::builder().child(&label).build();
+            let selected = |name: &str, ordinal: Option<i32>, labels: Vec<String>| {
+                let selected = ordinal
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| labels.get(index).map(|label| format!("Track {}: {label}", index + 1)))
+                    .unwrap_or_else(|| "No active track".into());
+                let label = gtk::Label::new(Some(&format!("{name}: {selected}")));
+                label.set_xalign(0.0);
+                label.set_wrap(true);
+                label.set_selectable(true);
+                label
+            };
+            let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            details.append(&selected("Audio track", Some(engine.selected_audio()), engine.audio_tracks()));
+            details.append(&selected("Subtitle track", engine.selected_subtitle(), engine.subtitle_tracks()));
+            details.append(&label);
+            let scroll = gtk::ScrolledWindow::builder().child(&details).build();
             gtk::Window::builder().title("Playback information").transient_for(&window)
                 .default_width(620).default_height(450).child(&scroll).build().present();
         });
@@ -903,7 +984,50 @@ fn open_window(
                     launch.expected_version,
                     launch.anchor,
                 )
-                .map(|_| ()),
+                .map(|generation| {
+                    if let Some(reply) = launch.reply {
+                        let choose_tracks = gtk::Button::with_label("Choose citation tracks…");
+                        let weak_parent = window.downgrade();
+                        let track_engine = engine.clone();
+                        choose_tracks.connect_clicked(move |_| {
+                            if let Some(parent) = weak_parent.upgrade() {
+                                citation_tracks::show(&parent, &track_engine, generation);
+                            }
+                        });
+                        tracks.append(&choose_tracks);
+                        let send = gtk::Button::with_label("Send A–B to Notes");
+                        let engine = engine.clone();
+                        let status = status.clone();
+                        let weak_window = window.downgrade();
+                        let pending = RefCell::new(Some(reply));
+                        send.connect_clicked(move |button| {
+                            let mut pending = pending.borrow_mut();
+                            let Some(reply) = pending.as_ref() else {
+                                return;
+                            };
+                            let result = engine.capture_media_range(generation).and_then(
+                                |(anchor, witness)| {
+                                    if witness != launch.expected_version {
+                                        return Err("The requesting Notes draft expects another media version".into());
+                                    }
+                                    reply.send(anchor, witness)
+                                }
+                            );
+                            match result {
+                                Ok(()) => {
+                                    pending.take();
+                                    button.set_sensitive(false);
+                                    status.set_text("Range sent. Return to Notes to check insertion.");
+                                    if let Some(window) = weak_window.upgrade() {
+                                        window.close();
+                                    }
+                                }
+                                Err(error) => status.set_text(&error),
+                            }
+                        });
+                        playback.append(&send);
+                    }
+                }),
         };
         if let Err(error) = result {
             status.set_text(&error);
@@ -1049,7 +1173,9 @@ fn open_window(
             .upgrade()
             .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
             .is_some_and(|focus| focus == subtitle_delay || focus.is_ancestor(&subtitle_delay));
-        if !editing_delay || subtitle_delay.value() != engine.subtitle_delay() {
+        if !resetting_delay.get()
+            && (!editing_delay || subtitle_delay.value() != engine.subtitle_delay())
+        {
             subtitle_delay.set_value(engine.subtitle_delay());
         }
         let delay_enabled = engine.timeline_capability().is_ok()

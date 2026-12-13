@@ -445,6 +445,7 @@ impl Harness {
                     height: viewer_size.1 as u16,
                 }),
                 window_position: None,
+                quality: Default::default(),
                 x11_parent_window: None,
                 frame_limits: Default::default(),
                 address: address.to_string(),

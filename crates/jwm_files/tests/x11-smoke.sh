@@ -323,6 +323,34 @@ cmp "$root/copy-from/$copy_name" "$root/copy-to/$copy_name"
 [[ $(cat "$root/copy-conflict/$copy_name") == 'existing' ]]
 printf 'GTK4 X11 copy: exact native bytes were copied without overwriting a conflict\n'
 
+# Reproduce copying an extracted private folder into a group-writable repo.
+mkdir -p "$root/tree-copy-from/private-folder/nested" "$root/tree-copy-to"
+chmod 700 "$root/tree-copy-from/private-folder"
+chmod 775 "$root/tree-copy-to"
+printf 'folder payload\n' > "$root/tree-copy-from/private-folder/payload.txt"
+printf 'nested payload\n' > "$root/tree-copy-from/private-folder/nested/payload.txt"
+visit_path tree-copy-from
+sleep 0.2
+xdotool mousemove --window "$window" 350 72 click 1
+xdotool key --clearmodifiers ctrl+c
+visit_path tree-copy-to
+xdotool key --clearmodifiers ctrl+v
+for attempt in {1..100}; do
+  if [[ -f "$root/tree-copy-to/private-folder/nested/payload.txt" ]] \
+    && [[ $(find "$root/tree-copy-to" -mindepth 1 -maxdepth 1 | wc -l) == 1 ]] \
+    && [[ -z $(find "$root" -maxdepth 1 -name '.jwm-files-copy-*' -print -quit) ]]; then
+    break
+  fi
+  sleep 0.1
+done
+cmp "$root/tree-copy-from/private-folder/payload.txt" "$root/tree-copy-to/private-folder/payload.txt"
+cmp "$root/tree-copy-from/private-folder/nested/payload.txt" "$root/tree-copy-to/private-folder/nested/payload.txt"
+[[ $(stat -c '%a' "$root/tree-copy-from/private-folder") == 700 ]]
+[[ $(stat -c '%a' "$root/tree-copy-to") == 775 ]]
+[[ $(find "$root/tree-copy-to" -mindepth 1 -maxdepth 1 | wc -l) == 1 ]]
+[[ -z $(find "$root" -maxdepth 1 -name '.jwm-files-copy-*' -print -quit) ]]
+printf 'GTK4 X11 copy: private folder copied into a user-owned 0775 directory with exact contents and staging cleanup\n'
+
 xdotool key --clearmodifiers ctrl+l
 xdotool type --clearmodifiers "$root/next"
 xdotool key --clearmodifiers ctrl+a ctrl+c
@@ -370,6 +398,27 @@ fi
 [[ $(stat -c '%d:%i' "$root/cut-to/$cut_name") == "$original_id" ]]
 [[ $(cat "$root/cut-to/$cut_name") == 'one real cut' ]]
 printf 'GTK4 X11 cut: real shortcuts moved the exact inode and left address editing alone\n'
+
+mkdir -m755 "$root/cut-folder-from"
+mkdir -m775 "$root/cut-folder-to"
+mkdir -m700 "$root/cut-folder-from/recording"
+printf 'folder payload\n' > "$root/cut-folder-from/recording/.payload"
+folder_id=$(stat -c '%d:%i' "$root/cut-folder-from/recording")
+visit_path cut-folder-from
+sleep 0.2
+xdotool mousemove --window "$window" 350 72 click 1
+xdotool key --clearmodifiers ctrl+x
+visit_path cut-folder-to
+xdotool key --clearmodifiers ctrl+v
+for attempt in {1..40}; do
+  [[ ! -f "$root/cut-folder-to/recording/.payload" ]] || break
+  sleep 0.1
+done
+[[ ! -e "$root/cut-folder-from/recording" ]]
+[[ $(stat -c '%d:%i' "$root/cut-folder-to/recording") == "$folder_id" ]]
+[[ $(cat "$root/cut-folder-to/recording/.payload") == 'folder payload' ]]
+[[ $(stat -c '%a' "$root/cut-folder-to") == 775 ]]
+printf 'GTK4 X11 cut: moved a folder to a group-writable local directory with its inode and contents intact\n'
 
 # The clipboard path shortcut must populate an editable field, not the
 # process-local file-copy buffer. Navigate only from that pasted text.

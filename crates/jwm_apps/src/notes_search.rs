@@ -532,6 +532,30 @@ fn indexed(
             )
             .map_err(|e| e.to_string())?;
     }
+    query_snapshot(&transaction, root, query, &cancelled, None, &mut snapshot)?;
+    check_root(root, identity)?;
+    if let Some(scope) = explicit_scope {
+        scope.verify()?;
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("搜索已取消。".into());
+    }
+    transaction.commit().map_err(|e| e.to_string())?;
+    snapshot.metrics.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
+    Ok(snapshot)
+}
+
+// Current snapshot results and provisional candidates use the same matching,
+// ordering and opened-file stamp checks. The provisional bound counts visited
+// candidates, including stale rows; the current path remains unbounded.
+fn query_snapshot(
+    connection: &Connection,
+    root: &Path,
+    query: &str,
+    cancelled: &AtomicBool,
+    bound: Option<(usize, Instant)>,
+    snapshot: &mut Snapshot,
+) -> Result<(), String> {
     let text = query_text(query).unwrap_or("");
     snapshot.metrics.fts_used = text.chars().count() >= 3 && text.len() <= 1024;
     let sql = if snapshot.metrics.fts_used {
@@ -540,9 +564,16 @@ fn indexed(
         "SELECT path,title,body,stamp FROM documents WHERE ?1 IS NOT NULL ORDER BY modified DESC,nanos DESC,path"
     };
     let expression = format!("\"{}\"", text.replace('"', "\"\""));
-    let mut statement = transaction.prepare(sql).map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(sql).map_err(|e| e.to_string())?;
     let mut rows = statement.query([expression]).map_err(|e| e.to_string())?;
+    let mut inspected = 0;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        if bound
+            .is_some_and(|(maximum, deadline)| inspected >= maximum || Instant::now() >= deadline)
+        {
+            break;
+        }
+        inspected += 1;
         if cancelled.load(Ordering::Relaxed) {
             return Err("搜索已取消。".into());
         }
@@ -554,7 +585,7 @@ fn indexed(
         let path = PathBuf::from(std::ffi::OsString::from_vec(
             row.get::<_, Vec<u8>>(0).map_err(|e| e.to_string())?,
         ));
-        let Ok(file) = open_member(root, identity, &path) else {
+        let Ok(file) = open_member(root, snapshot.root_identity, &path) else {
             continue;
         };
         let metadata = file.metadata().map_err(|e| e.to_string())?;
@@ -568,18 +599,132 @@ fn indexed(
             .rows
             .push((path, row.get(1).map_err(|e| e.to_string())?));
     }
-    drop(rows);
-    drop(statement);
+    Ok(())
+}
+
+// Never expose this as current or actionable results. It can omit new or
+// changed notes until the independent reconciliation confirms completeness.
+pub(super) struct ProvisionalRows {
+    pub rows: super::NotesRows,
+}
+
+pub(super) fn search_provisional(
+    root: &Path,
+    explicit_scope: Option<&NotebookScope>,
+    cache: &Path,
+    query: &str,
+    cancelled: &Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<Option<ProvisionalRows>, String> {
+    let stop = || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline;
+    let Some(text) = query_text(query) else {
+        return Ok(None);
+    };
+    // A short or tag-only query would walk the whole SQL table.
+    if stop() || text.len() > 1024 || text.chars().count() < 3 {
+        return Ok(None);
+    }
+    let Some(private) = private_index_metadata(cache)? else {
+        return Ok(None);
+    };
+    let path = cache_path(root, cache);
+    let Some(cached) = cached_file_metadata(&path)? else {
+        return Ok(None);
+    };
+    let mut connection = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| error.to_string())?;
+    connection
+        .busy_timeout(Duration::ZERO)
+        .map_err(|error| error.to_string())?;
+    let interrupt = cancelled.clone();
+    connection
+        .progress_handler(
+            1000,
+            Some(move || interrupt.load(Ordering::Relaxed) || Instant::now() >= deadline),
+        )
+        .map_err(|error| error.to_string())?;
+    let transaction = connection
+        .transaction()
+        .map_err(|error| error.to_string())?;
+    let marker: i64 = transaction
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    let schema_version: i64 = transaction
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if marker != APPLICATION_ID || schema_version != 1 || stop() {
+        return Ok(None);
+    }
+    let opened = explicit_scope.map_or_else(|| directory(root), NotebookScope::directory)?;
+    let identity = FileVersion::from(&opened.metadata().map_err(|e| e.to_string())?).identity();
+    let scope_matches = transaction
+        .query_row(
+            "SELECT COUNT(*)=1 FROM scope HAVING SUM(root=?1 AND device=?2 AND inode=?3)=1",
+            params![
+                root.as_os_str().as_bytes(),
+                identity.0.to_string(),
+                identity.1.to_string()
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
+    if !scope_matches {
+        return Ok(None);
+    }
+    let mut snapshot = Snapshot::empty(identity);
+    query_snapshot(
+        &transaction,
+        root,
+        query,
+        cancelled,
+        Some((64, deadline)),
+        &mut snapshot,
+    )?;
     check_root(root, identity)?;
     if let Some(scope) = explicit_scope {
         scope.verify()?;
     }
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("搜索已取消。".into());
+    // If the cache directory or database name was rebound, discard the preview.
+    if stop()
+        || private_index_metadata(cache)?.map(|m| (m.dev(), m.ino()))
+            != Some((private.dev(), private.ino()))
+        || cached_file_metadata(&path)?.map(|m| (m.dev(), m.ino()))
+            != Some((cached.dev(), cached.ino()))
+    {
+        return Ok(None);
     }
-    transaction.commit().map_err(|e| e.to_string())?;
-    snapshot.metrics.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
-    Ok(snapshot)
+    Ok(Some(ProvisionalRows {
+        rows: snapshot.rows,
+    }))
+}
+
+fn private_index_metadata(cache: &Path) -> Result<Option<fs::Metadata>, String> {
+    owned_index_metadata(cache, |metadata| metadata.is_dir())
+}
+fn cached_file_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    owned_index_metadata(path, |metadata| metadata.is_file() && metadata.nlink() == 1)
+}
+fn owned_index_metadata(
+    path: &Path,
+    valid: impl FnOnce(&fs::Metadata) -> bool,
+) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if valid(&metadata)
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o077 == 0 =>
+        {
+            Ok(Some(metadata))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 pub(super) fn scan(
@@ -684,6 +829,134 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn preview(fixture: &Fixture, query: &str) -> Option<ProvisionalRows> {
+        search_provisional(
+            &fixture.root(),
+            None,
+            &fixture.cache(),
+            query,
+            &Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn provisional_reads_cache_without_creating_it_or_claiming_new_hits() {
+        let fixture = Fixture::new("preview");
+        assert!(preview(&fixture, "needle").is_none());
+        assert!(!fixture.cache().exists());
+        let root = fixture.root();
+        let unchanged = root.join("existing.md");
+        let edited = root.join("edited.md");
+        let replaced = root.join("replaced.md");
+        for path in [&unchanged, &edited, &replaced] {
+            fs::write(path, "Title\nneedle\n").unwrap();
+        }
+        assert_eq!(fixture.scan("needle").rows.len(), 3);
+        fs::write(&edited, "A longer note with the same needle\n").unwrap();
+        fs::rename(&replaced, fixture.0.join("outside.md")).unwrap();
+        fs::write(&replaced, "Title\nneedle\n").unwrap();
+        assert_ne!(
+            fs::metadata(&replaced).unwrap().ino(),
+            fs::metadata(fixture.0.join("outside.md")).unwrap().ino()
+        );
+        fs::write(root.join("new.md"), "New needle\n").unwrap();
+
+        let result = preview(&fixture, "needle").unwrap();
+        assert_eq!(result.rows, [(unchanged, "Title".to_owned())]);
+        assert_eq!(fixture.scan("needle").rows.len(), 4);
+        assert_eq!(preview(&fixture, "needle").unwrap().rows.len(), 4);
+    }
+
+    #[test]
+    fn provisional_refuses_moved_root_unsafe_cache_and_cancelled_or_short_queries() {
+        let fixture = Fixture::new("preview-scope");
+        let root = fixture.root();
+        fs::write(root.join("a.md"), "needle").unwrap();
+        assert_eq!(fixture.scan("needle").rows.len(), 1);
+        for query in ["n", "中", "中文", "tag:work"] {
+            assert!(preview(&fixture, query).is_none(), "{query}");
+        }
+        assert!(
+            search_provisional(
+                &root,
+                None,
+                &fixture.cache(),
+                "needle",
+                &Arc::new(AtomicBool::new(true)),
+                Instant::now() + Duration::from_secs(2)
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            search_provisional(
+                &root,
+                None,
+                &fixture.cache(),
+                "needle",
+                &Arc::new(AtomicBool::new(false)),
+                Instant::now()
+            )
+            .unwrap()
+            .is_none()
+        );
+        let cache = cache_path(&root, &fixture.cache());
+        let moved_cache = fixture.0.join("cache-original.sqlite3");
+        fs::rename(&cache, &moved_cache).unwrap();
+        std::os::unix::fs::symlink(&moved_cache, &cache).unwrap();
+        assert!(preview(&fixture, "needle").is_none());
+        fs::remove_file(&cache).unwrap();
+        fs::rename(&moved_cache, &cache).unwrap();
+        fs::rename(&root, fixture.0.join("old-root")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.md"), "needle").unwrap();
+        assert!(preview(&fixture, "needle").is_none());
+        assert_eq!(fixture.scan("needle").rows.len(), 1);
+    }
+
+    #[test]
+    fn provisional_reads_previous_commit_while_reconciliation_holds_write_lock() {
+        let fixture = Fixture::new("preview-wal");
+        let original = fixture.root().join("note.md");
+        fs::write(&original, "Index title\nneedle").unwrap();
+        assert_eq!(fixture.scan("needle").rows.len(), 1);
+        let mut writer = Connection::open(cache_path(&fixture.root(), &fixture.cache())).unwrap();
+        let transaction = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(
+            transaction
+                .execute("UPDATE documents SET title='Uncommitted'", [])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            preview(&fixture, "needle").unwrap().rows,
+            [(original.clone(), "Index title".to_owned())]
+        );
+        transaction.commit().unwrap();
+        assert_eq!(
+            preview(&fixture, "needle").unwrap().rows,
+            [(original, "Uncommitted".to_owned())]
+        );
+    }
+
+    #[test]
+    fn provisional_candidates_are_bounded_without_capping_the_final_query() {
+        let fixture = Fixture::new("preview-cap");
+        for n in 0..90 {
+            fs::write(fixture.root().join(format!("{n:03}.md")), "needle").unwrap();
+        }
+        let scanned = fixture.scan("needle");
+        assert_eq!(scanned.rows.len(), 90);
+        assert_eq!(
+            preview(&fixture, "needle").unwrap().rows,
+            scanned.rows[..64]
+        );
     }
 
     #[test]

@@ -13,9 +13,14 @@ mod semantic;
 #[cfg(test)]
 mod semantic_tests;
 
-use super::{Job, Pending, TabState, View, clear_rows, display_path, error_text, pdf, scroll};
+use super::{
+    Job, Pending, TabState, View, clear_rows, content_passage, display_path, error_text, pdf,
+    scroll,
+};
 use crate::device_release;
 use gtk4::{self as gtk, prelude::*};
+use jwm_content_index::{QuestionTokenizer, english_question_evidence};
+use jwm_file_core::Cancellation;
 use jwm_knowledge::{
     local_source::LocalSourceError,
     pdf_workspace::{self, OpenPdfPage, PdfWorkspaceError},
@@ -58,6 +63,13 @@ enum Direction {
     Next,
 }
 
+#[derive(Clone, Copy)]
+enum EvidenceAction {
+    Answer,
+    SelectedAnswer,
+    Suggest,
+}
+
 #[derive(Clone)]
 struct Session {
     space: SpaceId,
@@ -93,11 +105,20 @@ impl Query {
             self.session = None;
         }
     }
+
+    pub(super) fn clear_session(&mut self) {
+        self.session = None;
+    }
 }
 
 enum OpenedHit {
-    Text(OpenText, Vec<Excerpt>, Option<Range<usize>>),
-    Pdf(OpenPdfPage, Vec<PdfExcerpt>, Option<Range<usize>>),
+    Text(OpenText, Vec<Excerpt>, Option<TextLocation>),
+    Pdf(OpenPdfPage, Vec<PdfExcerpt>, Option<TextLocation>),
+}
+
+struct TextLocation {
+    range: Range<usize>,
+    status: &'static str,
 }
 
 enum ResultRow<'a> {
@@ -150,6 +171,8 @@ impl Session {
 pub(super) struct Pane {
     entry: gtk::Entry,
     submit: gtk::Button,
+    mode_collected: gtk::ToggleButton,
+    mode_browse: gtk::ToggleButton,
     display: gtk::Stack,
     results: gtk::ListBox,
     results_scroll: gtk::ScrolledWindow,
@@ -162,6 +185,8 @@ pub(super) struct Pane {
     collect: gtk::Button,
     pdf_matches: gtk::Button,
     answer: gtk::Button,
+    answer_options: gtk::MenuButton,
+    answer_selected: gtk::Button,
     suggest: gtk::Button,
     saved_next: gtk::Button,
     rebuild: gtk::Button,
@@ -177,11 +202,12 @@ impl Pane {
         document_column: &gtk::Box,
         navigation: &gtk::Box,
         documents: &gtk::ListBox,
+        source_browser: &gtk::Box,
     ) -> Self {
         let entry = gtk::Entry::builder()
             .placeholder_text("搜索笔记、PDF、代码和日志")
             .hexpand(true)
-            .width_chars(10)
+            .width_chars(6)
             .build();
         entry.set_widget_name("jwm-knowledge-query");
         crate::browser_chrome::accessible_text(&entry, "搜索知识空间中的资料", None);
@@ -198,8 +224,24 @@ impl Pane {
         let semantic = semantic::Controls::new();
         document_column.append(semantic.widget());
 
+        let mode_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        mode_bar.add_css_class("linked");
+        mode_bar.add_css_class("jwm-knowledge-mode-bar");
+        let mode_collected = gtk::ToggleButton::with_label("已收藏");
+        mode_collected.set_widget_name("jwm-knowledge-mode-collected");
+        mode_collected.set_hexpand(true);
+        let mode_browse = gtk::ToggleButton::with_label("来源文件");
+        mode_browse.set_widget_name("jwm-knowledge-mode-browse");
+        mode_browse.set_hexpand(true);
+        mode_browse.set_group(Some(&mode_collected));
+        mode_browse.set_active(true);
+        mode_bar.append(&mode_collected);
+        mode_bar.append(&mode_browse);
+        document_column.append(&mode_bar);
+
         let results = gtk::ListBox::new();
         results.set_widget_name("jwm-knowledge-search-results");
+        results.add_css_class("jwm-knowledge-list");
         results.set_activate_on_single_click(false);
         // The unallocated pane measures this column at the initial divider
         // width. Keep the summary's minimum height independent of width.
@@ -235,13 +277,26 @@ impl Pane {
         open_actions.append(&pdf_matches);
         let answer = gtk::Button::with_label("从资料回答");
         answer.set_widget_name("jwm-knowledge-search-answer");
+        let answer_selected = gtk::Button::with_label("仅从所选资料回答");
+        answer_selected.set_widget_name("jwm-knowledge-search-answer-selected");
+        let answer_popover = gtk::Popover::builder().child(&answer_selected).build();
+        let answer_options = gtk::MenuButton::builder()
+            .icon_name("pan-down-symbolic")
+            .popover(&answer_popover)
+            .build();
+        answer_options.set_widget_name("jwm-knowledge-search-answer-options");
+        crate::browser_chrome::accessible_text(&answer_options, "选择回答来源", None);
+        let answer_actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        answer_actions.add_css_class("linked");
+        answer_actions.append(&answer);
+        answer_actions.append(&answer_options);
         let suggest = gtk::Button::with_label("建议标签与摘要");
         suggest.set_widget_name("jwm-knowledge-search-suggest");
         let saved_next = gtk::Button::with_label("更多摘录");
         saved_next.set_widget_name("jwm-knowledge-search-more-excerpts");
         saved_next.set_visible(false);
         let evidence_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        evidence_actions.append(&answer);
+        evidence_actions.append(&answer_actions);
         evidence_actions.append(&suggest);
         let search_page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         search_page.append(&summary);
@@ -256,6 +311,7 @@ impl Pane {
             .vexpand(true)
             .build();
         display.add_named(&scroll(documents), Some("documents"));
+        display.add_named(source_browser, Some("browse"));
         display.add_named(&search_page, Some("results"));
         document_column.append(&display);
 
@@ -265,10 +321,13 @@ impl Pane {
         navigation.append(&rebuild);
         let index_status = gtk::Label::builder().wrap(true).xalign(0.0).build();
         index_status.set_widget_name("jwm-knowledge-index-status");
+        index_status.add_css_class("dim-label");
         navigation.append(&index_status);
         Self {
             entry,
             submit,
+            mode_collected,
+            mode_browse,
             display,
             results,
             results_scroll,
@@ -281,6 +340,8 @@ impl Pane {
             collect,
             pdf_matches,
             answer,
+            answer_options,
+            answer_selected,
             suggest,
             saved_next,
             rebuild,
@@ -296,6 +357,11 @@ impl Pane {
         self.semantic.connect(view);
         let weak = Rc::downgrade(view);
         self.entry.connect_changed(move |entry| {
+            let has_text = !entry.text().is_empty();
+            entry.set_icon_from_icon_name(
+                gtk::EntryIconPosition::Secondary,
+                has_text.then_some("edit-clear-symbolic"),
+            );
             if let Some(view) = weak.upgrade().filter(|view| !view.rebuilding.get())
                 && let Some(state) = view.update(|state| {
                     state.query.draft = entry.text().to_string();
@@ -308,9 +374,58 @@ impl Pane {
                     view.cancel();
                 }
                 view.search.prepare(&state.query);
+                view.resume_source_preview(&state);
                 view.sync_controls();
             }
         });
+        self.entry.connect_icon_release(|entry, pos| {
+            if pos == gtk::EntryIconPosition::Secondary {
+                entry.set_text("");
+            }
+        });
+        let entry_keys = gtk::EventControllerKey::new();
+        let entry_weak = self.entry.downgrade();
+        entry_keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape
+                && let Some(entry) = entry_weak.upgrade()
+                && !entry.text().is_empty()
+            {
+                entry.set_text("");
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        self.entry.add_controller(entry_keys);
+
+        let weak = Rc::downgrade(view);
+        self.mode_collected.connect_toggled(move |toggle| {
+            if toggle.is_active()
+                && let Some(view) = weak.upgrade().filter(|view| !view.rebuilding.get())
+            {
+                view.set_browse_mode(false);
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.mode_browse.connect_toggled(move |toggle| {
+            if toggle.is_active()
+                && let Some(view) = weak.upgrade().filter(|view| !view.rebuilding.get())
+            {
+                view.set_browse_mode(true);
+            }
+        });
+        // A result page keeps the underlying browsing choice. Clicking that
+        // already-active toggle should still return to its page.
+        for (toggle, browse) in [(&self.mode_browse, true), (&self.mode_collected, false)] {
+            let weak = Rc::downgrade(view);
+            toggle.connect_clicked(move |toggle| {
+                if toggle.is_active()
+                    && let Some(view) = weak.upgrade()
+                    && view.current().is_some_and(|state| state.query.submitted)
+                {
+                    view.set_browse_mode(browse);
+                }
+            });
+        }
         let weak = Rc::downgrade(view);
         self.entry.connect_activate(move |_| {
             if let Some(view) = weak.upgrade() {
@@ -366,11 +481,15 @@ impl Pane {
                 pdf_matches::open(&view);
             }
         });
-        for (button, suggestions) in [(&self.answer, false), (&self.suggest, true)] {
+        for (button, action) in [
+            (&self.answer, EvidenceAction::Answer),
+            (&self.answer_selected, EvidenceAction::SelectedAnswer),
+            (&self.suggest, EvidenceAction::Suggest),
+        ] {
             let weak = Rc::downgrade(view);
             button.connect_clicked(move |_| {
                 if let Some(view) = weak.upgrade() {
-                    view.open_evidence_answer(suggestions);
+                    view.open_evidence_answer(action);
                 }
             });
         }
@@ -390,6 +509,10 @@ impl Pane {
 
     pub(super) fn restore(&self, query: &Query) {
         self.entry.set_text(&query.draft);
+        self.entry.set_icon_from_icon_name(
+            gtk::EntryIconPosition::Secondary,
+            (!query.draft.is_empty()).then_some("edit-clear-symbolic"),
+        );
         self.index_status.set_text("");
         self.prepare(query);
     }
@@ -404,14 +527,44 @@ impl Pane {
         } else {
             ""
         });
-        self.display.set_visible_child_name(if query.submitted {
+        let target = if query.submitted {
             "results"
+        } else if self.mode_browse.is_active() {
+            "browse"
         } else {
             "documents"
+        };
+        self.display.set_visible_child_name(target);
+    }
+
+    pub(super) fn set_browse_active(&self, browse: bool, submitted: bool) {
+        if browse {
+            self.mode_browse.set_active(true);
+        } else {
+            self.mode_collected.set_active(true);
+        }
+        if !submitted {
+            self.display
+                .set_visible_child_name(if browse { "browse" } else { "documents" });
+        }
+    }
+
+    pub(super) fn update_counts(&self, collected: usize) {
+        self.mode_collected.set_label(&if collected > 0 {
+            format!("已收藏 ({collected})")
+        } else {
+            "已收藏".to_owned()
         });
     }
 
-    pub(super) fn sync_controls(&self, space: bool, selected_root: bool) {
+    pub(super) fn focus_query(&self) {
+        self.entry.grab_focus();
+        self.entry.select_region(0, -1);
+    }
+
+    pub(super) fn sync_controls(&self, space: bool, has_roots: bool, selected_root: bool) {
+        self.mode_collected.set_sensitive(space);
+        self.mode_browse.set_sensitive(space);
         self.submit
             .set_sensitive(space && !self.entry.text().trim().is_empty());
         let selected = self.results.selected_row();
@@ -431,8 +584,13 @@ impl Pane {
         });
         self.pdf_matches.set_visible(pdf_has_text);
         self.pdf_matches.set_sensitive(space && pdf_has_text);
+        self.rebuild.set_label(if selected_root {
+            "更新所选来源索引"
+        } else {
+            "更新全部来源索引"
+        });
         self.rebuild
-            .set_sensitive(space && selected_root && self.index_refreshes.idle());
+            .set_sensitive(space && has_roots && self.index_refreshes.idle());
         let session = self.session.borrow();
         let available = session
             .as_ref()
@@ -441,6 +599,8 @@ impl Pane {
             .is_ok_and(|text| !text.trim().is_empty());
         self.answer
             .set_sensitive(space && available && has_question);
+        self.answer_options
+            .set_sensitive(space && available && has_question && source.is_some());
         self.suggest
             .set_sensitive(space && available && source.is_some());
         self.saved_next.set_sensitive(space);
@@ -458,6 +618,14 @@ impl Pane {
         );
         self.refresh
             .set_sensitive(space && session.as_ref().is_some_and(|session| session.expired));
+    }
+
+    pub(super) fn index_idle(&self) -> bool {
+        self.index_refreshes.idle()
+    }
+
+    pub(super) fn reset_index_attempt(&self) {
+        self.index_refreshes.reset_attempt();
     }
 
     pub(super) fn clear_index_status(&self) {
@@ -558,7 +726,15 @@ impl Pane {
         } else if search.has_more || !session.trail.is_empty() {
             format!("本页 {} 个命中。{coverage}。", search.hits.len())
         } else if search.hits.is_empty() {
-            format!("已索引来源没有命中。{coverage}。")
+            if session
+                .saved
+                .as_ref()
+                .is_some_and(|page| !page.hits.is_empty() || page.next.is_some())
+            {
+                format!("已索引来源没有命中。{coverage}。")
+            } else {
+                format!("没有命中。到「来源文件」打开原文。{coverage}。")
+            }
         } else {
             format!("{} 个命中。{coverage}。", search.hits.len())
         };
@@ -583,9 +759,12 @@ impl Pane {
                         coverage.model, coverage.embedded_documents, coverage.chunks
                     )
                 }
+                SemanticStatus::Retained { model } => {
+                    format!("混合检索 · {model} · 已核对未变更的片段。语义索引待刷新。")
+                }
                 SemanticStatus::NeedsIndex => "语义索引待构建或刷新。已显示词法结果。".into(),
                 SemanticStatus::Unavailable => "本机嵌入模型暂不可用。已显示词法结果。".into(),
-                SemanticStatus::FilteredLexical => "筛选查询使用词法检索。".into(),
+                SemanticStatus::FilteredLexical => "已按词法条件列出资料。".into(),
                 SemanticStatus::Disabled => String::new(),
             };
             if !note.is_empty() {
@@ -617,7 +796,7 @@ impl Pane {
 }
 
 impl View {
-    fn open_evidence_answer(self: &Rc<Self>, suggestions: bool) {
+    fn open_evidence_answer(self: &Rc<Self>, action: EvidenceAction) {
         if self.pending.borrow().is_some() {
             return;
         }
@@ -629,18 +808,24 @@ impl View {
         }) else {
             return;
         };
-        let request = if suggestions {
-            let Some(hit) = self
-                .search
-                .results
-                .selected_row()
-                .and_then(|row| self.search.hit(row.index()))
-            else {
-                return;
-            };
-            answers::Request::Suggest(Box::new(hit))
-        } else {
-            answers::Request::Answer
+        let request = match action {
+            EvidenceAction::Answer => answers::Request::Answer(None),
+            EvidenceAction::SelectedAnswer | EvidenceAction::Suggest => {
+                let Some(hit) = self
+                    .search
+                    .results
+                    .selected_row()
+                    .and_then(|row| self.search.hit(row.index()))
+                else {
+                    return;
+                };
+                if matches!(action, EvidenceAction::SelectedAnswer) {
+                    self.search.answer_options.popdown();
+                    answers::Request::Answer(Some(Box::new(hit)))
+                } else {
+                    answers::Request::Suggest(Box::new(hit))
+                }
+            }
         };
         if let Ok(question) = jwm_knowledge::text_index::search_text(&state.query.draft) {
             answers::open(self, session, question.trim().to_owned(), request);
@@ -710,6 +895,7 @@ impl View {
     }
 
     pub(super) fn search_documents(self: &Rc<Self>, state: TabState) {
+        self.leave_source_preview(&state);
         let Some(space) = state.space else {
             self.search.prepare(&state.query);
             self.search.set_summary("先选择一个知识空间。");
@@ -1024,6 +1210,7 @@ impl View {
         let collection = state.collection;
         let query = state.query.clone();
         let literal_query = query.draft.trim().to_owned();
+        let body_match = hit.match_fields().contains(MatchField::Body);
         self.status.set_text("正在核对索引命中…");
         self.run(
             Job::Write,
@@ -1040,14 +1227,22 @@ impl View {
                         })
                         .transpose()
                         .map_err(index_error)?;
+                    let lexical =
+                        body_match.then_some((literal_query.as_str(), hit.question_tokenizer()));
+                    let required =
+                        jwm_knowledge::text_index::search_required_phrases(&literal_query)
+                            .map_err(index_error)?
+                            .unwrap_or_default();
                     if hit.kind() == jwm_content_index::Kind::Pdf {
-                        let number = match requested_page
-                            .or_else(|| passage.as_ref().and_then(|(part, _)| part.page()))
-                        {
+                        let semantic_page = passage.as_ref().and_then(|(part, _)| part.page());
+                        let preferred =
+                            requested_page.or(semantic_page.filter(|_| required.is_empty()));
+                        let number = match preferred {
                             Some(number) => number,
                             None => index
                                 .matching_pdf_page(&store, space, &hit, &literal_query, &cancel)
                                 .map_err(index_error)?
+                                .or(semantic_page)
                                 .unwrap_or(1),
                         };
                         let document = pdf_workspace::register_indexed_pdf(
@@ -1068,8 +1263,16 @@ impl View {
                         let excerpts = store
                             .pdf_excerpts(space, document.document_id())
                             .map_err(error_text)?;
-                        let range = passage_range(page.text(), Some(number), passage.as_ref());
-                        Ok(OpenedHit::Pdf(page, excerpts, range))
+                        let location = result_location(
+                            page.text(),
+                            Some(number),
+                            passage.as_ref(),
+                            &required,
+                            lexical,
+                            &cancel,
+                        )
+                        .map_err(index_error)?;
+                        Ok(OpenedHit::Pdf(page, excerpts, location))
                     } else {
                         let document = text_workspace::register_indexed_text(
                             &index, &mut store, space, &hit, collection, &cancel,
@@ -1084,8 +1287,16 @@ impl View {
                         let excerpts = store
                             .excerpts(space, document.document_id())
                             .map_err(error_text)?;
-                        let range = passage_range(document.text(), None, passage.as_ref());
-                        Ok(OpenedHit::Text(document, excerpts, range))
+                        let location = result_location(
+                            document.text(),
+                            None,
+                            passage.as_ref(),
+                            &required,
+                            lexical,
+                            &cancel,
+                        )
+                        .map_err(index_error)?;
+                        Ok(OpenedHit::Text(document, excerpts, location))
                     }
                 })())
             },
@@ -1123,33 +1334,29 @@ impl View {
                         view.layout.set_document(true);
                         view.layout.show_reader(true);
                         let location = match open {
-                            OpenedHit::Text(document, excerpts, range) => {
+                            OpenedHit::Text(document, excerpts, location) => {
                                 view.show_excerpts(excerpts);
                                 view.display_document(document);
-                                let source = view.open.borrow().clone();
-                                if let Some((source, range)) = source.as_ref().zip(range) {
+                                if let Some((source, location)) =
+                                    view.open.borrow().as_ref().zip(location)
+                                {
                                     view.highlight(
                                         source.text(),
-                                        range.into(),
-                                        "已定位核对后的语义片段。",
+                                        location.range.into(),
+                                        location.status,
                                     );
-                                    Some("已定位核对后的语义片段。")
-                                } else if source.is_some_and(|source| {
-                                    jwm_knowledge::code_workspace::supports_code(source.path())
-                                        || text_workspace::supports_log(source.path())
-                                }) && view.highlight_lexical_text(&query.draft)
-                                {
-                                    Some("已收藏并定位正文匹配。")
+                                    Some(location.status)
                                 } else {
                                     None
                                 }
                             }
-                            OpenedHit::Pdf(page, excerpts, range) => {
+                            OpenedHit::Pdf(page, excerpts, location) => {
                                 view.show_pdf_excerpts(excerpts);
                                 view.display_pdf_page(page);
-                                range
-                                    .is_some_and(|range| view.highlight_pdf_evidence(range))
-                                    .then_some("已定位核对后的语义片段。")
+                                location.and_then(|location| {
+                                    view.highlight_pdf_evidence(location.range)
+                                        .then_some(location.status)
+                                })
                             }
                         };
                         view.status
@@ -1161,25 +1368,144 @@ impl View {
             },
         );
     }
+}
 
-    fn highlight_lexical_text(&self, query: &str) -> bool {
-        let Ok(query) = jwm_knowledge::text_index::search_text(query) else {
-            return false;
-        };
-        let buffer = self.reader.buffer();
-        let flags = gtk::TextSearchFlags::TEXT_ONLY | gtk::TextSearchFlags::CASE_INSENSITIVE;
-        let found = jwm_content_index::research_terms(&query)
-            .iter()
-            .find_map(|term| buffer.start_iter().forward_search(term, flags, None));
-        if let Some((mut start, end)) = found {
-            buffer.apply_tag_by_name(super::QUOTE_TAG, &start, &end);
-            buffer.select_range(&start, &end);
-            self.reader.scroll_to_iter(&mut start, 0.1, false, 0.0, 0.0);
-            true
+fn lexical_body_range(
+    text: &str,
+    query: &str,
+    tokenizer: Option<QuestionTokenizer>,
+    cancel: &Cancellation,
+) -> Result<Option<Range<usize>>, TextIndexError> {
+    let prefix = &text[..text.floor_char_boundary(TEXT_BODY_INDEX_BYTES)];
+    if let Some(terms) = jwm_knowledge::text_index::search_question_terms(query)? {
+        return if tokenizer == Some(QuestionTokenizer::EnglishPorter) {
+            closest_english_question_match(prefix, &terms, cancel)
         } else {
-            false
+            Ok(closest_question_match(prefix, &terms))
+        };
+    }
+    let query = jwm_knowledge::text_index::search_text(query)?;
+    let terms = jwm_content_index::research_terms(&query);
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    let folded = prefix.to_lowercase();
+    let phrase = terms.join(" ");
+    let range = std::iter::once(&phrase).chain(&terms).find_map(|term| {
+        let start = folded.find(term)?;
+        Some(start..start + term.len())
+    });
+    Ok(range.and_then(|range| content_passage::raw_range(prefix, range)))
+}
+
+fn closest_question_match(text: &str, terms: &[String]) -> Option<Range<usize>> {
+    let mut best = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let folded = line.to_lowercase();
+        if let Some(matched) = content_passage::question_line(&folded, terms, |_| {}) {
+            let score = matched.score();
+            if best.as_ref().is_none_or(|(previous, _)| score > *previous)
+                && let Some(range) =
+                    content_passage::raw_range(line, matched.range_with_context(2 * score.1))
+            {
+                best = Some((score, offset + range.start..offset + range.end));
+            }
+        }
+        offset += line.len();
+    }
+    best.map(|(_, range)| range)
+}
+
+fn closest_english_question_match(
+    text: &str,
+    terms: &[String],
+    cancel: &Cancellation,
+) -> Result<Option<Range<usize>>, TextIndexError> {
+    let matches = english_question_evidence(text, terms, cancel);
+    cancel.check().map_err(|_| TextIndexError::Cancelled)?;
+    let matches = matches?;
+    let mut pending = matches.as_slice();
+    let mut end = 0;
+    let mut best = None;
+    let mut covered = vec![false; terms.len()];
+    for line in text.split_inclusive('\n') {
+        if pending.is_empty() {
+            break;
+        }
+        end += line.len();
+        let count = pending.partition_point(|item| item.range.start < end);
+        let line_matches = &pending[..count];
+        pending = &pending[count..];
+        let Some(first) = line_matches.first() else {
+            continue;
+        };
+        covered.fill(false);
+        let mut span = first.range.clone();
+        let mut strongest = first.range.clone();
+        for item in line_matches {
+            if covered[item.term] {
+                continue;
+            }
+            covered[item.term] = true;
+            span.end = item.range.end;
+            if item.range.len() > strongest.len() {
+                strongest = item.range.clone();
+            }
+        }
+        let score = (
+            covered.iter().filter(|matched| **matched).count(),
+            strongest.len(),
+        );
+        if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
+            let range = if span.len() <= 2 * score.1 {
+                span
+            } else {
+                strongest
+            };
+            best = Some((score, range));
         }
     }
+    cancel.check().map_err(|_| TextIndexError::Cancelled)?;
+    Ok(best.map(|(_, range)| range))
+}
+
+fn result_location(
+    text: &str,
+    page: Option<u32>,
+    passage: Option<&(SemanticPart, String)>,
+    required: &[String],
+    lexical: Option<(&str, Option<QuestionTokenizer>)>,
+    cancel: &Cancellation,
+) -> Result<Option<TextLocation>, TextIndexError> {
+    if !required.is_empty() {
+        let prefix = &text[..text.floor_char_boundary(TEXT_BODY_INDEX_BYTES)];
+        let folded = prefix.to_lowercase();
+        if let Some(range) = required.iter().find_map(|phrase| {
+            let start = folded.find(phrase)?;
+            content_passage::raw_range(prefix, start..start + phrase.len())
+        }) {
+            return Ok(Some(TextLocation {
+                range,
+                status: "已定位核对后的引号短语。",
+            }));
+        }
+    }
+    if let Some(range) = passage_range(text, page, passage) {
+        return Ok(Some(TextLocation {
+            range,
+            status: "已定位核对后的语义片段。",
+        }));
+    }
+    let Some((query, tokenizer)) = lexical else {
+        return Ok(None);
+    };
+    Ok(
+        lexical_body_range(text, query, tokenizer, cancel)?.map(|range| TextLocation {
+            range,
+            status: "已收藏并定位正文匹配。",
+        }),
+    )
 }
 
 fn passage_range(
@@ -1330,6 +1656,46 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(4));
         }
+    }
+
+    #[test]
+    fn english_question_location_highlights_an_original_inflected_token() {
+        let text = "研究 notes\nOther teams studied.\nLeena studied and reconciled.\n";
+        let query = "Who studies and reconciles?";
+        let cancel = Cancellation::default();
+        let range =
+            lexical_body_range(text, query, Some(QuestionTokenizer::EnglishPorter), &cancel)
+                .unwrap()
+                .unwrap();
+        assert_eq!(&text[range], "reconciled");
+        assert_eq!(
+            lexical_body_range(text, query, None, &cancel).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn quoted_question_location_prefers_the_exact_original_phrase() {
+        let text = "前言\nThe semester has ended.\nThe Epoch Ready notice is shown here.\n";
+        let semantic = "The semester has ended.";
+        let start = text.find(semantic).unwrap();
+        let passage = (
+            SemanticPart::Text {
+                byte_range: start..start + semantic.len(),
+            },
+            semantic.to_owned(),
+        );
+        let location = result_location(
+            text,
+            None,
+            Some(&passage),
+            &["epoch ready".into()],
+            None,
+            &Cancellation::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(&text[location.range], "Epoch Ready");
     }
 
     #[test]
@@ -1517,6 +1883,7 @@ mod tests {
             || summary.text().contains("没有命中"),
             "refreshed previous query",
         );
+        assert!(summary.text().contains("到「来源文件」打开原文"));
         assert!(results.row_at_index(0).is_none());
 
         entry.set_text("marker-after-restart");
@@ -1849,6 +2216,26 @@ mod tests {
             || page.text() == "1 / 3",
             "selecting another context opens its exact physical page",
         );
+        entry.set_text("type:pdf Where is the rotated evidence printed in this report?");
+        select("natural question with a PDF filter");
+        collect.emit_clicked();
+        until(
+            || page.text() == "2 / 3" && status.text() == "已收藏并定位正文匹配。",
+            "the question opens the page with the most query terms",
+        );
+        let tag = buffer.tag_table().lookup(super::super::QUOTE_TAG).unwrap();
+        assert!(buffer.start_iter().starts_tag(Some(&tag)));
+        assert!(buffer.end_iter().ends_tag(Some(&tag)));
+        entry.set_text("type:pdf Where does \"Rotated evidence\" appear?");
+        select("natural question with an exact quoted phrase");
+        collect.emit_clicked();
+        until(
+            || page.text() == "2 / 3" && status.text() == "已定位核对后的引号短语。",
+            "the quoted question opens and highlights its literal phrase",
+        );
+        let tag = buffer.tag_table().lookup(super::super::QUOTE_TAG).unwrap();
+        assert!(buffer.start_iter().starts_tag(Some(&tag)));
+        assert!(buffer.end_iter().ends_tag(Some(&tag)));
         assert_eq!(store.documents(space, None).unwrap().len(), 1);
         window.destroy();
     }

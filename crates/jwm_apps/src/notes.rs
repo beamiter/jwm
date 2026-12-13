@@ -12,6 +12,8 @@ pub(crate) use productivity::EvidenceTemplate;
 mod search;
 #[path = "notes_storage.rs"]
 mod storage;
+#[path = "notes_video.rs"]
+mod video;
 use crate::{
     editor::Editor,
     note_title,
@@ -449,8 +451,19 @@ pub fn create_note(directory: &Path) -> Result<PathBuf, String> {
 type NotesRows = Vec<(PathBuf, String)>;
 pub(crate) type SearchWake = Arc<dyn Fn() + Send + Sync>;
 
+fn trace_provisional_search(generation: u64, phase: &str) {
+    if std::env::var_os("JWM_NOTES_PREVIEW_TRACE").is_some() {
+        eprintln!("JWM_NOTES_PREVIEW generation={generation} phase={phase}");
+    }
+}
+
+enum SearchUpdate {
+    Preview(search::ProvisionalRows),
+    Final(Result<search::Snapshot, String>),
+}
+
 struct ActiveSearch {
-    result: Receiver<Result<search::Snapshot, String>>,
+    result: Receiver<SearchUpdate>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -475,9 +488,11 @@ struct AttachmentTarget {
 enum AttachmentResult {
     Imported(String, String),
     Opened(AttachmentPreview),
+    VideoCitation(String),
 }
 struct AttachmentWorker {
     target: AttachmentTarget,
+    video_capture: bool,
     result: Receiver<Result<AttachmentResult, String>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -608,11 +623,12 @@ pub(crate) struct Notes {
     query_generation: u64,
     // A list refresh can preserve a settled filter without blanking its visible list.
     painted_refresh: bool,
+    provisional_titles: Vec<String>,
     search_wake: Option<SearchWake>,
     search_active: Option<ActiveSearch>,
     #[cfg(test)]
     search_test_cache: Arc<SearchTestCache>,
-    pending_search: Option<String>,
+    pending_search: Option<(String, bool)>,
     knowledge_active: Option<KnowledgeWorker>,
     attachment_active: Option<AttachmentWorker>,
     pub(crate) attachment_ready: Option<AttachmentPreview>,
@@ -667,6 +683,7 @@ impl Notes {
             query_text: String::new(),
             query_generation: 0,
             painted_refresh: false,
+            provisional_titles: Vec::new(),
             search_wake: None,
             search_active: None,
             #[cfg(test)]
@@ -920,6 +937,17 @@ impl Notes {
         if version != document.stamp {
             return Err(SaveError::Conflict);
         }
+        // A normal save of this exact immutable draft is not a draft switch.
+        // Advance only our own capture's stamp, never one supplied externally.
+        let advance_video_stamp = self.attachment_active.as_ref().is_some_and(|active| {
+            active.video_capture
+                && !active.cancelled.load(Ordering::Relaxed)
+                && active.target.stamp == version
+                && active.target.revision == self.editor.revision
+                && active.target.cursor == self.editor.cursor
+                && active.target.anchor == self.editor.anchor
+                && document.file.path().as_ref() == Some(&active.target.path)
+        });
         if self.managed {
             let encoded = encode_text(&self.editor.text, document.bom, document.crlf)
                 .map_err(SaveError::Other)?;
@@ -949,6 +977,12 @@ impl Notes {
                 .as_mut()
                 .expect("document")
                 .save(&self.editor.text)?;
+        }
+        if advance_video_stamp
+            && let Some(active) = &mut self.attachment_active
+            && let Some(document) = &self.document
+        {
+            active.target.stamp = document.stamp;
         }
         self.dirty = false;
         self.status = "已保存".into();
@@ -1120,6 +1154,31 @@ impl Notes {
             Ok(AttachmentResult::Imported(digest, input.label))
         })
     }
+    pub(crate) fn capture_video_citation(&mut self, path: PathBuf) -> Result<(), SaveError> {
+        if !self.managed || self.search_wake.is_none() {
+            return Err(SaveError::Other(
+                "请在已打开的笔记本草稿中插入 Video 片段。".into(),
+            ));
+        }
+        if self.attachment_active.is_some() {
+            return Err(SaveError::Other("另一个附件或片段任务仍在处理。".into()));
+        }
+        if self.editor.cursor != self.editor.anchor {
+            return Err(SaveError::Other("请定位插入点；不会覆盖所选正文。".into()));
+        }
+        let target = self.attachment_target()?;
+        let draft = self.editor.text.clone();
+        let cursor = target.cursor;
+        self.start_attachment(target, move |cancelled| {
+            video::capture(&path, &draft, cursor, cancelled).map(AttachmentResult::VideoCitation)
+        })?;
+        if let Some(active) = &mut self.attachment_active {
+            active.video_capture = true;
+        }
+        self.status = "请在 Video 中标记 A–B 并发送 · Esc 取消".into();
+        Ok(())
+    }
+
     fn insert_imported_attachment(
         &mut self,
         target: &AttachmentTarget,
@@ -1226,6 +1285,7 @@ impl Notes {
             .map_err(|error| SaveError::Other(error.to_string()))?;
         self.attachment_active = Some(AttachmentWorker {
             target,
+            video_capture: false,
             result,
             cancelled: flag,
         });
@@ -1264,6 +1324,11 @@ impl Notes {
                 }
             }
             Ok(AttachmentResult::Opened(preview)) => self.attachment_ready = Some(preview),
+            Ok(AttachmentResult::VideoCitation(insertion)) => {
+                self.editor.insert(&insertion);
+                self.edited();
+                self.status = "已插入 Video 片段 · Ctrl+Enter 打开".into();
+            }
             Err(error) => self.attachment_error = Some(SaveError::Other(error)),
         }
         true
@@ -1550,6 +1615,18 @@ impl Notes {
         self.painted_refresh && self.query_text == self.search.text && self.search_pending()
     }
 
+    pub(crate) fn trace_visible_search_preview(&self) {
+        trace_provisional_search(self.query_generation, "draw");
+    }
+
+    pub(crate) fn provisional_titles(&self) -> &[String] {
+        if !self.painted_refresh() && self.query_text == self.search.text && self.search_pending() {
+            &self.provisional_titles
+        } else {
+            &[]
+        }
+    }
+
     fn advance_query(&mut self) {
         if self.query_text != self.search.text {
             self.query_text.clone_from(&self.search.text);
@@ -1596,8 +1673,10 @@ impl Notes {
             self.refresh();
             return;
         }
+        let new_query = self.query_text != self.search.text;
         self.advance_query();
-        self.pending_search = Some(self.search.text.to_lowercase());
+        self.provisional_titles.clear();
+        self.pending_search = Some((self.search.text.to_lowercase(), new_query));
         self.cancel_scan();
         self.start_scan();
     }
@@ -1617,7 +1696,7 @@ impl Notes {
         if self.search_active.is_some() {
             return;
         }
-        let Some(query) = self.pending_search.take() else {
+        let Some((query, new_query)) = self.pending_search.take() else {
             return;
         };
         let wake = self
@@ -1627,6 +1706,7 @@ impl Notes {
             .clone();
         let flag = Arc::new(AtomicBool::new(false));
         let worker_flag = flag.clone();
+        let generation = self.query_generation;
         let directory = self.directory.clone();
         let notebook = self.notebook.clone();
         let cache = self.search_cache_directory();
@@ -1638,13 +1718,44 @@ impl Notes {
             .spawn(move || {
                 #[cfg(test)]
                 let _cache_lease = cache_lease;
+                // A preview is optional. Keep the existing single worker and
+                // cancellation discipline. The SQL budget bounds the extra work
+                // before reconciliation and no empty preview is ever displayed.
+                if new_query {
+                    match search::search_provisional(
+                        &directory,
+                        notebook.as_ref(),
+                        &cache,
+                        &query,
+                        &worker_flag,
+                        std::time::Instant::now() + std::time::Duration::from_millis(16),
+                    ) {
+                        Ok(Some(preview)) if !preview.rows.is_empty() => {
+                            if !worker_flag.load(Ordering::Relaxed)
+                                && tx.send(SearchUpdate::Preview(preview)).is_ok()
+                            {
+                                trace_provisional_search(generation, "queued");
+                                wake();
+                            }
+                        }
+                        Ok(Some(_)) => trace_provisional_search(generation, "empty"),
+                        Ok(None) => trace_provisional_search(generation, "unavailable"),
+                        Err(_) => trace_provisional_search(generation, "read-failed"),
+                    }
+                }
+                if worker_flag.load(Ordering::Relaxed) {
+                    // Dropping the sender and waking lets the UI start its replacement.
+                    drop(tx);
+                    wake();
+                    return;
+                }
                 let rows = if let Some(scope) = &notebook {
                     search::scan_in(&directory, Some(scope), &cache, &query, worker_flag)
                 } else {
                     search::scan(&directory, &cache, &query, worker_flag)
                 };
                 // Publish before waking the event loop. A closed window owns no receiver.
-                let _ = tx.send(rows);
+                let _ = tx.send(SearchUpdate::Final(rows));
                 wake();
             }) {
             Ok(_) => {
@@ -1661,10 +1772,34 @@ impl Notes {
         let Some(active) = &self.search_active else {
             return false;
         };
-        let result = match active.result.try_recv() {
-            Ok(rows) => Some(rows),
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => None,
+        let mut changed = false;
+        let result = loop {
+            match active.result.try_recv() {
+                Ok(SearchUpdate::Preview(preview)) => {
+                    if !active.cancelled.load(Ordering::Relaxed) && !self.painted_refresh() {
+                        self.provisional_titles =
+                            preview.rows.into_iter().map(|(_, title)| title).collect();
+                        changed = true;
+                    }
+                    // A final update already queued wins in the same UI turn.
+                }
+                Ok(SearchUpdate::Final(rows)) => {
+                    if changed {
+                        trace_provisional_search(self.query_generation, "coalesced-with-final");
+                    }
+                    break Some(rows);
+                }
+                Err(TryRecvError::Empty) => {
+                    if changed {
+                        trace_provisional_search(
+                            self.query_generation,
+                            "provisional-state-published",
+                        );
+                    }
+                    return changed;
+                }
+                Err(TryRecvError::Disconnected) => break None,
+            }
         };
         let active = self.search_active.take().expect("active scan");
         if active.cancelled.load(Ordering::Relaxed) {
@@ -1759,6 +1894,7 @@ impl Notes {
         self.row_versions.clear();
         self.row_scope = None;
         self.painted_refresh = false;
+        self.provisional_titles.clear();
         self.rows = rows;
         self.list_scroll = self
             .list_scroll
@@ -2908,6 +3044,57 @@ mod tests {
     }
 
     #[test]
+    fn video_citation_reply_uses_only_the_original_draft_and_caret() {
+        let dir = std::env::temp_dir().join(format!("jwm-video-draft-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "笔记").unwrap();
+        let mut notes = Notes::new(Some(note.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        let insertion =
+            jwm_markdown::references::excerpt_reference("abcdabcdabcdabcdabcdabcdabcdabcd")
+                .unwrap();
+        let (wake, ready) = mpsc::channel();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let queue = |notes: &mut Notes| {
+            let target = notes.attachment_target().unwrap();
+            let insertion = insertion.clone();
+            notes
+                .start_attachment(target, move |_| {
+                    Ok(AttachmentResult::VideoCitation(insertion))
+                })
+                .unwrap();
+            notes.attachment_active.as_mut().unwrap().video_capture = true;
+            ready
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+        };
+        queue(&mut notes);
+        notes.editor.cursor = "笔".len();
+        notes.editor.anchor = notes.editor.cursor;
+        assert!(notes.poll_attachment());
+        assert_eq!(notes.editor.text, "笔记");
+        notes.editor.insert("草");
+        notes.edited();
+        queue(&mut notes);
+        assert!(notes.persist().unwrap());
+        assert!(notes.poll_attachment());
+        assert_eq!(notes.editor.text, format!("笔草{insertion}记"));
+        assert!(notes.dirty);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "笔草记");
+        assert!(!notes.poll_attachment());
+        notes.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&note).unwrap(),
+            format!("笔草{insertion}记")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn late_attachment_completion_cannot_insert_into_a_changed_note() {
         let dir = std::env::temp_dir().join(format!("jwm-attach-late-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -3384,6 +3571,74 @@ mod tests {
     }
 
     #[test]
+    fn preview_never_unlocks_actions_or_replaces_a_newer_query() {
+        use std::time::{Duration, Instant};
+        let dir =
+            std::env::temp_dir().join(format!("jwm-provisional-notes-{}", std::process::id()));
+        let _owned = SearchTestCache(dir.clone());
+        std::fs::create_dir(&dir).unwrap();
+        let original = dir.join("original.md");
+        std::fs::write(&original, "old-query source").unwrap();
+        let mut notes = Notes::new(Some(original.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        notes.search.text = "old-query".into();
+        notes.refresh();
+        let settled = notes.current_rows().unwrap();
+
+        let (wake, ready) = mpsc::channel();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let (old_tx, old_rx) = mpsc::channel();
+        notes.search_active = Some(ActiveSearch {
+            result: old_rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        old_tx
+            .send(SearchUpdate::Preview(search::ProvisionalRows {
+                rows: vec![(original.clone(), "old provisional".into())],
+            }))
+            .unwrap();
+        assert!(notes.poll_search());
+        assert_eq!(notes.provisional_titles(), ["old provisional"]);
+        assert!(notes.search_pending());
+        assert_ne!(notes.current_rows(), Some(settled));
+        assert!(notes.current_rows().is_none());
+
+        notes.search.text = "new-query".into();
+        notes.update_query();
+        assert!(notes.provisional_titles().is_empty());
+        let new = dir.join("new.md");
+        std::fs::write(&new, "new-query exact source").unwrap();
+        old_tx
+            .send(SearchUpdate::Preview(search::ProvisionalRows {
+                rows: vec![(original, "old late preview".into())],
+            }))
+            .unwrap();
+        old_tx
+            .send(SearchUpdate::Final(Err("old late failure".into())))
+            .unwrap();
+        assert!(!notes.poll_search());
+        assert!(notes.provisional_titles().is_empty());
+        assert_ne!(notes.status, "old late failure");
+        assert!(notes.current_rows().is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while notes.current_rows().is_none() {
+            ready
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            notes.poll_search();
+        }
+        assert_eq!(notes.rows, [(new.clone(), "new-query exact source".into())]);
+        assert!(notes.provisional_titles().is_empty());
+        notes.open_indexed_result(new.clone()).unwrap();
+        assert_eq!(notes.document.as_ref().unwrap().file.path(), Some(new));
+        assert_eq!(notes.editor.text, "new-query exact source");
+    }
+
+    #[test]
     fn autosave_persists_before_return_and_publishes_only_the_latest_search() {
         let dir = std::env::temp_dir().join(format!("jwm-autosave-worker-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -3471,9 +3726,17 @@ mod tests {
         notes.update_query();
         assert!(!notes.painted_refresh());
         assert!(!notes.poll_search());
-        wait();
-        assert!(notes.poll_search());
-        assert!(!notes.painted_refresh() && notes.current_rows().is_some());
+        // A wake can now deliver a provisional update instead of final rows.
+        // Under that interleaving, the old filter must still stay unavailable.
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while notes.current_rows().is_none() {
+            ready
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the newest filter must publish verified rows");
+            notes.poll_search();
+            assert!(!notes.painted_refresh());
+        }
+        assert_eq!(notes.search.text, "new");
         assert_eq!(notes.rows, vec![(current, "new title".into())]);
         std::fs::remove_dir_all(dir).unwrap();
     }

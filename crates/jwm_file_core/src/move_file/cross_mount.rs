@@ -11,7 +11,7 @@ mod tree_resumable;
 mod tree_retirement;
 use super::{
     FolderMoveError, FolderMoveOutcome, FolderMoveSource, RegularMoveError, RegularMoveOutcome,
-    RegularMoveSource, identity, verify_parent,
+    RegularMoveSource, identity, verify_parent, verify_rename_destination,
 };
 use crate::{
     Cancellation, ContentMatch, ContentSelection, CopyDestination, CopyError, CopySource,
@@ -19,7 +19,10 @@ use crate::{
     TreeCopyPlanError, compare_regular_content, plan_tree_copy,
     tree_copy_payload::{self, pinned_child_dir},
 };
-use crate::{copy::CopyProgress, tree_copy::copy_tree_no_replace_checkpointed_with_progress};
+use crate::{
+    copy::CopyProgress,
+    tree_copy::{TreeCopyOptions, copy_tree_with_naming},
+};
 pub use regular_resumable::{
     RegularMoveHold, RegularMoveResume, RegularRetirementEvidence,
     move_regular_across_mounts_resumable_with_receipt,
@@ -188,10 +191,11 @@ impl MoveHooks<'_> {
             destination,
             displayed_destination,
         )?;
-        // A successful move remains successful if a full reversal snapshot is
-        // unavailable. Only a verified, complete observation grants a witness.
-        if let Ok(output) =
-            crate::namespace_reversal::observe_named_pin(destination, source.name, pin)
+        // Reversal would treat the new parent as a source, so it needs the
+        // private-parent guard as well as a complete observation.
+        if verify_parent(destination, displayed_destination).is_ok()
+            && let Ok(output) =
+                crate::namespace_reversal::observe_named_pin(destination, source.name, pin)
         {
             (self.checkpoint)(MoveCheckpoint::SameMountSynced {
                 original_parent: source.parent.identity(),
@@ -214,7 +218,8 @@ impl MoveHooks<'_> {
         .map_err(MoveAcrossError::Checkpoint)?;
         super::check(self.cancel).map_err(MoveAcrossError::Regular)?;
         verify_parent(source.parent, source.displayed_parent).map_err(MoveAcrossError::Regular)?;
-        verify_parent(destination, displayed_destination).map_err(MoveAcrossError::Regular)?;
+        verify_rename_destination(destination, displayed_destination)
+            .map_err(MoveAcrossError::Regular)?;
         let latest = fs::statat(&source.parent.fd, source.name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|error| MoveAcrossError::Regular(super::source_error(error)))?;
         if identity(&latest) != source.identity {
@@ -240,7 +245,7 @@ fn sync_same_mount_move(
     crate::copy::sync_destination_directory(destination)?;
     crate::copy::sync_destination_directory(source.parent)?;
     verify_parent(source.parent, source.displayed_parent)
-        .and_then(|_| verify_parent(destination, displayed_destination))
+        .and_then(|_| verify_rename_destination(destination, displayed_destination))
         .map_err(|error| io::Error::other(format!("{error:?}")))?;
     verify_published_identity(destination, source.name, source.identity)
 }
@@ -1124,18 +1129,22 @@ fn move_folder_with_identity(
     let payload = tree_copy_payload::measure(&plan, cancel).map_err(|error| {
         MoveAcrossError::Regular(RegularMoveError::Io(io::Error::other(format!("{error:?}"))))
     })?;
-    let copy = copy_tree_no_replace_checkpointed_with_progress(
+    let (_, copy) = copy_tree_with_naming(
         &plan,
         destination,
         displayed_destination,
         source.name,
         cancel,
-        progress,
-        &|name, identity| {
-            (hooks.checkpoint)(MoveCheckpoint::PublicationCandidate {
-                name: name.to_os_string(),
-                identity,
-            })
+        TreeCopyOptions {
+            keep_both: false,
+            allow_group_writable_target: false,
+            progress,
+            before_publish: Some(&|name, identity| {
+                (hooks.checkpoint)(MoveCheckpoint::PublicationCandidate {
+                    name: name.to_os_string(),
+                    identity,
+                })
+            }),
         },
     )
     .map_err(MoveAcrossError::TreeCopy)?;
@@ -1862,6 +1871,46 @@ mod tests {
                 assert_eq!(expected == before, same_mount);
                 assert!(std::fs::symlink_metadata(fixture.from.join("item")).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn group_writable_destination_allows_same_mount_rename_only() {
+        for kind in [FileKind::Regular, FileKind::Symlink, FileKind::Directory] {
+            let Some(fixture) = Fixture::new() else {
+                return;
+            };
+            make_receipt_source(&fixture, kind);
+            let name = OsStr::new("item");
+            let expected = fixture.leaf(name).identity;
+            let original = fixture.from.join(name);
+
+            std::fs::set_permissions(&fixture.to, std::fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(fixture.receipt(kind, false, &|_| {}).is_err());
+            assert_eq!(fixture.leaf(name).identity, expected);
+            assert!(std::fs::read_dir(&fixture.to).unwrap().next().is_none());
+
+            let local = fixture.from.join("same-target");
+            std::fs::create_dir(&local).unwrap();
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o775)).unwrap();
+            let destination = DirectoryHandle::open_without_symlinks(&local).unwrap();
+            let receipt = checkpointed_receipt(
+                &fixture,
+                kind,
+                name,
+                &destination,
+                &local,
+                &Cancellation::default(),
+                &|phase| {
+                    assert!(matches!(phase, MoveCheckpoint::PublicationCandidate { .. }));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(matches!(receipt.outcome, MoveAcrossOutcome::Moved));
+            assert_eq!(receipt.identity, Some(expected));
+            assert_eq!(identity(&stat(&destination, name).unwrap()), expected);
+            assert!(std::fs::symlink_metadata(original).is_err());
         }
     }
 

@@ -9,6 +9,10 @@ report includes hostnames).
 blocking errors on every machine in the matrix. Warnings are allowed only when
 explicitly accepted in the release notes.
 
+An optional [virtual KMS check](wayland/virtual-kms.md) exercises the native
+input, presentation, modesetting and capture paths on a private virtio GPU.
+Keep this evidence separate from the physical machine rows below.
+
 ## Machines
 
 Record at least **two GPU vendors**. NVIDIA is strongly preferred as a third
@@ -51,6 +55,20 @@ Run on `wayland-udev` unless a row says otherwise. Mark Pass / Fail / Skip.
 | 17 | Pointer stays visible on unequal-height and offset outputs; floating drops adopt the largest overlap | | |
 | 18 | Held mouse button across screenshot, launcher, lock and VT changes releases cleanly | | |
 | 19 | Physical three-finger tag switching, minimize, and exact-window restore preview | | |
+| 20 | Mixed refresh (60 Hz and 120+ Hz), both settings, including hotplug and capture | | |
+| 21 | Fullscreen async requests, sync fallback, visible cursor and popup transitions | | |
+| 22 | Client pointer shape, custom surface with hotspot offset, hidden cursor, lock and WM grabs | | |
+
+For rows 20–22 follow [frame pacing and presentation](wayland/frame-pacing.md).
+Record `jwm-tool perf kms --seconds 30` for the same outputs and modes and
+keep local `jwm-tool wayland-status --json` snapshots to investigate blockers.
+The latter can contain window titles. Test the switches independently. Drive both heads
+with animation, then leave one static. Confirm both heads make progress,
+idle settles, and no delayed frame leaks from a previous lock, VT or capture.
+Repeat with a fullscreen client that commits async hints and then returns to
+vsync. Check actual scanout, acceptance, measured samples, rejected attempts,
+timeouts and visible artifacts. Record unsupported hardware as skipped.
+Use external instrumentation for claims about input-to-photon latency.
 
 For the two-finger touchpad row, use a native Wayland client with scrollable
 content in both directions. Verify that lifting the fingers ends each active scroll axis

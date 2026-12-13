@@ -1,19 +1,30 @@
 use super::*;
 use rusqlite::{Statement, Transaction};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// All eligible immediate children observed via one pinned directory handle.
+/// Immediate children observed via one pinned directory handle.
 /// Paths are native keys relative to the selected root.
 pub struct DirectoryDelta {
     pub parent: PathBuf,
     pub identity: FileIdentity,
     pub namespace_changed: bool,
+    /// When true, untouched rows remain valid and every supplied key must
+    /// already denote the exact same item in the published generation.
+    pub metadata_only: bool,
+    pub modified: Option<SystemTime>,
     pub entries: Vec<(PathBuf, IndexedItem)>,
 }
 
 pub(super) const INSERT_ENTRY: &str =
-    "INSERT INTO entries(root_id,raw_key,parent_key,depth,folded,item_identity,parent_identity,regular,directory)
-     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)";
+    "INSERT INTO entries(root_id,raw_key,parent_key,depth,folded,item_identity,parent_identity,regular,directory,bytes,mtime_sec,mtime_nsec)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)";
+
+fn encode_bytes(bytes: Option<u64>) -> Result<Option<i64>, IndexError> {
+    bytes
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| IndexError::Incomplete)
+}
 
 pub(super) fn insert_entry(
     stmt: &mut Statement<'_>,
@@ -25,6 +36,7 @@ pub(super) fn insert_entry(
     let name = path.file_name().ok_or(IndexError::Incomplete)?;
     let parent = path.parent().ok_or(IndexError::Incomplete)?;
     let folded = jwm_file_core::display_native_name(name).to_lowercase();
+    let (seconds, nanos) = encode_modified(item.modified);
     stmt.execute(params![
         id,
         path.as_os_str().as_bytes(),
@@ -35,6 +47,9 @@ pub(super) fn insert_entry(
         encode_identity(item.parent_identity).as_slice(),
         item.regular,
         item.directory,
+        encode_bytes(item.bytes)?,
+        seconds,
+        nanos,
     ])?;
     characters.observe(&folded);
     Ok(())
@@ -69,7 +84,7 @@ fn children(
     cancel: &Cancellation,
 ) -> Result<BTreeMap<PathBuf, IndexedItem>, IndexError> {
     let mut stmt = tx.prepare(
-        "SELECT raw_key,item_identity,parent_identity,regular,directory FROM entries
+        "SELECT raw_key,item_identity,parent_identity,regular,directory,bytes,mtime_sec,mtime_nsec FROM entries
          WHERE root_id=?1 AND parent_key=?2",
     )?;
     let mut rows = stmt.query(params![id, parent])?;
@@ -118,8 +133,23 @@ impl NameIndex {
         let mut parents = BTreeSet::new();
         let mut insert = tx.prepare(INSERT_ENTRY)?;
         let mut remove = tx.prepare("DELETE FROM entries WHERE root_id=?1 AND raw_key=?2")?;
+        let mut lookup = tx.prepare(
+            "SELECT raw_key,item_identity,parent_identity,regular,directory,bytes,mtime_sec,mtime_nsec
+             FROM entries WHERE root_id=?1 AND raw_key=?2",
+        )?;
+        // A write reaches every hard link, even when only one watched
+        // directory reports it. Do not disturb FTS row ids for metadata edits.
+        let mut metadata = tx.prepare(
+            "UPDATE entries SET bytes=?3,mtime_sec=?4,mtime_nsec=?5
+             WHERE root_id=?1 AND item_identity=?2
+             AND (bytes IS NOT ?3 OR mtime_sec IS NOT ?4 OR mtime_nsec IS NOT ?5)",
+        )?;
+        let mut updated = HashSet::new();
         for delta in deltas {
             cancel.check().map_err(IndexError::Walk)?;
+            if delta.metadata_only && delta.namespace_changed {
+                return Err(IndexError::Incomplete);
+            }
             changed |= delta.namespace_changed;
             let parent = delta.parent.as_os_str().as_bytes();
             if !parents.insert(parent) {
@@ -137,8 +167,22 @@ impl NameIndex {
                 if item.as_deref().and_then(decode_identity) != Some(delta.identity) {
                     return Err(IndexError::Incomplete);
                 }
+                // Creating or removing a child changes this directory's mtime,
+                // often without a corresponding event on its parent.
+                let (seconds, nanos) = encode_modified(delta.modified);
+                changed |= metadata.execute(params![
+                    id,
+                    encode_identity(delta.identity).as_slice(),
+                    None::<i64>,
+                    seconds,
+                    nanos
+                ])? != 0;
             }
-            let mut before = children(&tx, id, parent, cancel)?;
+            let mut before = if delta.metadata_only {
+                BTreeMap::new()
+            } else {
+                children(&tx, id, parent, cancel)?
+            };
             let mut seen = BTreeSet::new();
             for (path, item) in &delta.entries {
                 cancel.check().map_err(IndexError::Walk)?;
@@ -155,11 +199,33 @@ impl NameIndex {
                 {
                     return Err(IndexError::Incomplete);
                 }
-                let old = before.remove(path);
+                let old = if delta.metadata_only {
+                    lookup.query_row(params![id, raw], read_item).optional()?
+                } else {
+                    before.remove(path)
+                };
                 if old == Some(*item) {
                     continue;
                 }
-                if item.directory || old.is_some_and(|i| i.directory) {
+                if old.is_some_and(|prior| {
+                    prior.identity == item.identity
+                        && prior.parent_identity == item.parent_identity
+                        && prior.regular == item.regular
+                        && prior.directory == item.directory
+                }) {
+                    if updated.insert(item.identity) {
+                        let (seconds, nanos) = encode_modified(item.modified);
+                        changed |= metadata.execute(params![
+                            id,
+                            encode_identity(item.identity).as_slice(),
+                            encode_bytes(item.bytes)?,
+                            seconds,
+                            nanos
+                        ])? != 0;
+                    }
+                    continue;
+                }
+                if delta.metadata_only || item.directory || old.is_some_and(|i| i.directory) {
                     return Err(IndexError::Incomplete);
                 }
                 if old.is_some() {
@@ -185,6 +251,8 @@ impl NameIndex {
         }
         drop(insert);
         drop(remove);
+        drop(lookup);
+        drop(metadata);
         if bytes > MAX_INDEXED_PATH_BYTES as i64 {
             return Err(IndexError::ByteBudget);
         }

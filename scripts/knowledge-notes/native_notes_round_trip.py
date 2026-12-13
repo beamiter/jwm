@@ -10,12 +10,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 
 from editor_window_receipt import reader_receipt
-from notes_key_sequence import follow_citation, persist_before_follow, send_key, xdotool
+from notes_key_sequence import SaveObservation, follow_citation, persist_before_follow, send_key, xdotool
+from video_capture_receipt import captured_note_uri, inspect_capture_launch
+from video_launch_receipt import (
+    PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
+)
 
 
 class ReceiptNotReady(RuntimeError):
@@ -51,6 +57,34 @@ def traverse(root):
     raise RuntimeError("fixture accessibility tree exceeded its bound")
 
 
+def stable_observations(root, observe, defunct):
+    """Observe one local snapshot; a stale child must not hide its siblings."""
+    pending = [(root, ())]
+    for _ in range(512):
+        if not pending:
+            return
+        node, path = pending.pop()
+        try:
+            node.clear_cache()
+            observation = observe(node)
+            count = max(0, min(128, node.get_child_count()))
+        except defunct as error:
+            if "Object does not exist at path" not in str(error):
+                raise
+            continue
+        yield path, node, observation
+        for index in range(count - 1, -1, -1):
+            try:
+                child = node.get_child_at_index(index)
+            except defunct as error:
+                if "Object does not exist at path" not in str(error):
+                    raise
+                continue
+            if child is not None:
+                pending.append((child, (*path, index)))
+    raise RuntimeError("track accessibility snapshot exceeded its bound")
+
+
 def named(nodes, label, atspi, roles, *, require_action=False):
     """Filter homonymous label children before insisting on one control."""
     matches = []
@@ -71,6 +105,34 @@ def named(nodes, label, atspi, roles, *, require_action=False):
     if len(matches) > 1:
         raise ValueError(f"ambiguous visible control {label!r}; roles={observed[:12]}")
     return matches[0] if matches else None
+
+
+def collected_document_title(observations, basename, parent, atspi):
+    """Find one exact title and parent within the same visible document row."""
+    rows = {}
+    titles = []
+    for path, node, (role, name, eligible) in observations:
+        if not eligible:
+            continue
+        if role == atspi.Role.LIST_ITEM:
+            rows[path] = {"parents": 0, "titles": []}
+        elif role == atspi.Role.LABEL and name in (basename, parent):
+            owner = next((rows[path[:depth]] for depth in range(len(path) - 1, -1, -1)
+                          if path[:depth] in rows), None)
+            if owner is None:
+                continue
+            # The parent route must be from this row, not another basename
+            # collision elsewhere in the tree, nor from the sidebar roots.
+            if name == parent:
+                owner["parents"] += 1
+            else:
+                owner["titles"].append(node)
+    for row in rows.values():
+        if row["parents"] == 1:
+            titles.extend(row["titles"])
+    if len(titles) > 1:
+        raise ValueError("ambiguous visible registered document row")
+    return titles[0] if titles else None
 
 
 def action_index(node):
@@ -95,6 +157,25 @@ def activate(node):
         raise RuntimeError("target did not accept its accessible action")
 
 
+def capture_status(labels):
+    """Allow only fixed capture outcomes; never log arbitrary label text."""
+    outcomes = {
+        "Range sent. Return to Notes to check insertion.": "sent",
+        "Wait for the video to finish seeking before capturing its range": "seeking",
+        "Mark A and B first": "markers-not-ready",
+        "Select an embedded audio track before capturing the range": "audio-not-selected",
+        "Select an embedded subtitle track before capturing the range": "subtitles-not-selected",
+        "The video range or its tracks are no longer available": "range-or-tracks-unavailable",
+        "The media requires a seekable timeline with embedded tracks": "timeline-not-seekable",
+        "The requesting Notes draft expects another media version": "version-mismatch",
+        "Could not deliver the range to the requesting Notes draft": "reply-undelivered",
+        "The verified media file has changed": "source-changed",
+        "The media source is no longer active": "source-inactive",
+        "The media duration is unavailable": "duration-unavailable",
+    }
+    return sorted({outcomes[label] for label in labels if label in outcomes})
+
+
 def xsearch(*criteria):
     try:
         return set(xdotool("search", "--onlyvisible", *criteria).splitlines())
@@ -113,7 +194,7 @@ def pid_for_window(window):
     return int(match[1]) if match else None
 
 
-def click(node, atspi, window):
+def control_center(node, atspi):
     component = node.get_component_iface()
     if component is None:
         raise RuntimeError("target has no accessible component")
@@ -121,11 +202,15 @@ def click(node, atspi, window):
     bounds = component.get_extents(atspi.CoordType.WINDOW)
     if bounds.width <= 0 or bounds.height <= 0 or min(bounds.x, bounds.y) < 0:
         raise RuntimeError("control has no visible window bounds")
-    xdotool(
-        "mousemove", "--window", window,
-        str(bounds.x + bounds.width // 2), str(bounds.y + bounds.height // 2),
-        "click", "1",
-    )
+    return bounds.x + bounds.width // 2, bounds.y + bounds.height // 2
+
+
+def click_center(window, center):
+    xdotool("mousemove", "--window", window, *map(str, center), "click", "1")
+
+
+def click(node, atspi, window):
+    click_center(window, control_center(node, atspi))
 
 
 def main():
@@ -133,7 +218,12 @@ def main():
     p.add_argument("--bin-dir", required=True, type=Path)
     p.add_argument("--fixture", required=True, type=Path)
     p.add_argument("--evidence", required=True, type=Path)
+    p.add_argument("--video", action="store_true", help="exercise the seeded Video citation instead of a text quote")
+    p.add_argument("--capture-video", action="store_true", help="create a fresh citation through the live Video controls")
     args = p.parse_args()
+    if args.video and args.capture_video:
+        p.error("choose seeded or live Video, not both")
+    args.video |= args.capture_video
     fixture = json.loads(args.fixture.read_text())
     data = args.fixture.resolve().parent
     expected_root = Path(fixture["root"]).resolve(strict=True)
@@ -172,8 +262,9 @@ def main():
 
     program = (args.bin_dir / "jwm-files").resolve(strict=True)
     notes_binary = (args.bin_dir / "jwm-notes").resolve(strict=True)
-    if program.parent != notes_binary.parent:
-        raise RuntimeError("real Notes and Files executables must be siblings")
+    video_binary = (args.bin_dir / "jwm-video").resolve(strict=True) if args.video else None
+    if program.parent != notes_binary.parent or (video_binary and video_binary.parent != program.parent):
+        raise RuntimeError("real application executables must be siblings")
     home = data.parent
     runtime = Path(os.environ["XDG_RUNTIME_DIR"]).resolve(strict=True)
     if runtime.parent != home or runtime.stat().st_mode & 0o077:
@@ -189,8 +280,116 @@ def main():
     for name in ("WAYLAND_SOCKET", "WAYLAND_DISPLAY", "AT_SPI_BUS_ADDRESS",
                  "NO_AT_BRIDGE", "GTK_MODULES"):
         env.pop(name, None)
+    if args.video:
+        # Isolated CI has no audio hardware. Keep real stream selection and
+        # decoding without routing fixture audio outside the private session.
+        env["GST_PLUGIN_FEATURE_RANK"] = (
+            "pulsesink:0,pipewiresink:0,alsasink:0,osssink:0,oss4sink:0,jackaudiosink:0,openalsink:0"
+        )
     initial = fixture["note_initial"].encode()
-    baseline_source = fixture["source_text"].encode()
+    baseline_source = source.read_bytes() if args.video else fixture["source_text"].encode()
+    if args.video:
+        original_stat = source.stat()
+        if (original_stat.st_dev, original_stat.st_ino, original_stat.st_size) != (
+            fixture["source_device"], fixture["source_inode"], fixture["source_size"]
+        ):
+            raise RuntimeError("generated video fixture no longer matches its original witness")
+
+    bus_name = "org.freedesktop.DBus"
+    bus_path = "/org/freedesktop/DBus"
+    mpris = "org.mpris.MediaPlayer2.jwm_video"
+    mpris_path = "/org/mpris/MediaPlayer2"
+    player_iface = "org.mpris.MediaPlayer2.Player"
+
+    def bus_call(method, name):
+        return conn.call_sync(
+            bus_name, bus_path, bus_name, method, GLib.Variant("(s)", (name,)),
+            None, Gio.DBusCallFlags.NONE, 3000, None,
+        ).unpack()[0]
+
+    def video_windows():
+        return xsearch("--name", "^JWM Video$")
+
+    opened_details = set()
+
+    initial_preroll = PrerollEvidence()
+
+    def owned_video(expected=fixture, *, initial_started=None):
+        windows = video_windows()
+        if len(windows) != 1:
+            return None
+        window = next(iter(windows))
+        pid = pid_for_window(window)
+        if not pid:
+            return None
+        launch = inspect_launch(pid, video_binary, expected)
+        owner = bus_call("GetNameOwner", mpris)
+        owner_pid = bus_call("GetConnectionUnixProcessID", owner)
+        properties = conn.call_sync(
+            owner, mpris_path, "org.freedesktop.DBus.Properties", "GetAll",
+            GLib.Variant("(s)", (player_iface,)), None, Gio.DBusCallFlags.NONE, 3000, None,
+        ).unpack()[0]
+        if initial_started is not None:
+            initial_preroll.observe(launch, owner_pid, properties,
+                                    (time.monotonic_ns() - initial_started) // 1_000_000)
+        state = verify_player_state(launch, owner_pid, properties)
+        node = app(pid)
+        if node is None:
+            return None
+        controls = tuple(traverse(node))
+        repeat = f"A {launch.start_ns / 1e9:.3f} s · B {launch.end_ns / 1e9:.3f} s"
+        if not any(c.get_name() == repeat and c.get_state_set().contains(Atspi.StateType.SHOWING) for c in controls):
+            return None
+
+        # GTK4's ComboBox AT-SPI Selection does not implement GetSelectedChild.
+        # Read the engine's measured selection from the same PID's real
+        # Playback information window, not the requested launch arguments.
+        details_name = "Playback information"
+        if pid not in opened_details:
+            button = named(controls, details_name, Atspi, {Atspi.Role.PUSH_BUTTON}, require_action=True)
+            if button is None:
+                return None
+            activate(button)
+            opened_details.add(pid)
+            return None
+        panels = [
+            c for c in controls if c.get_name() == details_name
+            and c.get_role() in {Atspi.Role.FRAME, Atspi.Role.DIALOG, Atspi.Role.WINDOW}
+            and c.get_state_set().contains(Atspi.StateType.SHOWING)
+        ]
+        if len(panels) != 1:
+            return None
+        track_rows = [
+            c.get_name().split(": ", 1)
+            for c in traverse(panels[0])
+            if c.get_role() == Atspi.Role.LABEL
+            and c.get_state_set().contains(Atspi.StateType.SHOWING)
+            and c.get_name().startswith(("Audio track: ", "Subtitle track: "))
+        ]
+        selected = verify_selected_tracks(track_rows, launch)
+        return window, owner, launch, state | {"repeat": repeat, "selected": selected}
+
+    closed_players = []
+
+    def wait_for_video_exit(pid, owner):
+        until("the owned Video player exited and released MPRIS", lambda: (
+            not video_windows() and not bus_call("NameHasOwner", mpris)
+            and not bus_call("NameHasOwner", owner) and not Path(f"/proc/{pid}").exists()
+        ), (GLib.Error,))
+        closed_players.append((pid, owner))
+
+    def close_video(video):
+        window, owner, launch, _ = video
+        if bus_call("GetConnectionUnixProcessID", owner) != launch.pid or pid_for_window(window) != launch.pid:
+            raise RuntimeError("the original Video window no longer has the expected owner")
+        conn.call_sync(
+            owner, mpris_path, "org.mpris.MediaPlayer2", "Quit", None,
+            None, Gio.DBusCallFlags.NONE, 3000, None,
+        )
+        wait_for_video_exit(launch.pid, owner)
+
+    if args.video and bus_call("NameHasOwner", mpris):
+        raise RuntimeError("the private session already has a Video MPRIS owner")
     if note.read_bytes() != initial or source.read_bytes() != baseline_source:
         raise RuntimeError("test fixture changed before launch")
     # Enter the owning knowledge space through the real public citation route.
@@ -204,6 +403,28 @@ def main():
         files_app = until("Files accessibility root", lambda: app(files.pid), transient)
 
         roles = Atspi.Role
+        if args.video:
+            # Opening Files by the public citation route also starts one
+            # player. Close its exact process before the Notes return leg.
+            initial_started = time.monotonic_ns()
+            try:
+                initial_video = until(
+                    "initial verified Video", lambda: owned_video(initial_started=initial_started),
+                    (*transient, ValueError),
+                )
+            except RuntimeError:
+                failure = {
+                    "schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
+                    "stage": "initial-files-to-video-preroll",
+                    "expected_status": "Paused",
+                    "expected_position_us": fixture["start_ns"] // 1_000,
+                    **initial_preroll.report(),
+                }
+                details = json.dumps(failure, indent=2) + "\n"
+                args.evidence.with_suffix(".failure.json").write_text(details)
+                print(details, flush=True)
+                raise
+            close_video(initial_video)
 
         def control(label, accepted, *, require_action=False):
             return until(label, lambda: named(traverse(files_app), label, Atspi, accepted,
@@ -212,7 +433,20 @@ def main():
         xdotool("windowfocus", "--sync", xwindow)
         # Select the registered Markdown document, not the read-only excerpt.
         # It exists only in the citation's owning knowledge space.
-        click(control(str(note), {roles.LABEL}), Atspi, xwindow)
+        def observed_registered_note():
+            def row_member(node):
+                state = node.get_state_set()
+                return node.get_role(), node.get_name(), (
+                    state.contains(Atspi.StateType.SHOWING)
+                    and state.contains(Atspi.StateType.SENSITIVE)
+                )
+
+            return collected_document_title(
+                stable_observations(files_app, row_member, transient),
+                note.name, str(note.parent), Atspi,
+            )
+
+        click(until("exact registered Markdown row", observed_registered_note, transient), Atspi, xwindow)
         print("Selected the registered Markdown document", flush=True)
         activate(control("在 Notes 中编辑", {roles.PUSH_BUTTON}, require_action=True))
         print("Files accepted the scoped Notes handoff action", flush=True)
@@ -250,16 +484,214 @@ def main():
             for n in traverse(notes_app)), transient)
         if note.read_bytes() != initial:
             raise RuntimeError("opening Notes unexpectedly changed the fixture")
-        citation = f"[Fixture source]({fixture['excerpt_uri']})"
-        suffix = b"\n" + citation.encode()
+        opened_capture = None
+        expected_reopen = fixture.copy()
+        if args.capture_video:
+            # The seeded URI was used only to enter the correct Files space.
+            # Capture must create a distinct URI at the live Notes caret.
+            send_key(wid, "ctrl+End", "ctrl+k")
+            until("visible Notes command search", lambda: any(
+                node.get_name() == "搜索命令" and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+                for node in traverse(notes_app)), transient)
+            xdotool("type", "--clearmodifiers", "video")
+            command = "插入 Video A–B 片段"
+            def visible_command_center():
+                root = app(notes_pid)
+                if root is None:
+                    return None
+                option = named(traverse(root), command, Atspi,
+                               {roles.PUSH_BUTTON, roles.LIST_ITEM}, require_action=True)
+                return control_center(option, Atspi) if option is not None else None
 
-        def edit():
-            send_key(wid, "ctrl+End", "Return")
-            if xdotool("getwindowfocus") != wid:
-                raise RuntimeError("owned Notes window lost focus before typing")
-            xdotool("type", "--clearmodifiers", "--delay", "3", citation)
+            # Query edits may replace a palette row between reading its name
+            # and its bounds. Reacquire only the observation before emitting
+            # exactly one click; do not retry an already emitted input event.
+            center = until(command, visible_command_center, transient)
+            if xdotool("getwindowfocus") != wid or pid_for_window(wid) != notes_pid:
+                raise RuntimeError("owned Notes window lost focus before selecting Video capture")
+            click_center(wid, center)
+            print("Clicked the exact Video capture command in the owned Notes window", flush=True)
+            until("visible scoped source picker", lambda: any(
+                node.get_name() == "选择已收录的 Video 文件" and
+                node.get_state_set().contains(Atspi.StateType.SHOWING) for node in traverse(notes_app)), transient)
+            subprocess.run(["xclip", "-selection", "clipboard", "-in"], input=os.fsencode(source),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
+            send_key(wid, "ctrl+v", "Return")
 
-        save = persist_before_follow(wid, note, initial, initial + suffix, edit)
+            def capture_player():
+                windows = video_windows()
+                if len(windows) != 1:
+                    return None
+                window = next(iter(windows))
+                pid = pid_for_window(window)
+                if not pid:
+                    return None
+                proof = inspect_capture_launch(pid, notes_pid, video_binary, fixture)
+                owner = bus_call("GetNameOwner", mpris)
+                if bus_call("GetConnectionUnixProcessID", owner) != pid:
+                    raise ValueError("MPRIS is not owned by the scoped capture player")
+                view = app(pid)
+                return (window, view, proof, owner) if view is not None else None
+
+            _, draft_player, opened_capture, capture_owner = until(
+                "Video launched by this Notes draft", capture_player, (*transient, ValueError))
+            verify_fresh_player(opened_capture["pid"], capture_owner, closed_players)
+
+            def player_call(method, params=None, interface=player_iface):
+                return conn.call_sync(capture_owner, mpris_path, interface, method, params,
+                                      None, Gio.DBusCallFlags.NONE, 3000, None)
+
+            def properties():
+                return player_call("GetAll", GLib.Variant("(s)", (player_iface,)),
+                                   "org.freedesktop.DBus.Properties").unpack()[0]
+
+            until("capture Video prerolls paused and seekable", lambda: (
+                (state := properties()).get("PlaybackStatus") == "Paused" and state.get("CanSeek")
+            ), transient)
+
+            def controls(label):
+                return until(label, lambda: named(traverse(draft_player), label, Atspi,
+                                                  {roles.PUSH_BUTTON}, require_action=True), transient)
+
+            activate(controls("Choose citation tracks…"))
+
+            def track_dialog():
+                root = app(opened_capture["pid"])
+                if root is None:
+                    return None
+                views = [node for _, node, match in stable_observations(
+                    root, lambda n: n.get_name() == "Citation tracks"
+                    and n.get_role() in {roles.DIALOG, roles.FRAME, roles.WINDOW}
+                    and n.get_state_set().contains(Atspi.StateType.SHOWING), transient,
+                ) if match]
+                if len(views) > 1:
+                    raise RuntimeError("more than one owned track dialog was visible")
+                return views[0] if views else None
+
+            def dialog_control(prefix):
+                dialog = track_dialog()
+                if dialog is None:
+                    return None
+                buttons = [node for _, node, match in stable_observations(
+                    dialog, lambda n: n.get_name().partition(" · ")[0] == prefix
+                    and n.get_role() == roles.PUSH_BUTTON
+                    and n.get_state_set().contains(Atspi.StateType.SHOWING)
+                    and n.get_state_set().contains(Atspi.StateType.SENSITIVE)
+                    and action_index(n) is not None, transient,
+                ) if match]
+                if len(buttons) > 1:
+                    raise RuntimeError("ambiguous named citation track control")
+                return buttons[0] if buttons else None
+
+            for control, selected in (
+                ("Audio 2: Tone 880", "Audio: track 2 selected"),
+                ("Subtitle 2: Saved evidence", "Subtitle: track 2 selected"),
+            ):
+                activate(until(control, lambda: dialog_control(control), transient))
+                def selection_visible():
+                    dialog = track_dialog()
+                    return dialog is not None and any(
+                        node.get_name() == selected and node.get_role() == roles.LABEL
+                        and node.get_state_set().contains(Atspi.StateType.SHOWING)
+                        for node in traverse(dialog)
+                    )
+                until(selected, selection_visible, transient)
+            done = "Done selecting citation tracks"
+            activate(until(done, lambda: dialog_control(done), transient))
+            until("the citation track dialog closes", lambda: track_dialog() is None, transient)
+
+            expected_reopen.update(start_ns=1_400_000_000, end_ns=2_600_000_000)
+            for key, label, display in (
+                ("start_ns", "Set A", "A 1.400 s · B —"),
+                ("end_ns", "Set B", "A 1.400 s · B 2.600 s"),
+            ):
+                target_us = expected_reopen[key] // 1_000
+                track_id = properties()["Metadata"]["mpris:trackid"]
+                player_call("SetPosition", GLib.Variant("(ox)", (track_id, target_us)))
+                until(f"exact seek before {label}", lambda: (
+                    (state := properties()).get("PlaybackStatus") == "Paused" and
+                    state.get("Position") == target_us
+                ), transient)
+                activate(controls(label))
+                until(display, lambda: any(node.get_name() == display and
+                                           node.get_state_set().contains(Atspi.StateType.SHOWING)
+                                           for node in traverse(draft_player)), transient)
+
+            def media_rows():
+                database = data / "jwm" / "knowledge" / "knowledge.sqlite"
+                with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+                    return dict(db.execute("SELECT id, version_id FROM excerpts WHERE anchor_kind='media-time'"))
+
+            seed_id = fixture["excerpt_uri"].rsplit("/", 1)[1]
+            rows_before = media_rows()
+            if set(rows_before) != {seed_id} or note.read_bytes() != initial:
+                raise RuntimeError("a capture or draft mutation occurred before the explicit Video send")
+            before_send = time.monotonic_ns()
+            activate(controls("Send A–B to Notes"))
+            try:
+                wait_for_video_exit(opened_capture["pid"], capture_owner)
+            except RuntimeError:
+                # Read only after the original gate fails. This neither sends a
+                # second request nor changes the timing of the original action.
+                try:
+                    observations = {
+                        "visible_video_windows": len(video_windows()),
+                        "mpris_owned": bus_call("NameHasOwner", mpris),
+                        "draft_changed": note.read_bytes() != initial,
+                        "excerpt_count_changed": len(media_rows()) != len(rows_before),
+                    }
+                    print(f"Video send lifecycle: {json.dumps(observations, sort_keys=True)}", flush=True)
+                except (*transient, OSError, sqlite3.Error, subprocess.SubprocessError):
+                    print("Video send lifecycle unavailable after closure timeout", flush=True)
+                try:
+                    buttons = []
+                    labels = []
+                    for node in traverse(draft_player):
+                        state = node.get_state_set()
+                        if not state.contains(Atspi.StateType.SHOWING):
+                            continue
+                        label = node.get_name()
+                        labels.append(label)
+                        if label == "Send A–B to Notes" and node.get_role() == roles.PUSH_BUTTON:
+                            buttons.append(state.contains(Atspi.StateType.SENSITIVE))
+                    print("Video send controls: " + json.dumps({
+                        "send_enabled": buttons, "capture_status": capture_status(labels),
+                    }, sort_keys=True), flush=True)
+                except (*transient, RuntimeError):
+                    print("Video send controls unavailable after closure timeout", flush=True)
+                raise
+            xdotool("windowfocus", "--sync", wid)
+            # Auto-save is a normal product path. Ctrl+S is also accepted;
+            # the receipt does not credit it when asynchronous insertion raced.
+            send_key(wid, "ctrl+s")
+            save_sent = time.monotonic_ns()
+
+            def observed_save():
+                saved = note.read_bytes()
+                if saved == initial:
+                    return None
+                uri = captured_note_uri(saved, initial, len(initial), fixture["excerpt_uri"])
+                return saved, uri
+
+            saved, uri = until("one fresh saved citation in the existing draft", observed_save)
+            suffix = saved[len(initial):]
+            save = SaveObservation(before_send, save_sent, time.monotonic_ns())
+            expected_reopen["excerpt_uri"] = uri
+            saved_id = uri.rsplit("/", 1)[1]
+            if media_rows() != (rows_before | {saved_id: rows_before[seed_id]}):
+                raise RuntimeError("expected exactly one new excerpt for the original registered media")
+            opened_capture["new_excerpt_id"] = saved_id
+        else:
+            citation = f"[Fixture source]({fixture['excerpt_uri']})"
+            suffix = b"\n" + citation.encode()
+
+            def edit():
+                send_key(wid, "ctrl+End", "Return")
+                if xdotool("getwindowfocus") != wid:
+                    raise RuntimeError("owned Notes window lost focus before typing")
+                xdotool("type", "--clearmodifiers", "--delay", "3", citation)
+
+            save = persist_before_follow(wid, note, initial, initial + suffix, edit)
         print("Observed the exact saved bytes in the fixture note", flush=True)
         original_windows = xsearch("--pid", str(files.pid))
         original_accessibles = tuple(files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
@@ -283,9 +715,50 @@ def main():
             except ValueError as error:
                 raise ReceiptNotReady(str(error)) from error
 
-        new_window, receipt = until(
-            "new Files window and exact second quote", routed, (*transient, ReceiptNotReady)
-        )
+        if args.video:
+            def new_files_window(prior):
+                windows = xsearch("--pid", str(files.pid))
+                return next(iter(windows - prior)) if prior <= windows and len(windows - prior) == 1 else None
+
+            new_window = until("new Files window from Notes", lambda: new_files_window(original_windows))
+            video = until("new, independently witnessed paused Video", lambda: owned_video(expected_reopen), (*transient, ValueError))
+            video_window, owner, launch, state = video
+            verify_fresh_player(launch.pid, owner, closed_players)
+            receipt = {"window": video_window, "launch": asdict(launch), "state": state}
+            close_video(video)
+
+            # Same path and exact bytes must never authorize a replacement inode.
+            moved = home / "original-outside-notebook.mkv"
+            source.rename(moved)
+            shutil.copyfile(moved, source)
+            if source.stat().st_ino == fixture["source_inode"] or source.read_bytes() != baseline_source:
+                raise RuntimeError("same-name replacement control did not change only the inode/version")
+            negative_windows = xsearch("--pid", str(files.pid))
+            negative_accessibles = tuple(files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
+            xdotool("windowfocus", "--sync", wid)
+            follow_citation(wid)
+
+            def refused_replacement():
+                if video_windows() or bus_call("NameHasOwner", mpris):
+                    raise RuntimeError("same-name byte-identical replacement launched a Video player")
+                window = new_files_window(negative_windows)
+                if not window:
+                    return None
+                candidates = [files_app.get_child_at_index(i) for i in range(files_app.get_child_count())]
+                new = [node for node in candidates if node and node not in negative_accessibles]
+                if len(new) != 1:
+                    return None
+                refusal = {"来源已被替换。", "媒体版本已变化。请重新读取后保存新摘录。"}
+                return next((n.get_name() for n in traverse(new[0]) if n.get_name() in refusal), None)
+
+            receipt["replacement_refusal"] = until(
+                "same-name replacement visibly refused", refused_replacement, transient
+            )
+        else:
+            new_window, receipt = until(
+                "new Files window and exact second quote", routed, (*transient, ReceiptNotReady)
+            )
+            receipt = asdict(receipt)
         if wid not in xsearch("--pid", str(notes_pid)):
             raise RuntimeError("Notes closed instead of keeping the note open")
         if source.read_bytes() != baseline_source or note.read_bytes() != initial + suffix:
@@ -294,9 +767,12 @@ def main():
             "schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
             "backend": "private X11 with AT-SPI",
             "entry": "public Files citation route; selected the scoped Markdown document", "files_window": xwindow, "notes_window": wid,
-            "routed_window": new_window, "excerpt_uri": fixture["excerpt_uri"],
-            "save": asdict(save), "predates_autosave": save.predates_autosave,
-            "receipt": asdict(receipt), "citation_input": "typed fixture URI, not clipboard",
+            "routed_window": new_window, "excerpt_uri": expected_reopen["excerpt_uri"],
+            "save": asdict(save), "predates_autosave": None if args.capture_video else save.predates_autosave,
+            "receipt": receipt, "capture": opened_capture,
+            "citation_input": "live Video send, not seeded or typed citation" if args.capture_video else "typed fixture URI, not clipboard",
+            "scope": ("live Video → Notes → Files → fresh Video; not audible/pixel evidence" if args.capture_video else
+                      "seeded Notes → Files → Video; not Video capture or audible/pixel evidence" if args.video else "Notes → Files exact text"),
         }, ensure_ascii=False, indent=2) + "\n")
     finally:
         if files.poll() is None:

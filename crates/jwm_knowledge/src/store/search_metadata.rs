@@ -468,6 +468,12 @@ mod tests {
         connection.pragma_update(None, "user_version", 6).unwrap();
         let mut previous = Store(connection);
         let space = previous.create_space("Research").unwrap();
+        super::super::insert_legacy_source(
+            &previous,
+            space,
+            Path::new("/research"),
+            b"verified root",
+        );
         let (document, version) = register(
             &mut previous,
             space,

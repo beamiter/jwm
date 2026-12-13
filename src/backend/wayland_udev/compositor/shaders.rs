@@ -226,6 +226,11 @@ void main() {
 "#;
 
 /// Shadow quad: draws a soft rectangular shadow using SDF + gaussian falloff.
+pub const SHADOW_VERTEX_SHADER: &str = concat!(
+    "#version 300 es\n#define CLIENT_SHADOW\n",
+    include_str!("../../compositor_common/client_edges.vert")
+);
+
 pub const SHADOW_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
 
@@ -351,6 +356,11 @@ void main() {
 // ---------------------------------------------------------------------------
 // Feature 1: Window border / outline shader
 // ---------------------------------------------------------------------------
+
+pub const BORDER_VERTEX_SHADER: &str = concat!(
+    "#version 300 es\n",
+    include_str!("../../compositor_common/client_edges.vert")
+);
 
 pub const BORDER_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;

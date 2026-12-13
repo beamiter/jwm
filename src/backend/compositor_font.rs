@@ -786,7 +786,7 @@ fn fit_ui_line(
 /// Render UTF-8 UI text with the configured TrueType/OpenType font. This path
 /// supports Nerd Font private-use glyphs and produces smooth alpha coverage.
 /// The embedded bitmap font remains the dependency-free fallback.
-pub(crate) fn render_ui_text_to_rgba(
+pub fn render_ui_text_to_rgba(
     text: &str,
     font_description: &str,
     pixel_size: f32,

@@ -11,6 +11,7 @@ use crate::perf_contract::{
     self, MeasurementSemantics, PerfBaselineV1, ScenarioResult, SystemLabel, VerdictOutcome,
     default_budgets,
 };
+use jwm::backend::compositor_common::benchmark::X11_POINTER_TO_SWAP_RETURN;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -19,6 +20,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+#[path = "perf_kms.rs"]
+pub(super) mod kms;
 
 pub struct RecordOptions {
     pub out: Option<PathBuf>,
@@ -132,6 +136,96 @@ fn ipc_command(name: &str, args: Value) -> Result<Value, String> {
 
 fn metric_f64(value: &Value, key: &str) -> Option<f64> {
     value.get(key).and_then(Value::as_f64)
+}
+
+fn insert_percentiles(metrics: &mut BTreeMap<String, f64>, prefix: &str, stats: &Value) -> bool {
+    let mut previous = 0.0;
+    for key in ["p50_ms", "p95_ms", "p99_ms"] {
+        let Some(value) = metric_f64(stats, key).filter(|v| v.is_finite() && *v >= previous) else {
+            return false;
+        };
+        metrics.insert(format!("{prefix}_{key}"), value);
+        previous = value;
+    }
+    true
+}
+
+/// Keep the timing contract local to the measured run. Rolling IPC history
+/// can contain input from before warmup or even a previous benchmark.
+fn input_scenario(report: &Value) -> ScenarioResult {
+    let Some(stats) = report.get("input_latency") else {
+        return ScenarioResult::skipped("benchmark reported no input timing");
+    };
+    let Some(count) = stats["count"].as_u64().filter(|n| *n > 0) else {
+        return ScenarioResult::skipped("no input samples during the measured frames");
+    };
+    if stats["measurement_kind"].as_str() != Some(X11_POINTER_TO_SWAP_RETURN) {
+        return ScenarioResult::skipped("unknown or legacy input timing boundary");
+    }
+    if report["frame_time"]["count"]
+        .as_u64()
+        .is_none_or(|frames| count > frames)
+    {
+        return ScenarioResult::skipped("input sample count exceeds the measured frames");
+    }
+    let mut metrics = BTreeMap::new();
+    if !insert_percentiles(&mut metrics, "input_latency", stats) {
+        return ScenarioResult::skipped("invalid input timing percentiles");
+    }
+    metrics.insert("input_latency_samples".into(), count as f64);
+    ScenarioResult::recorded(metrics)
+}
+
+#[derive(Clone, Copy)]
+enum FrameTiming {
+    Cadence,
+    Swap,
+}
+
+impl FrameTiming {
+    fn boundary(self, backend: &str) -> Option<&'static str> {
+        match (self, backend) {
+            (Self::Cadence, "x11rb" | "xcb") => Some("x11_swap_return"),
+            (Self::Cadence, "wayland-udev") => Some("wayland_render_start"),
+            (Self::Swap, "x11rb" | "xcb") => Some("x11_swap_call"),
+            _ => None,
+        }
+    }
+
+    fn scenario(self, report: &Value, backend: &str, frames: u32) -> ScenarioResult {
+        let Some(boundary) = self.boundary(backend) else {
+            return ScenarioResult::skipped("timing unavailable on this backend");
+        };
+        let (stats, prefix, expected) = match self {
+            Self::Cadence => (&report["cadence"], "interval", frames.saturating_sub(1)),
+            Self::Swap => (&report["swap_duration"], "swap", frames),
+        };
+        if expected == 0
+            || report["frame_time"]["count"].as_u64() != Some(u64::from(frames))
+            || stats["count"].as_u64() != Some(u64::from(expected))
+            || stats["measurement_kind"].as_str() != Some(boundary)
+        {
+            return ScenarioResult::skipped("missing or inconsistent frame timing window");
+        }
+        let mut metrics = BTreeMap::new();
+        let Some(avg) = metric_f64(stats, "avg_ms").filter(|v| v.is_finite() && *v >= 0.0) else {
+            return ScenarioResult::skipped("invalid timing average");
+        };
+        if matches!(self, Self::Cadence) {
+            let Some(rate) = metric_f64(stats, "fps_avg")
+                .filter(|v| v.is_finite() && (avg * v - 1000.0).abs() <= 0.001)
+            else {
+                return ScenarioResult::skipped("cadence does not match the measured intervals");
+            };
+            metrics.insert("cadence_hz".into(), rate);
+        }
+        metrics.insert(format!("{prefix}_avg_ms"), avg);
+        metrics.insert(format!("{prefix}_samples"), f64::from(expected));
+        if !insert_percentiles(&mut metrics, prefix, stats) {
+            return ScenarioResult::skipped("invalid frame timing percentiles");
+        }
+        ScenarioResult::recorded(metrics)
+    }
 }
 
 /// A benchmark report as the session sent it; older sessions send the
@@ -638,6 +732,8 @@ fn record_baseline(
         Err(reason) => {
             for scenario in [
                 "steady_frame",
+                "frame_cadence",
+                "swap_duration",
                 "damage_redraw",
                 "input_latency",
                 "allocation_steady",
@@ -695,6 +791,12 @@ fn record_baseline(
 
             match &report {
                 None => {
+                    for scenario in ["frame_cadence", "swap_duration"] {
+                        scenarios.insert(
+                            scenario.into(),
+                            ScenarioResult::skipped("benchmark did not complete"),
+                        );
+                    }
                     scenarios.insert(
                         "steady_frame".into(),
                         ScenarioResult::skipped(
@@ -732,44 +834,15 @@ fn record_baseline(
                         },
                     );
 
-                    // Input latency: prefer the benchmark's per-run stats,
-                    // fall back to the compositor's rolling window.
-                    let mut latency = BTreeMap::new();
-                    let from_report = report
-                        .get("input_latency")
-                        .filter(|stats| metric_f64(stats, "count").unwrap_or(0.0) > 0.0);
-                    if let Some(stats) = from_report {
-                        for (metric, key) in [
-                            ("input_latency_p50_ms", "p50_ms"),
-                            ("input_latency_p95_ms", "p95_ms"),
-                            ("input_latency_p99_ms", "p99_ms"),
-                            ("input_latency_samples", "count"),
-                        ] {
-                            if let Some(value) = metric_f64(stats, key) {
-                                latency.insert(metric.to_string(), value);
-                            }
-                        }
-                    } else if after.is_object() {
-                        for metric in [
-                            "input_latency_p50_ms",
-                            "input_latency_p95_ms",
-                            "input_latency_p99_ms",
-                        ] {
-                            if let Some(value) = metric_f64(&after, metric).filter(|v| *v > 0.0) {
-                                latency.insert(metric.to_string(), value);
-                            }
-                        }
-                    }
                     scenarios.insert(
-                        "input_latency".into(),
-                        if latency.is_empty() {
-                            ScenarioResult::skipped(
-                                "no input latency samples observed; X11 reports a CPU heuristic, not input-to-present",
-                            )
-                        } else {
-                            ScenarioResult::recorded(latency)
-                        },
+                        "frame_cadence".into(),
+                        FrameTiming::Cadence.scenario(report, &backend, options.frames),
                     );
+                    scenarios.insert(
+                        "swap_duration".into(),
+                        FrameTiming::Swap.scenario(report, &backend, options.frames),
+                    );
+                    scenarios.insert("input_latency".into(), input_scenario(report));
                 }
             }
 
@@ -907,15 +980,26 @@ fn record_baseline(
         let (kind, source, clock) = match name.as_str() {
             "idle" => ("process_counters", "procfs", "linux_proc_ticks"),
             "input_latency" => (
-                "cpu_heuristic",
-                "compositor_input_estimate",
-                "monotonic_plus_unvalidated_display_estimate",
+                X11_POINTER_TO_SWAP_RETURN,
+                "compositor_benchmark",
+                "rust_instant_monotonic",
             ),
             "steady_frame" => (
                 "cpu_render_pass_duration",
                 "compositor_benchmark",
                 "rust_instant_monotonic",
             ),
+            "frame_cadence" | "swap_duration" => {
+                let timing = if name == "frame_cadence" {
+                    FrameTiming::Cadence
+                } else {
+                    FrameTiming::Swap
+                };
+                let boundary = timing
+                    .boundary(&backend)
+                    .ok_or("unsupported frame timing backend")?;
+                (boundary, "compositor_benchmark", "rust_instant_monotonic")
+            }
             "damage_redraw" => ("software_counters", "compositor_damage", "sample_window"),
             "allocation_steady" => ("software_counters", "counting_allocator", "sample_window"),
             "direct_scanout" => ("software_counters", "compositor_scanout", "sample_window"),
@@ -1464,6 +1548,93 @@ mod tests {
     use crate::perf_contract::ScenarioStatus;
     use serde_json::json;
 
+    #[test]
+    fn only_a_complete_labeled_current_run_can_supply_input_latency() {
+        let mut report = json!({
+            "frame_time": {"count": 5},
+            "input_latency": {"count": 3, "p50_ms": 0.0, "p95_ms": 2.5, "p99_ms": 3.5}
+        });
+        assert_eq!(input_scenario(&report).status, ScenarioStatus::Skipped);
+        report["input_latency"]["measurement_kind"] = json!(X11_POINTER_TO_SWAP_RETURN);
+        let sample = input_scenario(&report);
+        assert_eq!(sample.status, ScenarioStatus::Recorded);
+        assert_eq!(sample.metrics["input_latency_samples"], 3.0);
+        assert_eq!(sample.metrics["input_latency_p50_ms"], 0.0);
+        assert_eq!(sample.metrics["input_latency_p95_ms"], 2.5);
+        for (field, invalid) in [
+            ("count", json!(0)),
+            ("count", json!(1.5)),
+            ("count", json!(6)),
+            ("p50_ms", json!(-10)),
+            ("p95_ms", Value::Null),
+            ("p99_ms", json!(1.0)),
+            ("measurement_kind", json!("cpu_heuristic")),
+        ] {
+            let mut other = report.clone();
+            other["input_latency"][field] = invalid;
+            assert_eq!(input_scenario(&other).status, ScenarioStatus::Skipped);
+        }
+    }
+
+    #[test]
+    fn timing_series_require_the_right_backend_boundary_and_exact_frame_window() {
+        use FrameTiming::{Cadence, Swap};
+        let mut report = json!({
+            "frame_time": {"count": 11},
+            "cadence": {
+                "count": 10, "measurement_kind": "x11_swap_return",
+                "avg_ms": 4.0, "p50_ms": 3.9, "p95_ms": 4.1, "p99_ms": 4.2, "fps_avg": 250.0
+            },
+            "swap_duration": {
+                "count": 11, "measurement_kind": "x11_swap_call",
+                "avg_ms": 0.2, "p50_ms": 0.0, "p95_ms": 1.0, "p99_ms": 1.0
+            }
+        });
+        for backend in ["x11rb", "xcb"] {
+            let cadence = Cadence.scenario(&report, backend, 11);
+            assert_eq!(cadence.metrics["cadence_hz"], 250.0);
+            assert_eq!(cadence.metrics["interval_samples"], 10.0);
+            assert_eq!(cadence.metrics["interval_p99_ms"], 4.2);
+            assert_eq!(
+                Swap.scenario(&report, backend, 11).metrics["swap_samples"],
+                11.0
+            );
+            for kind in [Cadence, Swap] {
+                for frames in [0, 1, 10, 12] {
+                    assert_eq!(
+                        kind.scenario(&report, backend, frames).status,
+                        ScenarioStatus::Skipped
+                    );
+                }
+            }
+        }
+        for (field, invalid) in [
+            ("count", json!(11)),
+            ("avg_ms", json!(0.0)),
+            ("p95_ms", json!(3.0)),
+            ("fps_avg", json!(500.0)),
+            ("measurement_kind", json!("x11_swap_call")),
+        ] {
+            let mut other = report.clone();
+            other["cadence"][field] = invalid;
+            assert_eq!(
+                Cadence.scenario(&other, "xcb", 11).status,
+                ScenarioStatus::Skipped
+            );
+        }
+        for kind in [Cadence, Swap] {
+            assert_eq!(
+                kind.scenario(&report, "wayland-udev", 11).status,
+                ScenarioStatus::Skipped
+            );
+        }
+        report["cadence"]["measurement_kind"] = json!("wayland_render_start");
+        assert_eq!(
+            Cadence.scenario(&report, "wayland-udev", 11).status,
+            ScenarioStatus::Recorded
+        );
+    }
+
     fn socket_response(bytes: Vec<u8>) -> Result<Value, String> {
         let (client, mut server) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || {
@@ -1791,8 +1962,10 @@ mod tests {
         assert_eq!(error.to_string(), "comparison refused");
     }
 
-    const COMPOSITOR_SCENARIOS: [&str; 5] = [
+    const COMPOSITOR_SCENARIOS: &[&str] = &[
         "steady_frame",
+        "frame_cadence",
+        "swap_duration",
         "damage_redraw",
         "input_latency",
         "allocation_steady",
@@ -2019,7 +2192,7 @@ mod tests {
     }
 
     fn assert_compositor_scenarios_skipped(baseline: &PerfBaselineV1, reason_part: &str) {
-        for name in COMPOSITOR_SCENARIOS {
+        for &name in COMPOSITOR_SCENARIOS {
             let result = &baseline.scenarios[name];
             assert_eq!(result.status, ScenarioStatus::Skipped, "{name}");
             let reason = result.reason.as_deref().unwrap_or_default();

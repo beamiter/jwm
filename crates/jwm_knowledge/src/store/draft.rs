@@ -54,17 +54,44 @@ impl Store {
         collection: Option<CollectionId>,
         cancel: &Cancellation,
     ) -> Result<String> {
+        self.create_local_draft(space, root, filename, collection, false, cancel)
+    }
+
+    /// Create a Canvas component through the same durable no-replace workflow.
+    pub fn create_canvas_note(
+        &mut self,
+        space: SpaceId,
+        root: &Root,
+        filename: &str,
+        collection: Option<CollectionId>,
+        cancel: &Cancellation,
+    ) -> Result<String> {
+        self.create_local_draft(space, root, filename, collection, true, cancel)
+    }
+
+    fn create_local_draft(
+        &mut self,
+        space: SpaceId,
+        root: &Root,
+        filename: &str,
+        collection: Option<CollectionId>,
+        canvas: bool,
+        cancel: &Cancellation,
+    ) -> Result<String> {
         let filename_path = Path::new(filename);
+        let extension = if canvas { "tsx" } else { "md" };
         if filename.len() > 255
             || filename.contains(['/', '\0'])
             || filename_path.file_stem().is_none()
             || !filename_path
                 .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
         {
-            return Err(StoreError::Invalid(
-                "Enter a Markdown filename without directories",
-            ));
+            return Err(StoreError::Invalid(if canvas {
+                "Enter a TSX filename without directories"
+            } else {
+                "Enter a Markdown filename without directories"
+            }));
         }
         let request = Request {
             space,
@@ -122,7 +149,7 @@ impl Store {
         let name = staging_name(&id);
         let stage = Stage::create(&root, &name)?;
         let staging_identity = strong_key(&stage.directory)?;
-        let bytes = draft_bytes(&id);
+        let bytes = draft_bytes(request.filename, &id);
         let mut file = File::from(sys(fs::openat(
             &stage.directory,
             PAYLOAD,
@@ -172,7 +199,7 @@ impl Store {
         let (root, root_identity) = root_directory(request.root)?;
         let relative = Path::new(request.filename);
         let name = staging_name(&witness.id);
-        let bytes = draft_bytes(&witness.id);
+        let bytes = draft_bytes(request.filename, &witness.id);
         if !present(&root, request.filename)? {
             if version.is_some() {
                 return Err(StoreError::SourceChanged);
@@ -238,6 +265,12 @@ impl Store {
             remove_empty_stage(&root, &name, &witness.staging_identity);
             return Ok(witness.id.clone());
         }
+        if request.notes_id(&witness.id).is_none() {
+            tx.execute(
+                "INSERT INTO documents(id,notes_id,current_path,source_identity) VALUES (?1,NULL,?2,?3) ON CONFLICT DO NOTHING",
+                params![witness.id, request.root.path.join(relative).as_os_str().as_bytes(), source_key.as_slice()],
+            )?;
+        }
         let (document, version) = Self::observe_file_in(
             &tx,
             request.space,
@@ -249,7 +282,7 @@ impl Store {
                 relative_path: relative,
                 source_identity: &source_key,
                 version_fingerprint: &fingerprint,
-                notes_id: Some(&witness.id),
+                notes_id: request.notes_id(&witness.id),
             },
         )?;
         if document != witness.id {
@@ -267,6 +300,13 @@ impl Store {
 }
 
 impl Request<'_> {
+    fn notes_id<'a>(&self, id: &'a str) -> Option<&'a str> {
+        Path::new(self.filename)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            .then_some(id)
+    }
+
     fn check_scope(&self, tx: &Connection) -> Result<()> {
         let root = absolute_path(&self.root.path)?;
         let authorized = tx.query_row(
@@ -295,8 +335,8 @@ impl Request<'_> {
         let path = path.as_os_str().as_bytes();
         let conflict = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM documents WHERE (id=?1 OR notes_id=?1 OR current_path=?2)
-             AND NOT (id=?1 AND notes_id IS ?1 AND current_path=?2 AND source_identity=?3))",
-            params![id, path, candidate],
+             AND NOT (id=?1 AND notes_id IS ?4 AND current_path=?2 AND source_identity=?3))",
+            params![id, path, candidate, self.notes_id(id)],
             |row| row.get::<_, bool>(0),
         )?;
         if conflict {
@@ -333,8 +373,31 @@ fn read_candidate<'a>(
     Ok(file)
 }
 
-fn draft_bytes(id: &str) -> String {
-    markdown::with_identity("", id)
+fn draft_bytes(filename: &str, id: &str) -> String {
+    if Path::new(filename)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return markdown::with_identity("", id);
+    }
+    r#"import { Stack, Grid, H1, Text, Stat, Table, Callout, Button } from "cursor/canvas";
+import { useState } from "react";
+
+export default function ExperimentReview() {
+  const [reviewed, setReviewed] = useState(false);
+  return <Stack gap={12}>
+    <H1>实验复盘看板</H1>
+    <Text tone="secondary">记录对比对象、评测观察和后续动作。</Text>
+    <Grid cols={2} gap={10}>
+      <Stat label="复盘状态" value={reviewed ? "已复盘" : "待复盘"} />
+      <Stat label="对比对象" value="baseline" />
+    </Grid>
+    <Callout tone="info" title="实验结论">在这里填写评测证据和结论。</Callout>
+    <Table headers={["实验", "观察", "后续动作"]} rows={[["baseline", "待记录", "待记录"]]} />
+    <Button onClick={() => setReviewed(value => !value)}>{reviewed ? "标记待复盘" : "标记已复盘"}</Button>
+  </Stack>;
+}
+"#.into()
 }
 
 fn staging_name(id: &str) -> String {
@@ -513,6 +576,93 @@ mod tests {
     }
 
     #[test]
+    fn canvas_creation_resumes_without_replacement_and_opens_as_editable_code() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let (space, root) = fixture.scope(&mut store);
+        let cancel = Cancellation::default();
+        let collection = store.create_collection(space, "Experiment notes").unwrap();
+        let id = store
+            .create_canvas_note(space, &root, "review.canvas.tsx", Some(collection), &cancel)
+            .unwrap();
+        let reopened = crate::code_workspace::open_code(&mut store, space, &id, &cancel).unwrap();
+        assert!(reopened.text().contains("from \"cursor/canvas\""));
+        assert!(reopened.text().contains("useState"));
+        assert!(reopened.text().contains("<Table"));
+        assert_eq!(store.documents(space, Some(collection)).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .create_canvas_note(space, &root, "review.canvas.tsx", Some(collection), &cancel)
+                .unwrap(),
+            id
+        );
+        let path = root.path.join("review.canvas.tsx");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "foreign source").unwrap();
+        assert!(
+            store
+                .create_canvas_note(space, &root, "review.canvas.tsx", Some(collection), &cancel)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "foreign source");
+        assert!(
+            store
+                .create_canvas_note(space, &root, "nested/review.tsx", None, &cancel)
+                .is_err()
+        );
+        assert!(
+            store
+                .create_canvas_note(space, &root, "unsupported.js", None, &cancel)
+                .is_err()
+        );
+        let canceled = Cancellation::default();
+        canceled.cancel();
+        assert!(
+            store
+                .create_canvas_note(space, &root, "canceled.tsx", None, &canceled)
+                .is_err()
+        );
+        assert!(!root.path.join("canceled.tsx").exists());
+    }
+
+    #[test]
+    fn canvas_request_resumes_after_publication_before_registration() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let (space, root) = fixture.scope(&mut store);
+        let cancel = Cancellation::default();
+        let request = Request {
+            space,
+            root: &root,
+            filename: "resume.canvas.tsx",
+            collection: None,
+        };
+        let witness = store.stage_note(&request, &cancel).unwrap();
+        assert!(
+            store
+                .finish_note(&request, &witness, &cancel, || Err(
+                    StoreError::RequestConflict
+                ))
+                .is_err()
+        );
+        assert!(root.path.join(request.filename).is_file());
+        assert!(store.documents(space, None).unwrap().is_empty());
+        drop(store);
+        let mut store = fixture.store();
+        let document = store
+            .create_canvas_note(space, &root, request.filename, None, &cancel)
+            .unwrap();
+        assert_eq!(document, witness.id);
+        assert!(
+            crate::code_workspace::open_code(&mut store, space, &document, &cancel)
+                .unwrap()
+                .text()
+                .contains("ExperimentReview")
+        );
+        assert_eq!(store.documents(space, None).unwrap().len(), 1);
+    }
+
+    #[test]
     fn restart_after_publication_reuses_the_exact_note_and_its_verified_editor_handoff() {
         let fixture = Fixture::new();
         let mut store = fixture.store();
@@ -602,7 +752,7 @@ mod tests {
         assert!(!path.exists());
         attach_root(&mut store, space, &root.path).unwrap();
 
-        let bytes = draft_bytes(&witness.id);
+        let bytes = draft_bytes(request.filename, &witness.id);
         fs::write(&path, &bytes).unwrap();
         assert!(matches!(
             store.create_markdown_note(space, &root, filename, None, &cancel),

@@ -207,6 +207,15 @@ impl<'a> Stage<'a> {
     }
 
     pub(super) fn publish(&self, tree: &DirectoryHandle, final_name: &OsStr) -> io::Result<()> {
+        self.publish_to(tree, self.parent, final_name)
+    }
+
+    pub(super) fn publish_to(
+        &self,
+        tree: &DirectoryHandle,
+        destination: &DirectoryHandle,
+        final_name: &OsStr,
+    ) -> io::Result<()> {
         if !crate::mkdir::single_name(final_name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -224,7 +233,7 @@ impl<'a> Stage<'a> {
         fs::renameat_with(
             &self.wrapper.fd,
             STAGED_ROOT,
-            &self.parent.fd,
+            &destination.fd,
             final_name,
             RenameFlags::NOREPLACE,
         )?;

@@ -13,6 +13,7 @@ on:
       - 'crates/jwm_content_index/**'
       - 'crates/jwm_content_ui/**'
       - 'crates/jwm_content_core/src/commands.rs'
+      - 'crates/jwm_files/src/recently_closed_menu.rs'
       - 'crates/jwm_files/src/recent_content_ui.rs'
       - 'crates/jwm_files/src/content_search_ui.rs'
       - 'scripts/install-native-apps.sh'
@@ -33,6 +34,7 @@ on:
       - 'crates/jwm_content_index/**'
       - 'crates/jwm_content_ui/**'
       - 'crates/jwm_content_core/src/commands.rs'
+      - 'crates/jwm_files/src/recently_closed_menu.rs'
       - 'crates/jwm_files/src/recent_content_ui.rs'
       - 'crates/jwm_files/src/content_search_ui.rs'
       - 'scripts/install-native-apps.sh'
@@ -87,8 +89,8 @@ jobs:
           cargo clippy --locked --manifest-path crates/jwm_video/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path crates/jwm_content_recent/Cargo.toml --all-targets -- -D warnings
           desktop-file-validate crates/jwm_music/dist/org.jwm.Music.desktop crates/jwm_video/dist/org.jwm.Video.desktop
-      - name: Exercise library and actual GStreamer playback
-        id: media-build
+      - name: Verify shared media prerequisites
+        id: media-prerequisites
         run: |
           mkdir -p artifacts/content-suite
           set -o pipefail
@@ -97,11 +99,26 @@ jobs:
           gst-inspect-1.0 glsinkbin >/dev/null
           cargo test --locked --manifest-path crates/jwm_mpris/Cargo.toml
           cargo test --locked --manifest-path crates/jwm_content_core/Cargo.toml
+      - name: Build Video GTK binary
+        id: video-build
+        run: cargo build --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video
+      - name: Build Music GTK binary
+        id: music-build
+        if: ${{ !cancelled() && steps.media-prerequisites.outcome == 'success' }}
+        run: cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
+      - name: Exercise real Music playback
+        if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          G_DEBUG=fatal-criticals dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_music/Cargo.toml \
+            --features gtk-app -- --test-threads=1 2>&1 | tee artifacts/content-suite/music.log
+      - name: Exercise real Video playback
+        if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
+        run: |
+          set -o pipefail
           cargo test --locked --manifest-path crates/jwm_video/Cargo.toml --lib
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
             --test knowledge_playback -- --nocapture 2>&1 | tee artifacts/content-suite/video-knowledge-playback.log
-          G_DEBUG=fatal-criticals dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_music/Cargo.toml \
-            --features gtk-app -- --test-threads=1 2>&1 | tee artifacts/content-suite/music.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
             --test native_playback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
@@ -114,9 +131,8 @@ jobs:
             --test thumbnails -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-thumbnail-worker.log
           dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_video/Cargo.toml \
             --test network_playback -- --ignored --nocapture 2>&1 | tee artifacts/content-suite/video-http-core.log
-          cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
-          cargo build --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video
       - name: Exercise Music GTK controls
+        if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
         run: |
           set -o pipefail
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py \
@@ -127,8 +143,11 @@ jobs:
             2>&1 | tee artifacts/content-suite/music-effects.log
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/commands-smoke.py \
             2>&1 | tee artifacts/content-suite/music-commands.log
+      - name: Verify Video chooser and subtitle evidence driver contracts
+        if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
+        run: /usr/bin/python3 -m unittest discover -s crates/jwm_video/tests -p 'test_*.py' -v
       - name: Exercise Video GTK controls
-        if: ${{ !cancelled() && steps.media-build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
         run: |
           set -o pipefail
           /usr/bin/python3 crates/jwm_video/tests/gtk-mpris.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
@@ -137,12 +156,13 @@ jobs:
             2>&1 | tee artifacts/content-suite/video-queue-gtk.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-palette.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-commands.log
+          JWM_VIDEO_THUMB_GUI_EVIDENCE="$GITHUB_WORKSPACE/artifacts/content-suite/video-thumbnail-pixels" \
           /usr/bin/python3 crates/jwm_video/tests/gtk-thumbnails.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-thumbnail-gtk.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-network.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-http-gtk.log
       - name: Check Video subtitle pixels independently
-        if: ${{ !cancelled() && steps.media-build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
         run: |
           set -o pipefail
           /usr/bin/python3 crates/jwm_video/tests/gtk-subtitle-delay.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
