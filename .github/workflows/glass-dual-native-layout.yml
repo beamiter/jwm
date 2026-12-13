@@ -1,4 +1,4 @@
-name: Trace the private Wayland wheel from backend to panel routing
+name: Distinguish wheel routing from right-output volume visibility
 on:
   pull_request:
     paths:
@@ -36,7 +36,7 @@ jobs:
             libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
             libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
-            seatd xwayland grim python3-pil python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
+            seatd xwayland grim wtype python3-pil python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
           command -v Xwayland
           /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
           protocol="$RUNNER_TEMP/wlr-output-protocol"
@@ -81,6 +81,8 @@ jobs:
                  '                  control.is_some(), self.features.system_ui.list_viewport().is_some(), control.map(|value| matches!(value, Control::List)));\n',True)
           insert(wm,"                    } else if control == Control::List {\n",
                  '                        eprintln!("glass-wheel-qa list direction={direction:?}");\n',True)
+          insert(wm,"                    let direction = if step == ScrollStep::Up { -1 } else { 1 };\n",
+                 '                    eprintln!("glass-wheel-qa stepped direction={direction} navigation={}", matches!(control, Control::Navigation));\n',True)
           PY
           git -C "$product" diff --check
           test "$(git -C "$product" diff --name-only)" = "$(printf '%s\n' src/backend/wayland_udev/backend.rs src/jwm/scroll_input.rs)"

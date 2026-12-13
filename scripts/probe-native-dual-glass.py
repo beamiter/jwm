@@ -380,7 +380,7 @@ def capture_volume_track(head):
     ipc("command", "control_center")
     try:
         assert ipc("query", "get_system_ui") == {"active": True, "kind": "control_center"}
-        for attempt in range(7):
+        for attempt in range(23):
             time.sleep(.30)
             screenshot = out / f"{head}-volume-track-{attempt}.png"
             command("grim", "-s", "1.5", "-o", head, str(screenshot))
@@ -401,11 +401,16 @@ def capture_volume_track(head):
                     receipt = {"head": head, "scale": 1.5, "frame": screenshot.name,
                                "volume_label": {k: int(label[k]) for k in ("left","top","width","height")},
                                "volume_percent": {k: int(suffixes[0][k]) for k in ("left","top","width","height")},
-                               "fixture_state": expected, "wheel_steps": attempt}
+                               "fixture_state": expected, "navigation_steps": attempt,
+                               "navigation_route": "initial" if not attempt else ("wheel" if attempt <= 4 else "keyboard")}
                     (out/"volume-calibration.json").write_text(json.dumps(receipt, indent=2)+"\n")
                     return receipt
-            if attempt < 6:
-                private_input("wheel -1")
+            if attempt < 4:
+                # Both directions; fixed pointer starts on a non-adjustment row.
+                private_input("wheel -1" if attempt < 2 else "wheel 1")
+            elif attempt < 22:
+                command("wtype", "-k", "Down")
+            assert json.loads(state.read_text()) == expected, "navigation unexpectedly wrote fixture audio"
         raise RuntimeError("could not prove 75% and Volume were rendered in the same native right-output row")
     finally:
         ipc("command", "control_center")
