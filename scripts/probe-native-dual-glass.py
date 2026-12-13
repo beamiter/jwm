@@ -413,45 +413,65 @@ def exercise_volume_drag(head, screenshot, receipt, state_file):
             time.sleep(.11)
     target = goal(55)
     move_relative(target-start_x,rail_y-start_y)
-    for index in range(3):
-        aim = out/f"{head}-before-volume-press-{index}.png"
+    def visible_tip(label):
+        aim = out/f"{head}-{label}.png"
         command("grim","-s","1.5","-o",head,str(aim))
         with Image.open(aim) as source:
-            moved = source.convert("RGB")
-        scores = [(sum(max(moved.getpixel((x+dx,y+dy)))<=23 for dx,dy in mask),x,y)
-                  for x in range(target-19,target+20) for y in range(rail_y-19,rail_y+20)]
-        matched,x,y = max(scores)
-        assert matched >= len(mask)*.73, (matched,len(mask),x,y)
+            snap = source.convert("RGB")
+        # The calibrated black cursor outline remains distinct on both the
+        # card and the output background. Sparse checks precede the full mask.
+        px = snap.load()
+        seeds = mask[::23]
+        candidates=[]
+        for v in range(35,730):
+            for u in range(130,870):
+                if max(px[u+seeds[0][0],v+seeds[0][1]])>23:
+                    continue
+                if sum(max(px[u+dx,v+dy])<=23 for dx,dy in seeds) < len(seeds)-2:
+                    continue
+                score=sum(max(px[u+dx,v+dy])<=23 for dx,dy in mask)
+                candidates.append((score,u,v))
+        assert candidates, label
+        matched,u,v = max(candidates)
+        far=max((s for s,x,y in candidates if max(abs(x-u),abs(y-v))>4),default=0)
+        assert matched >= len(mask)*.73 and matched-far >= len(mask)*.12, (label,matched,far,len(mask),u,v)
+        return u,v
+    for index in range(8):
+        x,y=visible_tip(f"before-volume-press-{index}")
         if abs(x-target) <= 3 and abs(y-rail_y) <= 3:
             break
-        move_relative(target-x,rail_y-y)
+        step = lambda diff: int(round(diff*.62)) if abs(diff)>3 else 0
+        move_relative(step(target-x),step(rail_y-y))
     else:
         raise AssertionError("could not align private cursor to the visible volume rail")
     initial = json.loads(state_file.read_text())
     assert initial == {"level":75,"muted":False,"writes":[]}
-    def level_after(expected, count):
+    def level_after(count):
         def read():
             state = json.loads(state_file.read_text())
             assert not state["muted"]
             if len(state["writes"]) >= count:
                 assert len(state["writes"]) == count and state["writes"][-1]==["volume",state["level"]], state
-                assert abs(state["level"]-expected) <= 3, (expected,state)
                 return state
         return wait_value(read, f"volume write #{count}")
     private_input("press")
     try:
-        first = level_after(55,1)
-        move_relative(goal(81)-target,0)
-        last = level_after(81,2)
-        command("grim","-s","1.5","-o",head,str(out/f"{head}-volume-held.png"))
+        first = level_after(1)
+        assert abs(first["level"]-55) <= 3, first
+        move_relative(round((goal(81)-x)*.68),0)
+        last = level_after(2)
+        end_x,end_y=visible_tip("volume-held")
+        end_expected = round(100*(end_x-left)/width)
+        assert 72 <= end_expected <= 92 and abs(end_y-y) <= 3, (end_x,end_y,end_expected)
+        assert abs(last["level"]-end_expected) <= 3, (end_expected,last)
     finally:
         private_input("release")
     time.sleep(.65)
     settled = json.loads(state_file.read_text())
     assert settled == last, ("release emitted another write", last, settled)
     command("grim","-s","1.5","-o",head,str(out/f"{head}-volume-released.png"))
-    return {"rail": [left,right,rail_y],"screen_cursor_at_press":[x,y],
-            "press":first,"drag":last,"released":settled,"release_duplicate_writes":0}
+    return {"rail": [left,right,rail_y],"screen_cursor_at_press":[x,y],"screen_cursor_while_held":[end_x,end_y],
+            "expected_from_measured_drag":end_expected,"press":first,"drag":last,"released":settled,"release_duplicate_writes":0}
 
 
 def capture_volume_track(head):
