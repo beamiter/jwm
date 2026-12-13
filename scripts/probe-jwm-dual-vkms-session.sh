@@ -143,11 +143,23 @@ for head in $JWM_EXPECTED_VKMS_HEADS; do
     grep -Eq "^[[:space:]]+name: $head$" "$proof/wayland-info.txt"
 done
 kill -0 "$jwm_pid"
-# Seatd grants the isolated card; the compositor user must still lack direct write access.
-if runuser -u "$runner" -- test -w "$card"; then
-    echo 'Expected broker-only access to the private DRM device' >&2
-    exit 1
-fi
+# The default broker-only fixture is unchanged. The unmodified-binary fixture
+# explicitly supplies startup inventory access to its verified disposable node.
+case "${JWM_DIAGNOSTIC_DRM_ACCESS:-broker-only}" in
+    broker-only)
+        if runuser -u "$runner" -- test -w "$card"; then
+            echo 'Expected broker-only access to the private DRM device' >&2
+            exit 1
+        fi
+        ;;
+    private-node-acl)
+        test "$(readlink -f "/sys/class/drm/$(basename -- "$card")")" = "$JWM_EXPECTED_PRIVATE_DRM_PATH"
+        runuser -u "$runner" -- test -r "$card"
+        runuser -u "$runner" -- test -w "$card"
+        printf '%s\n' 'private-node-acl' > "$proof/drm-access-mode.txt"
+        ;;
+    *) echo 'Unknown diagnostic DRM access mode' >&2; exit 2 ;;
+esac
 # This stage opens the existing system UI through IPC (not keyboard
 # impersonation). Capture through the compositor's real Wayland output.
 out=$home/glass-proof
