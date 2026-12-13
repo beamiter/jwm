@@ -378,7 +378,12 @@ def exercise_volume_drag(head, screenshot, receipt, state_file):
     def blue(x, y):
         r, g, b = frame.getpixel((x, y))
         return r < 115 and g >= r + 35 and b >= g + 45
-    rail_y = max(range(row-4, row+6), key=lambda y: sum(blue(x, y) for x in range(lo, hi)))
+    scan = {y:sum(blue(x,y) for x in range(lo,hi)) for y in range(row-4,row+6)}
+    plateau = max(scan.values())
+    rail_band = [y for y,count in scan.items() if count >= plateau*.98]
+    assert plateau >= 160 and 4 <= len(rail_band) <= 10
+    assert rail_band == list(range(rail_band[0],rail_band[-1]+1)), scan
+    rail_y = rail_band[len(rail_band)//2]
     fill = [x for x in range(lo, hi) if blue(x, rail_y)]
     assert len(fill) >= 160 and fill[-1]-fill[0]+1 <= len(fill)+4, (rail_y, fill[:5], fill[-5:])
     left = fill[0]
@@ -438,7 +443,10 @@ def exercise_volume_drag(head, screenshot, receipt, state_file):
         return u,v
     for index in range(8):
         x,y=visible_tip(f"before-volume-press-{index}")
-        if abs(x-target) <= 3 and abs(y-rail_y) <= 3:
+        # Allow only the independently observed rail pixels. Choosing the
+        # first maximal scanline can wrongly identify its top as its center.
+        press_expected=round(100*(x-left)/width)
+        if abs(press_expected-55) <= 1 and y in rail_band[1:-1]:
             break
         step = lambda diff: int(round(diff*.62)) if abs(diff)>3 else 0
         move_relative(step(target-x),step(rail_y-y))
@@ -457,7 +465,7 @@ def exercise_volume_drag(head, screenshot, receipt, state_file):
     private_input("press")
     try:
         first = level_after(1)
-        assert abs(first["level"]-55) <= 3, first
+        assert abs(first["level"]-press_expected) <= 3, (press_expected,first)
         move_relative(round((goal(81)-x)*.68),0)
         last = level_after(2)
         end_x,end_y=visible_tip("volume-held")
@@ -471,6 +479,7 @@ def exercise_volume_drag(head, screenshot, receipt, state_file):
     assert settled == last, ("release emitted another write", last, settled)
     command("grim","-s","1.5","-o",head,str(out/f"{head}-volume-released.png"))
     return {"rail": [left,right,rail_y],"screen_cursor_at_press":[x,y],"screen_cursor_while_held":[end_x,end_y],
+            "observed_rail_band":rail_band,"expected_from_measured_press":press_expected,
             "expected_from_measured_drag":end_expected,"press":first,"drag":last,"released":settled,"release_duplicate_writes":0}
 
 
