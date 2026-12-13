@@ -16,6 +16,7 @@ use crate::remote::{
     wayland_viewer::{with_wayland_control_frame_observer, with_wayland_control_scroll_observer},
     window_size::WindowSize,
 };
+use smithay::backend::renderer::utils::CommitCounter;
 use smithay::reexports::{
     wayland_protocols::xdg::shell::server::xdg_toplevel::State as TopState,
     wayland_server::protocol::{
@@ -360,6 +361,7 @@ struct Harness {
     blue_presented: bool,
     presentations: u64,
     presented_sequence: Option<u64>,
+    presented_commit: Option<CommitCounter>,
     frames: Arc<Mutex<(Option<u64>, Option<u64>)>>,
     ready: Arc<Mutex<Option<u64>>>,
     scroll_frames: Arc<AtomicU64>,
@@ -900,6 +902,7 @@ impl Harness {
             blue_presented: false,
             presentations: 0,
             presented_sequence: None,
+            presented_commit: None,
             frames,
             ready,
             scroll_frames,
@@ -948,6 +951,12 @@ impl Harness {
             self.native.state.image_capture_pending.as_ref().unwrap(),
         );
         self.native.roundtrip();
+        // The test viewer takes this lock before emitting wl_surface.commit
+        // and releases it after a nonblocking flush. Readback itself dispatches
+        // local clients. Hold one snapshot through those dispatches so a
+        // managed viewport redraw cannot replace the buffer under inspection.
+        let frame_observer = self.frames.clone();
+        let frame_snapshot = frame_observer.lock().unwrap();
         self.local.roundtrip();
         for (&window, top) in &self.local.state.toplevels {
             if !top.is_initial_configure_sent() {
@@ -1048,10 +1057,9 @@ impl Harness {
             }
             self.feedback.extend(take_feedback(&surface));
         }
-        // A feedback request may arrive just before draw returns and publishes
-        // its read-only sequence observation. Wait for that exact new commit;
-        // never label the current pixels with an older Ready or guessed seq.
-        let committed = self.frames.lock().unwrap().0;
+        // A managed resize can redraw the retained sequence. The compositor's
+        // buffer commit identifies a fresh local presentation.
+        let committed = frame_snapshot.0;
         let withhold_repair = self.hold_visual_repair
             && committed.is_some_and(|sequence| {
                 self.purposes.lock().unwrap().iter().any(|&(seq, purpose)| {
@@ -1062,25 +1070,40 @@ impl Harness {
         if drawn
             && !withhold_repair
             && !self.feedback.is_empty()
-            && let Some(sequence) =
-                committed.filter(|n| self.presented_sequence.is_none_or(|old| *n > old))
+            && let Some(sequence) = committed
         {
             assert_eq!(self.feedback.len(), 1, "one actual pending viewer frame");
+            let surface = self.identified_viewer.as_ref().unwrap();
+            let commit = with_renderer_surface_state(surface, |state| state.current_commit())
+                .expect("feedback belongs to a committed viewer buffer");
+            assert_ne!(
+                self.presented_commit,
+                Some(commit),
+                "duplicate local presentation"
+            );
+            if let Some(old) = self.presented_sequence {
+                assert!(
+                    sequence > old || (self.layout.managed && sequence == old),
+                    "only a managed viewport redraw may reuse the same source sequence"
+                );
+            }
             if self.readback.is_none() {
                 self.readback = Some(Readback::new(&mut self.local, self.layout.viewer));
             }
             let pixels = self.readback.as_mut().unwrap().pixels(&mut self.local, gl);
             self.blue_presented = inspect(&pixels, sequence);
             assert_eq!(
-                self.frames.lock().unwrap().0,
-                Some(sequence),
-                "committed pixels cannot change before their controlled feedback"
+                with_renderer_surface_state(surface, |state| state.current_commit()),
+                Some(commit),
+                "readback must still identify the exact local commit"
             );
             let feedback = std::mem::take(&mut self.feedback);
             self.presentations += feedback.len() as u64;
             self.presented_sequence = Some(sequence);
+            self.presented_commit = Some(commit);
             present(&mut self.local, feedback);
         }
+        drop(frame_snapshot);
         self.received
             .collect(&mut self.target, self.target_pointer, self.target_keyboard);
         self.unexpected
@@ -1705,9 +1728,6 @@ fn managed_wayland_resize_retires_old_feedback_and_remaps_on_original_lease() {
     pointer.button(61, 61, 0x110, ButtonState::Released);
     pointer.frame();
     let presentations = h.presentations;
-    // Compositor feedback belongs to a commit. A local redraw of already
-    // acknowledged red pixels may keep the same authenticated sequence.
-    h.presented_sequence = None;
     h.wait(&mut gl, "second viewport presents red pixels", true, |s| {
         s.presentations > presentations && !s.blue_presented
     });
@@ -1841,9 +1861,6 @@ fn exercise_managed_release(gl: &mut HeadlessSmithayGles, trigger: ManagedReleas
         0
     );
     h.configure_viewer((320, 240));
-    // A read-only local redraw can present the retained sequence again. The
-    // fixture must still acknowledge that distinct Wayland commit.
-    h.presented_sequence = None;
     let presentations = h.presentations;
     h.repaint(true);
     h.wait(
