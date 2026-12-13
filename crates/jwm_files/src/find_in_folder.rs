@@ -582,9 +582,10 @@ impl Finder {
         // items_changed synchronously notifies the inspector and selection
         // actions, which must already see the same rows as the list model.
         if model.n_items() > 1024 || entries.len() > 1024 {
-            let list_active = self.views.upgrade().is_some_and(|views| {
-                views.visible_child_name().as_deref() == Some("list")
-            });
+            let list_active = self
+                .views
+                .upgrade()
+                .is_some_and(|views| views.visible_child_name().as_deref() == Some("list"));
             if list_active {
                 self.grid_initializer.park_hidden_factory();
                 if !model.represents(&prior) || !Arc::ptr_eq(&state.borrow().entries, &entries) {
