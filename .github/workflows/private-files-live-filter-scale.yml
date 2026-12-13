@@ -1,4 +1,4 @@
-name: Files 100K native startup and witnessed address focus
+name: Files 100K startup, exact window identity and address focus
 on:
   pull_request:
     paths:
@@ -27,7 +27,7 @@ jobs:
           master=e8f6d866767562d4bbde586c4638d0c1e812369a
           diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^1)" = "f7aeffb9853af4a12bbf01b0086a31e6b8b8d47a"
+          test "$(git rev-parse HEAD^1)" = "b8957e74a90a0c9c833535a8b72e6c3520346daa"
           test "$(git rev-parse HEAD^2)" = "$master"
           test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 xdotool
@@ -209,12 +209,34 @@ jobs:
                       reader.start()
                       receive("initial_paint", start)
                       sample["initial_marker"] = start
-                      wins = checked("xdotool", "search", "--onlyvisible", "--pid", str(child.pid)).splitlines()
-                      matching = [w for w in wins if checked("xdotool", "getwindowname", w)
-                                  == f"JWM Files · {directory}"]
-                      if len(matching) != 1:
-                          raise RuntimeError(f"expected exact native Files listing window, got {len(matching)}")
-                      win = matching[0]
+                      deadline = time.monotonic() + 4
+                      titles_seen = set()
+                      win = None
+                      while time.monotonic() < deadline:
+                          discovery = sp.run(["xdotool", "search", "--onlyvisible", "--pid", str(child.pid)],
+                                             capture_output=True, text=True, timeout=2, check=False)
+                          if discovery.returncode not in (0, 1):
+                              raise RuntimeError(f"X11 listing discovery failed: {discovery.stderr[:200]}")
+                          matching = []
+                          for window_id in discovery.stdout.splitlines():
+                              title_result = sp.run(["xdotool", "getwindowname", window_id],
+                                                    capture_output=True, text=True, timeout=2, check=False)
+                              title = title_result.stdout.strip() if title_result.returncode == 0 else "<no title yet>"
+                              titles_seen.add(title)
+                              if title == f"JWM Files · {directory}":
+                                  matching.append(window_id)
+                          if not discovery.stdout:
+                              titles_seen.add("<no visible window for pid>")
+                          if len(matching) > 1:
+                              raise RuntimeError("ambiguous Files window identity")
+                          if matching:
+                              win = matching[0]
+                              break
+                          time.sleep(0.04)
+                      sample["initial_window_titles_seen"] = sorted(titles_seen)
+                      if win is None:
+                          raise RuntimeError("exact native Files listing window was not confirmed in four seconds")
+                      stamp("window_identity")
                       checked("xdotool", "windowfocus", "--sync", win)
                       observed = checked("xdotool", "getwindowfocus")
                       actual_pid = int(checked("xdotool", "getwindowpid", observed))
@@ -274,7 +296,7 @@ jobs:
               out.mkdir(parents=True, exist_ok=True)
               logs = out / "child-logs"
               logs.mkdir()
-              doc = {"schema": "jwm-files-production-startup-v2", "product_sha": args.product_sha,
+              doc = {"schema": "jwm-files-production-startup-v3", "product_sha": args.product_sha,
                      "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                      "conditions": "private-x11,release,fresh-process,warm-filesystem,diagnostic-paint-hook",
                      "samples_per_size": args.samples, "trials": []}
@@ -317,11 +339,11 @@ jobs:
           import sys
 
           COUNTS = (100, 10_000, 100_000)
-          REQUIRED = ("spawn", "initial_paint", "focused", "ctrl_l", "address_ready", "return", "destination_paint")
+          REQUIRED = ("spawn", "initial_paint", "window_identity", "focused", "ctrl_l", "address_ready", "return", "destination_paint")
 
 
           def validate(doc):
-              assert doc["schema"] == "jwm-files-production-startup-v2"
+              assert doc["schema"] == "jwm-files-production-startup-v3"
               assert re.fullmatch("[0-9a-f]{40}", doc["product_sha"])
               assert re.fullmatch("[0-9a-f]{64}", doc["binary_sha256"])
               assert doc["conditions"] == "private-x11,release,fresh-process,warm-filesystem,diagnostic-paint-hook"
@@ -348,14 +370,14 @@ jobs:
                   ts = [e["observed_monotonic_ns"] for e in events]
                   assert all(type(t) is int and t > 0 for t in ts)
                   assert all(a < b for a, b in zip(ts, ts[1:]))
-                  observations[n].append(tuple((ts[b] - ts[a]) / 1e6 for a, b in ((0, 1), (0, 6), (3, 4), (4, 5), (5, 6))))
+                  observations[n].append(tuple((ts[b] - ts[a]) / 1e6 for a, b in ((0, 1), (0, 7), (1, 2), (4, 5), (5, 6), (6, 7))))
               result = {}
               for n in COUNTS:
                   rows = observations[n]
                   assert len(rows) + len(errors[n]) == planned
                   stats = {}
                   if len(rows) >= 30:
-                      for metric, values in zip(("launch_paint", "launch_proven_navigation", "ctrl_l_to_address", "controller_uri_injection", "return_to_paint"), zip(*rows)):
+                      for metric, values in zip(("launch_paint", "launch_proven_navigation", "paint_to_window_identity", "ctrl_l_to_address", "controller_uri_injection", "return_to_paint"), zip(*rows)):
                           a = sorted(values)
                           stats[metric] = {f"p{q}_ms": round(a[math.ceil(len(a)*q/100)-1], 3) for q in (50, 95)}
                   result[n] = {"valid": len(rows), "failures": errors[n], "duration": stats,
