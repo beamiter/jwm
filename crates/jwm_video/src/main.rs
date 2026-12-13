@@ -8,6 +8,53 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+// GTK publishes accessibility updates immediately, even when the new
+// picture is only queued for drawing. Finish the update after it paints.
+fn after_paint(
+    clock: &gtk::gdk::FrameClock,
+    callback: impl Fn() -> gtk::glib::ControlFlow + 'static,
+) {
+    let handler = Rc::new(Cell::new(None));
+    let remove = handler.clone();
+    handler.set(Some(clock.connect_after_paint(move |clock| {
+        if callback().is_break()
+            && let Some(id) = remove.take()
+        {
+            clock.disconnect(id);
+        }
+    })));
+}
+
+fn wait_for_subtitle_frame(picture: &gtk::Picture, pending: Rc<Cell<bool>>) {
+    let (Some(paintable), Some(clock)) = (picture.paintable(), picture.frame_clock()) else {
+        return;
+    };
+    // A native sink updates its existing paintable. The mapped RGBA
+    // fallback replaces it with a new texture on the next tick.
+    let changed = Rc::new(Cell::new(false));
+    let flag = changed.clone();
+    let handler = Cell::new(Some(
+        paintable.connect_invalidate_contents(move |_| flag.set(true)),
+    ));
+    let picture = picture.downgrade();
+    let started = std::time::Instant::now();
+    pending.set(true);
+    after_paint(&clock, move || {
+        // A failed seek may never deliver a replacement frame.
+        if !changed.get()
+            && picture.upgrade().and_then(|p| p.paintable()).as_ref() == Some(&paintable)
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            return gtk::glib::ControlFlow::Continue;
+        }
+        if let Some(id) = handler.take() {
+            paintable.disconnect(id);
+        }
+        pending.set(false);
+        gtk::glib::ControlFlow::Break
+    });
+}
+
 enum OpenTarget {
     Local(std::path::PathBuf),
     Url(String),
@@ -678,12 +725,21 @@ fn open_window(
             }
         });
     }
+    let resetting_delay = Rc::new(Cell::new(false));
     {
         let engine = engine.clone();
         let status = status.clone();
+        let picture = picture.downgrade();
+        let pending = resetting_delay.clone();
         reset_delay.connect_clicked(move |_| {
+            if pending.get() {
+                return;
+            }
+            let paused = engine.is_paused();
             if let Err(error) = engine.set_subtitle_delay(0.) {
                 status.set_text(&error);
+            } else if paused && let Some(picture) = picture.upgrade() {
+                wait_for_subtitle_frame(&picture, pending.clone());
             }
         });
     }
@@ -1117,7 +1173,9 @@ fn open_window(
             .upgrade()
             .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
             .is_some_and(|focus| focus == subtitle_delay || focus.is_ancestor(&subtitle_delay));
-        if !editing_delay || subtitle_delay.value() != engine.subtitle_delay() {
+        if !resetting_delay.get()
+            && (!editing_delay || subtitle_delay.value() != engine.subtitle_delay())
+        {
             subtitle_delay.set_value(engine.subtitle_delay());
         }
         let delay_enabled = engine.timeline_capability().is_ok()

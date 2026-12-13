@@ -91,6 +91,11 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-commands-") as temporary:
     def key(chord):
         subprocess.run(["xdotool", "key", "--clearmodifiers", chord], check=True)
 
+    def close_effects():
+        key("Escape")
+        # The popover can still own the keyboard as it closes on X11.
+        wait(lambda: not status_contains("Bass (100 Hz)"))
+
     def palette(query):
         subprocess.run(["xdotool", "windowfocus", "--sync", window], check=True)
         key("ctrl+k")
@@ -123,19 +128,19 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-commands-") as temporary:
         bass = wait(lambda: slider_labeled(sliders, "Bass (100 Hz)"))
         bass.queryValue().currentValue = 6.0
         wait(lambda: bass.queryValue().currentValue == 6.0)
-        key("Escape")
+        close_effects()
         palette("Reset audio effects")
         key("Escape")
         button("Audio effects")
         sliders = wait(lambda: [node for node in nodes() if node.getRoleName() == "slider" and node.queryValue().minimumValue == -24])
         assert any(node.queryValue().currentValue == 6.0 for node in sliders)
-        key("Escape")
+        close_effects()
         palette("Reset audio effects")
         key("Return")
         button("Audio effects")
         sliders = wait(lambda: [node for node in nodes() if node.getRoleName() == "slider" and node.queryValue().minimumValue == -24])
         assert all(node.queryValue().currentValue == 0 for node in sliders)
-        key("Escape")
+        close_effects()
         palette("Search music library")
         key("Return")
         wait(lambda: not any(node.getRoleName() == "dialog" for node in nodes()))

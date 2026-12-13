@@ -101,13 +101,37 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
     def move(ratio):
         rect=slider.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
         subprocess.run(["xdotool","mousemove","--sync",str(int(geometry["X"])+rect.x+int(rect.width*ratio)),str(int(geometry["Y"])+rect.y+rect.height//2)],check=True)
+
+    def player_state():
+        return call("org.freedesktop.DBus.Properties", "GetAll",
+                    GLib.Variant("(s)", (interface,))).unpack()[0]
+
+    def paused_at_target():
+        state = player_state()
+        if (state["PlaybackStatus"] == "Paused" and state["Rate"] == 2.
+                and abs(state["Position"] - 500_000) < 50_000
+                and state["Metadata"].get("mpris:trackid") == track):
+            return state
+
+    def assert_unchanged(stage):
+        state = player_state()
+        same_metadata = state["Metadata"] == held["Metadata"]
+        assert (state["PlaybackStatus"] == "Paused" and state["Rate"] == 2.
+                and abs(state["Position"] - held["Position"]) < 50_000 and same_metadata), (
+            stage, state["PlaybackStatus"], state["Rate"], held["Position"],
+            state["Position"], same_metadata)
+
     try:
         wait(lambda:value("PlaybackStatus")=="Playing");call(interface,"Pause");wait(lambda:value("PlaybackStatus")=="Paused")
         track=value("Metadata")["mpris:trackid"];call(interface,"SetPosition",GLib.Variant("(ox)",(track,500_000)));wait(lambda:abs(value("Position")-500_000)<50_000)
-        call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(interface,"Rate",GLib.Variant("d",2.))));wait(lambda:value("Rate")==2. and value("PlaybackStatus")=="Paused");time.sleep(.15)
-        held=value("Position");metadata=value("Metadata");slider=wait(lambda:next((n for n in nodes() if n.getRoleName()=="slider" and n.queryValue().maximumValue>3.),None))
+        call("org.freedesktop.DBus.Properties","Set",GLib.Variant("(ssv)",(interface,"Rate",GLib.Variant("d",2.))))
+        # A rate change can initiate a second flushing seek. Require the
+        # requested position and track before recording the paused state.
+        held = wait(paused_at_target)
+        slider=wait(lambda:next((n for n in nodes() if n.getRoleName()=="slider" and n.queryValue().maximumValue>3.),None))
         main=subprocess.check_output(["xdotool","search","--onlyvisible","--name","^JWM Video$"],text=True).split()[0];geometry=dict(line.split("=",1) for line in subprocess.check_output(["xdotool","getwindowgeometry","--shell",main],text=True).splitlines())
         subprocess.run(["xdotool","mousemove","0","0"],check=True);baseline=desktop_blue("before")
+        assert_unchanged("before hover")
         replacement=root/"replacement-launcher";replacement.write_text("#!/bin/sh\ntouch '"+str(root/"wrong-image")+"'\nexit 1\n");replacement.chmod(0o700);os.replace(replacement,launcher)
         move(.75)
         wait(lambda:any(n.name.startswith("Preview 00:03.") for n in nodes()))
@@ -125,7 +149,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
                 except Exception as error:
                     print(f"TIMELINE_FOLLOWUP_CAPTURE_FAILED {type(error).__name__}", flush=True)
             raise
-        assert value("PlaybackStatus")=="Paused" and value("Rate")==2. and abs(value("Position")-held)<50_000 and value("Metadata")==metadata
+        assert_unchanged("after hover")
         assert not (root/"wrong-image").exists(),"worker followed the replaced launcher instead of the loaded executable"
         subprocess.run(["xdotool","mousemove","0","0"],check=True);wait(lambda:not children());time.sleep(.1);hidden=desktop_blue("leave");assert abs(hidden[0]-baseline[0])<500
         move(.25);wait(lambda:any(n.name.startswith("Preview 00:") and .7<float(n.name.split(":")[-1])<1.3 for n in nodes()));red=desktop_blue("hover-red");assert abs(red[0]-baseline[0])<500 and popup_red()>10_000
