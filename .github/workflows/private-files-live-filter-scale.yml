@@ -1,4 +1,4 @@
-name: Verify projection-only parking in the Finder production path
+name: Verify the same Files projection-only candidate in native X11
 on:
   pull_request:
     paths:
@@ -27,11 +27,11 @@ jobs:
           master=dad882e0906c8728571eb4ade23c840c7a5fd513
           diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git show -s --format=%P HEAD)" = "f68fa7b232fdcec4ad63f1925316369fd21f508d"
+          test "$(git show -s --format=%P HEAD)" = "6dac7dd5a30a50b88568c7565cb8a9c58191f483"
           git merge-base --is-ancestor "$master" HEAD
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 sway fonts-noto-cjk
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 fonts-noto-cjk
           root="$RUNNER_TEMP/files-filter-visibility"
           ws="$root/source"
           proof="$root/proof"
@@ -280,6 +280,13 @@ jobs:
           assert len(names)==1,names
           print(names[0])')"
           sha256sum "$bin" > "$proof/binary.sha256"
+          "$bin" --list | grep -E 'large_filter_swaps_retire_old_rows_and_respect_reentrant_navigation|initializing_grid_is' > "$proof/related-tests.txt"
+          grep -q large_filter_swaps_retire_old_rows_and_respect_reentrant_navigation "$proof/related-tests.txt"
+          env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
+            GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            "$bin" large_filter_swaps_retire_old_rows_and_respect_reentrant_navigation --nocapture |
+            tee "$proof/reentrant-model.log"
+          grep -Eq 'test result: ok. 1 passed' "$proof/reentrant-model.log"
           "$bin" --list | grep native_live_filter_timing > "$proof/test.txt"
           test "$(wc -l < "$proof/test.txt")" -eq 1
           testname="$(cut -d' ' -f1 "$proof/test.txt" | sed 's/:$//')"
@@ -292,9 +299,8 @@ jobs:
               config="$root/cfg-$pair-$case_name"
               mkdir -p "$config"
               env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
-                XDG_CONFIG_HOME="$config" JWM_VISIBILITY_CASE="$case_name" \
+                XDG_CONFIG_HOME="$config" JWM_VISIBILITY_CASE="$case_name" GDK_BACKEND=x11 \
                 dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-                bash "$ws/benchmarks/run-files-bench-wayland.sh" \
                 "$bin" --exact "$testname" --ignored --nocapture 2>&1 | tee "$proof/run-$pair-$case_name.log"
             done
           done
@@ -330,6 +336,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-native-list-hidden-grid-attribution
+          name: files-native-x11-projection-only-parking
           path: ${{ runner.temp }}/files-filter-visibility/proof
           if-no-files-found: warn
