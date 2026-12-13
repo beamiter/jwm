@@ -7,12 +7,33 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ffi::{CStr, CString};
 use std::path::Path;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use std::vec::IntoIter;
 
 const PREFIX_ROWS: usize = 64;
 const PREVIEW_THRESHOLD: usize = 512;
 const SORT_RUN: usize = 1024;
+static METADATA_HELPER: AtomicBool = AtomicBool::new(false);
+
+struct HelperPermit<'a>(&'a AtomicBool);
+
+impl<'a> HelperPermit<'a> {
+    fn try_acquire(slot: &'a AtomicBool) -> Option<Self> {
+        slot.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(slot))
+    }
+}
+
+impl Drop for HelperPermit<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 // Directory group, native name, optional index into DT_UNKNOWN observations.
 // CString compares native bytes and can be passed directly to fstatat.
@@ -87,6 +108,7 @@ impl Names {
         let mut prefix_rows = 0;
         let mut entries = Vec::with_capacity(enumerated);
         let mut batch = Vec::new();
+        let mut helper = None;
         loop {
             cancel.check()?;
             // Pull only enough keys to fill the publishable prefix. After that
@@ -94,6 +116,8 @@ impl Names {
             let awaiting_prefix = prefix_rows == 0 && enumerated >= PREVIEW_THRESHOLD;
             let quota = if awaiting_prefix {
                 PREFIX_ROWS - entries.len()
+            } else if helper.is_some() {
+                4096
             } else {
                 256
             };
@@ -106,22 +130,51 @@ impl Names {
             if batch.is_empty() {
                 break;
             }
-            for (non_directory, name, observed) in batch.drain(..) {
-                cancel.check()?;
-                let entry = match observed {
-                    Some(index) => self.fallback[index].take(),
-                    None => read_owned_entry(parent, path, name),
-                };
-                // A concurrent rename may change the directory group after readdir.
-                // Count the race, never publish a misordered row. A pre-armed watch
-                // schedules a fresh scan on change.
-                let Some(entry) =
-                    entry.filter(|e| (e.kind != FileKind::Directory) == non_directory)
-                else {
-                    *skipped += 1;
-                    continue;
-                };
-                entries.push(entry);
+            if !awaiting_prefix && helper.is_some() && batch.len() >= 512 {
+                let upper = Mutex::new(Some(batch.split_off(batch.len() / 2)));
+                let ((mut a, missed_a), (mut b, missed_b)) = std::thread::scope(|scope| {
+                    let peer = std::thread::Builder::new().spawn_scoped(scope, || {
+                        let mut keys = upper.lock().expect("metadata work slot").take().unwrap();
+                        hydrate_tail(parent, path, cancel, &mut keys)
+                    });
+                    let a = hydrate_tail(parent, path, cancel, &mut batch);
+                    let b = match peer {
+                        Ok(peer) => peer.join().map_err(|_| ListError::ReadDirectory {
+                            path: path.to_owned(),
+                            source: std::io::Error::other("directory metadata helper stopped"),
+                        })?,
+                        Err(_) => {
+                            // A thread is optional. Retain the receipt and order
+                            // by finishing the untouched second batch serially.
+                            let mut keys =
+                                upper.lock().expect("metadata work slot").take().unwrap();
+                            hydrate_tail(parent, path, cancel, &mut keys)
+                        }
+                    };
+                    Ok::<_, ListError>((a?, b?))
+                })?;
+                // Preserve the merged order independently of scheduling.
+                entries.append(&mut a);
+                entries.append(&mut b);
+                *skipped += missed_a + missed_b;
+            } else {
+                for (non_directory, name, observed) in batch.drain(..) {
+                    cancel.check()?;
+                    let entry = match observed {
+                        Some(index) => self.fallback[index].take(),
+                        None => read_owned_entry(parent, path, name),
+                    };
+                    // A concurrent rename may change the directory group after readdir.
+                    // Count the race, never publish a misordered row. A pre-armed watch
+                    // schedules a fresh scan on change.
+                    let Some(entry) =
+                        entry.filter(|e| (e.kind != FileKind::Directory) == non_directory)
+                    else {
+                        *skipped += 1;
+                        continue;
+                    };
+                    entries.push(entry);
+                }
             }
             if let Some(merged) = merged {
                 if awaiting_prefix {
@@ -134,6 +187,17 @@ impl Names {
                 prefix_rows = entries.len();
                 check_route(parent, path)?;
                 publish(entries.clone());
+                // Keep the first paint unchanged and cap aggregate work across
+                // tabs/windows. Unknown d_type takes the original serial path.
+                if enumerated >= 32768
+                    && self.fallback.is_empty()
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
+                {
+                    helper = HelperPermit::try_acquire(&METADATA_HELPER);
+                }
+                if self.trace_start.is_some() {
+                    eprintln!("files-list-tail-two-worker active={}", helper.is_some());
+                }
             }
         }
         cancel.check()?;
@@ -156,6 +220,28 @@ impl Names {
         }
         Ok(entries)
     }
+}
+
+fn hydrate_tail(
+    parent: &DirectoryHandle,
+    path: &Path,
+    cancel: &Cancellation,
+    keys: &mut Vec<SortKey>,
+) -> Result<(Vec<FileEntry>, usize), ListError> {
+    let mut out = Vec::with_capacity(keys.len());
+    let mut missed = 0usize;
+    for (non_directory, name, observed) in keys.drain(..) {
+        cancel.check()?;
+        debug_assert!(observed.is_none());
+        let observed = read_owned_entry(parent, path, name)
+            .filter(|e| (e.kind != FileKind::Directory) == non_directory);
+        if let Some(entry) = observed {
+            out.push(entry);
+        } else {
+            missed += 1;
+        }
+    }
+    Ok((out, missed))
 }
 
 // Listing is descriptor-relative, but opening a visible ordinary file may later
@@ -229,6 +315,52 @@ impl Iterator for OrderedNames {
 mod tests {
     use super::*;
 
+    struct ListingFixture(std::path::PathBuf);
+
+    impl ListingFixture {
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("jwm-tail-scan-{}-{nonce}", std::process::id()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ListingFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.path());
+        }
+    }
+
+    #[test]
+    fn caps_metadata_helpers_and_releases_the_slot_on_exit() {
+        let slot = AtomicBool::new(false);
+        let permit = HelperPermit::try_acquire(&slot).unwrap();
+        std::thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| HelperPermit::try_acquire(&slot).is_none())
+                    .join()
+                    .unwrap()
+            );
+        });
+        drop(permit);
+        assert!(HelperPermit::try_acquire(&slot).is_some());
+        assert!(!slot.load(Ordering::Acquire));
+    }
+
     #[test]
     fn merges_one_hundred_thousand_native_names_without_missing_any_row() {
         // A complete oracle for a reverse-created directory with multiple runs
@@ -279,6 +411,86 @@ mod tests {
         assert!(merged.next().is_none());
         let mut empty = OrderedNames::new(Vec::new(), &Cancellation::default()).unwrap();
         assert!(empty.next().is_none());
+    }
+
+    #[test]
+    fn tail_metadata_keeps_exact_order_and_refuses_cancellation() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let fixture = ListingFixture::new();
+        let path = fixture.path();
+        let parent = DirectoryHandle::open(path).unwrap();
+        fs::write(path.join("a"), b"a").unwrap();
+        fs::create_dir(path.join("changed")).unwrap();
+        symlink("a", path.join("link")).unwrap();
+        fs::write(path.join("z"), b"z").unwrap();
+        let key = |name: &str| (true, CString::new(name).unwrap(), None);
+        let mut keys = vec![
+            key("a"),
+            key("changed"),
+            key("link"),
+            key("missing"),
+            key("z"),
+        ];
+        let cancel = Cancellation::default();
+        let (entries, skipped) = hydrate_tail(&parent, path, &cancel, &mut keys).unwrap();
+        assert_eq!(skipped, 2, "missing entry and changed sort group");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "a");
+        assert_eq!(entries[1].name, "link");
+        assert_eq!(entries[1].kind, FileKind::Symlink);
+        assert_eq!(entries[2].name, "z");
+        assert!(entries.iter().all(|entry| entry.identity.is_some()));
+
+        cancel.cancel();
+        assert!(matches!(
+            hydrate_tail(&parent, path, &cancel, &mut vec![key("a")]),
+            Err(ListError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn replacement_of_listed_route_after_prefix_refuses_final_snapshot() {
+        use std::fs;
+
+        let fixture = ListingFixture::new();
+        let path = fixture.path().join("source");
+        fs::create_dir(&path).unwrap();
+        let parent = DirectoryHandle::open(&path).unwrap();
+        let mut names = Names::new();
+        for i in 0..PREVIEW_THRESHOLD {
+            let text = format!("{i:04}");
+            fs::write(path.join(&text), b"source").unwrap();
+            let name = CString::new(text).unwrap();
+            assert!(names.push(&parent, &path, &name, FileType::RegularFile));
+        }
+        // Exercise the tail admission with a directory large enough for the
+        // helper while keeping the filesystem fixture small. The full scan
+        // will skip all of these synthetically enumerated but missing names.
+        for i in PREVIEW_THRESHOLD..32_768 {
+            let name = CString::new(format!("{i:05}-absent")).unwrap();
+            assert!(names.push(&parent, &path, &name, FileType::RegularFile));
+        }
+        let mut painted = 0;
+        let mut skipped = 0;
+        let result = names.hydrate(
+            &parent,
+            &path,
+            &Cancellation::default(),
+            &mut skipped,
+            &mut |rows| {
+                painted = rows.len();
+                fs::rename(&path, fixture.path().join("moved")).unwrap();
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("untouched"), b"replacement").unwrap();
+            },
+        );
+        assert_eq!(painted, PREFIX_ROWS);
+        assert_eq!(skipped, 32_768 - PREVIEW_THRESHOLD);
+        assert!(
+            matches!(result, Err(ListError::ReadDirectory { path: failed, .. }) if failed == path)
+        );
+        assert_eq!(fs::read(path.join("untouched")).unwrap(), b"replacement");
     }
 
     #[test]
