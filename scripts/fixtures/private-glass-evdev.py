@@ -60,6 +60,11 @@ with UInput({E.EV_KEY: [E.BTN_LEFT], E.EV_REL: [E.REL_X, E.REL_Y, E.REL_WHEEL, E
                                 received[event.code] = event.value
                     assert received == {E.REL_WHEEL: units, E.REL_WHEEL_HI_RES: units*120}, received
                     print(f"owned-wheel-event discrete={units} hires={units*120}", flush=True)
+                elif request in (["press"], ["release"]):
+                    value = int(request == ["press"])
+                    device.write(E.EV_KEY, E.BTN_LEFT, value)
+                    device.syn()
+                    print(f"owned-left-event value={value}", flush=True)
                 elif request == ["click"]:
                     for value in (1, 0):
                         device.write(E.EV_KEY, E.BTN_LEFT, value)

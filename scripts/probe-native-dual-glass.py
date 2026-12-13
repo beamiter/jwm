@@ -368,6 +368,92 @@ def click_right_output(head):
             witness.wait(timeout=5)
 
 
+def exercise_volume_drag(head, screenshot, receipt, state_file):
+    # Derive track width from the native blue/gray rail, not widget geometry.
+    with Image.open(screenshot) as source:
+        frame = source.convert("RGB")
+    label, percent = receipt["volume_label"], receipt["volume_percent"]
+    lo, hi = label["left"] + label["width"] + 15, percent["left"] - 10
+    row = label["top"] + label["height"] // 2
+    def blue(x, y):
+        r, g, b = frame.getpixel((x, y))
+        return r < 115 and g >= r + 35 and b >= g + 45
+    rail_y = max(range(row-4, row+6), key=lambda y: sum(blue(x, y) for x in range(lo, hi)))
+    fill = [x for x in range(lo, hi) if blue(x, rail_y)]
+    assert len(fill) >= 160 and fill[-1]-fill[0]+1 <= len(fill)+4, (rail_y, fill[:5], fill[-5:])
+    left = fill[0]
+    def dimmed(x):
+        c = frame.getpixel((x,rail_y))
+        a = frame.getpixel((x,rail_y-7))
+        b = frame.getpixel((x,rail_y+7))
+        return (sum(a)+sum(b))/2 - sum(c) >= 26
+    dim = [x for x in range(fill[-1]+20,hi) if dimmed(x)]
+    assert len(dim) >= 45 and dim[-1]-dim[0]+1 <= len(dim)+4, dim
+    right = dim[-1]
+    width = right-left
+    assert 200 <= width <= 480 and .70 <= (fill[-1]-left)/width <= .79, (left,right,fill[-1])
+    def goal(level):
+        return round(left + width*level/100)
+
+    pointer = json.loads((out/"pointer-calibration.json").read_text())
+    start_x,start_y = pointer["product_tip"]
+    start_y -= 100  # The prior private move to the title.
+    before_click = out/f"{head}-before-native-click.png"
+    with Image.open(before_click) as source:
+        ref = source.convert("RGB")
+    origin_x,origin_y = pointer["product_tip"]
+    mask = [(dx,dy) for dx in range(33) for dy in range(35)
+            if max(ref.getpixel((origin_x+dx,origin_y+dy)))<=18]
+    assert len(mask) >= 35
+    def move_relative(dx,dy):
+        while dx or dy:
+            sx,sy = max(-105,min(105,dx)),max(-105,min(105,dy))
+            private_move(sx,sy)
+            dx,dy = dx-sx,dy-sy
+            time.sleep(.11)
+    target = goal(55)
+    move_relative(target-start_x,rail_y-start_y)
+    for index in range(3):
+        aim = out/f"{head}-before-volume-press-{index}.png"
+        command("grim","-s","1.5","-o",head,str(aim))
+        with Image.open(aim) as source:
+            moved = source.convert("RGB")
+        scores = [(sum(max(moved.getpixel((x+dx,y+dy)))<=23 for dx,dy in mask),x,y)
+                  for x in range(target-19,target+20) for y in range(rail_y-19,rail_y+20)]
+        matched,x,y = max(scores)
+        assert matched >= len(mask)*.73, (matched,len(mask),x,y)
+        if abs(x-target) <= 3 and abs(y-rail_y) <= 3:
+            break
+        move_relative(target-x,rail_y-y)
+    else:
+        raise AssertionError("could not align private cursor to the visible volume rail")
+    initial = json.loads(state_file.read_text())
+    assert initial == {"level":75,"muted":False,"writes":[]}
+    def level_after(expected, count):
+        def read():
+            state = json.loads(state_file.read_text())
+            assert not state["muted"]
+            if len(state["writes"]) >= count:
+                assert len(state["writes"]) == count and state["writes"][-1]==["volume",state["level"]], state
+                assert abs(state["level"]-expected) <= 3, (expected,state)
+                return state
+        return wait_value(read, f"volume write #{count}")
+    private_input("press")
+    try:
+        first = level_after(55,1)
+        move_relative(goal(81)-target,0)
+        last = level_after(81,2)
+        command("grim","-s","1.5","-o",head,str(out/f"{head}-volume-held.png"))
+    finally:
+        private_input("release")
+    time.sleep(.65)
+    settled = json.loads(state_file.read_text())
+    assert settled == last, ("release emitted another write", last, settled)
+    command("grim","-s","1.5","-o",head,str(out/f"{head}-volume-released.png"))
+    return {"rail": [left,right,rail_y],"screen_cursor_at_press":[x,y],
+            "press":first,"drag":last,"released":settled,"release_duplicate_writes":0}
+
+
 def capture_volume_track(head):
     """Read-only mixed-scale calibration before a separate drag experiment."""
     audio = Path(os.environ["JWM_VOLUME_FIXTURE_ROOT"]).resolve(strict=True)
@@ -407,6 +493,7 @@ def capture_volume_track(head):
                                "fixture_state": expected, "navigation_steps": attempt,
                                "navigation_route": "initial" if not attempt else "private-wheel-over-title"}
                     (out/"volume-calibration.json").write_text(json.dumps(receipt, indent=2)+"\n")
+                    receipt["native_drag"] = exercise_volume_drag(head,screenshot,receipt,state)
                     return receipt
             if attempt < 24:
                 private_input("wheel -1")
@@ -415,8 +502,7 @@ def capture_volume_track(head):
     finally:
         ipc("command", "control_center")
         assert not ipc("query", "get_system_ui")["active"]
-        private_move(0, 100)
-        assert json.loads(state.read_text()) == expected
+        assert not (audio/"denied.log").exists(), "fixture rejected an audio command"
 
 
 move_to(a, -160)
