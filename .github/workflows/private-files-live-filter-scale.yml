@@ -1,4 +1,4 @@
-name: Attribute Files filter churn to the list and previously used icon view
+name: Test deferring hidden grid work while preserving shared selection
 on:
   pull_request:
     paths:
@@ -27,7 +27,8 @@ jobs:
           master=dad882e0906c8728571eb4ade23c840c7a5fd513
           diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git show -s --format=%P HEAD)" = "745f20a21a73a65a3c8c8851a2212e20cd80ac90 $master"
+          test "$(git show -s --format=%P HEAD)" = "d8e3340b40dc9802406bcafc4124d1be134e8d29"
+          git merge-base --is-ancestor "$master" HEAD
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 sway fonts-noto-cjk
@@ -55,7 +56,10 @@ jobs:
           tweak('    let (_, selection, model) = primary(&window);',
           '''    let (list, selection, model) = primary(&window);
               let grid: gtk::GridView = named(&window, "jwm-files-grid");
-              let warmed = std::env::var("JWM_VISIBILITY_CASE").unwrap() == "visited";
+              let case = std::env::var("JWM_VISIBILITY_CASE").unwrap();
+              let warmed = case != "cold";
+              let parked = case == "parked";
+              assert!(matches!(case.as_str(), "cold" | "visited" | "parked"));
               until(|| list.is_mapped() && !grid.is_mapped(), "initial list mapped");
               assert!(grid.factory().is_none());
               if warmed {
@@ -80,7 +84,13 @@ jobs:
                   c
               }
               let primary_events = counters(list.factory().unwrap());
-              let inactive_events = grid.factory().map(counters);
+              let dormant = grid.factory();
+              let inactive_events = dormant.clone().map(counters);
+              if parked {
+                  grid.set_factory(Option::<&gtk::ListItemFactory>::None);
+                  assert!(grid.factory().is_none());
+                  assert_eq!(grid.model().as_ref(), Some(selection.upcast_ref()));
+              }
           ''')
           tweak('            let start = Instant::now();',
           '''            for count in primary_events.iter().chain(inactive_events.iter().flat_map(|x| x.iter())) {
@@ -103,8 +113,28 @@ jobs:
                       let inactive: [u32;4] = std::array::from_fn(|i| inactive_events.as_ref().map_or(0, |x| x[i].get()));
                       assert!(observed[1] > 0);
                       if sample != 0 {
-                          println!("visible-events kind={kind} sample={sample} warm={warmed} list={observed:?} hidden={inactive:?}");
+                          println!("visible-events kind={kind} sample={sample} case={case} list={observed:?} hidden={inactive:?}");
                       }''')
+          tweak("    window.close();",
+          r"""    if parked {
+                  let target = model.n_items() / 2;
+                  let name = model.native_name_at(target).unwrap();
+                  assert!(selection.select_item(target, true));
+                  assert!(selection.is_selected(target));
+                  let initial_bind = inactive_events.as_ref().unwrap()[1].get();
+                  let resumed = dormant.as_ref().unwrap();
+                  let before = Instant::now();
+                  grid.set_factory(Some(resumed));
+                  action(&window, "win.show-grid");
+                  until(|| grid.is_mapped() &&
+                      inactive_events.as_ref().unwrap()[1].get() > initial_bind,
+                      "parked grid remaps using its original factory");
+                  assert!(selection.is_selected(target));
+                  assert_eq!(model.native_name_at(target).as_ref(), Some(&name));
+                  assert_eq!(grid.model().as_ref(), Some(selection.upcast_ref()));
+                  println!("visible-grid-resume selection_exact=1 resume_us={}", before.elapsed().as_micros());
+              }
+              window.close();""")
           p.write_text(t)
           PY
           test "$(git -C "$ws" diff --name-only)" = "$rel"
@@ -125,8 +155,10 @@ jobs:
           test "$(wc -l < "$proof/test.txt")" -eq 1
           testname="$(cut -d' ' -f1 "$proof/test.txt" | sed 's/:$//')"
           for pair in 0 1 2; do
-            cases=(cold visited)
-            if test $((pair % 2)) = 1; then cases=(visited cold); fi
+            if test "$pair" = 0; then cases=(cold visited parked)
+            elif test "$pair" = 1; then cases=(visited parked cold)
+            else cases=(parked cold visited)
+            fi
             for case_name in "${cases[@]}"; do
               config="$root/cfg-$pair-$case_name"
               mkdir -p "$config"
@@ -142,19 +174,23 @@ jobs:
           root=pathlib.Path(sys.argv[1])
           totals={}
           int_list=lambda x: list(map(int,x.split(',')))
-          pattern=re.compile(r"visible-events kind=(\w+) sample=(\d+) warm=(\w+) list=\[(.*?)\] hidden=\[(.*?)\]")
-          for case in ("cold","visited"):
+          pattern=re.compile(r"visible-events kind=(\w+) sample=(\d+) case=(\w+) list=\[(.*?)\] hidden=\[(.*?)\]")
+          for case in ("cold","visited","parked"):
               found=[]
               for f in sorted(root.glob(f"run-*-{case}.log")):
                   s=f.read_text()
                   rows=pattern.findall(s)
                   assert len(rows)==16 and s.count(" exact=1")==16,(f,rows)
-                  assert all(m[2]==("true" if case=="visited" else "false") for m in rows)
+                  assert all(m[2]==case for m in rows)
+                  if case=="parked":
+                      assert s.count("visible-grid-resume selection_exact=1")==1
                   found.extend((int_list(row[3]),int_list(row[4])) for row in rows)
               assert len(found)==48
               totals[case]={"samples":48,"list_setup_bind_unbind_teardown":[statistics.median(x[0][i] for x in found) for i in range(4)],
                             "hidden_setup_bind_unbind_teardown":[statistics.median(x[1][i] for x in found) for i in range(4)],
                             "hidden_nonzero_samples":[sum(x[1][i] != 0 for x in found) for i in range(4)]}
+          assert totals["parked"]["hidden_nonzero_samples"] == [0,0,0,0]
+          assert totals["visited"]["hidden_nonzero_samples"] == [48,48,48,48]
           (root/"factory-counts.json").write_text(json.dumps(totals,indent=2))
           print(json.dumps(totals))
           PY
