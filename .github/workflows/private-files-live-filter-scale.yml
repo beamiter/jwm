@@ -24,12 +24,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          master=037f2040b215b68b76d52b479f2d94eef321b5b3
-          candidate=17f332c173fc33d3a24f15f3ad69ea74d4fe5a55
+          master=74b58d821beedfdfa4888fcfdc068d57e4ffe86a
+          diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
+          candidate=29c03e71f42fe585c82ce15260e65ca4014f0f73
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^1)" = "3647777135aeaa8ae556d502578d58cd0767cff4"
+          test "$(git rev-parse HEAD^1)" = "fcf28b84d6521e0d770f15f3ca0370c8d345d081"
           test "$(git rev-parse HEAD^2)" = "$candidate"
-          test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
+          test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$candidate^")" = "$master"
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 xdotool
