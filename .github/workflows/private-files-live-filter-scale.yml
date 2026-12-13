@@ -1,4 +1,4 @@
-name: Files 100K startup, exact window identity and address focus
+name: Attribute full directory readiness with paired native scan traces
 on:
   pull_request:
     paths:
@@ -24,10 +24,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          master=e8f6d866767562d4bbde586c4638d0c1e812369a
+          master=55fdcbe3b502871ac400e7bdbf42fb336f743578
           diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^1)" = "b8957e74a90a0c9c833535a8b72e6c3520346daa"
+          test "$(git rev-parse HEAD^1)" = "f7aa54fe134ef006cdc3fda6b034244627c29544"
           test "$(git rev-parse HEAD^2)" = "$master"
           test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 xdotool
@@ -124,6 +124,7 @@ jobs:
           import time
 
           from validate import COUNTS, validate
+          from scan_trace import load_source_trace, aggregate
 
 
           def checked(*args):
@@ -155,15 +156,18 @@ jobs:
                   events.put(None)
 
 
-          def trial(binary, directory, target, profiles, log, n):
+          def trial(binary, directory, target, profiles, log, n, arm, pair):
               nonce = secrets.token_hex(8)
               start, end = f"000000-start-{nonce}", f"000000-target-{nonce}"
               start_path, end_path = directory / start, target / end
               start_path.touch(exist_ok=False)
               end_path.touch(exist_ok=False)
               sample = {"entries": n, "nonce": nonce, "events": [], "ctrl_l_attempts": 0,
-                        "return_attempts": 0}
+                        "return_attempts": 0, "arm": arm, "pair": pair}
               env = os.environ.copy()
+              env.pop("JWM_FILE_LIST_TRACE", None)
+              if arm == "B":
+                  env["JWM_FILE_LIST_TRACE"] = "1"
               profile = profiles / nonce
               for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
                           "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMPDIR"):
@@ -278,6 +282,13 @@ jobs:
                                   sample["error"] = "unexpected duplicate paint receipt"
                   start_path.unlink()
                   end_path.unlink()
+              try:
+                  if not sample.get("error") and arm == "B":
+                      sample["trace"] = load_source_trace(log, n)
+                  elif arm != "B" and "files-list-scan " in log.read_text(encoding="utf-8"):
+                      raise ValueError("trace leaked into a control arm")
+              except Exception as err:
+                  sample["error"] = str(err)
               return sample
 
 
@@ -312,21 +323,28 @@ jobs:
                           (folder / f"entry-{i:06d}.txt").touch()
                       folders[n] = folder
                   rng = random.Random(500200)
+                  orders = [("A", "alias", "B"), ("A", "B", "alias"),
+                            ("alias", "A", "B"), ("alias", "B", "A"),
+                            ("B", "A", "alias"), ("B", "alias", "A")]
                   for i in range(args.samples):
                       sizes = list(COUNTS)
                       rng.shuffle(sizes)
                       for size in sizes:
-                          row = trial(binary, folders[size], target, root / "profiles",
-                                      logs / f"{i:02d}-{size}.log", size)
-                          doc["trials"].append(row)
-                          (out / "trials.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
-                          print(json.dumps(row), flush=True)
-              summary = validate(doc)
-              (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-              print(json.dumps(summary), flush=True)
-              return 0 if all(group["pass"] for group in summary.values()) else 1
-
-
+                          for arm in orders[(i + (size == 100_000)) % len(orders)]:
+                              row = trial(binary, folders[size], target, root / "profiles",
+                                          logs / f"{i:02d}-{size}-{arm}.log", size, arm, i)
+                              doc["trials"].append(row)
+                              (out / "trials.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+                              print(json.dumps(row), flush=True)
+              summary = {arm: validate(dict(doc, trials=[r for r in doc["trials"] if r["arm"] == arm]))
+                         for arm in ("A", "alias", "B")}
+              comparison = aggregate(doc["trials"], args.samples)
+              report = {"arms": summary, "paired": comparison}
+              (out / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+              print(json.dumps(report), flush=True)
+              return 0 if all(g["pass"] for cohort in summary.values() for g in cohort.values()) else 1
+          
+          
           if __name__ == "__main__":
               raise SystemExit(main())
           EMBEDDED_SOURCE
@@ -338,7 +356,7 @@ jobs:
           import re
           import sys
 
-          COUNTS = (100, 10_000, 100_000)
+          COUNTS = (10_000, 100_000)
           REQUIRED = ("spawn", "initial_paint", "window_identity", "focused", "ctrl_l", "address_ready", "return", "destination_paint")
 
 
@@ -391,6 +409,62 @@ jobs:
               print(json.dumps(result, indent=2))
               sys.exit(not all(group["pass"] for group in result.values()))
           EMBEDDED_SOURCE
+          cat > "$proof/scan_trace.py" <<'TRACE_PY'
+          import math
+          import re
+          import statistics
+          from pathlib import Path
+
+          FIELDS = (
+              "enumerated", "fallback_stats", "enumerate_ms", "sort_ms", "merge_ms",
+              "prefix_metadata_ms", "tail_metadata_ms", "prefix_rows", "complete_rows", "skipped",
+          )
+          MARKER = "files-list-scan "
+
+          def load_source_trace(path, entries):
+              lines = (line.removeprefix(MARKER) for line in Path(path).read_text(encoding="utf-8").splitlines()
+                       if line.startswith(MARKER))
+              rows = []
+              for line in lines:
+                  values = dict(re.findall(r"([a-z_]+)=([0-9]+(?:\.[0-9]+)?)", line))
+                  if tuple(values) != FIELDS:
+                      raise ValueError("scan trace fields are missing or unexpected")
+                  if int(values["enumerated"]) == entries:
+                      rows.append({k: float(v) if k.endswith("_ms") else int(v) for k, v in values.items()})
+              if len(rows) != 1:
+                  raise ValueError(f"expected exactly one {entries}-entry source trace, found {len(rows)}")
+              row = rows[0]
+              if row["complete_rows"] != entries or row["skipped"] != 0:
+                  raise ValueError("listing metadata for the traced source was incomplete")
+              if row["fallback_stats"] > entries or not 0 <= row["prefix_rows"] <= min(64, entries):
+                  raise ValueError("trace row or fallback count exceeded contract")
+              if not all(math.isfinite(v) and v >= 0 for v in row.values()):
+                  raise ValueError("non-finite or negative scan duration")
+              return row
+
+          def aggregate(rows, count):
+              out = {}
+              for n in (10_000, 100_000):
+                  cohort = [r for r in rows if r["entries"] == n]
+                  if any(r.get("error") for r in cohort):
+                      out[n] = {"paired_available": False}
+                      continue
+                  by_key = {(r["pair"],r["arm"]):r for r in cohort}
+                  assert len(by_key) == len(cohort) == count*3
+                  phases = {}
+                  for field in FIELDS:
+                      values = sorted(by_key[(j,"B")]["trace"][field] for j in range(count))
+                      phases[field] = {"p50": statistics.median(values), "p95": values[math.ceil(.95*count)-1]}
+                  effects = {}
+                  for metric,start,end in (("launch_paint",0,1),("paint_to_window_identity",1,2),("launch_to_window_identity",0,2)):
+                      def sample(pair,arm):
+                          ev = by_key[(pair,arm)]["events"]
+                          return ev[end]["observed_monotonic_ns"]-ev[start]["observed_monotonic_ns"]
+                      effects[metric] = {arm: round(statistics.median(
+                          (sample(j,arm)/sample(j,"A")-1)*100 for j in range(count)),3) for arm in ("alias","B")}
+                  out[n] = {"paired_available": True, "traced_phases": phases, "paired_median_pct": effects}
+              return out
+          TRACE_PY
           cp "$proof/startup_probe.rs" "$ws/crates/jwm_files/src/startup_probe.rs"
           python3 - "$ws/crates/jwm_files/src/main.rs" <<'PYTHON'
           import pathlib,sys
@@ -408,13 +482,13 @@ jobs:
           test -x "$bin"
           sha256sum "$bin" > "$proof/binary.sha256"
           env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
-            GDK_BACKEND=x11 GTK_A11Y=none timeout 21m dbus-run-session -- \
+            GDK_BACKEND=x11 GTK_A11Y=none timeout 24m dbus-run-session -- \
             xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -noreset' \
             bash -c 'set -euo pipefail; export JWM_STARTUP_OWNED_DISPLAY="$DISPLAY"; exec python3 "$@"' \
             bash "$proof/driver.py" "$bin" "$master" "$proof"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-native-cli-startup-focus-100k
+          name: files-native-cli-paired-scan-attribution
           path: ${{ runner.temp }}/files-startup/proof
           if-no-files-found: warn
