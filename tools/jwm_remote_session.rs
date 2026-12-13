@@ -1,5 +1,7 @@
 //! Local, versioned control for terminal adapters. The viewer owns all pixels.
-use super::{DEFAULT_CLIPBOARD_FILE_LIMIT, normalize_address, parse_scaling, resolve_key_path};
+use super::{
+    DEFAULT_CLIPBOARD_FILE_LIMIT, RelayArgs, normalize_address, parse_scaling, resolve_key_path,
+};
 use clap::Args;
 use jwm::remote::{
     RemoteResult,
@@ -34,8 +36,10 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Args, Debug)]
 pub(super) struct SessionArgs {
     /// Hostname or IP, with optional port.
-    #[arg(value_parser = normalize_address)]
-    address: String,
+    #[arg(value_parser = normalize_address, required_unless_present = "relay", conflicts_with = "relay")]
+    address: Option<String>,
+    #[command(flatten)]
+    relay: RelayArgs,
     /// Private session key file. The standard JWM key path is the default.
     #[arg(long)]
     key_file: Option<PathBuf>,
@@ -412,13 +416,14 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         )
         .into());
     }
+    let address = args.relay.endpoint(args.address)?;
     let options = ClientOptions {
         stats_json: args.stats_json,
         control_duration: Default::default(),
         viewer_backend: args.viewer_backend,
         viewer_wayland_display: args.viewer_wayland_display,
-        address: args.address.clone(),
-        peer_label: args.address,
+        peer_label: address.label(),
+        address,
         key: KeySource::File(resolve_key_path(args.key_file)?),
         display: args.display,
         window_size: args.window_size,

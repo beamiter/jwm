@@ -655,7 +655,7 @@ pub fn client_handshake<S: Read + Write>(
     psk: &[u8],
     client_nonce: [u8; NONCE_LEN],
 ) -> Result<SessionKeys, ProtocolError> {
-    handshake::client(stream, psk, client_nonce)
+    handshake::client(stream, psk, client_nonce, handshake::DESKTOP)
 }
 /// Server counterpart; no session keys escape before client Finished verifies
 /// and server Finished has been written and flushed. Caller owns the deadline.
@@ -664,7 +664,23 @@ pub fn server_handshake<S: Read + Write>(
     psk: &[u8],
     server_nonce: [u8; NONCE_LEN],
 ) -> Result<SessionKeys, ProtocolError> {
-    handshake::server(stream, psk, server_nonce)
+    handshake::server(stream, psk, server_nonce, handshake::DESKTOP)
+}
+
+// Keep relay registration cryptographically separate from desktop sessions,
+// even if a key is accidentally reused across different installations.
+pub(super) fn relay_client_handshake(
+    stream: &mut std::net::TcpStream,
+    psk: &[u8],
+) -> Result<SessionKeys, ProtocolError> {
+    handshake::client(stream, psk, rand::random(), handshake::RELAY)
+}
+
+pub(super) fn relay_server_handshake(
+    stream: &mut std::net::TcpStream,
+    psk: &[u8],
+) -> Result<SessionKeys, ProtocolError> {
+    handshake::server(stream, psk, rand::random(), handshake::RELAY)
 }
 
 fn write_transport_prefix(prefix: &mut [u8]) {

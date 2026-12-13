@@ -7,8 +7,9 @@ use jwm::remote::RemoteResult;
 use jwm::remote::peer_history::{self, InboundPeer, OutboundPeer};
 use jwm::remote::peer_probe::{ProbeResult, ProbeStatus, ProbeTarget, probe_all};
 use jwm::remote::profiles::{Connection, Profile, Store};
+use jwm::remote::relay::RelayTarget;
 use jwm::remote::ssh::validate_destination;
-use jwm::remote::usability::{DEFAULT_PORT, normalize_address};
+use jwm::remote::usability::{DEFAULT_PORT, canonical_address, normalize_address};
 use std::cmp::Reverse;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -28,6 +29,7 @@ pub struct PickerArgs {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Target {
     Lan(String),
+    Relay(RelayTarget),
     Ssh(String),
 }
 
@@ -35,6 +37,7 @@ impl Target {
     fn from_profile(profile: &Profile) -> Self {
         match &profile.connection {
             Connection::Connect { address, .. } => Self::Lan(canonical_address(address)),
+            Connection::Relay { target, .. } => Self::Relay(target.clone()),
             Connection::Ssh { destination, .. } => Self::Ssh(destination.clone()),
         }
     }
@@ -45,6 +48,7 @@ impl Target {
             "lan" => Some(Self::Lan(canonical_address(
                 &normalize_address(address).ok()?,
             ))),
+            "relay" => Some(Self::Relay(address.parse().ok()?)),
             "ssh" => {
                 validate_destination(address).ok()?;
                 Some(Self::Ssh(address.to_owned()))
@@ -56,12 +60,14 @@ impl Target {
     fn address(&self) -> &str {
         match self {
             Self::Lan(address) | Self::Ssh(address) => address,
+            Self::Relay(target) => target.as_str(),
         }
     }
 
     fn ip(&self) -> Option<IpAddr> {
         match self {
             Self::Lan(address) => Some(address.parse::<SocketAddr>().ok()?.ip()),
+            Self::Relay(_) => None,
             Self::Ssh(destination) => destination
                 .rsplit('@')
                 .next()?
@@ -74,6 +80,7 @@ impl Target {
     fn label(&self) -> &str {
         match self {
             Self::Lan(_) => "LAN",
+            Self::Relay(_) => "Relay",
             Self::Ssh(_) => "SSH",
         }
     }
@@ -81,19 +88,10 @@ impl Target {
     fn probe(&self) -> ProbeTarget {
         match self {
             Self::Lan(address) => ProbeTarget::Direct(address.clone()),
+            Self::Relay(target) => ProbeTarget::Direct(target.address().to_owned()),
             Self::Ssh(destination) => ProbeTarget::Ssh(destination.clone()),
         }
     }
-}
-
-fn canonical_address(address: &str) -> String {
-    if address.contains('%') {
-        return address.to_owned();
-    }
-    address.parse::<SocketAddr>().map_or_else(
-        |_| address.to_ascii_lowercase(),
-        |parsed| parsed.to_string(),
-    )
 }
 
 struct Candidate {
@@ -112,7 +110,11 @@ impl Candidate {
             format!("{} {address}", self.target.label())
         };
         row.push_str("  |  ");
-        row.push_str(probe.status.label());
+        if matches!(self.target, Target::Relay(_)) && probe.status == ProbeStatus::Reachable {
+            row.push_str("Relay TCP reachable · desktop unchecked");
+        } else {
+            row.push_str(probe.status.label());
+        }
         if let Some(latency) = probe.latency_ms {
             row.push_str(&format!(" ({latency} ms)"));
         }
@@ -347,43 +349,63 @@ fn new_profile(
     target: Option<Target>,
     quality: Option<StreamQuality>,
 ) -> RemoteResult<Option<Profile>> {
-    let (ssh, initial) = if let Some(target) = target {
+    let (ssh, relay) = if let Some(target) = &target {
         (
             matches!(target, Target::Ssh(_)),
-            target.address().to_owned(),
+            matches!(target, Target::Relay(_)),
         )
     } else {
         let modes = [
             "SSH (requires an SSH login)".to_owned(),
             "LAN (requires a JWM host and key)".to_owned(),
+            "Internet relay (requires relay and desktop keys)".to_owned(),
         ];
         let Some(index) = picker_ui::choose("Connection type", &modes)? else {
             return Ok(None);
         };
-        (index == 0, String::new())
+        (index == 0, index == 2)
     };
     let title = if ssh {
         "SSH destination (user@host or alias)"
+    } else if relay {
+        "Internet relay (ID@host or ID@host:port)"
     } else {
         "LAN address (host or host:port)"
     };
-    let Some(address) = picker_ui::prompt(title, &initial)? else {
+    let initial = target.as_ref().map_or("", Target::address);
+    let Some(address) = picker_ui::prompt(title, initial)? else {
         return Ok(None);
     };
     let address = address.trim();
     if ssh {
         validate_destination(address)?;
+    } else if relay {
+        address
+            .parse::<RelayTarget>()
+            .map_err(|error| profile_error(&error))?;
     } else if address.starts_with('-') {
         return Err(profile_error("LAN address cannot start with '-'").into());
     }
     let mut argv = vec![
         "jwm-remote".to_owned(),
         if ssh { "ssh" } else { "connect" }.to_owned(),
-        address.to_owned(),
         "--grab-input".to_owned(),
     ];
+    if relay {
+        let Some(path) = picker_ui::prompt("Relay access key file (absolute path)", "")? else {
+            return Ok(None);
+        };
+        argv.extend([
+            "--relay".to_owned(),
+            address.to_owned(),
+            "--relay-key-file".to_owned(),
+            path,
+        ]);
+    } else {
+        argv.push(address.to_owned());
+    }
     if !ssh {
-        let Some(path) = picker_ui::prompt("Local key file (blank uses the default)", "")? else {
+        let Some(path) = picker_ui::prompt("Desktop key file (blank uses the default)", "")? else {
             return Ok(None);
         };
         if !path.is_empty() {
@@ -426,6 +448,7 @@ fn choose_quality(
     let title = match connection {
         Connection::Ssh { .. } => "SSH image quality",
         Connection::Connect { .. } => "LAN image quality · host limits apply",
+        Connection::Relay { .. } => "Internet relay image quality · host limits apply",
     };
     Ok(picker_ui::choose_at(title, &rows, selected)?.map(|index| modes[index]))
 }
@@ -497,6 +520,48 @@ fn add_connection(directory: &Path) -> RemoteResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relayed_desktops_are_distinct_from_the_server_and_each_other() {
+        let saved = profile_from_command(
+            Cli::try_parse_from([
+                "jwm-remote",
+                "connect",
+                "--relay",
+                "A@server.EXAMPLE",
+                "--relay-key-file",
+                "/keys/relay",
+                "--grab-input",
+            ])
+            .unwrap()
+            .command,
+        )
+        .unwrap();
+        let outbound = [
+            "relay:A@server.example:48221",
+            "relay:a@server.example:48221",
+            "lan:server.example:48221",
+        ]
+        .map(|target| OutboundPeer {
+            target: target.to_owned(),
+            last_connected_unix: 1,
+        });
+        let entries = candidates(vec![("home".into(), saved)], &[], &outbound);
+        assert_eq!(entries.len(), 3);
+        let home = &entries[0];
+        assert_eq!(home.outbound, 1);
+        assert_eq!(home.target.address(), "A@server.example:48221");
+        assert!(home.target.ip().is_none());
+        assert!(
+            matches!(home.target.probe(), ProbeTarget::Direct(addr) if addr == "server.example:48221")
+        );
+        assert!(Target::from_history("relay:not-an-id").is_none());
+        assert!(
+            matches!(picker_command(&home.saved.as_ref().unwrap().1).unwrap(),
+            Command::Connect { relay, seamless_input: Some(SeamlessInput::ClickIfAvailable), .. }
+                if relay.relay.is_some())
+        );
+    }
 
     #[test]
     fn picker_enables_click_edge_release_for_x11_grab_profiles() {

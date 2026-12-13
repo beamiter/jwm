@@ -279,7 +279,7 @@ fn run_ssh_session(
                     window_position: options.window_position,
                     quality: options.quality,
                     x11_parent_window: None,
-                    address: format!("127.0.0.1:{local_port}"),
+                    address: format!("127.0.0.1:{local_port}").into(),
                     peer_label: label.clone(),
                     key: KeySource::Bytes(key),
                     display: options.display.clone(),

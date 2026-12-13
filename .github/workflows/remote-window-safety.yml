@@ -56,6 +56,9 @@ jobs:
       - name: Owned X11 viewer recovery and clipboard restriction
         timeout-minutes: 3
         run: python3 -B scripts/test-remote-recovery-window.py target/debug/jwm-remote --scenario all
+      - name: Private relay pairing, desktop authentication and input
+        timeout-minutes: 2
+        run: python3 -B scripts/test-remote-relay.py target/debug/jwm-remote
       - name: Sequential viewer lifecycle tests on one owned X server
         run: |
           # Do not reset the server between independent client lifetimes.

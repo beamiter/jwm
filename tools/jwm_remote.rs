@@ -1,4 +1,4 @@
-//! JWM-to-JWM remote desktop helper for trusted X11 LANs.
+//! JWM-to-JWM remote desktop helper for direct, SSH and relayed sessions.
 
 use clap::ValueEnum as _;
 use clap::{Args, Parser, Subcommand};
@@ -15,11 +15,13 @@ use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
 use jwm::remote::quality::StreamQuality;
+use jwm::remote::relay::{Endpoint, RelayTarget, run_relay};
 use jwm::remote::resumable_control::ControlDuration;
 use jwm::remote::session_env;
 use jwm::remote::ssh::{SshOptions, run_ssh_with_gui_prompt, run_ssh_with_jpeg_override};
 use jwm::remote::usability::{
     default_key_path, key_metadata, normalize_address, normalize_listen_address,
+    normalize_relay_listen_address,
 };
 use jwm::remote::viewer_backend::{SeamlessInput, ViewerBackend};
 use jwm::remote::window_position::WindowPosition;
@@ -41,6 +43,28 @@ mod picker_ui;
 const DEFAULT_JPEG_QUALITY_FLOOR: u8 = 40;
 /// Default `--clipboard-file-limit`; matches `clipboard_sync::DEFAULT_FILE_LIMIT`.
 const DEFAULT_CLIPBOARD_FILE_LIMIT: &str = "2G";
+
+#[derive(Debug, Args)]
+struct RelayArgs {
+    /// Connect out to a private relay. Use the same ID@HOST[:PORT] on both desktops.
+    #[arg(long, value_name = "ID@HOST[:PORT]", requires = "relay_key_file")]
+    relay: Option<RelayTarget>,
+    /// Relay access key shared with the server, distinct from the private desktop key.
+    #[arg(long, value_name = "PATH", requires = "relay")]
+    relay_key_file: Option<PathBuf>,
+}
+
+impl RelayArgs {
+    fn endpoint(self, direct: Option<String>) -> RemoteResult<Endpoint> {
+        match (self.relay, self.relay_key_file) {
+            (Some(target), Some(key_file)) => Ok(Endpoint::Relay { target, key_file }),
+            (None, None) => direct
+                .map(Endpoint::Direct)
+                .ok_or_else(|| profile_error("provide a host address or --relay").into()),
+            _ => Err(profile_error("--relay and --relay-key-file must be used together").into()),
+        }
+    }
+}
 
 #[derive(Debug, Args)]
 struct DoctorProbeArgs {
@@ -129,8 +153,25 @@ impl ShareArgs {
 #[command(
     name = "jwm-remote",
     version,
-    about = "JWM-to-JWM remote viewing and control for trusted X11 LANs",
-    after_help = "Quickest, if you can SSH to the other machine:\n  jwm-remote ssh [USER@]HOST --grab-input\nIt starts a loopback-only host there for one session, with a fresh key, through SSH.\n\nOr set up a LAN host yourself. Start here: jwm-remote doctor\nCreate a key explicitly: jwm-remote keygen (never overwrites; see keygen --help).\nShare the same private key securely with your other machine.\nHost: jwm-remote host --listen 0.0.0.0 --allow-lan\nViewer: jwm-remote connect HOST --view-only\nInput needs host --allow-input; clipboard requires explicit consent on both ends.\nDefault key: $XDG_CONFIG_HOME/jwm/remote.key, otherwise $HOME/.config/jwm/remote.key.\nNo command silently creates a key, opens LAN access, or enables clipboard sharing."
+    about = "JWM-to-JWM remote viewing and control over SSH, LAN or a private Internet relay",
+    after_help = r#"When SSH login is available, start a temporary loopback host with a fresh key.
+  jwm-remote ssh [USER@]HOST --grab-input
+
+Behind NAT, run a private Internet relay. Generate two different keys with
+'jwm-remote keygen --output PATH'. Copy relay.key securely to all three machines.
+Keep desktop.key on the two desktops only. Start the server, host and viewer in order.
+  jwm-remote relay --listen 0.0.0.0:48221 --relay-key-file relay.key
+  jwm-remote host --relay home@relay.example.org --relay-key-file relay.key --key-file desktop.key
+  jwm-remote connect --relay home@relay.example.org --relay-key-file relay.key --key-file desktop.key --view-only
+
+For direct LAN access, check 'jwm-remote doctor' and create a private key with
+'jwm-remote keygen'. Copy it securely to the other desktop.
+  jwm-remote host --listen 0.0.0.0 --allow-lan
+  jwm-remote connect HOST --view-only
+
+Input needs host --allow-input. Clipboard requires explicit consent on both ends.
+The default key is $XDG_CONFIG_HOME/jwm/remote.key or $HOME/.config/jwm/remote.key.
+No command silently creates a key, opens LAN access, or enables clipboard sharing."#
 )]
 struct Cli {
     #[command(subcommand)]
@@ -149,6 +190,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run a headless, authenticated rendezvous for two outbound connections.
+    ///
+    /// Give this server only the relay access key. Keep the separate desktop
+    /// key on the two desktops. Use --listen 0.0.0.0:48221 on a public server.
+    Relay {
+        /// Local TCP address (default port 48221). Explicit port 0 selects a free port.
+        #[arg(long, default_value = "127.0.0.1:48221", value_name = "LOCAL_HOST[:PORT]", value_parser = normalize_relay_listen_address)]
+        listen: String,
+        /// Required private relay access key file, created with keygen --output.
+        #[arg(long, value_name = "PATH")]
+        relay_key_file: PathBuf,
+    },
     /// Start a viewer controlled by versioned JSON lines on standard input and output.
     Session(managed_session::SessionArgs),
     /// Choose a saved or recently seen desktop and check its TCP reachability.
@@ -227,7 +280,7 @@ enum Command {
         #[command(flatten)]
         probes: DoctorProbeArgs,
     },
-    /// Share the current JWM X11 desktop.
+    /// Share a JWM desktop directly or through an outbound relay connection.
     #[command(group(clap::ArgGroup::new("host_scroll_lease").args(["allow_wayland_pointer", "allow_wayland_control"]).multiple(false)))]
     Host {
         /// Local host IP/name, optionally with port (default 48221).
@@ -239,9 +292,13 @@ enum Command {
             long,
             default_value = "127.0.0.1:48221",
             value_name = "LOCAL_HOST[:PORT]",
+            conflicts_with = "relay",
             value_parser = normalize_listen_address
         )]
         listen: String,
+
+        #[command(flatten)]
+        relay: RelayArgs,
 
         /// Private key; defaults to the JWM key path shown in top-level help.
         #[arg(long, value_name = "PATH", conflicts_with = "key_stdin")]
@@ -251,7 +308,7 @@ enum Command {
         ///
         /// This is how `jwm-remote ssh` starts a host: the key never touches
         /// a file, and the host ends with the SSH session that started it.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "relay")]
         key_stdin: bool,
 
         /// X11 display to share (defaults to DISPLAY).
@@ -332,7 +389,7 @@ enum Command {
         ///
         /// Traffic uses forward-secret encryption and pre-shared-key authentication.
         /// A leaked key file permits future impersonation; protect both endpoints.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "relay")]
         allow_lan: bool,
 
         /// Permit the authenticated peer to inject keyboard and pointer input.
@@ -575,23 +632,26 @@ enum Command {
         #[arg(long, value_name = "SOCKET")]
         viewer_wayland_display: Option<String>,
         /// Hostname/IP, optionally with port (default 48221). Use [IPv6%ZONE]:PORT for scoped IPv6.
-        #[arg(value_name = "HOST[:PORT]", value_parser = normalize_address)]
-        address: String,
+        #[arg(value_name = "HOST[:PORT]", value_parser = normalize_address, required_unless_present = "relay", conflicts_with = "relay")]
+        address: Option<String>,
+
+        #[command(flatten)]
+        relay: RelayArgs,
 
         /// Use JPEG for this session instead of automatic hardware video.
         #[arg(long)]
         jpeg: bool,
 
-        /// Open or close this endpoint's direct X11 viewer. Super+R also closes it while it holds input.
+        /// Open or close this endpoint's X11 viewer. Super+R also closes it while it holds input.
         #[arg(long)]
         toggle: bool,
 
-        /// Cycle this direct viewer's shared sources. Opens it if needed.
+        /// Cycle this viewer's shared sources. Opens it if needed.
         #[arg(long, requires = "toggle")]
         next_source: bool,
 
         /// Additional attempts after a proven transport drop and clean teardown.
-        /// Direct connect only; no retries on startup, escape/close or host refusal.
+        /// Applies to direct and relayed connections. No retries on startup, escape/close or host refusal.
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=5))]
         reconnect_attempts: u8,
 
@@ -790,6 +850,7 @@ fn main() -> std::process::ExitCode {
 
 fn diagnostic_command(command: &Command) -> &'static str {
     match command {
+        Command::Relay { .. } => "relay",
         Command::Host { .. } => "host",
         Command::Connect { .. } => "connect",
         Command::Session(_) => "session",
@@ -866,6 +927,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             viewer_wayland_display,
             reconnect_attempts,
             address,
+            relay,
             jpeg,
             toggle,
             next_source: _,
@@ -961,8 +1023,24 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                 )
                 .into());
             }
+            let connection = match relay.endpoint(address)? {
+                Endpoint::Direct(address) => Connection::Connect { address, key_file },
+                Endpoint::Relay {
+                    target,
+                    key_file: relay_key_file,
+                } => {
+                    if !relay_key_file.is_absolute() {
+                        return Err(profile_error("saved relay key paths must be absolute").into());
+                    }
+                    Connection::Relay {
+                        target,
+                        relay_key_file,
+                        key_file,
+                    }
+                }
+            };
             (
-                Connection::Connect { address, key_file },
+                connection,
                 Viewer {
                     quality,
                     display,
@@ -1088,18 +1166,36 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
 
 /// Reuse the real CLI parser on every load: ranges/conflicts cannot drift.
 fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
+    fn add_key(args: &mut Vec<String>, flag: &str, path: Option<&Path>) -> RemoteResult<()> {
+        if let Some(path) = path {
+            args.extend([
+                flag.to_owned(),
+                path.to_str()
+                    .ok_or_else(|| profile_error("profile key path must be UTF-8"))?
+                    .to_owned(),
+            ]);
+        }
+        Ok(())
+    }
+
     let mut args = vec!["jwm-remote".to_owned()];
     match &profile.connection {
         Connection::Connect { address, key_file } => {
             args.extend(["connect".to_owned(), address.clone()]);
-            if let Some(path) = key_file {
-                args.extend([
-                    "--key-file".to_owned(),
-                    path.to_str()
-                        .ok_or_else(|| profile_error("profile key path must be UTF-8"))?
-                        .to_owned(),
-                ]);
-            }
+            add_key(&mut args, "--key-file", key_file.as_deref())?;
+        }
+        Connection::Relay {
+            target,
+            relay_key_file,
+            key_file,
+        } => {
+            args.extend([
+                "connect".to_owned(),
+                "--relay".to_owned(),
+                target.to_string(),
+            ]);
+            add_key(&mut args, "--relay-key-file", Some(relay_key_file))?;
+            add_key(&mut args, "--key-file", key_file.as_deref())?;
         }
         Connection::Ssh {
             destination,
@@ -1432,6 +1528,10 @@ fn run(command: Command) -> RemoteResult<()> {
 
 fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
     match command {
+        Command::Relay {
+            listen,
+            relay_key_file,
+        } => run_relay(&listen, &relay_key_file),
         Command::Pick(args) => picker::run_picker(args),
         Command::Session(args) => managed_session::run(args),
         Command::ClipboardStaging { action } => {
@@ -1509,6 +1609,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
         ),
         Command::Host {
             listen,
+            relay,
             key_file,
             key_stdin,
             display,
@@ -1587,7 +1688,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             run_host_with_video_codecs(
                 HostOptions {
                     max_control_duration: max_wayland_control_duration.unwrap_or_default(),
-                    listen,
+                    listen: relay.endpoint(Some(listen))?,
                     key,
                     display,
                     fps,
@@ -1699,7 +1800,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             ..
         } => {
             let (options, reconnect_attempts) = connect_options(command)?;
-            let history_target = format!("lan:{}", options.address);
+            let history_target = options.address.history_target();
             let preferred = if jpeg || !cfg!(feature = "remote-h264") {
                 FrameCodec::JpegTiles
             } else {
@@ -1971,6 +2072,119 @@ fn parse_window_id(value: &str) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_access_is_explicit_and_never_opens_a_desktop_listener() {
+        let route = [
+            "--relay",
+            "home@relay.example.org",
+            "--relay-key-file",
+            "/keys/relay",
+        ];
+        for verb in ["host", "connect", "session"] {
+            let parse = |args: &[&str]| {
+                Cli::try_parse_from(["jwm-remote", verb].into_iter().chain(args.iter().copied()))
+            };
+            assert!(parse(&route).is_ok(), "{verb}");
+            assert!(parse(&route[..2]).is_err());
+            assert!(parse(&route[2..]).is_err());
+            if verb == "host" {
+                for extra in [
+                    &["--allow-lan"][..],
+                    &["--listen", "127.0.0.1"],
+                    &["--key-stdin"],
+                ] {
+                    assert!(parse(&[route.as_slice(), extra].concat()).is_err());
+                }
+                let Command::Host {
+                    allow_lan,
+                    allow_input,
+                    allow_clipboard,
+                    ..
+                } = parse(&route).unwrap().command
+                else {
+                    unreachable!();
+                };
+                assert!(!allow_lan && !allow_input && !allow_clipboard);
+            } else {
+                assert!(parse(&[]).is_err());
+                assert!(parse(&[route.as_slice(), &["desktop"]].concat()).is_err());
+            }
+        }
+        assert!(Cli::try_parse_from(["jwm-remote", "relay"]).is_err());
+        assert!(Cli::try_parse_from(["jwm-remote", "relay", "--key-file", "desktop"]).is_err());
+        let invalid = Cli::try_parse_from([
+            "jwm-remote",
+            "relay",
+            "--listen",
+            "http://host",
+            "--relay-key-file",
+            "access",
+        ])
+        .unwrap_err();
+        assert!(invalid.to_string().contains("relay --listen"));
+        let server =
+            Cli::try_parse_from(["jwm-remote", "relay", "--relay-key-file", "access"]).unwrap();
+        assert_eq!(diagnostic_command(&server.command), "relay");
+        assert!(
+            matches!(&server.command, Command::Relay { listen, .. } if listen == "127.0.0.1:48221")
+        );
+        assert!(profile_from_command(server.command).is_err());
+    }
+
+    #[test]
+    fn relay_profiles_round_trip_without_opening_keys_or_downgrading_to_direct() {
+        let profile = |path| {
+            profile_from_command(
+                Cli::try_parse_from([
+                    "jwm-remote",
+                    "connect",
+                    "--relay",
+                    "Home@[2001:db8::1]:443",
+                    "--relay-key-file",
+                    path,
+                    "--key-file",
+                    "/keys/desktop",
+                    "--quality",
+                    "economy",
+                    "--view-only",
+                ])
+                .unwrap()
+                .command,
+            )
+        };
+        assert!(profile("relative").is_err());
+        let profile = profile("/keys/access").unwrap();
+        let mut stored = serde_json::to_value(&profile).unwrap();
+        assert_eq!(stored["connection"]["transport"], "relay");
+        assert_eq!(stored["connection"]["target"], "Home@[2001:db8::1]:443");
+        assert_eq!(
+            validated_profile(Profile::decode(&serde_json::to_vec(&stored).unwrap()).unwrap())
+                .unwrap(),
+            profile
+        );
+        let (options, attempts) = connect_options(command_from_profile(&profile).unwrap()).unwrap();
+        assert_eq!(
+            options.address.history_target(),
+            "relay:Home@[2001:db8::1]:443"
+        );
+        assert_eq!(options.peer_label, "Home via [2001:db8::1]:443");
+        assert_eq!(options.quality, StreamQuality::Economy);
+        assert!(options.view_only && !options.grab_input && !options.clipboard);
+        assert_eq!(attempts, 0);
+        assert!(matches!(options.key, KeySource::File(path) if path == Path::new("/keys/desktop")));
+        assert!(
+            matches!(options.address, Endpoint::Relay { key_file, .. } if key_file == Path::new("/keys/access"))
+        );
+        stored["connection"]["target"] = "invalid".into();
+        assert!(Profile::decode(&serde_json::to_vec(&stored).unwrap()).is_err());
+        stored["connection"]["target"] = "Home@localhost".into();
+        stored["connection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("relay_key_file");
+        assert!(Profile::decode(&serde_json::to_vec(&stored).unwrap()).is_err());
+    }
+
     #[test]
     fn toggle_is_an_explicit_direct_x11_action() {
         let arguments = [
@@ -3582,7 +3796,7 @@ mod tests {
             else {
                 panic!("connect variant expected")
             };
-            assert_eq!(address, expected);
+            assert_eq!(address.as_deref(), Some(expected));
             assert!(view_only);
             assert!(!grab_input);
         }
@@ -3692,7 +3906,7 @@ mod tests {
         else {
             panic!("connect variant expected")
         };
-        assert_eq!(address, "host:48221");
+        assert_eq!(address.as_deref(), Some("host:48221"));
         assert!(key_file.is_none());
         assert_eq!(
             resolve_key_path(Some(PathBuf::from("explicit.key"))).unwrap(),
@@ -5148,6 +5362,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
         viewer_wayland_display,
         reconnect_attempts,
         address,
+        relay,
         jpeg: _,
         toggle,
         next_source: _,
@@ -5202,6 +5417,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
         viewer_backend,
         viewer_wayland_display.as_deref(),
     )?;
+    let address = relay.endpoint(address)?;
     Ok((
         ClientOptions {
             quality,
@@ -5209,7 +5425,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
             control_duration: wayland_control_duration.unwrap_or_default(),
             viewer_backend,
             viewer_wayland_display,
-            peer_label: address.clone(),
+            peer_label: address.label(),
             address,
             key: KeySource::File(resolve_key_path(key_file)?),
             display,

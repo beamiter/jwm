@@ -8,5 +8,5 @@ TryExec=jwm-remote
 Terminal=false
 Icon=preferences-desktop-remote-desktop
 Categories=Network;RemoteAccess;
-Keywords=JWM;remote;desktop;SSH;LAN;远控;远程桌面;
+Keywords=JWM;remote;desktop;SSH;LAN;Internet;relay;远控;远程桌面;公网;中继;
 StartupNotify=false

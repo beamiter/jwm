@@ -1,4 +1,4 @@
-//! Local ownership and shortcuts for an opt-in direct X11 connection.
+//! Local ownership and shortcuts for direct and relayed X11 viewers.
 
 use super::RemoteResult;
 use super::client::WakeSender;

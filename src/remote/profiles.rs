@@ -30,6 +30,11 @@ pub enum Connection {
         address: String,
         key_file: Option<PathBuf>,
     },
+    Relay {
+        target: super::relay::RelayTarget,
+        relay_key_file: PathBuf,
+        key_file: Option<PathBuf>,
+    },
     Ssh {
         destination: String,
         monitor: Option<String>,

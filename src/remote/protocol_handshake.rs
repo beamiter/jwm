@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const SUITE: &str = "Noise_NNpsk2_25519_ChaChaPoly_SHA256";
-const CONTEXT: &[u8] = b"jwm-remote/transport-v3/key-envelope-v1/server-then-client";
+pub(super) const DESKTOP: &[u8] = b"jwm-remote/transport-v3/key-envelope-v1/server-then-client";
+pub(super) const RELAY: &[u8] =
+    b"jwm-remote/relay-v1/transport-v3/key-envelope-v1/server-then-client";
 const HEADER: usize = TRANSPORT_PREFIX_LEN + NONCE_LEN;
 const KEYBOX_LEN: usize = 128;
 const FINISHED_LEN: usize = 96;
@@ -36,8 +38,8 @@ fn read_header(stream: &mut impl Read) -> Result<[u8; HEADER], ProtocolError> {
     stream.read_exact(&mut out[TRANSPORT_PREFIX_LEN..])?;
     Ok(out)
 }
-fn prologue(server: &[u8; HEADER], client: &[u8; HEADER]) -> Vec<u8> {
-    [CONTEXT, SUITE.as_bytes(), server, client].concat()
+fn prologue(domain: &[u8], server: &[u8; HEADER], client: &[u8; HEADER]) -> Vec<u8> {
+    [domain, SUITE.as_bytes(), server, client].concat()
 }
 fn noise(psk: &[u8], context: &[u8], client: bool) -> Result<snow::HandshakeState, ProtocolError> {
     let psk: &[u8; PSK_LEN] = psk.try_into().map_err(fail)?;
@@ -149,13 +151,14 @@ pub(super) fn client<S: Read + Write>(
     stream: &mut S,
     psk: &[u8],
     nonce: [u8; NONCE_LEN],
+    purpose: &[u8],
 ) -> Result<SessionKeys, ProtocolError> {
     validate_psk(psk)?;
     let server = read_header(stream)?;
     let client = header(nonce);
     stream.write_all(&client)?;
     stream.flush()?;
-    let context = prologue(&server, &client);
+    let context = prologue(purpose, &server, &client);
     let mut hs = noise(psk, &context, true)?;
     write_handshake(stream, &mut hs)?;
     read_handshake(stream, &mut hs)?;
@@ -186,13 +189,14 @@ pub(super) fn server<S: Read + Write>(
     stream: &mut S,
     psk: &[u8],
     nonce: [u8; NONCE_LEN],
+    purpose: &[u8],
 ) -> Result<SessionKeys, ProtocolError> {
     validate_psk(psk)?;
     let server = header(nonce);
     stream.write_all(&server)?;
     stream.flush()?;
     let client = read_header(stream)?;
-    let context = prologue(&server, &client);
+    let context = prologue(purpose, &server, &client);
     let mut hs = noise(psk, &context, false)?;
     read_handshake(stream, &mut hs)?;
     write_handshake(stream, &mut hs)?;

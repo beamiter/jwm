@@ -54,8 +54,9 @@ not a new tiling paradigm and not a feature-count race.
   produced by [juliafun/waterlily](https://github.com/beamiter/juliafun/tree/master/waterlily) on CPU, CUDA, or ROCm (no Julia dependency in JWM).
 - Live configuration reload and a newline-delimited JSON IPC API exposed through
   `jwm-tool`.
-- Authenticated JWM-to-JWM remote viewing and XTEST control for trusted X11
-  LANs, through `jwm-remote` (x11rb and xcb sessions).
+- Authenticated JWM-to-JWM remote viewing and XTEST control over SSH, a
+  trusted LAN or a [self-hosted Internet relay](docs/remote-control.md#internet-relay)
+  through `jwm-remote` (x11rb and xcb sessions).
 - Read-only startup health checks, semantic configuration diagnostics, and
   privacy-aware support bundles.
 
@@ -482,10 +483,29 @@ Press **Alt+R** and open **Remote Control**. Set a computer’s **Image quality*
 with the row arrows, then press **Enter** to connect. The Shell Hub opens the same list of saved and recently seen
 computers with their TCP reachability. See [binding it to Super+R](docs/remote-control.md#remote-control-hub).
 
-Nothing is copied, kept or opened on the LAN, and closing the viewer stops the
-host. Both machines need the same `jwm-remote` version. For a standing host
-without SSH, generate and securely copy one private key, explicitly expose the
-host on the trusted LAN, then connect from the other JWM machine:
+Closing the SSH viewer stops its temporary host. Both machines need compatible
+`jwm-remote` versions.
+
+**On different networks, including behind NAT**, run a private relay on a
+server both desktops can reach. Both desktops connect outbound. Generate two
+different keys with `jwm-remote keygen --output PATH`. Share `relay.key` with
+all three machines and keep `desktop.key` on the two desktops only.
+[Setup and key distribution](docs/remote-control.md#internet-relay)
+
+```bash
+# Public server
+jwm-remote relay --listen 0.0.0.0:48221 --relay-key-file relay.key
+# Desktop being shared
+jwm-remote host --relay home@relay.example.org --relay-key-file relay.key --key-file desktop.key --allow-input
+# Viewer, after the host registers
+jwm-remote connect --relay home@relay.example.org --relay-key-file relay.key --key-file desktop.key --grab-input
+```
+
+Replace `relay.example.org` with your server. The Remote Control Hub also
+supports **Add connection… → Internet relay**.
+
+**On a trusted LAN**, generate and securely copy one private key, explicitly
+expose the host on the LAN, then connect from the other JWM machine:
 
 ```bash
 # Managed release bundle only; source installs already use /usr/local/bin.
@@ -498,7 +518,7 @@ jwm-remote connect 192.168.1.50:48221 --grab-input \
   --key-file ~/.config/jwm/remote.key
 ```
 
-Direct LAN transport v3 uses a standard ephemeral Noise handshake to protect
+Direct and relayed desktop sessions use transport v3 with an ephemeral Noise handshake to protect
 independent ChaCha20-Poly1305 traffic keys. Later PSK disclosure alone does not
 reveal recorded v3 sessions, but a compromised key still permits impersonation:
 rotate it, or use the independently authenticated SSH channel. See the complete setup, security boundary, tuning, and

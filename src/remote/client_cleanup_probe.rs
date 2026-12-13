@@ -211,7 +211,7 @@ fn transport_cleanup_returns_local_input_before_waiting_for_receiver() {
             window_position: None,
             quality: Default::default(),
             x11_parent_window: None,
-            address: address.to_string(),
+            address: address.to_string().into(),
             peer_label: label.clone(),
             key: KeySource::Bytes(KEY.to_vec()),
             display: Some(display.clone()),

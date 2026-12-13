@@ -413,7 +413,7 @@ fn run(termination: Termination) {
             quality: Default::default(),
             x11_parent_window: None,
             frame_limits: Default::default(),
-            address: address.to_string(),
+            address: address.to_string().into(),
             peer_label: "owned native keyboard".into(),
             key: crate::remote::key::KeySource::Bytes(KEY.to_vec()),
             display: None,

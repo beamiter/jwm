@@ -185,7 +185,7 @@ fn client_options(
         quality: Default::default(),
         x11_parent_window: None,
         frame_limits: Default::default(),
-        address: address.to_string(),
+        address: address.to_string().into(),
         peer_label: label,
         key: KeySource::Bytes(TEST_KEY.to_vec()),
         display: Some(display),

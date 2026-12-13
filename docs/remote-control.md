@@ -1,4 +1,9 @@
-# JWM-to-JWM remote control (X11 LAN MVP)
+# JWM-to-JWM remote control
+
+Use [SSH](#quickest-over-ssh) when you can log in to the desktop, a
+[private Internet relay](#internet-relay) when both desktops can only
+connect outbound, or a [direct LAN connection](#first-lan-connection)
+when the viewer can reach the host.
 
 ## Third-party remote desktop shortcuts
 
@@ -58,6 +63,137 @@ place the helper in `/usr/local/bin`):
 ```bash
 export PATH="/usr/local/lib/jwm/current/bin:$PATH"
 ```
+
+## Internet relay
+
+When the computers are on different networks, both can make outbound TCP
+connections to a server you operate. This works even if neither desktop
+has a public IP address. Only the server needs a reachable port. The host
+opens no listening socket and neither desktop needs port forwarding.
+All session traffic travels through the relay, so choose a server with
+enough bandwidth and low latency to both endpoints.
+
+Use a build with the `relay` command on all three machines. The server runs
+without a graphical session. The helper still needs its shared libraries,
+including `libxkbcommon`. A minimal helper build is
+`cargo build --locked --release --no-default-features --features remote-x11 --bin jwm-remote`.
+
+### Set up two independent keys
+
+Run these commands **once on one desktop**. Use an authenticated channel to
+transfer the files. Create the private directory on the other machines as
+well, keep the files owned by the account running the helper and use mode
+`0600` for each copy.
+
+```sh
+install -d -m 700 "$HOME/.config/jwm/remote"
+jwm-remote keygen --output "$HOME/.config/jwm/remote/relay.key"
+jwm-remote keygen --output "$HOME/.config/jwm/remote/desktop.key"
+```
+
+| File | Relay server | Host desktop | Viewer desktop |
+| --- | --- | --- | --- |
+| `relay.key` grants access to the private relay | Yes | Yes | Yes |
+| `desktop.key` authenticates the desktop session | **Never** | Yes | Yes |
+
+Use a fresh desktop key for each host. Both endpoints check that their
+relay and desktop keys differ, including when the same key was copied
+under two names. Anyone with the relay key can claim a free ID or interrupt
+pairing. Share it only with trusted users and rotate it if compromised.
+
+### Start the three processes
+
+1. On the server, run as an unprivileged user. Allow inbound TCP on the
+   selected relay port in the server firewall and cloud network policy.
+   The example listens on all IPv4 interfaces. The default listener is
+   loopback only. You can bind a specific server address instead.
+
+   ```sh
+   jwm-remote relay --listen 0.0.0.0:48221 \
+     --relay-key-file "$HOME/.config/jwm/remote/relay.key"
+   ```
+
+2. On the desktop being shared, replace `relay.example.org` with the server's
+   DNS name or IP. Wait for `registered at relay`.
+
+   ```sh
+   jwm-remote host --relay home@relay.example.org \
+     --relay-key-file "$HOME/.config/jwm/remote/relay.key" \
+     --key-file "$HOME/.config/jwm/remote/desktop.key" --once
+   ```
+
+3. On the viewer, use the same routing ID, server and keys.
+
+   ```sh
+   jwm-remote connect --relay home@relay.example.org \
+     --relay-key-file "$HOME/.config/jwm/remote/relay.key" \
+     --key-file "$HOME/.config/jwm/remote/desktop.key" --view-only
+   ```
+
+After confirming the desktop, restart the host with `--allow-input` and
+replace `--view-only` on the viewer with `--grab-input` for X11 control.
+Press **Ctrl+Super+F12** to release the grab. Clipboard access still requires
+`--allow-clipboard` on the host and `--clipboard` on the viewer. For a slow
+link, try `--quality economy` on the viewer or lower the host's `--fps`.
+
+The route is `ID@HOST[:PORT]` with default TCP port `48221`. For example,
+`home@[2001:db8::10]:48222` selects a different port on IPv6. IDs are
+case-sensitive, 1–48 ASCII letters, digits, dots, underscores or hyphens,
+starting with a letter or digit. The ID is a routing label visible to the
+relay. Keep secrets out of it. To share in both directions, give each
+computer its own host ID and desktop key.
+
+`host --relay` excludes `--listen`, `--allow-lan` and SSH's `--key-stdin`.
+On `connect` and [managed sessions](../adapters/remote-session/README.md)
+(`jwm-remote session`), use the two relay flags in place of the positional
+host address. Existing backend, source selection, input and reconnect
+restrictions apply. The helpers never fall back to a direct connection.
+
+### Relay behavior and troubleshooting
+
+- Both sides authenticate to the relay with a separate Noise handshake
+  context before registering or requesting an ID. The relay pairs one
+  waiting host with one viewer. The desktops then perform the usual
+  [transport v3 handshake](#transport-encryption) end to end using their
+  private desktop key. The server sees addresses, IDs, traffic sizes and
+  timing. It can drop or misroute traffic, but the relay key alone cannot
+  authenticate a desktop session or decrypt its contents.
+- A missing host fails immediately. Check the ID and host registration.
+  A duplicate host cannot take over an ID. A second viewer is refused
+  while the host is busy. Registration failures point to the relay address
+  or access key. Desktop authentication failures after pairing require
+  checking the desktop key on the two endpoints.
+- A waiting host exchanges heartbeats every 10 seconds. It retries transient
+  transport loss with backoff from 1 to 30 seconds. On a network change,
+  a previously registered host allows up to a minute for a stale registration
+  to expire. A new host cannot replace it. A failed desktop
+  handshake leaves `--once` available. A persistent host registers again
+  after a completed session. Stop the host with Ctrl+C to stop sharing.
+- Each relay supports up to 32 simultaneous host IDs. At most 16 pending
+  handshakes are admitted, with up to 4 per source IP and an 8-second
+  registration deadline. A paired connection idle for 60 seconds is closed.
+  The relay makes no outbound connections and provides no account directory,
+  NAT hole punching or hosted public service.
+
+### Test without a public server
+
+The test starts two private Xvfb displays and generates temporary keys.
+It checks both authentication layers, frame presentation, pointer input,
+relay restart, host re-registration and viewer shutdown. The default run
+uses loopback and needs Xvfb and xdotool.
+
+```sh
+python3 -B scripts/test-remote-relay.py target/release/jwm-remote
+python3 -B scripts/test-remote-relay.py target/release/jwm-remote --nat
+```
+
+The optional `--nat` run puts each desktop at `10.22.0.2` behind a separate
+router in temporary Linux network namespaces. Both routers allow outbound
+TCP only to the test relay. Traffic crosses both NATs with 80 ms simulated
+round-trip delay. The test also stops the relay while a modifier and a mouse
+button are held and checks their release on the host. This requires Python
+3.12+, `python3-xlib`, unprivileged user namespaces,
+`unshare`, `nsenter`, `ip`, `tc` with netem, `nft` and `sysctl`.
 
 ## Quickest: over SSH
 
@@ -270,7 +406,7 @@ to compatible native presentation as described below.
 
 | Path | Build feature | Video | Input and session limits |
 | --- | --- | --- | --- |
-| X11 desktop capture and X11 viewer | `remote-x11` | JPEG tiles. With `remote-h264`, H.264 or HEVC 4:4:4 when both peers pass their hardware probes | Opt-in XTEST and clipboard. Direct connect can cycle explicitly shared sources and retry eligible transport failures. |
+| X11 desktop capture and X11 viewer | `remote-x11` | JPEG tiles. With `remote-h264`, H.264 or HEVC 4:4:4 when both peers pass their hardware probes | Opt-in XTEST and clipboard. Direct and relayed viewers can cycle explicitly shared sources and retry eligible transport failures. |
 | X11 single-window source | `remote-x11` | JPEG tiles | Explicit one-session grant and view-only, with a separate [native resize opt-in](remote-window-view.md#explicit-native-source-resize-experimental). |
 | Native Wayland single-surface capture | `remote-wayland` | JPEG tiles and negotiated lossless repair. With `remote-h264`, opt-in DMA-BUF to H.264 for a fixed view-only source. | View-only and managed one-shot control can switch among locally granted windows. Each scoped lease applies to one surface. |
 | Native Wayland viewer | `remote-wayland` | XRGB SHM with presentation feedback. With `remote-h264`, view-only H.264 can use hardware decode and opt-in same-device DMA-BUF presentation. | View-only and managed one-shot control support continuous local resize and explicit selection from an authorized catalog. Managed control requires a fresh input request after switching. Automatic reconnect remains unavailable. |
@@ -407,7 +543,7 @@ silently opens LAN access, enables control or retries with weaker permissions.
 
 ### Recover deliberately
 
-Errors identify the stage (local setup, TCP connect, negotiation, first-frame
+Errors identify the stage (local setup, TCP connect, relay pairing, negotiation, first-frame
 receive/decode, local clipboard setup, local display/draw, first-frame ACK, or active session) and give the corresponding next check. A refused negotiation
 may mean a busy host, wrong key or incompatible helper; it is not blindly
 reported as a firewall problem. Read the specific cause printed with the hint.
@@ -417,6 +553,7 @@ happened, instead of quoting Rust's `failed to fill whole buffer`:
 
 | Viewer says | Meaning |
 |---|---|
+| `the relay connection closed before pairing with the desktop` | Check the relay service, address and relay key. Desktop authentication has yet to start. |
 | `host closed the connection during authentication; the two key files most likely differ` | The host never proved it holds the same key. Compare `sha256sum` of the key on both machines. |
 | `host accepted the key but closed before acknowledging the session` | The key is right; an older host, or a host-side error in its terminal. |
 | `host cannot capture its display: ...` | Authenticated, but the host could not open its X display; the reason follows. |
@@ -430,7 +567,9 @@ then rerun the same `connect` command from shell history. A new connection
 authenticates and negotiates permissions again. Do not put key contents into a
 shell command or a reconnect script.
 
-Direct connections can explicitly opt into a small retry budget:
+Direct and relayed viewers can opt into a small retry budget with
+`--reconnect-attempts`. For a relayed session, keep the same relay options
+and run the host without `--once` so it can register again.
 
 ```sh
 jwm-remote connect HOST --view-only --reconnect-attempts 3
@@ -510,8 +649,9 @@ transport loss, automatic reconnect, and cancellation during backoff.
 ## Security boundary
 
 Remote control is disabled until `jwm-remote host` is started. The host listens
-only on `127.0.0.1` by default. A non-loopback listener requires the explicit
-`--allow-lan` flag, and input requires the separate `--allow-input` flag.
+only on `127.0.0.1` by default. A non-loopback desktop listener requires the explicit
+`--allow-lan` flag. [Relay mode](#internet-relay) opens an outbound connection
+instead. X11 input requires the separate `--allow-input` flag in either mode.
 
 Every session uses a 256-bit pre-shared key, a fresh ephemeral
 `Noise_NNpsk2_25519_ChaChaPoly_SHA256` handshake, independent traffic keys,
@@ -834,10 +974,10 @@ keycode keeps the session, remapping a real key ends it.
 
 ## First LAN connection
 
-Direct TCP needs the viewer to reach the host's private address; there is no
-relay or automatic NAT traversal. Sharing a company network does not guarantee
-reachability between devices or VLANs. If direct TCP is unavailable but SSH is
-authorized, use [SSH mode](#quickest-over-ssh).
+Direct TCP needs the viewer to reach the host's private address. Sharing a
+company network does not guarantee reachability between devices or VLANs.
+If the desktops cannot connect directly, use the [Internet relay](#internet-relay)
+or [SSH mode](#quickest-over-ssh) where authorized.
 
 Start in view-only mode. Create the key once on either machine. The command
 refuses to overwrite an existing path:
@@ -1353,7 +1493,7 @@ In the viewer, **Ctrl+Super+Shift+F12** cycles the granted sources, including in
 view-only mode. With `--escape-key Pause`, use Ctrl+Super+Shift+Pause instead.
 The shortcut stays local, releases input grabs, and holds input until the new
 source's frame arrives. Ordinary Ctrl+Super+F12 still releases control.
-The direct X11 viewer in toggle mode also handles **Super+Shift+R** locally
+The X11 viewer in toggle mode also handles **Super+Shift+R** locally
 while it holds input. Use `connect HOST --toggle --next-source` from a
 window-manager binding to cycle or open that same viewer regardless of focus.
 
@@ -2340,7 +2480,7 @@ pixels through encoding, transport, and drawing.
 - video uses cumulative display acknowledgements, at most two unacknowledged
   frames, and one latest queued frame; persistently slow viewers therefore
   reduce capture/encode/network work instead of accumulating stale video;
-- encrypted PSK-authenticated direct-LAN transport with ephemeral forward secrecy
+- encrypted PSK-authenticated direct and relayed transport with ephemeral forward secrecy
   in v3; no independent per-device identity or automatic key rotation;
 - inter-keystroke timing is not hidden;
 - X11 `x11rb`/`xcb` JWM sessions only.
@@ -2418,9 +2558,13 @@ still require separate acceptance evidence.
 Press **Alt+R**, type **Remote Control** and open the application. You can also
 open it from JWM's Shell Hub (`Alt+F10`, then `R`) or run
 `jwm-remote pick` in an X11 graphical session. Search or select a saved or recently
-seen destination. Choose **Add connection…** to save a LAN endpoint or SSH
+seen destination. Choose **Add connection…** to save a LAN endpoint, Internet relay or SSH
 destination, and use `jwm-remote profile remove NAME` to remove a saved profile.
 For LAN, the selected host must already be listening and you need its shared key.
+For **Internet relay**, enter `ID@HOST[:PORT]`, then the absolute paths to the
+relay and desktop key files. The desktop key field also accepts a blank value
+for the default key. The probe checks only the relay's TCP port. It never uses
+the keys or consumes a waiting desktop registration.
 
 For X11 connections configured to grab input, click the remote image to take
 control when the host allows it. Move out of the image to return input to your
@@ -2447,7 +2591,7 @@ and existing profiles without a preset start on Auto.
 
 Fixed presets keep their stream size when the viewer window changes. All
 sizes preserve the source aspect ratio and respect host width and frame
-limits. LAN hosts control their own encoder settings. For SSH, selecting a
+limits. LAN and relayed hosts control their own encoder settings. For SSH, selecting a
 preset supersedes saved low-bandwidth and JPEG-quality settings for that
 session. Switching back to Auto restores them. The same presets are available
 with `--quality auto|economy|balanced|high|native` on `connect` and `ssh`.
@@ -2478,7 +2622,8 @@ Successful outgoing sessions move their target to the top after the viewer
 presents a frame. A running JWM host remembers the source IP of incoming
 authenticated sessions after their first frame acknowledgement. The picker
 offers LAN and SSH for those IPs, which can be addresses translated by the
-network. Loopback sessions and TCP probes do not add incoming candidates.
+network. Loopback sessions, relays and TCP probes do not add incoming candidates.
+Outgoing relay history records the routing ID and server address together.
 History is private under `$XDG_STATE_HOME/jwm/remote-peers` (default
 `~/.local/state/jwm/remote-peers`). Existing saved profiles are also shown.
 
@@ -2492,6 +2637,7 @@ instead of `$HOME/.config/jwm` when configured):
 jwm-remote profile init
 jwm-remote profile save office -- ssh user@office --monitor DP-0 --view-only
 jwm-remote profile save lan -- connect 192.0.2.10 --key-file /absolute/private/remote.key --view-only
+jwm-remote profile save home -- connect --relay home@relay.example.org --relay-key-file /absolute/private/relay.key --key-file /absolute/private/desktop.key --view-only
 jwm-remote profile list
 jwm-remote profile show office
 jwm-remote profile run office
@@ -2506,7 +2652,7 @@ before `run`. The saved `connect`/`ssh` defaults match those commands: input is
 permitted unless `--view-only` is present; clipboard is off unless `--clipboard`
 was explicitly saved. Use `--view-only` when saving a viewing-only profile.
 
-Saved direct X11 and SSH profiles use automatic codec selection. An SSH profile
+Saved direct, relayed X11 and SSH profiles use automatic codec selection. An SSH profile
 can opt into `--low-bandwidth`. The `--jpeg`
 override is for a single `connect` or `ssh` command. Saving a profile with
 `--jpeg` is rejected.
@@ -2521,7 +2667,7 @@ jwm-remote profile save office --replace -- ssh user@office --monitor DP-0 --fps
 jwm-remote profile run office --view-only --no-clipboard
 ```
 
-Run-time profile overrides can only reduce permissions. Direct connections cannot
+Run-time profile overrides can only reduce permissions. Direct and relayed connections cannot
 change a separately running host's monitor or quality. Profiles can reapply an
 explicitly saved startup size and best-effort position; they do not reconnect
 automatically. Extra source grants are not

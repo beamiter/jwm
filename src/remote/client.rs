@@ -202,7 +202,7 @@ fn observe_decoded_scroll(
     rows.push(row);
 }
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 // Stay comfortably inside the host's 600 ms held-input safety lease even
@@ -246,9 +246,9 @@ pub struct ClientOptions {
     /// Native XEmbed container on the viewer's local X11 display.
     pub x11_parent_window: Option<std::num::NonZeroU32>,
     pub frame_limits: super::messages::FrameLimits,
-    pub address: String,
-    /// What to call the host in messages and the window title: the address
-    /// as typed, or the SSH destination when the address is a local tunnel.
+    pub address: super::relay::Endpoint,
+    /// Host shown in messages and the window title. Use the SSH destination
+    /// for a local tunnel and the desktop ID plus server for a relay.
     pub peer_label: String,
     pub key: KeySource,
     pub display: Option<String>,
@@ -278,7 +278,7 @@ impl std::fmt::Display for ClientFailure {
             f,
             "{:?}: {}\n{}",
             self.stage,
-            describe_cause(&self.cause),
+            describe_cause(&self.cause, self.stage),
             failure_hint(self.stage, kind)
         )
     }
@@ -289,7 +289,7 @@ impl std::fmt::Display for ClientFailure {
 /// A peer that vanished mid-record surfaces as Rust's `failed to fill whole
 /// buffer`, which reads like a bug in the viewer. A host that stops on purpose
 /// now says goodbye first, so a bare end of stream means it did not get to.
-fn describe_cause(cause: &RemoteError) -> String {
+fn describe_cause(cause: &RemoteError, stage: ClientStage) -> String {
     let protocol = cause
         .downcast_ref::<ProtocolError>()
         .or_else(|| {
@@ -308,7 +308,9 @@ fn describe_cause(cause: &RemoteError) -> String {
             .downcast_ref::<io::Error>()
             .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof),
     };
-    if vanished {
+    if vanished && stage == ClientStage::Relay {
+        "the relay connection closed before pairing with the desktop".to_owned()
+    } else if vanished {
         "the connection closed without a goodbye from the host: its process ended or the \
          network dropped"
             .to_owned()
@@ -421,6 +423,7 @@ pub fn classify_failure(error: &(dyn std::error::Error + 'static)) -> FailureDia
             result.stage.get_or_insert(match failure.stage {
                 ClientStage::Setup => "setup",
                 ClientStage::Connect => "connect",
+                ClientStage::Relay => "relay",
                 ClientStage::Negotiate => "negotiate",
                 ClientStage::FirstFrame => "first_frame",
                 ClientStage::LocalClipboard => "local_clipboard",
@@ -651,8 +654,13 @@ pub fn run_client_toggling_with_video_codec(
     if options.viewer_backend != ViewerBackend::X11 {
         return Err(invalid_data("--toggle requires the X11 viewer").into());
     }
-    let Some(toggle) =
-        ConnectToggle::claim(options.display.as_deref(), &options.address, next_source)?
+    // Keep existing direct selection names. Relayed viewers sharing a TCP
+    // endpoint must still have distinct shortcuts for each desktop.
+    let endpoint = match &options.address {
+        super::relay::Endpoint::Direct(address) => address.clone(),
+        relay => relay.history_target(),
+    };
+    let Some(toggle) = ConnectToggle::claim(options.display.as_deref(), &endpoint, next_source)?
     else {
         return Ok(());
     };
@@ -1188,6 +1196,7 @@ fn run_client_session(
     validate_viewer_backend(&options)?;
     validate_escape_key(&options.escape_key)?;
     let key = options.key.load()?;
+    let relay = options.address.relay_access(&key)?;
     if options.wayland_keyboard
         && (!cfg!(feature = "remote-wayland")
             || options.view_only
@@ -1245,14 +1254,32 @@ fn run_client_session(
     if toggle.is_some_and(ConnectToggle::close_requested) {
         return Ok(());
     }
-    *stage = ClientStage::Connect;
+    *stage = if relay.is_some() {
+        ClientStage::Relay
+    } else {
+        ClientStage::Connect
+    };
     eprintln!("jwm-remote: connecting to {}", options.peer_label);
-    let stream = connect_with_timeout(&options.address, CONNECT_TIMEOUT)?;
+    let stream = connect_with_timeout(options.address.tcp_address(), CONNECT_TIMEOUT)?;
     if let Some(toggle) = toggle
         && !toggle.watch_startup(&stream)?
     {
         return Ok(());
     }
+    let stream = if let Some(relay) = relay {
+        let Some(stream) = run_recovery_io(
+            recovery_window.as_deref_mut().and_then(Option::as_mut),
+            stream,
+            |stream| stream,
+            |stream| relay.join(stream),
+        )?
+        else {
+            return Ok(());
+        };
+        stream
+    } else {
+        stream
+    };
     *stage = ClientStage::Negotiate;
     eprintln!("jwm-remote: connection opened; authenticating and negotiating permissions");
     let popup_requested_at = Instant::now();
@@ -2036,7 +2063,7 @@ struct SessionCleanupError {
 impl std::fmt::Display for SessionCleanupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(primary) = &self.primary {
-            write!(f, "{}; ", describe_cause(primary))?;
+            write!(f, "{}; ", describe_cause(primary, ClientStage::Session))?;
         }
         write!(f, "session cleanup incomplete")?;
         for failure in &self.failures {
@@ -7582,7 +7609,7 @@ fn receive_frame_records(
 
 #[path = "client_connect.rs"]
 mod connect;
-use connect::connect_with_timeout;
+pub(super) use connect::connect_with_timeout;
 
 fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -9310,6 +9337,7 @@ pub(super) mod tests {
         for (stage, expected) in [
             (ClientStage::Setup, "No remote desktop connection"),
             (ClientStage::Connect, "listener"),
+            (ClientStage::Relay, "routing ID"),
             (ClientStage::Negotiate, "another viewer"),
             (ClientStage::FirstFrame, "receive/decode"),
             (
@@ -9474,10 +9502,18 @@ pub(super) mod tests {
         let eof: RemoteError = Box::new(ProtocolError::Io(io::Error::from(
             io::ErrorKind::UnexpectedEof,
         )));
-        let shown = describe_cause(&eof);
+        let shown = describe_cause(&eof, ClientStage::Session);
         assert!(shown.contains("without a goodbye"), "{shown}");
+        let relay = describe_cause(&eof, ClientStage::Relay);
+        assert!(
+            relay.contains("relay connection closed before pairing"),
+            "{relay}"
+        );
         let other: RemoteError = Box::new(ProtocolError::AuthenticationFailed);
-        assert_eq!(describe_cause(&other), "remote peer authentication failed");
+        assert_eq!(
+            describe_cause(&other, ClientStage::Session),
+            "remote peer authentication failed"
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! JWM-to-JWM remote viewing and input control for trusted X11 LANs.
+//! JWM-to-JWM remote viewing and input control over direct, SSH and relayed connections.
 //!
 //! The first implementation deliberately runs out of process.  It reads the
 //! shared X Composite overlay used by both JWM X11 backends and injects input
@@ -67,6 +67,7 @@ mod pointer_repair_wire;
 pub mod profiles;
 pub mod protocol;
 pub mod quality;
+pub mod relay;
 pub mod replay_benchmark;
 pub mod scaling;
 mod sender;

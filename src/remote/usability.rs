@@ -8,6 +8,18 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 48221;
 
+/// Comparable spelling for a normalized TCP address. A named IPv6 zone can
+/// identify a case-sensitive local interface, so preserve it exactly.
+pub fn canonical_address(address: &str) -> String {
+    if address.contains('%') {
+        return address.to_owned();
+    }
+    address.parse::<SocketAddr>().map_or_else(
+        |_| address.to_ascii_lowercase(),
+        |parsed| parsed.to_string(),
+    )
+}
+
 pub fn default_key_path(xdg: Option<OsString>, home: Option<OsString>) -> io::Result<PathBuf> {
     let root = if let Some(xdg) = xdg.filter(|value| !value.is_empty()) {
         let path = PathBuf::from(xdg);
@@ -114,8 +126,16 @@ pub fn normalize_address(value: &str) -> Result<String, String> {
 /// Host listeners keep the system's hostname resolution at bind time and its
 /// explicit port-zero contract. Parsing this option never resolves a name.
 pub fn normalize_listen_address(value: &str) -> Result<String, String> {
+    normalize_listener(value, "host")
+}
+
+pub fn normalize_relay_listen_address(value: &str) -> Result<String, String> {
+    normalize_listener(value, "relay")
+}
+
+fn normalize_listener(value: &str, service: &str) -> Result<String, String> {
     const HELP: &str = "use a local host IP/name with optional port (default 48221), for example 192.0.2.10 or 192.0.2.10:48221; use [IPv6]:PORT for an explicit IPv6 port";
-    let invalid = || format!("invalid host --listen address: {HELP}");
+    let invalid = || format!("invalid {service} --listen address: {HELP}");
     if value.is_empty()
         || value.chars().any(|c| c.is_whitespace() || c.is_control())
         || value.contains(['/', '\\'])
@@ -262,6 +282,7 @@ pub fn key_metadata(path: &Path, current_uid: u32) -> io::Result<String> {
 pub enum ClientStage {
     Setup,
     Connect,
+    Relay,
     Negotiate,
     FirstFrame,
     LocalClipboard,
@@ -284,6 +305,9 @@ pub fn failure_hint(stage: ClientStage, kind: Option<io::ErrorKind>) -> &'static
             }
             _ => "Check HOST[:PORT] and local name resolution, then the host listener and route.",
         },
+        ClientStage::Relay => {
+            "Check the relay address, routing ID and separate relay key. The host must register before the viewer joins."
+        }
         ClientStage::Negotiate => match kind {
             // The host authenticated this viewer and said why it declined.
             Some(io::ErrorKind::ConnectionRefused) => {

@@ -187,7 +187,7 @@ fn fence_client_options(
         quality: Default::default(),
         x11_parent_window: None,
         frame_limits: Default::default(),
-        address: address.clone(),
+        address: address.clone().into(),
         peer_label: address,
         key: crate::remote::key::KeySource::Bytes(key.to_vec()),
         display,

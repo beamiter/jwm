@@ -6,7 +6,10 @@ use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-pub(super) fn connect_with_timeout(address: &str, timeout: Duration) -> RemoteResult<TcpStream> {
+pub(in crate::remote) fn connect_with_timeout(
+    address: &str,
+    timeout: Duration,
+) -> RemoteResult<TcpStream> {
     let resolved = resolve_address(address)
         .map_err(|error| super::invalid_data(format!("cannot resolve {address}: {error}")))?;
     if resolved.is_empty() {

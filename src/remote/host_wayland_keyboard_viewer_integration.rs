@@ -254,7 +254,7 @@ fn actual_wayland_keyboard_viewer_tcp_requires_presented_and_targets_only_origin
             quality: Default::default(),
             x11_parent_window: None,
             frame_limits: Default::default(),
-            address: address.to_string(),
+            address: address.to_string().into(),
             peer_label: "owned native keyboard".into(),
             key: crate::remote::key::KeySource::Bytes(KEY.to_vec()),
             display: None,

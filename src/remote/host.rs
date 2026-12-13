@@ -1,4 +1,4 @@
-//! Trusted-LAN remote desktop host.
+//! Remote desktop host with direct listeners or an outbound relay route.
 
 #[cfg(feature = "remote-h264")]
 use super::adaptive_video::{Decision, Resolution};
@@ -2291,7 +2291,7 @@ pub struct HostOptions {
     /// Explicit ceiling, not the duration granted to every client.
     pub max_control_duration: super::resumable_control::ControlDuration,
     pub frame_limits: super::messages::FrameLimits,
-    pub listen: String,
+    pub listen: super::relay::Endpoint,
     pub key: KeySource,
     pub display: Option<String>,
     pub wayland_select: bool,
@@ -3184,7 +3184,14 @@ pub fn run_host_with_video_codecs(
         Instant::now(),
     )?;
     validate_window_policy(&options)?;
+    if matches!(options.listen, super::relay::Endpoint::Relay { .. })
+        && (options.allow_lan || matches!(options.key, KeySource::Stdin))
+    {
+        return Err(invalid_data("relay hosting excludes LAN listeners and SSH key input").into());
+    }
     let key = options.key.load()?;
+    let options = Arc::new(options);
+    let relay = options.listen.relay_access(&key)?;
     let grants = host_source_grants(&options)?;
     // Bind the instance before announcing readiness, not on viewer arrival.
     // Keep its X connection and pixmap alive throughout the waiting period.
@@ -3232,12 +3239,32 @@ pub fn run_host_with_video_codecs(
         None
     };
     let window_capture = Mutex::new(window_capture);
-    let listener = bind_listener(&options.listen)
-        .map_err(|error| listener_bind_error(&options.listen, error))?;
-    listener.set_nonblocking(true)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     flag::register(SIGINT, Arc::clone(&shutdown))?;
     flag::register(SIGTERM, Arc::clone(&shutdown))?;
+    let session_shutdown = Arc::clone(&shutdown);
+    let session_options = Arc::clone(&options);
+    let serve = move |peer| {
+        serve_authenticated_with_video_policy(
+            peer,
+            &session_options,
+            &session_shutdown,
+            &window_capture,
+            allow_h264,
+            allow_hevc444,
+            hevc444_lossless,
+        )
+    };
+    if let Some(relay) = relay {
+        eprintln!("jwm-remote: outbound relay mode; no desktop listener");
+        if !options.allow_input {
+            eprintln!("jwm-remote: input control is disabled (view-only host)");
+        }
+        return accept_relay_sessions(relay, &key, &shutdown, options.once, serve);
+    }
+    let listen = options.listen.tcp_address();
+    let listener = bind_listener(listen).map_err(|error| listener_bind_error(listen, error))?;
+    listener.set_nonblocking(true)?;
     if matches!(options.key, KeySource::Stdin) {
         stop_when_stdin_closes(Arc::clone(&shutdown))?;
     }
@@ -3257,28 +3284,50 @@ pub fn run_host_with_video_codecs(
         eprintln!("jwm-remote: input control is disabled (view-only host)");
     }
 
-    let key = Arc::new(key);
-    let options = Arc::new(options);
-    let once = options.once;
-    let session_shutdown = Arc::clone(&shutdown);
-    accept_connections(&listener, key, &shutdown, once, move |peer| {
-        serve_authenticated_with_video_policy(
-            peer,
-            &options,
-            &session_shutdown,
-            &window_capture,
-            allow_h264,
-            allow_hevc444,
-            hevc444_lossless,
-        )
-    })
+    accept_connections(&listener, Arc::new(key), &shutdown, options.once, serve)
+}
+
+/// One outbound registration is consumed by one pairing. The relay has no
+/// authority to admit a viewer or consume --once. Only a valid desktop
+/// handshake and Hello can reach the same session owner as a direct viewer.
+fn accept_relay_sessions(
+    mut relay: super::relay::Access<'_>,
+    key: &[u8],
+    shutdown: &AtomicBool,
+    once: bool,
+    serve: impl Fn(AuthenticatedPeer) -> RemoteResult<()>,
+) -> RemoteResult<()> {
+    let active = Arc::new(AtomicU8::new(VIEWER_IDLE));
+    while let Some(stream) = relay.next_host_stream(shutdown)? {
+        let peer = match authenticate_peer(stream, key) {
+            Ok(peer) => peer,
+            Err(error) => {
+                eprintln!("jwm-remote: relayed viewer was not admitted: {error}");
+                thread::sleep(ACCEPT_EXHAUSTION_BACKOFF);
+                continue;
+            }
+        };
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let slot = ViewerSlot::claim(&active)
+            .ok_or_else(|| io::Error::other("host admission disabled"))?;
+        let outcome = run_admitted_session(slot, || serve(peer));
+        if once || active.load(Ordering::Acquire) == VIEWER_POISONED {
+            return outcome;
+        }
+        if let Err(error) = outcome {
+            eprintln!("jwm-remote: relayed session ended: {error}");
+        }
+    }
+    Ok(())
 }
 
 /// Keep the IPv6 host separate from its port so the system resolver can look
 /// up named interface zones. The string resolver otherwise retains brackets
 /// when its numeric SocketAddr fast path fails. Ordinary endpoints retain the
 /// standard bind path, including candidate order and last-error behavior.
-fn bind_listener(address: &str) -> io::Result<TcpListener> {
+pub(super) fn bind_listener(address: &str) -> io::Result<TcpListener> {
     if let Some(bracketed) = address.strip_prefix('[')
         && let Some((host, port)) = bracketed.split_once("]:")
         && host.contains('%')
@@ -3551,7 +3600,7 @@ where
 }
 
 /// Accept errors that concern one connection rather than the listener.
-fn accept_error_is_transient(error: &io::Error) -> bool {
+pub(super) fn accept_error_is_transient(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::ConnectionAborted
@@ -4257,6 +4306,13 @@ fn serve_authenticated_with_video_policy(
         viewport.seed(hello.initial_viewport);
         let input_viewport = Arc::clone(&viewport);
         let input_sources = Arc::clone(&sources);
+        // A relay's TCP address is not an authenticated viewer's address.
+        let direct_peer = match &options.listen {
+            super::relay::Endpoint::Direct(_) => {
+                reader.get_ref().peer_addr().ok().map(|addr| addr.ip())
+            }
+            super::relay::Endpoint::Relay { .. } => None,
+        };
         let input_thread = thread::Builder::new()
             .name("jwm-remote-input".into())
             .spawn(move || {
@@ -4277,6 +4333,7 @@ fn serve_authenticated_with_video_policy(
                     &input_viewport,
                     clipboard_inbox.as_ref(),
                     Some(&input_sources),
+                    direct_peer,
                 )
                 .report(|close| say_session_close(&input_writer, close))
             })?;
@@ -7310,6 +7367,7 @@ fn receive_input_scoped(
     viewport: &ViewportRequest,
     clipboard: Option<&ClipboardInbox>,
     sources: Option<&SourceControl>,
+    mut direct_peer: Option<IpAddr>,
 ) -> InputExit {
     let mut payload = Vec::new();
     let mut input_geometry =
@@ -7319,7 +7377,6 @@ fn receive_input_scoped(
             .get_ref()
             .set_read_timeout(Some(initial_activity_timeout))?;
         let mut awaiting_first_activity = true;
-        let mut recorded_peer = false;
         while running.load(Ordering::Acquire) {
             // Complete authenticated activity renews the held-input lease.
             // Readability alone is insufficient: a stalled partial record
@@ -7827,14 +7884,10 @@ fn receive_input_scoped(
                             }
                         }
                         telemetry.record_ack(ack);
-                        if !recorded_peer {
-                            recorded_peer = true;
-                            if let Ok(address) = reader.get_ref().peer_addr()
-                                && let Err(error) =
-                                    super::peer_history::record_inbound(address.ip())
-                            {
-                                eprintln!("jwm-remote: could not save recent peer: {error}");
-                            }
+                        if let Some(ip) = direct_peer.take()
+                            && let Err(error) = super::peer_history::record_inbound(ip)
+                        {
+                            eprintln!("jwm-remote: could not save recent peer: {error}");
                         }
                     }
                 }
@@ -12327,6 +12380,7 @@ mod tests {
             &ViewportRequest::new(),
             None,
             None,
+            None,
         )
         .report(|_| panic!("invalid client records cannot report backend loss"))
         .unwrap_err();
@@ -15197,6 +15251,7 @@ mod tests {
                 &receiver_telemetry,
                 &receiver_jpeg_quality,
                 &ViewportRequest::new(),
+                None,
                 None,
                 None,
             )

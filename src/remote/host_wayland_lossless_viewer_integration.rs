@@ -400,7 +400,7 @@ fn exercise_workload(host_permission: bool, client_permission: bool, blinking: b
             quality: Default::default(),
             x11_parent_window: None,
             frame_limits: Default::default(),
-            address: address.to_string(),
+            address: address.to_string().into(),
             peer_label: "owned static lossless".into(),
             key: crate::remote::key::KeySource::Bytes(KEY.to_vec()),
             display: None,

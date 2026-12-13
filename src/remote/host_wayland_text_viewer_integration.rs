@@ -291,7 +291,7 @@ fn exercise(
             quality: Default::default(),
             x11_parent_window: None,
             frame_limits: Default::default(),
-            address: address.to_string(),
+            address: address.to_string().into(),
             peer_label: "owned one-shot text".into(),
             key: crate::remote::key::KeySource::Bytes(KEY.to_vec()),
             display: None,

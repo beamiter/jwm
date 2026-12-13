@@ -1034,7 +1034,7 @@ fn actual_wayland_viewer_tcp_ack_waits_for_presented_not_release() {
         quality: Default::default(),
         x11_parent_window: None,
         frame_limits: Default::default(),
-        address: address.clone(),
+        address: address.clone().into(),
         peer_label: address,
         key: crate::remote::key::KeySource::Bytes(key),
         display: None,

@@ -1,4 +1,4 @@
-//! Private pre-shared key files for LAN remote-control sessions.
+//! Private pre-shared key files for remote-control sessions and relay admission.
 
 use super::RemoteResult;
 use std::fs::{self, OpenOptions};
