@@ -27,7 +27,7 @@ jobs:
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
           baseline=f1b5f5ee98d88eef7d382fc7429a6010a575251b
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^)" = "d04ce86e877e72cf9178c81eeee3cb599847f8de"
+          test "$(git rev-parse HEAD^)" = "d3116b7068057b3ce10a0dcbf1621b379d72ba8e"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$master^")" = "$baseline"
@@ -133,7 +133,7 @@ jobs:
           sha256sum "$exe" > "$evidence/binary.sha256"
           for trial in 1 2 3; do
             profile=$(mktemp -d "$root/profile-XXXX")
-            HOME="$profile" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_DATA_HOME="$profile/data" \
+            TMPDIR="$root" HOME="$profile" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_DATA_HOME="$profile/data" \
               GTK_A11Y=none GDK_BACKEND=x11 GSK_RENDERER=cairo GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
               timeout 90s dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
               "$exe" knowledge_ui::search::tests::diagnostic_knowledge_distinguishes_index_from_reader_span --exact --ignored --nocapture \
