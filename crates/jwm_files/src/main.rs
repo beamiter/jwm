@@ -1807,6 +1807,7 @@ fn open_window_for_tabs(
         row_drag_view.clone(),
         grid_rows.clone(),
     );
+    let initialize_grid = Rc::new(initialize_grid);
     grid.set_widget_name("jwm-files-grid");
     grid_zoom.install_actions(app, &window, &zoom_reset);
     for view in [list.upcast_ref::<gtk::Widget>(), grid.upcast_ref()] {
@@ -1900,6 +1901,7 @@ fn open_window_for_tabs(
     views.set_visible_child_name(if initial_icons { "grid" } else { "list" });
     {
         let (views, list, grid) = (views.downgrade(), list.downgrade(), grid.downgrade());
+        let initialize_grid = initialize_grid.clone();
         view_toggle.connect_toggled(move |toggle| {
             if let (Some(views), Some(list), Some(grid)) =
                 (views.upgrade(), list.upgrade(), grid.upgrade())
@@ -2301,8 +2303,15 @@ fn open_window_for_tabs(
     primary_list::sync_order(&order_action, initial_view.order);
     headings.bind_order(&order_action);
     state.borrow().remote_view.bind_order(&order_action);
-    let finder =
-        find_in_folder::install(app, &window, find_bar.clone(), &state, &selection, &views);
+    let finder = find_in_folder::install(
+        app,
+        &window,
+        find_bar.clone(),
+        &state,
+        &selection,
+        &views,
+        initialize_grid,
+    );
     selection_actions::install(&window, &state, &selection, &model, &views, &finder);
     select_pattern_ui::install(app, &window, &state, &selection, &copy_status);
     let inspector = inspector_ui::Inspector::install(app, &window, &state, &selection);

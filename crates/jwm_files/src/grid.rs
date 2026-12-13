@@ -226,10 +226,34 @@ pub(crate) struct GridInitializer {
     action: gio::SimpleAction,
     thumbnails: Rc<RefCell<Weak<Thumbnails>>>,
     pending: RefCell<Option<PendingGrid>>,
+    parked: RefCell<Option<gtk::ListItemFactory>>,
 }
 
 impl GridInitializer {
+    pub(crate) fn park_hidden_factory(&self) {
+        let Some(view) = self.view.upgrade() else {
+            return;
+        };
+        if view.is_mapped() || self.parked.borrow().is_some() {
+            return;
+        }
+        let Some(factory) = view.factory() else {
+            return;
+        };
+        // Retain the controllers and factory but not their widgets.
+        // Leave the shared model, selection and adjustment attached.
+        *self.parked.borrow_mut() = Some(factory);
+        view.set_factory(Option::<&gtk::ListItemFactory>::None);
+    }
+
     pub(crate) fn initialize(&self) {
+        let parked = self.parked.take();
+        if let Some(factory) = parked {
+            if let Some(view) = self.view.upgrade() {
+                view.set_factory(Some(&factory));
+            }
+            return;
+        }
         // Take the setup before GTK calls: synchronous factory/action
         // notifications may activate this same initializer again.
         let Some(pending) = self.pending.take() else {
@@ -314,6 +338,7 @@ pub(crate) fn new(
             browser,
             rows,
         })),
+        parked: RefCell::new(None),
     };
     let zoom = GridZoom {
         level: zoom_level,
