@@ -1,4 +1,4 @@
-name: Check real grid scroll anchor before and after parking
+name: Verify projection-only parking in the Finder production path
 on:
   pull_request:
     paths:
@@ -27,7 +27,7 @@ jobs:
           master=dad882e0906c8728571eb4ade23c840c7a5fd513
           diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git show -s --format=%P HEAD)" = "9bd62f68cfa4baf06a805a7705a6a9fd8ddd902e"
+          test "$(git show -s --format=%P HEAD)" = "f68fa7b232fdcec4ad63f1925316369fd21f508d"
           git merge-base --is-ancestor "$master" HEAD
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
@@ -43,6 +43,99 @@ jobs:
           rustc -Vv >> "$proof/source.txt"
           pkg-config --modversion gtk4 >> "$proof/source.txt"
           rel=crates/jwm_files/src/find_selection_acceptance/live_filter_bench.rs
+          python3 - "$ws/crates/jwm_files/src" <<'PRODUCTPY'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1])
+          def tweak(p,a,b):
+              p=root/p
+              text=p.read_text()
+              assert text.count(a)==1,(p,a)
+              p.write_text(text.replace(a,b))
+          tweak("grid.rs", "    pending: RefCell<Option<PendingGrid>>,",
+                "    pending: RefCell<Option<PendingGrid>>,\n    parked: RefCell<Option<gtk::ListItemFactory>>,")
+          tweak("grid.rs", """impl GridInitializer {
+              pub(crate) fn initialize(&self) {""", """impl GridInitializer {
+              pub(crate) fn park_hidden_factory(&self) {
+                  let Some(view) = self.view.upgrade() else {
+                      return;
+                  };
+                  if view.is_mapped() || self.parked.borrow().is_some() {
+                      return;
+                  }
+                  let Some(factory) = view.factory() else {
+                      return;
+                  };
+                  // Retain the controllers and factory but not their widgets.
+                  // Leave the shared model, selection and adjustment attached.
+                  *self.parked.borrow_mut() = Some(factory);
+                  view.set_factory(Option::<&gtk::ListItemFactory>::None);
+              }
+
+              pub(crate) fn initialize(&self) {
+                  let parked = self.parked.take();
+                  if let Some(factory) = parked {
+                      if let Some(view) = self.view.upgrade() {
+                          view.set_factory(Some(&factory));
+                      }
+                      return;
+                  }""")
+          tweak("grid.rs", """            rows,
+                  })),
+              };
+              let zoom""", """            rows,
+                  })),
+                  parked: RefCell::new(None),
+              };
+              let zoom""")
+          tweak("main.rs", """    grid.set_widget_name("jwm-files-grid");""", """    let initialize_grid = Rc::new(initialize_grid);
+              grid.set_widget_name("jwm-files-grid");""")
+          tweak("main.rs", """        let (views, list, grid) = (views.downgrade(), list.downgrade(), grid.downgrade());
+                  view_toggle.connect_toggled""", """        let (views, list, grid) = (views.downgrade(), list.downgrade(), grid.downgrade());
+                  let initialize_grid = initialize_grid.clone();
+                  view_toggle.connect_toggled""")
+          tweak("main.rs", "find_in_folder::install(app, &window, find_bar.clone(), &state, &selection, &views);",
+                "find_in_folder::install(app, &window, find_bar.clone(), &state, &selection, &views, initialize_grid);")
+          tweak("find_in_folder.rs", "    views: glib::WeakRef<gtk::Stack>,",
+                "    views: glib::WeakRef<gtk::Stack>,\n    grid_initializer: Rc<crate::grid::GridInitializer>,")
+          tweak("find_in_folder.rs", "    views: &gtk::Stack,\n) -> Rc<Finder> {",
+                "    views: &gtk::Stack,\n    grid_initializer: Rc<crate::grid::GridInitializer>,\n) -> Rc<Finder> {")
+          tweak("find_in_folder.rs", "        views: views.downgrade(),",
+                "        views: views.downgrade(),\n        grid_initializer,")
+          tweak("find_in_folder.rs", "        let (entries, selection, scroll) = {", "        let (entries, prior, selection, scroll) = {")
+          tweak("find_in_folder.rs", """            browser.entries = entries.clone();
+                      (entries, selection, scroll.zip(browser.active_scan))""", """            let prior = std::mem::replace(&mut browser.entries, entries.clone());
+                      (entries, prior, selection, scroll.zip(browser.active_scan))""")
+          tweak("find_in_folder.rs", "        model.replace_filtered(entries.clone());", """        if model.n_items() > 1024 || entries.len() > 1024 {
+                      let list_active = self.views.upgrade().is_some_and(|views| {
+                          views.visible_child_name().as_deref() == Some("list")
+                      });
+                      if list_active {
+                          self.grid_initializer.park_hidden_factory();
+                          if !model.represents(&prior) || !Arc::ptr_eq(&state.borrow().entries, &entries) {
+                              return None;
+                          }
+                      }
+                  }
+                  model.replace_filtered(entries.clone());""")
+          assert sorted(p.name for p in root.iterdir() if p.name in ("main.rs","grid.rs","find_in_folder.rs"))==["find_in_folder.rs","grid.rs","main.rs"]
+          PRODUCTPY
+          git -C "$ws" diff --check
+          git -C "$ws" diff > "$proof/product-candidate.diff"
+          cp "$ws/crates/jwm_files/src/grid.rs" "$proof/product-grid.rs"
+          cp "$ws/crates/jwm_files/src/find_in_folder.rs" "$proof/product-finder.rs"
+          cp "$ws/crates/jwm_files/src/main.rs" "$proof/product-main.rs"
+          # The following switch exists only in the detached CI checkout to
+          # instrument baseline and candidate in the same exact release test.
+          python3 - "$ws/crates/jwm_files/src/find_in_folder.rs" <<'CONTROL'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          text=p.read_text()
+          old="            if list_active {"
+          assert text.count(old)==1
+          p.write_text(text.replace(old,'            if list_active && std::env::var("JWM_VISIBILITY_CASE").as_deref() != Ok("visited") {'))
+          CONTROL
           python3 - "$ws/$rel" <<'PY'
           from pathlib import Path
           import sys
@@ -59,7 +152,6 @@ jobs:
               let case = std::env::var("JWM_VISIBILITY_CASE").unwrap();
               let warmed = case != "cold";
               let parked = case == "parked";
-              let parked_factory = std::cell::RefCell::new(None);
               assert!(matches!(case.as_str(), "cold" | "visited" | "parked"));
               until(|| list.is_mapped() && !grid.is_mapped(), "initial list mapped");
               assert!(grid.factory().is_none());
@@ -90,15 +182,9 @@ jobs:
                   assert!(focus_at_grid());
                   action(&window, "win.show-list");
                   until(|| list.is_mapped() && !grid.is_mapped(), "grid hidden at nonzero anchor");
-                  if parked {
-                      *parked_factory.borrow_mut() = grid.factory();
-                      grid.set_factory(Option::<&gtk::ListItemFactory>::None);
-                  }
+                  assert!(grid.factory().is_some(), "ordinary toggles do not park the grid");
                   let dormant_scroll = adjust.value();
                   let mark = Instant::now();
-                  if parked {
-                      grid.set_factory(parked_factory.borrow().as_ref());
-                  }
                   action(&window, "win.show-grid");
                   until(|| grid.is_mapped() && focus_at_grid(), "grid restored focus");
                   let first_frame = Instant::now();
@@ -131,8 +217,7 @@ jobs:
               let dormant = grid.factory();
               let inactive_events = dormant.clone().map(counters);
               if parked {
-                  grid.set_factory(Option::<&gtk::ListItemFactory>::None);
-                  assert!(grid.factory().is_none());
+                  assert!(grid.factory().is_some(), "filter commit, not the tab toggle, will park the factory");
                   assert_eq!(grid.model().as_ref(), Some(selection.upcast_ref()));
               }
           ''')
@@ -166,10 +251,10 @@ jobs:
                   assert!(selection.select_item(target, true));
                   assert!(selection.is_selected(target));
                   let initial_bind = inactive_events.as_ref().unwrap()[1].get();
-                  let resumed = dormant.as_ref().unwrap();
+                  assert!(grid.factory().is_none());
                   let before = Instant::now();
-                  grid.set_factory(Some(resumed));
                   action(&window, "win.show-grid");
+                  assert_eq!(grid.factory().as_ref(), dormant.as_ref());
                   until(|| grid.is_mapped() &&
                       inactive_events.as_ref().unwrap()[1].get() > initial_bind,
                       "parked grid remaps using its original factory");
@@ -181,7 +266,7 @@ jobs:
               window.close();""")
           p.write_text(t)
           PY
-          test "$(git -C "$ws" diff --name-only)" = "$rel"
+          test "$(git -C "$ws" diff --name-only)" = "$(printf '%s\n' crates/jwm_files/src/find_in_folder.rs "$rel" crates/jwm_files/src/grid.rs crates/jwm_files/src/main.rs)"
           git -C "$ws" diff --check
           git -C "$ws" diff > "$proof/fixture-only.diff"
           bin="$(cargo test --locked --release --manifest-path "$ws/crates/jwm_files/Cargo.toml" --target-dir "$root/target" \
