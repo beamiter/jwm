@@ -80,10 +80,8 @@ impl Store {
         self.remember_source(
             space,
             "local",
-            root_path,
-            &root.identity,
-            target,
-            &file_identity,
+            (root_path, &root.identity),
+            (target, &file_identity),
             opened,
         )
     }
@@ -107,10 +105,8 @@ impl Store {
         self.remember_source(
             space,
             "sftp",
-            root.as_bytes(),
-            &[],
-            uri.as_bytes(),
-            &[],
+            (root.as_bytes(), &[]),
+            (uri.as_bytes(), &[]),
             opened,
         )
     }
@@ -119,10 +115,8 @@ impl Store {
         &mut self,
         space: SpaceId,
         kind: &str,
-        root: &[u8],
-        root_identity: &[u8],
-        target: &[u8],
-        file_identity: &[u8],
+        (root, root_identity): (&[u8], &[u8]),
+        (target, file_identity): (&[u8], &[u8]),
         opened: i64,
     ) -> Result<()> {
         if opened <= 0 {
@@ -285,7 +279,7 @@ mod tests {
         );
         store.revoke_root(space, &root.path).unwrap();
         assert!(store.recent_sources(space).unwrap().is_empty());
-        store.allow_root(space, &root.path, &vec![2; 33]).unwrap();
+        store.allow_root(space, &root.path, &[2; 33]).unwrap();
         assert!(store.recent_sources(space).unwrap().is_empty());
         let remote = "sftp://user@host/reports";
         store.add_remote_source(space, remote).unwrap();

@@ -99,6 +99,10 @@ type Result<T> = std::result::Result<T, TextWorkspaceError>;
 /// Save a local interactive source after checking the editor's exact baseline.
 /// If it was collected, update the live binding while preserving its document ID,
 /// collections and previously captured versions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The public workspace save API must verify the grant and the editor's exact baseline"
+)]
 pub fn save_edited_text(
     store: &mut Store,
     space: SpaceId,
