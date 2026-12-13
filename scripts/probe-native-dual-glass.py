@@ -380,7 +380,10 @@ def capture_volume_track(head):
     ipc("command", "control_center")
     try:
         assert ipc("query", "get_system_ui") == {"active": True, "kind": "control_center"}
-        for attempt in range(23):
+        # Leave the wheel over the non-adjustment card title. The cursor was
+        # measured in the Notifications row before opening this same card.
+        private_move(0, -100)
+        for attempt in range(25):
             time.sleep(.30)
             screenshot = out / f"{head}-volume-track-{attempt}.png"
             command("grim", "-s", "1.5", "-o", head, str(screenshot))
@@ -402,19 +405,17 @@ def capture_volume_track(head):
                                "volume_label": {k: int(label[k]) for k in ("left","top","width","height")},
                                "volume_percent": {k: int(suffixes[0][k]) for k in ("left","top","width","height")},
                                "fixture_state": expected, "navigation_steps": attempt,
-                               "navigation_route": "initial" if not attempt else ("wheel" if attempt <= 4 else "keyboard")}
+                               "navigation_route": "initial" if not attempt else "private-wheel-over-title"}
                     (out/"volume-calibration.json").write_text(json.dumps(receipt, indent=2)+"\n")
                     return receipt
-            if attempt < 4:
-                # Both directions; fixed pointer starts on a non-adjustment row.
-                private_input("wheel -1" if attempt < 2 else "wheel 1")
-            elif attempt < 22:
-                command("wtype", "-k", "Down")
+            if attempt < 24:
+                private_input("wheel -1")
             assert json.loads(state.read_text()) == expected, "navigation unexpectedly wrote fixture audio"
         raise RuntimeError("could not prove 75% and Volume were rendered in the same native right-output row")
     finally:
         ipc("command", "control_center")
         assert not ipc("query", "get_system_ui")["active"]
+        private_move(0, 100)
         assert json.loads(state.read_text()) == expected
 
 
