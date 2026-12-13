@@ -511,7 +511,7 @@ pub enum ListKind {
 impl ListKind {
     fn title(self) -> &'static str {
         match self {
-            Self::Notifications => "\u{f0f3}  NOTIFICATIONS",
+            Self::Notifications => "!  NOTIFICATIONS",
             Self::Clipboard => "\u{f0ea}  CLIPBOARD",
             Self::Wifi => "\u{f1eb}  WI-FI",
             Self::Bluetooth => "\u{f293}  BLUETOOTH",
@@ -548,7 +548,7 @@ impl ListKind {
         }
         match self {
             Self::Notifications => {
-                "Click/Enter  activate    \u{f060}/\u{f061} 1-6  action    d  dismiss    c  clear    Esc"
+                "Esc close   Click/Enter open   Left/Right or 1-6 action   d dismiss   c clear"
             }
             Self::Clipboard => {
                 "type  filter    Click/Enter  copy    Del  forget    Ctrl+Del  clear all    Esc  close"
@@ -5630,6 +5630,11 @@ impl SystemUiState {
                     icons,
                     hint: if forget_armed {
                         "d / middle-click  confirm forget    Esc  close".to_string()
+                    } else if matches!(kind, ListKind::Notifications)
+                        && prompt.is_none()
+                        && rows.is_empty()
+                    {
+                        "Esc  close".to_string()
                     } else {
                         kind.hint(prompt.as_ref()).to_string()
                     },
@@ -8940,6 +8945,26 @@ mod tests {
         let items = bare.overlay_parts().items;
         assert!(!items.iter().any(|row| row.contains("Battery")));
         assert!(!items.iter().any(|row| row.contains("Power Profile")));
+    }
+
+    #[test]
+    fn notifications_use_font_independent_title_and_relevant_keys() {
+        let empty = SystemUiState::notification_center(
+            &crate::jwm::features::NotificationCenter::default(),
+            3_000,
+        )
+        .overlay_parts();
+        assert_eq!(empty.title, "!  NOTIFICATIONS");
+        assert_eq!(empty.hint, "Esc  close");
+        assert!(empty.items.iter().any(|row| row.contains("No notifications")));
+
+        let populated =
+            SystemUiState::notification_center(&center_with_actions(), 3_000).overlay_parts();
+        assert!(populated.hint.is_ascii());
+        assert!(populated.hint.starts_with("Esc close"));
+        for key in ["Click/Enter", "Left/Right", "1-6", "d dismiss", "c clear"] {
+            assert!(populated.hint.contains(key), "missing {key}");
+        }
     }
 
     fn center_with_actions() -> crate::jwm::features::NotificationCenter {
