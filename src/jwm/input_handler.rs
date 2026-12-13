@@ -542,6 +542,17 @@ impl Jwm {
         }
         backend.compositor_set_system_ui(active.then(|| {
             let mut parts = self.features.system_ui.overlay_parts();
+            if self.features.system_ui.is_control_center() {
+                let config = CONFIG.load();
+                let mut has_glyph =
+                    crate::backend::compositor_font::ui_glyph_coverage(config.system_ui_font());
+                for item in &mut parts.items {
+                    crate::jwm::features::shell_hub::use_shell_hub_route_icon_fallback(
+                        item,
+                        &mut has_glyph,
+                    );
+                }
+            }
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
             }
