@@ -39,18 +39,21 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/integrated-glass-x11-narrow.yml scripts/probe-native-dnd-narrow.py)"
-          test "$(git show -s --format=%P HEAD)" = "38d1a804f4cd599d0ef74fdc4fd34da1ea937ad3 3101945df8fb620c41985a075392c1585f940d79"
+          test "$(git show -s --format=%P HEAD)" = "0c344ad171df9fac5a6fb2bbc7adfec1f72c6ea5 161e60e77e36bd0729d9054332d974bf817a8de7"
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
           product="$RUNNER_TEMP/glass-x11-product"
           target="$RUNNER_TEMP/glass-x11-target"
           receipt="$RUNNER_TEMP/dnd-switch"
           mkdir -p "$receipt"
-          git merge-base --is-ancestor "3101945df8fb620c41985a075392c1585f940d79" HEAD
-          git worktree add --detach "$product" "3101945df8fb620c41985a075392c1585f940d79"
-          test "$(git -C "$product" rev-parse HEAD)" = "3101945df8fb620c41985a075392c1585f940d79"
-          test "$(git -C "$product" rev-parse HEAD^)" = "037f2040b215b68b76d52b479f2d94eef321b5b3"
-          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "2471524445d8b9637b3bff81f2b159886a07a2e8"
+          git merge-base --is-ancestor "161e60e77e36bd0729d9054332d974bf817a8de7" HEAD
+          git worktree add --detach "$product" "161e60e77e36bd0729d9054332d974bf817a8de7"
+          test "$(git -C "$product" rev-parse HEAD)" = "161e60e77e36bd0729d9054332d974bf817a8de7"
+          test "$(git -C "$product" rev-parse HEAD^)" = "5cd79b8fbe2554f9777fb85b2746b111c63c0dd6"
+          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "66ea446d9216fa0c3d8aedad456745da276b0e2b"
           test -z "$(git -C "$product" status --porcelain)"
+          test -z "$(git -C "$product" diff --name-only HEAD^ HEAD -- .github/workflows crates/jwm_apps)"
+          git -C "$product" diff --check HEAD^ HEAD
+          (cd "$product"; cargo fmt --all --check)
           { git -C "$product" rev-parse HEAD^; git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; } > "$receipt/exact-product.txt"
           python3 -m py_compile scripts/probe-native-dnd-narrow.py
           cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib dnd_switch_decoration_stays_in_its_row_and_leaves_room_for_text
