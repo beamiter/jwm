@@ -27,7 +27,7 @@ jobs:
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
           baseline=f1b5f5ee98d88eef7d382fc7429a6010a575251b
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^)" = "5f3097c70e2e80879fb94a6708fed6f8885c68c3"
+          test "$(git rev-parse HEAD^)" = "d04ce86e877e72cf9178c81eeee3cb599847f8de"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$master^")" = "$baseline"
@@ -97,13 +97,24 @@ jobs:
                   list.unselect_all();
                   list.select_row(list.row_at_index(0).as_ref());
                   let preview: gtk::TextView = find("jwm-knowledge-source-preview-text").downcast().unwrap();
+                  let detail: gtk::Label = find("jwm-knowledge-source-preview-detail").downcast().unwrap();
                   until(|| {
                       let b=preview.buffer();
-                      preview.is_mapped() && b.text(&b.start_iter(),&b.end_iter(),true).contains(tail)
-                  },"reader contains tail beyond search");
+                      preview.is_mapped() && detail.text().contains("预览前 128 KiB")
+                          && b.text(&b.start_iter(),&b.end_iter(),true).contains(prefix)
+                  },"bounded preview shows prefix and coverage");
                   let b=preview.buffer();
-                  assert!(b.text(&b.start_iter(),&b.end_iter(),true).contains(prefix));
-                  println!("knowledge-coverage indexed_prefix_hit=true tail_search_miss=true scope_visible=true preview_contains_both=true bytes={}",content.len());
+                  assert!(!b.text(&b.start_iter(),&b.end_iter(),true).contains(tail));
+                  list.emit_by_name::<()>("row-activated", &[&list.row_at_index(0).unwrap()]);
+                  let reader: gtk::TextView = find("jwm-knowledge-reader").downcast().unwrap();
+                  until(|| {
+                      let b=reader.buffer();
+                      reader.is_mapped() && b.text(&b.start_iter(),&b.end_iter(),true).contains(tail)
+                  },"full reader contains tail beyond both preview and search");
+                  let b=reader.buffer();
+                  let displayed=b.text(&b.start_iter(),&b.end_iter(),true);
+                  assert!(displayed.contains(prefix));
+                  println!("knowledge-coverage indexed_prefix_hit=true tail_search_miss=true scope_visible=true bounded_preview=true full_reader_contains_both=true bytes={}",content.len());
                   window.destroy();
               }
           RS
@@ -127,7 +138,7 @@ jobs:
               timeout 90s dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
               "$exe" knowledge_ui::search::tests::diagnostic_knowledge_distinguishes_index_from_reader_span --exact --ignored --nocapture \
               | tee "$evidence/trial-$trial.txt"
-            grep -F 'knowledge-coverage indexed_prefix_hit=true tail_search_miss=true scope_visible=true preview_contains_both=true' "$evidence/trial-$trial.txt"
+            grep -F 'knowledge-coverage indexed_prefix_hit=true tail_search_miss=true scope_visible=true bounded_preview=true full_reader_contains_both=true' "$evidence/trial-$trial.txt"
             grep -F '1 passed; 0 failed' "$evidence/trial-$trial.txt"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
