@@ -1,4 +1,4 @@
-name: Attribute full directory readiness with paired native scan traces
+name: Revalidate bounded Files metadata hydration on exact current master
 on:
   pull_request:
     paths:
@@ -9,7 +9,7 @@ jobs:
   native-files-scaling:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -24,10 +24,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          master=55fdcbe3b502871ac400e7bdbf42fb336f743578
+          master=dacb3d8bbc4b5fc8fbba390f1872f0a286503c78
           diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^1)" = "f7aa54fe134ef006cdc3fda6b034244627c29544"
+          test "$(git rev-parse HEAD^1)" = "adf651654201c41aead78efc39f9f5a4dd9c76d4"
           test "$(git rev-parse HEAD^2)" = "$master"
           test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 xdotool
@@ -156,6 +156,17 @@ jobs:
                   events.put(None)
 
 
+          def process_resources(pid):
+              root = Path("/proc") / str(pid)
+              stats = (root / "stat").read_text().rsplit(")", 1)[1].split()
+              status = (root / "status").read_text()
+              hwm = [line.split()[1] for line in status.splitlines() if line.startswith("VmHWM:")]
+              if len(hwm) != 1:
+                  raise RuntimeError("missing process high-water mark")
+              return {"cpu_us": round((int(stats[11])+int(stats[12]))*1_000_000/os.sysconf("SC_CLK_TCK")),
+                      "peak_rss_kib": int(hwm[0])}
+          
+          
           def trial(binary, directory, target, profiles, log, n, arm, pair):
               nonce = secrets.token_hex(8)
               start, end = f"000000-start-{nonce}", f"000000-target-{nonce}"
@@ -166,8 +177,7 @@ jobs:
                         "return_attempts": 0, "arm": arm, "pair": pair}
               env = os.environ.copy()
               env.pop("JWM_FILE_LIST_TRACE", None)
-              if arm == "B":
-                  env["JWM_FILE_LIST_TRACE"] = "1"
+              env["JWM_FILE_LIST_TRACE"] = "1"
               profile = profiles / nonce
               for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
                           "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMPDIR"):
@@ -241,6 +251,7 @@ jobs:
                       if win is None:
                           raise RuntimeError("exact native Files listing window was not confirmed in four seconds")
                       stamp("window_identity")
+                      sample["commit_resources"] = process_resources(child.pid)
                       checked("xdotool", "windowfocus", "--sync", win)
                       observed = checked("xdotool", "getwindowfocus")
                       actual_pid = int(checked("xdotool", "getwindowpid", observed))
@@ -283,10 +294,12 @@ jobs:
                   start_path.unlink()
                   end_path.unlink()
               try:
-                  if not sample.get("error") and arm == "B":
+                  if not sample.get("error"):
                       sample["trace"] = load_source_trace(log, n)
-                  elif arm != "B" and "files-list-scan " in log.read_text(encoding="utf-8"):
-                      raise ValueError("trace leaked into a control arm")
+                      expected = arm == "B" and n == 100_000
+                      active = log.read_text(encoding="utf-8").count("files-list-tail-two-worker active=true")
+                      if active != int(expected):
+                          raise ValueError(f"unexpected active helper count: {active}; expected {expected}")
               except Exception as err:
                   sample["error"] = str(err)
               return sample
@@ -295,6 +308,7 @@ jobs:
           def main():
               p = argparse.ArgumentParser()
               p.add_argument("binary", type=Path)
+              p.add_argument("candidate_binary", type=Path)
               p.add_argument("product_sha")
               p.add_argument("output", type=Path)
               p.add_argument("--samples", type=int, default=30)
@@ -302,7 +316,9 @@ jobs:
               if not 30 <= args.samples <= 100 or not re.fullmatch("[0-9a-f]{40}", args.product_sha):
                   p.error("expected 30–100 samples and exact master SHA")
               verify_private()
+              assert len(os.sched_getaffinity(0)) == 4
               binary = args.binary.resolve(strict=True)
+              candidate_binary = args.candidate_binary.resolve(strict=True)
               out = args.output.resolve()
               out.mkdir(parents=True, exist_ok=True)
               logs = out / "child-logs"
@@ -310,6 +326,7 @@ jobs:
               doc = {"schema": "jwm-files-production-startup-v3", "product_sha": args.product_sha,
                      "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                      "conditions": "private-x11,release,fresh-process,warm-filesystem,diagnostic-paint-hook",
+                     "candidate_binary_sha256": hashlib.sha256(candidate_binary.read_bytes()).hexdigest(),
                      "samples_per_size": args.samples, "trials": []}
               with tempfile.TemporaryDirectory(prefix="jwm-files-startup-") as tmp:
                   root = Path(tmp).resolve()
@@ -331,7 +348,7 @@ jobs:
                       rng.shuffle(sizes)
                       for size in sizes:
                           for arm in orders[(i + (size == 100_000)) % len(orders)]:
-                              row = trial(binary, folders[size], target, root / "profiles",
+                              row = trial(candidate_binary if arm == "B" else binary, folders[size], target, root / "profiles",
                                           logs / f"{i:02d}-{size}-{arm}.log", size, arm, i)
                               doc["trials"].append(row)
                               (out / "trials.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
@@ -462,7 +479,11 @@ jobs:
                           return ev[end]["observed_monotonic_ns"]-ev[start]["observed_monotonic_ns"]
                       effects[metric] = {arm: round(statistics.median(
                           (sample(j,arm)/sample(j,"A")-1)*100 for j in range(count)),3) for arm in ("alias","B")}
-                  out[n] = {"paired_available": True, "traced_phases": phases, "paired_median_pct": effects}
+                  resource_delta = {k: {arm: statistics.median(
+                  by_key[(j,arm)]["commit_resources"][k]-by_key[(j,"A")]["commit_resources"][k] for j in range(count))
+                  for arm in ("alias","B")} for k in ("cpu_us","peak_rss_kib")}
+              out[n] = {"paired_available": True, "traced_phases": phases,
+                        "paired_median_pct": effects, "resource_delta_vs_baseline": resource_delta}
               return out
           TRACE_PY
           cp "$proof/startup_probe.rs" "$ws/crates/jwm_files/src/startup_probe.rs"
@@ -477,18 +498,33 @@ jobs:
           git -C "$ws" diff --check
           test "$(git -C "$ws" status --porcelain | wc -l)" -eq 2
           git -C "$ws" diff > "$proof/diagnostic-hook.diff"
+          rel=crates/jwm_file_core/src/local/progressive.rs
+          candidate=4286d8723fcbd9b4e37f8f40e2693bdf78949f24
+          old_blob=3f102cf8e48d5fcc259b71edb36980a24fe437fa
+          new_blob=28f66946ffb5d665199b5c04c9bc8346eb5e5198
+          test "$(git rev-parse "$master:$rel")" = "$old_blob"
+          test "$(git rev-parse "$candidate:$rel")" = "$new_blob"
+          (cd "$ws/crates/jwm_files"; cargo build --locked --release --bin jwm-files --target-dir "$root/target")
+          cp "$root/target/release/jwm-files" "$root/jwm-files-baseline"
+          git show "$candidate:$rel" > "$ws/$rel"
+          test "$(git -C "$ws" hash-object "$rel")" = "$new_blob"
+          git -C "$ws" diff --check
+          git -C "$ws" diff -- "$rel" > "$proof/helper.diff"
+          (cd "$ws/crates/jwm_file_core"; cargo test --locked --lib --target-dir "$root/core-test") | tee "$proof/core-test.log"
           (cd "$ws/crates/jwm_files"; cargo build --locked --release --bin jwm-files --target-dir "$root/target")
           bin="$root/target/release/jwm-files"
-          test -x "$bin"
-          sha256sum "$bin" > "$proof/binary.sha256"
+          sha256sum "$root/jwm-files-baseline" "$bin" > "$proof/binary.sha256"
+          test "$(cut -d ' ' -f 1 "$proof/binary.sha256" | sort -u | wc -l)" -eq 2
+          cpus="$(python3 -c 'import os; a=sorted(os.sched_getaffinity(0)); assert len(a)>=4; print(",".join(map(str,a[:4])))')"
+          printf '%s\n' "$candidate" "$old_blob" "$new_blob" "$cpus" >> "$proof/provenance.txt"
           env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
-            GDK_BACKEND=x11 GTK_A11Y=none timeout 24m dbus-run-session -- \
+            GDK_BACKEND=x11 GTK_A11Y=none timeout 24m taskset -c "$cpus" dbus-run-session -- \
             xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -noreset' \
             bash -c 'set -euo pipefail; export JWM_STARTUP_OWNED_DISPLAY="$DISPLAY"; exec python3 "$@"' \
-            bash "$proof/driver.py" "$bin" "$master" "$proof"
+            bash "$proof/driver.py" "$root/jwm-files-baseline" "$bin" "$master" "$proof"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-native-cli-paired-scan-attribution
+          name: files-native-cli-bounded-tail-exact-master
           path: ${{ runner.temp }}/files-startup/proof
           if-no-files-found: warn
