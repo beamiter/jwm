@@ -392,12 +392,20 @@ fn knowledge_video_restores_nondefault_embedded_tracks_and_exact_ab_range() {
         check_events(&reopened);
         reopened.is_paused() && !reopened.knowledge_media_pending()
     });
-    assert_eq!(
-        reopened
-            .verified_media_position_ns(reopened_generation)
-            .unwrap(),
-        1_200_000_000
-    );
+    // Sample across six frame periods. A transient exact first reading can
+    // otherwise hide a clock that continues to advance while paused.
+    let restored = Instant::now();
+    until(&reopened, "hold the paused citation at A", || {
+        check_events(&reopened);
+        assert!(reopened.is_paused());
+        assert_eq!(
+            reopened
+                .verified_media_position_ns(reopened_generation)
+                .unwrap(),
+            1_200_000_000
+        );
+        restored.elapsed() >= Duration::from_millis(240)
+    });
     assert_eq!(
         reopened
             .verified_media_timeline(reopened_generation)
@@ -407,4 +415,12 @@ fn knowledge_video_restores_nondefault_embedded_tracks_and_exact_ab_range() {
     assert_eq!(reopened.repeat_markers(), (Some(1.2), Some(2.2)));
     assert_eq!(reopened.selected_audio(), 1);
     assert_eq!(reopened.selected_subtitle(), Some(1));
+    reopened.play().unwrap();
+    until(&reopened, "advance after explicit play", || {
+        check_events(&reopened);
+        reopened.is_playing()
+            && reopened
+                .verified_media_position_ns(reopened_generation)
+                .is_ok_and(|ns| (1_200_000_001..2_200_000_000).contains(&ns))
+    });
 }
