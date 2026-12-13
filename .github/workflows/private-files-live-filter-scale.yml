@@ -1,0 +1,341 @@
+name: Verify the same Files projection-only candidate in native X11
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/private-files-live-filter-scale.yml'
+permissions:
+  contents: read
+jobs:
+  wayland-tail:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Count GTK factory lifecycle events with and without the hidden icon factory
+        shell: bash
+        env:
+          EXACT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          master=dad882e0906c8728571eb4ade23c840c7a5fd513
+          diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
+          test "$(git rev-parse HEAD)" = "$EXACT"
+          test "$(git show -s --format=%P HEAD)" = "6dac7dd5a30a50b88568c7565cb8a9c58191f483"
+          git merge-base --is-ancestor "$master" HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
+          test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 fonts-noto-cjk
+          root="$RUNNER_TEMP/files-filter-visibility"
+          ws="$root/source"
+          proof="$root/proof"
+          mkdir -p "$proof"
+          git worktree add --detach "$ws" "$master"
+          test "$(git -C "$ws" rev-parse HEAD)" = "$master"
+          test -z "$(git -C "$ws" status --porcelain)"
+          printf '%s\n' "$master" "$EXACT" > "$proof/source.txt"
+          rustc -Vv >> "$proof/source.txt"
+          pkg-config --modversion gtk4 >> "$proof/source.txt"
+          rel=crates/jwm_files/src/find_selection_acceptance/live_filter_bench.rs
+          python3 - "$ws/crates/jwm_files/src" <<'PRODUCTPY'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1])
+          def tweak(p,a,b):
+              p=root/p
+              text=p.read_text()
+              assert text.count(a)==1,(p,a)
+              p.write_text(text.replace(a,b))
+          tweak("grid.rs", "    pending: RefCell<Option<PendingGrid>>,",
+                "    pending: RefCell<Option<PendingGrid>>,\n    parked: RefCell<Option<gtk::ListItemFactory>>,")
+          tweak("grid.rs", """impl GridInitializer {
+              pub(crate) fn initialize(&self) {""", """impl GridInitializer {
+              pub(crate) fn park_hidden_factory(&self) {
+                  let Some(view) = self.view.upgrade() else {
+                      return;
+                  };
+                  if view.is_mapped() || self.parked.borrow().is_some() {
+                      return;
+                  }
+                  let Some(factory) = view.factory() else {
+                      return;
+                  };
+                  // Retain the controllers and factory but not their widgets.
+                  // Leave the shared model, selection and adjustment attached.
+                  *self.parked.borrow_mut() = Some(factory);
+                  view.set_factory(Option::<&gtk::ListItemFactory>::None);
+              }
+
+              pub(crate) fn initialize(&self) {
+                  let parked = self.parked.take();
+                  if let Some(factory) = parked {
+                      if let Some(view) = self.view.upgrade() {
+                          view.set_factory(Some(&factory));
+                      }
+                      return;
+                  }""")
+          tweak("grid.rs", """            rows,
+                  })),
+              };
+              let zoom""", """            rows,
+                  })),
+                  parked: RefCell::new(None),
+              };
+              let zoom""")
+          tweak("main.rs", """    grid.set_widget_name("jwm-files-grid");""", """    let initialize_grid = Rc::new(initialize_grid);
+              grid.set_widget_name("jwm-files-grid");""")
+          tweak("main.rs", """        let (views, list, grid) = (views.downgrade(), list.downgrade(), grid.downgrade());
+                  view_toggle.connect_toggled""", """        let (views, list, grid) = (views.downgrade(), list.downgrade(), grid.downgrade());
+                  let initialize_grid = initialize_grid.clone();
+                  view_toggle.connect_toggled""")
+          tweak("main.rs", "find_in_folder::install(app, &window, find_bar.clone(), &state, &selection, &views);",
+                "find_in_folder::install(app, &window, find_bar.clone(), &state, &selection, &views, initialize_grid);")
+          tweak("find_in_folder.rs", "    views: glib::WeakRef<gtk::Stack>,",
+                "    views: glib::WeakRef<gtk::Stack>,\n    grid_initializer: Rc<crate::grid::GridInitializer>,")
+          tweak("find_in_folder.rs", "    views: &gtk::Stack,\n) -> Rc<Finder> {",
+                "    views: &gtk::Stack,\n    grid_initializer: Rc<crate::grid::GridInitializer>,\n) -> Rc<Finder> {")
+          tweak("find_in_folder.rs", "        views: views.downgrade(),",
+                "        views: views.downgrade(),\n        grid_initializer,")
+          tweak("find_in_folder.rs", "        let (entries, selection, scroll) = {", "        let (entries, prior, selection, scroll) = {")
+          tweak("find_in_folder.rs", """            browser.entries = entries.clone();
+                      (entries, selection, scroll.zip(browser.active_scan))""", """            let prior = std::mem::replace(&mut browser.entries, entries.clone());
+                      (entries, prior, selection, scroll.zip(browser.active_scan))""")
+          tweak("find_in_folder.rs", "        model.replace_filtered(entries.clone());", """        if model.n_items() > 1024 || entries.len() > 1024 {
+                      let list_active = self.views.upgrade().is_some_and(|views| {
+                          views.visible_child_name().as_deref() == Some("list")
+                      });
+                      if list_active {
+                          self.grid_initializer.park_hidden_factory();
+                          if !model.represents(&prior) || !Arc::ptr_eq(&state.borrow().entries, &entries) {
+                              return None;
+                          }
+                      }
+                  }
+                  model.replace_filtered(entries.clone());""")
+          assert sorted(p.name for p in root.iterdir() if p.name in ("main.rs","grid.rs","find_in_folder.rs"))==["find_in_folder.rs","grid.rs","main.rs"]
+          PRODUCTPY
+          git -C "$ws" diff --check
+          git -C "$ws" diff > "$proof/product-candidate.diff"
+          cp "$ws/crates/jwm_files/src/grid.rs" "$proof/product-grid.rs"
+          cp "$ws/crates/jwm_files/src/find_in_folder.rs" "$proof/product-finder.rs"
+          cp "$ws/crates/jwm_files/src/main.rs" "$proof/product-main.rs"
+          # The following switch exists only in the detached CI checkout to
+          # instrument baseline and candidate in the same exact release test.
+          python3 - "$ws/crates/jwm_files/src/find_in_folder.rs" <<'CONTROL'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          text=p.read_text()
+          old="            if list_active {"
+          assert text.count(old)==1
+          p.write_text(text.replace(old,'            if list_active && std::env::var("JWM_VISIBILITY_CASE").as_deref() != Ok("visited") {'))
+          CONTROL
+          python3 - "$ws/$rel" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          t=p.read_text()
+          def tweak(a,b):
+              global t
+              assert t.count(a)==1,a
+              t=t.replace(a,b)
+          tweak("    const TOTAL: u32 = 10_000;", "    const TOTAL: u32 = 100_000;")
+          tweak('    let (_, selection, model) = primary(&window);',
+          '''    let (list, selection, model) = primary(&window);
+              let grid: gtk::GridView = named(&window, "jwm-files-grid");
+              let case = std::env::var("JWM_VISIBILITY_CASE").unwrap();
+              let warmed = case != "cold";
+              let parked = case == "parked";
+              assert!(matches!(case.as_str(), "cold" | "visited" | "parked"));
+              until(|| list.is_mapped() && !grid.is_mapped(), "initial list mapped");
+              assert!(grid.factory().is_none());
+              if warmed {
+                  action(&window, "win.show-grid");
+                  until(|| grid.is_mapped() && grid.factory().is_some(), "real grid first map");
+                  action(&window, "win.show-list");
+                  until(|| list.is_mapped() && !grid.is_mapped(), "return to list");
+              }
+              assert_eq!(grid.factory().is_some(), warmed);
+
+              if warmed {
+                  // Do not change the filter here: this isolates the toggle
+                  // penalty and exact grid anchor from model replacement.
+                  action(&window, "win.show-grid");
+                  until(|| grid.is_mapped() && grid.vadjustment().is_some_and(|a| a.upper() > a.page_size() * 5.0),
+                        "grid mapped with non-trivial scroll range");
+                  let adjust = grid.vadjustment().unwrap();
+                  let middle = (model.n_items() / 2).to_variant();
+                  gtk::prelude::WidgetExt::activate_action(&grid, "list.scroll-to-item", Some(&middle)).unwrap();
+                  until(|| adjust.value() > adjust.page_size() * 3.0, "grid scrolled to middle");
+                  let before = adjust.value();
+                  let selected_before = selected(&selection,&model);
+                  let focus_at_grid = || {
+                      gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|w|
+                          w == grid.clone().upcast::<gtk::Widget>() || w.is_ancestor(&grid))
+                  };
+                  assert!(focus_at_grid());
+                  action(&window, "win.show-list");
+                  until(|| list.is_mapped() && !grid.is_mapped(), "grid hidden at nonzero anchor");
+                  assert!(grid.factory().is_some(), "ordinary toggles do not park the grid");
+                  let dormant_scroll = adjust.value();
+                  let mark = Instant::now();
+                  action(&window, "win.show-grid");
+                  until(|| grid.is_mapped() && focus_at_grid(), "grid restored focus");
+                  let first_frame = Instant::now();
+                  while first_frame.elapsed() < Duration::from_millis(70) {
+                      if !glib::MainContext::default().iteration(false) {
+                          std::thread::sleep(Duration::from_millis(1));
+                      }
+                  }
+                  let restored = adjust.value();
+                  assert_eq!(selected(&selection,&model),selected_before);
+                  println!("grid-anchor case={case} before={before:.3} dormant={dormant_scroll:.3} after={restored:.3} mapped_and_focused=1 total_us={}",mark.elapsed().as_micros());
+                  action(&window, "win.show-list");
+                  until(|| list.is_mapped() && !grid.is_mapped(), "list restored after anchor proof");
+              }
+
+              fn counters(f: gtk::ListItemFactory) -> std::rc::Rc<[std::cell::Cell<u32>; 4]> {
+                  let f = f.downcast::<gtk::SignalListItemFactory>().unwrap();
+                  let c = std::rc::Rc::new(std::array::from_fn(|_| std::cell::Cell::new(0)));
+                  let a = c.clone();
+                  f.connect_setup(move |_,_| a[0].set(a[0].get()+1));
+                  let a = c.clone();
+                  f.connect_bind(move |_,_| a[1].set(a[1].get()+1));
+                  let a = c.clone();
+                  f.connect_unbind(move |_,_| a[2].set(a[2].get()+1));
+                  let a = c.clone();
+                  f.connect_teardown(move |_,_| a[3].set(a[3].get()+1));
+                  c
+              }
+              let primary_events = counters(list.factory().unwrap());
+              let dormant = grid.factory();
+              let inactive_events = dormant.clone().map(counters);
+              if parked {
+                  assert!(grid.factory().is_some(), "filter commit, not the tab toggle, will park the factory");
+                  assert_eq!(grid.model().as_ref(), Some(selection.upcast_ref()));
+              }
+          ''')
+          tweak('            let start = Instant::now();',
+          '''            for count in primary_events.iter().chain(inactive_events.iter().flat_map(|x| x.iter())) {
+                          count.set(0);
+                      }
+                      let start = Instant::now();''')
+          tweak('            let usable = start.elapsed();',
+          '''            let usable = start.elapsed();
+                      // Give both factories a bounded, identical frame budget
+                      // after the selection-model commit, without extending
+                      // the original interactive latency clock.
+                      let stamp = Instant::now();
+                      while stamp.elapsed() < Duration::from_millis(65) {
+                          if !context.iteration(false) {
+                              std::thread::sleep(Duration::from_millis(1));
+                          }
+                      }
+                      assert!(list.is_mapped() && !grid.is_mapped());
+                      let observed: [u32;4] = std::array::from_fn(|i| primary_events[i].get());
+                      let inactive: [u32;4] = std::array::from_fn(|i| inactive_events.as_ref().map_or(0, |x| x[i].get()));
+                      assert!(observed[1] > 0);
+                      if sample != 0 {
+                          println!("visible-events kind={kind} sample={sample} case={case} list={observed:?} hidden={inactive:?}");
+                      }''')
+          tweak("    window.close();",
+          r"""    if parked {
+                  let target = model.n_items() / 2;
+                  let name = model.native_name_at(target).unwrap();
+                  assert!(selection.select_item(target, true));
+                  assert!(selection.is_selected(target));
+                  let initial_bind = inactive_events.as_ref().unwrap()[1].get();
+                  assert!(grid.factory().is_none());
+                  let before = Instant::now();
+                  action(&window, "win.show-grid");
+                  assert_eq!(grid.factory().as_ref(), dormant.as_ref());
+                  until(|| grid.is_mapped() &&
+                      inactive_events.as_ref().unwrap()[1].get() > initial_bind,
+                      "parked grid remaps using its original factory");
+                  assert!(selection.is_selected(target));
+                  assert_eq!(model.native_name_at(target).as_ref(), Some(&name));
+                  assert_eq!(grid.model().as_ref(), Some(selection.upcast_ref()));
+                  println!("visible-grid-resume selection_exact=1 resume_us={}", before.elapsed().as_micros());
+              }
+              window.close();""")
+          p.write_text(t)
+          PY
+          test "$(git -C "$ws" diff --name-only)" = "$(printf '%s\n' crates/jwm_files/src/find_in_folder.rs "$rel" crates/jwm_files/src/grid.rs crates/jwm_files/src/main.rs)"
+          git -C "$ws" diff --check
+          git -C "$ws" diff > "$proof/fixture-only.diff"
+          bin="$(cargo test --locked --release --manifest-path "$ws/crates/jwm_files/Cargo.toml" --target-dir "$root/target" \
+              --bin jwm-files --no-run --message-format=json | python3 -c '
+          import json,sys
+          items=[json.loads(line) for line in sys.stdin]
+          names=[r["executable"] for r in items if r.get("reason")=="compiler-artifact" and r["target"]["name"]=="jwm-files" and r["profile"]["test"] and r.get("executable")]
+          for r in items:
+              if r.get("reason")=="compiler-message" and r["message"].get("rendered"):
+                  sys.stderr.write(r["message"]["rendered"])
+          assert len(names)==1,names
+          print(names[0])')"
+          sha256sum "$bin" > "$proof/binary.sha256"
+          "$bin" --list | grep -E 'large_filter_swaps_retire_old_rows_and_respect_reentrant_navigation|initializing_grid_is' > "$proof/related-tests.txt"
+          grep -q large_filter_swaps_retire_old_rows_and_respect_reentrant_navigation "$proof/related-tests.txt"
+          env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
+            GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            "$bin" large_filter_swaps_retire_old_rows_and_respect_reentrant_navigation --nocapture |
+            tee "$proof/reentrant-model.log"
+          grep -Eq 'test result: ok. 1 passed' "$proof/reentrant-model.log"
+          "$bin" --list | grep native_live_filter_timing > "$proof/test.txt"
+          test "$(wc -l < "$proof/test.txt")" -eq 1
+          testname="$(cut -d' ' -f1 "$proof/test.txt" | sed 's/:$//')"
+          for pair in 0 1 2; do
+            if test "$pair" = 0; then cases=(cold visited parked)
+            elif test "$pair" = 1; then cases=(visited parked cold)
+            else cases=(parked cold visited)
+            fi
+            for case_name in "${cases[@]}"; do
+              config="$root/cfg-$pair-$case_name"
+              mkdir -p "$config"
+              env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
+                XDG_CONFIG_HOME="$config" JWM_VISIBILITY_CASE="$case_name" GDK_BACKEND=x11 \
+                dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+                "$bin" --exact "$testname" --ignored --nocapture 2>&1 | tee "$proof/run-$pair-$case_name.log"
+            done
+          done
+          python3 - "$proof" <<'PY'
+          import json,pathlib,re,statistics,sys
+          root=pathlib.Path(sys.argv[1])
+          totals={}
+          int_list=lambda x: list(map(int,x.split(',')))
+          pattern=re.compile(r"visible-events kind=(\w+) sample=(\d+) case=(\w+) list=\[(.*?)\] hidden=\[(.*?)\]")
+          for case in ("cold","visited","parked"):
+              found=[]
+              for f in sorted(root.glob(f"run-*-{case}.log")):
+                  s=f.read_text()
+                  rows=pattern.findall(s)
+                  assert len(rows)==16 and s.count(" exact=1")==16,(f,rows)
+                  assert all(m[2]==case for m in rows)
+                  if case=="parked":
+                      assert s.count("visible-grid-resume selection_exact=1")==1
+                  if case in ("parked","visited"):
+                      anchors=re.findall(r"grid-anchor case=(\w+) before=([\d.]+) dormant=([\d.]+) after=([\d.]+) mapped_and_focused=1 total_us=(\d+)",s)
+                      assert len(anchors)==1 and float(anchors[0][1])>0, (f,anchors)
+                      print(json.dumps({"case":case,"anchor":anchors[0]}))
+                  found.extend((int_list(row[3]),int_list(row[4])) for row in rows)
+              assert len(found)==48
+              totals[case]={"samples":48,"list_setup_bind_unbind_teardown":[statistics.median(x[0][i] for x in found) for i in range(4)],
+                            "hidden_setup_bind_unbind_teardown":[statistics.median(x[1][i] for x in found) for i in range(4)],
+                            "hidden_nonzero_samples":[sum(x[1][i] != 0 for x in found) for i in range(4)]}
+          assert totals["parked"]["hidden_nonzero_samples"] == [0,0,0,0]
+          assert totals["visited"]["hidden_nonzero_samples"] == [48,48,48,48]
+          (root/"factory-counts.json").write_text(json.dumps(totals,indent=2))
+          print(json.dumps(totals))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-native-x11-projection-only-parking
+          path: ${{ runner.temp }}/files-filter-visibility/proof
+          if-no-files-found: warn
