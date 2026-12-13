@@ -1112,6 +1112,47 @@ mod tests {
     }
 
     #[test]
+    fn overview_target_identity_survives_reorder_and_removed_target_cancels() {
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+        for remove in [false, true] {
+            let mut backend = DisplaySpyBackend::new(vec![
+                output(1, 0, 0, 1920, 1080),
+                output(2, 1920, 0, 1920, 1080),
+            ]);
+            let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+            let first = jwm.state.monitor_order[0];
+            let second = jwm.state.monitor_order[1];
+            jwm.state.sel_mon = Some(first);
+            jwm.view(&mut backend, &WMArgEnum::UInt(0b110)).unwrap();
+            jwm.features.system_ui = SystemUiState::TagsOverview(jwm.tags_overview_state(first));
+            jwm.move_tags_overview_selection(&mut backend, ExposeNavDirection::Down);
+            let overview = jwm.features.system_ui.tags_overview().unwrap();
+            assert_eq!(overview.targets[overview.selected].0, second);
+            assert!(overview.selection_explicit);
+            if remove {
+                jwm.state.monitor_order.retain(|key| *key != second);
+                jwm.state.monitors.remove(second);
+            } else {
+                jwm.state.monitor_order.reverse();
+            }
+            jwm.refresh_tags_overview();
+            jwm.refresh_tags_overview();
+            jwm.confirm_tags_overview(&mut backend).unwrap();
+            if remove {
+                assert_eq!(jwm.state.sel_mon, Some(first));
+                assert_eq!(jwm.state.monitors[first].get_active_tags(), 0b110);
+                // A new deliberate choice still works after the conservative cancel.
+                jwm.features.system_ui = SystemUiState::TagsOverview(jwm.tags_overview_state(first));
+                jwm.digit_tags_overview(&mut backend, 1).unwrap();
+                assert_eq!(jwm.state.monitors[first].get_active_tags(), 0b010);
+            } else {
+                assert_eq!(jwm.state.sel_mon, Some(second));
+                assert_eq!(jwm.state.monitors[second].get_active_tags(), 0b010);
+            }
+        }
+    }
+
+    #[test]
     fn an_output_geometry_change_cancels_a_held_overview_gesture() {
         use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
         let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
