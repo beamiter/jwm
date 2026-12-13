@@ -1,4 +1,4 @@
-name: Compare compact Glass overlay CPU cost on the same X11 host
+name: Compare compact Glass overlay cost with A/A control
 on:
   pull_request:
     paths:
@@ -39,8 +39,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/integrated-glass-x11-narrow.yml scripts/probe-native-dnd-narrow.py)"
-          test "$(git show -s --format=%P HEAD)" = "86bcec3ef2c8af122eb2dcc42f9188b3cbcf62f3 d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/integrated-glass-x11-narrow.yml' 'scripts/probe-native-dnd-narrow.py')"
+          test "$(git show -s --format=%P HEAD)" = "afc90c5ca7e4413cd6eeb46fd0fefef43401209f d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
           product="$RUNNER_TEMP/glass-x11-product"
           target="$RUNNER_TEMP/glass-x11-target"
           receipt="$RUNNER_TEMP/dnd-switch"
@@ -98,18 +98,58 @@ jobs:
           sed 's/1280x800/800x600/g' "$baseline/eva/tests/desktop-ipc.py" > scripts/.dnd-private-800x600.py
           grep -q "'800x600x24'" scripts/.dnd-private-800x600.py
           grep -q "'800x600'" scripts/.dnd-private-800x600.py
-          for i in {1..4}; do
-            arms=(baseline product); order=forward
-            if (( i % 2 == 0 )); then arms=(product baseline); order=reverse; fi
-            for arm in "${arms[@]}"; do
+          mkdir -p "$target-control/release"
+          cp "$left" "$target-control/release/jwm"
+          cmp "$left" "$target-control/release/jwm"
+          sha256sum "$target-control/release/jwm" >> "$receipt/binaries.sha256"
+          orders=("baseline control product" "baseline product control"
+                  "control baseline product" "control product baseline"
+                  "product baseline control" "product control baseline")
+          for i in {1..12}; do
+            order=forward
+            if (( i > 6 )); then order=reverse; fi
+            for arm in ${orders[$(((i-1)%6))]}; do
               python3 scripts/probe-native-dnd-narrow.py --jwm "$target-$arm/release/jwm" \
                 --damage-driver "$target-damage-driver" --probe-compact-panel-cost --perf-order "$order" --dnd-font-size 14 \
                 --evidence-dir "$receipt/trial-$i-$arm"
             done
           done
+          python3 - "$receipt" <<'PY'
+          import json,pathlib,statistics,sys
+          p=pathlib.Path(sys.argv[1])
+          D={}
+          labels=set()
+          for i in range(1,13):
+              for arm in ("baseline","control","product"):
+                  data=json.loads((p/f"trial-{i}-{arm}/result.json").read_text())
+                  assert data["status"]=="compact_panel_cost_measured"
+                  for state in data["measurements"]:
+                      r=state["report"]
+                      labels.add(json.dumps(r["system"],sort_keys=True))
+                      D[arm,i,state["theme"],state["panel_open"]]={
+                          f"{zone}_{metric}":r[zone][f"{metric}_ms"]
+                          for zone in ("frame_time","cadence","swap_duration") for metric in ("p50","p95","p99")
+                      }
+          assert len(labels)==1 and len(D)==144
+          result={}
+          for theme in ("glass","paper"):
+              for panel in (False,True):
+                  out={}
+                  for metric in D["baseline",1,theme,panel]:
+                      bases=[D["baseline",i,theme,panel][metric] for i in range(1,13)]
+                      for arm in ("control","product"):
+                          ratios=[D[arm,i,theme,panel][metric]/bases[i-1]-1 for i in range(1,13)]
+                          out[metric+"_"+arm]=dict(paired_median_pct=statistics.median(ratios)*100,
+                                                   max_pct=max(ratios)*100,
+                                                   min_pct=min(ratios)*100)
+                  result[f"{theme}_{'open' if panel else 'closed'}"]=out
+          summary=json.dumps(result,indent=2)
+          print(summary)
+          (p/"summary.json").write_text(summary+"\n")
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: integrated-native-glass-dnd-x11
+          name: compact-glass-x11-aa-ab
           path: ${{ runner.temp }}/dnd-switch
           if-no-files-found: warn
