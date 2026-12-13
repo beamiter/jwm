@@ -490,7 +490,8 @@ Closing the SSH viewer stops its temporary host. Both machines need compatible
 server both desktops can reach. Both desktops connect outbound. Generate two
 different keys with `jwm-remote keygen --output PATH`. Share `relay.key` with
 all three machines and keep `desktop.key` on the two desktops only.
-[Setup and key distribution](docs/remote-control.md#internet-relay)
+[Setup and key distribution](docs/remote-control.md#internet-relay) ·
+[Ubuntu 公网中继部署指南](docs/remote-relay-server.zh-CN.md)
 
 ```bash
 # Public server

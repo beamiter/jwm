@@ -1,0 +1,23 @@
+[Unit]
+Description=JWM remote desktop relay
+After=network.target
+
+[Service]
+Type=exec
+User=jwm-relay
+Group=jwm-relay
+ExecStart=/usr/local/libexec/jwm-remote-relay relay --listen 0.0.0.0:48221 --relay-key-file /etc/jwm-relay/relay.key
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

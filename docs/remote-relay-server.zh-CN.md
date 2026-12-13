@@ -1,0 +1,91 @@
+# 用一台 Ubuntu 服务器连接两台异地电脑
+
+两台电脑分别主动连接同一台中继。只有中继需要公网地址，家里和办公室的路由器都不用做端口转发。屏幕和输入数据在两台电脑之间端到端加密，流量经过中继，选服务器时要考虑两端延迟、带宽和流量费用。
+
+下面用 **Ubuntu Server 24.04 x86_64**，公网 IPv4 示例为 `203.0.113.10`，登录账号为 `ubuntu`。请替换成自己的地址和账号。中继直接使用 TCP，不需要域名、Nginx 或图形界面。
+
+## 1. 在一台可信电脑上准备文件
+
+从 JWM 仓库根目录执行。已有支持 `relay` 的对应架构构建时，可以跳过编译。下面的命令要求本机已满足 [JWM 编译依赖](../README.md#build-and-verify) 且与服务器的架构和运行库兼容。不同架构或较旧的服务器请在匹配的环境中构建服务端。
+
+```bash
+cargo build --locked --release --bin jwm-remote
+install -Dm755 target/release/jwm-remote target/remote-relay/jwm-remote
+cargo build --locked --release --no-default-features --features remote-x11 \
+  --bin jwm-remote --target-dir target/remote-relay/build
+install -Dm755 target/remote-relay/build/release/jwm-remote target/remote-relay/server/jwm-remote
+```
+
+**只在一台电脑上生成一次**。已有对应密钥时沿用原文件。`keygen` 不会覆盖现有文件。
+
+```bash
+R=./target/remote-relay/jwm-remote
+D="$HOME/.config/jwm/remote"
+install -d -m 700 "$D"
+"$R" keygen --output "$D/relay.key"
+"$R" keygen --output "$D/desktop.key"
+```
+
+| 文件 | 公网中继 | 被控电脑 | 控制电脑 |
+| --- | --- | --- | --- |
+| `relay.key` 用于接入中继 | 需要 | 需要 | 需要 |
+| `desktop.key` 用于桌面认证 | **禁止上传** | 需要 | 需要 |
+
+通过可信渠道把两份密钥复制到另一台电脑的同一用户目录下。两端都应由运行 `jwm-remote` 的用户持有文件，权限为 `600`。每台被控电脑使用独立的 `desktop.key`。
+
+## 2. 上传中继并启用开机自启
+
+在刚才的电脑上执行。核对 SSH 主机指纹，上传时只选择 `relay.key`。
+
+```bash
+VPS=ubuntu@203.0.113.10
+ssh "$VPS" 'install -d -m 700 "$HOME/jwm-relay"'
+scp target/remote-relay/server/jwm-remote packaging/jwm-remote-relay.service \
+  packaging/install-remote-relay.sh "$D/relay.key" "$VPS:jwm-relay/"
+ssh "$VPS"
+```
+
+登录服务器后执行以下命令。安装脚本创建独立的 `jwm-relay` 系统账号，把密钥装到 `/etc/jwm-relay/relay.key`，以该账号启动 [systemd 服务](../packaging/jwm-remote-relay.service)。
+
+```bash
+cd "$HOME/jwm-relay"
+sudo apt-get update && sudo apt-get install -y libxkbcommon0
+sudo bash ./install-remote-relay.sh && rm -- ./relay.key
+systemctl is-enabled jwm-remote-relay
+systemctl is-active jwm-remote-relay
+ss -lnt | grep ':48221'
+```
+
+预期依次看到 `enabled`、`active`、`0.0.0.0:48221`。上传目录里的临时密钥副本在安装成功后删除。
+
+在云厂商安全组为中继放行入站 **TCP 48221**，保留原来的 SSH 管理规则。两端出口 IP 固定时，建议把来源限制为这两个 IP。执行 `sudo ufw status`，若 UFW 已启用，也需放行此端口，例如 `sudo ufw allow 48221/tcp`，或按来源 IP 添加规则。参见 [Ubuntu 防火墙说明](https://ubuntu.com/server/docs/how-to/security/firewalls/)。
+
+## 3. 在两台电脑上连接
+
+把桌面版 `target/remote-relay/jwm-remote` 也复制到另一台兼容电脑。以下命令在各自的**图形会话**里执行，假设当前目录里有新版 `jwm-remote`。在本地仓库里可先执行 `cd target/remote-relay`。以下示例适用于 X11。
+
+**先在被控电脑上运行**，等到显示 `registered at relay`，保持进程运行。
+
+```bash
+D="$HOME/.config/jwm/remote"
+./jwm-remote host --relay home@203.0.113.10 \
+  --relay-key-file "$D/relay.key" --key-file "$D/desktop.key" --allow-input
+```
+
+**再在控制电脑上运行**，点击窗口抓取键鼠，按 **Ctrl+Super+F12** 释放。
+
+```bash
+D="$HOME/.config/jwm/remote"
+./jwm-remote connect --relay home@203.0.113.10 \
+  --relay-key-file "$D/relay.key" --key-file "$D/desktop.key" --grab-input
+```
+
+`home` 是双方约定的设备标识，区分大小写。只查看时，被控端去掉 `--allow-input`，控制端把 `--grab-input` 换为 `--view-only`。也可在控制端运行 `./jwm-remote pick`，选择 **Add connection… → Internet relay**，填写相同的路由和两个密钥路径。更多选项见 [Internet relay](remote-control.md#internet-relay)。
+
+## 维护与排查
+
+- **连不上服务器**。在两台电脑上分别用 `nc -vz -w 5 203.0.113.10 48221` 检查 TCP 是否可达。超时先查公网地址、安全组、主机防火墙和客户端网络出口。
+- **服务启动失败**。在服务器执行 `sudo journalctl -u jwm-remote-relay -n 50 --no-pager`。检查文件属主、权限和 `ldd /usr/local/libexec/jwm-remote-relay` 是否缺少运行库。
+- **端口可达但无法配对**。确认被控端已注册、两端路由完全相同、三处的中继密钥一致、两处的桌面密钥一致且与中继密钥不同。每个设备标识同时只接待一个控制端。
+- **升级服务端**。只重新上传程序、服务文件和安装脚本，执行 `sudo bash ./install-remote-relay.sh`。安装脚本会保留已安装的密钥，重启服务会中断现有会话。
+- **停用中继**。执行 `sudo systemctl disable --now jwm-remote-relay`，并撤销安全组和防火墙中为中继添加的规则。

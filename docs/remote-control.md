@@ -73,6 +73,10 @@ opens no listening socket and neither desktop needs port forwarding.
 All session traffic travels through the relay, so choose a server with
 enough bandwidth and low latency to both endpoints.
 
+For Ubuntu 24.04, see the [step-by-step server setup (中文)](remote-relay-server.zh-CN.md)
+with the [systemd unit](../packaging/jwm-remote-relay.service) and a dedicated
+unprivileged service account.
+
 Use a build with the `relay` command on all three machines. The server runs
 without a graphical session. The helper still needs its shared libraries,
 including `libxkbcommon`. A minimal helper build is
