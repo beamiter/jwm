@@ -877,17 +877,7 @@ pub fn protocol_supported<A: Copy + Eq>(protocols: &[A], protocol: A) -> bool {
 
 pub const DEFAULT_OUTPUT_REFRESH_MHZ: u32 = 60_000;
 
-/// Convert the backend-facing millihertz representation to the nearest whole Hz.
-///
-/// X11 output enumeration preserves fractional rates such as 120.081 Hz as
-/// 120_081 mHz. Compositor policy (blur tiers, frame pacing) intentionally uses
-/// whole Hz and must never consume the raw millihertz value directly.
-pub fn refresh_millihz_to_hz(refresh_millihz: u32) -> u32 {
-    if refresh_millihz == 0 {
-        return 0;
-    }
-    ((refresh_millihz as u64 + 500) / 1000).clamp(1, u32::MAX as u64) as u32
-}
+pub use crate::backend::compositor_common::frame_clock::refresh_millihz_to_hz;
 
 /// Calculate a RandR mode's refresh in millihertz. Sync polarity does not
 /// affect timing. Interlace doubles the field rate, while DoubleScan halves

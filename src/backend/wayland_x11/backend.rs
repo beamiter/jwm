@@ -13,7 +13,6 @@ use crate::sync_ext::MutexExt;
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,37 +23,23 @@ use smithay::backend::allocator::dmabuf::DmabufAllocator;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::solid::SolidColorRenderElement;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
-use smithay::backend::renderer::element::{AsRenderElements, Id, Kind};
+use smithay::backend::renderer::element::Id;
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{Bind, Color32F, ImportAll, ImportEgl, ImportMem};
+use smithay::backend::renderer::{Bind, Color32F, ImportEgl};
 use smithay::backend::x11::{Window, WindowBuilder, X11Backend, X11Event, X11Surface};
-use smithay::desktop::layer_map_for_output;
-use smithay::desktop::space::SurfaceTree;
 use smithay::output::Output;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::gbm;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{self, Display, DisplayHandle, Resource};
-use smithay::utils::{DeviceFd, Logical, Physical, Point, Rectangle, Scale};
-use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
-use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
+use smithay::reexports::wayland_server::{Display, DisplayHandle};
+use smithay::utils::DeviceFd;
 
-smithay::backend::renderer::element::render_elements! {
-    pub X11RenderElement<R> where R: ImportAll + ImportMem;
-    Surface=WaylandSurfaceRenderElement<R>,
-    Solid=SolidColorRenderElement,
-    Preview=crate::backend::wayland::preview::PreviewElement<R>,
-    Eva=smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<R>,
-}
-
-type SharedState = nested::SharedState<()>;
+use nested::SharedState;
 
 pub struct WaylandX11Backend {
     child_environment: crate::child_environment::ChildEnvironment,
     event_loop: EventLoop<'static, JwmWaylandState>,
     state: Box<NestedState>,
+    flush_pending: Arc<AtomicBool>,
 
     shared: Arc<Mutex<SharedState>>,
     exit_requested: Arc<AtomicBool>,
@@ -74,21 +59,11 @@ pub struct WaylandX11Backend {
     _display: Rc<RefCell<Display<JwmWaylandState>>>,
     _display_handle: DisplayHandle,
 
-    surfaces_on_output: HashSet<wayland_server::Weak<WlSurface>>,
-
-    cursor_id: Id,
-    /// Stable id of the session-lock shield, so a static locked screen
-    /// stays damage-free between frames.
+    scene: nested::Scene,
+    /// Stable identity keeps a static lock shield damage-free.
     lock_shield_id: Id,
-    cursor_size: i32,
-
     needs_render: bool,
-    dock_preview: Option<crate::backend::wayland::preview::Preview>,
-    eva_overlay: crate::backend::wayland::eva::EvaElement,
-    companion_node: crate::backend::wayland::eva::CompanionElement,
-    preview_edge: xbar_core::BarEdge,
     screenshot_requests: crate::backend::compositor_common::screenshot::ScreenshotQueue,
-    background_id: Id,
 
     input_ops: wayland_dummy_ops::SharedInputOps,
     key_ops: wayland_key_ops::BindingAwareKeyOps,
@@ -99,445 +74,50 @@ pub struct WaylandX11Backend {
 unsafe impl Send for WaylandX11Backend {}
 
 impl WaylandX11Backend {
+    /// Wake an idle desktop as soon as the host delivers input. Some X11
+    /// servers keep the connection readable with unforwarded events. Limit
+    /// those empty dispatches so a quiet window cannot spin a CPU core.
+    fn dispatch_host(&mut self, budget: Duration) -> Result<(), BackendError> {
+        let started = std::time::Instant::now();
+        let mut remaining = budget;
+        for _ in 0..4 {
+            self.event_loop
+                .dispatch(Some(remaining), self.state.get_mut())
+                .map_err(|e| BackendError::Other(Box::new(e)))?;
+            remaining = budget.saturating_sub(started.elapsed());
+            let state = self.state.get_mut();
+            if remaining.is_zero()
+                || self.exit_requested.load(Ordering::SeqCst)
+                || state.needs_redraw
+                || !state.pending_events.lock_safe().is_empty()
+            {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(remaining);
+        Ok(())
+    }
+
     fn render_if_needed(&mut self) -> Result<(), BackendError> {
         let state = self.state.get_mut();
-        if self
-            .dock_preview
-            .is_some_and(|preview| preview.deadline <= std::time::Instant::now())
-        {
-            self.dock_preview = None;
-            self.needs_render = true;
-        }
-        if !self.needs_render && !state.needs_redraw && !self.eva_overlay.needs_frame() {
+        self.needs_render |= self.scene.needs_frame();
+        if !self.needs_render && !state.needs_redraw {
             return Ok(());
         }
-
         let Some(mode) = self.output.current_mode() else {
             return Ok(());
         };
-
         let out_w = mode.size.w;
         let out_h = mode.size.h;
-
-        let scale = Scale::from(self.output.current_scale().fractional_scale());
-        let ox = 0;
-        let oy = 0;
-        let output_rect_global =
-            Rectangle::<i32, Logical>::new((ox, oy).into(), (out_w, out_h).into());
-
-        let mut elements: Vec<X11RenderElement<GlesRenderer>> = Vec::new();
-        #[allow(
-            clippy::mutable_key_type,
-            reason = "Wayland Weak hashes by stable protocol-object identity; a set is required for frame visibility and output enter/leave differences"
-        )]
-        let mut visible_surfaces: HashSet<wayland_server::Weak<WlSurface>> = HashSet::new();
-        let mut frame_roots: Vec<WlSurface> = Vec::new();
-
-        // Cursor (top-most). Rendered by us; hide X11 cursor.
-        {
-            let cursor_pos = state
-                .pointer_location
-                .to_physical(scale)
-                .to_i32_round::<i32>();
-            let cursor_geo: Rectangle<i32, Physical> = Rectangle::new(
-                (cursor_pos.x - ox, cursor_pos.y - oy).into(),
-                (self.cursor_size, self.cursor_size).into(),
-            );
-            let cursor = SolidColorRenderElement::new(
-                self.cursor_id.clone(),
-                cursor_geo,
-                0usize,
-                Color32F::new(0.95, 0.95, 0.95, 1.0),
-                Kind::Cursor,
-            );
-            elements.push(X11RenderElement::Solid(cursor));
-        }
-
-        // Session lock: the lock surface over an opaque shield, in front of
-        // every client, exactly as the DRM path draws it. The shield alone
-        // covers an output the locker has no surface on yet.
         let locked_epoch = state.session_locked.then_some(state.session_lock_epoch);
-        if locked_epoch.is_none() {
-            if let Some(element) = self.companion_node.render(&mut self.renderer) {
-                elements.push(X11RenderElement::Eva(element));
-            }
-
-            if let Some(element) = self.eva_overlay.render(&mut self.renderer, (out_w, out_h)) {
-                elements.push(X11RenderElement::Eva(element));
-            }
-        }
-        if locked_epoch.is_some() {
-            let lock_root = state
-                .lock_surfaces
-                .get(&self.output.name())
-                .filter(|lock_surface| lock_surface.alive())
-                .map(|lock_surface| lock_surface.wl_surface().clone());
-            if let Some(surface) = lock_root {
-                frame_roots.push(surface.clone());
-                with_surface_tree_downward(
-                    &surface,
-                    (),
-                    |_, _, _| TraversalAction::DoChildren(()),
-                    |child_surface, child_states, _| {
-                        let data = child_states
-                            .data_map
-                            .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>(
-                        );
-                        let Some(data) = data else {
-                            return;
-                        };
-                        if data.lock_safe().view().is_some() {
-                            self.output.enter(child_surface);
-                            visible_surfaces.insert(child_surface.downgrade());
-                        }
-                    },
-                    |_, _, _| true,
-                );
-                let tree = SurfaceTree::from_surface(&surface);
-                let lock_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                    AsRenderElements::<GlesRenderer>::render_elements(
-                        &tree,
-                        &mut self.renderer,
-                        Point::<i32, Physical>::from((0, 0)),
-                        scale,
-                        1.0,
-                    );
-                elements.extend(lock_elements.into_iter().map(X11RenderElement::Surface));
-            }
-            elements.push(X11RenderElement::Solid(SolidColorRenderElement::new(
-                self.lock_shield_id.clone(),
-                Rectangle::<i32, Physical>::from_size((out_w, out_h).into()),
-                0usize,
-                Color32F::new(0.0, 0.0, 0.0, 1.0),
-                Kind::Unspecified,
-            )));
-        }
-
-        // Layer surfaces above normal windows.
-        {
-            let map = layer_map_for_output(&self.output);
-            for layer in [WlrLayer::Overlay, WlrLayer::Top] {
-                for ls in map.layers_on(layer) {
-                    let Some(geo) = map.layer_geometry(ls) else {
-                        continue;
-                    };
-                    let rect_global = Rectangle::<i32, Logical>::new(
-                        (ox + geo.loc.x, oy + geo.loc.y).into(),
-                        geo.size,
-                    );
-                    if !rect_global.overlaps(output_rect_global) {
-                        continue;
-                    }
-
-                    let surface = ls.wl_surface().clone();
-                    frame_roots.push(surface.clone());
-
-                    with_surface_tree_downward(
-                        &surface,
-                        (),
-                        |_, _, _| TraversalAction::DoChildren(()),
-                        |child_surface, child_states, _| {
-                            let data = child_states
-                                .data_map
-                                .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>();
-                            let Some(data) = data else {
-                                return;
-                            };
-                            if data.lock_safe().view().is_some() {
-                                self.output.enter(child_surface);
-                                visible_surfaces.insert(child_surface.downgrade());
-                            }
-                        },
-                        |_, _, _| true,
-                    );
-
-                    let location: Point<i32, Physical> = (geo.loc.x, geo.loc.y).into();
-                    let tree = SurfaceTree::from_surface(&surface);
-                    let layer_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                        AsRenderElements::<GlesRenderer>::render_elements(
-                            &tree,
-                            &mut self.renderer,
-                            location,
-                            scale,
-                            1.0,
-                        );
-                    elements.extend(layer_elements.into_iter().map(X11RenderElement::Surface));
-                }
-            }
-        }
-
-        if let Some(preview) = self.dock_preview
-            && let Some((preview_elements, surface)) = crate::backend::wayland::preview::render(
-                &mut self.renderer,
-                state,
-                preview,
-                out_w,
-                out_h,
-                self.preview_edge,
-            )
-        {
-            frame_roots.push(surface.clone());
-            with_surface_tree_downward(
-                &surface,
-                (),
-                |_, _, _| TraversalAction::DoChildren(()),
-                |child, _, _| {
-                    self.output.enter(child);
-                    visible_surfaces.insert(child.downgrade());
-                },
-                |_, _, _| true,
-            );
-            elements.extend(preview_elements.into_iter().map(X11RenderElement::Preview));
-        }
-
-        for win in state.window_stack.iter().rev() {
-            // Layer surfaces are already composed in their dedicated passes;
-            // policy raising a Dock must not paint translucent panels twice.
-            if state.layer_surfaces.contains_key(win) {
-                continue;
-            }
-            if !state.mapped_windows.contains(win) {
-                continue;
-            }
-            let Some(geo) = state.window_geometry.get(win) else {
-                continue;
-            };
-            let Some(surface) = state.surface_for_window(*win) else {
-                continue;
-            };
-
-            // Render popups belonging to this toplevel above it.
-            for (popup_surface, popup_rect) in state.popup_rects_for_toplevel(*win) {
-                if !popup_rect.overlaps(output_rect_global) {
-                    continue;
-                }
-
-                frame_roots.push(popup_surface.clone());
-
-                with_surface_tree_downward(
-                    &popup_surface,
-                    (),
-                    |_, _, _| TraversalAction::DoChildren(()),
-                    |child_surface, child_states, _| {
-                        let data = child_states
-                            .data_map
-                            .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>(
-                        );
-                        let Some(data) = data else {
-                            return;
-                        };
-                        if data.lock_safe().view().is_some() {
-                            self.output.enter(child_surface);
-                            visible_surfaces.insert(child_surface.downgrade());
-                        }
-                    },
-                    |_, _, _| true,
-                );
-
-                let location: Point<i32, Physical> =
-                    (popup_rect.loc.x - ox, popup_rect.loc.y - oy).into();
-                let tree = SurfaceTree::from_surface(&popup_surface);
-                let popup_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                    AsRenderElements::<GlesRenderer>::render_elements(
-                        &tree,
-                        &mut self.renderer,
-                        location,
-                        scale,
-                        1.0,
-                    );
-                elements.extend(popup_elements.into_iter().map(X11RenderElement::Surface));
-            }
-
-            let win_rect = Rectangle::<i32, Logical>::new(
-                (geo.x, geo.y).into(),
-                (geo.w as i32, geo.h as i32).into(),
-            );
-            if !win_rect.overlaps(output_rect_global) {
-                continue;
-            }
-
-            frame_roots.push(surface.clone());
-
-            with_surface_tree_downward(
-                &surface,
-                (),
-                |_, _, _| TraversalAction::DoChildren(()),
-                |child_surface, child_states, _| {
-                    let data = child_states
-                        .data_map
-                        .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>(
-                    );
-                    let Some(data) = data else {
-                        return;
-                    };
-                    if data.lock_safe().view().is_some() {
-                        self.output.enter(child_surface);
-                        visible_surfaces.insert(child_surface.downgrade());
-                    }
-                },
-                |_, _, _| true,
-            );
-
-            let location: Point<i32, Physical> = (geo.x - ox, geo.y - oy).into();
-            let tree = SurfaceTree::from_surface(&surface);
-            let window_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                AsRenderElements::<GlesRenderer>::render_elements(
-                    &tree,
-                    &mut self.renderer,
-                    location,
-                    scale,
-                    1.0,
-                );
-            elements.extend(window_elements.into_iter().map(X11RenderElement::Surface));
-
-            // Server-side borders for tiling WM.
-            if geo.border > 0 {
-                let bw = geo.border as i32;
-                let [cr, cg, cb, ca] = state
-                    .window_border_color
-                    .get(&win)
-                    .copied()
-                    .unwrap_or([0.3, 0.3, 0.35, 1.0]);
-                let border_color = Color32F::new(cr, cg, cb, ca);
-                let full_geo: Rectangle<i32, Physical> = Rectangle::new(
-                    (geo.x - ox - bw, geo.y - oy - bw).into(),
-                    (geo.w as i32 + 2 * bw, geo.h as i32 + 2 * bw).into(),
-                );
-                elements.push(X11RenderElement::Solid(SolidColorRenderElement::new(
-                    Id::new(),
-                    full_geo,
-                    0usize,
-                    border_color,
-                    Kind::Unspecified,
-                )));
-            }
-        }
-
-        // IME popup surfaces (candidate windows) above normal windows.
-        for anchor in state.im_popup_positions() {
-            let im_surface = anchor.surface;
-            frame_roots.push(im_surface.clone());
-            with_surface_tree_downward(
-                &im_surface,
-                (),
-                |_, _, _| TraversalAction::DoChildren(()),
-                |child_surface, child_states, _| {
-                    let data = child_states
-                        .data_map
-                        .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>(
-                    );
-                    let Some(data) = data else {
-                        return;
-                    };
-                    if data.lock_safe().view().is_some() {
-                        self.output.enter(child_surface);
-                        visible_surfaces.insert(child_surface.downgrade());
-                    }
-                },
-                |_, _, _| true,
-            );
-            // Flip the candidate box above the cursor on bottom overflow; clamp x.
-            let bbox = smithay::desktop::utils::bbox_from_surface_tree(
-                &im_surface,
-                Point::<i32, Logical>::from((0, 0)),
-            );
-            let pw = bbox.size.w.max(1);
-            let ph = bbox.size.h.max(1);
-            let bx = (anchor.x + bbox.loc.x)
-                .min(anchor.area_right - pw)
-                .max(anchor.area_left);
-            let below_top = anchor.cursor_bottom + bbox.loc.y;
-            let by = if below_top + ph <= anchor.area_bottom {
-                below_top
-            } else {
-                (anchor.cursor_top - ph).max(anchor.area_top)
-            };
-            let abs_x = bx - bbox.loc.x;
-            let abs_y = by - bbox.loc.y;
-            let location: Point<i32, Physical> = (abs_x - ox, abs_y - oy).into();
-            let tree = SurfaceTree::from_surface(&im_surface);
-            let im_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                AsRenderElements::<GlesRenderer>::render_elements(
-                    &tree,
-                    &mut self.renderer,
-                    location,
-                    scale,
-                    1.0,
-                );
-            elements.extend(im_elements.into_iter().map(X11RenderElement::Surface));
-        }
-
-        // Layer surfaces below normal windows.
-        {
-            let map = layer_map_for_output(&self.output);
-            for layer in [WlrLayer::Bottom, WlrLayer::Background] {
-                for ls in map.layers_on(layer) {
-                    let Some(geo) = map.layer_geometry(ls) else {
-                        continue;
-                    };
-                    let rect_global = Rectangle::<i32, Logical>::new(
-                        (ox + geo.loc.x, oy + geo.loc.y).into(),
-                        geo.size,
-                    );
-                    if !rect_global.overlaps(output_rect_global) {
-                        continue;
-                    }
-
-                    let surface = ls.wl_surface().clone();
-                    frame_roots.push(surface.clone());
-
-                    with_surface_tree_downward(
-                        &surface,
-                        (),
-                        |_, _, _| TraversalAction::DoChildren(()),
-                        |child_surface, child_states, _| {
-                            let data = child_states
-                                .data_map
-                                .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>();
-                            let Some(data) = data else {
-                                return;
-                            };
-                            if data.lock_safe().view().is_some() {
-                                self.output.enter(child_surface);
-                                visible_surfaces.insert(child_surface.downgrade());
-                            }
-                        },
-                        |_, _, _| true,
-                    );
-
-                    let location: Point<i32, Physical> = (geo.loc.x, geo.loc.y).into();
-                    let tree = SurfaceTree::from_surface(&surface);
-                    let layer_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                        AsRenderElements::<GlesRenderer>::render_elements(
-                            &tree,
-                            &mut self.renderer,
-                            location,
-                            scale,
-                            1.0,
-                        );
-                    elements.extend(layer_elements.into_iter().map(X11RenderElement::Surface));
-                }
-            }
-        }
-
-        for gone in self.surfaces_on_output.difference(&visible_surfaces) {
-            if let Ok(surf) = gone.upgrade() {
-                self.output.leave(&surf);
-            }
-        }
-        self.surfaces_on_output.clone_from(&visible_surfaces);
-
-        // No effects compositor owns a wallpaper on this path.
-        let bg_geo = Rectangle::<i32, Physical>::from_size((out_w, out_h).into());
-        let bg = SolidColorRenderElement::new(
-            self.background_id.clone(),
-            bg_geo,
-            0usize,
-            Color32F::new(0.0, 0.0, 0.0, 1.0),
-            Kind::Unspecified,
+        let frame = self.scene.build(
+            &mut self.renderer,
+            state,
+            &self.output,
+            &self.shared,
+            (out_w, out_h),
+            locked_epoch.map(|_| self.lock_shield_id.clone()),
         );
-        elements.push(X11RenderElement::Solid(bg));
-
         let buffer_res = self
             .x11_surface
             .buffer()
@@ -575,7 +155,7 @@ impl WaylandX11Backend {
             &mut self.renderer,
             &mut fb,
             age,
-            &elements,
+            &frame.elements,
             Color32F::new(0.0, 0.0, 0.0, 1.0),
         ) {
             log::warn!("[wayland-x11] render_output failed: {e:?}");
@@ -613,7 +193,7 @@ impl WaylandX11Backend {
             state.note_locked_frame_presented(&output_name, epoch);
         }
 
-        nested::send_frames(&self.output, &frame_roots, &visible_surfaces);
+        frame.presented(&self.output, &self.shared);
         self.needs_render = false;
         state.needs_redraw = false;
         state.request_client_flush();
@@ -623,7 +203,7 @@ impl WaylandX11Backend {
     pub fn new() -> Result<Self, BackendError> {
         let host = Host::X11;
         let mut server = nested::Server::new(host)?;
-        let shared = Arc::new(Mutex::new(SharedState::new(())));
+        let shared = Arc::new(Mutex::new(SharedState::new()));
         server.start_xwayland()?;
 
         // Pinned Smithay drops Present serial/mode from PresentCompleted, so
@@ -770,9 +350,13 @@ Fallback: run the winit backend instead: `JWM_BACKEND=wayland-winit` (same binar
                                 (new_size.w as i32, new_size.h as i32),
                             );
                         }
-                        X11Event::Refresh { .. } | X11Event::PresentCompleted { .. } => {
+                        X11Event::Refresh { .. } => {
                             state.needs_redraw = true;
                         }
+                        // Smithay has already updated the host's Present
+                        // state. A completion is not damage. Turning it into
+                        // a repaint would submit forever on an idle desktop.
+                        X11Event::PresentCompleted { .. } => {}
                         X11Event::Input { event, .. } => {
                             nested::process_input(event, state, &shared);
 
@@ -791,6 +375,7 @@ Fallback: run the winit backend instead: `JWM_BACKEND=wayland-winit` (same binar
             child_environment: server.child_environment,
             event_loop: server.event_loop,
             state: server.state,
+            flush_pending: server.flush_pending,
             _display: server.display,
             _display_handle: server.display_handle,
             shared,
@@ -803,20 +388,10 @@ Fallback: run the winit backend instead: `JWM_BACKEND=wayland-winit` (same binar
             renderer,
             damage_tracker: OutputDamageTracker::from_output(&output),
 
-            surfaces_on_output: HashSet::new(),
-
-            cursor_id: Id::new(),
+            scene: nested::Scene::new(),
             lock_shield_id: Id::new(),
-            // Nested backend draws a simple solid-square pointer; honor the
-            // configured size so it tracks the [appearance] cursor_size setting.
-            cursor_size: crate::config::CONFIG.load().resolved_cursor().1 as i32,
             needs_render: true,
-            dock_preview: None,
-            eva_overlay: Default::default(),
-            companion_node: Default::default(),
-            preview_edge: xbar_core::BarEdge::Top,
             screenshot_requests: Default::default(),
-            background_id: Id::new(),
             input_ops,
             key_ops,
             cursor_provider: Box::new(wayland_dummy_ops::DummyCursorProvider),
@@ -899,13 +474,13 @@ impl CompositorWorkspaceEffects for WaylandX11Backend {
             std::sync::Arc<crate::backend::compositor_common::companion_scene::RasterNode>,
         >,
     ) {
-        if self.companion_node.update(node) {
+        if self.scene.companion_node.update(node) {
             self.needs_render = true;
             self.state.get_mut().needs_redraw = true;
         }
     }
     fn compositor_set_eva_overlay(&mut self, snapshot: serde_json::Value) {
-        if self.eva_overlay.update(&snapshot) {
+        if self.scene.eva_overlay.update(&snapshot) {
             self.needs_render = true;
             self.state.get_mut().request_client_flush();
         }
@@ -935,7 +510,7 @@ impl CompositorWindowEffects for WaylandX11Backend {
         window: Option<WindowId>,
         anchor: Option<crate::backend::api::CompositorRect>,
     ) {
-        self.dock_preview = window
+        self.scene.dock_preview = window
             .zip(anchor.and_then(|anchor| anchor.normalized()))
             .map(
                 |(window, anchor)| crate::backend::wayland::preview::Preview {
@@ -947,7 +522,7 @@ impl CompositorWindowEffects for WaylandX11Backend {
         self.needs_render = true;
     }
     fn compositor_set_minimized_preview_edge(&mut self, edge: xbar_core::BarEdge) {
-        self.preview_edge = edge;
+        self.scene.preview_edge = edge;
         self.needs_render = true;
     }
 }
@@ -961,6 +536,24 @@ impl RenderScheduler for WaylandX11Backend {
 }
 
 impl Backend for WaylandX11Backend {
+    fn set_terminal_exit_visual(
+        &mut self,
+        visual: Option<(WindowId, crate::backend::api::Geometry)>,
+    ) -> bool {
+        let state = self.state.get_mut();
+        if state.set_nested_terminal_exit(visual) {
+            state.request_client_flush();
+        }
+        true
+    }
+
+    fn present_terminal_exit_visual(&mut self) -> Result<(), BackendError> {
+        if self.state.get_mut().terminal_exit_visual.is_some() {
+            self.render_if_needed()?;
+        }
+        Ok(())
+    }
+
     fn child_environment(&self) -> crate::child_environment::ChildEnvironment {
         self.child_environment.clone()
     }
@@ -1042,15 +635,12 @@ impl Backend for WaylandX11Backend {
     }
 
     fn run(&mut self, handler: &mut dyn EventHandler) -> Result<(), BackendError> {
-        // The smithay X11 backend registers the host X11 connection as a calloop
-        // source whose fd can stay readable with host traffic we don't forward, so
-        // EventLoop::dispatch won't reliably block and a plain `dispatch(Some(16ms))`
-        // busy-spins a CPU core. Drain ready events non-blocking each tick and sleep
-        // out the rest of the frame budget to cap the loop at the output refresh.
         let frame_budget =
             nested::frame_interval(&self.output).unwrap_or(Duration::from_millis(16));
+        let mut idle_wait = Duration::ZERO;
 
         loop {
+            self.dispatch_host(idle_wait)?;
             let frame_start = std::time::Instant::now();
 
             while let Some(ev) = pop_pending_event(&self.state.get_mut().pending_events) {
@@ -1067,19 +657,29 @@ impl Backend for WaylandX11Backend {
             }
 
             handler.update(self)?;
+            let active = self.needs_render
+                || self.state.get_mut().needs_redraw
+                || self.scene.eva_overlay.needs_frame()
+                || handler.needs_tick();
             self.render_if_needed()?;
 
             if handler.should_exit() || self.exit_requested.load(Ordering::SeqCst) {
                 break;
             }
 
-            self.event_loop
-                .dispatch(Some(Duration::ZERO), self.state.get_mut())
-                .map_err(|e| BackendError::Other(Box::new(e)))?;
-
-            let elapsed = frame_start.elapsed();
-            if elapsed < frame_budget {
-                std::thread::sleep(frame_budget - elapsed);
+            // Deliver focus and frame callbacks before sleeping. Keep the
+            // coalesced wakeup for the event source to retire next tick.
+            if self.flush_pending.load(Ordering::SeqCst)
+                && let Err(err) = self._display.borrow_mut().flush_clients()
+            {
+                log::debug!("wayland flush_clients failed: {err:?}");
+            }
+            idle_wait = frame_budget.saturating_sub(frame_start.elapsed());
+            // Throttle actual animation and rendering. At rest leave the
+            // deadline interruptible by the next input or client commit.
+            if active && !idle_wait.is_zero() {
+                std::thread::sleep(idle_wait);
+                idle_wait = Duration::ZERO;
             }
         }
         Ok(())

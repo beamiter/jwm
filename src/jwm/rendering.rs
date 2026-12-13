@@ -680,13 +680,15 @@ impl Jwm {
             } else if nested_terminal != Some(key) {
                 // Non-composited fallback: physically move the window each frame
                 if let Some(client) = self.state.clients.get(key) {
-                    let _ = backend.window_ops().configure(
+                    let _ = backend.window_ops().configure_animation_frame(
                         client.win,
-                        rect.x,
-                        rect.y,
-                        rect.w as u32,
-                        rect.h as u32,
-                        client.geometry.border_w as u32,
+                        crate::backend::api::Geometry {
+                            x: rect.x,
+                            y: rect.y,
+                            w: rect.w as u32,
+                            h: rect.h as u32,
+                            border: client.geometry.border_w as u32,
+                        },
                     );
                 }
             }

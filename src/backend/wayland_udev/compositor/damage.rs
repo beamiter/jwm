@@ -130,19 +130,66 @@ fn peek_animation_pending(active: bool, opacity: f32) -> bool {
 /// Simple damage tracking for the Wayland compositor.
 /// Tracks whether a redraw is needed based on scene changes.
 impl WaylandCompositor {
-    /// Return the compositor-owned visual that currently prevents KMS direct
-    /// scanout.
-    ///
-    /// This deliberately checks *live state*, rather than merely checking
-    /// whether an effect is enabled in the configuration.  A fullscreen
-    /// surface may therefore return to direct scanout as soon as its fade,
-    /// deformation, trail, or overlay has fully drained. Dock rectangles are
-    /// the one output-local exception: their global physical geometry is
-    /// intersected with `output_rect_global_physical`; effects without an
-    /// output assignment remain conservatively global.
+    /// Reconcile the KMS candidate with the desktop frame actually drawn.
+    /// Geometry in the WM may already be ahead of an animation or a resize.
+    pub(crate) fn output_scanout_block_reason(
+        &self,
+        output: CompositorRect,
+        candidate: Option<u64>,
+    ) -> Option<&'static str> {
+        if let Some(reason) = self.direct_scanout_block_reason(output, candidate, self.prev_focused)
+        {
+            return Some(reason);
+        }
+        let id = candidate?;
+        if self.composited_window_bounds.get(&id) != Some(&output) {
+            return Some("fullscreen draw does not cover output");
+        }
+        // The standard window pass paints in scene order. The verified
+        // opaque quad hides all earlier draws, including their decorations.
+        // Check the remaining draws independently of WM geometry so that
+        // animation, compositor-only windows and adjacent borders still count.
+        let Some(index) = self.prev_scene.iter().position(|&(win, ..)| win == id) else {
+            return Some("fullscreen draw order is unknown");
+        };
+        let mut margin = None;
+        for &(other, ..) in &self.prev_scene[index + 1..] {
+            if other == id {
+                return Some("fullscreen draw order is ambiguous");
+            }
+            let Some(rect) = self.composited_window_bounds.get(&other) else {
+                return Some("another window has unknown draw bounds");
+            };
+            let pad = if self
+                .windows
+                .get(&other)
+                .is_some_and(|w| w.is_fullscreen && !w.is_pip)
+            {
+                0.0
+            } else {
+                *margin.get_or_insert_with(|| self.window_decoration_margin())
+            };
+            let footprint = CompositorRect::new(
+                rect.x - pad,
+                rect.y - pad,
+                rect.width + pad * 2.0,
+                rect.height + pad * 2.0,
+            );
+            if compositor_rects_overlap(output, footprint) {
+                return Some("another window or decoration intersects output");
+            }
+        }
+        None
+    }
+
+    /// Check the style actually used for the fullscreen window. Unassigned
+    /// animations, privacy indicators and overlays stay global until they
+    /// drain. Both the KMS gate and compositor diagnostics use this predicate.
     pub(crate) fn direct_scanout_block_reason(
         &self,
         output_rect_global_physical: CompositorRect,
+        candidate: Option<u64>,
+        focused: Option<u64>,
     ) -> Option<&'static str> {
         const EPSILON: f32 = 0.0001;
 
@@ -190,22 +237,53 @@ impl WaylandCompositor {
         if self.any_color_transform_active {
             return Some("surface color transform requires composition");
         }
-        if (self.active_opacity - 1.0).abs() > EPSILON
-            || (self.inactive_opacity - 1.0).abs() > EPSILON
-            || self.windows.values().any(|win| {
-                win.opacity_override
-                    .or_else(|| self.lookup_opacity_rule(&win.class_name))
-                    .is_some_and(|opacity| (opacity - 1.0).abs() > EPSILON)
-            })
-        {
-            return Some("window opacity requires composition");
-        }
-        if inactive_window_styling_requires_composition(1.0, self.inactive_dim) {
-            return Some("inactive window dimming requires composition");
-        }
-        if self.blur_enabled && self.windows.values().any(|win| win.is_frosted) {
-            return Some("window blur requires composition");
-        }
+        let fullscreen = if let Some(id) = candidate {
+            let Some(win) = self.windows.get(&id) else {
+                return Some("missing fullscreen compositor state");
+            };
+            if !win.is_fullscreen
+                || win.gl_texture.is_none()
+                || win.has_alpha
+                || win.is_shaped
+                || win.is_moving
+                || win.is_pip
+                || win.scale != 1.0
+                || win.content_uv != [0.0, 0.0, 1.0, 1.0]
+            {
+                return Some("fullscreen surface requires composition");
+            }
+            let active = Some(id) == focused;
+            let opacity = self.window_rule_opacity(win, active);
+            if opacity != 1.0 || win.fade_opacity != 1.0 {
+                return Some("window opacity requires composition");
+            }
+            if !active && (self.inactive_dim != 1.0 || self.inactive_desaturate != 0.0) {
+                return Some("inactive window styling requires composition");
+            }
+            if self.blur_enabled && win.is_frosted {
+                return Some("window blur requires composition");
+            }
+            true
+        } else {
+            // Diagnostics may run before a single candidate is known.
+            if self.active_opacity != 1.0
+                || inactive_window_styling_requires_composition(
+                    self.inactive_opacity,
+                    self.inactive_dim,
+                )
+                || self.windows.values().any(|win| {
+                    win.opacity_override
+                        .or_else(|| self.lookup_opacity_rule(&win.class_name))
+                        .is_some_and(|opacity| opacity != 1.0)
+                })
+            {
+                return Some("window opacity or dimming requires composition");
+            }
+            if self.blur_enabled && self.windows.values().any(|win| win.is_frosted) {
+                return Some("window blur requires composition");
+            }
+            false
+        };
         if workspace_transition_requires_composition(
             self.transition_active,
             self.workspace_swipe.is_some(),
@@ -318,7 +396,7 @@ impl WaylandCompositor {
         ) {
             return Some("urgent-window attention requires composition");
         }
-        if border_requires_composition(self.border_enabled, self.border_width) {
+        if !fullscreen && border_requires_composition(self.border_enabled, self.border_width) {
             return Some("window borders require composition");
         }
         if self.border_enabled

@@ -195,6 +195,121 @@ fn perf_compare(
     command.output().expect("run jwm-tool perf compare")
 }
 
+/// Run the actual CLI against a disposable compositor endpoint. A prior
+/// pending flip by itself must never satisfy either evidence requirement.
+fn kms_sample(name: &str, fresh: u64, asynchronous: bool) -> Output {
+    use jwm::backend::api::FlipTimingStatus;
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    let runtime = RuntimeDir::new(name);
+    let listener = UnixListener::bind(runtime.path().join("jwm-ipc.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let peer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        for (elapsed, pending, queued) in [(0_u64, true, 1_u64), (1_000_000_000, false, 1 + fresh)]
+        {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "timed out waiting for KMS query");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("KMS test listener: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap(),
+                json!({"query":"get_wayland_status","args":{}})
+            );
+            let completed = queued - u64::from(pending);
+            let flips = FlipTimingStatus {
+                queued,
+                completed,
+                direct_completed: completed,
+                async_accepted: if asynchronous { queued } else { 0 },
+                async_completed: if asynchronous { completed } else { 0 },
+                async_pending: pending && asynchronous,
+                ..Default::default()
+            };
+            let response = json!({"success": true, "data": {
+                "private": "do-not-export",
+                "presentation_timing": {
+                    "session_started_ns": 10, "sampled_at_ns": 20 + elapsed,
+                    "async_flip_enabled": true, "any_frame_pending": pending,
+                    "outputs": [{
+                        "output_name": "DP-1", "output_generation": 1,
+                        "refresh_interval_ms": 8.0, "frame_pending": pending,
+                        "watchdog_timeout_ms": 100, "frame_callback_roots": 1,
+                        "visible_surface_count": 1, "send_frame_callbacks": false,
+                        "flips": flips
+                    }]
+                }
+            }});
+            writeln!(stream, "{response}").unwrap();
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_jwm-tool"))
+        .args(["perf", "kms", "--seconds", "1", "--output", "DP-1"])
+        .arg(if asynchronous {
+            "--require-async"
+        } else {
+            "--require-direct"
+        })
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    peer.join().unwrap();
+    output
+}
+
+#[test]
+fn perf_kms_cli_accepts_a_new_matching_async_completion() {
+    let output = kms_sample("kms-new", 3, true);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["async_observed"], true);
+    assert_eq!(report["outputs"][0]["async_queued_and_completed_min"], 3);
+    assert!(!report.to_string().contains("do-not-export"));
+}
+
+#[test]
+fn perf_kms_cli_preserves_json_on_unmet_async_requirement() {
+    let output = kms_sample("kms-pending", 0, true);
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["async_observed"], false);
+    assert_eq!(report["outputs"][0]["async_completed"], 1);
+    assert_eq!(report["outputs"][0]["async_queued_and_completed_min"], 0);
+}
+
+#[test]
+fn perf_kms_cli_distinguishes_synchronous_direct_scanout_from_an_old_flip() {
+    for (name, count) in [("kms-direct-new", 3), ("kms-direct-old", 0)] {
+        let output = kms_sample(name, count, false);
+        assert_eq!(output.status.success(), count > 0);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["direct_observed"], count > 0);
+        assert_eq!(report["async_observed"], false);
+        assert_eq!(
+            report["outputs"][0]["direct_queued_and_completed_min"],
+            count
+        );
+    }
+}
+
 #[test]
 fn perf_compare_refuses_when_no_budget_was_evaluated() {
     use serde_json::json;
