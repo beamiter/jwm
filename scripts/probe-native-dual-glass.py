@@ -274,30 +274,49 @@ def click_right_output(head):
             else:
                 raise RuntimeError(f"Pointer did not reach screenshot target: {position}, {midpoint}")
 
-            def locate(frame, seed):
+            def locate(frame, seed, cursor_away=None):
                 sx,sy = seed
                 scores=[]
                 for y in range(max(0,sy-28),min(768-48,sy+29)):
                     for x in range(max(0,sx-28),min(1024-42,sx+29)):
                         score=0
+                        changes=0
                         for dx,dy,white in stencil:
-                            px=frame.getpixel((x+dx,y+dy))
-                            score += (min(px)>=235 if white else max(px)<=18)
-                        scores.append((score,x,y))
-                score,x,y=max(scores)
-                far=max(v for v,tx,ty in scores if max(abs(x-tx),abs(y-ty))>3)
-                assert score >= len(stencil)*.83 and score-far >= max(4,len(stencil)*.1), (score,far,len(stencil))
-                return [x,y],score
+                            pt = (x+dx,y+dy)
+                            px=frame.getpixel(pt)
+                            matches = min(px)>=235 if white else max(px)<=18
+                            score += matches
+                            if matches and cursor_away is not None:
+                                base = cursor_away.getpixel(pt)
+                                changes += max(abs(a-b) for a,b in zip(px,base,strict=True)) >= 12
+                        rank = score if cursor_away is None else changes
+                        scores.append((rank,score,x,y))
+                rank,score,x,y=max(scores)
+                far=max(v for v,_,tx,ty in scores if max(abs(x-tx),abs(y-ty))>3)
+                assert score >= len(stencil)*.83 and rank-far >= max(4,len(stencil)*.1), (rank,score,far,len(stencil))
+                if cursor_away is not None:
+                    assert rank >= len(stencil)*.45, (rank, len(stencil))
+                return [x,y],score,rank
 
             time.sleep(.28)
             _, frame = shot("cursor-target-witness")
-            witness_tip, witness_score = locate(frame,[round(x+b) for x,b in zip(rough(position),bias,strict=True)])
+            witness_tip, witness_score, _ = locate(frame,[round(x+b) for x,b in zip(rough(position),bias,strict=True)])
             assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
             ipc("command", "control_center")
             assert ipc("query", "get_system_ui")["kind"] == "control_center"
             time.sleep(.65)
+            # Compare the panel to itself with the cursor away. This rejects
+            # static dark artwork that resembles a predominantly dark cursor.
+            offset = 105 if witness_tip[0] < 512 else -105
+            private_move(offset, 0)
+            time.sleep(.40)
+            _, cursor_away = shot("cursor-away-on-live-panel")
+            assert ipc("query", "get_system_ui")["kind"] == "control_center"
+            assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
+            private_move(-offset, 0)
+            time.sleep(.40)
             before, frame = shot("before-native-click")
-            pixels, product_score = locate(frame,witness_tip)
+            pixels, product_score, differential_score = locate(frame,witness_tip,cursor_away)
             assert all(abs(a-b)<=2 for a,b in zip(pixels,witness_tip,strict=True)), (pixels,witness_tip)
             fresh = box
             assert fresh["left"] <= pixels[0] < fresh["left"]+fresh["width"], (pixels,fresh)
@@ -306,7 +325,8 @@ def click_right_output(head):
             (out / "pointer-calibration.json").write_text(json.dumps(
                 {"widget_sample":position,"template_points":len(stencil),"template_tips":[tip1,tip2],
                  "witness_tip":witness_tip,"product_tip":pixels,"witness_score":witness_score,
-                 "product_score":product_score,"source":"actual composited pointer differential"},indent=2))
+                 "product_score":product_score,"product_differential_score":differential_score,
+                 "source":"actual composited pointer differential"},indent=2))
             private_input("click")
             reply = wait_value(lambda: (ui if (ui := ipc("query", "get_system_ui")) == {"active": True, "kind": "notification_center"} else None),
                                "Notifications after one native click")
