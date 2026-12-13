@@ -1,4 +1,4 @@
-name: Confirm current-master Glass controls at compact X11 size
+name: Validate 20-point accessible Glass controls at compact X11 size
 on:
   pull_request:
     paths:
@@ -39,7 +39,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/integrated-glass-x11-narrow.yml scripts/probe-native-dnd-narrow.py)"
-          test "$(git show -s --format=%P HEAD)" = "1d5b48653b14bc3c77b5754f15b7ee1e44090a15 0088139bd453dcd903ece283a26ae51b04c622f7"
+          test "$(git show -s --format=%P HEAD)" = "67daf1446e4e7b49f702d2915f204479276c3a91 0088139bd453dcd903ece283a26ae51b04c622f7"
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
           product="$RUNNER_TEMP/glass-x11-product"
           target="$RUNNER_TEMP/glass-x11-target"
@@ -58,6 +58,15 @@ jobs:
           harness="$GITHUB_WORKSPACE/scripts/.probe-native-dnd-exact.py"
           git show "a294ffefa6110d561b21817418e573f08cabf227:scripts/probe-native-dnd-narrow.py" > "$harness"
           test "$(git hash-object "$harness")" = "1ae1df8d9fafe83eed3aad39d0e04450690c6d88"
+          python3 - "$harness" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1]); t=p.read_text()
+          assert t.count("choices=(14,18),")==1
+          assert t.count("args.dnd_font_size == 18 else 3")==1
+          t=t.replace("choices=(14,18),","choices=(14,18,20),")
+          t=t.replace("args.dnd_font_size == 18 else 3","args.dnd_font_size >= 18 else 3")
+          p.write_text(t)
+          PY
           python3 -m py_compile "$harness"
           cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib dnd_switch_decoration_stays_in_its_row_and_leaves_room_for_text
           cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib dnd_label_width_reserves_the_wider_text_state
@@ -66,17 +75,16 @@ jobs:
           sed 's/1280x800/800x600/g' "$product/eva/tests/desktop-ipc.py" > scripts/.dnd-private-800x600.py
           grep -q "'800x600x24'" scripts/.dnd-private-800x600.py
           grep -q "'800x600'" scripts/.dnd-private-800x600.py
-          for font in 14 18; do
+          for font in 20; do
             if python3 "$harness" --jwm "$target/debug/jwm" \
               --probe-dnd-switch --dnd-font-size "$font" --evidence-dir "$RUNNER_TEMP/dnd-switch/font-$font"; then
               touch "$RUNNER_TEMP/dnd-switch/font-$font.ok"
             fi
           done
-          test -f "$RUNNER_TEMP/dnd-switch/font-14.ok"
-          test -f "$RUNNER_TEMP/dnd-switch/font-18.ok"
+          test -f "$RUNNER_TEMP/dnd-switch/font-20.ok"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: integrated-native-glass-dnd-x11
+          name: integrated-native-glass-dnd-x11-large-text
           path: ${{ runner.temp }}/dnd-switch
           if-no-files-found: warn
