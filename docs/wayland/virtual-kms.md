@@ -79,9 +79,12 @@ Use `--topology single` to skip the second boot.
   tag. Both the client and compositor must exit cleanly.
 - The dual guest enables DMA-BUF import and feedback in its own environment.
   The client rotates three immutable XRGB8888 buffers from the guest DRM
-  node and reserves a fourth color for the final commit. A visible pointer
-  keeps the first run in composition for 24 commits. A second client hides
-  the pointer and pauses after 24 warmup commits. Once the primary is
+  node and reserves a fourth color for the final commit. Each stream pauses
+  after 24 warmup commits while the guest waits for both output queues to
+  settle. In the first run the pointer stays visible. All 24 subsequent
+  commits must receive composited presentation feedback, with at least
+  24 matching primary completions. No commit may claim zero-copy in this
+  run. A second client hides the pointer. Once the primary is
   confirmed, the guest resumes the stream for exactly 120 more commits.
   All 120 must receive zero-copy feedback, complete on the primary and skip
   desktop redraw. The secondary must make no submissions in this interval.

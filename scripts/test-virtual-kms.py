@@ -229,10 +229,17 @@ def validate_vt(snapshots, dual):
     return {"session_started_ns": sessions, "primary_completed_after_resume": completions}
 
 
-def dma_feedback(events, count, direct, warmup=None):
+def dma_feedback(events, count, direct, warmup):
     """Correlate every committed buffer with exactly one terminal callback."""
+    require(0 < warmup < count, "empty DMA-BUF warmup or measurement")
     commits, feedback = {}, {}
+    paused = False
     for event in events:
+        if event and event[0] == "paused":
+            require(not paused and len(commits) == warmup and event == ["paused", str(warmup)],
+                    "misplaced or repeated DMA-BUF warmup barrier")
+            paused = True
+            continue
         if not event or not event[0].startswith("dma_"):
             continue
         kind, seq, *fields = event
@@ -250,14 +257,15 @@ def dma_feedback(events, count, direct, warmup=None):
                     or (kind == "dma_presented" and fields in (["0"], ["8"])),
                     "unexpected presentation flags")
             feedback[seq] = int(fields[0]) if fields else None
+    require(paused, "missing DMA-BUF warmup barrier")
     require(len(commits) == count and feedback.keys() == commits.keys(), "missing DMA-BUF feedback")
     require(set(commits.values()) == {0, 1, 2, 3}, "missing DMA-BUF rotation")
     # Allow initial resize/discard and pointer focus transitions. Every frame
-    # in the settled half must be presented on the expected route.
+    # following the barrier must be presented on the expected route.
     expected = 8 if direct else 0
-    settled = count // 2 if warmup is None else warmup
-    require(all(feedback[i] == expected for i in range(settled + 1, count + 1)),
-            "wrong settled presentation route")
+    for i in range(warmup + 1, count + 1):
+        require(feedback[i] == expected,
+                f"wrong settled presentation route at commit {i}: expected {expected}, got {feedback[i]}")
     zero_copy = sum(value == 8 for value in feedback.values())
     require(direct or not zero_copy, "false zero-copy feedback while compositing")
     return dict(committed=count, zero_copy=zero_copy, last_slot=commits[count],
@@ -281,23 +289,25 @@ def steady_repaints(start, end, count):
     return deltas
 
 
-def direct_stream(read, phase, count):
+def dma_stream(read, phase, count):
     events = read(phase + "_events")
-    require(events.count(["paused", "24"]) == 1, "missing DMA-BUF warmup barrier")
-    direct = dma_feedback(events, 24 + count, True, 24)
-    initial_slot = next(int(row[-1]) for row in events if row[:2] == ["dma_commit", "24"])
-    return direct, initial_slot
+    warmup = 24
+    result = dma_feedback(events, warmup + count, phase != "composed", warmup)
+    initial_slot = next(int(row[-1]) for row in events if row[:2] == ["dma_commit", str(warmup)])
+    return result, initial_slot
 
 
 def validate_dma(read):
     """Confirm real plane assignment, client-visible flags and teardown."""
-    fallback = dma_feedback(read("composed_events"), 24, False)
-    direct, initial_slot = direct_stream(read, "dma", 120)
+    composed_count = 24
+    fallback, _ = dma_stream(read, "composed", composed_count)
+    direct, initial_slot = dma_stream(read, "dma", 120)
     names = ["Virtual-1", "Virtual-2"]
     snapshots = {}
     rows_by_phase = {}
     generations = set()
-    for label, active in (("released", False), ("composed", False), ("dma_ready", True), ("dma", True),
+    for label, active in (("released", False), ("composed_ready", False), ("composed", False),
+                          ("dma_ready", True), ("dma", True),
                           ("dma_unfocused", False), ("dma_restored", True), ("dma_released", False)):
         status = read(label)["wayland_status"]
         rows = delivered_rows(status, label, names)
@@ -329,8 +339,11 @@ def validate_dma(read):
         require(rows[1]["flips"]["direct_completed"] == 0, "unrelated head recorded direct scanout")
         snapshots[label] = rows[0]["flips"]["direct_completed"]
     require(len(generations) == 1, "DMA-BUF measurement crossed a KMS generation")
+    composed_flips = (rows_by_phase["composed"][0]["flips"]["completed"]
+                      - rows_by_phase["composed_ready"][0]["flips"]["completed"])
+    require(composed_flips >= composed_count, "missing primary completions for composited DMA-BUFs")
     actual = snapshots["dma"] - snapshots["composed"]
-    require(snapshots["composed"] == snapshots["released"] == 0
+    require(snapshots["composed"] == snapshots["composed_ready"] == snapshots["released"] == 0
             and actual >= direct["zero_copy"] and snapshots["dma_restored"] > actual,
             "direct completions disagree with client feedback")
     sample = read("dma_timing")
@@ -345,13 +358,13 @@ def validate_dma(read):
                                           "cancelled", "stale_events", "queue_failures", "unmeasured")),
                 "DMA-BUF flip failure")
     steady = steady_repaints(rows_by_phase["dma_ready"], rows_by_phase["dma"], 120)
-    return dict(fallback=fallback, direct=direct, direct_completed=snapshots, timing=measured,
-                warmup_slot=initial_slot, steady=steady)
+    return dict(fallback=fallback, composed_flips=composed_flips, direct=direct,
+                direct_completed=snapshots, timing=measured, warmup_slot=initial_slot, steady=steady)
 
 
 def validate_dma_recovery(read):
     """Keep the original buffer through a VT handoff and a connector cycle."""
-    direct, initial_slot = direct_stream(read, "recovery", 60)
+    direct, initial_slot = dma_stream(read, "recovery", 60)
     names = ["Virtual-1", "Virtual-2"]
     sessions, generations, rows = {}, {}, {}
     for label in ("ready", "vt", "unplugged", "plugged", "reset", "restored", "final", "released"):

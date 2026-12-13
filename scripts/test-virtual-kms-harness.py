@@ -61,47 +61,72 @@ class PresentationTests(unittest.TestCase):
         for i in range(1, 13):
             self.events.append(["dma_commit", str(i), "1024", "768", str(3 if i == 12 else i % 3)])
             self.events.append(["dma_presented", str(i), "0" if i <= 3 else "8"])
+            if i == 6:
+                self.events.append(["paused", "6"])
         self.events[2] = ["dma_discarded", "1"]
 
     def test_feedback_distinguishes_direct_and_composited_frames(self):
-        self.assertEqual(KMS.dma_feedback(self.events, 12, True),
+        self.assertEqual(KMS.dma_feedback(self.events, 12, True, 6),
                          dict(committed=12, zero_copy=9, composed=2, discarded=1, last_slot=3))
         for row in self.events:
             if row[0] == "dma_presented":
                 row[2] = "0"
-        self.assertEqual(KMS.dma_feedback(self.events, 12, False)["composed"], 11)
+        self.assertEqual(KMS.dma_feedback(self.events, 12, False, 6)["composed"], 11)
         with self.assertRaisesRegex(RuntimeError, "wrong settled"):
-            KMS.dma_feedback(self.events, 12, True)
+            KMS.dma_feedback(self.events, 12, True, 6)
+
+    def test_composed_measurement_starts_after_the_client_pauses(self):
+        events = []
+        for i in range(1, 49):
+            events.append(["dma_commit", str(i), "1024", "768", str(3 if i == 48 else i % 3)])
+            if i == 24:
+                events.append(["paused", "24"])
+            events.append(["dma_discarded", str(i)] if i < 24 else ["dma_presented", str(i), "0"])
+        read = {"composed_events": events}.__getitem__
+        proof, _ = KMS.dma_stream(read, "composed", 24)
+        self.assertEqual(proof["composed"], 25)
+        events[events.index(["dma_presented", "25", "0"])] = ["dma_discarded", "25"]
+        with self.assertRaisesRegex(RuntimeError, "wrong settled presentation route at commit 25"):
+            KMS.dma_stream(read, "composed", 24)
+
+    def test_missing_repeated_or_misplaced_barrier_fails(self):
+        marker = ["paused", "6"]
+        split = self.events.index(marker)
+        before, after = self.events[:split], self.events[split + 1:]
+        for events in (before + after, self.events + [marker], [marker] + before + after,
+                       before + [["paused", "7"]] + after, before + after + [marker]):
+            with self.assertRaisesRegex(RuntimeError, "barrier"):
+                KMS.dma_feedback(events, 12, True, 6)
 
     def test_missing_repeated_or_premature_feedback_fails(self):
         for events in (self.events[:-1], self.events + self.events[-1:],
                        [self.events[2], *self.events]):
             with self.assertRaisesRegex(RuntimeError, "feedback"):
-                KMS.dma_feedback(events, 12, True)
+                KMS.dma_feedback(events, 12, True, 6)
 
     def test_wrong_flags_or_late_discard_fail(self):
         for last in (["dma_presented", "12", "9"], ["dma_discarded", "12"]):
             with self.assertRaises(RuntimeError):
-                KMS.dma_feedback(self.events[:-1] + [last], 12, True)
+                KMS.dma_feedback(self.events[:-1] + [last], 12, True, 6)
 
     def test_composed_run_must_never_claim_zero_copy(self):
         for row in self.events:
             if row[0] == "dma_presented" and row[1] != "4":
                 row[2] = "0"
         with self.assertRaisesRegex(RuntimeError, "false zero-copy"):
-            KMS.dma_feedback(self.events, 12, False)
+            KMS.dma_feedback(self.events, 12, False, 6)
 
     def test_no_buffer_rotation_fails(self):
         for row in self.events:
             if row[0] == "dma_commit" and row[1] != "12":
                 row[4] = "0"
         with self.assertRaisesRegex(RuntimeError, "rotation"):
-            KMS.dma_feedback(self.events, 12, True)
+            KMS.dma_feedback(self.events, 12, True, 6)
 
     def test_final_buffer_is_distinct_from_every_previous_buffer(self):
         self.events[-2][-1] = "1"
         with self.assertRaisesRegex(RuntimeError, "sequence"):
-            KMS.dma_feedback(self.events, 12, True)
+            KMS.dma_feedback(self.events, 12, True, 6)
 
     def test_no_desktop_redraws_or_other_head_work_in_the_stable_interval(self):
         def row(n):
