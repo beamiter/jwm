@@ -1884,7 +1884,12 @@ impl Jwm {
         let Some(monitor) = self.state.monitors.get(mon_key) else {
             return true;
         };
-        monitor.wants_status_bar() && !self.monitor_has_visible_fullscreen(mon_key)
+        let wants = monitor
+            .pertag
+            .as_ref()
+            .and_then(|pertag| pertag.show_bars.get(pertag.cur_tag).copied())
+            .unwrap_or(true);
+        wants && !self.monitor_has_visible_fullscreen(mon_key)
     }
 
     fn is_bar_visible_on_mon(&self, mon_key: MonitorKey) -> bool {

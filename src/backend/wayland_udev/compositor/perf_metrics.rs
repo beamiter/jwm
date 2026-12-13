@@ -87,6 +87,7 @@ fn duration_from_nanos(nanos: u128) -> Duration {
 pub struct PerfMetrics {
     frame_times: TimingHistory,
     compositor_times: TimingHistory,
+    gpu_load: u32,
     cpu_load: u32,
     frame_count: u64,
 }
@@ -96,16 +97,13 @@ impl PerfMetrics {
         Self {
             frame_times: TimingHistory::new(),
             compositor_times: TimingHistory::new(),
+            gpu_load: 0,
             cpu_load: 0,
             frame_count: 0,
         }
     }
 
     pub fn record_frame(&mut self, duration: Duration) {
-        if duration >= Duration::from_secs(1) {
-            // Resume with a new work estimate after a long idle gap.
-            self.compositor_times.clear();
-        }
         self.frame_times.push(duration);
         self.frame_count += 1;
     }
@@ -128,6 +126,14 @@ impl PerfMetrics {
 
     pub fn recent_fps(&self) -> f32 {
         self.frame_times.recent_fps()
+    }
+
+    pub fn set_gpu_load(&mut self, load: u32) {
+        self.gpu_load = load;
+    }
+
+    pub fn gpu_load(&self) -> u32 {
+        self.gpu_load
     }
 
     pub fn set_cpu_load(&mut self, load: u32) {
@@ -174,22 +180,19 @@ impl PerfMetrics {
             .unwrap_or(Duration::ZERO)
     }
 
-    /// Legacy IPC calls this gpu_load_percent. It is the recent wall time
-    /// spent preparing the desktop, relative to the refresh budget.
-    pub fn work_percent(&self, period: Duration) -> u32 {
-        if period.is_zero() {
+    pub fn estimate_gpu_load(&self, target_fps: f32) -> u32 {
+        if target_fps <= 0.0 {
             return 0;
         }
-        let count = self.compositor_times.samples.len().min(RECENT_SAMPLES);
-        let work = average_duration(self.compositor_times.recent_total_nanos, count);
-        (work.as_secs_f64() / period.as_secs_f64() * 100.0)
-            .round()
-            .min(100.0) as u32
+        let avg_ms = self.avg_frame_time().as_secs_f32() * 1000.0;
+        let target_ms = 1000.0 / target_fps;
+        ((avg_ms / target_ms) * 100.0) as u32
     }
 
     pub fn clear(&mut self) {
         self.frame_times.clear();
         self.compositor_times.clear();
+        self.gpu_load = 0;
         self.cpu_load = 0;
         self.frame_count = 0;
     }
@@ -221,26 +224,6 @@ mod tests {
             metrics.frame_time_percentile(0.95),
             Duration::from_millis(95)
         );
-    }
-
-    #[test]
-    fn work_fraction_tracks_real_rendering_even_on_an_idle_desktop() {
-        let mut m = PerfMetrics::new();
-        let budget = Duration::from_millis(8);
-        assert_eq!(m.work_percent(budget), 0);
-        m.record_compositor(Duration::from_secs(1));
-        assert_eq!(m.work_percent(budget), 100);
-        for _ in 0..RECENT_SAMPLES {
-            m.record_frame(Duration::from_secs(30));
-            m.record_compositor(Duration::from_millis(2));
-        }
-        assert_eq!(m.work_percent(budget), 25);
-        assert_eq!(m.work_percent(budget / 2), 50);
-        m.record_frame(Duration::from_secs(1));
-        assert_eq!(m.work_percent(budget), 0);
-        m.record_compositor(budget);
-        m.clear();
-        assert_eq!(m.work_percent(budget), 0);
     }
 
     #[test]

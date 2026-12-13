@@ -366,16 +366,11 @@ pub struct JwmWaylandState {
     pub compositor_dead_windows: Vec<u64>,
 
     pub pointer_location: Point<f64, Logical>,
-    pub(crate) pointer_image: smithay::input::pointer::CursorImageStatus,
     /// Pointer location requested by pointer-warp/cursor-position-hint.
     /// The udev backend drains this after calloop dispatch and mirrors it into
     /// its shared input state, which drives WM hit testing and cursor rendering.
     pub pending_pointer_warp: Option<Point<f64, Logical>>,
     pub needs_redraw: bool,
-    /// Only a matched DRM completion can arm this hint. Keep root-buffer
-    /// damage separate so it can never erase concurrent scene damage.
-    pub(crate) scanout_hint: Option<u64>,
-    pub(crate) scanout_repaint: Option<WindowId>,
 
     pub dnd_icon: Option<DndIcon>,
 
@@ -793,10 +788,6 @@ fn next_presentation_generation(generation: Option<u64>) -> Option<u64> {
 impl JwmWaylandState {
     #[cfg_attr(not(feature = "backend-wayland-udev"), allow(dead_code))]
     pub(crate) fn invalidate_presentation_generation(&mut self) {
-        self.scanout_hint = None;
-        if self.scanout_repaint.take().is_some() {
-            self.needs_redraw = true;
-        }
         self.presentation_generation = next_presentation_generation(self.presentation_generation);
     }
 
@@ -1136,9 +1127,8 @@ impl JwmWaylandState {
     /// also where a set_maximized/unset_maximized reply owed to the client is
     /// paid: an owed window always gets a full configure, even when the
     /// pending state equals what was last sent (a refusal or a no-op).
-    /// Otherwise `always` (explicit nested configures) or a missing initial
-    /// configure forces a send. Udev and nested animation frames only send
-    /// real changes in the remaining cases. Returns whether a
+    /// Otherwise `always` (nested backends) or a missing initial configure
+    /// forces a send, and udev sends only real changes. Returns whether a
     /// configure went out; `false` for windows that are not xdg toplevels.
     pub(crate) fn send_toplevel_configure(&mut self, win: WindowId, always: bool) -> bool {
         // Take the mark before borrowing the toplevel: the reply is paid by
@@ -3741,11 +3731,8 @@ impl JwmWaylandState {
                 compositor_dead_windows: Vec::new(),
 
                 pointer_location: (0.0, 0.0).into(),
-                pointer_image: smithay::input::pointer::CursorImageStatus::default_named(),
                 pending_pointer_warp: None,
                 needs_redraw: true,
-                scanout_hint: None,
-                scanout_repaint: None,
                 dnd_icon: None,
 
                 output_manager_state,
@@ -4958,13 +4945,6 @@ impl CompositorHandler for JwmWaylandState {
             let current = cached.current();
             let has_damage = !current.damage.is_empty();
             let has_buffer_delta = current.buffer_delta.is_some();
-            if let Some(delta) = current.buffer_delta
-                && let Some(data) = states
-                    .data_map
-                    .get::<smithay::input::pointer::CursorImageSurfaceData>()
-            {
-                crate::backend::wayland::cursor::offset_hotspot(data, delta);
-            }
             let buf_state = match &current.buffer {
                 Some(BufferAssignment::NewBuffer(_)) => BufferState::NewBuffer,
                 Some(BufferAssignment::Removed) => BufferState::Removed,
@@ -5018,19 +4998,6 @@ impl CompositorHandler for JwmWaylandState {
         self.note_surface_tree_commit(surface);
 
         let win = self.surface_to_window.get(&surface.id()).copied();
-
-        // Just the buffer of an already mapped native root changed. The
-        // backend rechecks the live output, plane, policy and buffer before
-        // deciding whether this can skip a desktop redraw. A second root,
-        // a child, an offset, or any other damage forces the normal path.
-        let scanout_repaint = matches!(buf_state, BufferState::NewBuffer)
-            && !has_buffer_delta
-            && win.is_some_and(|window| {
-                self.scanout_hint == Some(window.raw())
-                    && self.scanout_repaint.is_none_or(|pending| pending == window)
-                    && self.mapped_windows.contains(&window)
-                    && self.toplevels.contains_key(&window)
-            });
 
         // Root-surface mapping/unmapping -> translate into JWM window events.
         if let Some(win) = win {
@@ -5094,6 +5061,7 @@ impl CompositorHandler for JwmWaylandState {
                     } else {
                         self.enforce_toplevel_configure_size(win, surface);
                     }
+                    self.needs_redraw = true;
                 }
                 BufferState::Removed => {
                     let was_managed = self.take_window_mapping(win);
@@ -5113,9 +5081,7 @@ impl CompositorHandler for JwmWaylandState {
         }
 
         // Rendering changes without a buffer attach (damage, buffer offset, etc).
-        if scanout_repaint {
-            self.scanout_repaint = win;
-        } else if !matches!(buf_state, BufferState::None) || has_damage || has_buffer_delta {
+        if !matches!(buf_state, BufferState::None) || has_damage || has_buffer_delta {
             self.needs_redraw = true;
         }
 
@@ -5224,10 +5190,6 @@ impl CompositorHandler for JwmWaylandState {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.forget_idle_inhibiting_surface(&surface.id());
-        use smithay::input::pointer::CursorImageStatus;
-        if matches!(&self.pointer_image, CursorImageStatus::Surface(cursor) if cursor == surface) {
-            self.set_pointer_image(CursorImageStatus::default_named());
-        }
 
         // The wl_surface is gone: no future commit can latch a staged image
         // description. Drop both latch halves and the feedback bookkeeping so
@@ -5323,14 +5285,6 @@ impl SeatHandler for JwmWaylandState {
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seat_state
-    }
-
-    fn cursor_image(
-        &mut self,
-        _seat: &Seat<Self>,
-        image: smithay::input::pointer::CursorImageStatus,
-    ) {
-        self.set_pointer_image(image);
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&Self::KeyboardFocus>) {
@@ -8216,95 +8170,6 @@ mod protocol_hardening_tests {
             !permitted(true, Some(enter), enter, (900.0, 150.0).into(), window),
             "past the right edge"
         );
-    }
-
-    #[test]
-    fn cursor_requests_follow_pointer_focus_and_never_own_lock_or_wm_grabs() {
-        use crate::backend::common_define::StdCursorKind;
-        use crate::backend::wayland::cursor::FrameCursor;
-
-        let mut server = Server::new();
-        let mut app = RawClient::connect(&mut server, JwmClientState::default());
-        let (surface_id, _, _) = create_toplevel(&mut server, &mut app);
-        let seat = app.bind("wl_seat", 7);
-        let handle = app.new_id();
-        app.request(seat, 0, &[handle]);
-        let manager = app.bind("wp_cursor_shape_manager_v1", 1);
-        let device = app.new_id();
-        app.request(manager, 1, &[device, handle]);
-        let compositor = app.bind("wl_compositor", 6);
-        let cursor = app.new_id();
-        app.request(compositor, 0, &[cursor]);
-        server.roundtrip();
-
-        let surface = app.surface(&server, surface_id);
-        let pointer = server.state.seat.get_pointer().unwrap();
-        let enter = smithay::utils::SERIAL_COUNTER.next_serial();
-        let motion = smithay::input::pointer::MotionEvent {
-            location: (12.0, 16.0).into(),
-            serial: enter,
-            time: smithay::backend::input::InputTime::from_millis(0),
-        };
-        crate::backend::wayland_scroll::motion(
-            &pointer,
-            &mut server.state,
-            Some((surface, (0.0, 0.0).into())),
-            &motion,
-        );
-        pointer.frame(&mut server.state);
-        server.roundtrip();
-        let serial = u32::from(enter);
-
-        app.request(handle, 0, &[serial.wrapping_sub(1), 0, 0, 0]);
-        server.roundtrip();
-        assert_eq!(server.state.frame_cursor(None), FrameCursor::default());
-        server.state.needs_redraw = false;
-        app.request(handle, 0, &[serial, 0, 0, 0]);
-        server.roundtrip();
-        assert!(server.state.needs_redraw);
-        assert_eq!(server.state.frame_cursor(None), FrameCursor::Hidden);
-        assert_eq!(
-            server.state.frame_cursor(Some(StdCursorKind::Fleur)),
-            FrameCursor::Named(StdCursorKind::Fleur)
-        );
-        server.state.session_locked = true;
-        assert_eq!(server.state.frame_cursor(None), FrameCursor::default());
-        server.state.session_locked = false;
-        app.request(device, 1, &[serial, 9]); // text
-        server.roundtrip();
-        assert_eq!(
-            server.state.frame_cursor(None),
-            FrameCursor::Named(StdCursorKind::XTerm)
-        );
-        app.request(handle, 0, &[serial, cursor, 3, 5]);
-        server.roundtrip();
-        let location = |server: &Server| {
-            let FrameCursor::Surface(cursor) = server.state.frame_cursor(None) else {
-                panic!("expected client cursor");
-            };
-            cursor.location((12, 16), 1.0.into()).unwrap()
-        };
-        assert_eq!(location(&server), (9, 11).into());
-        app.request(cursor, 10, &[2, 1]); // wl_surface.offset
-        server.roundtrip();
-        assert_eq!(location(&server), (9, 11).into());
-        app.request(cursor, 6, &[]); // commit applies the offset
-        server.roundtrip();
-        assert_eq!(location(&server), (11, 12).into());
-        app.request(handle, 0, &[serial, cursor, 4, 1]);
-        server.roundtrip();
-        assert_eq!(location(&server), (8, 15).into());
-        app.request(cursor, 0, &[]); // destroyed cursor must not linger
-        server.roundtrip();
-        assert_eq!(server.state.frame_cursor(None), FrameCursor::default());
-
-        app.request(handle, 0, &[serial, 0, 0, 0]);
-        server.roundtrip();
-        assert_eq!(server.state.frame_cursor(None), FrameCursor::Hidden);
-        crate::backend::wayland_scroll::motion(&pointer, &mut server.state, None, &motion);
-        pointer.frame(&mut server.state);
-        server.roundtrip();
-        assert_eq!(server.state.frame_cursor(None), FrameCursor::default());
     }
 
     #[test]

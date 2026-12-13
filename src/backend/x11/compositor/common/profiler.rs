@@ -1,7 +1,7 @@
 /// Frame Profiler - Track timing of render pipeline stages
 ///
 /// Provides detailed breakdown of where frame time is spent
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Profiling zone guard - automatically records duration when dropped
@@ -22,60 +22,34 @@ impl<'a> Drop for ProfileZone<'a> {
 pub struct FrameProfiler {
     /// Current frame zones: name -> duration
     current_frame: HashMap<&'static str, Duration>,
-    /// Rolling HUD history, independent of the benchmark window.
-    history: HashMap<&'static str, VecDeque<f32>>,
+    /// Historical data: zone -> Vec<duration samples>
+    history: HashMap<&'static str, Vec<f32>>,
     /// History buffer size
     max_samples: usize,
     /// Frame start time
     frame_start: Instant,
-    stage_start: Instant,
     /// Enable/disable profiling
     enabled: bool,
 }
 
 impl FrameProfiler {
     pub fn new() -> Self {
-        let now = Instant::now();
         Self {
             current_frame: HashMap::new(),
             history: HashMap::new(),
             max_samples: 120, // 2 seconds at 60fps
-            frame_start: now,
-            stage_start: now,
+            frame_start: Instant::now(),
             enabled: false,
         }
     }
 
     /// Start a new frame
     pub fn begin_frame(&mut self) {
-        if self.enabled {
-            self.begin_frame_at(Instant::now());
-        }
-    }
-
-    pub(crate) fn begin_frame_at(&mut self, start: Instant) {
         if !self.enabled {
             return;
         }
         self.current_frame.clear();
-        self.frame_start = start;
-        self.stage_start = start;
-    }
-
-    /// Finish an adjacent CPU stage. The disabled path reads no clock and
-    /// the start time never borrows the compositor during a draw.
-    #[inline]
-    pub(crate) fn checkpoint(&mut self, name: &'static str) {
-        if self.enabled {
-            self.checkpoint_at(name, Instant::now());
-        }
-    }
-
-    pub(crate) fn checkpoint_at(&mut self, name: &'static str, end: Instant) {
-        if self.enabled {
-            self.record_zone(name, end.saturating_duration_since(self.stage_start));
-            self.stage_start = end;
-        }
+        self.frame_start = Instant::now();
     }
 
     /// Enter a profiling zone, returns a guard that records timing on drop
@@ -125,14 +99,11 @@ impl FrameProfiler {
 
         // Store current frame zones in history
         for (zone, &duration) in &self.current_frame {
-            let samples = self
-                .history
-                .entry(zone)
-                .or_insert_with(|| VecDeque::with_capacity(self.max_samples));
-            if samples.len() == self.max_samples {
-                samples.pop_front();
+            let samples = self.history.entry(zone).or_insert_with(Vec::new);
+            samples.push(duration.as_secs_f32() * 1000.0);
+            if samples.len() > self.max_samples {
+                samples.remove(0);
             }
-            samples.push_back(duration.as_secs_f32() * 1000.0);
         }
 
         frame_time_ms
@@ -253,28 +224,6 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_stages_reuse_swap_boundaries_and_reset_after_an_aborted_draw() {
-        let mut profiler = FrameProfiler::new();
-        let start = Instant::now();
-        profiler.checkpoint_at("disabled", start);
-        assert!(profiler.current_frame.is_empty());
-        profiler.set_enabled(true);
-        profiler.begin_frame_at(start);
-        profiler.checkpoint_at("aborted", start + Duration::from_millis(1));
-        let start = start + Duration::from_millis(10);
-        profiler.begin_frame_at(start);
-        let swap_start = start + Duration::from_millis(4);
-        let returned = swap_start + Duration::from_millis(12);
-        profiler.checkpoint_at("windows", swap_start);
-        profiler.checkpoint_at("swap", returned);
-        profiler.end_frame();
-        assert_eq!(profiler.current_frame.len(), 2);
-        assert_eq!(profiler.current_frame["windows"], Duration::from_millis(4));
-        assert_eq!(profiler.current_frame["swap"], returned - swap_start);
-        assert!(profiler.zone_stats("aborted").is_none());
-    }
-
-    #[test]
     fn test_zone_recording() {
         let mut profiler = FrameProfiler::new();
         profiler.set_enabled(true);
@@ -378,7 +327,6 @@ mod tests {
 
         let samples = profiler.history.get("test").unwrap();
         assert_eq!(samples.len(), 10);
-        assert_eq!(samples.capacity(), 10);
     }
 }
 

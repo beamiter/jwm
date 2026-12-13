@@ -14,10 +14,6 @@ use std::{
 /// Save exactly the revision displayed by an editor. A changed original is
 /// restored after the exchange and reported as a conflict, leaving the draft
 /// available for review. All paths are relative to the witnessed root.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The public save contract takes both root and file witnesses and both revisions"
-)]
 pub fn save_text(
     root: &Path,
     expected_root: LocalIdentity,
@@ -41,10 +37,6 @@ pub fn save_text(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Preserve the save_text signature with an additional publication callback"
-)]
 pub fn save_text_with_publish(
     root: &Path,
     expected_root: LocalIdentity,

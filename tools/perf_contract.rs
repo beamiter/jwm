@@ -13,12 +13,10 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Named scenarios. Older v1 baselines may lack the two timing series.
+/// The seven contract scenarios, in roadmap order.
 pub const SCENARIOS: &[&str] = &[
     "idle",
     "steady_frame",
-    "frame_cadence",
-    "swap_duration",
     "damage_redraw",
     "input_latency",
     "allocation_steady",
@@ -250,8 +248,8 @@ pub fn default_budgets() -> Vec<BudgetRule> {
         direction,
         ratio,
         absolute,
-        // Input latency exists only if pointer input reached measured
-        // frames, and allocation counts only in a jwm built with
+        // Input latency exists only if someone touched the session before or
+        // during the window, and allocation counts only in a jwm built with
         // `alloc-counter`; neither is part of the label, so a candidate that
         // lacks them says nothing about a regression. A stalled benchmark
         // still fails the gate through `steady_frame`.
@@ -290,24 +288,6 @@ pub fn default_budgets() -> Vec<BudgetRule> {
             None,
         ),
         rule("steady_frame", "fps_avg", HigherIsBetter, 0.90, None),
-        // A faster render pass cannot excuse fewer updates or longer tails.
-        // Individual swap durations include deliberate driver waits and are
-        // diagnostic only. Gate their effect on actual cadence instead.
-        rule("frame_cadence", "cadence_hz", HigherIsBetter, 0.90, None),
-        rule(
-            "frame_cadence",
-            "interval_p95_ms",
-            LowerIsBetter,
-            1.15,
-            None,
-        ),
-        rule(
-            "frame_cadence",
-            "interval_p99_ms",
-            LowerIsBetter,
-            1.25,
-            None,
-        ),
         rule(
             "damage_redraw",
             "dirty_fraction_avg_percent",
@@ -1087,46 +1067,6 @@ mod tests {
             .find(|verdict| verdict.scenario == "allocation_steady")
             .unwrap();
         assert_eq!(alloc.outcome, VerdictOutcome::NotComparable);
-    }
-
-    #[test]
-    fn faster_cpu_rendering_cannot_mask_a_cadence_regression() {
-        let cpu = |fps| recorded(&[("fps_avg", fps)]);
-        let cadence = |hz, p95, p99| {
-            recorded(&[
-                ("cadence_hz", hz),
-                ("interval_p95_ms", p95),
-                ("interval_p99_ms", p99),
-            ])
-        };
-        let baseline = snapshot(&[
-            ("steady_frame", cpu(240.0)),
-            ("frame_cadence", cadence(120.0, 9.0, 10.0)),
-        ]);
-        for candidate in [
-            cadence(60.0, 9.0, 10.0),
-            cadence(120.0, 12.0, 12.0),
-            cadence(120.0, 9.0, 13.0),
-            ScenarioResult::skipped("stale data"),
-        ] {
-            let newer = snapshot(&[("steady_frame", cpu(300.0)), ("frame_cadence", candidate)]);
-            assert!(
-                !compare(&baseline, &newer, &default_budgets())
-                    .unwrap()
-                    .passed
-            );
-        }
-        // Old baselines can still compare the original CPU field.
-        let old = snapshot(&[("steady_frame", cpu(240.0))]);
-        let report = compare(&old, &baseline, &default_budgets()).unwrap();
-        assert!(report.passed);
-        assert!(
-            report
-                .verdicts
-                .iter()
-                .filter(|v| v.scenario == "frame_cadence")
-                .all(|v| v.outcome == VerdictOutcome::NotComparable)
-        );
     }
 
     #[test]

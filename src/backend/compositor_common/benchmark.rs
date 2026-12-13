@@ -30,31 +30,8 @@ pub struct FrameTimeStats {
     pub fps_avg: f64,
 }
 
-/// A timestamp from a successfully rendered frame. Each backend supplies a
-/// single boundary, so inter-frame intervals never include warmup samples or
-/// a timestamp from a previous run. Neither clock measures physical scanout.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum FrameBoundary {
-    X11SwapReturn,
-    WaylandRenderStart,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct FrameCadence {
-    measurement_kind: FrameBoundary,
-    #[serde(flatten)]
-    pub intervals: FrameTimeStats,
-}
-
-/// Latest pointer dispatch observed by JWM to the first successful swap
-/// return. This is a CPU interval and carries no presentation guarantee.
-pub const X11_POINTER_TO_SWAP_RETURN: &str = "x11_pointer_to_swap_return";
-
 #[derive(Debug, Clone, Serialize)]
 pub struct LatencyStats {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub measurement_kind: Option<&'static str>,
     pub count: u32,
     pub avg_ms: f64,
     pub p50_ms: f64,
@@ -71,12 +48,9 @@ pub struct BlurStats {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ZoneReport {
-    pub count: usize,
     pub avg_ms: f64,
     pub min_ms: f64,
     pub max_ms: f64,
-    pub p50_ms: f64,
-    pub p95_ms: f64,
     pub p99_ms: f64,
 }
 
@@ -113,12 +87,6 @@ pub struct BenchmarkReport {
     pub system: SystemInfo,
     pub config: BenchmarkConfig,
     pub frame_time: FrameTimeStats,
-    /// Elapsed time between measured frames. N frames supply N-1 intervals.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cadence: Option<FrameCadence>,
-    /// CPU time inside the successful GLX/EGL swap path, including any wait.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub swap_duration: Option<LatencyStats>,
     pub input_latency: LatencyStats,
     pub blur: BlurStats,
     pub zones: HashMap<String, ZoneReport>,
@@ -129,12 +97,8 @@ pub struct BenchmarkHarness {
     state: BenchmarkState,
     target_frames: u32,
     frame_times_us: Vec<u64>,
-    last_boundary: Option<(FrameBoundary, Instant)>,
-    intervals_ns: Vec<u64>,
-    swap_ns: Vec<u64>,
     zone_times: HashMap<String, Vec<f32>>,
     blur_cost_samples: Vec<BlurCostSample>,
-    pub(crate) input_latency_kind: Option<&'static str>,
     input_latency_samples: Vec<f32>,
     gl_draw_calls: Vec<u32>,
     gl_state_changes: Vec<u32>,
@@ -154,12 +118,8 @@ impl BenchmarkHarness {
             state: BenchmarkState::Idle,
             target_frames: 0,
             frame_times_us: Vec::new(),
-            last_boundary: None,
-            intervals_ns: Vec::new(),
-            swap_ns: Vec::new(),
             zone_times: HashMap::new(),
             blur_cost_samples: Vec::new(),
-            input_latency_kind: None,
             input_latency_samples: Vec::new(),
             gl_draw_calls: Vec::new(),
             gl_state_changes: Vec::new(),
@@ -200,25 +160,15 @@ impl BenchmarkHarness {
         warmup_frames: u32,
     ) -> Result<(), String> {
         let request = BenchmarkRequest::new(target_frames, warmup_frames)?;
-        let reserve = |frames| {
-            let mut timings = Vec::new();
-            timings
-                .try_reserve_exact(frames as usize)
-                .map_err(|error| format!("failed to reserve benchmark sample buffer: {error}"))?;
-            Ok::<Vec<u64>, String>(timings)
-        };
-        let frame_times_us = reserve(request.frames)?;
-        let intervals_ns = reserve(request.frames - 1)?;
-        let swap_ns = reserve(request.frames)?;
+        let mut frame_times_us = Vec::new();
+        frame_times_us
+            .try_reserve_exact(request.frames as usize)
+            .map_err(|error| format!("failed to reserve benchmark sample buffer: {error}"))?;
 
         self.state = BenchmarkState::Idle;
         self.frame_times_us = frame_times_us;
-        self.last_boundary = None;
-        self.intervals_ns = intervals_ns;
-        self.swap_ns = swap_ns;
         self.zone_times.clear();
         self.blur_cost_samples.clear();
-        self.input_latency_kind = None;
         self.input_latency_samples.clear();
         self.gl_draw_calls.clear();
         self.gl_state_changes.clear();
@@ -324,15 +274,13 @@ impl BenchmarkHarness {
     }
 
     pub fn record_zone(&mut self, name: &str, time_ms: f32) {
-        if !self.is_collecting() || !time_ms.is_finite() || time_ms < 0.0 {
+        if !self.is_collecting() {
             return;
         }
-        // Zone names recur every frame. Only allocate the key on first use.
-        if let Some(samples) = self.zone_times.get_mut(name) {
-            samples.push(time_ms);
-        } else {
-            self.zone_times.insert(name.to_owned(), vec![time_ms]);
-        }
+        self.zone_times
+            .entry(name.to_string())
+            .or_default()
+            .push(time_ms);
     }
 
     pub fn record_blur_cost(&mut self, pixel_count: u64, time_ms: f32) {
@@ -345,32 +293,11 @@ impl BenchmarkHarness {
         });
     }
 
-    pub(crate) fn record_boundary(&mut self, kind: FrameBoundary, at: Instant) {
-        if !self.is_collecting() {
-            return;
-        }
-        if let Some((previous_kind, last)) = self.last_boundary {
-            if previous_kind != kind || at <= last {
-                // A discontinuity must not produce an artificial speed-up.
-                self.intervals_ns.clear();
-            } else {
-                self.intervals_ns.push(duration_ns(at.duration_since(last)));
-            }
-        }
-        self.last_boundary = Some((kind, at));
-    }
-
-    pub(crate) fn record_swap_duration(&mut self, elapsed: std::time::Duration) {
-        if self.is_collecting() {
-            self.swap_ns.push(duration_ns(elapsed));
-        }
-    }
-
     pub fn record_input_latency(&mut self, latency_ms: f32) {
         if !self.is_collecting() {
             return;
         }
-        if latency_ms.is_finite() && latency_ms >= 0.0 {
+        if latency_ms > 0.0 {
             self.input_latency_samples.push(latency_ms);
         }
     }
@@ -390,26 +317,7 @@ impl BenchmarkHarness {
             timestamp: chrono::Utc::now().to_rfc3339(),
             system: self.system_info.clone(),
             config: self.bench_config.clone(),
-            frame_time: Self::frame_stats(&self.frame_times_us, 1_000.0),
-            cadence: self.last_boundary.and_then(|(measurement_kind, _)| {
-                (!self.intervals_ns.is_empty()
-                    && self.intervals_ns.len() + 1 == self.frame_times_us.len())
-                .then(|| FrameCadence {
-                    measurement_kind,
-                    intervals: Self::frame_stats(&self.intervals_ns, 1_000_000.0),
-                })
-            }),
-            swap_duration: (!self.swap_ns.is_empty()
-                && self.swap_ns.len() == self.frame_times_us.len())
-            .then(|| {
-                latency_stats(
-                    Some("x11_swap_call"),
-                    self.swap_ns
-                        .iter()
-                        .map(|&ns| ns as f64 / 1_000_000.0)
-                        .collect(),
-                )
-            }),
+            frame_time: self.compute_frame_time_stats(),
             input_latency: self.compute_latency_stats(),
             blur: self.compute_blur_stats(),
             zones: self.compute_zone_reports(),
@@ -421,8 +329,8 @@ impl BenchmarkHarness {
         matches!(self.state, BenchmarkState::Running { .. })
     }
 
-    fn frame_stats(times: &[u64], units_per_ms: f64) -> FrameTimeStats {
-        if times.is_empty() {
+    fn compute_frame_time_stats(&self) -> FrameTimeStats {
+        if self.frame_times_us.is_empty() {
             return FrameTimeStats {
                 count: 0,
                 avg_ms: 0.0,
@@ -436,9 +344,10 @@ impl BenchmarkHarness {
             };
         }
 
-        let mut sorted: Vec<f64> = times
+        let mut sorted: Vec<f64> = self
+            .frame_times_us
             .iter()
-            .map(|&value| value as f64 / units_per_ms)
+            .map(|&us| us as f64 / 1000.0)
             .collect();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
@@ -457,18 +366,37 @@ impl BenchmarkHarness {
             p95_ms: percentile(&sorted, 0.95),
             p99_ms: percentile(&sorted, 0.99),
             stddev_ms: variance.sqrt(),
-            fps_avg: if avg == 0.0 { 0.0 } else { 1000.0 / avg },
+            fps_avg: 1000.0 / avg,
         }
     }
 
     fn compute_latency_stats(&self) -> LatencyStats {
-        latency_stats(
-            self.input_latency_kind,
-            self.input_latency_samples
-                .iter()
-                .map(|&x| f64::from(x))
-                .collect(),
-        )
+        if self.input_latency_samples.is_empty() {
+            return LatencyStats {
+                count: 0,
+                avg_ms: 0.0,
+                p50_ms: 0.0,
+                p95_ms: 0.0,
+                p99_ms: 0.0,
+            };
+        }
+
+        let mut sorted: Vec<f64> = self
+            .input_latency_samples
+            .iter()
+            .map(|&x| x as f64)
+            .collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+        let avg = sorted.iter().sum::<f64>() / sorted.len() as f64;
+
+        LatencyStats {
+            count: sorted.len() as u32,
+            avg_ms: avg,
+            p50_ms: percentile(&sorted, 0.50),
+            p95_ms: percentile(&sorted, 0.95),
+            p99_ms: percentile(&sorted, 0.99),
+        }
     }
 
     fn compute_blur_stats(&self) -> BlurStats {
@@ -530,12 +458,9 @@ impl BenchmarkHarness {
             reports.insert(
                 name.clone(),
                 ZoneReport {
-                    count: sorted.len(),
                     avg_ms: avg,
                     min_ms: sorted[0],
                     max_ms: sorted[sorted.len() - 1],
-                    p50_ms: percentile(&sorted, 0.50),
-                    p95_ms: percentile(&sorted, 0.95),
                     p99_ms: percentile(&sorted, 0.99),
                 },
             );
@@ -565,22 +490,6 @@ impl Default for BenchmarkHarness {
     }
 }
 
-fn duration_ns(duration: std::time::Duration) -> u64 {
-    duration.as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
-fn latency_stats(measurement_kind: Option<&'static str>, mut sorted: Vec<f64>) -> LatencyStats {
-    sorted.sort_unstable_by(f64::total_cmp);
-    LatencyStats {
-        measurement_kind,
-        count: sorted.len() as u32,
-        avg_ms: sorted.iter().sum::<f64>() / sorted.len().max(1) as f64,
-        p50_ms: percentile(&sorted, 0.50),
-        p95_ms: percentile(&sorted, 0.95),
-        p99_ms: percentile(&sorted, 0.99),
-    }
-}
-
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -591,60 +500,8 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BenchmarkHarness, BenchmarkState, X11_POINTER_TO_SWAP_RETURN};
+    use super::{BenchmarkHarness, BenchmarkState};
     use crate::application::BenchmarkRequest;
-
-    #[test]
-    fn zone_reports_count_only_finite_observations_and_exclude_missing_frames() {
-        let mut harness = BenchmarkHarness::new();
-        harness.start(5, 1);
-        for value in [100.0, 3.0, 1.0, f32::NAN, -5.0, 2.0] {
-            harness.finish_frame(15_000, |frame| frame.record_zone("windows", value));
-        }
-        let report = harness.generate_report();
-        let windows = &report.zones["windows"];
-        assert_eq!(windows.count, 3);
-        assert_eq!(windows.avg_ms, 2.0);
-        assert_eq!(windows.p50_ms, 2.0);
-        assert_eq!((windows.p95_ms, windows.p99_ms), (3.0, 3.0));
-    }
-
-    #[test]
-    fn cadence_counts_only_adjacent_measured_boundaries_and_labels_waits() {
-        use super::FrameBoundary::{WaylandRenderStart, X11SwapReturn};
-        use std::time::{Duration, Instant};
-        let now = Instant::now();
-        let mut h = BenchmarkHarness::new();
-        h.start(3, 1);
-        for at_ms in [0, 1000, 1004, 1010] {
-            h.finish_frame(2_000, |frame| {
-                frame.record_boundary(X11SwapReturn, now + Duration::from_millis(at_ms));
-                frame.record_swap_duration(Duration::from_micros(800));
-            });
-        }
-        let report = h.generate_report();
-        let cadence = report.cadence.unwrap();
-        assert_eq!(cadence.measurement_kind, X11SwapReturn);
-        assert_eq!(cadence.intervals.count, 2);
-        assert_eq!(cadence.intervals.avg_ms, 5.0);
-        assert_eq!(cadence.intervals.fps_avg, 200.0);
-        assert_eq!(report.frame_time.fps_avg, 500.0);
-        let swaps = report.swap_duration.unwrap();
-        assert_eq!(swaps.count, 3);
-        assert_eq!(swaps.p95_ms, 0.8);
-        h.start(1, 0);
-        h.finish_frame(0, |f| f.record_boundary(WaylandRenderStart, now));
-        let one = h.generate_report();
-        assert!(one.cadence.is_none() && one.swap_duration.is_none());
-        assert_eq!(one.frame_time.fps_avg, 0.0);
-        h.start(3, 0);
-        for time in [0, 4, 4] {
-            h.finish_frame(0, |f| {
-                f.record_boundary(WaylandRenderStart, now + Duration::from_millis(time))
-            });
-        }
-        assert!(h.generate_report().cadence.is_none());
-    }
 
     #[test]
     fn start_rejects_invalid_sizes_before_reserving_samples() {
@@ -673,27 +530,6 @@ mod tests {
 
         assert!(harness.is_complete());
         assert_eq!(harness.frame_times_us, vec![16_000, 17_000]);
-    }
-
-    #[test]
-    fn input_timing_kind_and_samples_are_scoped_to_one_run() {
-        let mut harness = BenchmarkHarness::new();
-        harness.start(1, 0);
-        harness.input_latency_kind = Some(X11_POINTER_TO_SWAP_RETURN);
-        harness.finish_frame(10_000, |frame| {
-            frame.record_input_latency(f32::NAN);
-            frame.record_input_latency(-1.0);
-            frame.record_input_latency(f32::INFINITY);
-            frame.record_input_latency(0.0);
-        });
-        let result = harness.stop().unwrap().input_latency;
-        assert_eq!(result.measurement_kind, Some(X11_POINTER_TO_SWAP_RETURN));
-        assert_eq!(result.count, 1);
-        assert_eq!(result.p95_ms, 0.0);
-        harness.start(1, 0);
-        let empty = harness.stop().unwrap().input_latency;
-        assert_eq!(empty.measurement_kind, None);
-        assert_eq!(empty.count, 0);
     }
 
     #[test]

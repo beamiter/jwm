@@ -1457,28 +1457,22 @@ fn render_decisions_json(
                 .map(|outputs| {
                     outputs
                         .iter()
-                        .filter_map(|output| {
-                            let reason = match output.get("eligible")?.as_bool()? {
-                                false => output.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown"),
-                                true => match output.get("active")?.as_bool() {
-                                    Some(true) => return None,
-                                    Some(false) => output.get("fallback_reason")
-                                        .and_then(|reason| reason.as_str())
-                                        .unwrap_or("no_direct_primary_on_last_completion"),
-                                    None => "awaiting_confirmed_primary",
-                                },
-                            };
-                            Some(serde_json::json!({
+                        .filter(|output| {
+                            output.get("eligible").and_then(|value| value.as_bool())
+                                == Some(false)
+                        })
+                        .map(|output| {
+                            serde_json::json!({
                                 "scope": "kms_output",
                                 "output": output.get("output_name").and_then(|value| value.as_str()).unwrap_or("unknown"),
-                                "reason": reason,
-                            }))
+                                "reason": output.get("reason").and_then(|value| value.as_str()).unwrap_or("unknown"),
+                            })
                         })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
             let mut blockers = Vec::new();
-            if !active && !matches!(compositor_reason, "" | "active" | "eligible") {
+            if !active && !compositor_reason.is_empty() && compositor_reason != "active" {
                 blockers.push(serde_json::json!({
                     "scope": "compositor",
                     "reason": compositor_reason,
@@ -1489,12 +1483,6 @@ fn render_decisions_json(
                 "active".to_string()
             } else if !enabled {
                 "disabled".to_string()
-            } else if matches!(compositor_reason, "eligible" | "active") {
-                blockers
-                    .first()
-                    .and_then(|v| v["reason"].as_str())
-                    .unwrap_or("awaiting_confirmed_primary")
-                    .to_string()
             } else {
                 compositor_reason.to_string()
             };
@@ -1765,9 +1753,11 @@ fn render_decisions_json(
 
     // schema v2: `tearing.active` reports what the compositor DID, not what
     // a client asked for. Under v1 it was literally `hint_count > 0`, which
-    // conflated client demand with submission. Only an accepted async
-    // atomic ioctl counts. Whether that particular flip produced a visible
-    // tear is not observable from the ioctl.
+    // made a client merely requesting tearing indistinguishable from a frame
+    // that actually tore — and JWM does not tear at all yet, so v1 reported
+    // `active: true` for something that never happened. Client demand moved
+    // to `client_demand`; every consumer reading `active` has to be updated
+    // with the version, which is why this is not a silent change.
     let tearing_outputs = presentation
         .iter()
         .map(|output| {
@@ -3722,8 +3712,7 @@ impl Jwm {
                         "height": o.height,
                     },
                     "scale": o.scale,
-                    "refresh_rate_hz": f64::from(o.refresh_rate) / 1000.0,
-                    "refresh_mhz": o.refresh_rate,
+                    "refresh_rate_hz": o.refresh_rate,
                     "hdr_capable": o.hdr_capable,
                     "hdr_metadata": hdr_metadata,
                     "color_management": color_policy,
@@ -6778,8 +6767,6 @@ impl Jwm {
             "resource_rows": cfg.behavior().resource_rows,
             "gesture_swipe_threshold": cfg.behavior().gesture_swipe_threshold,
             "wayland_enable_tearing_control": cfg.behavior().wayland_enable_tearing_control,
-            "wayland_allow_async_flip": cfg.behavior().wayland_allow_async_flip,
-            "wayland_mixed_refresh": cfg.behavior().wayland_mixed_refresh,
             "window_animation": cfg.behavior().window_animation,
             "window_animation_style": cfg.behavior().window_animation_style,
             "attention_animation": cfg.behavior().attention_animation,
@@ -8891,42 +8878,6 @@ mod tests {
                 .len(),
             2
         );
-    }
-
-    #[test]
-    fn scanout_eligibility_alone_never_confirms_a_primary_plane() {
-        for (active, fallback, reason) in [
-            (None, None, "awaiting_confirmed_primary"),
-            (Some(false), None, "no_direct_primary_on_last_completion"),
-            (
-                Some(false),
-                Some("primary_format_unsupported"),
-                "primary_format_unsupported",
-            ),
-        ] {
-            let decisions = render_decisions_json(
-                Some(&serde_json::json!({
-                    "enabled": true, "active": false, "compositor_reason": "eligible",
-                    "kms_outputs": [{"output_name": "DP-1", "eligible": true, "active": active, "fallback_reason": fallback}]
-                })),
-                None,
-                &[],
-                None,
-                0,
-                &[],
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-            );
-            assert_eq!(decisions["direct_scanout"]["reason"], reason);
-            assert_eq!(
-                decisions["direct_scanout"]["blockers"][0]["scope"],
-                "kms_output"
-            );
-        }
     }
 
     #[test]

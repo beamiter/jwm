@@ -2980,8 +2980,6 @@ mod tests {
         cursor_provider: DummyCursorProvider,
         color_allocator: DummyColorAllocator,
         rendered_frames: usize,
-        scene_requests: usize,
-        motion_requests: usize,
         needs_render: bool,
         compositor_enabled: bool,
         compositor_supported: bool,
@@ -3053,8 +3051,6 @@ mod tests {
                 recording_overlay_updates: Vec::new(),
                 capture_hint_updates: Vec::new(),
                 rendered_frames: 0,
-                scene_requests: 0,
-                motion_requests: 0,
                 needs_render: true,
                 compositor_enabled: true,
                 compositor_supported: true,
@@ -3343,14 +3339,6 @@ mod tests {
     impl DisplayControl for RenderSpyBackend {}
 
     impl RenderScheduler for RenderSpyBackend {
-        fn request_render(&mut self) {
-            self.scene_requests += 1;
-        }
-
-        fn request_pointer_motion_render(&mut self) {
-            self.motion_requests += 1;
-        }
-
         fn has_compositor(&self) -> bool {
             self.compositor_enabled
         }
@@ -6015,29 +6003,6 @@ mod tests {
             assert_eq!(backend.snap_previews.last(), Some(&None));
             assert_eq!(backend.capture_hint_updates.last(), Some(&None));
         }
-    }
-
-    #[test]
-    fn ordinary_motion_preserves_cursor_only_scheduling_but_interactions_repaint() {
-        let mut jwm = empty_jwm();
-        let mut backend = RenderSpyBackend::new();
-        let motion = |x| BackendEvent::MotionNotify {
-            target: HitTarget::Background { output: None },
-            root_x: x,
-            root_y: 120.0,
-            time: 12,
-        };
-        jwm.handle_event(&mut backend, motion(100.0)).unwrap();
-        assert_eq!((backend.motion_requests, backend.scene_requests), (1, 0));
-        jwm.features.screenshot.start();
-        jwm.handle_event(&mut backend, motion(110.0)).unwrap();
-        assert_eq!((backend.motion_requests, backend.scene_requests), (1, 1));
-        jwm.handle_event(
-            &mut backend,
-            BackendEvent::PointerEventsDrained { token: 1 },
-        )
-        .unwrap();
-        assert_eq!((backend.motion_requests, backend.scene_requests), (1, 2));
     }
 
     #[test]
@@ -10940,31 +10905,6 @@ mod tests {
         assert_eq!(
             (geometry.m_x, geometry.m_y, geometry.m_w, geometry.m_h),
             (-1280, 20, 1280, 720)
-        );
-    }
-
-    #[test]
-    fn hidden_bars_neither_launch_nor_wake_until_the_active_tag_requests_them() {
-        let mut jwm = empty_jwm();
-        let mut monitor = jwm.createmon(false);
-        monitor.num = 5;
-        let key = jwm.insert_monitor(monitor);
-        let now = std::time::Instant::now();
-        let mut backend = RenderSpyBackend::new();
-        assert_eq!(jwm.secondary_bar_next_wakeup(now), None);
-        jwm.ensure_secondary_bars_running(&mut backend, now);
-        assert!(jwm.secondary_bars.is_empty());
-        assert!(jwm.secondary_bar_failures.is_empty());
-        jwm.note_secondary_bar_failure(5, now, "previous attempt");
-        let delay = std::time::Duration::from_secs(5);
-        assert_eq!(jwm.secondary_bar_next_wakeup(now + delay), None);
-        jwm.ensure_secondary_bars_running(&mut backend, now);
-        let tags = jwm.state.monitors[key].pertag.as_mut().unwrap();
-        tags.show_bars[tags.cur_tag] = true;
-        assert_eq!(jwm.secondary_bar_next_wakeup(now), Some(delay));
-        assert_eq!(
-            jwm.secondary_bar_next_wakeup(now + delay),
-            Some(std::time::Duration::ZERO)
         );
     }
 
@@ -17256,24 +17196,7 @@ impl EventHandler for Jwm {
                 root_x,
                 root_y,
                 time,
-            } => {
-                // Grabs, selection overlays and monitor focus changes may
-                // change the scene even if the pointer image is unchanged.
-                let previous_monitor = self.state.motion_mon;
-                let ordinary_motion = self.drag_ctl.is_none()
-                    && self.tab_drag.is_none()
-                    && self.wallpaper_drag.is_none()
-                    && !self.features.system_ui.is_active()
-                    && !self.features.recording.selecting_region
-                    && !self.features.screenshot.active
-                    && !self.features.screenshot.scrolling
-                    && !self.features.annotation_active;
-                self.on_motion_notify(backend, target, root_x, root_y, time);
-                if ordinary_motion && previous_monitor == self.state.motion_mon {
-                    backend.request_pointer_motion_render();
-                    return Ok(());
-                }
-            }
+            } => self.on_motion_notify(backend, target, root_x, root_y, time),
             BackendEvent::KeyPress {
                 keycode,
                 state,

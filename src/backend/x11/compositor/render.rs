@@ -8,7 +8,6 @@ use crate::backend::compositor_common::attention::{
 use crate::backend::compositor_common::border_style::{
     WindowBorderInputs, counts_for_smart_borders, window_border_style,
 };
-use crate::backend::compositor_common::client_edges::{CLIENT_RING, QUAD, ShadowCaster};
 use crate::backend::compositor_common::debug_hud as hud;
 use crate::backend::compositor_common::dynamic_island::{
     IslandDock, clip_bar_to_viewport, open_envelope,
@@ -557,29 +556,16 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
-    fn window_layer_opacity(&self, wt: &WindowTexture, focused: bool, is_bar: bool) -> f32 {
-        let base = if is_bar {
-            1.0
-        } else if focused {
-            self.active_opacity
-        } else {
-            self.inactive_opacity
-        };
-        wt.opacity_override.unwrap_or(base)
-            * wt.fade_opacity
-            * self.peek_opacity_for(&wt.class_name)
-    }
-
     /// Scope only draws into the scene, not temporary backdrop blur FBO work.
     fn draw_window_arrays(
         &self,
         window_clip: Option<GlScissor>,
         repair: Option<GlScissor>,
         mode: u32,
-        (first, count): (i32, i32),
+        count: i32,
     ) {
         let Some(clip) = window_clip else {
-            self.draw_arrays(mode, first, count);
+            self.draw_arrays(mode, 0, count);
             return;
         };
         let Some((x, y, w, h)) = intersect_gl_scissors(clip, repair.unwrap_or(clip)) else {
@@ -589,7 +575,7 @@ impl<C: CompositorConnection> Compositor<C> {
             self.gl.enable(glow::SCISSOR_TEST);
             self.gl.scissor(x, y, w, h);
         }
-        self.draw_arrays(mode, first, count);
+        self.draw_arrays(mode, 0, count);
         unsafe {
             if let Some((x, y, w, h)) = repair {
                 self.gl.scissor(x, y, w, h);
@@ -1063,7 +1049,7 @@ impl<C: CompositorConnection> Compositor<C> {
         }
 
         if self.presented_scene_fbo.is_none() {
-            // The drawable precision does not change between frames. After one
+            // RGB10_A2 support does not change between frames. After one
             // allocation failure, use the no-transition fallback until the
             // effect is disabled or the output is resized instead of
             // allocating and logging at refresh rate.
@@ -1073,13 +1059,7 @@ impl<C: CompositorConnection> Compositor<C> {
             {
                 return false;
             }
-            match unsafe {
-                super::pipeline::create_presented_scene_target(
-                    &self.gl,
-                    self.screen_w,
-                    self.screen_h,
-                )
-            } {
+            match unsafe { Self::create_scene_fbo(&self.gl, self.screen_w, self.screen_h) } {
                 Ok(target) => {
                     self.presented_scene_fbo = Some(target);
                     self.presented_scene_status
@@ -1108,7 +1088,30 @@ impl<C: CompositorConnection> Compositor<C> {
         };
 
         unsafe {
-            super::pipeline::copy_presented_scene(&self.gl, dst_fbo, copy_rect);
+            let scissor_enabled = self.gl.is_enabled(glow::SCISSOR_TEST);
+            if scissor_enabled {
+                self.gl.disable(glow::SCISSOR_TEST);
+            }
+            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            self.gl
+                .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(dst_fbo));
+            self.gl.blit_framebuffer(
+                copy_rect.0,
+                copy_rect.1,
+                copy_rect.0 + copy_rect.2,
+                copy_rect.1 + copy_rect.3,
+                copy_rect.0,
+                copy_rect.1,
+                copy_rect.0 + copy_rect.2,
+                copy_rect.1 + copy_rect.3,
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.viewport(0, 0, width, height);
+            if scissor_enabled {
+                self.gl.enable(glow::SCISSOR_TEST);
+            }
         }
         true
     }
@@ -1204,12 +1207,23 @@ impl<C: CompositorConnection> Compositor<C> {
     }
 
     pub(crate) fn frame_stats_fps(&self) -> f32 {
-        self.frame_stats.fps(std::time::Instant::now())
+        self.frame_stats.fps
     }
 
     pub(crate) fn get_metrics(&self) -> crate::backend::api::CompositorMetrics {
-        let (avg_frame_time, min_frame_time, max_frame_time) =
-            self.frame_stats.interval_summary_ms();
+        let frame_times_vec: Vec<f32> = self.frame_stats.frame_times.iter().copied().collect();
+        let avg_frame_time = if frame_times_vec.is_empty() {
+            0.0
+        } else {
+            frame_times_vec.iter().sum::<f32>() / frame_times_vec.len() as f32
+        };
+        let max_frame_time = frame_times_vec.iter().copied().fold(0.0, f32::max);
+        let min_frame_time = frame_times_vec.iter().copied().fold(f32::MAX, f32::min);
+        let min_frame_time = if min_frame_time == f32::MAX {
+            0.0
+        } else {
+            min_frame_time
+        };
 
         let blur_hit_rate =
             if self.frame_stats.blur_cache_hits + self.frame_stats.blur_cache_misses > 0 {
@@ -1230,7 +1244,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
         let latency_stats = self.compute_latency_stats();
         let (_, _, frame_time_p95_ms, frame_time_p99_ms) =
-            super::latency::latency_stats(self.frame_stats.frame_times_ms.iter().copied());
+            super::latency::latency_stats(frame_times_vec.iter().copied());
 
         let texture_memory_bytes = self.windows.values().fold(0u64, |acc, window| {
             let (w, h) = (window.w as u64, window.h as u64);
@@ -1240,14 +1254,14 @@ impl<C: CompositorConnection> Compositor<C> {
 
         crate::backend::api::CompositorMetrics {
             renderer_api: self.graphics.api_name().to_string(),
-            fps: self.frame_stats_fps(),
+            fps: self.frame_stats.fps,
             frame_count: self.frame_stats.frame_count,
             avg_frame_time_ms: avg_frame_time,
             max_frame_time_ms: max_frame_time,
             min_frame_time_ms: min_frame_time,
             frame_time_p95_ms,
             frame_time_p99_ms,
-            gpu_load_percent: self.frame_stats.work_percent(),
+            gpu_load_percent: self.last_gpu_load,
             cpu_load_percent: self.sys_stats.cpu_pct().clamp(0.0, 100.0) as u32,
             draw_calls: self.last_draw_calls,
             texture_memory_bytes,
@@ -1265,16 +1279,15 @@ impl<C: CompositorConnection> Compositor<C> {
             // the hardware ran, and one IPC payload cannot mean two different
             // things depending on which backend answered it. `self.vrr_active`
             // is neither: it is "the focused window's class looks like a game",
-            // a hint X11 has no way to check against the display. Reporting it as the
+            // a guess this backend uses to pick an internal refresh target and
+            // has no way to check against the display. Reporting it as the
             // hardware state is what made the two backends disagree.
             vrr_enabled: crate::config::CONFIG.load().behavior().vrr_enabled,
             // X11 has no equivalent of the KMS `VRR_ENABLED` the wayland-udev
             // backend reads back per presented frame, so there is nothing
             // honest to report but "not observed".
             vrr_active: false,
-            current_refresh_rate: self.frame_clock.hz,
-            input_latency_measurement: Some(super::benchmark::X11_POINTER_TO_SWAP_RETURN.into()),
-            input_latency_samples: self.frame_stats.latency_samples.len() as u32,
+            current_refresh_rate: self.get_vrr_refresh_rate(),
             input_latency_avg_ms: latency_stats.0,
             input_latency_p50_ms: latency_stats.1,
             input_latency_p95_ms: latency_stats.2,
@@ -5573,7 +5586,7 @@ impl<C: CompositorConnection> Compositor<C> {
         }
 
         // Phase 2: Begin frame profiling
-        self.frame_profiler.begin_frame_at(bench_frame_start);
+        self.frame_profiler.begin_frame();
         self.frame_draw_calls.set(0);
         self.gl_state_tracker.reset_stats();
 
@@ -5624,7 +5637,26 @@ impl<C: CompositorConnection> Compositor<C> {
             explicit_render |= !snapshot.frames.is_empty();
         }
 
-        self.blur_budget.update(self.frame_stats.work_percent());
+        // Update GPU load cache with hysteresis: update if delta > 5% or elapsed > 0.5s
+        let current_gpu_load = {
+            let target_frame_time_ms = 1000.0 / 60.0;
+            if self.frame_stats.frame_times.is_empty() {
+                0
+            } else {
+                let avg_frame_time_ms = self.frame_stats.frame_times.iter().sum::<f32>()
+                    / self.frame_stats.frame_times.len() as f32;
+                let load = (avg_frame_time_ms / target_frame_time_ms * 100.0) as u32;
+                load.min(100)
+            }
+        };
+
+        if current_gpu_load > self.last_gpu_load + 5
+            || current_gpu_load + 5 < self.last_gpu_load
+            || self.last_gpu_load_update.elapsed().as_millis() > 500
+        {
+            self.last_gpu_load = current_gpu_load;
+            self.last_gpu_load_update = std::time::Instant::now();
+        }
 
         let periodic_60_frame = self.frame_stats.frame_count % 60 == 0;
 
@@ -5749,7 +5781,7 @@ impl<C: CompositorConnection> Compositor<C> {
         }
 
         // Delta-driven effects use a clock that only runs across consecutive
-        // active frames. The last successful swap can predate a newly
+        // active frames. `frame_stats.last_frame_time` can predate a newly
         // spawned effect by minutes after compositor idle, which would make a
         // fresh fade or particle burst finish before its first draw.
         let incremental_effects_active = self.incremental_effects_active();
@@ -6185,7 +6217,6 @@ impl<C: CompositorConnection> Compositor<C> {
         // consumes the gate and subsequent unrelated frames may unredirect.
         self.service_minimized_gpu_uploads();
 
-        self.frame_profiler.checkpoint("prepare");
         // Recreate pixmaps for windows that were resized (batched, single XSync)
         let pixmaps_native_synced = self.refresh_pixmaps();
 
@@ -6377,7 +6408,16 @@ impl<C: CompositorConnection> Compositor<C> {
                 let is_focused = focused == Some(win);
                 let is_statusbar = wt.class_name == frame_status_bar_name
                     || wt.class_name.contains(frame_status_bar_name);
-                let layer_opacity = self.window_layer_opacity(wt, is_focused, is_statusbar);
+                let base_opacity = if is_statusbar {
+                    1.0
+                } else if is_focused {
+                    self.active_opacity
+                } else {
+                    self.inactive_opacity
+                };
+                let layer_opacity = wt.opacity_override.unwrap_or(base_opacity)
+                    * wt.fade_opacity
+                    * self.peek_opacity_for(&wt.class_name);
                 let direct_candidate =
                     window_prefers_direct_presentation(wt.is_fullscreen, wt.bypass_compositor);
                 let corner_radius = if direct_candidate {
@@ -6441,7 +6481,6 @@ impl<C: CompositorConnection> Compositor<C> {
                 },
             );
 
-        self.frame_profiler.checkpoint("textures");
         // Apply a scissor using the current scene changes plus any intervening
         // damage missing from a recycled GLX/EGL back buffer. Unknown/undefined
         // buffers safely fall back to a full redraw while still building useful
@@ -6907,25 +6946,6 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         self.gl_state_tracker.reset_draw_bindings();
 
-        self.frame_profiler.checkpoint("background");
-        // A blur may sample a shadow before a later client covers it.
-        let blur_available =
-            self.blur_enabled && !self.blur_fbos.is_empty() && self.scene_fbo.is_some();
-        let mut blur_windows = Vec::new();
-        if blur_available {
-            blur_windows.extend(visible_scene.iter().filter_map(|&(win, x, y, w, h)| {
-                if overview_skip(x, y, w, h) {
-                    return None;
-                }
-                self.windows.get(&win).and_then(|wt| {
-                    (wt.fade_opacity > 0.0 && self.needs_backdrop_blur(wt, frame_status_bar_name))
-                        .then_some(win)
-                })
-            }));
-            blur_windows.sort_unstable();
-            blur_windows.dedup();
-        }
-
         // === Pass 1: Draw shadows (feature 14: improved shape) ===
         if self.shadow_enabled && self.shadow_radius > 0.0 {
             unsafe {
@@ -7040,27 +7060,11 @@ impl<C: CompositorConnection> Compositor<C> {
                         .uniform_4_f32(self.shadow_uniforms.rect.as_ref(), sx, sy, sw, sh);
                     self.gl
                         .uniform_2_f32(self.shadow_uniforms.size.as_ref(), win_w, win_h);
-                    let caster = ShadowCaster {
-                        // Shaped and RGBA windows were excluded above.
-                        opaque_buffer: wt.binding.is_some(),
-                        opacity: self.window_layer_opacity(wt, focused == Some(win), false),
-                        animation: anim,
-                        transformed: wt.scale != 1.0
-                            || wt.wobbly.is_some()
-                            || (self.window_tilt && focused == Some(win))
-                            || clip_for(win).is_some(),
-                        backdrop_sampled: !blur_windows.is_empty(),
-                        corner_radius: win_radius,
-                        shadow_radius: win_radius,
-                        spread,
-                        offset: [ox, oy],
-                        bottom_extra,
-                    };
                     self.draw_window_arrays(
                         clip_for(win),
                         use_scissor.then_some(damage_scissor),
                         glow::TRIANGLE_STRIP,
-                        caster.vertices(),
+                        4,
                     );
                 }
 
@@ -7150,7 +7154,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         clip_for(win),
                         use_scissor.then_some(damage_scissor),
                         glow::TRIANGLE_STRIP,
-                        CLIENT_RING,
+                        4,
                     );
                 }
 
@@ -7181,9 +7185,24 @@ impl<C: CompositorConnection> Compositor<C> {
         }
 
         // === Pass 1.5: Background blur (now computed per-window in Pass 2) ===
+        let blur_available =
+            self.blur_enabled && !self.blur_fbos.is_empty() && self.scene_fbo.is_some();
+        let mut blur_windows = Vec::new();
+        if blur_available {
+            blur_windows.extend(visible_scene.iter().filter_map(|&(win, x, y, w, h)| {
+                if overview_skip(x, y, w, h) {
+                    return None;
+                }
+                self.windows.get(&win).and_then(|wt| {
+                    (wt.fade_opacity > 0.0 && self.needs_backdrop_blur(wt, frame_status_bar_name))
+                        .then_some(win)
+                })
+            }));
+            blur_windows.sort_unstable();
+            blur_windows.dedup();
+        }
         self.ensure_window_blur_caches(&blur_windows);
 
-        self.frame_profiler.checkpoint("shadows");
         // === Pass 2: Draw window textures ===
         let wm_border_px = frame_cfg.border_px() as f32;
 
@@ -7288,6 +7307,14 @@ impl<C: CompositorConnection> Compositor<C> {
                     let is_statusbar = wt.class_name == status_bar_name_main
                         || wt.class_name.contains(status_bar_name_main);
 
+                    let base_opacity = if is_statusbar {
+                        1.0
+                    } else if is_focused {
+                        self.active_opacity
+                    } else {
+                        self.inactive_opacity
+                    };
+                    let rule_opacity = wt.opacity_override.unwrap_or(base_opacity);
                     let inactive_dim_factor =
                         if is_statusbar || is_focused || wt.is_override_redirect {
                             1.0
@@ -7300,9 +7327,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     } else {
                         self.inactive_desaturate
                     };
-                    let layer_opacity = self
-                        .window_layer_opacity(wt, is_focused, is_statusbar)
-                        .clamp(0.0, 1.0);
+                    let layer_opacity = (rule_opacity * fade * peek_mul).clamp(0.0, 1.0);
 
                     // detect_client_opacity: if window manages its own alpha, don't force opacity.
                     // The sign selects texture-alpha vs forced-opaque sampling;
@@ -7639,7 +7664,7 @@ impl<C: CompositorConnection> Compositor<C> {
                                         clip_for(win),
                                         use_scissor.then_some(damage_scissor),
                                         glow::TRIANGLE_STRIP,
-                                        QUAD,
+                                        4,
                                     );
                                     self.gl.uniform_4_f32(
                                         self.win_uniforms.uv_rect.as_ref(),
@@ -7691,7 +7716,7 @@ impl<C: CompositorConnection> Compositor<C> {
                                 clip_for(win),
                                 use_scissor.then_some(damage_scissor),
                                 glow::TRIANGLE_STRIP,
-                                QUAD,
+                                4,
                             );
                         }
                     }
@@ -7765,7 +7790,7 @@ impl<C: CompositorConnection> Compositor<C> {
                             clip_for(win),
                             use_scissor.then_some(damage_scissor),
                             glow::TRIANGLES,
-                            (0, quads * quads * 6),
+                            quads * quads * 6,
                         );
 
                         // Restore standard window program
@@ -7846,7 +7871,7 @@ impl<C: CompositorConnection> Compositor<C> {
                             clip_for(win),
                             use_scissor.then_some(damage_scissor),
                             glow::TRIANGLES,
-                            (0, grid * grid * 6),
+                            grid * grid * 6,
                         );
 
                         // Restore standard window program
@@ -7901,7 +7926,7 @@ impl<C: CompositorConnection> Compositor<C> {
                             clip_for(win),
                             use_scissor.then_some(damage_scissor),
                             glow::TRIANGLE_STRIP,
-                            QUAD,
+                            4,
                         );
 
                         // Reset ripple for next window
@@ -8051,7 +8076,7 @@ impl<C: CompositorConnection> Compositor<C> {
                                 clip_for(win),
                                 use_scissor.then_some(damage_scissor),
                                 glow::TRIANGLE_STRIP,
-                                CLIENT_RING,
+                                4,
                             );
 
                             self.gl.use_program(Some(self.program));
@@ -8129,7 +8154,6 @@ impl<C: CompositorConnection> Compositor<C> {
             self.gl_state_tracker.use_program(&self.gl, None);
         }
 
-        self.frame_profiler.checkpoint("windows");
         // === Pass 2b: Genie minimize animations ===
         let genie_frame_sample_time = (!self.genie_active.is_empty()).then(std::time::Instant::now);
         if let Some(now) = genie_frame_sample_time {
@@ -8340,19 +8364,63 @@ impl<C: CompositorConnection> Compositor<C> {
             self.needs_render = true;
         }
 
-        self.frame_profiler.checkpoint("effects");
+        // === Always update frame stats (decoupled from HUD rendering) ===
+        let frame_input_latency = {
+            let now = std::time::Instant::now();
+            let dt = now
+                .duration_since(self.frame_stats.last_frame_time)
+                .as_secs_f32();
+            self.frame_stats.last_frame_time = now;
+            self.frame_stats.frame_count += 1;
+            self.frame_stats.frame_times.push_back(dt);
+            if self.frame_stats.frame_times.len() > 120 {
+                self.frame_stats.frame_times.pop_front();
+            }
+            let elapsed = now
+                .duration_since(self.frame_stats.last_fps_update)
+                .as_secs_f32();
+            if elapsed >= 1.0 {
+                self.frame_stats.fps = self.frame_stats.frame_times.len() as f32 / elapsed;
+                self.frame_stats.frame_times.clear();
+                self.frame_stats.last_fps_update = now;
+            }
+            self.record_latency_sample()
+        };
+
         // === Pass 5: Debug HUD (feature 11) ===
         if self.debug_hud {
-            // Show only completed swaps. This frame can still fail.
-            let (avg_dt, min_dt, max_dt) = self.frame_stats.interval_summary_ms();
-            let fps = self.frame_stats_fps();
+            // Format HUD text
+            let avg_dt = if self.frame_stats.frame_times.is_empty() {
+                0.0
+            } else {
+                self.frame_stats.frame_times.iter().sum::<f32>()
+                    / self.frame_stats.frame_times.len() as f32
+            };
+            let max_dt = self
+                .frame_stats
+                .frame_times
+                .iter()
+                .copied()
+                .fold(0.0, f32::max);
+            let min_dt = self
+                .frame_stats
+                .frame_times
+                .iter()
+                .copied()
+                .fold(f32::MAX, f32::min);
+            let min_dt = if min_dt == f32::MAX { 0.0 } else { min_dt };
 
             let mut rows = hud::HudRows::default();
             rows.section("Frame");
-            rows.stat("FPS", format!("{fps:.1}"));
+            rows.stat("FPS", format!("{:.1}", self.frame_stats.fps));
             rows.stat(
                 "Frame time",
-                format!("{:.1} ms  ({:.1} / {:.1} min-max)", avg_dt, min_dt, max_dt),
+                format!(
+                    "{:.1} ms  ({:.1} / {:.1} min-max)",
+                    avg_dt * 1000.0,
+                    min_dt * 1000.0,
+                    max_dt * 1000.0
+                ),
             );
             rows.section("Scene");
             rows.stat("Windows", self.windows.len());
@@ -8395,7 +8463,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 // Add input latency stats if available
                 let (avg, p50, p95, p99) = self.compute_latency_stats();
                 if avg > 0.0 {
-                    rows.section("Pointer to swap return");
+                    rows.section("Input latency");
                     rows.stat("Average", format!("{avg:.1} ms"));
                     rows.stat(
                         "p50 / p95 / p99",
@@ -8427,7 +8495,13 @@ impl<C: CompositorConnection> Compositor<C> {
                 "x11"
             };
             self.update_hud_textures(&title, chip, &rows);
-            let (meter, tone) = hud::fps_meter(fps, self.frame_clock.hz as f32);
+            let target = self
+                .monitor_refresh_rates
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(60) as f32;
+            let (meter, tone) = hud::fps_meter(self.frame_stats.fps, target);
             self.render_debug_hud_card(&proj, meter, tone);
 
             // Log stats periodically
@@ -8439,8 +8513,8 @@ impl<C: CompositorConnection> Compositor<C> {
                     }) / 1024;
                     log::info!(
                         "[HUD] FPS: {:.1}, frame_time: {:.2}ms, windows: {}, draw_calls: {}, tex_mem: {}KB, blur_hits: {}, blur_misses: {}",
-                        fps,
-                        avg_dt,
+                        self.frame_stats.fps,
+                        avg_dt * 1000.0,
                         self.windows.len(),
                         self.frame_stats.draw_calls,
                         tex_mem_kb,
@@ -8451,8 +8525,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 } else {
                     log::info!(
                         "[HUD] FPS: {:.1}, frame_time: {:.2}ms, windows: {}",
-                        fps,
-                        avg_dt,
+                        self.frame_stats.fps,
+                        avg_dt * 1000.0,
                         self.windows.len()
                     );
                 }
@@ -9054,8 +9128,6 @@ impl<C: CompositorConnection> Compositor<C> {
         );
         self.render_capture_hint(&proj, hint_lift);
 
-        self.frame_profiler.checkpoint("overlays");
-
         // Preserve the exact final composited image while the default back
         // buffer is still defined. A valid persistent texture follows partial
         // repair damage incrementally; first/invalid snapshots copy the full
@@ -9089,8 +9161,6 @@ impl<C: CompositorConnection> Compositor<C> {
             frame_sync::monotonic_micros()
         };
 
-        let swap_start = std::time::Instant::now();
-        let render_work = swap_start.duration_since(bench_frame_start);
         // Swap the selected platform surface. EGL receives the original damage
         // rectangles converted to its bottom-left coordinate convention.
         let swap_damage = (!swap_damage_rects.is_empty()).then_some(swap_damage_rects.as_slice());
@@ -9112,7 +9182,6 @@ impl<C: CompositorConnection> Compositor<C> {
         } else {
             self.graphics.swap_buffers(swap_damage)
         };
-        let swap_returned = std::time::Instant::now();
         self.scratch_swap_damage = swap_damage_rects;
         if let Err(error) = swap_result {
             // The candidate overwrote the previous stable texture, but this
@@ -9129,13 +9198,6 @@ impl<C: CompositorConnection> Compositor<C> {
             self.needs_render = true;
             return false;
         }
-        // Reuse the exact swap boundary. Zone bookkeeping must not inflate
-        // the time reported inside GLX/EGL or enter a failed swap's history.
-        self.frame_profiler.checkpoint_at("snapshot", swap_start);
-        self.frame_profiler.checkpoint_at("swap", swap_returned);
-        let frame_input_latency =
-            self.frame_stats
-                .swapped(swap_returned, render_work, self.frame_clock.period);
         if native_loss_purge {
             if let Some(guard) = &mut self.native_loss_guard {
                 guard.submitted(oml_submission);
@@ -9222,11 +9284,6 @@ impl<C: CompositorConnection> Compositor<C> {
             let frame_us = bench_frame_start.elapsed().as_micros() as u64;
             self.benchmark.finish_frame(frame_us, |benchmark| {
                 benchmark.record_window_count(self.windows.len());
-                benchmark.record_boundary(
-                    super::benchmark::FrameBoundary::X11SwapReturn,
-                    swap_returned,
-                );
-                benchmark.record_swap_duration(swap_returned.duration_since(swap_start));
                 // Feed only a new input sample from this frame, never HUD history.
                 if let Some(latency) = frame_input_latency {
                     benchmark.record_input_latency(latency);

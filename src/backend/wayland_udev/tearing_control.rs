@@ -19,9 +19,13 @@
 //! unit tested without a display to mint `ObjectId`s from; the public
 //! wrappers are the locking layer and nothing else.
 //!
-//! The native KMS backend checks the committed hint against the actual
-//! primary-plane surface and user opt-in. Only an accepted atomic async
-//! request counts as issued. The hint by itself never asserts that.
+//! **What is not here.** JWM does not issue asynchronous page flips: the
+//! pinned Smithay revision routes every frame through
+//! `DrmCompositor::queue_frame`, whose submission path hardcodes its atomic
+//! commit flags and exposes no way to request `PAGE_FLIP_ASYNC`. `udev_kms`
+//! computes the per-output decision anyway and reports why it did or did not
+//! fire, so the gap is visible in diagnostics rather than silent; what jwm
+//! acts on today is VRR, which the same policy drives.
 use crate::sync_ext::MutexExt;
 use smithay::reexports::wayland_protocols::wp::tearing_control::v1::server::{
     wp_tearing_control_manager_v1::{self, WpTearingControlManagerV1},

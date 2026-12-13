@@ -1,4 +1,4 @@
-name: Files native CLI first paint and keyboard startup
+name: Files 100K native startup and witnessed address focus
 on:
   pull_request:
     paths:
@@ -24,11 +24,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          master=fa8802a7574101e7bae0fa049aaf6d44b18401ff
+          master=e8f6d866767562d4bbde586c4638d0c1e812369a
+          diagnostic_base=037f2040b215b68b76d52b479f2d94eef321b5b3
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^1)" = "98afdf705286e9a34a551b1e6359b06faed49527"
+          test "$(git rev-parse HEAD^1)" = "8815e34282452c15a7999c5fae0d578fac8bff12"
           test "$(git rev-parse HEAD^2)" = "$master"
-          test "$(git diff --name-only HEAD^2 HEAD)" = .github/workflows/private-files-live-filter-scale.yml
+          test "$(git diff --name-only "$diagnostic_base" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 xdotool
           pkg-config --exists 'gstreamer-1.0 >= 1.20' gstreamer-app-1.0 gstreamer-video-1.0
           root="$RUNNER_TEMP/files-startup"
@@ -65,14 +66,16 @@ jobs:
               false
           }
 
-          pub(super) fn attach(window: &gtk::Window) {
+          pub(super) fn attach(window: &gtk::Window, address: &gtk::Entry) {
               let Ok(nonce) = std::env::var("JWM_FILES_STARTUP_PROBE_NONCE") else { return };
               if !(12..=32).contains(&nonce.len()) || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
                   return;
               }
               let start = format!("000000-start-{nonce}");
               let end = format!("000000-target-{nonce}");
+              let address = address.downgrade();
               window.connect_realize(move |window| {
+                  let address = address.clone();
                   let Some(clock) = window.frame_clock() else { return };
                   let window = window.downgrade();
                   let phase = Cell::new(0);
@@ -81,14 +84,19 @@ jobs:
                   let nonce = nonce.clone();
                   clock.connect_after_paint(move |_| {
                       let Some(window) = window.upgrade() else { return };
-                      let (marker, label) = match phase.get() {
-                          0 => (&start, "initial_paint"),
-                          1 => (&end, "destination_paint"),
+                      let (marker, label, ready) = match phase.get() {
+                          0 => (&start, "initial_paint", has_marker(window.upcast_ref(), &start)),
+                          1 => (&start, "address_ready", address.upgrade().is_some_and(|entry| {
+                              entry.is_mapped() && entry.width() > 0
+                                  && gtk::prelude::RootExt::focus(&window).is_some_and(|focus| {
+                                      &focus == entry.upcast_ref::<gtk::Widget>()
+                                          || focus.is_ancestor(&entry)
+                                  })
+                          })),
+                          2 => (&end, "destination_paint", has_marker(window.upcast_ref(), &end)),
                           _ => return,
                       };
-                      if !has_marker(window.upcast_ref(), marker) {
-                          return;
-                      }
+                      if !ready { return; }
                       phase.set(phase.get() + 1);
                       use std::io::Write;
                       let mut out = std::io::stdout().lock();
@@ -216,7 +224,9 @@ jobs:
                       stamp("focused")
                       stamp("ctrl_l")
                       sample["ctrl_l_attempts"] += 1
-                      checked("xdotool", "key", "--clearmodifiers", "ctrl+l", "ctrl+a", "BackSpace")
+                      checked("xdotool", "key", "--clearmodifiers", "--delay", "0", "ctrl+l")
+                      receive("address_ready", start)
+                      checked("xdotool", "key", "--clearmodifiers", "--delay", "0", "ctrl+a", "BackSpace")
                       checked("xdotool", "type", "--clearmodifiers", "--delay", "0", target.as_uri())
                       stamp("return")
                       sample["return_attempts"] += 1
@@ -264,7 +274,7 @@ jobs:
               out.mkdir(parents=True, exist_ok=True)
               logs = out / "child-logs"
               logs.mkdir()
-              doc = {"schema": "jwm-files-production-startup-v1", "product_sha": args.product_sha,
+              doc = {"schema": "jwm-files-production-startup-v2", "product_sha": args.product_sha,
                      "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                      "conditions": "private-x11,release,fresh-process,warm-filesystem,diagnostic-paint-hook",
                      "samples_per_size": args.samples, "trials": []}
@@ -306,12 +316,12 @@ jobs:
           import re
           import sys
 
-          COUNTS = (100, 10_000)
-          REQUIRED = ("spawn", "initial_paint", "focused", "ctrl_l", "return", "destination_paint")
+          COUNTS = (100, 10_000, 100_000)
+          REQUIRED = ("spawn", "initial_paint", "focused", "ctrl_l", "address_ready", "return", "destination_paint")
 
 
           def validate(doc):
-              assert doc["schema"] == "jwm-files-production-startup-v1"
+              assert doc["schema"] == "jwm-files-production-startup-v2"
               assert re.fullmatch("[0-9a-f]{40}", doc["product_sha"])
               assert re.fullmatch("[0-9a-f]{64}", doc["binary_sha256"])
               assert doc["conditions"] == "private-x11,release,fresh-process,warm-filesystem,diagnostic-paint-hook"
@@ -338,14 +348,14 @@ jobs:
                   ts = [e["observed_monotonic_ns"] for e in events]
                   assert all(type(t) is int and t > 0 for t in ts)
                   assert all(a < b for a, b in zip(ts, ts[1:]))
-                  observations[n].append(tuple((ts[b] - ts[a]) / 1e6 for a, b in ((0, 1), (0, 5), (3, 5), (4, 5))))
+                  observations[n].append(tuple((ts[b] - ts[a]) / 1e6 for a, b in ((0, 1), (0, 6), (3, 4), (4, 5), (5, 6))))
               result = {}
               for n in COUNTS:
                   rows = observations[n]
                   assert len(rows) + len(errors[n]) == planned
                   stats = {}
                   if len(rows) >= 30:
-                      for metric, values in zip(("launch_paint", "launch_proven_navigation", "ctrl_l_to_paint", "return_to_paint"), zip(*rows)):
+                      for metric, values in zip(("launch_paint", "launch_proven_navigation", "ctrl_l_to_address", "controller_uri_injection", "return_to_paint"), zip(*rows)):
                           a = sorted(values)
                           stats[metric] = {f"p{q}_ms": round(a[math.ceil(len(a)*q/100)-1], 3) for q in (50, 95)}
                   result[n] = {"valid": len(rows), "failures": errors[n], "duration": stats,
@@ -366,7 +376,7 @@ jobs:
           key="    if !receiving_transfer {\n        window.present();\n    }\n}\n\nfn launch_directory("
           assert s.count(key)==1
           s=s.replace(key,key.replace("        window.present();",
-              "        startup_probe::attach(window.upcast_ref());\n        window.present();"))
+              "        startup_probe::attach(window.upcast_ref(), &address);\n        window.present();"))
           p.write_text("mod startup_probe;\n"+s)
           PYTHON
           git -C "$ws" diff --check
@@ -377,13 +387,13 @@ jobs:
           test -x "$bin"
           sha256sum "$bin" > "$proof/binary.sha256"
           env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
-            GDK_BACKEND=x11 GTK_A11Y=none timeout 14m dbus-run-session -- \
+            GDK_BACKEND=x11 GTK_A11Y=none timeout 21m dbus-run-session -- \
             xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -noreset' \
             bash -c 'set -euo pipefail; export JWM_STARTUP_OWNED_DISPLAY="$DISPLAY"; exec python3 "$@"' \
             bash "$proof/driver.py" "$bin" "$master" "$proof"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-native-cli-startup-private-x11
+          name: files-native-cli-startup-focus-100k
           path: ${{ runner.temp }}/files-startup/proof
           if-no-files-found: warn

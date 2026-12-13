@@ -10,8 +10,6 @@ pub(crate) use jelly_renderer::check_pipeline_for_test as check_jelly_pipeline_f
 mod desktop_visual;
 mod overview;
 mod pipeline;
-#[cfg(all(test, feature = "wayland-backends"))]
-pub(crate) use pipeline::check_presented_scene_for_test;
 mod platform;
 mod postprocess;
 mod prism;
@@ -636,7 +634,7 @@ where
     transition_uniforms: TransitionUniforms,
     /// FBO + texture holding a snapshot of the old scene before tag switch.
     transition_fbo: Option<(glow::Framebuffer, glow::Texture)>,
-    /// Full-output copy at drawable precision of the last frame whose buffer swap
+    /// Full-output RGB10_A2 copy of the last frame whose buffer swap
     /// succeeded.  Unlike a platform back buffer, this remains defined after
     /// SwapBuffers and is therefore safe to use from `notify_tag_switch`.
     presented_scene_fbo: Option<(glow::Framebuffer, glow::Texture)>,
@@ -1101,13 +1099,19 @@ where
 
     // --- VRR (Variable Refresh Rate) ---
     is_game_window: HashMap<u32, bool>,
-    /// Focused-game hint for diagnostics only. Neither swap timing nor
-    /// benchmark reports may treat the window class as a hardware reading.
+    /// "VRR is enabled *and* the focused window's class looks like a game" —
+    /// a guess, made by `rules::update_vrr_state`, whose only consumer is
+    /// `get_vrr_refresh_rate`'s choice of internal frame-pacing target. It is
+    /// deliberately *not* what `get_metrics` reports as `vrr_active`: X11
+    /// gives the compositor no way to read back what the display actually
+    /// ran, and the wayland-udev backend means the KMS `VRR_ENABLED` it
+    /// programmed by that field.
     vrr_active: bool,
     vrr_last_check: std::time::Instant,
 
     // --- Adaptive Blur: Hysteresis to prevent flicker ---
-    blur_budget: crate::backend::compositor_common::rules::BlurBudget,
+    last_gpu_load: u32,
+    last_gpu_load_update: std::time::Instant,
     /// GLES draws issued during the in-progress frame (`&self` helpers count here).
     frame_draw_calls: Cell<u32>,
     terminal_slide_clip: Option<(u32, crate::core::types::Rect)>,
@@ -1125,7 +1129,6 @@ where
     monitor_rects: Vec<(u32, i32, i32, u32, u32)>, // P5B: Real geometry for window->monitor mapping
     /// Monitor refresh rates: monitor_index -> Hz
     monitor_refresh_rates: HashMap<u32, u32>,
-    frame_clock: crate::backend::compositor_common::frame_clock::FrameClock,
     /// Temporal blur: shared render target used to avoid sampling from the
     /// per-window history texture currently being updated.
     temporal_blur_fbo: Option<(glow::Framebuffer, glow::Texture)>,

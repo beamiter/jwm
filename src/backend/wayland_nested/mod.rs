@@ -1,16 +1,12 @@
 //! Shared integration for JWM's windowed Wayland compositors.
 
-mod cursor;
 mod input;
 mod output;
-mod scene;
 mod server;
 mod window;
 
-pub(crate) use cursor::NestedCursor;
-pub(crate) use input::{input_ops, process_input, set_system_ui};
+pub(crate) use input::{ImeTarget, PointerRouting, input_ops, process_input, set_system_ui};
 pub(crate) use output::Host;
-pub(crate) use scene::Scene;
 pub(crate) use server::Server;
 pub(crate) use window::NestedState;
 
@@ -25,11 +21,10 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// State shared by the host callbacks and the policy adapters.
-pub(crate) struct SharedState {
-    pub(crate) focused: bool,
-    ime_pointer_regions: Vec<input::ImePointerRegion>,
-    ime_pressed_buttons: HashSet<u32>,
+/// State shared by the host callbacks and the policy adapters. Only winit
+/// needs additional state for host focus and IME pointer grabs.
+pub(crate) struct SharedState<H> {
+    pub(crate) host: H,
     pointer_x: f64,
     pointer_y: f64,
     mods_state: u16,
@@ -57,12 +52,10 @@ fn bindings_for_lookup(bindings: impl Iterator<Item = (Mods, KeySym)>) -> Vec<(M
         .collect()
 }
 
-impl SharedState {
-    pub(crate) fn new() -> Self {
+impl<H> SharedState<H> {
+    pub(crate) fn new(host: H) -> Self {
         Self {
-            focused: false,
-            ime_pointer_regions: Vec::new(),
-            ime_pressed_buttons: HashSet::new(),
+            host,
             pointer_x: 0.0,
             pointer_y: 0.0,
             mods_state: 0,

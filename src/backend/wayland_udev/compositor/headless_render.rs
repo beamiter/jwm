@@ -48,8 +48,6 @@ struct HeadlessGl {
     gl: glow::Context,
     display: egl::EGLDisplay,
     context: egl::EGLContext,
-    #[cfg(feature = "x11-backends")]
-    config: egl::EGLConfig,
     /// Released only once the context above is gone. Declared last so it drops
     /// after `Drop for HeadlessGl` has finished tearing the context down.
     _serialized: std::sync::MutexGuard<'static, ()>,
@@ -144,8 +142,6 @@ impl HeadlessGl {
             gl,
             display,
             context,
-            #[cfg(feature = "x11-backends")]
-            config,
             _serialized: serialized,
         })
     }
@@ -363,7 +359,12 @@ fn read_center(gl: &glow::Context, w: i32, h: i32) -> [u8; 4] {
 }
 
 fn create_quad_vao(gl: &glow::Context) -> (glow::VertexArray, glow::Buffer) {
-    let vertices = super::quad_vertices();
+    let vertices: [f32; 8] = [
+        0.0, 0.0, //
+        1.0, 0.0, //
+        0.0, 1.0, //
+        1.0, 1.0,
+    ];
     let bytes = unsafe {
         std::slice::from_raw_parts(
             vertices.as_ptr().cast::<u8>(),
@@ -1109,13 +1110,11 @@ fn wayland_shaders() -> Vec<(&'static str, Stage, &'static str)> {
     vec![
         ("VERTEX_SHADER", V, s::VERTEX_SHADER),
         ("FRAGMENT_SHADER", F, s::FRAGMENT_SHADER),
-        ("SHADOW_VERTEX_SHADER", V, s::SHADOW_VERTEX_SHADER),
         ("SHADOW_FRAGMENT_SHADER", F, s::SHADOW_FRAGMENT_SHADER),
         ("BLUR_DOWN_VERTEX", V, s::BLUR_DOWN_VERTEX),
         ("BLUR_DOWN_FRAGMENT", F, s::BLUR_DOWN_FRAGMENT),
         ("BLUR_UP_FRAGMENT", F, s::BLUR_UP_FRAGMENT),
         ("BOX_BLUR_FRAGMENT", F, s::BOX_BLUR_FRAGMENT),
-        ("BORDER_VERTEX_SHADER", V, s::BORDER_VERTEX_SHADER),
         ("BORDER_FRAGMENT_SHADER", F, s::BORDER_FRAGMENT_SHADER),
         (
             "GRADIENT_BORDER_FRAGMENT_SHADER",
@@ -1211,13 +1210,11 @@ fn x11_shaders() -> Vec<(&'static str, Stage, &'static str)> {
     vec![
         ("VERTEX_SHADER", V, s::VERTEX_SHADER),
         ("FRAGMENT_SHADER", F, s::FRAGMENT_SHADER),
-        ("SHADOW_VERTEX_SHADER", V, s::SHADOW_VERTEX_SHADER),
         ("SHADOW_FRAGMENT_SHADER", F, s::SHADOW_FRAGMENT_SHADER),
         ("BLUR_DOWN_VERTEX", V, s::BLUR_DOWN_VERTEX),
         ("BLUR_DOWN_FRAGMENT", F, s::BLUR_DOWN_FRAGMENT),
         ("BLUR_UP_FRAGMENT", F, s::BLUR_UP_FRAGMENT),
         ("BOX_BLUR_FRAGMENT", F, s::BOX_BLUR_FRAGMENT),
-        ("BORDER_VERTEX_SHADER", V, s::BORDER_VERTEX_SHADER),
         ("BORDER_FRAGMENT_SHADER", F, s::BORDER_FRAGMENT_SHADER),
         (
             "GRADIENT_BORDER_FRAGMENT_SHADER",
@@ -3882,7 +3879,7 @@ fn wayland_dvr_socket_upload_draw_disconnect_and_resize_are_one_bounded_lifecycl
         }
         let rect = crate::backend::api::CompositorRect::new(0., 0., 64., 48.);
         assert_eq!(
-            compositor.direct_scanout_block_reason(rect, None, None),
+            compositor.direct_scanout_block_reason(rect),
             Some("desktop visual layer requires composition")
         );
         gl.BindFramebuffer(ffi::FRAMEBUFFER, compositor.output_fbo);
@@ -4215,11 +4212,9 @@ fn wayland_scene_linear_delivery_blocks_scanout_but_accepts_annotation_tail() {
         compositor.linear_fbo = compositor.output_fbo;
 
         assert_eq!(
-            compositor.direct_scanout_block_reason(
-                crate::backend::api::CompositorRect::new(0.0, 0.0, 32.0, 24.0),
-                None,
-                None
-            ),
+            compositor.direct_scanout_block_reason(crate::backend::api::CompositorRect::new(
+                0.0, 0.0, 32.0, 24.0
+            )),
             Some("scene-linear output conversion requires composition")
         );
 
@@ -6586,27 +6581,6 @@ fn waterlily_volume_material_identity_is_independent_of_opacity() {
     }
 }
 
-#[cfg(feature = "x11-backends")]
-#[test]
-fn x11_presented_scene_preserves_drawable_precision_and_partial_repairs() {
-    for api in [GlApi::GlCore33, GlApi::Gles3] {
-        let Some(h) = HeadlessGl::new(api) else {
-            continue;
-        };
-        let surface = egl::create_pbuffer_surface(
-            h.display,
-            h.config,
-            &[egl::EGL_WIDTH, 8, egl::EGL_HEIGHT, 4, egl::EGL_NONE],
-        )
-        .expect("8-bit EGL pbuffer");
-        assert!(egl::make_current(h.display, surface, surface, h.context));
-        // EGL defers destruction while the pbuffer is current. The harness
-        // unbinds it even if the assertions below unwind.
-        assert!(egl::destroy_surface(h.display, surface));
-        crate::backend::x11::compositor::check_presented_scene_for_test(&h.gl);
-    }
-}
-
 /// The production renderer, not a reimplementation, must resolve MSAA, blur
 /// only tissue, restore inherited GL state, and resize without leaking errors.
 #[cfg(feature = "x11-backends")]
@@ -7787,242 +7761,6 @@ fn x11_shadow_shader_has_gaussian_penumbra() {
         s::VERTEX_SHADER,
         s::SHADOW_FRAGMENT_SHADER,
     );
-}
-
-/// Compare the real strip with the original full client quad. A fully
-/// transparent fragment can be skipped, but every other pixel (including
-/// both sides of the AA band) must retain its premultiplied color.
-fn check_client_ring(api: GlApi, quad: &str, strip: &str, border: &str, gradient: &str) {
-    use crate::backend::compositor_common::client_edges::CLIENT_RING;
-    let Some(h) = HeadlessGl::new(api) else {
-        return;
-    };
-    let gl = &h.gl;
-    let (w, h) = (321, 196);
-    for (fs, width) in [(border, 2.0_f32), (border, -18.0), (gradient, 3.25)] {
-        let reference = link(gl, quad, fs).unwrap();
-        let candidate = link(gl, strip, fs).unwrap();
-        for (x, y, rw, rh, top, bottom) in [
-            (0., 0., 321., 196., 0., 0.),
-            (3.125, 4.375, 305.25, 173.625, 13., 13.),
-            (-12.5, 14., 201.25, 123., 0., 25.),
-            (30., 5., 62., 57., 12., 12.),
-        ] {
-            let draw = |program, (first, count), solid| {
-                render_program_frame(
-                    gl,
-                    program,
-                    [0; 4],
-                    w,
-                    h,
-                    [0.; 4],
-                    |gl| unsafe {
-                        let u = |name| gl.get_uniform_location(program, name);
-                        gl.uniform_matrix_4_f32_slice(
-                            u("u_projection").as_ref(),
-                            false,
-                            &ortho(w as f32, h as f32),
-                        );
-                        gl.uniform_4_f32(u("u_rect").as_ref(), x, y, rw, rh);
-                        let expansion = 2.0 * (-width).max(0.);
-                        gl.uniform_2_f32(u("u_size").as_ref(), rw - expansion, rh - expansion);
-                        gl.uniform_1_f32(u("u_radius").as_ref(), bottom);
-                        gl.uniform_1_f32(u("u_radius_top").as_ref(), top);
-                        gl.uniform_1_f32(u("u_border_width").as_ref(), width);
-                        gl.uniform_4_f32(u("u_border_color").as_ref(), 0.8, 0.4, 0.1, 0.77);
-                        gl.uniform_4_f32(u("u_color_a").as_ref(), 0.1, 0.35, 1., 1.);
-                        gl.uniform_4_f32(u("u_color_b").as_ref(), 1., 0.45, 0.2, 0.7);
-                        gl.uniform_1_f32(u("u_gradient_angle").as_ref(), 0.88);
-                        gl.uniform_1_i32(u("u_scene_linear").as_ref(), i32::from(top > 0.));
-                        gl.uniform_1_i32(u("u_solid_fill").as_ref(), i32::from(solid));
-                    },
-                    |gl| unsafe { gl.draw_arrays(glow::TRIANGLE_STRIP, first, count) },
-                )
-            };
-            let full = draw(reference, (0, 4), false);
-            let ring = draw(candidate, CLIENT_RING, false);
-            assert!(full.chunks_exact(4).any(|p| p[3] > 0));
-            for (i, (a, b)) in full.iter().zip(&ring).enumerate() {
-                assert!(
-                    a.abs_diff(*b) <= 1,
-                    "{api:?} width={width} rect={rw}x{rh} at ({}, {}) channel {} reference={a} strip={b}",
-                    i / 4 % w as usize,
-                    i / 4 / w as usize,
-                    i % 4
-                );
-            }
-            if width == 2.0 && x == 0.0 {
-                // A solid fragment makes the geometry itself visible. The
-                // normal scrim must stay filled and the strip must avoid work
-                // over at least 85% of this 321x196 surface.
-                let count = |frame: Vec<u8>| frame.chunks_exact(4).filter(|p| p[3] > 0).count();
-                assert_eq!(count(draw(candidate, (0, 4), true)), (w * h) as usize);
-                let covered = count(draw(candidate, CLIENT_RING, true));
-                assert!(
-                    covered > 0 && covered * 100 < (w * h) as usize * 15,
-                    "covered={covered}"
-                );
-            }
-            assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
-        }
-        unsafe {
-            gl.delete_program(reference);
-            gl.delete_program(candidate);
-        }
-    }
-}
-
-#[test]
-fn wayland_client_ring_matches_full_quad() {
-    use super::shaders as s;
-    check_client_ring(
-        GlApi::Gles3,
-        s::VERTEX_SHADER,
-        s::BORDER_VERTEX_SHADER,
-        s::BORDER_FRAGMENT_SHADER,
-        s::GRADIENT_BORDER_FRAGMENT_SHADER,
-    );
-}
-
-#[cfg(feature = "x11-backends")]
-#[test]
-fn x11_client_ring_matches_full_quad() {
-    use crate::backend::x11::compositor::{ShaderCache, shaders as s};
-    for (api, es) in [(GlApi::GlCore33, false), (GlApi::Gles3, true)] {
-        check_client_ring(
-            api,
-            &ShaderCache::prepare_source(s::VERTEX_SHADER, es),
-            &ShaderCache::prepare_source(s::BORDER_VERTEX_SHADER, es),
-            &ShaderCache::prepare_source(s::BORDER_FRAGMENT_SHADER, es),
-            &ShaderCache::prepare_source(s::GRADIENT_BORDER_FRAGMENT_SHADER, es),
-        );
-    }
-}
-
-/// Unlike an outline, a shadow has nonzero coverage under the window.
-/// Compare final composited frames with the real opaque client on top.
-fn check_shadow_ring(api: GlApi, quad: &str, strip: &str, shadow: &str, client: &str) {
-    use crate::backend::compositor_common::client_edges::{CLIENT_RING, QUAD, ShadowCaster};
-    use crate::backend::compositor_common::window_animation::WindowAnimationFrame;
-
-    let Some(h) = HeadlessGl::new(api) else {
-        return;
-    };
-    let gl = &h.gl;
-    let reference = link(gl, quad, shadow).unwrap();
-    let candidate = link(gl, strip, shadow).unwrap();
-    let body = link(gl, quad, client).unwrap();
-    let (w, h) = (400, 270);
-    let projection = ortho(w as f32, h as f32);
-    let (x, y, cw, ch) = (51., 46., 286., 164.);
-    for (offset, extra) in [([-22., 2.], 10.), ([22., -22.], 0.), ([4.25, 3.75], 4.)] {
-        let caster = ShadowCaster {
-            opaque_buffer: true,
-            opacity: 1.0,
-            animation: WindowAnimationFrame::REST,
-            transformed: false,
-            backdrop_sampled: false,
-            corner_radius: 14.0,
-            shadow_radius: 14.0,
-            spread: 22.0,
-            offset,
-            bottom_extra: extra,
-        };
-        let draw = |program, (first, count), show_client| {
-            render_program_frame(
-                gl,
-                program,
-                [77, 151, 204, 255],
-                w,
-                h,
-                [0.; 4],
-                |gl| unsafe {
-                    let u = |name| gl.get_uniform_location(program, name);
-                    let spread = caster.spread;
-                    gl.uniform_matrix_4_f32_slice(u("u_projection").as_ref(), false, &projection);
-                    gl.uniform_4_f32(
-                        u("u_rect").as_ref(),
-                        x + offset[0] - spread,
-                        y + offset[1] + extra - spread,
-                        cw + 2. * spread,
-                        ch + 2. * spread + extra,
-                    );
-                    gl.uniform_2_f32(u("u_size").as_ref(), cw, ch);
-                    gl.uniform_1_f32(u("u_spread").as_ref(), spread);
-                    gl.uniform_1_f32(u("u_radius").as_ref(), caster.shadow_radius);
-                    gl.uniform_4_f32(u("u_shadow_color").as_ref(), 0.1, 0.2, 0.3, 0.75);
-                },
-                |gl| unsafe {
-                    gl.enable(glow::BLEND);
-                    gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                    gl.draw_arrays(glow::TRIANGLE_STRIP, first, count);
-                    if show_client {
-                        gl.use_program(Some(body));
-                        let u = |name| gl.get_uniform_location(body, name);
-                        gl.uniform_matrix_4_f32_slice(
-                            u("u_projection").as_ref(),
-                            false,
-                            &projection,
-                        );
-                        gl.uniform_4_f32(u("u_rect").as_ref(), x, y, cw, ch);
-                        gl.uniform_2_f32(u("u_size").as_ref(), cw, ch);
-                        gl.uniform_4_f32(u("u_uv_rect").as_ref(), 0., 0., 1., 1.);
-                        gl.uniform_1_f32(u("u_opacity").as_ref(), 1.);
-                        gl.uniform_1_f32(u("u_dim").as_ref(), 1.);
-                        gl.uniform_1_f32(u("u_radius").as_ref(), caster.corner_radius);
-                        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                    }
-                },
-            )
-        };
-        assert_eq!(caster.vertices(), CLIENT_RING);
-        let full = draw(reference, QUAD, true);
-        let trimmed = draw(candidate, caster.vertices(), true);
-        let center = ((h / 2 * w + w / 2) * 4) as usize;
-        assert_eq!(&trimmed[center..center + 4], &[77, 151, 204, 255]);
-        assert!(full.chunks_exact(4).any(|p| p[3] > 4 && p[3] < 190));
-        assert!(
-            full.iter().zip(&trimmed).all(|(a, b)| a.abs_diff(*b) <= 1),
-            "visible shadow changed for {api:?} offset={offset:?}"
-        );
-        // No optimization can pass just by drawing the old full quad in
-        // both branches. The hole is observable until the client is drawn.
-        assert_eq!(draw(candidate, CLIENT_RING, false)[center + 3], 0);
-        assert!(draw(candidate, QUAD, false)[center + 3] > 150);
-        assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
-    }
-    unsafe {
-        gl.delete_program(reference);
-        gl.delete_program(candidate);
-        gl.delete_program(body);
-    }
-}
-
-#[test]
-fn wayland_shadow_ring_keeps_all_visible_penumbra() {
-    use super::shaders as s;
-    check_shadow_ring(
-        GlApi::Gles3,
-        s::VERTEX_SHADER,
-        s::SHADOW_VERTEX_SHADER,
-        s::SHADOW_FRAGMENT_SHADER,
-        s::FRAGMENT_SHADER,
-    );
-}
-
-#[cfg(feature = "x11-backends")]
-#[test]
-fn x11_shadow_ring_keeps_all_visible_penumbra() {
-    use crate::backend::x11::compositor::{ShaderCache, shaders as s};
-    for (api, es) in [(GlApi::GlCore33, false), (GlApi::Gles3, true)] {
-        check_shadow_ring(
-            api,
-            &ShaderCache::prepare_source(s::VERTEX_SHADER, es),
-            &ShaderCache::prepare_source(s::SHADOW_VERTEX_SHADER, es),
-            &ShaderCache::prepare_source(s::SHADOW_FRAGMENT_SHADER, es),
-            &ShaderCache::prepare_source(s::FRAGMENT_SHADER, es),
-        );
-    }
 }
 
 /// The gradient border shader must interpolate color A → color B along the
@@ -10372,21 +10110,21 @@ fn wayland_privacy_cues_block_direct_scanout() {
             crate::backend::api::MonitorShade::new(1, 0, 0, 32, 24).expect("a positive-size shade");
         compositor.set_monitor_shades(&[shade]);
         assert_eq!(
-            compositor.direct_scanout_block_reason(rect, None, None),
+            compositor.direct_scanout_block_reason(rect),
             Some("monitor lock shade requires composition")
         );
         compositor.set_monitor_shades(&[]);
 
         compositor.mic_indicator_active = true;
         assert_eq!(
-            compositor.direct_scanout_block_reason(rect, None, None),
+            compositor.direct_scanout_block_reason(rect),
             Some("mic indicator requires composition")
         );
         compositor.mic_indicator_active = false;
 
         compositor.set_capture_hint(Some("hint".into()));
         assert_eq!(
-            compositor.direct_scanout_block_reason(rect, None, None),
+            compositor.direct_scanout_block_reason(rect),
             Some("capture hint requires composition")
         );
 

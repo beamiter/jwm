@@ -3364,20 +3364,6 @@ fn print_wayland_smoke(json_output: bool, save: Option<Option<PathBuf>>) -> io::
 
 #[derive(Subcommand)]
 enum PerfAction {
-    /// 只读采集原生 Wayland 各输出的实际翻页和回退计数，输出 JSON
-    Kms {
-        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=3600))]
-        seconds: u32,
-        /// 仅报告指定输出，如 DP-1。仍检查整个会话的输出拓扑
-        #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
-        output: Option<String>,
-        /// 若采样期间没有新提交且确认完成的客户端直出帧则返回非零
-        #[arg(long)]
-        require_direct: bool,
-        /// 若采样期间没有新提交且确认完成的异步帧则返回非零
-        #[arg(long)]
-        require_async: bool,
-    },
     /// 只读采集空闲 CPU/RSS/主线程切换计数；不启动渲染基准
     Idle {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=3600))]
@@ -3543,12 +3529,6 @@ fn main() -> io::Result<()> {
         Commands::Debug => debug_info(),
 
         Commands::Perf { action } => match action {
-            PerfAction::Kms {
-                seconds,
-                output,
-                require_direct,
-                require_async,
-            } => perf::kms::run(seconds, output.as_deref(), require_direct, require_async)?,
             PerfAction::Idle {
                 seconds,
                 component_pid,
@@ -3874,7 +3854,7 @@ mod tests {
         WaylandStatusCompleteness, WaylandStatusCoverage, acquire_daemon_lock_at,
         acquire_response_lock, aggregated_wayland_status_data, append_log_with_rotation,
         capabilities_output_lines, daemon_command_response, ensure_ipc_response_succeeded,
-        grep_command, health_output_lines, input_timing_summary, ipc_request, jwm_install_plan,
+        grep_command, health_output_lines, ipc_request, jwm_install_plan,
         legacy_daemon_metadata_matches, mkfifo_safe, parse_boot_id, parse_daemon_pidfile,
         parse_legacy_daemon_pidfile, parse_linux_proc_stat_identity, parse_msg_args,
         parse_subscription_topics, parse_v1_daemon_pidfile, process_identity,
@@ -4074,52 +4054,6 @@ mod tests {
     }
 
     #[test]
-    fn kms_sampler_is_bounded_and_async_evidence_is_opt_in() {
-        assert!(matches!(
-            Cli::try_parse_from(["jwm-tool", "perf", "kms"])
-                .unwrap()
-                .cmd,
-            Commands::Perf {
-                action: crate::PerfAction::Kms {
-                    seconds: 10,
-                    output: None,
-                    require_direct: false,
-                    require_async: false
-                }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "jwm-tool",
-                "perf",
-                "kms",
-                "--seconds",
-                "1",
-                "--output",
-                "DP-1",
-                "--require-direct",
-                "--require-async"
-            ])
-            .unwrap()
-            .cmd,
-            Commands::Perf {
-                action: crate::PerfAction::Kms {
-                    seconds: 1,
-                    output: Some(name),
-                    require_direct: true,
-                    require_async: true
-                }
-            } if name == "DP-1"
-        ));
-        assert!(Cli::try_parse_from(["jwm-tool", "perf", "kms", "--output", ""]).is_err());
-        for invalid in ["0", "3601", "nan"] {
-            assert!(
-                Cli::try_parse_from(["jwm-tool", "perf", "kms", "--seconds", invalid]).is_err()
-            );
-        }
-    }
-
-    #[test]
     fn idle_profile_cli_is_bounded_and_does_not_need_a_frame_benchmark() {
         assert!(
             matches!(Cli::try_parse_from(["jwm-tool","perf","idle","--seconds","30","--component-pid","123"])
@@ -4158,72 +4092,6 @@ mod tests {
                 .cmd,
             Commands::WaylandStatus { json: true }
         ));
-    }
-
-    #[test]
-    fn unknown_and_empty_input_timings_are_never_printed_as_zero_latency() {
-        let mut metrics = serde_json::json!({"input_latency_p95_ms": 0.0});
-        assert_eq!(input_timing_summary(&metrics), "input_p95_ms=n/a");
-        metrics["input_latency_measurement"] = serde_json::json!("x11_pointer_to_swap_return");
-        metrics["input_latency_samples"] = serde_json::json!(0);
-        assert_eq!(input_timing_summary(&metrics), "input_p95_ms=n/a");
-        metrics["input_latency_samples"] = serde_json::json!(3);
-        assert_eq!(
-            input_timing_summary(&metrics),
-            "input_p95_ms=0.00 input_kind=x11_pointer_to_swap_return samples=3"
-        );
-    }
-
-    #[test]
-    fn scanout_output_shows_unknown_and_composited_separately() {
-        let mut output = serde_json::json!({
-            "output_name": "DP-2", "eligible": true, "reason": "eligible",
-        });
-        assert!(super::format_scanout_output(&output).is_none());
-        output["active"] = serde_json::Value::Null;
-        output["scanout_count"] = serde_json::json!(12);
-        output["bypass_time_ms"] = serde_json::json!(340);
-        let line = super::format_scanout_output(&output).unwrap();
-        assert!(line.contains("output=DP-2 eligible=true active=unknown"));
-        assert!(line.contains("sessions=12 bypass_ms=340"));
-        output["active"] = serde_json::json!(false);
-        assert!(
-            super::format_scanout_output(&output)
-                .unwrap()
-                .contains("active=false")
-        );
-        output["active"] = serde_json::json!(true);
-        output["current_window"] = serde_json::json!(7);
-        assert!(
-            super::format_scanout_output(&output)
-                .unwrap()
-                .contains("active=true window=7")
-        );
-    }
-
-    #[test]
-    fn flip_timing_prints_only_measured_modes_and_supports_old_servers() {
-        let output = serde_json::json!({
-            "output_name": "DP-2",
-            "redraw_deferred": true, "coalesced_redraws": 6, "resumed_redraws": 2,
-            "cursor_reuses": 8,
-            "direct_repaints": 5,
-            "flips": {
-                "queued": 9, "completed": 7, "async_accepted": 0,
-                "async_fallbacks": 1, "last_async_errno": 22,
-                "synchronous": { "samples": 7, "p50_us": 4200, "p95_us": 8800, "p99_us": 8800 },
-                "asynchronous": null
-            }
-        });
-        let line = super::format_flip_timing(&output).unwrap();
-        assert!(line.contains("output=DP-2 measured=7/9"));
-        assert!(line.contains("async_accepted=0 fallback=1"));
-        assert!(line.contains("errno=22"));
-        assert!(line.contains("deferred=true coalesced=6 resumed=2"));
-        assert!(line.contains("cursor_reuses=8"));
-        assert!(line.contains("direct_repaints=5"));
-        assert!(line.contains("sync=[7 samples 4200/8800/8800] async=[n/a]"));
-        assert!(super::format_flip_timing(&serde_json::json!({"output_name": "old"})).is_none());
     }
 
     #[test]
@@ -6534,22 +6402,6 @@ fn aggregated_wayland_status_data(response: &serde_json::Value) -> Option<&serde
     query_response_data(response).filter(|data| data.is_object())
 }
 
-fn input_timing_summary(metrics: &serde_json::Value) -> String {
-    let Some(kind) = metrics["input_latency_measurement"].as_str() else {
-        return "input_p95_ms=n/a".into();
-    };
-    let count = metrics["input_latency_samples"]
-        .as_u64()
-        .unwrap_or_default();
-    match metrics["input_latency_p95_ms"]
-        .as_f64()
-        .filter(|v| *v >= 0.0 && count > 0)
-    {
-        Some(ms) => format!("input_p95_ms={ms:.2} input_kind={kind} samples={count}"),
-        None => "input_p95_ms=n/a".into(),
-    }
-}
-
 fn health_output_lines(status: &serde_json::Value) -> Vec<String> {
     let health = status["health"]["status"].as_str().unwrap_or("unknown");
     let backend = status["backend"].as_str().unwrap_or("unknown");
@@ -6593,12 +6445,16 @@ fn health_output_lines(status: &serde_json::Value) -> Vec<String> {
         ),
     ];
 
-    let metrics = &status["compositor_metrics"];
-    if let Some(fps) = metrics["fps"].as_f64() {
-        lines.push(format!(
-            "compositor: fps={fps:.1} {}",
-            input_timing_summary(metrics)
-        ));
+    if let Some(metrics) = status["compositor_metrics"].as_object() {
+        let fps = metrics.get("fps").and_then(serde_json::Value::as_f64);
+        let input_p95 = metrics
+            .get("input_latency_p95_ms")
+            .and_then(serde_json::Value::as_f64);
+        if let (Some(fps), Some(input_p95)) = (fps, input_p95) {
+            lines.push(format!(
+                "compositor: fps={fps:.1} input_p95_ms={input_p95:.2}"
+            ));
+        }
     }
 
     if let Some(bar) = status
@@ -8161,85 +8017,6 @@ impl WaylandStatusCoverage {
     }
 }
 
-fn format_scanout_output(output: &serde_json::Value) -> Option<String> {
-    let active = match output.get("active")?.as_bool() {
-        None => "unknown",
-        Some(false) => "false",
-        Some(true) => "true",
-    };
-    let fallback = output
-        .get("fallback_reason")
-        .and_then(|v| v.as_str())
-        .map_or_else(String::new, |reason| format!(" fallback={reason:?}"));
-    Some(format!(
-        "scanout: output={} eligible={} active={active} window={} sessions={} bypass_ms={} reason={:?}{fallback}",
-        output.get("output_name")?.as_str()?,
-        output.get("eligible")?.as_bool()?,
-        output
-            .get("current_window")
-            .and_then(|v| v.as_u64())
-            .map_or_else(|| "-".into(), |w| w.to_string()),
-        output.get("scanout_count")?.as_u64()?,
-        output.get("bypass_time_ms")?.as_u64()?,
-        output.get("reason")?.as_str()?,
-    ))
-}
-
-fn format_flip_timing(output: &serde_json::Value) -> Option<String> {
-    let flips = output.get("flips")?.as_object()?;
-    let name = output.get("output_name")?.as_str()?;
-    let count = |key| {
-        flips
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .map_or_else(|| "-".to_owned(), |n| n.to_string())
-    };
-    let latency = |mode: &str| {
-        let stats = flips.get(mode)?.as_object()?;
-        Some(format!(
-            "{} samples {}/{}/{}",
-            stats.get("samples")?.as_u64()?,
-            stats.get("p50_us")?.as_u64()?,
-            stats.get("p95_us")?.as_u64()?,
-            stats.get("p99_us")?.as_u64()?
-        ))
-    };
-    let mut redraw = match (
-        output.get("redraw_deferred").and_then(|v| v.as_bool()),
-        output.get("coalesced_redraws").and_then(|v| v.as_u64()),
-        output.get("resumed_redraws").and_then(|v| v.as_u64()),
-    ) {
-        (Some(deferred), Some(coalesced), Some(resumed)) => {
-            format!(" deferred={deferred} coalesced={coalesced} resumed={resumed}")
-        }
-        _ => String::new(),
-    };
-    if let Some(reuses) = output.get("cursor_reuses").and_then(|v| v.as_u64()) {
-        redraw.push_str(&format!(" cursor_reuses={reuses}"));
-    }
-    if let Some(frames) = output.get("direct_repaints").and_then(|v| v.as_u64()) {
-        redraw.push_str(&format!(" direct_repaints={frames}"));
-    }
-    Some(format!(
-        "flips: output={name} measured={}/{} cancelled={} unmeasured={} stale={} failures={} async_accepted={} fallback={} timeout={} errno={} async_completed={} direct_completed={} modesets={} queue_to_event_us(p50/p95/p99) sync=[{}] async=[{}]{redraw}",
-        count("completed"),
-        count("queued"),
-        count("cancelled"),
-        count("unmeasured"),
-        count("stale_events"),
-        count("queue_failures"),
-        count("async_accepted"),
-        count("async_fallbacks"),
-        count("async_timeouts"),
-        count("last_async_errno"),
-        count("async_completed"),
-        count("direct_completed"),
-        count("modesets"),
-        latency("synchronous").as_deref().unwrap_or("n/a"),
-        latency("asynchronous").as_deref().unwrap_or("n/a"),
-    ))
-}
-
 fn print_unified_wayland_status(status: &serde_json::Value) {
     let version = status
         .get("version")
@@ -8329,13 +8106,17 @@ fn print_unified_wayland_status(status: &serde_json::Value) {
 
     if let Some(metrics) = status.get("metrics").filter(|v| !v.is_null()) {
         let fps = metrics.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let input_p95 = metrics
+            .get("input_latency_p95_ms")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
         let direct_scanout = metrics
             .get("direct_scanout_active")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         println!(
-            "metrics: fps={fps:.1} {} direct_scanout={direct_scanout}",
-            input_timing_summary(metrics)
+            "metrics: fps={:.1} input_p95_ms={:.2} direct_scanout={}",
+            fps, input_p95, direct_scanout
         );
     }
 
@@ -8368,11 +8149,6 @@ fn print_unified_wayland_status(status: &serde_json::Value) {
                 "direct_scanout: active={} compositor_reason=\"{}\"",
                 active, reason
             ),
-        }
-        if let Some(outputs) = scanout.get("kms_outputs").and_then(|v| v.as_array()) {
-            for line in outputs.iter().filter_map(format_scanout_output) {
-                println!("{line}");
-            }
         }
     }
 
@@ -8465,11 +8241,6 @@ fn print_unified_wayland_status(status: &serde_json::Value) {
             );
         } else {
             println!("presentation: pending={} outputs=0", pending);
-        }
-        if let Some(outputs) = timing.get("outputs").and_then(|v| v.as_array()) {
-            for line in outputs.iter().filter_map(format_flip_timing) {
-                println!("{line}");
-            }
         }
     }
 
@@ -9371,13 +9142,17 @@ fn run_wayland_status(json_output: bool) -> io::Result<i32> {
 
     if let Some(metrics) = response_data(queries, "get_metrics") {
         let fps = metrics.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let input_p95 = metrics
+            .get("input_latency_p95_ms")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
         let direct_scanout = metrics
             .get("direct_scanout_active")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         println!(
-            "metrics: fps={fps:.1} {} direct_scanout={direct_scanout}",
-            input_timing_summary(metrics)
+            "metrics: fps={:.1} input_p95_ms={:.2} direct_scanout={}",
+            fps, input_p95, direct_scanout
         );
     }
 

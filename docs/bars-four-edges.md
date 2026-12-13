@@ -5,13 +5,6 @@ three-sidebar host shared by all frontends, use [Shared desktop shell](shared-de
 The Tao-specific sections below document the legacy standalone paths; frontend
 acceptance is recorded separately in [the coverage inventory](shared-shell-coverage.json).
 
-A managed bar starts when a tag first requests it. With
-`status_bar.show_bar = false` a new session can stay free of frontend
-processes until `togglebar` or a restored tag requests one. An existing bar
-keeps its health checks while hidden. A failed hidden bar waits for a visible
-tag and its retry deadline. An empty executable name disables managed bar
-launches. The shared desktop shell has its own setting and supervisor.
-
 ## Frosted four-edge desktop
 
 The official `tao_glow_bar` now combines a rounded information bar at the top

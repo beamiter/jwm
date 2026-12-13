@@ -344,8 +344,7 @@ systems as if they were the same benchmark.
 Done: the contract is `docs/performance.md` plus the machine-readable side
 in `tools/perf_contract.rs` — a versioned baseline schema whose system label
 (CPU, GPU, driver, kernel, backend, renderer API, resolution, configuration
-fingerprint) is mandatory, the original seven scenarios plus cadence and
-swap-duration measurements, and
+fingerprint) is mandatory, seven scenarios covering the bullets above, and
 version-1 regression budgets (ratio drift bounds, absolute rails, exact
 structural facts). `jwm-tool perf record` collects a labeled baseline from
 the live session over IPC and `/proc` sampling — scenarios the session

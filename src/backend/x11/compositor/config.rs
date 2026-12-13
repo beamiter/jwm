@@ -973,10 +973,6 @@ impl<C: CompositorConnection> Compositor<C> {
             log::warn!("benchmark: refused to start: {error}");
             return false;
         }
-        // A pointer event that predates the run must not become its first
-        // sample, even with no warmup frames.
-        self.frame_stats.last_input_time = None;
-        self.benchmark.input_latency_kind = Some(super::benchmark::X11_POINTER_TO_SWAP_RETURN);
         self.benchmark.system_info = super::benchmark::SystemInfo {
             gpu: self.gl_renderer.clone(),
             driver: self.gl_version.clone(),
@@ -988,7 +984,7 @@ impl<C: CompositorConnection> Compositor<C> {
             // Fallback for a report stopped before its first measured frame.
             window_count: self.windows.len(),
             hdr_enabled: self.hdr_enabled,
-            vrr_active: false, // No hardware VRR readback on X11.
+            vrr_active: self.vrr_active,
         };
         true
     }
@@ -1574,7 +1570,7 @@ mod tests {
             "an unhealthy readiness path still restores the idle cadence"
         );
         assert_eq!(
-            update_interval(None, false),
+            update_interval(false, false),
             None,
             "an idle readiness-driven loop sleeps on real deadlines only"
         );

@@ -29,36 +29,6 @@ case. Exit 0 means both tracks passed for the supplied evidence. A machine
 without the second physical output cannot pass the dual-output cases; a CI,
 Xvfb or nested run does not stand in for those or any other physical case.
 
-### Exercise both isolated cases
-
-On Linux, install Xvfb, xdotool, the Mesa software GL driver, Python Pillow,
-`dbus-run-session` and `gdbus`. The Portal build needs PipeWire 1.2 or newer.
-If the distribution headers are older, load the build and runtime environment
-printed by `bash scripts/ensure_pipewire.sh --env`. From the repository root,
-choose an output directory that does not yet exist.
-
-```sh
-cargo build --locked --release -p jwm --bin jwm
-cargo build --locked --manifest-path crates/jwm_shell/Cargo.toml --example native_shell_client
-cargo build --locked -p jwm-portal
-out="artifacts/daily-$(date -u +%Y%m%d-%H%M%S)"
-python3 scripts/test-daily-isolated.py --output "$out"
-python3 scripts/acceptance_evidence.py daily \
-  "$out/compositor-isolated.json" "$out/session-host-isolated.json"
-```
-
-Use `--jwm`, `--client` and `--portal` for alternative binary paths. The
-fixture creates a private Xvfb display, nested Wayland socket, session bus,
-home and runtime directory. It verifies focus and native key delivery, samples
-settled pixels across a tag switch and return, and checks a compositor PNG.
-It then dismisses a private portal picker listing the nested output, closes
-and reuses the session handle, verifies keyboard delivery again and waits for
-the application and compositor to exit. There is no live share. The fixture
-returns zero only for two audited passes. The final `daily` command still
-returns one until all eight physical cases are supplied.
-
-### Record individual cases
-
 Use the generated checklist to select a case and run it in an owned session
 that can be discarded. For native login, rollback, hotplug, suspend, IME and
 portal, retain the observations and actual binary/config identities from that

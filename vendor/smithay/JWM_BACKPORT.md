@@ -6,46 +6,6 @@ License: MIT, preserved in LICENSE.txt. Package version is unchanged. This tree 
 
 `JWM_BACKPORT.patch` is the complete difference from the base revision (`git diff d33a9c98..` of the vendored tree, excluding these two notes). Applying it to a pristine checkout of the base reproduces this directory.
 
-## Local session handoff and mode blob ownership (2026-12-12)
-
-The libseat notifier drains seat events from a dispatch before returning
-to the compositor. The separate channel still handles events queued outside
-that dispatch. For [seatd-managed files](https://raw.githubusercontent.com/kennylevinsen/seatd/master/seatd/seat.c),
-`DrmDevice::pause_after_master_revocation` marks the device inactive after
-the seat controller has revoked master. A second drop on that file can
-return [EINVAL](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/drm_auth.c).
-The original `pause` still releases a self-managed master.
-
-Pending and committed atomic modes share ownership of the DRM property blob
-until the last reference is gone. Reading existing state allocates no blob.
-This keeps the old mode alive through failed commits and retires abandoned
-test candidates, including on early errors and surface removal. A recorder
-test checks the release order. The [virtual KMS check](../../docs/wayland/virtual-kms.md)
-exercises connector replacement and real guest VT handoff.
-
-## Local optional async primary flip (2026-12-12)
-
-`FrameSubmission` and `queue_frame_prefer_async` are maintained JWM APIs.
-The existing queue methods keep their signatures and synchronous behavior.
-An immediate partial frame can request `PAGE_FLIP_ASYNC` when the only change
-is a compatible replacement of the same Wayland primary element. The final
-atomic submission checks the plane and event again. A deferred frame drops
-the preference. Color properties, full state changes and modesets use the
-ordinary path.
-
-The outcome distinguishes an ordinary queue, deferred work, async acceptance
-and a normal retry after an async-specific refusal. The retry uses the same
-atomic request without the async flag. Device loss and failed retries
-propagate as errors. Three recorder tests cover flag selection, the one-retry
-limit, matching payloads and failure propagation. See [the presentation
-contract](../../docs/wayland/frame-pacing.md) for the application policy,
-completion evidence and remaining hardware validation.
-
-The complete patch has also been refreshed to include changes that were
-already present in this tree but missing from the previous patch, including
-input, text input, popup and presentation handling. Reapplying it to the
-pinned tree reproduced all 343 tracked upstream files byte for byte.
-
 ## Local framebuffer/color transaction extension (2026-11-03)
 
 `FrameProperty`, `queue_frame_with_properties` and `prepare_color_transition`

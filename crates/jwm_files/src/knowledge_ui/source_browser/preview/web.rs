@@ -243,20 +243,6 @@ fn content_type(path: &Path) -> Option<&'static CStr> {
 }
 
 impl Asset {
-    /// Reserve the shared byte budget before concurrent reads allocate buffers.
-    fn reserve_bytes(&self, size: usize) -> Option<()> {
-        #[allow(
-            deprecated,
-            reason = "AtomicUsize::try_update is unstable on the Files MSRV (1.92)"
-        )]
-        self.read_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(size).filter(|&sum| sum <= ASSET_TOTAL)
-            })
-            .ok()?;
-        Some(())
-    }
-
     async fn read(self) -> Option<(Vec<u8>, &'static CStr)> {
         let content_type = self.content_type;
         let data = match self.scope.as_ref() {
@@ -335,7 +321,12 @@ impl Asset {
         if size > ASSET_BYTES {
             return None;
         }
-        self.reserve_bytes(size)?;
+        // Reserve total bytes before allocation, including concurrent requests.
+        self.read_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(size).filter(|&sum| sum <= ASSET_TOTAL)
+            })
+            .ok()?;
         let mut data = Vec::new();
         asset
             .clone_input()
@@ -368,7 +359,12 @@ impl Asset {
         if !within(root, &location) {
             return None;
         }
-        self.reserve_bytes(ASSET_BYTES)?;
+        self.read_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(ASSET_BYTES)
+                    .filter(|&sum| sum <= ASSET_TOTAL)
+            })
+            .ok()?;
         let result = read_remote(&location, ASSET_BYTES, &self.cancel.remote)
             .await
             .ok();

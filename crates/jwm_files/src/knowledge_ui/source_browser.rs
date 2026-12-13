@@ -99,9 +99,7 @@ impl Preferences {
             }
             let bytes = hex
                 .as_bytes()
-                .as_chunks::<2>()
-                .0
-                .iter()
+                .chunks_exact(2)
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
                 .collect::<Option<Vec<_>>>()?;
             let path = PathBuf::from(OsString::from_vec(bytes));

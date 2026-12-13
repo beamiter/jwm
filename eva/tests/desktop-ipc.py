@@ -2,9 +2,8 @@
 """Exercise Eva's real IPC on hidden, disposable desktops; no model/audio API.
 
 The caller supplies the newly built JWM binary. Xvfb hosts Xephyr or nested
-Wayland. An optional private Xwayland host provides DRI3 for wayland-x11.
-Every WM has private XDG directories, a private D-Bus session and a private
-IPC socket. The invoking user's display, IPC and D-Bus are never used.
+Wayland; every WM has private XDG directories, a private D-Bus session and a
+private IPC socket. The invoking user's display, IPC and D-Bus are never used.
 """
 import argparse
 import fcntl
@@ -23,31 +22,7 @@ import tempfile
 import threading
 import time
 
-
-def checked_render_node(path):
-    node = Path(path).resolve(strict=True)
-    suffix = node.name.removeprefix('renderD')
-    if (node.parent != Path('/dev/dri') or suffix == node.name or not suffix.isdecimal()
-            or not node.is_char_device() or not os.access(node, os.R_OK | os.W_OK)):
-        raise ValueError('select a readable, writable /dev/dri/renderD* node')
-    return node
-
-
-def isolated_environment():
-    """Keep the caller's toolchain and GL selection, drop login-session state.
-
-    An inherited XDG_CURRENT_DESKTOP=jwm also starts jwm-files and its portal
-    and GVFS helpers, even with desktop_shell disabled. The resulting private
-    mounts can outlive the session bus and race runtime-directory cleanup.
-    Fixtures supply their own XDG paths, displays and bus addresses.
-    """
-    return {
-        key: value for key, value in os.environ.items()
-        if not key.startswith(('JWM_', 'OPENAI_', 'DBUS_', 'PIPEWIRE_', 'PULSE_',
-                               'WAYLAND_', 'XDG_', 'WINIT_', 'WATCHDOG'))
-        and key not in ('DISPLAY', 'XAUTHORITY', 'DESKTOP_SESSION', 'SESSION_MANAGER',
-                        'NOTIFY_SOCKET', 'GDMSESSION')
-    }
+REQUIRED = ['Xvfb', 'Xephyr', 'dbus-run-session']
 
 
 def ipc(path, message, expect=True):
@@ -75,24 +50,6 @@ def query(path, name):
 
 def command(path, name, args, expect=True):
     return ipc(path, {'command': name, 'args': args}, expect)
-
-
-def read_display_number(fd, timeout):
-    """Wait for a complete X server readiness report, including the newline."""
-    deadline = time.monotonic() + timeout
-    data = bytearray()
-    with selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
-        while b'\n' not in data:
-            if not selector.select(max(0, deadline - time.monotonic())):
-                raise RuntimeError('X server startup timed out')
-            part = os.read(fd, 32)
-            if not part or len(data) + len(part) > 32:
-                raise RuntimeError('incomplete or oversized X server display number')
-            data.extend(part)
-    if not data[:-1].isdigit() or data[-1:] != b'\n':
-        raise RuntimeError('invalid X server display number')
-    return data[:-1].decode('ascii')
 
 
 class Children:
@@ -156,57 +113,16 @@ class Children:
         child = self.spawn(argv, env, directory / (executable.lower() + '.log'), (write,))
         os.close(write)
         try:
-            reported = read_display_number(read, 8)
-            if reported != str(number) or child.poll() is not None:
-                raise RuntimeError(f'{executable} did not start its reserved display')
+            with selectors.DefaultSelector() as selector:
+                selector.register(read, selectors.EVENT_READ)
+                if not selector.select(8):
+                    raise RuntimeError(f'{executable} startup timed out')
+                reported = os.read(read, 64).strip().decode()
+                if reported != str(number) or child.poll() is not None:
+                    raise RuntimeError(f'{executable} did not start its reserved display')
         finally:
             os.close(read)
         return f':{number}'
-
-    def xwayland(self, env, directory, render_node):
-        """Start a private DRI3 host, independent of login displays and seats."""
-        render_node = checked_render_node(render_node)
-        if any(k in env for k in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'XAUTHORITY')):
-            raise ValueError('a private display requires an isolated environment')
-        host = Path(env['XDG_RUNTIME_DIR']) / 'headless-host'
-        host.mkdir(mode=0o700)
-        config = host / 'sway.conf'
-        config.write_text('xwayland disable\noutput * mode 1280x800\ndefault_border none\n')
-        # Only the headless compositor chooses the render node. The clients
-        # must negotiate DRI3 with the newly created Xwayland, never logind.
-        env.pop('LIBGL_ALWAYS_SOFTWARE', None)
-        host_env = {k: v for k, v in env.items()
-                    if not k.startswith(('WLR_', 'SWAY', 'I3SOCK'))}
-        host_env['XDG_RUNTIME_DIR'] = str(host)
-        sway_env = dict(host_env, WLR_BACKENDS='headless', WLR_HEADLESS_OUTPUTS='1',
-                        WLR_RENDERER='gles2', WLR_RENDER_DRM_DEVICE=str(render_node))
-        # Sway checks all loaded proprietary modules even when using a
-        # different GPU and a headless output on a hybrid system.
-        compositor = self.spawn(['sway', '--unsupported-gpu', '-c', str(config)], sway_env,
-                                directory / 'sway.log')
-        deadline = time.monotonic() + 10
-        while not (path := next((p for p in host.glob('wayland-*') if p.is_socket()), None)):
-            if compositor.poll() is not None or time.monotonic() >= deadline:
-                raise RuntimeError('private headless host failed, see sway.log')
-            time.sleep(.02)
-        read, write = os.pipe()
-        try:
-            server = self.spawn(['Xwayland', '-displayfd', str(write), '-geometry', '1280x800',
-                                 '-noreset', '-nolisten', 'tcp'], dict(host_env, WAYLAND_DISPLAY=str(path)),
-                                directory / 'xwayland.log', (write,))
-            os.close(write)
-            write = None
-            display = ':' + read_display_number(read, 10)
-        finally:
-            os.close(read)
-            if write is not None:
-                os.close(write)
-        if server.poll() is not None or compositor.poll() is not None:
-            raise RuntimeError('private Xwayland exited during startup')
-        details = subprocess.check_output(['xdpyinfo', '-display', display], env=env, text=True, timeout=10)
-        if 'DRI3' not in details.split():
-            raise RuntimeError('no DRI3 on private Xwayland, see xwayland.log')
-        return display
 
 
 def edit_setting(text, section, key, literal, required=True):
@@ -223,13 +139,6 @@ def edit_setting(text, section, key, literal, required=True):
     if required and not changed:
         raise RuntimeError(f'generated config omitted {section}.{key}')
     return '\n'.join(lines) + '\n'
-
-
-def disable_desktop_shell(text):
-    """Keep private compositor tests isolated even when defaults omit the table."""
-    if '[desktop_shell]' not in (line.strip() for line in text.splitlines()):
-        return text + '\n[desktop_shell]\nenabled = false\n'
-    return edit_setting(text, 'desktop_shell', 'enabled', 'false')
 
 
 def sealed(context, permit, identifier, action):
@@ -348,7 +257,7 @@ def measure_eva_idle(binary, wm_path, env, root, children, context):
             'source_epoch_seconds': time.time(), 'proves_voice_e2e': False}
 
 
-def run_backend(binary, backend, keep, eva=None, dri3_render_node=None):
+def run_backend(binary, backend, keep, eva=None):
     root = Path(tempfile.mkdtemp(prefix=f'jwm-eva-desktop-{backend}-', dir='/dev/shm' if Path('/dev/shm').is_dir() else '/tmp'))
     root.chmod(0o700)
     children = Children()
@@ -356,7 +265,10 @@ def run_backend(binary, backend, keep, eva=None, dri3_render_node=None):
     heartbeat_stop = threading.Event()
     heartbeat = None
     try:
-        env = isolated_environment()
+        env = os.environ.copy()
+        for key in list(env):
+            if key.startswith(('JWM_', 'OPENAI_', 'PIPEWIRE_', 'PULSE_')) or key in ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY'):
+                env.pop(key, None)
         # Deliberately preserve HOME. All writable application namespaces are
         # redirected through XDG, and no user application/bar is launched.
         for key, leaf in [('XDG_CONFIG_HOME', 'config'), ('XDG_STATE_HOME', 'state'),
@@ -366,7 +278,6 @@ def run_backend(binary, backend, keep, eva=None, dri3_render_node=None):
             env[key] = str(directory)
         (root / 'config/jwm').mkdir()
         env.update({'LIBGL_ALWAYS_SOFTWARE': '1', 'WINIT_UNIX_BACKEND': 'x11',
-                    'DBUS_SYSTEM_BUS_ADDRESS': 'unix:path=' + str(root / 'no-system-bus'),
                     'JWM_COMPOSITOR_API': 'glx', 'RUST_LOG': 'info'})
         subprocess.run([str(binary), '--backend', backend, '--gen-config'], env=env,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, check=True)
@@ -374,13 +285,10 @@ def run_backend(binary, backend, keep, eva=None, dri3_render_node=None):
             text = config.read_text()
             text = edit_setting(text, 'status_bar', 'show_bar', 'false')
             text = edit_setting(text, 'behavior', 'compositor', 'true')
-            text = disable_desktop_shell(text)
+            text = edit_setting(text, 'desktop_shell', 'enabled', 'false', required=False)
             config.write_text(text)
-        if backend == 'wayland-x11' and dri3_render_node:
-            env['DISPLAY'] = children.xwayland(env, root, dri3_render_node)
-            report['render_node'] = str(dri3_render_node.resolve())
-        else:
-            env['DISPLAY'] = children.display('Xvfb', env, root)
+        host = children.display('Xvfb', env, root)
+        env['DISPLAY'] = host
         if backend in ('x11rb', 'xcb'):
             env['DISPLAY'] = children.display('Xephyr', env, root)
         wm_argv = ['dbus-run-session', '--']
@@ -504,39 +412,22 @@ def main():
     parser.add_argument('--jwm', type=Path, default=Path('target/debug/jwm'))
     parser.add_argument('--eva', type=Path, help='measure a real Eva daemon in Idle before any activation')
     parser.add_argument('--backends', default='x11rb,xcb,wayland-winit,wayland-x11')
-    parser.add_argument('--dri3-render-node', type=Path,
-                        help='host wayland-x11 on private headless Sway and Xwayland using this DRM render node')
     parser.add_argument('--keep', action='store_true')
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--report', type=Path)
     args = parser.parse_args()
-    backends = args.backends.split(',')
-    if any(b not in ('x11rb', 'xcb', 'wayland-winit', 'wayland-x11') for b in backends):
-        parser.error('only isolated X11/nested Wayland backends are allowed')
-    if args.dri3_render_node and 'wayland-x11' not in backends:
-        parser.error('--dri3-render-node requires the wayland-x11 backend')
-    required = ['dbus-run-session']
-    if any(b != 'wayland-x11' or not args.dri3_render_node for b in backends):
-        required.append('Xvfb')
-    if any(b in ('x11rb', 'xcb') for b in backends):
-        required.append('Xephyr')
-    if args.dri3_render_node:
-        try:
-            args.dri3_render_node = checked_render_node(args.dri3_render_node)
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
-        required.extend(['sway', 'Xwayland', 'xdpyinfo'])
-    dependencies = {name: shutil.which(name) for name in required}
+    dependencies = {name: shutil.which(name) for name in REQUIRED}
     if args.preflight:
         print(json.dumps({'dependencies': dependencies, 'binary': str(args.jwm.resolve()), 'binary_exists': args.jwm.is_file(), 'eva': str(args.eva.resolve()) if args.eva else None, 'eva_exists': args.eva.is_file() if args.eva else None, 'uses_api': False, 'touches_user_desktop': False}, indent=2))
         return 0 if all(dependencies.values()) and args.jwm.is_file() and (not args.eva or args.eva.is_file()) else 1
     if not all(dependencies.values()) or not args.jwm.is_file():
-        parser.error('check display dependencies with --preflight and supply the newly compiled --jwm path')
+        parser.error('install required Xvfb/Xephyr/dbus-run-session or supply the newly compiled --jwm path')
     if args.eva and not args.eva.is_file():
         parser.error('supply an existing --eva daemon executable')
-    eva = args.eva.resolve() if args.eva else None
-    runs = [run_backend(args.jwm.resolve(), b, args.keep, eva, args.dri3_render_node) for b in backends]
-    report = {'schema_version': 1, 'uses_api': False, 'runs': runs}
+    backends = args.backends.split(',')
+    if not backends or any(b not in ('x11rb', 'xcb', 'wayland-winit', 'wayland-x11') for b in backends):
+        parser.error('only isolated X11/nested Wayland backends are allowed')
+    report = {'schema_version': 1, 'uses_api': False, 'runs': [run_backend(args.jwm.resolve(), b, args.keep, args.eva.resolve() if args.eva else None) for b in backends]}
     text = json.dumps(report, indent=2, ensure_ascii=False) + '\n'
     if args.report:
         args.report.write_text(text)

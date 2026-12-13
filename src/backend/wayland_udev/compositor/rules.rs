@@ -1,11 +1,12 @@
 // ---------------------------------------------------------------------------
 // Per-window rule engine for the Wayland udev backend compositor.
 // Handles opacity rules, corner radius rules, scale rules, frosted glass,
-// exclusion lists, temporal blur reuse, and adaptive blur quality.
+// exclusion lists, VRR detection, temporal blur reuse, and adaptive blur quality.
 // ---------------------------------------------------------------------------
 
 use super::*;
 use crate::backend::compositor_common::rules as common_rules;
+use crate::config::CONFIG;
 
 // BlurQuality is defined in super (mod.rs)
 
@@ -131,32 +132,6 @@ impl WaylandCompositor {
     // -----------------------------------------------------------------------
     // Corner radius rules
     // -----------------------------------------------------------------------
-
-    // Occlusion, shadow trimming and the final draw must agree on both
-    // values, including class rules applied before a window has a texture.
-    pub(super) fn window_rule_opacity(&self, wt: &WindowState, focused: bool) -> f32 {
-        wt.opacity_override
-            .or_else(|| self.lookup_opacity_rule(&wt.class_name))
-            .unwrap_or(if focused {
-                self.active_opacity
-            } else {
-                self.inactive_opacity
-            })
-    }
-
-    pub(super) fn window_draw_radius(&self, wt: &WindowState) -> f32 {
-        if wt.is_shaped
-            || wt.is_fullscreen
-            || (!wt.class_name.is_empty()
-                && Self::class_matches_exclude(&wt.class_name, &self.rounded_corners_exclude))
-        {
-            0.0
-        } else {
-            wt.corner_radius_override
-                .or_else(|| self.lookup_corner_radius_rule(&wt.class_name))
-                .unwrap_or(self.corner_radius)
-        }
-    }
 
     /// Lookup the first matching corner radius rule for the given window class.
     pub(crate) fn lookup_corner_radius_rule(&self, class_name: &str) -> Option<f32> {
@@ -305,6 +280,116 @@ impl WaylandCompositor {
     /// Returns Vec<(scale_fraction, class_pattern)>.
     pub(crate) fn parse_scale_rules(rules: &[String]) -> Vec<ScaleRule> {
         common_rules::parse_scale_rules_with_bounds(rules, 0.01, 10.0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Game window detection (for VRR)
+    // -----------------------------------------------------------------------
+
+    /// Built-in set of known game/emulator window classes.
+    const BUILTIN_GAME_CLASSES: &'static [&'static str] = &[
+        "steam",
+        "gamescope",
+        "proton",
+        "dxvk",
+        "lutris",
+        "wine",
+        "minecraft",
+        "dosbox",
+        "mgba",
+        "pcsx2",
+        "yuzu",
+        "dolphin-emu",
+        "retroarch",
+        "citra",
+        "rpcs3",
+    ];
+
+    /// Detect whether the given window class belongs to a game or emulator.
+    /// Checks against both the built-in set and user-configured game_classes.
+    pub(crate) fn detect_game_window(class_name: &str) -> bool {
+        // Check built-in list.
+        for &game_class in Self::BUILTIN_GAME_CLASSES {
+            if contains_ignore_case(class_name, game_class) {
+                return true;
+            }
+        }
+
+        // Check user-configured game classes from CONFIG.
+        let cfg = CONFIG.load();
+        let b = cfg.behavior();
+        b.game_classes
+            .iter()
+            .any(|user_class| contains_ignore_case(class_name, user_class))
+    }
+
+    // -----------------------------------------------------------------------
+    // VRR (Variable Refresh Rate) state management
+    // -----------------------------------------------------------------------
+
+    /// Track whether the focused window looks like a game, from its class.
+    /// Gated by a 1-second cooldown to avoid excessive polling.
+    ///
+    /// This is a hint for [`Self::get_vrr_refresh_rate`], not the state of the
+    /// hardware: KMS programs `VRR_ENABLED` from per-output fullscreen
+    /// coverage, and what it programmed arrives through
+    /// `set_output_vrr_active`. The HUD row and the metrics report that one.
+    pub(crate) fn update_vrr_state(&mut self, focused: Option<u64>) {
+        let now = Instant::now();
+        if now.duration_since(self.vrr_last_check) < Duration::from_secs(1) {
+            return;
+        }
+        self.vrr_last_check = now;
+
+        let cfg = CONFIG.load();
+        let b = cfg.behavior();
+
+        if !b.vrr_enabled {
+            if self.game_window_focused {
+                log::debug!("VRR disabled by config, deactivating");
+                self.game_window_focused = false;
+            }
+            return;
+        }
+
+        let is_game = if let Some(wid) = focused {
+            // Check cache first.
+            if let Some(&cached) = self.is_game_window.get(&wid) {
+                cached
+            } else {
+                // Lookup class name from window state.
+                let detected = self
+                    .windows
+                    .get(&wid)
+                    .map(|ws| Self::detect_game_window(&ws.class_name))
+                    .unwrap_or(false);
+                self.is_game_window.insert(wid, detected);
+                detected
+            }
+        } else {
+            false
+        };
+
+        if is_game != self.game_window_focused {
+            log::debug!(
+                "focused game window changed: {} -> {} (focused: {:?})",
+                self.game_window_focused,
+                is_game,
+                focused
+            );
+            self.game_window_focused = is_game;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn get_vrr_refresh_rate(&self) -> u32 {
+        if self.game_window_focused {
+            let cfg = CONFIG.load();
+            let b = cfg.behavior();
+            b.vrr_max_fps
+        } else {
+            60
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -530,14 +615,23 @@ impl WaylandCompositor {
     /// The Wayland backend runs a single global dual-Kawase pass (unlike the
     /// X11 backend, which blurs per-window), so quality is computed globally:
     /// - When `blur_quality_auto` is off, the user's `blur_quality` is used as-is.
-    /// - When on, sustained render cost can reduce quality *below* that baseline, but
+    /// - When on, recent GPU load can degrade quality *below* that baseline, but
     ///   never raise it above (auto may only reduce cost, never add it).
     pub(crate) fn compute_global_blur_quality(&self) -> BlurQuality {
         if !self.blur_quality_auto {
             return self.blur_quality;
         }
 
-        Self::more_reduced_blur_quality(self.blur_budget.global(), self.blur_quality)
+        // Adaptive: estimate from recent GPU load (percentage 0..100).
+        let load_quality = if self.last_gpu_load >= 80 {
+            BlurQuality::Minimal
+        } else if self.last_gpu_load >= 70 {
+            BlurQuality::Reduced
+        } else {
+            BlurQuality::Full
+        };
+
+        Self::more_reduced_blur_quality(load_quality, self.blur_quality)
     }
 
     /// Per-window blur quality (mirrors X11's `compute_window_blur_quality`).
@@ -577,13 +671,35 @@ impl WaylandCompositor {
             return BlurQuality::min(override_quality, max_quality);
         }
 
-        let is_onscreen = i64::from(x) + i64::from(w) > 0
-            && i64::from(y) + i64::from(h) > 0
-            && i64::from(x) < i64::from(self.screen_w)
-            && i64::from(y) < i64::from(self.screen_h);
+        let is_onscreen = x + w as i32 > 0
+            && y + h as i32 > 0
+            && (x as i64) < self.screen_w as i64
+            && (y as i64) < self.screen_h as i64;
 
-        self.blur_budget
-            .window(is_focused, is_onscreen, max_quality)
+        let load = self.last_gpu_load;
+        let per_window = if load > 80 {
+            if is_focused {
+                BlurQuality::Full
+            } else {
+                BlurQuality::Minimal
+            }
+        } else if load > 70 {
+            if is_focused {
+                BlurQuality::Full
+            } else if !is_onscreen {
+                BlurQuality::Minimal
+            } else {
+                BlurQuality::Reduced
+            }
+        } else if is_focused {
+            BlurQuality::Full
+        } else if !is_onscreen {
+            BlurQuality::Minimal
+        } else {
+            BlurQuality::Reduced
+        };
+
+        BlurQuality::min(per_window, max_quality)
     }
 
     /// Compute the highest blur quality needed across all visible frosted
@@ -663,7 +779,14 @@ impl WaylandCompositor {
     /// (Full = most blur levels, Minimal = fewest). Used so the global
     /// `blur_quality` setting bounds how much adaptive auto-quality may add.
     fn more_reduced_blur_quality(a: BlurQuality, b: BlurQuality) -> BlurQuality {
-        a.min(b)
+        fn rank(q: BlurQuality) -> u8 {
+            match q {
+                BlurQuality::Full => 0,
+                BlurQuality::Reduced => 1,
+                BlurQuality::Minimal => 2,
+            }
+        }
+        if rank(a) >= rank(b) { a } else { b }
     }
 
     // -----------------------------------------------------------------------
@@ -749,9 +872,14 @@ impl WaylandCompositor {
         table.last().map(|p| p.1)
     }
 
-    // A single blur pass follows the fastest head. Keep per-output entries
-    // intact, especially when monitor zero is the slower one.
-    fn apply_dynamic_blur_strength(&mut self, primary_hz: u32) {
+    /// Apply Hz-aware blur strength from the primary monitor's refresh rate.
+    /// Called on init and on every monitor-layout change (hotplug / mode change)
+    /// so `blur_strength_by_hz` tracks the live refresh rate instead of staying
+    /// fixed at the config default.
+    pub(crate) fn apply_dynamic_blur_strength(&mut self, primary_hz: u32) {
+        // Record the primary refresh rate for parity with the X11 backend's
+        // monitor_refresh_rates map (id 0 == primary).
+        self.monitor_refresh_rates.insert(0, primary_hz);
         if let Some(strength) = Self::blur_strength_for_hz(&self.blur_strength_by_hz, primary_hz) {
             if strength != self.blur_strength {
                 log::info!(
@@ -780,10 +908,8 @@ impl WaylandCompositor {
         for &(id, hz) in hz_pairs {
             self.monitor_refresh_rates.insert(id, hz);
         }
-        self.frame_clock = crate::backend::compositor_common::frame_clock::FrameClock::from_rates(
-            self.monitor_refresh_rates.values().copied(),
-        );
-        self.apply_dynamic_blur_strength(self.frame_clock.hz);
+        let max_hz = hz_pairs.iter().map(|&(_, hz)| hz).max().unwrap_or(60);
+        self.apply_dynamic_blur_strength(max_hz);
     }
 }
 
@@ -1119,12 +1245,12 @@ mod tests {
     }
 
     #[test]
-    fn fractional_mode_picks_the_matching_blur_tier() {
-        use crate::backend::compositor_common::frame_clock::refresh_millihz_to_hz;
-        let table = [(60, 16), (120, 10), (144, 8), (240, 6)];
-        assert_eq!(
-            WaylandCompositor::blur_strength_for_hz(&table, refresh_millihz_to_hz(143_991)),
-            Some(8)
-        );
+    fn test_detect_game_window_builtin() {
+        assert!(WaylandCompositor::detect_game_window("Steam"));
+        assert!(WaylandCompositor::detect_game_window("gamescope"));
+        assert!(WaylandCompositor::detect_game_window("RetroArch"));
+        assert!(WaylandCompositor::detect_game_window("dolphin-emu"));
+        assert!(!WaylandCompositor::detect_game_window("firefox"));
+        assert!(!WaylandCompositor::detect_game_window("Alacritty"));
     }
 }

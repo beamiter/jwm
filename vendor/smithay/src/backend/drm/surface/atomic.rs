@@ -18,7 +18,6 @@ use std::sync::{
 };
 
 use crate::backend::drm::error::AccessError;
-use super::FrameSubmission;
 use crate::utils::{Coordinate, Rectangle, Transform};
 use crate::{
     backend::{
@@ -35,29 +34,13 @@ use crate::{
 
 use tracing::{debug, info, info_span, instrument, trace, warn};
 
-use super::{PlaneConfig, PlaneState, PropertyBlob, VrrSupport};
-
-fn create_mode_blob(fd: &DrmDeviceInternal, mode: &Mode) -> Result<Arc<PropertyBlob>, Error> {
-    let blob = fd.create_property_blob(mode).map_err(|source| {
-        Error::Access(AccessError {
-            errmsg: "Failed to create Property Blob for mode",
-            dev: fd.dev_path(),
-            source,
-        })
-    })?;
-    Ok(Arc::new(PropertyBlob {
-        drm: fd.device_fd().clone(),
-        blob,
-    }))
-}
+use super::{PlaneConfig, PlaneState, VrrSupport};
 
 #[derive(Debug, Clone)]
 pub struct State {
     pub active: bool,
     pub mode: Mode,
-    // Only blobs created by this surface have a userspace owner. Copies of
-    // pending/current state share it until a real commit or a reset.
-    blob: Option<Arc<PropertyBlob>>,
+    pub blob: property::Value<'static>,
     pub vrr: bool,
     pub connectors: HashSet<connector::Handle>,
 }
@@ -73,10 +56,6 @@ impl PartialEq for State {
 }
 
 impl State {
-    fn mode_blob(&self) -> Option<property::Value<'static>> {
-        self.blob.as_ref().map(|blob| blob.blob)
-    }
-
     fn current_state<A: DevPath + ControlDevice>(
         fd: &A,
         crtc: crtc::Handle,
@@ -95,6 +74,17 @@ impl State {
         // we need to be sure, we require a mode to always be set without relying on the compiler.
         // So we cheat, because it works and is easier to handle later.
         let current_mode = crtc_info.mode().unwrap_or_else(|| unsafe { std::mem::zeroed() });
+        let current_blob = match crtc_info.mode() {
+            Some(mode) => fd.create_property_blob(&mode).map_err(|source| {
+                Error::Access(AccessError {
+                    errmsg: "Failed to create Property Blob for mode",
+                    dev: fd.dev_path(),
+                    source,
+                })
+            })?,
+            None => property::Value::Unknown(0),
+        };
+
         let res_handles = fd.resource_handles().map_err(|source| {
             Error::Access(AccessError {
                 errmsg: "Error loading drm resources",
@@ -155,7 +145,7 @@ impl State {
             // This is highly unlikely, but having a false negative should do no harm.
             active: active.unwrap_or(false),
             mode: current_mode,
-            blob: None,
+            blob: current_blob,
             // If we don't know the VRR state, the driver doesn't support the property
             vrr: vrr.unwrap_or(false),
             connectors: current_connectors,
@@ -164,7 +154,7 @@ impl State {
 
     fn clear(&mut self) {
         self.mode = unsafe { std::mem::zeroed() };
-        self.blob = None;
+        self.blob = property::Value::Unknown(0);
         self.connectors.clear();
         self.active = false;
         self.vrr = false;
@@ -204,33 +194,6 @@ fn submit_frame_request(
     submit(flags, request).map_err(|source| FrameRequestFailure { test: false, source })
 }
 
-// A rejected async update must not cause Smithay to blacklist a working
-// scanout plane. Retry the identical request once, retaining its input fence
-// and event. Do not retry device loss, permission or unrelated I/O faults.
-fn submit_page_flip(
-    request: AtomicModeReq,
-    event: bool,
-    prefer_async: bool,
-    mut submit: impl FnMut(AtomicCommitFlags, AtomicModeReq) -> std::io::Result<()>,
-) -> std::io::Result<FrameSubmission> {
-    let mut flags = AtomicCommitFlags::NONBLOCK;
-    flags.set(AtomicCommitFlags::PAGE_FLIP_EVENT, event);
-    if prefer_async && event {
-        match submit(flags | AtomicCommitFlags::PAGE_FLIP_ASYNC, request.clone()) {
-            Ok(()) => return Ok(FrameSubmission::AsyncAccepted),
-            Err(error) => match error.raw_os_error() {
-                Some(errno @ (libc::EINVAL | libc::ERANGE | libc::EOPNOTSUPP | libc::EBUSY)) => {
-                    submit(flags, request)?;
-                    return Ok(FrameSubmission::AsyncFallback(errno));
-                }
-                _ => return Err(error),
-            },
-        }
-    }
-    submit(flags, request)?;
-    Ok(FrameSubmission::Synchronous)
-}
-
 impl AtomicDrmSurface {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -250,10 +213,17 @@ impl AtomicDrmSurface {
         );
 
         let state = State::current_state(&*fd, crtc, &mut prop_mapping.write().unwrap())?;
+        let blob = fd.create_property_blob(&mode).map_err(|source| {
+            Error::Access(AccessError {
+                errmsg: "Failed to create Property Blob for mode",
+                dev: fd.dev_path(),
+                source,
+            })
+        })?;
         let pending = State {
             active: true,
             mode,
-            blob: Some(create_mode_blob(&fd, &mode)?),
+            blob,
             vrr: false,
             connectors: connectors.iter().copied().collect(),
         };
@@ -409,7 +379,7 @@ impl AtomicDrmSurface {
             let req = AtomicRequest::build_request(
                 &prop_mapping,
                 self.crtc,
-                pending.mode_blob(),
+                Some(pending.blob),
                 pending.vrr,
                 &connectors,
                 [],
@@ -468,7 +438,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            pending.mode_blob(),
+            Some(pending.blob),
             pending.vrr,
             &connectors,
             [&conn],
@@ -525,7 +495,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            pending.mode_blob(),
+            Some(pending.blob),
             pending.vrr,
             &conns,
             removed,
@@ -553,7 +523,14 @@ impl AtomicDrmSurface {
         let mut pending = self.pending.write().unwrap();
 
         // check if new config is supported
-        let new_blob = create_mode_blob(&self.fd, &mode)?;
+        let new_blob = self.fd.create_property_blob(&mode).map_err(|source| {
+            Error::Access(AccessError {
+                errmsg: "Failed to create Property Blob for mode",
+                dev: self.fd.dev_path(),
+                source,
+            })
+        })?;
+
         let test_buffer = self.create_test_buffer(mode.size(), self.plane)?;
 
         let prop_mapping = self.prop_mapping.read().unwrap();
@@ -572,22 +549,27 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(new_blob.blob),
+            Some(new_blob),
             pending.vrr,
             pending.connectors.iter(),
             [],
             [&plane_state],
         )?;
-        self.fd
+        if let Err(err) = self
+            .fd
             .atomic_commit(
                 AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
                 req.build()?,
             )
-            .map_err(|_| Error::TestFailed(self.crtc))?;
+            .map_err(|_| Error::TestFailed(self.crtc))
+        {
+            let _ = self.fd.destroy_property_blob(new_blob.into());
+            return Err(err);
+        }
 
         // seems to be, lets change the mode
         pending.mode = mode;
-        pending.blob = Some(new_blob);
+        pending.blob = new_blob;
 
         Ok(())
     }
@@ -690,7 +672,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            pending.mode_blob(),
+            Some(pending.blob),
             value,
             &pending.connectors,
             &[],
@@ -760,7 +742,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            pending.mode_blob(),
+            Some(pending.blob),
             pending.vrr,
             &pending_conns,
             removed,
@@ -841,7 +823,7 @@ impl AtomicDrmSurface {
             let req = AtomicRequest::build_request(
                 &prop_mapping,
                 self.crtc,
-                pending.mode_blob(),
+                Some(pending.blob),
                 pending.vrr,
                 &pending_conns,
                 removed,
@@ -905,6 +887,11 @@ impl AtomicDrmSurface {
         if result.is_ok() {
             // TEST_ONLY does not transfer ownership. A failed real commit
             // must retain the old mode blob so the current scanout is valid.
+            if current.mode != pending.mode {
+                if let Err(err) = self.fd.destroy_property_blob(current.blob.into()) {
+                    warn!("Failed to destroy old mode property blob: {}", err);
+                }
+            }
             *current = pending.clone();
             for plane in planes.iter() {
                 if plane.config.is_some() {
@@ -924,8 +911,7 @@ impl AtomicDrmSurface {
         &self,
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         event: bool,
-        prefer_async: bool,
-    ) -> Result<FrameSubmission, Error> {
+    ) -> Result<(), Error> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(Error::DeviceInactive);
         }
@@ -949,21 +935,23 @@ impl AtomicDrmSurface {
         // If we would set anything here, that would require a modeset, this would fail,
         // indicating a problem in our assumptions.
         trace!(?planes, "Queueing page flip: {:?}", req);
-        let primary_only =
-            matches!(&planes[..], [plane] if plane.handle == self.plane && plane.config.is_some());
-        let res = submit_page_flip(
-            req.build()?,
-            event,
-            prefer_async && primary_only,
-            |flags, request| self.fd.atomic_commit(flags, request),
-        )
-        .map_err(|source| {
-            Error::Access(AccessError {
-                errmsg: "Page flip commit failed",
-                dev: self.fd.dev_path(),
-                source,
-            })
-        });
+        let res = self
+            .fd
+            .atomic_commit(
+                if event {
+                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
+                } else {
+                    AtomicCommitFlags::NONBLOCK
+                },
+                req.build()?,
+            )
+            .map_err(|source| {
+                Error::Access(AccessError {
+                    errmsg: "Page flip commit failed",
+                    dev: self.fd.dev_path(),
+                    source,
+                })
+            });
 
         if res.is_ok() {
             for plane in planes.iter() {
@@ -1065,7 +1053,16 @@ impl AtomicDrmSurface {
 
         // Re-initialize the mode blob which might got lost after suspend/resume
         let mut pending = self.pending.write().unwrap();
-        pending.blob = Some(create_mode_blob(&self.fd, &pending.mode)?);
+        let blob = self.fd.create_property_blob(&pending.mode).map_err(|source| {
+            Error::Access(AccessError {
+                errmsg: "Failed to create Property Blob for mode",
+                dev: self.fd.dev_path(),
+                source,
+            })
+        })?;
+
+        let old_blob = std::mem::replace(&mut pending.blob, blob);
+        let _ = self.fd.destroy_property_blob(old_blob.into());
 
         Ok(())
     }
@@ -1742,80 +1739,6 @@ mod frame_color_request_tests {
     }
 
     #[test]
-    fn async_flip_success_requests_one_event_and_never_modesets() {
-        let mut calls = Vec::new();
-        let outcome = submit_page_flip(request(7, 0), true, true, |flags, _| {
-            calls.push(flags);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(outcome, FrameSubmission::AsyncAccepted);
-        assert_eq!(
-            calls,
-            [AtomicCommitFlags::PAGE_FLIP_ASYNC
-                | AtomicCommitFlags::PAGE_FLIP_EVENT
-                | AtomicCommitFlags::NONBLOCK]
-        );
-    }
-
-    #[test]
-    fn async_flip_rejection_retries_the_identical_buffer_once_and_does_not_latch() {
-        for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::ERANGE, libc::EBUSY] {
-            let mut calls = Vec::new();
-            let outcome = submit_page_flip(request(999, 44), true, true, |flags, req| {
-                calls.push((flags, format!("{req:?}")));
-                if calls.len() == 1 {
-                    return Err(std::io::Error::from_raw_os_error(errno));
-                }
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(outcome, FrameSubmission::AsyncFallback(errno));
-            assert_eq!(calls.len(), 2);
-            assert_eq!(calls[0].1, calls[1].1);
-            assert_eq!(calls[0].0, calls[1].0 | AtomicCommitFlags::PAGE_FLIP_ASYNC);
-            assert_eq!(
-                calls[1].0,
-                AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
-            );
-        }
-        for (event, prefer_async) in [(true, false), (false, true), (false, false)] {
-            let mut calls = 0;
-            let outcome = submit_page_flip(request(1000, 0), event, prefer_async, |flags, _| {
-                calls += 1;
-                let mut expected = AtomicCommitFlags::NONBLOCK;
-                expected.set(AtomicCommitFlags::PAGE_FLIP_EVENT, event);
-                assert_eq!(flags, expected);
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(calls, 1);
-            assert_eq!(outcome, FrameSubmission::Synchronous);
-        }
-    }
-
-    #[test]
-    fn async_flip_device_loss_and_failed_retry_propagate_real_failure() {
-        for (first, count) in [(libc::ENODEV, 1), (libc::EACCES, 1), (libc::EINVAL, 2)] {
-            let mut calls = 0;
-            let error = submit_page_flip(request(5, 0), true, true, |_, _| {
-                calls += 1;
-                Err(std::io::Error::from_raw_os_error(if calls == 1 {
-                    first
-                } else {
-                    libc::EIO
-                }))
-            })
-            .unwrap_err();
-            assert_eq!(calls, count);
-            assert_eq!(
-                error.raw_os_error(),
-                Some(if count == 1 { first } else { libc::EIO })
-            );
-        }
-    }
-
-    #[test]
     fn framebuffer_and_color_are_identical_in_test_and_real_request() {
         let mut calls = Vec::new();
         submit_frame_request(
@@ -1880,6 +1803,9 @@ mod frame_color_request_tests {
             .split_once("pub fn page_flip")
             .unwrap()
             .0;
-        assert!(body.find("if result.is_ok()").unwrap() < body.find("*current = pending.clone();").unwrap());
+        assert!(
+            body.find("if result.is_ok()").unwrap()
+                < body.find("destroy_property_blob(current.blob.into())").unwrap()
+        );
     }
 }

@@ -10,41 +10,8 @@ Rearranging or disabling outputs is fine when the new layout's bounding box is
 **unchanged** (same width and height). Soft-disable, DPMS, and same-size
 modesets go through the normal output-management Apply path.
 
-## Connecting and disconnecting displays
-
-On a connector change, JWM probes the active DRM device with its existing
-master file descriptor. It reserves CRTCs for surviving displays before
-allocating new ones. A compatible panel keeps its Wayland output object,
-current mode, scale, transform and color state. A changed set is packed from
-left to right using the actual selected widths. If the set is unchanged, a
-reprobe leaves custom positions alone.
-
-An unplug withdraws that output and its pending capture sessions. A new
-output must initialize its scanout and neutral color state before it enters
-the window manager's layout. Failed additions use bounded retries. The
-surviving outputs remain available. The final unplug can leave the DRM
-device open without any active heads.
-
-The compositor resizes in its existing EGL context. A different DRM device
-still requires fresh KMS and compositor objects. See the [virtual KMS
-check](wayland/virtual-kms.md) for a reproducible connector test and the
-[hardware validation guide](hardware-validation.md) for physical coverage.
-
-## Fixed-rate outputs and wlr-randr
-
-Version 4 of [wlr-output-management](https://wayland.app/protocols/wlr-output-management-unstable-v1)
-includes the current adaptive-sync state in each head. JWM publishes changes
-when the KMS VRR state changes. A client such as wlr-randr can echo
-`disabled` as part of an unrelated layout change. Test and Apply accept
-this value when the atomic connector probe explicitly reports a fixed rate
-and sync is already off. No VRR override is created.
-
-An unprobed output, a failed probe, legacy KMS and a display that requires a
-modeset to change VRR do not qualify. Explicit requests to change adaptive
-sync still fail before any layout mutation. On VRR-capable displays use a
-client that omits that field when changing layout. Check
-`get_wayland_status` for the rejection reason and [frame pacing](wayland/frame-pacing.md)
-for per-output timing.
+Hotplug that rebuilds the KMS session (`maybe_reinit_kms` → compositor
+recreation) also allocates a fresh compositor at the new size.
 
 ## Transactional candidate (explicit opt-in)
 
@@ -64,10 +31,7 @@ rollback outcome reported explicitly. Capture/recording targets and input/window
 geometry are synchronized after publication. An unfinished rollback remains a
 failure, never success inferred from a resource allocation.
 
-Offscreen GLES tests cover resource prepare/cancel/publish. The
-[virtual KMS regression check](wayland/virtual-kms.md) also exercises live
-wlr-randr transactions and checks both console images after each change.
-These tests do not prove a
+Offscreen GLES tests cover resource prepare/cancel/publish. They do not prove a
 monitor stays visible during a real modeset or rollback. Mixed refresh rates,
 negative origins, rotations, fractional scale, recording, lock/VT transitions,
 unplug and allocation failure still need hardware evidence before enabling this

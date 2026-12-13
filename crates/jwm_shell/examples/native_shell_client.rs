@@ -1,8 +1,5 @@
 //! Real xdg-shell client used by shared-shell Wayland acceptance. Requests
 //! fullscreen through the native protocol, rather than a WM layout shortcut.
-#[path = "native_shell_client/dmabuf.rs"]
-mod dmabuf;
-
 use anyhow::Result;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -21,13 +18,9 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+    Connection, Dispatch, QueueHandle, delegate_noop,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-};
-use wayland_protocols::wp::tearing_control::v1::client::{
-    wp_tearing_control_manager_v1::WpTearingControlManagerV1,
-    wp_tearing_control_v1::{PresentationHint, WpTearingControlV1},
 };
 
 fn option(name: &str) -> Option<String> {
@@ -70,13 +63,6 @@ fn main() -> Result<()> {
     let compositor = CompositorState::bind(&globals, &qh)?;
     let shell = XdgShell::bind(&globals, &qh)?;
     let shm = Shm::bind(&globals, &qh)?;
-    let producer = option("--dmabuf-probe")
-        .map(|path| {
-            let limit = option("--frames").as_deref().unwrap_or("120").parse()?;
-            let pause = option("--pause-after").map(|s| s.parse()).transpose()?;
-            dmabuf::Producer::new(&path, limit, pause, &globals, &qh)
-        })
-        .transpose()?;
     let seat = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 5..=5, ())?;
     let _keyboard = seat.get_keyboard(&qh, ());
     let _pointer = seat.get_pointer(&qh, ());
@@ -99,32 +85,7 @@ fn main() -> Result<()> {
     if fullscreen {
         window.set_fullscreen(None);
     }
-    // Exercise a committed hint independently of buffer and plane selection.
-    let tearing = if std::env::args().any(|arg| arg == "--async-hint") {
-        let manager = globals.bind::<WpTearingControlManagerV1, _, _>(&qh, 1..=1, ())?;
-        let hint = manager.get_tearing_control(window.wl_surface(), &qh, ());
-        manager.destroy();
-        hint.set_presentation_hint(PresentationHint::Async);
-        Some(hint)
-    } else {
-        None
-    };
     window.commit();
-    let cursor = if std::env::args().any(|arg| arg == "--cursor-probe") {
-        let surface = compositor.create_surface(&qh);
-        anyhow::ensure!(
-            surface.version() >= 5,
-            "cursor offset probe needs wl_surface v5"
-        );
-        Some(CursorProbe {
-            surface,
-            enter: None,
-            phase: None,
-            attached: false,
-        })
-    } else {
-        None
-    };
     let pool = SlotPool::new(1024 * 1024, &shm)?;
     let mut state = Client {
         registry: RegistryState::new(&globals),
@@ -132,20 +93,13 @@ fn main() -> Result<()> {
         shm,
         pool,
         window,
-        cursor,
-        hide_pointer: producer.is_some() && !std::env::args().any(|arg| arg == "--keep-pointer"),
-        producer,
         exit: false,
-        failure: None,
         color,
     };
-    while !state.exit && state.failure.is_none() {
+    while !state.exit {
         queue.blocking_dispatch(&mut state)?;
     }
-    if let Some(hint) = tearing {
-        hint.destroy();
-    }
-    state.failure.map_or(Ok(()), Err)
+    Ok(())
 }
 struct Client {
     registry: RegistryState,
@@ -153,68 +107,9 @@ struct Client {
     shm: Shm,
     pool: SlotPool,
     window: Window,
-    cursor: Option<CursorProbe>,
-    producer: Option<dmabuf::Producer>,
-    hide_pointer: bool,
     exit: bool,
-    failure: Option<anyhow::Error>,
     color: Option<[u8; 4]>,
 }
-
-/// Four horizontal bands on the owned 1280-pixel acceptance display.
-/// A distinctive opaque 24x18 surface makes host pixel checks independent
-/// of the system pointer theme. Reuse its buffer across hotspot changes.
-struct CursorProbe {
-    surface: wl_surface::WlSurface,
-    enter: Option<u32>,
-    phase: Option<u8>,
-    attached: bool,
-}
-
-impl CursorProbe {
-    fn update(
-        &mut self,
-        pool: &mut SlotPool,
-        pointer: &wl_pointer::WlPointer,
-        x: f64,
-        qh: &QueueHandle<Client>,
-    ) -> Result<()> {
-        let Some(serial) = self.enter else {
-            return Ok(());
-        };
-        let phase = match x as i32 {
-            ..400 => 0,
-            400..800 => 1,
-            800..1000 => 2,
-            _ => 3,
-        };
-        if self.phase == Some(phase) {
-            return Ok(());
-        }
-        self.phase = Some(phase);
-        if phase == 1 {
-            pointer.set_cursor(serial, None, 0, 0);
-        } else {
-            let (dx, dy) = if phase == 3 { (13, 9) } else { (7, 5) };
-            pointer.set_cursor(serial, Some(&self.surface), dx, dy);
-            if !self.attached {
-                let (buffer, bytes) = pool.create_buffer(24, 18, 96, wl_shm::Format::Argb8888)?;
-                bytes.as_chunks_mut::<4>().0.fill([255, 0, 255, 255]);
-                buffer.attach_to(&self.surface)?;
-                self.surface.damage_buffer(0, 0, 24, 18);
-                self.attached = true;
-            }
-            if phase == 2 {
-                self.surface.offset(3, -2);
-            }
-            self.surface.frame(qh, self.surface.clone());
-            self.surface.commit();
-        }
-        event_log(&format!("cursor_request {phase}"));
-        Ok(())
-    }
-}
-
 impl CompositorHandler for Client {
     fn scale_factor_changed(
         &mut self,
@@ -232,25 +127,7 @@ impl CompositorHandler for Client {
         _: wl_output::Transform,
     ) {
     }
-    fn frame(
-        &mut self,
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-        surface: &wl_surface::WlSurface,
-        _: u32,
-    ) {
-        if let Some(producer) = &mut self.producer
-            && surface == self.window.wl_surface()
-            && let Err(error) = producer.frame(surface, qh)
-        {
-            self.failure = Some(error.context("DMA-BUF frame failed"));
-        }
-        if let Some(cursor) = &self.cursor
-            && cursor.surface == *surface
-        {
-            event_log("cursor_frame");
-        }
-    }
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
     fn surface_enter(
         &mut self,
         _: &Connection,
@@ -276,30 +153,6 @@ impl OutputHandler for Client {
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
-// The acceptance client is built in debug mode. Drawing a checkerboard for
-// each solid-color configure can queue seconds of work ahead of input events.
-fn paint_buffer(canvas: &mut [u8], width: usize, color: Option<[u8; 4]>) {
-    let pixels = canvas.as_chunks_mut::<4>().0;
-    if let Some(color) = color {
-        let (first, rest) = pixels.split_at_mut(width);
-        first.fill(color);
-        for row in rest.chunks_exact_mut(width) {
-            row.copy_from_slice(first);
-        }
-    } else {
-        for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
-            for (x, tile) in row.chunks_mut(40).enumerate() {
-                let blue = if (x + y / 40).is_multiple_of(2) {
-                    140
-                } else {
-                    190
-                };
-                tile.fill([blue, 110, 60, 255]);
-            }
-        }
-    }
-}
-
 impl WindowHandler for Client {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
         self.exit = true;
@@ -307,7 +160,7 @@ impl WindowHandler for Client {
     fn configure(
         &mut self,
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
         _: &Window,
         configure: WindowConfigure,
         _: u32,
@@ -324,17 +177,6 @@ impl WindowHandler for Client {
             .map(|n| n.get())
             .unwrap_or(240)
             .clamp(1, 8192);
-        if let Some(producer) = self.producer.as_mut() {
-            if let Err(error) = producer.configure(
-                self.window.wl_surface(),
-                qh,
-                (width, height),
-                self.color.unwrap_or([239, 32, 32, 255]),
-            ) {
-                self.failure = Some(error.context("DMA-BUF configuration failed"));
-            }
-            return;
-        }
         match self.pool.create_buffer(
             width as i32,
             height as i32,
@@ -342,9 +184,22 @@ impl WindowHandler for Client {
             wl_shm::Format::Argb8888,
         ) {
             Ok((buffer, canvas)) => {
-                paint_buffer(canvas, width as usize, self.color);
-                if let Err(error) = buffer.attach_to(self.window.wl_surface()) {
-                    self.failure = Some(anyhow::anyhow!("native test attach failed: {error}"));
+                for (index, pixel) in canvas.chunks_exact_mut(4).enumerate() {
+                    let x = index % width as usize;
+                    let y = index / width as usize;
+                    pixel.copy_from_slice(&self.color.unwrap_or([
+                        if (x / 40 + y / 40).is_multiple_of(2) {
+                            140
+                        } else {
+                            190
+                        },
+                        110,
+                        60,
+                        255,
+                    ]));
+                }
+                if buffer.attach_to(self.window.wl_surface()).is_err() {
+                    self.exit = true;
                     return;
                 }
                 self.window
@@ -354,7 +209,8 @@ impl WindowHandler for Client {
                 event_log(&format!("commit {width} {height}"));
             }
             Err(error) => {
-                self.failure = Some(anyhow::anyhow!("native test buffer failed: {error}"));
+                eprintln!("native test buffer failed: {error}");
+                self.exit = true;
             }
         }
     }
@@ -408,40 +264,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
 }
 impl Dispatch<wl_pointer::WlPointer, ()> for Client {
     fn event(
-        state: &mut Self,
-        pointer: &wl_pointer::WlPointer,
+        _: &mut Self,
+        _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
-        if state.hide_pointer
-            && let wl_pointer::Event::Enter { serial, .. } = &event
-        {
-            pointer.set_cursor(*serial, None, 0, 0);
-        }
-        if let Some(cursor) = state.cursor.as_mut() {
-            let x = match &event {
-                wl_pointer::Event::Enter {
-                    serial, surface_x, ..
-                } => {
-                    cursor.enter = Some(*serial);
-                    cursor.phase = None;
-                    Some(*surface_x)
-                }
-                wl_pointer::Event::Motion { surface_x, .. } => Some(*surface_x),
-                wl_pointer::Event::Leave { .. } => {
-                    cursor.enter = None;
-                    None
-                }
-                _ => None,
-            };
-            if let Some(x) = x
-                && let Err(error) = cursor.update(&mut state.pool, pointer, x, qh)
-            {
-                state.failure = Some(error.context("cursor probe failed"));
-            }
-        }
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -463,8 +292,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
     }
 }
 delegate_noop!(Client: ignore wl_seat::WlSeat);
-delegate_noop!(Client: ignore WpTearingControlManagerV1);
-delegate_noop!(Client: ignore WpTearingControlV1);
 delegate_compositor!(Client);
 delegate_output!(Client);
 delegate_shm!(Client);
@@ -476,26 +303,4 @@ impl ProvidesRegistryState for Client {
         &mut self.registry
     }
     registry_handlers![OutputState];
-}
-
-#[test]
-fn shm_colors_and_partial_tiles_survive_odd_sized_configures() {
-    for (width, height) in [(1, 1), (40, 3), (83, 41)] {
-        let mut canvas = vec![0; width * height * 4];
-        paint_buffer(&mut canvas, width, None);
-        for (index, pixel) in canvas.as_chunks::<4>().0.iter().enumerate() {
-            let tile = (index % width) / 40 + (index / width) / 40;
-            let blue = if tile.is_multiple_of(2) { 140 } else { 190 };
-            assert_eq!(pixel, &[blue, 110, 60, 255]);
-        }
-        let solid = [239, 32, 32, 255];
-        paint_buffer(&mut canvas, width, Some(solid));
-        assert!(
-            canvas
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|pixel| *pixel == solid)
-        );
-    }
 }

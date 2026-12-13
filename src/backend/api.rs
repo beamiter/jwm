@@ -24,8 +24,6 @@ pub struct CompositorMetrics {
     /// bounded sample window. These distinguish smooth averages from jank.
     pub frame_time_p95_ms: f32,
     pub frame_time_p99_ms: f32,
-    /// Legacy field name. Approximate percentage of one refresh budget
-    /// spent on render work, not a hardware GPU utilization counter.
     pub gpu_load_percent: u32,
     pub cpu_load_percent: u32,
     pub draw_calls: u32,
@@ -41,18 +39,17 @@ pub struct CompositorMetrics {
     pub dirty_fraction_percent: f32,
     pub window_count: usize,
     pub blur_quality: String,
-    /// Configured intent on both backends.
+    /// The configured intent — `behavior.vrr_enabled` — on the wayland-udev
+    /// backend; the X11 compositor still reports its focused-game guess here.
     pub vrr_enabled: bool,
-    /// Last confirmed KMS setting. X11 cannot observe this and reports false.
+    /// VRR as the hardware ran it for the last presented frame on the
+    /// wayland-udev backend: the per-output `VRR_ENABLED` the KMS toggle
+    /// actually took. The X11 compositor still reports a guess made from the
+    /// focused window's class, so the two backends do not yet mean the same
+    /// thing by this field.
     pub vrr_active: bool,
-    /// Target refresh (Hz), not a measurement of variable scanout timing.
-    pub current_refresh_rate: u32,
-    /// Timing boundary and number of samples in the rolling input window.
-    /// An absent label is an older server or an unsupported measurement.
-    #[serde(default)]
-    pub input_latency_measurement: Option<String>,
-    #[serde(default)]
-    pub input_latency_samples: u32,
+    pub current_refresh_rate: u32, // Current target refresh rate (Hz)
+    // Task 8: Input latency metrics
     pub input_latency_avg_ms: f32,
     pub input_latency_p50_ms: f32,
     pub input_latency_p95_ms: f32,
@@ -148,7 +145,6 @@ pub struct OutputInfo {
     pub width: i32,
     pub height: i32,
     pub scale: f32,
-    /// Active refresh in millihertz, or zero when unknown.
     pub refresh_rate: u32,
     /// `wl_output` transform numeric value (`0..=7`). `0` is normal.
     pub transform: i32,
@@ -270,24 +266,11 @@ pub struct DirectScanoutOutputStatus {
     pub output_name: String,
     pub eligible: bool,
     pub reason: String,
-    /// Latest matching DRM completion. Unknown after an invalidation and
-    /// before the first provable framebuffer of an output generation.
-    #[serde(default)]
-    pub active: Option<bool>,
-    /// Why an eligible surface was composited on the latest verified frame.
-    /// Absent for normal desktop frames and before the first completion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback_reason: Option<String>,
-    #[serde(default)]
-    pub current_window: Option<u64>,
-    #[serde(default)]
-    pub scanout_count: u64,
-    /// Time on a direct client buffer between verified events on this head.
-    #[serde(default)]
-    pub bypass_time_ms: u64,
 }
 
-/// Last per-output presentation decision and actual submission outcome.
+/// What the per-output presentation policy decided for one output on the last
+/// rendered frame: whether VRR is asserted, whether the frame would have been
+/// flipped asynchronously, and — when it would not — the one named reason.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PresentationOutputStatus {
     pub output_name: String,
@@ -320,9 +303,6 @@ pub struct DirectScanoutStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PresentationTimingOutputStatus {
     pub output_name: String,
-    /// Changes on topology replacement, including reuse of a connector name.
-    #[serde(default)]
-    pub output_generation: u64,
     pub refresh_interval_ms: f64,
     pub last_vblank_monotonic_ms: Option<u64>,
     pub last_vblank_ago_ms: Option<u64>,
@@ -332,77 +312,10 @@ pub struct PresentationTimingOutputStatus {
     pub frame_callback_roots: usize,
     pub visible_surface_count: usize,
     pub send_frame_callbacks: bool,
-    /// Number of newer desktop frames merged into an already-deferred draw.
-    #[serde(default)]
-    pub coalesced_redraws: u64,
-    #[serde(default)]
-    pub resumed_redraws: u64,
-    #[serde(default)]
-    pub redraw_deferred: bool,
-    /// Cursor-only assemblies that reused the previous desktop element.
-    /// This counts render passes, independently of DRM completion.
-    #[serde(default)]
-    pub cursor_reuses: u64,
-    /// Direct primary replacements queued without redrawing the desktop FBO.
-    /// Completion is measured separately in `flips.direct_completed`.
-    #[serde(default)]
-    pub direct_repaints: u64,
-    /// Matching DRM events only. Older backends may have no timing history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flips: Option<FlipTimingStatus>,
-}
-
-/// Cumulative counts for this output lifetime and the latest bounded window
-/// of monotonic queue-to-page-flip-event intervals.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlipTimingStatus {
-    /// Detect a modeset even when the previous resolution and rate were
-    /// restored between two samples and the same output remains connected.
-    #[serde(default)]
-    pub modesets: u64,
-    pub queued: u64,
-    pub completed: u64,
-    pub cancelled: u64,
-    pub unmeasured: u64,
-    pub stale_events: u64,
-    pub queue_failures: u64,
-    pub async_accepted: u64,
-    /// Lifetime subsets of `completed`, independent of the quantile ring.
-    #[serde(default)]
-    pub async_completed: u64,
-    #[serde(default)]
-    pub direct_completed: u64,
-    #[serde(default)]
-    pub async_pending: bool,
-    pub async_fallbacks: u64,
-    pub async_timeouts: u64,
-    pub last_async_errno: Option<i32>,
-    pub sample_capacity: usize,
-    pub synchronous: Option<FlipLatencyStatus>,
-    pub asynchronous: Option<FlipLatencyStatus>,
-}
-
-/// Nearest-rank quantiles within one submission mode, in microseconds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlipLatencyStatus {
-    pub samples: usize,
-    pub p50_us: u64,
-    pub p95_us: u64,
-    pub p99_us: u64,
-    pub max_us: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PresentationTimingStatus {
-    /// Same kernel monotonic clock as verified KMS presentation events.
-    #[serde(default)]
-    pub session_started_ns: u64,
-    #[serde(default)]
-    pub sampled_at_ns: u64,
-    #[serde(default)]
-    pub mixed_refresh_enabled: bool,
-    #[serde(default)]
-    pub async_flip_enabled: bool,
     pub any_frame_pending: bool,
     pub outputs: Vec<PresentationTimingOutputStatus>,
 }
@@ -2507,16 +2420,6 @@ pub trait WindowOps: Send {
         h: u32,
         border: u32,
     ) -> Result<(), BackendError>;
-    /// Apply a sampled layout animation, in the same outer coordinates as
-    /// `configure`. A translation can be local to a Wayland compositor and
-    /// need not solicit another client buffer at every step.
-    fn configure_animation_frame(
-        &self,
-        win: WindowId,
-        frame: Geometry,
-    ) -> Result<(), BackendError> {
-        self.configure(win, frame.x, frame.y, frame.w, frame.h, frame.border)
-    }
     fn set_decoration_style(
         &self,
         win: WindowId,
@@ -4169,12 +4072,6 @@ pub trait DisplayControl: Send {
 /// Lightweight compositor scheduling and state queries.
 pub trait RenderScheduler: Send {
     fn request_render(&mut self) {}
-    /// Ordinary pointer motion which left WM policy unchanged. A backend
-    /// drawing a separate cursor may reuse its scene if it is still clean.
-    /// Never clear an outstanding scene redraw in response to this hint.
-    fn request_pointer_motion_render(&mut self) {
-        self.request_render();
-    }
     fn has_compositor(&self) -> bool {
         false
     }

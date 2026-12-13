@@ -34,44 +34,6 @@ fn draw(
 }
 
 #[test]
-fn rendered_metrics_follow_mode_changes_without_overwriting_the_slower_primary() {
-    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
-        return;
-    };
-    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
-    unsafe {
-        let mut comp = WaylandCompositor::new(&gl, 64, 48, false).unwrap();
-        plain(&mut comp);
-        comp.apply_per_monitor_refresh_rates(&[(0, 60), (3, 240)]);
-        assert_eq!(comp.get_metrics().current_refresh_rate, 240);
-        assert_eq!(comp.get_blur_status().per_monitor_hz, [(0, 60), (3, 240)]);
-        let texture = create_element_texture(&gl, 16, 12, &[255, 0, 0, 255].repeat(16 * 12));
-        insert_opaque_test_window(&mut comp, 7, texture, 16, 12);
-        let scene = [(7, 8, 6, 16, 12)];
-        assert!(draw(&mut comp, &gl, &scene));
-        let first = comp.get_metrics();
-        assert_eq!(first.frame_count, 1);
-        assert_eq!((first.fps, first.avg_frame_time_ms), (0.0, 0.0));
-        for ms in [4, 12, 8] {
-            comp.last_frame_time = std::time::Instant::now() - std::time::Duration::from_millis(ms);
-            comp.force_full_redraw();
-            assert!(draw(&mut comp, &gl, &scene));
-        }
-        let m = comp.get_metrics();
-        assert_eq!(m.frame_count, 4);
-        assert!(m.fps > 0.0 && (m.fps * m.avg_frame_time_ms - 1000.0).abs() < 0.1);
-        comp.apply_per_monitor_refresh_rates(&[(0, 144)]);
-        assert_eq!(comp.get_metrics().current_refresh_rate, 144);
-        assert_eq!(comp.get_blur_status().per_monitor_hz, [(0, 144)]);
-        comp.apply_per_monitor_refresh_rates(&[]);
-        assert_eq!(comp.get_metrics().current_refresh_rate, 60);
-        assert!(comp.get_blur_status().per_monitor_hz.is_empty());
-        comp.release_gpu_resources(&gl, CompositorOutputTextureOwnership::RawCompositor);
-        gl.DeleteTextures(1, &texture);
-    }
-}
-
-#[test]
 fn fbo_provenance_actual_red_blue_same_allocation_has_distinct_content_receipts() {
     let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
         return;
@@ -549,35 +511,6 @@ mod native {
     }
 
     #[test]
-    fn scanout_root_damage_never_consumes_other_scene_damage() {
-        let (mut server, mut app) = setup();
-        server.state.needs_redraw = false;
-        commit(&mut server, &mut app, [0, 0, 255, 255], 1);
-        assert!(server.state.needs_redraw);
-        assert!(server.state.scanout_repaint.is_none());
-
-        // The commit hook records a hint only. The KMS planner also checks
-        // for an actual imported DMA-BUF, excluding this test's wl_shm data.
-        server.state.scanout_hint = Some(app.window.raw());
-        server.state.needs_redraw = false;
-        commit(&mut server, &mut app, [0, 255, 0, 255], 1);
-        assert_eq!(server.state.scanout_repaint, Some(app.window));
-        assert!(!server.state.needs_redraw);
-        server.state.needs_redraw = true;
-        commit(&mut server, &mut app, [255, 0, 0, 255], 1);
-        assert!(server.state.needs_redraw);
-        assert_eq!(server.state.scanout_repaint, Some(app.window));
-
-        // A generation change converts even a parked replacement to an
-        // ordinary redraw, and cannot rearm a retired primary.
-        server.state.needs_redraw = false;
-        server.state.invalidate_presentation_generation();
-        assert!(server.state.needs_redraw);
-        assert!(server.state.scanout_repaint.is_none());
-        assert!(server.state.scanout_hint.is_none());
-    }
-
-    #[test]
     fn fbo_provenance_deferred_feedback_stays_with_its_imported_commit() {
         let Some(mut gl) = HeadlessSmithayGles::new() else {
             return;
@@ -772,15 +705,8 @@ mod native {
             "drop",
             "manager-aba",
             "lock-aba",
-            "primary",
-            "primary-wrong-output",
-            "primary-partial",
-            "primary-wrong-surface",
-            "primary-late-commit",
         ] {
             let (mut server, mut app) = setup();
-            let other = (mode == "primary-wrong-surface")
-                .then(|| App::with_size_color(&mut server, [0, 255, 0, 255], 16, 12));
             let feedback = commit(&mut server, &mut app, [0, 0, 255, 255], 1);
             let scene = [(app.window.raw(), 8, 6, 16, 12)];
             let prepared =
@@ -862,43 +788,13 @@ mod native {
                         })
                         .unwrap();
                 }
-                let callbacks = if mode.starts_with("primary") {
-                    let route = fbo_presentation::OutputRoute {
-                        generation: 41,
-                        desktop_rect: if mode == "primary-partial" {
-                            (8, 6, 32, 24)
-                        } else {
-                            proof.source_rect()
-                        },
-                    };
-                    let proof = proof.bind_output(route).unwrap();
-                    let window = other.as_ref().map_or(app.window, |other| other.window);
-                    let surface = server.state.surface_for_window(window).unwrap();
-                    if mode == "primary-late-commit" {
-                        commit(&mut server, &mut app, [0, 255, 0, 255], 1);
-                    }
-                    proof.into_rendered_root_callbacks(
-                        &server.state,
-                        &surface,
-                        if mode == "primary-wrong-output" {
-                            42
-                        } else {
-                            41
-                        },
-                    )
-                } else {
-                    proof.consume(
-                        &server.state,
-                        comp.output_texture,
-                        comp.output_texture_generation(),
-                        comp.output_content_serial(),
-                    )
-                };
-                assert_eq!(
-                    callbacks.len(),
-                    usize::from(matches!(mode, "consume" | "primary")),
-                    "{mode}"
+                let callbacks = proof.consume(
+                    &server.state,
+                    comp.output_texture,
+                    comp.output_texture_generation(),
+                    comp.output_content_serial(),
                 );
+                assert_eq!(callbacks.len(), usize::from(mode == "consume"));
                 // A sampling proof is not a KMS completion. The owned test
                 // discards transferred feedback instead of inventing presented.
                 for callback in callbacks {
@@ -1218,137 +1114,5 @@ mod native {
                 .unwrap();
             drop(texture);
         }
-    }
-}
-
-#[test]
-fn fullscreen_scanout_respects_real_occlusion_restack_and_pending_import() {
-    use crate::backend::api::CompositorRect;
-
-    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
-        return;
-    };
-    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
-    unsafe {
-        let mut comp = WaylandCompositor::new(&gl, 64, 48, false).unwrap();
-        plain(&mut comp);
-        comp.focus_highlight_enabled = false;
-        comp.inactive_opacity = 1.0;
-        let red = create_element_texture(&gl, 32, 48, &[255, 0, 0, 255].repeat(32 * 48));
-        let blue = create_element_texture(&gl, 64, 48, &[0, 0, 255, 255].repeat(64 * 48));
-        insert_opaque_test_window(&mut comp, 7, red, 32, 48);
-        insert_opaque_test_window(&mut comp, 8, blue, 64, 48);
-        comp.set_window_fullscreen(7, true);
-        let output = CompositorRect::new(0.0, 0.0, 32.0, 48.0);
-        let desktop = (8, 0, 0, 64, 48);
-        let client = (7, 0, 0, 32, 48);
-        assert!(draw(&mut comp, &gl, &[desktop, client]));
-        let pixels = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
-        assert_eq!(frame_pixel(&pixels, 64, 48, 31, 24), [255, 0, 0, 255]);
-        assert_eq!(frame_pixel(&pixels, 64, 48, 32, 24), [0, 0, 255, 255]);
-        assert_eq!(comp.output_scanout_block_reason(output, Some(7)), None);
-
-        comp.force_full_redraw();
-        assert!(draw(&mut comp, &gl, &[client, desktop]));
-        let pixels = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
-        assert_eq!(frame_pixel(&pixels, 64, 48, 31, 24), [0, 0, 255, 255]);
-        assert!(comp.output_scanout_block_reason(output, Some(7)).is_some());
-
-        // A newly configured top window with no texture cannot occlude
-        // the old scene. It also cannot prove that the lower client is safe.
-        comp.windows.get_mut(&8).unwrap().gl_texture = None;
-        comp.force_full_redraw();
-        assert!(draw(&mut comp, &gl, &[client, desktop]));
-        let pixels = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
-        assert_eq!(frame_pixel(&pixels, 64, 48, 31, 24), [255, 0, 0, 255]);
-        assert_eq!(
-            comp.output_scanout_block_reason(output, Some(7)),
-            Some("another window has unknown draw bounds")
-        );
-        comp.release_gpu_resources(&gl, CompositorOutputTextureOwnership::RawCompositor);
-        gl.DeleteTextures(2, [red, blue].as_ptr());
-    }
-}
-
-#[test]
-fn fullscreen_scanout_uses_drawn_focus_style_without_a_ring_on_the_neighbor() {
-    use crate::backend::api::CompositorRect;
-
-    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
-        return;
-    };
-    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
-    unsafe {
-        let mut comp = WaylandCompositor::new(&gl, 64, 48, false).unwrap();
-        plain(&mut comp);
-        comp.border_enabled = true;
-        comp.border_width = 3.0;
-        comp.border_color_focused = [0.0, 1.0, 0.0, 1.0];
-        comp.focus_highlight_enabled = false;
-        comp.inactive_opacity = 0.98;
-        comp.inactive_desaturate = 0.25;
-        let texture = create_element_texture(&gl, 32, 48, &[255, 0, 0, 255].repeat(32 * 48));
-        insert_opaque_test_window(&mut comp, 7, texture, 32, 48);
-        comp.set_window_fullscreen(7, true);
-        let output = CompositorRect::new(0.0, 0.0, 32.0, 48.0);
-        let scene = [(7, 0, 0, 32, 48)];
-        assert!(draw(&mut comp, &gl, &scene));
-        let fullscreen = read_fbo_frame(&gl, comp.output_fbo, 64, 48);
-        assert_eq!(frame_pixel(&fullscreen, 64, 48, 31, 24), [255, 0, 0, 255]);
-        assert_eq!(
-            frame_pixel(&fullscreen, 64, 48, 32, 24),
-            frame_pixel(&fullscreen, 64, 48, 40, 24),
-            "the first pixel of the next head must remain its background"
-        );
-        assert_eq!(comp.output_scanout_block_reason(output, Some(7)), None);
-        comp.mic_indicator_active = true;
-        assert_eq!(
-            comp.output_scanout_block_reason(output, Some(7)),
-            Some("mic indicator requires composition")
-        );
-        comp.mic_indicator_active = false;
-        comp.windows.get_mut(&7).unwrap().opacity_override = Some(0.88);
-        assert_eq!(
-            comp.output_scanout_block_reason(output, Some(7)),
-            Some("window opacity requires composition")
-        );
-        comp.windows.get_mut(&7).unwrap().opacity_override = None;
-        comp.windows.get_mut(&7).unwrap().has_alpha = true;
-        assert!(comp.output_scanout_block_reason(output, Some(7)).is_some());
-        comp.windows.get_mut(&7).unwrap().has_alpha = false;
-        comp.inactive_opacity = 1.0;
-        comp.force_full_redraw();
-        assert!(comp.render_frame(&gl, &scene, None, false, false, false, None, false));
-        assert_eq!(
-            comp.output_scanout_block_reason(output, Some(7)),
-            Some("inactive window styling requires composition")
-        );
-        comp.force_full_redraw();
-        assert!(draw(&mut comp, &gl, &[(7, 1, 0, 32, 48)]));
-        assert_eq!(
-            comp.output_scanout_block_reason(output, Some(7)),
-            Some("fullscreen draw does not cover output")
-        );
-        insert_opaque_test_window(&mut comp, 8, texture, 32, 48);
-        comp.force_full_redraw();
-        assert!(draw(
-            &mut comp,
-            &gl,
-            &[(7, 0, 0, 32, 48), (8, 32, 0, 32, 48)]
-        ));
-        assert_eq!(
-            comp.output_scanout_block_reason(output, Some(7)),
-            Some("another window or decoration intersects output")
-        );
-        comp.set_window_fullscreen(8, true);
-        comp.force_full_redraw();
-        assert!(draw(
-            &mut comp,
-            &gl,
-            &[(7, 0, 0, 32, 48), (8, 32, 0, 32, 48)]
-        ));
-        assert_eq!(comp.output_scanout_block_reason(output, Some(7)), None);
-        comp.release_gpu_resources(&gl, CompositorOutputTextureOwnership::RawCompositor);
-        gl.DeleteTextures(1, &texture);
     }
 }

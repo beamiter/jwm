@@ -1,19 +1,15 @@
 # Native nested terminal dismissal
 
-The `term` scratchpad keeps a drawing-only exit copy in both nested Wayland
-backends. Input geometry is parked immediately. Hit-testing excludes its
+The `term` scratchpad keeps a drawing-only exit copy in the nested Wayland
+winit backend. Input geometry is parked immediately; hit-testing excludes its
 surface and popups while the copy exists. A stationary pointer is retargeted
 without waiting for mouse motion. Drawing promotes this copy above ordinary
 applications but below system windows and the existing top/overlay/lock passes.
 
-The `wayland-winit` and `wayland-x11` hosts share a front-to-back scene.
-Both use the same layer passes, managed window order, transient popups,
-IME anchors, pointer hit regions, lock shield and terminal exit visual.
-The ordinary X11 window managers and DRM/KMS keep their own rendering paths.
-Both nested hosts keep the position of a moving xdg toplevel locally.
-During layout animation, a position-only sample no longer asks the client
-for an identical buffer. Initial configures, size or state changes, owed
-maximize replies and explicit policy configures still go out on the wire.
+This is a narrow channel, not `has_compositor=true`. Native reveal and other
+animations keep their existing paths. X11 and DRM/KMS use the default no-op hook
+and retain their previous rendering. The shared state file lives under
+`wayland_udev`, but only the winit backend opts into the new channel.
 
 The previous native winit baseline is preserved in draft #114,
 run 44404173276, artifact 14475330815. Its original failures are not rerun to
@@ -23,60 +19,18 @@ threshold was relaxed.
 Acceptance uses real xdg-shell/wl_shm clients on a private Xvfb-hosted winit
 compositor, with native keyboard/pointer event receipts and continuous host
 output pixels. It tests floating/PiP/fullscreen overlap, cleanup, reversal and
-stationary-pointer handoff during a visible ordinary-window exit. The input
-probe runs alongside pixel sampling during the short PiP overlap. The fixture
-disables the desktop shell and verifies its process is absent.
+stationary-pointer handoff during a visible ordinary-window exit. No user
+computer/session is used.
 
-Run the same tests locally after building the release binaries and the
-`native_shell_client` example in `crates/jwm_shell`.
-
-```sh
-python3 scripts/test-terminal-exit-wayland.py --backend wayland-winit \
-  --diagnose --check-cursor --evidence-dir artifacts/native-wayland-terminal
-```
-
-`--check-cursor` first maps a native client with a 24×18 magenta pointer.
-The host samples the actual pixels around five pointer positions, including
-a hidden cursor, a committed surface offset, a hotspot change and a return to
-the initial image. It also checks the previous location for stale pixels and
-requires a cursor frame callback. The PNGs and client events accompany the
-terminal test report.
-
-## Private DRI3 host
-
-The `wayland-x11` backend needs a DRI3 display and a DRM render node.
-Xvfb lacks that combination. For a local check, select a render node with
-working GBM and EGL support. The following example also needs Sway, Xwayland,
-`xdpyinfo` and libXpresent in addition to the tools above.
-
-```sh
-python3 scripts/test-terminal-exit-wayland.py --backend wayland-x11 \
-  --dri3-render-node /dev/dri/renderD128 --diagnose --check-cursor \
-  --evidence-dir artifacts/native-wayland-x11
-```
-
-The Eva desktop IPC test can use the same private host. With the default
-backend list, only `wayland-x11` uses the selected render node. The other
-three backends still run under Xvfb.
-
-```sh
-python3 eva/tests/desktop-ipc.py --jwm target/debug/jwm \
-  --dri3-render-node /dev/dri/renderD128 --report /tmp/jwm-eva-ipc.json
-```
-
-The fixture starts Sway with a temporary configuration, a headless output
-and no physical inputs. A private rootful Xwayland supplies DRI3. Sway can
-warn about other loaded graphics modules on a hybrid system. Verify the
-selected device and the JWM GL renderer in `session.log`. The clients still
-connect directly to JWM's Wayland socket.
-
-The additional X Present check subscribes to the host window. Each of two
-idle windows must contain zero completions. Motion between them must produce
-at least one. Host presentation events do not prove physical scanout.
-A first-frame submission is requested synchronously after input release.
-Presentation may be asynchronous. This fixture does not test physical
-DRM/KMS, touch gestures, native Above requests or credentialed lock-screen
-and override-redirect pixels.
+Limits: wayland-x11 is compiled but cannot be runtime-accepted on Xvfb, whose
+missing DRI3/DRM makes initialization fail. It remains on its original path with no new visual hook or rendering branch
+enabled. Its host-specific behavior remains unverified. No claims about physical GPUs,
+DRM/KMS, touch gestures, native Above requests, or real lock/OR pixel acceptance
+are made. System-layer precedence has static/unit coverage, not a credentialed
+lock-screen test. A first-frame submission is requested synchronously after input release, but
+host swap/presentation may be asynchronous; this does not promise zero-frame
+latency. All live acceptance remains pending until the exact draft
+head's CI artifacts have been reviewed.
 
 
 ## Continuous regression coverage
@@ -98,5 +52,4 @@ the merged tree is tested too. Rust caches reduce repeat build cost but are not
 a guarantee. Pixels and native receipts are retained as artifacts even when the
 behavior test fails; there is no continue-on-error or softened threshold. This
 adds CI compute/artifact cost, not a claim that repository branch protection has
-been changed. Hosted Xvfb CI covers winit. The DRI3 test runs separately
-on compatible hosts.
+been changed. The unsupported wayland-x11 runtime remains excluded.

@@ -5,6 +5,7 @@ use crate::core::models::{LayoutDefaults, MonitorKey, Pertag, WMMonitor};
 use log::{error, info, warn};
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use std::collections::HashSet;
 use std::io;
 use std::os::fd::AsFd;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -279,33 +280,17 @@ fn configure_tauri_buffer_transport(command: &mut Command, x11: bool, nvidia_drm
 }
 
 impl Jwm {
-    /// Use exactly the same ordered set for deadlines and launches. A hidden
-    /// tag keeps an existing child (and its health check), but cannot start
-    /// or restart one. Switching tags or toggling the bar wakes the WM.
-    fn secondary_bar_targets(&self, executable: &str) -> Vec<(i32, bool)> {
-        if executable.trim().is_empty() {
-            return Vec::new();
-        }
-        let mut targets: Vec<_> = self
+    pub(crate) fn secondary_bar_next_wakeup(&self, now: Instant) -> Option<Duration> {
+        let monitor_ids: HashSet<i32> = self
             .state
             .monitors
             .values()
-            .filter_map(|monitor| {
-                let wanted = monitor.wants_status_bar();
-                (wanted || self.secondary_bars.contains_key(&monitor.num))
-                    .then_some((monitor.num, wanted))
-            })
+            .map(|monitor| monitor.num)
             .collect();
-        targets.sort_unstable_by_key(|&(id, _)| id);
-        targets
-    }
-
-    pub(crate) fn secondary_bar_next_wakeup(&self, now: Instant) -> Option<Duration> {
-        let targets = self.secondary_bar_targets(CONFIG.load().status_bar_name());
         if self
             .secondary_bars
             .keys()
-            .any(|id| targets.binary_search_by_key(id, |&(n, _)| n).is_err())
+            .any(|monitor_id| !monitor_ids.contains(monitor_id))
         {
             return Some(Duration::ZERO);
         }
@@ -318,7 +303,9 @@ impl Jwm {
             .map(|bar| bar.next_health_check.saturating_duration_since(now))
             .min();
 
-        for (monitor_id, _) in targets {
+        let mut ordered: Vec<_> = monitor_ids.into_iter().collect();
+        ordered.sort_unstable();
+        for monitor_id in ordered {
             if let Some(retry_at) = self.secondary_bar_retry_after.get(&monitor_id) {
                 let remaining = retry_at.saturating_duration_since(now);
                 next = min_bar_wakeup(next, Some(remaining));
@@ -494,8 +481,10 @@ impl Jwm {
         now: Instant,
     ) {
         self.poll_secondary_bar_children(backend, now, false);
-        let config = CONFIG.load();
-        let targets = self.secondary_bar_targets(config.status_bar_name());
+        // Get all monitor IDs sorted
+        let mut all_mon_ids: Vec<i32> = self.state.monitors.values().map(|m| m.num).collect();
+        all_mon_ids.sort_unstable();
+        let existing_monitors: HashSet<_> = all_mon_ids.iter().copied().collect();
 
         // Retire orphaned bars before the sequential creation barrier. A
         // still-mapping earlier bar returns from the loop below; leaving this
@@ -505,19 +494,19 @@ impl Jwm {
             .secondary_bars
             .keys()
             .copied()
-            .filter(|id| targets.binary_search_by_key(id, |&(n, _)| n).is_err())
+            .filter(|monitor| !existing_monitors.contains(monitor))
             .collect();
         for monitor in removed_monitors {
             let _ = self.retire_secondary_bar(backend, monitor);
         }
-        // Retain a hidden monitor's backoff. Rapid tag switching must not
-        // bypass a failing process's retry delay.
-        let connected = |id: &i32| self.state.monitors.values().any(|m| m.num == *id);
-        self.secondary_bar_failures.retain(|id, _| connected(id));
-        self.secondary_bar_retry_after.retain(|id, _| connected(id));
+        self.secondary_bar_failures
+            .retain(|mon_id, _| existing_monitors.contains(mon_id));
+        self.secondary_bar_retry_after
+            .retain(|mon_id, _| existing_monitors.contains(mon_id));
 
+        let config = CONFIG.load();
         // Sequential creation: only create the next bar if all previous bars are managed
-        for (mon_id, visible) in targets {
+        for &mon_id in &all_mon_ids {
             if let Some(&retry_after) = self.secondary_bar_retry_after.get(&mon_id) {
                 if now < retry_after {
                     continue;
@@ -535,9 +524,6 @@ impl Jwm {
                 .is_some_and(|bar| bar.launch_config != wanted)
             {
                 self.retire_secondary_bar(backend, mon_id);
-                if !visible {
-                    continue;
-                }
                 self.pending_bar_updates.insert(mon_id);
             }
 

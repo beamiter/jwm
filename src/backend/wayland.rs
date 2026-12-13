@@ -6,9 +6,6 @@
 #[path = "wayland_udev/state.rs"]
 pub mod state;
 
-#[path = "wayland_cursor.rs"]
-pub(crate) mod cursor;
-
 #[cfg(feature = "backend-wayland-nested")]
 #[path = "wayland_xwayland.rs"]
 pub(crate) mod xwayland;

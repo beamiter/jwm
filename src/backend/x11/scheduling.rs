@@ -4,16 +4,21 @@ use std::time::{Duration, Instant};
 
 /// Safety cadence retained whenever async readiness is unavailable or fails.
 pub(crate) const IDLE_UPDATE_INTERVAL: Duration = Duration::from_millis(20);
-
-#[cfg(test)]
-use crate::backend::compositor_common::frame_clock::FrameClock;
+/// Cadence for handler-owned and compositor-owned continuous frame work.
+pub(crate) const ACTIVE_UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 
 #[must_use]
-pub(crate) fn update_interval(
-    frame_interval: Option<Duration>,
+pub(crate) const fn update_interval(
+    frame_work_pending: bool,
     idle_poll_required: bool,
 ) -> Option<Duration> {
-    frame_interval.or(idle_poll_required.then_some(IDLE_UPDATE_INTERVAL))
+    if frame_work_pending {
+        Some(ACTIVE_UPDATE_INTERVAL)
+    } else if idle_poll_required {
+        Some(IDLE_UPDATE_INTERVAL)
+    } else {
+        None
+    }
 }
 
 /// Only a fully readiness-driven session may drop the safety poll.
@@ -42,11 +47,11 @@ pub(crate) const fn idle_poll_required(
 pub(crate) fn next_update_deadline(
     previous_deadline: Instant,
     now: Instant,
-    frame_interval: Option<Duration>,
+    frame_work_pending: bool,
     idle_poll_required: bool,
     handler_wakeup: Option<Duration>,
 ) -> Instant {
-    let cadence = update_interval(frame_interval, idle_poll_required).map(|interval| {
+    let cadence = update_interval(frame_work_pending, idle_poll_required).map(|interval| {
         previous_deadline
             .checked_add(interval)
             .map_or(now, |next| next.max(now))
@@ -58,11 +63,11 @@ pub(crate) fn next_update_deadline(
 #[must_use]
 pub(crate) fn requested_update_deadline(
     now: Instant,
-    frame_interval: Option<Duration>,
+    frame_work_pending: bool,
     idle_poll_required: bool,
     handler_wakeup: Option<Duration>,
 ) -> Instant {
-    let cadence = update_interval(frame_interval, idle_poll_required)
+    let cadence = update_interval(frame_work_pending, idle_poll_required)
         .map(|interval| now.checked_add(interval).unwrap_or(now));
     joined_deadline(cadence, handler_wakeup, now)
 }
@@ -111,60 +116,34 @@ pub(crate) fn timer_rearm_deadline(
 /// while no frame is already pending, avoiding a due-zero busy loop.
 #[must_use]
 pub(crate) fn dispatch_timeout(
-    frame_interval: Option<Duration>,
+    handler_needs_tick: bool,
+    compositor_pending: bool,
     compositor_deadline: Option<Duration>,
 ) -> Option<Duration> {
-    frame_interval.or(compositor_deadline)
+    if handler_needs_tick || compositor_pending {
+        Some(ACTIVE_UPDATE_INTERVAL)
+    } else {
+        compositor_deadline
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ACTIVE_UPDATE_INTERVAL: Duration = Duration::from_nanos(16_666_666);
-    const ACTIVE: Option<Duration> = Some(ACTIVE_UPDATE_INTERVAL);
-
-    #[test]
-    fn refresh_clock_handles_mixed_modes_hotplug_and_invalid_timings() {
-        for (modes, target) in [
-            (&[60, 144, 240][..], 240),
-            (&[144, 60], 144),
-            (&[60], 60),
-            (&[24, 0, u32::MAX], 24),
-            (&[0, 1001, 23], 60),
-            (&[], 60),
-        ] {
-            let clock = FrameClock::from_rates(modes.iter().copied());
-            assert_eq!(clock.hz, target);
-            assert_eq!(clock.period.as_nanos(), 1_000_000_000 / u128::from(target));
-        }
-    }
-
-    #[test]
-    fn high_refresh_animation_and_blocking_swap_keep_the_same_anchor() {
-        let start = Instant::now();
-        let period = FrameClock::from_rates([60, 240]).period;
-        let active = Some(period);
-        let at = start + period;
-        assert_eq!(dispatch_timeout(active, Some(Duration::ZERO)), active);
-        assert_eq!(requested_update_deadline(start, active, true, None), at);
-        assert_eq!(next_update_deadline(start, at, active, false, None), at);
-        assert_eq!(
-            next_update_deadline(start, start, active, false, Some(Duration::from_millis(2))),
-            start + Duration::from_millis(2)
-        );
-    }
-
     #[test]
     fn continuous_frame_work_uses_one_shared_cadence() {
-        assert_eq!(dispatch_timeout(ACTIVE, None), Some(ACTIVE_UPDATE_INTERVAL));
         assert_eq!(
-            dispatch_timeout(ACTIVE, Some(Duration::ZERO)),
+            dispatch_timeout(true, false, None),
             Some(ACTIVE_UPDATE_INTERVAL)
         );
-        assert_eq!(update_interval(ACTIVE, false), Some(ACTIVE_UPDATE_INTERVAL));
         assert_eq!(
-            dispatch_timeout(ACTIVE, Some(Duration::from_secs(1))),
+            dispatch_timeout(true, true, None),
+            Some(ACTIVE_UPDATE_INTERVAL)
+        );
+        assert_eq!(update_interval(true, false), Some(ACTIVE_UPDATE_INTERVAL));
+        assert_eq!(
+            dispatch_timeout(false, true, Some(Duration::from_secs(1))),
             Some(ACTIVE_UPDATE_INTERVAL)
         );
     }
@@ -172,21 +151,24 @@ mod tests {
     #[test]
     fn idle_dispatch_preserves_the_compositor_deadline() {
         let deadline = Duration::from_millis(37);
-        assert_eq!(dispatch_timeout(None, Some(deadline)), Some(deadline));
-        assert_eq!(dispatch_timeout(None, None), None);
-        assert_eq!(update_interval(None, true), Some(IDLE_UPDATE_INTERVAL));
+        assert_eq!(
+            dispatch_timeout(false, false, Some(deadline)),
+            Some(deadline)
+        );
+        assert_eq!(dispatch_timeout(false, false, None), None);
+        assert_eq!(update_interval(false, true), Some(IDLE_UPDATE_INTERVAL));
     }
 
     #[test]
     fn update_deadline_does_not_sleep_again_after_a_blocking_swap() {
         let start = Instant::now();
         assert_eq!(
-            next_update_deadline(start, start + Duration::from_millis(4), ACTIVE, false, None),
+            next_update_deadline(start, start + Duration::from_millis(4), true, false, None),
             start + ACTIVE_UPDATE_INTERVAL
         );
         let returned_after_vblank = start + Duration::from_millis(17);
         assert_eq!(
-            next_update_deadline(start, returned_after_vblank, ACTIVE, false, None),
+            next_update_deadline(start, returned_after_vblank, true, false, None),
             returned_after_vblank
         );
     }
@@ -195,18 +177,18 @@ mod tests {
     fn handler_deadlines_join_the_absolute_frame_clock() {
         let now = Instant::now();
         assert_eq!(
-            requested_update_deadline(now, None, true, Some(Duration::from_millis(7))),
+            requested_update_deadline(now, false, true, Some(Duration::from_millis(7))),
             now + Duration::from_millis(7)
         );
         assert_eq!(
-            requested_update_deadline(now, ACTIVE, false, Some(Duration::from_secs(1))),
+            requested_update_deadline(now, true, false, Some(Duration::from_secs(1))),
             now + ACTIVE_UPDATE_INTERVAL
         );
         assert_eq!(
             next_update_deadline(
                 now,
                 now + Duration::from_millis(4),
-                None,
+                false,
                 true,
                 Some(Duration::from_millis(3)),
             ),
@@ -220,16 +202,16 @@ mod tests {
         // Compositor presence alone no longer forces the safety poll.
         assert!(!idle_poll_required(true, true, true));
         assert!(!idle_poll_required(false, true, true));
-        assert_eq!(update_interval(None, false), None);
+        assert_eq!(update_interval(false, false), None);
         assert_eq!(
-            requested_update_deadline(now, None, false, Some(Duration::from_secs(3))),
+            requested_update_deadline(now, false, false, Some(Duration::from_secs(3))),
             now + Duration::from_secs(3)
         );
         assert_eq!(
             next_update_deadline(
                 now,
                 now + Duration::from_millis(4),
-                None,
+                false,
                 false,
                 Some(Duration::from_secs(3)),
             ),
@@ -250,7 +232,7 @@ mod tests {
         }
         let now = Instant::now();
         assert_eq!(
-            requested_update_deadline(now, None, true, Some(Duration::from_secs(3))),
+            requested_update_deadline(now, false, true, Some(Duration::from_secs(3))),
             now + IDLE_UPDATE_INTERVAL
         );
     }
@@ -261,7 +243,7 @@ mod tests {
         let long_idle_deadline = now + Duration::from_secs(3);
         let poll_required = idle_poll_required(false, true, false);
         let fallback =
-            requested_update_deadline(now, None, poll_required, Some(Duration::from_secs(3)));
+            requested_update_deadline(now, false, poll_required, Some(Duration::from_secs(3)));
 
         assert_eq!(fallback, now + IDLE_UPDATE_INTERVAL);
         assert_eq!(
@@ -324,7 +306,6 @@ mod tests {
             include_str!("../x11rb/backend.rs"),
             include_str!("../xcb/backend.rs"),
         ] {
-            assert_eq!(backend.matches(".pending_frame_interval(").count(), 3);
             assert!(backend.contains("scheduling::dispatch_timeout("));
             assert!(backend.contains("scheduling::next_update_deadline("));
             assert!(backend.contains("scheduling::idle_poll_required("));

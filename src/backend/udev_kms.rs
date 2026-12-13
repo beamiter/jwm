@@ -1,14 +1,8 @@
 use super::fbo_presentation::OutputRoute;
 use crate::backend::wayland_udev::capture_popup_snapshot;
 
-#[path = "kms_flip.rs"]
-mod kms_flip;
-#[path = "kms_pacing.rs"]
-mod kms_pacing;
-pub(super) use kms_pacing::Pacing;
 #[path = "presentation_batch.rs"]
 mod presentation_batch;
-use kms_flip::FlipTracker;
 use presentation_batch::{Completion, PresentationBatch, Submission};
 
 #[path = "udev_screenshot_route.rs"]
@@ -16,7 +10,7 @@ mod screenshot_route;
 
 use crate::sync_ext::MutexExt;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,19 +25,20 @@ use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::exporter::gbm::NodeFilter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmNode, FrameSubmission};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata};
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
+use smithay::backend::renderer::element::memory::{
+    MemoryRenderBuffer, MemoryRenderBufferRenderElement,
+};
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
 use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::{
-    AsRenderElements, Element, Id, Kind, RenderElement, RenderElementPresentationState,
-    RenderElementStates, UnderlyingStorage,
+    AsRenderElements, Element, Id, Kind, RenderElement, UnderlyingStorage,
 };
 use smithay::backend::renderer::gles::GlesRenderbuffer;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
@@ -61,7 +56,6 @@ use smithay::reexports::calloop::channel::Sender;
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
 use smithay::reexports::drm::control::{Device as ControlDevice, ModeTypeFlags, connector, crtc};
 use smithay::reexports::rustix::fs::OFlags;
-use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind as PresentationKind;
 use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason as ImageCaptureFailureReason;
 use smithay::reexports::wayland_server;
 use smithay::reexports::wayland_server::Resource;
@@ -82,7 +76,7 @@ use crate::backend::api::CompositorRect;
 use crate::backend::common_define::{StdCursorKind, WindowId};
 use crate::backend::error::{BackendErrorContext, ErrorBoundary};
 
-use crate::backend::wayland::cursor::{CursorBitmaps, FrameCursor};
+use xcursor::{CursorTheme, parser::Image};
 
 smithay::backend::renderer::element::render_elements! {
     pub(crate) KmsRenderElement<=GlesRenderer>;
@@ -201,52 +195,6 @@ const fn compositor_output_texture_identity_matches(
     texture == candidate_texture && generation == candidate_generation
 }
 
-/// Smithay treats a static texture with a new element id as fully damaged.
-/// Only a cursor-only pass may reuse the id of the last desktop draw. A
-/// normal redraw can change pixels even when GL reuses the same allocation.
-#[derive(Default)]
-struct DesktopDamage {
-    last: Option<(u32, u64, Id)>,
-    had_cursor: bool,
-}
-
-impl DesktopDamage {
-    fn invalidate(&mut self) {
-        self.last = None;
-    }
-
-    /// Crossing a seam dirties both the new host and the one which must
-    /// erase its old image. Other heads can skip assembly altogether.
-    fn cursor_damage(&self, visible: bool) -> bool {
-        self.last.is_none() || self.had_cursor || visible
-    }
-
-    fn matches(&self, texture: u32, generation: u64) -> bool {
-        self.last.as_ref().is_some_and(|(name, epoch, _)| {
-            compositor_output_texture_identity_matches(texture, generation, *name, *epoch)
-        })
-    }
-
-    fn for_frame(
-        &mut self,
-        texture: u32,
-        generation: u64,
-        cursor_only: bool,
-        cursor_visible: bool,
-    ) -> (Id, bool) {
-        self.had_cursor = cursor_visible;
-        if cursor_only
-            && self.matches(texture, generation)
-            && let Some((_, _, id)) = &self.last
-        {
-            return (id.clone(), true);
-        }
-        let id = Id::new();
-        self.last = Some((texture, generation, id.clone()));
-        (id, false)
-    }
-}
-
 struct KmsOutputState {
     crtc: crtc::Handle,
     connector: connector::Handle,
@@ -270,18 +218,9 @@ struct KmsOutputState {
     >,
 
     frame_pending: bool,
-    redraw: kms_pacing::Redraw,
-    /// Smithay keeps a damage history per CRTC, including when a slower
-    /// output defers a desktop draw or replays only the cursor.
-    desktop_damage: DesktopDamage,
-    /// Keep a skipped output's decision without allocating a row per frame.
-    scanout: Option<(bool, &'static str)>,
-    confirmed_scanout: kms_flip::Scanout,
-    decision: kms_flip::Decision,
     frame_pending_boundary: Option<FrameQueueBoundary>,
     presentation_output_generation: u64,
     presentation_submission: Option<Submission>,
-    flips: FlipTracker,
     presentation_uncertain: bool,
     /// A watchdog/DPMS cancellation can race a late page-flip event. The first
     /// subsequent event re-establishes ordering but is not trusted as a color
@@ -436,40 +375,15 @@ struct KmsOutputState {
 }
 
 impl KmsOutputState {
-    /// Scheduling shortcuts must not cross a mode, color or lock boundary.
-    fn stable_sdr(&self) -> bool {
-        !self.drm_mode_uncertain
-            && !self.presentation_uncertain
-            && !self.color_delivery_observation_uncertain
-            && !self.color_delivery_retry_required
-            && !self.hdr_requested
-            && !self.last_hardware_pair_active
-            && self.installed_hdr_metadata_blob.is_none()
-            && self.desired_color_generation == self.applied_color_generation
-            && self.frame_pending_lock_epoch.is_none()
-    }
-
     /// Re-derive the frame-callback throttle and the refresh interval after
     /// the CRTC switched to `mode`.
     fn adopt_mode_timing(&mut self, mode: WlMode) {
         let (throttle, refresh_interval) = refresh_timing_for_mode(mode);
         self.frame_callback_throttle = throttle;
         self.refresh_interval = refresh_interval;
-        self.flips.modeset();
-        self.redraw.deferred = false;
-        self.desktop_damage.invalidate();
-        self.scanout = None;
-        self.confirmed_scanout.invalidate();
-        self.decision = Default::default();
     }
 
-    fn cancel_pending_frame(&mut self, watchdog: bool) {
-        self.flips.cancel(watchdog);
-        self.redraw.deferred = false;
-        self.desktop_damage.invalidate();
-        self.scanout = None;
-        self.confirmed_scanout.invalidate();
-        self.decision = Default::default();
+    fn cancel_pending_frame(&mut self) {
         // Take and drop Smithay's queue userdata, which owns the exact
         // callbacks from the canceled frame.
         let _ = self.drm_output.frame_submitted();
@@ -560,8 +474,8 @@ struct OutputConfigurationReplay {
 }
 
 /// Plan what each rebuilt output gets back of the configuration it had
-/// before a `KmsState` rebuild. A full rebuild (VT switch back or change
-/// of DRM device) always starts from the preferred mode, scale 1, no
+/// before a `KmsState` rebuild. A rebuild (every VT switch back, every
+/// connector hotplug) always starts from the preferred mode, scale 1, no
 /// transform and the auto layout, which silently undid everything applied
 /// through wlr-output-management.
 ///
@@ -2001,7 +1915,6 @@ impl OutputExternalElementPlan {
 /// capture work so the compositor knows when to derive that view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ExternalElementColorPlan {
-    cursor: FrameCursor,
     /// The frame's resolved pointer position, shared by cursor placement and
     /// drag-icon placement. `None` fails closed: affected classes report a
     /// blocker but cannot be placed, so nothing is drawn for them.
@@ -2381,9 +2294,6 @@ impl FrameColorTransaction {
 
 #[derive(Debug)]
 struct QueuedFrameData {
-    /// Actual client plane assignment for this specific framebuffer.
-    scanout_window: Option<u64>,
-    scanout_fallback: Option<&'static str>,
     presentation: Option<PresentationBatch<PresentationFeedbackCallback>>,
     presentation_generation: Option<u64>,
     color_transaction: Option<FrameColorTransaction>,
@@ -2404,11 +2314,6 @@ impl FrameQueueBoundary {
             realtime: std::time::SystemTime::now(),
         }
     }
-}
-
-fn monotonic_ns() -> u64 {
-    let time: std::time::Duration = Clock::<Monotonic>::new().now().into();
-    time.as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
 fn vblank_is_not_older_than_queue(
@@ -2614,6 +2519,24 @@ const fn direct_scanout_allowed_for_color_retry(
     policy_eligible && !color_delivery_retry_required
 }
 
+/// Whether jwm's frame submission path can ask the kernel for an
+/// asynchronous (tearing) page flip at all.
+///
+/// It cannot. Every frame goes through Smithay's `DrmCompositor::queue_frame`,
+/// whose private submission step picks between `commit` and `page_flip` and
+/// hardcodes the atomic flags on both; `PAGE_FLIP_ASYNC` is never set, and
+/// nothing on `DrmOutput`/`DrmCompositor`/`DrmSurface` takes a flag to thread
+/// one through. Bypassing `queue_frame` is not available either: the prepared
+/// frame's plane state is private and `RenderFrameResult` hands back no
+/// framebuffer handle to rebuild it from.
+///
+/// So the policy below computes the decision, reports it, and stops there —
+/// which is the point: `get_tearing_hints` and the render decisions can now
+/// say *why* a client that asked to tear is not tearing, instead of implying
+/// it is. When the submission path grows the knob, flip this constant and the
+/// policy goes live with the driver-capability probe already gating it.
+const SUBMISSION_SUPPORTS_ASYNC_FLIP: bool = false;
+
 /// Why a frame is not presented the way a tearing client asked for it.
 /// First blocker wins, in the order [`presentation_plan`] tests them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2638,15 +2561,8 @@ pub(super) enum PresentationBlocker {
     ModesetCommitPending,
     /// The kernel driver does not advertise `DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP`.
     DriverCannotFlipAsync,
-    /// Legacy DRM has no atomic async submission path.
+    /// See [`SUBMISSION_SUPPORTS_ASYNC_FLIP`].
     SubmissionCannotRequestAsyncFlip,
-    AsyncFlipDisabled,
-    NoMatchingPrimary,
-    PlaneStateChanged,
-    AsyncFlipRejected,
-    AsyncCompletionTimeout,
-    FrameNotSubmitted,
-    SubmissionDeferred,
 }
 
 impl PresentationBlocker {
@@ -2661,13 +2577,6 @@ impl PresentationBlocker {
             Self::ModesetCommitPending => "modeset_commit_pending",
             Self::DriverCannotFlipAsync => "driver_cannot_flip_async",
             Self::SubmissionCannotRequestAsyncFlip => "submission_cannot_request_async_flip",
-            Self::AsyncFlipDisabled => "async_flip_disabled",
-            Self::NoMatchingPrimary => "no_matching_primary",
-            Self::PlaneStateChanged => "plane_state_changed",
-            Self::AsyncFlipRejected => "async_flip_rejected",
-            Self::AsyncCompletionTimeout => "async_completion_timeout",
-            Self::FrameNotSubmitted => "frame_not_submitted",
-            Self::SubmissionDeferred => "submission_deferred",
         }
     }
 }
@@ -2713,9 +2622,11 @@ pub(super) struct PresentationEvidence {
     pub commit_pending: bool,
     /// The output is on, not soft-disabled, and the session is active.
     pub output_presenting: bool,
-    /// Separate user opt-in from advertising the hint protocol.
-    pub allow_async_flip: bool,
-    /// This output is using atomic KMS.
+    /// [`SUBMISSION_SUPPORTS_ASYNC_FLIP`], carried as evidence rather than
+    /// read from the constant inside the policy: it is permanent, it is
+    /// therefore tested before every content reason, and a build constant
+    /// tested inline would make the whole chain below it unreachable in the
+    /// unit tests as well as in the build.
     pub submission_supports_async_flip: bool,
     /// A caller has forced VRR on or off through `Backend::set_vrr_enabled`
     /// (not exposed over IPC yet). The
@@ -2733,8 +2644,10 @@ pub(super) struct PresentationPlan {
     /// the property directly does not, because Smithay re-asserts its cached
     /// value in every atomic request it builds.
     pub vrr: bool,
-    /// No blocker permits attempting an async flip after plane assignment.
-    /// The queue result alone determines whether one was actually issued.
+    /// Whether this frame would be flipped asynchronously. Always false while
+    /// [`SUBMISSION_SUPPORTS_ASYNC_FLIP`] is false.
+    pub tearing: bool,
+    /// Why not, when not.
     pub blocker: Option<PresentationBlocker>,
 }
 
@@ -2758,7 +2671,14 @@ pub(super) const fn presentation_plan(e: &PresentationEvidence) -> PresentationP
         None => vrr_possible && e.vrr_configured && e.fullscreen_client_covers_output,
     };
 
-    // Hardware and configuration take precedence over content blockers.
+    // Hardware and configuration first, so a permanently incapable output
+    // reports the same reason regardless of what is on screen. The build
+    // constant and the driver capability are the permanent ones; they used
+    // to be tested last, so a user who asked to tear was told to hide the
+    // cursor, then that a colour retry was pending, and only then — on an
+    // async-capable driver with nothing else on screen — the reason nothing
+    // could ever be done about. Demand stays its own field
+    // (`client_asked_to_tear`), so the report can still say who asked.
     let blocker = if !e.output_presenting {
         Some(PresentationBlocker::OutputNotPresenting)
     } else if !e.tearing_control_enabled {
@@ -2767,8 +2687,6 @@ pub(super) const fn presentation_plan(e: &PresentationEvidence) -> PresentationP
         Some(PresentationBlocker::SubmissionCannotRequestAsyncFlip)
     } else if !e.driver_supports_async_flip {
         Some(PresentationBlocker::DriverCannotFlipAsync)
-    } else if !e.allow_async_flip {
-        Some(PresentationBlocker::AsyncFlipDisabled)
     } else if !e.client_asked_to_tear {
         Some(PresentationBlocker::NoClientAskedToTear)
     } else if !e.fullscreen_client_covers_output || e.composited_frame_required {
@@ -2781,66 +2699,27 @@ pub(super) const fn presentation_plan(e: &PresentationEvidence) -> PresentationP
         None
     };
 
-    PresentationPlan { vrr, blocker }
-}
-
-fn primary_format_compatible(client: Fourcc, swapchain: Fourcc) -> bool {
-    let depth = scanout_format_channel_bits(client);
-    matches!(depth, Some(8 | 10)) && depth == scanout_format_channel_bits(swapchain)
+    PresentationPlan {
+        vrr,
+        tearing: blocker.is_none(),
+        blocker,
+    }
 }
 
 fn frame_flags_for_color_delivery(
     color_delivery_retry_required: bool,
     manual_surface_path: bool,
-    approved_primary: Option<Fourcc>,
-    swapchain: Fourcc,
+    direct_scanout_eligible: bool,
 ) -> FrameFlags {
-    // Retries need a guaranteed swapchain commit even for an unchanged
-    // fullscreen client buffer. Raw surfaces must never bypass the policy.
-    if color_delivery_retry_required {
-        FrameFlags::empty()
-    } else if let Some(client) = approved_primary {
-        // An opaque XRGB client may replace an ARGB swapchain (or vice
-        // versa). Permit the kernel to test non-identical formats and
-        // modifiers only at the same, known RGB precision.
-        if primary_format_compatible(client, swapchain) {
-            // ANY relaxes the format check but does not, by itself, pass
-            // Smithay's initial ALLOW_SCANOUT mask.
-            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
-        } else {
-            FrameFlags::empty()
-        }
-    } else if manual_surface_path {
+    if color_delivery_retry_required || (manual_surface_path && !direct_scanout_eligible) {
+        // With no effects compositor, the render list contains raw client
+        // surfaces. Disallow Smithay plane assignment unless the same policy
+        // that labels the route approved it; retries also need a guaranteed
+        // swapchain commit even for an unchanged fullscreen client buffer.
         FrameFlags::empty()
     } else {
-        // A compositor frame may still use the cursor plane. Never let a
-        // client layer bypass the fullscreen policy via an overlay.
-        FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        FrameFlags::DEFAULT
     }
-}
-
-/// A rendered element proves import into this renderer succeeded. As in
-/// Smithay's single-renderer example, supply a missing import hint only
-/// after import. A conflicting hint remains untouched. The GBM exporter
-/// and the kernel still have to accept the actual framebuffer.
-fn imported_primary_format(
-    renderer: &mut GlesRenderer,
-    elements: &[KmsRenderElement],
-    surface: &WlSurface,
-    node: Option<DrmNode>,
-) -> Option<Fourcc> {
-    use smithay::backend::allocator::Buffer as _;
-    let node = node?;
-    let id = Id::from_wayland_resource(surface);
-    let element = elements.iter().find(|element| element.id() == &id)?;
-    let UnderlyingStorage::Wayland(buffer) = element.underlying_storage(renderer)? else {
-        return None;
-    };
-    let dmabuf = get_dmabuf(buffer).ok()?;
-    if dmabuf.node().is_none() {
-        dmabuf.set_node(node);
-    }
-    (dmabuf.node() == Some(node)).then(|| dmabuf.format().code)
 }
 
 /// One output's VRR toggle as attempted and as taken.
@@ -2899,149 +2778,6 @@ pub(super) const fn reported_vrr_supported(
     crtc_has_vrr_property && vrr_supported_without_modeset
 }
 
-/// VRR needs containment, whereas a single overlapping pixel from another
-/// window (including its border) can rule out a compositor bypass. Both use
-/// the same global physical coordinates as the output texture slice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutputCoverage {
-    Disjoint,
-    Intersects,
-    Covers,
-    Unknown,
-}
-
-fn output_coverage(
-    window: crate::backend::api::Geometry,
-    origin: (i32, i32),
-    mode: (i32, i32),
-) -> OutputCoverage {
-    if window.w == 0 || window.h == 0 || mode.0 <= 0 || mode.1 <= 0 {
-        return OutputCoverage::Unknown;
-    }
-    let (x, y) = (i64::from(window.x), i64::from(window.y));
-    let (right, bottom) = (x + i64::from(window.w), y + i64::from(window.h));
-    let border = i64::from(window.border);
-    let (ox, oy) = (i64::from(origin.0), i64::from(origin.1));
-    let (end_x, end_y) = (ox + i64::from(mode.0), oy + i64::from(mode.1));
-    if x <= ox && y <= oy && right >= end_x && bottom >= end_y {
-        OutputCoverage::Covers
-    } else if x - border < end_x
-        && ox < right + border
-        && y - border < end_y
-        && oy < bottom + border
-    {
-        OutputCoverage::Intersects
-    } else {
-        OutputCoverage::Disjoint
-    }
-}
-
-/// Destination in the native WM's physical pixel domain. A committed
-/// viewport is authoritative even while xdg configure/ack is in flight.
-fn committed_root_rect(
-    geometry: &crate::backend::api::Geometry,
-    states: &smithay::wayland::compositor::SurfaceData,
-) -> Option<(i32, i32, u32, u32)> {
-    let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
-    let view = data.lock_safe().view()?;
-    let mut shell = states.cached_state.get::<SurfaceCachedState>();
-    let offset = shell
-        .current()
-        .geometry
-        .map(|rect| rect.loc)
-        .unwrap_or_default();
-    Some((
-        geometry
-            .x
-            .checked_sub(offset.x)?
-            .checked_add(view.offset.x)?,
-        geometry
-            .y
-            .checked_sub(offset.y)?
-            .checked_add(view.offset.y)?,
-        u32::try_from(view.dst.w).ok()?,
-        u32::try_from(view.dst.h).ok()?,
-    ))
-}
-
-fn scanout_rect_matches(
-    layout: crate::backend::api::Geometry,
-    committed: Option<(i32, i32, u32, u32)>,
-    origin: (i32, i32),
-    mode: (i32, i32),
-) -> bool {
-    mode.0 > 0
-        && mode.1 > 0
-        && (layout.x, layout.y) == origin
-        && (layout.w, layout.h) == (mode.0 as u32, mode.1 as u32)
-        && committed == Some((layout.x, layout.y, layout.w, layout.h))
-}
-
-/// Only one opaque committed root in the verified output coordinate
-/// domain may replace the composited scene. In particular a fullscreen
-/// configure is not evidence that a client has resized its buffer yet.
-fn committed_primary_blocker(
-    state: &crate::backend::wayland::state::JwmWaylandState,
-    win: WindowId,
-    output: &KmsOutputState,
-    node: Option<DrmNode>,
-) -> Option<&'static str> {
-    use smithay::backend::allocator::Buffer as _;
-    const GEOMETRY: Option<&str> = Some("committed opaque surface does not match output");
-    let Some(node) = node else {
-        return Some("scanout device is unknown");
-    };
-    let Some(geometry) = state.window_geometry.get(&win) else {
-        return GEOMETRY;
-    };
-    if output.output.current_transform() != Transform::Normal
-        || (!state.toplevels.contains_key(&win)
-            && output.output.current_scale().fractional_scale() != 1.0)
-    {
-        return GEOMETRY;
-    }
-    let Some(surface) = state.surface_for_window(win) else {
-        return GEOMETRY;
-    };
-    if !surface.is_alive() || !get_children(&surface).is_empty() {
-        return GEOMETRY;
-    }
-    with_states(&surface, |states| {
-        if !scanout_rect_matches(
-            *geometry,
-            committed_root_rect(geometry, states),
-            output.origin,
-            output.mode_size,
-        ) {
-            return GEOMETRY;
-        }
-        let size = Size::<i32, smithay::utils::Logical>::from(output.mode_size);
-        let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
-            return GEOMETRY;
-        };
-        let data = data.lock_safe();
-        if !data.opaque_regions().is_some_and(|regions| {
-            regions
-                .iter()
-                .any(|rect| *rect == Rectangle::from_size(size))
-        }) {
-            return GEOMETRY;
-        }
-        // Stay on the effects compositor for shared memory, incompatible
-        // color depth and foreign buffers, before selecting the raw path.
-        let Some(dmabuf) = data.buffer().and_then(|buffer| get_dmabuf(buffer).ok()) else {
-            return Some("fullscreen surface has no DMA-BUF");
-        };
-        if dmabuf.node().is_some_and(|source| source != node) {
-            return Some("fullscreen DMA-BUF belongs to another device");
-        }
-        if !primary_format_compatible(dmabuf.format().code, output.swapchain_fourcc) {
-            return Some("fullscreen DMA-BUF color precision does not match output");
-        }
-        None
-    })
-}
-
 /// The top-most window in `stack` that `covers` says covers the output.
 ///
 /// The stack is stored bottom-to-top (`raise_window` re-pushes at the end
@@ -3057,37 +2793,6 @@ fn covering_window_in(
         .rev()
         .copied()
         .find(|win| covers(*win))
-}
-
-/// Policy stacking is an independent guard against a late map or restack.
-/// Only an opaque candidate verified against the actual composited scene can
-/// occlude a lower window. The manual path has no such scene evidence.
-fn scanout_stack_obstructed(
-    stack: &[WindowId],
-    candidate: WindowId,
-    scene_verified: bool,
-    coverage: impl Fn(WindowId) -> Option<OutputCoverage>,
-) -> bool {
-    let mut below = false;
-    for &window in stack.iter().rev() {
-        if window == candidate {
-            if below {
-                return true; // Ambiguous stacking.
-            }
-            below = true;
-            continue;
-        }
-        match coverage(window) {
-            None | Some(OutputCoverage::Disjoint) => {}
-            Some(OutputCoverage::Unknown) => return true,
-            Some(OutputCoverage::Covers | OutputCoverage::Intersects) => {
-                if !scene_verified || !below {
-                    return true;
-                }
-            }
-        }
-    }
-    !below
 }
 
 /// The HDR gate's `linear_tail_safe`, built as the frame loop builds it.
@@ -3170,37 +2875,8 @@ pub(super) fn carry_latched_intents<'a>(
     (carried, dropped)
 }
 
-type KmsOutputManager = DrmOutputManager<
-    GbmAllocator<DrmDeviceFd>,
-    GbmFramebufferExporter<DrmDeviceFd>,
-    QueuedFrameData,
-    DrmDeviceFd,
->;
-
-struct PendingOutputInit {
-    crtc: crtc::Handle,
-    mode: smithay::reexports::drm::control::Mode,
-    connector: connector::Handle,
-    output: Output,
-    mode_size: (i32, i32),
-    origin: (i32, i32),
-    frame_callback_throttle: Option<std::time::Duration>,
-    refresh_interval: std::time::Duration,
-}
-
-/// A pending buffer replacement for the only output that was already
-/// scanning this root. An output generation cannot be reused after hotplug.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct PrimaryRepaint {
-    window: WindowId,
-    output_generation: u64,
-}
-
 pub(super) struct KmsState {
-    session_started_ns: u64,
-    session_suspended: bool,
-    retry_drm_at: Option<std::time::Instant>,
-    scanout_node: Option<DrmNode>,
+    #[allow(dead_code)]
     dev_path: std::path::PathBuf,
     pub(super) drm_device_fd: DrmDeviceFd,
 
@@ -3209,15 +2885,18 @@ pub(super) struct KmsState {
     flush_tx: Sender<()>,
     flush_pending: Arc<AtomicBool>,
 
-    drm_output_manager: KmsOutputManager,
+    #[allow(dead_code)]
+    drm_output_manager: DrmOutputManager<
+        GbmAllocator<DrmDeviceFd>,
+        GbmFramebufferExporter<DrmDeviceFd>,
+        QueuedFrameData,
+        DrmDeviceFd,
+    >,
     #[allow(dead_code)]
     gbm: GbmDevice<DrmDeviceFd>,
     renderer: GlesRenderer,
 
     pub(super) needs_render: bool,
-    /// The client primary has advanced beyond the last desktop texture.
-    /// No capture or composition may sample that texture until it is redrawn.
-    desktop_stale: bool,
     compositor_texture_cache: Option<(u32, u32, u32, u32, u64, GlesTexture)>,
     fbo_presentation: Option<super::fbo_presentation::Proof>,
     direct_presentation_waiting: Vec<DirectPresentationWait>,
@@ -3233,7 +2912,18 @@ pub(super) struct KmsState {
     compositor_texture_keepalive: Vec<(u64, GlesTexture)>,
     background_id: Id,
 
-    cursor_bitmaps: CursorBitmaps,
+    cursor_theme: CursorTheme,
+    /// Name the current `cursor_theme` was loaded from, so a config hot-reload
+    /// can skip re-loading the theme (and clearing caches) when it is unchanged.
+    cursor_theme_name: String,
+    cursor_size: u32,
+    cursor_images: HashMap<String, Vec<Image>>,
+    cursor_cache: HashMap<(StdCursorKind, u32), CursorBitmap>,
+    /// Bumped whenever `cursor_cache` is cleared for a new theme or size, so
+    /// a staged cursor's content key changes with its image even when the
+    /// kind, scale and rect stay the same.
+    cursor_cache_generation: u64,
+
     cursor_fallback_body_ids: Vec<Id>,
     cursor_fallback_shadow_ids: Vec<Id>,
 
@@ -3273,6 +2963,14 @@ pub(super) struct KmsState {
     /// Latest vblank presentation timestamp (monotonic) for frame pacing feedback.
     last_presentation_time: Option<std::time::Instant>,
 
+    /// Last KMS-layer direct-scanout decision per output. This complements the
+    /// compositor scene eligibility: KMS can still reject because overlays,
+    /// cursor, config gates, or per-output state require composition.
+    last_direct_scanout_outputs: Vec<crate::backend::api::DirectScanoutOutputStatus>,
+    last_presentation_outputs: Vec<crate::backend::api::PresentationOutputStatus>,
+    /// The previous frame's verdicts, so an output that skipped this frame
+    /// carries its answer forward instead of vanishing from the report.
+    previous_presentation_outputs: Vec<crate::backend::api::PresentationOutputStatus>,
     /// `DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP`, probed once at init. A driver that
     /// does not advertise it rejects an async atomic commit outright, and the
     /// render loop treats a rejected queue as a device fault — so this is a
@@ -3299,6 +2997,17 @@ pub(super) struct KmsState {
     /// `(output name, session_lock_epoch)` of locked frames that reached the
     /// screen since the last [`KmsState::take_presented_locked_frames`].
     presented_locked_frames: Vec<(String, u64)>,
+}
+
+#[derive(Clone)]
+struct CursorBitmap {
+    buffer: MemoryRenderBuffer,
+    /// Buffer dimensions in physical pixels (the KMS element derives them
+    /// from the buffer; the staging path needs them for the offscreen size).
+    width: i32,
+    height: i32,
+    xhot: i32,
+    yhot: i32,
 }
 
 // A tiny software cursor (pointer arrow) expressed as a list of rectangles.
@@ -3398,6 +3107,8 @@ fn procedural_cursor_content_key() -> u64 {
     CURSOR_RECTS.hash(&mut hasher);
     hasher.finish()
 }
+
+use crate::backend::xcursor_theme::{cursor_candidates, load_cursor_images, pick_nearest_image};
 
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -3713,52 +3424,22 @@ impl DirectPresentationRoot {
     }
 }
 
-// Every callback in a direct frame must belong to the same visible root.
-// Element selection alone does not establish zero-copy presentation.
-fn exclusive_zero_copy(states: &RenderElementStates, root: &Id) -> bool {
-    states.states.get(root).is_some_and(|state| {
-        state.visible_area > 0
-            && state.presentation_state == RenderElementPresentationState::ZeroCopy
-    }) && states.states.iter().all(|(id, state)| {
-        id == root
-            || state.visible_area == 0
-            || state.presentation_state == RenderElementPresentationState::Skipped
-    })
-}
-
-fn primary_fallback_reason(
-    imported: bool,
-    presentation: Option<RenderElementPresentationState>,
-) -> &'static str {
-    use smithay::backend::renderer::element::RenderingReason;
-    if !imported {
-        return "primary_buffer_unavailable";
-    }
-    match presentation {
-        Some(RenderElementPresentationState::Rendering { reason }) => match reason {
-            Some(RenderingReason::FormatUnsupported) => "primary_format_unsupported",
-            Some(RenderingReason::ScanoutFailed) => "primary_scanout_failed",
-            None => "primary_composited",
-        },
-        Some(RenderElementPresentationState::ZeroCopy) => "exclusive_primary_unconfirmed",
-        Some(RenderElementPresentationState::Skipped) | None => "primary_not_visible",
-    }
-}
-
 fn presentation_element_visible(
-    render_states: &RenderElementStates,
+    render_states: &smithay::backend::renderer::element::RenderElementStates,
     element: impl Into<Id>,
 ) -> bool {
     render_states
         .element_render_state(element)
         .is_some_and(|r| {
-            r.visible_area > 0 && r.presentation_state != RenderElementPresentationState::Skipped
+            r.visible_area > 0
+                && r.presentation_state
+                    != smithay::backend::renderer::element::RenderElementPresentationState::Skipped
         })
 }
 
 fn take_rendered_presentation_callbacks(
     roots: &[WlSurface],
-    render_states: &RenderElementStates,
+    render_states: &smithay::backend::renderer::element::RenderElementStates,
     mut include_root: impl FnMut(&WlSurface) -> Option<bool>,
 ) -> Vec<PresentationFeedbackCallback> {
     let mut sampled = Vec::new();
@@ -3858,7 +3539,25 @@ impl KmsState {
                     if !has_feedback && !already_waiting {
                         return None;
                     }
-                    Some((committed_root_rect(geometry, states)?, has_feedback))
+                    let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
+                    let view = data.lock_safe().view()?;
+                    let mut shell = states.cached_state.get::<SurfaceCachedState>();
+                    let offset = shell
+                        .current()
+                        .geometry
+                        .map(|rect| rect.loc)
+                        .unwrap_or_default();
+                    let x = geometry
+                        .x
+                        .checked_sub(offset.x)?
+                        .checked_add(view.offset.x)?;
+                    let y = geometry
+                        .y
+                        .checked_sub(offset.y)?
+                        .checked_add(view.offset.y)?;
+                    let w = u32::try_from(view.dst.w).ok()?;
+                    let h = u32::try_from(view.dst.h).ok()?;
+                    Some(((x, y, w, h), has_feedback))
                 })?;
                 if !surface.is_alive() || !get_children(surface).is_empty() {
                     log::debug!(target: "jwm::kms::presentation",
@@ -3979,8 +3678,88 @@ impl KmsState {
         }
     }
 
+    fn load_xcursor_images(&mut self, icon: &str) -> Option<&Vec<Image>> {
+        if self.cursor_images.contains_key(icon) {
+            return self.cursor_images.get(icon);
+        }
+
+        let images = self
+            .cursor_theme
+            .load_icon(icon)
+            .and_then(|path| load_cursor_images(&path))
+            .unwrap_or_default();
+
+        self.cursor_images.insert(icon.to_string(), images);
+        self.cursor_images.get(icon)
+    }
+
+    fn cursor_bitmap(&mut self, kind: StdCursorKind, scale: u32) -> Option<CursorBitmap> {
+        let key = (kind, scale);
+        if let Some(cached) = self.cursor_cache.get(&key) {
+            return Some(cached.clone());
+        }
+
+        let target_size = self.cursor_size.saturating_mul(scale.max(1));
+
+        for &name in cursor_candidates(kind) {
+            let images = self.load_xcursor_images(name)?;
+            if images.is_empty() {
+                continue;
+            }
+            let img = pick_nearest_image(images, target_size)?;
+            if img.pixels_rgba.is_empty() || img.width == 0 || img.height == 0 {
+                continue;
+            }
+
+            let buffer = MemoryRenderBuffer::from_slice(
+                &img.pixels_rgba,
+                Fourcc::Argb8888,
+                (img.width as i32, img.height as i32),
+                1,
+                Transform::Normal,
+                None,
+            );
+            let bitmap = CursorBitmap {
+                buffer,
+                width: img.width as i32,
+                height: img.height as i32,
+                xhot: img.xhot as i32,
+                yhot: img.yhot as i32,
+            };
+            self.cursor_cache.insert(key, bitmap.clone());
+            return Some(bitmap);
+        }
+
+        None
+    }
+
+    /// Re-read the cursor theme/size from the live config (called on hot
+    /// reload). Reloads the Xcursor theme only when the name changed, and drops
+    /// the rasterized-bitmap cache whenever either the theme or size changed so
+    /// the next frame re-rasterizes at the new shape/size.
     pub(super) fn reload_cursor_config(&mut self) {
-        if self.cursor_bitmaps.reload() {
+        let (theme_name, size) = crate::config::CONFIG.load().resolved_cursor();
+        let mut changed = false;
+
+        if theme_name != self.cursor_theme_name {
+            self.cursor_theme = CursorTheme::load(&theme_name);
+            self.cursor_theme_name = theme_name;
+            self.cursor_images.clear();
+            changed = true;
+        }
+        if size != self.cursor_size {
+            self.cursor_size = size;
+            changed = true;
+        }
+
+        if changed {
+            self.cursor_cache.clear();
+            self.cursor_cache_generation = self.cursor_cache_generation.wrapping_add(1);
+            log::info!(
+                "[cursor] reloaded theme={:?} size={}px",
+                self.cursor_theme_name,
+                self.cursor_size
+            );
             self.request_render();
         }
     }
@@ -4040,100 +3819,6 @@ impl KmsState {
         self.needs_render = true;
     }
 
-    fn stable_desktop(
-        &self,
-        state: &crate::backend::wayland::state::JwmWaylandState,
-        compositor: &super::super::compositor::WaylandCompositor,
-    ) -> bool {
-        !self.needs_render
-            && !state.session_locked
-            && state.dnd_icon.is_none()
-            && !compositor.needs_render()
-            && !self.color_pipeline_delivery_blocked
-            && self.internalized_external_frame.is_none()
-            && !crate::config::CONFIG
-                .load()
-                .behavior()
-                .color_management_render_path
-            && !compositor.scene_linear_color_path_active()
-            && !compositor.recording_requires_composition()
-            && !compositor.has_system_ui()
-            && !self.capture_readback_pending()
-            && !self.outputs.is_empty()
-            && self
-                .outputs
-                .iter()
-                .all(|head| Self::output_participates(head, state) && head.stable_sdr())
-    }
-
-    /// Only a stable, already-composited SDR desktop can keep its pixels
-    /// during pointer motion. Other scene damage still takes precedence.
-    pub(super) fn can_move_external_cursor(
-        &self,
-        state: &crate::backend::wayland::state::JwmWaylandState,
-        compositor: &super::super::compositor::WaylandCompositor,
-    ) -> bool {
-        !self.desktop_stale
-            && self.stable_desktop(state, compositor)
-            && self.outputs.iter().all(|head| {
-                head.desktop_damage.matches(
-                    compositor.output_texture_id(),
-                    compositor.output_texture_generation(),
-                )
-            })
-    }
-
-    pub(super) fn primary_repaint(
-        &self,
-        state: &crate::backend::wayland::state::JwmWaylandState,
-        compositor: &super::super::compositor::WaylandCompositor,
-        window: WindowId,
-    ) -> Option<PrimaryRepaint> {
-        if state.needs_redraw
-            || !self.stable_desktop(state, compositor)
-            || self.fbo_presentation.is_some()
-            || !self.direct_presentation_waiting.is_empty()
-            || !state.toplevels.contains_key(&window)
-            || !state.mapped_windows.contains(&window)
-            || state.window_is_fullscreen.get(&window) != Some(&true)
-            || !state.popups.is_empty()
-            || state.presentation_generation.is_none()
-        {
-            return None;
-        }
-        let geometry = state.window_geometry.get(&window)?;
-        let mut target = None;
-        for head in &self.outputs {
-            if head.frame_pending || head.redraw.deferred {
-                return None;
-            }
-            match output_coverage(*geometry, head.origin, head.mode_size) {
-                OutputCoverage::Disjoint => continue,
-                OutputCoverage::Covers
-                    if target.is_none()
-                        && head.confirmed_scanout.window() == Some(window.raw())
-                        && committed_primary_blocker(state, window, head, self.scanout_node)
-                            .is_none() =>
-                {
-                    target = Some(PrimaryRepaint {
-                        window,
-                        output_generation: head.presentation_output_generation,
-                    });
-                }
-                _ => return None,
-            }
-        }
-        target
-    }
-
-    pub(super) fn desktop_rendered(&mut self) {
-        self.desktop_stale = false;
-    }
-
-    pub(super) fn needs_desktop_repair(&self) -> bool {
-        self.desktop_stale && (self.needs_render || self.capture_readback_pending())
-    }
-
     fn request_color_delivery_after_desired_change(&mut self, output_idx: usize) {
         let Some(out) = self.outputs.get_mut(output_idx) else {
             return;
@@ -4161,55 +3846,6 @@ impl KmsState {
 
     pub(super) fn any_frame_pending(&self) -> bool {
         self.outputs.iter().any(|o| !o.dpms_off && o.frame_pending)
-    }
-
-    /// Re-evaluate after queuing as well as before updating. A queued
-    /// frame wakes us by DRM event or watchdog, never a polling deadline.
-    pub(super) fn pacing(
-        &self,
-        state: &crate::backend::wayland::state::JwmWaylandState,
-        recording: bool,
-    ) -> Pacing {
-        if self.session_suspended || self.retry_drm_at.is_some() {
-            return Pacing {
-                can_update: false,
-                ..Default::default()
-            };
-        }
-        let config = crate::config::CONFIG.load();
-        let behavior = config.behavior();
-        let allow_mixed = self.outputs.len() > 1
-            && behavior.wayland_mixed_refresh
-            && !state.session_locked
-            && !recording
-            && !behavior.color_management_render_path
-            && !self.color_pipeline_delivery_blocked
-            && !self.capture_readback_pending()
-            && !self
-                .outputs
-                .iter()
-                .any(|out| out.frame_pending && !Self::output_participates(out, state));
-        if !allow_mixed && self.any_frame_pending() {
-            return Pacing {
-                can_update: false,
-                ..Default::default()
-            };
-        }
-        let heads = self
-            .outputs
-            .iter()
-            .filter(|out| Self::output_participates(out, state))
-            .map(|out| kms_pacing::Head {
-                period: out.refresh_interval,
-                pending: out.frame_pending,
-                deferred: out.redraw.deferred,
-                stable: out.stable_sdr(),
-            });
-        let mut pacing = kms_pacing::pacing(heads, allow_mixed);
-        // Never replay a previous scene after a new client commit, damage
-        // or a pending global redraw. The next master tick will subsume it.
-        pacing.can_resume &= !state.needs_redraw && !self.needs_render;
-        pacing
     }
 
     /// Locked frames that reached the screen since the last call, as
@@ -4268,10 +3904,6 @@ impl KmsState {
                     .iter()
                     .map(|pending| pending.expires.saturating_duration_since(now)),
             )
-            .chain(
-                self.retry_drm_at
-                    .map(|at| at.saturating_duration_since(now)),
-            )
             .min()
     }
 
@@ -4307,7 +3939,7 @@ impl KmsState {
                 out.output.name(),
                 timeout,
             );
-            out.cancel_pending_frame(true);
+            out.cancel_pending_frame();
             recovered += 1;
         }
 
@@ -4324,9 +3956,7 @@ impl KmsState {
 
     pub(super) fn presentation_output_ready(&self, route: OutputRoute) -> bool {
         self.outputs.iter().any(|out| {
-            out.presentation_output_generation == route.generation
-                && !out.presentation_uncertain
-                && !out.frame_pending
+            out.presentation_output_generation == route.generation && !out.presentation_uncertain
         })
     }
 
@@ -4365,10 +3995,7 @@ impl KmsState {
         &mut self,
         state: &crate::backend::wayland::state::JwmWaylandState,
     ) -> bool {
-        if self.session_suspended
-            || self.retry_drm_at.is_some()
-            || self.color_pipeline_delivery_blocked
-        {
+        if self.color_pipeline_delivery_blocked {
             return false;
         }
         let mut recovered = false;
@@ -4867,13 +4494,11 @@ impl KmsState {
     pub(super) fn external_element_color_plan(
         &self,
         state: &crate::backend::wayland::state::JwmWaylandState,
-        cursor_override: Option<StdCursorKind>,
     ) -> ExternalElementColorPlan {
         let dmabuf_texture_formats = self.renderer.egl_context().dmabuf_texture_formats();
         let cursor_position =
             rounded_pointer_location(state.pointer_location.x, state.pointer_location.y);
         let mut plan = ExternalElementColorPlan {
-            cursor: state.frame_cursor(cursor_override),
             cursor_position,
             outputs: Vec::with_capacity(self.outputs.len()),
         };
@@ -4886,7 +4511,6 @@ impl KmsState {
                 self.observe_output_external_elements(
                     state,
                     output,
-                    &plan.cursor,
                     cursor_position,
                     dmabuf_texture_formats,
                     &mut output_plan,
@@ -4905,45 +4529,34 @@ impl KmsState {
         &self,
         state: &crate::backend::wayland::state::JwmWaylandState,
         output: &KmsOutputState,
-        cursor: &FrameCursor,
         cursor_position: Option<(i32, i32)>,
         dmabuf_texture_formats: &FormatSet,
         output_plan: &mut OutputExternalElementPlan,
     ) {
-        // A hidden pointer still has a host output: a drag icon may need
-        // its position and scale even when no cursor pixels should be drawn.
-        output_plan.cursor_position = cursor_position
-            .filter(|&point| point_in_output(point, output.origin, output.mode_size));
-        let (disposition, basis) = match (cursor, cursor_position, output_plan.cursor_position) {
-            (FrameCursor::Hidden, _, _) => {
-                (ExternalElementDisposition::Hidden, "client_cursor_hidden")
+        // Cursor: the theme bitmap and the procedural fallback are both plain
+        // CPU content, so a resolved position is always importable. An
+        // invalid coordinate cannot prove the externally drawn cursor
+        // disappeared, so it fails closed with a blocker but no placement.
+        match cursor_position {
+            Some(point) if point_in_output(point, output.origin, output.mode_size) => {
+                output_plan.cursor_position = Some(point);
+                output_plan.observe(
+                    ExternalElementClass::Cursor,
+                    classify_external_element(true, true, true),
+                    "pointer_on_output",
+                );
             }
-            (_, None, _) => (
+            Some(_) => output_plan.observe(
+                ExternalElementClass::Cursor,
+                ExternalElementDisposition::Hidden,
+                "pointer_off_output",
+            ),
+            None => output_plan.observe(
+                ExternalElementClass::Cursor,
                 ExternalElementDisposition::ExternalAssembly,
                 "pointer_position_unknown",
             ),
-            (_, _, None) => (ExternalElementDisposition::Hidden, "pointer_off_output"),
-            (FrameCursor::Named(_), _, Some(_)) => (
-                classify_external_element(true, true, true),
-                "pointer_on_output",
-            ),
-            (FrameCursor::Surface(client), _, Some(_)) => {
-                let content =
-                    summarize_external_surface_tree(&client.surface, dmabuf_texture_formats);
-                if content.has_drawable() {
-                    (
-                        classify_external_element(true, true, content.all_importable()),
-                        "client_cursor_surface",
-                    )
-                } else {
-                    (
-                        ExternalElementDisposition::Hidden,
-                        "client_cursor_uncommitted",
-                    )
-                }
-            }
-        };
-        output_plan.observe(ExternalElementClass::Cursor, disposition, basis);
+        }
 
         match state.dnd_icon.as_ref() {
             None => output_plan.observe(
@@ -5228,7 +4841,7 @@ impl KmsState {
     fn stage_cursor(
         &mut self,
         plan: &ExternalElementColorPlan,
-        surface_params: Option<&SurfaceColorDescriptions>,
+        cursor_kind: StdCursorKind,
         draws: &mut Vec<super::super::compositor::ExternalElementVisual>,
     ) -> bool {
         if !class_is_staging_candidate(plan, ExternalElementClass::Cursor) {
@@ -5251,26 +4864,9 @@ impl KmsState {
             .current_scale()
             .fractional_scale()
             .into();
-        let cursor_kind = match &plan.cursor {
-            FrameCursor::Hidden => return false,
-            FrameCursor::Named(kind) => *kind,
-            FrameCursor::Surface(client) => {
-                let Some(location) = client.location((cursor_x, cursor_y), scale) else {
-                    return false;
-                };
-                return Self::stage_surface_tree(
-                    &mut self.renderer,
-                    &client.surface,
-                    (location.x, location.y),
-                    scale.x,
-                    surface_params,
-                    draws,
-                );
-            }
-        };
         let cursor_scale = scale.x.max(1.0).ceil() as u32;
 
-        match self.cursor_bitmaps.bitmap(cursor_kind, cursor_scale) {
+        match self.cursor_bitmap(cursor_kind, cursor_scale) {
             Some(bitmap) => {
                 let size = (bitmap.width, bitmap.height);
                 if size.0 <= 0 || size.1 <= 0 {
@@ -5310,7 +4906,7 @@ impl KmsState {
                     content_key: cursor_bitmap_content_key(
                         cursor_kind,
                         cursor_scale,
-                        self.cursor_bitmaps.generation,
+                        self.cursor_cache_generation,
                     ),
                 });
                 true
@@ -5494,6 +5090,7 @@ impl KmsState {
         &mut self,
         state: &crate::backend::wayland::state::JwmWaylandState,
         plan: &ExternalElementColorPlan,
+        cursor_kind: StdCursorKind,
     ) -> StagedExternalElements {
         let surface_params = state
             .color_manager
@@ -5501,7 +5098,7 @@ impl KmsState {
             .map(|manager| manager.snapshot_surface_params());
         let mut draws = Vec::new();
         let mut classes = [false; ExternalElementClass::ALL.len()];
-        if self.stage_cursor(plan, surface_params.as_ref(), &mut draws) {
+        if self.stage_cursor(plan, cursor_kind, &mut draws) {
             classes[ExternalElementClass::Cursor.index()] = true;
         }
         if self.stage_drag_icon(state, plan, surface_params.as_ref(), &mut draws) {
@@ -6144,11 +5741,6 @@ impl KmsState {
             let participation_changed = out.dpms_off == on;
             out.dpms_off = !on;
             if participation_changed {
-                out.scanout = None;
-                out.confirmed_scanout.invalidate();
-                out.decision = Default::default();
-                out.redraw.deferred = false;
-                out.desktop_damage.invalidate();
                 let retired_generation = out.presentation_output_generation;
                 out.presentation_output_generation = next_presentation_identity();
                 if self
@@ -6176,7 +5768,7 @@ impl KmsState {
                 // already queued flip. Retire the DrmOutput bookkeeping now so
                 // it cannot keep every other CRTC behind `can_present=false`,
                 // and so power-on starts from a clean full-redraw request.
-                self.outputs[output_idx].cancel_pending_frame(false);
+                self.outputs[output_idx].cancel_pending_frame();
                 if !self.flush_pending.swap(true, Ordering::SeqCst) {
                     let _ = self.flush_tx.send(());
                 }
@@ -6782,6 +6374,50 @@ impl KmsState {
         };
         evidence.connector_commit_rejected = false;
         hdr_enable_refusal(&evidence)
+    }
+
+    /// Report an output the frame loop skipped, so the per-output verdicts
+    /// describe every output rather than only the ones that rendered.
+    fn record_skipped_presentation(&mut self, index: usize, blocker: PresentationBlocker) {
+        let Some(output) = self.outputs.get(index) else {
+            return;
+        };
+        let status = crate::backend::api::PresentationOutputStatus {
+            output_name: output.output_name.clone(),
+            client_asked_to_tear: false,
+            vrr: output.vrr.applied,
+            tearing: false,
+            blocker: Some(blocker.wire_name().to_string()),
+        };
+        self.last_presentation_outputs.push(status);
+    }
+
+    /// Carry an output's previous verdict forward across a frame it did not
+    /// render. The hardware has not changed, so neither has the answer.
+    fn repeat_last_presentation(&mut self, index: usize) {
+        let Some(output) = self.outputs.get(index) else {
+            return;
+        };
+        let name = output.output_name.clone();
+        let vrr = output.vrr.applied;
+        let previous = self
+            .previous_presentation_outputs
+            .iter()
+            .find(|status| status.output_name == name)
+            .cloned();
+        self.last_presentation_outputs.push(
+            previous.unwrap_or(crate::backend::api::PresentationOutputStatus {
+                output_name: name,
+                client_asked_to_tear: false,
+                vrr,
+                tearing: false,
+                blocker: Some(
+                    PresentationBlocker::ModesetCommitPending
+                        .wire_name()
+                        .to_string(),
+                ),
+            }),
+        );
     }
 
     /// Drive one output's `VRR_ENABLED` to `want`, through Smithay so the
@@ -7767,12 +7403,11 @@ impl KmsState {
         renderer: &GlesRenderer,
         texture: GlesTexture,
         origin: (i32, i32),
-        id: Id,
     ) -> KmsRenderElement {
         let context_id = renderer.context_id();
         KmsRenderElement::Texture(PhysicalRenderElement(
             TextureRenderElement::from_static_texture(
-                id,
+                Id::new(),
                 context_id,
                 (-f64::from(origin.0), -f64::from(origin.1)),
                 texture,
@@ -8977,33 +8612,13 @@ impl KmsState {
     pub(super) fn direct_scanout_output_statuses(
         &self,
     ) -> Vec<crate::backend::api::DirectScanoutOutputStatus> {
-        self.outputs
-            .iter()
-            .filter_map(|out| {
-                let (eligible, reason) = out.scanout?;
-                Some(
-                    out.confirmed_scanout
-                        .status(&out.output_name, eligible, reason),
-                )
-            })
-            .collect()
-    }
-
-    pub(super) fn confirmed_scanout(&self) -> kms_flip::ScanoutTotals {
-        kms_flip::ScanoutTotals::collect(self.outputs.iter().map(|out| &out.confirmed_scanout))
-    }
-
-    pub(super) fn presentation_vrr_states(&self) -> impl Iterator<Item = bool> + '_ {
-        self.outputs.iter().map(|out| out.vrr.applied)
+        self.last_direct_scanout_outputs.clone()
     }
 
     pub(super) fn presentation_output_statuses(
         &self,
     ) -> Vec<crate::backend::api::PresentationOutputStatus> {
-        self.outputs
-            .iter()
-            .map(|out| out.decision.status(&out.output_name, out.vrr.applied))
-            .collect()
+        self.last_presentation_outputs.clone()
     }
 
     /// Output names in index order, so a caller can pair an index-addressed
@@ -9153,12 +8768,7 @@ impl KmsState {
         &self,
     ) -> crate::backend::api::PresentationTimingStatus {
         let now = std::time::Instant::now();
-        let config = crate::config::CONFIG.load();
         crate::backend::api::PresentationTimingStatus {
-            session_started_ns: self.session_started_ns,
-            sampled_at_ns: monotonic_ns(),
-            mixed_refresh_enabled: config.behavior().wayland_mixed_refresh,
-            async_flip_enabled: config.behavior().wayland_allow_async_flip,
             any_frame_pending: self.outputs.iter().any(|o| o.frame_pending),
             outputs: self
                 .outputs
@@ -9167,7 +8777,6 @@ impl KmsState {
                     let watchdog = frame_watchdog_timeout(o.refresh_interval);
                     crate::backend::api::PresentationTimingOutputStatus {
                         output_name: o.output_name.clone(),
-                        output_generation: o.presentation_output_generation,
                         refresh_interval_ms: o.refresh_interval.as_secs_f64() * 1000.0,
                         last_vblank_monotonic_ms: o
                             .last_vblank
@@ -9183,12 +8792,6 @@ impl KmsState {
                         frame_callback_roots: o.frame_callback_roots.len(),
                         visible_surface_count: o.frame_callback_visible.len(),
                         send_frame_callbacks: o.send_frame_callbacks,
-                        coalesced_redraws: o.redraw.coalesced,
-                        resumed_redraws: o.redraw.resumed,
-                        redraw_deferred: o.redraw.deferred,
-                        cursor_reuses: o.redraw.cursor_reuses,
-                        direct_repaints: o.redraw.direct_repaints,
-                        flips: Some(o.flips.snapshot()),
                     }
                 })
                 .collect(),
@@ -9298,8 +8901,7 @@ impl KmsState {
             gbm.clone(),
             GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
         );
-        let scanout_node = DrmNode::from_file(&fd).ok();
-        let exporter = GbmFramebufferExporter::new(gbm.clone(), NodeFilter::from(scanout_node));
+        let exporter = GbmFramebufferExporter::new(gbm.clone(), NodeFilter::None);
 
         let render_formats: FormatSet = renderer
             .egl_context()
@@ -9357,280 +8959,102 @@ impl KmsState {
             }
         );
 
-        let pending = Self::scan_output_candidates(
-            drm_output_manager.device(),
-            dev_id,
-            output_layout,
-            &[],
-            true,
-        )?;
-        let outputs = Self::initialize_outputs(
-            pending,
-            &mut drm_output_manager,
-            &mut renderer,
-            display_handle,
-            &event_loop_handle,
-        )?;
-
-        if outputs.is_empty() {
-            return Err(KmsInitError::NoConnector);
+        #[derive(Clone)]
+        struct PendingOutputInit {
+            crtc: crtc::Handle,
+            mode: smithay::reexports::drm::control::Mode,
+            connector: connector::Handle,
+            output: Output,
+            mode_size: (i32, i32),
+            origin: (i32, i32),
+            frame_callback_throttle: Option<std::time::Duration>,
+            refresh_interval: std::time::Duration,
         }
 
-        // Cursor shape (theme) and size follow the `[appearance]` config, with
-        // the XCURSOR_THEME/XCURSOR_SIZE environment as a compatibility fallback.
-
-        crate::backend::compositor_common::companion_scene::presentation_route(Vec::new(), false);
-        let handle: KmsHandle = Rc::new(RefCell::new(KmsState {
-            session_started_ns: monotonic_ns(),
-            session_suspended: false,
-            retry_drm_at: None,
-            scanout_node,
-            dev_path: dev_path.to_path_buf(),
-            drm_device_fd: fd.clone(),
-            registration_token: None,
-            flush_tx,
-            flush_pending,
-            drm_output_manager,
-            gbm,
-            renderer,
-            needs_render: true,
-            desktop_stale: false,
-            compositor_texture_cache: None,
-            fbo_presentation: None,
-            direct_presentation_waiting: Vec::new(),
-            capture_texture_cache: None,
-            compositor_texture_keepalive: Vec::new(),
-            background_id: Id::new(),
-
-            cursor_bitmaps: CursorBitmaps::new(),
-            cursor_fallback_body_ids: (0..CURSOR_RECTS.len()).map(|_| Id::new()).collect(),
-            cursor_fallback_shadow_ids: (0..CURSOR_RECTS.len()).map(|_| Id::new()).collect(),
-
-            screenshot_requests: Default::default(),
-            routed_screenshots: Default::default(),
-            screencopy_pending: None,
-            image_capture_pending: None,
-            capture_counters: None,
-
-            outputs,
-            screencopy_offscreen: None,
-            image_capture_toplevel_offscreen: None,
-            last_presentation_time: None,
-            driver_supports_async_flip,
-            driver_supports_monotonic_timestamp,
-            // Construction has not established the neutral hardware baseline
-            // yet. Even though the event loop cannot dispatch this handle until
-            // `new` returns, keep the invariant explicit in the state itself.
-            color_pipeline_delivery_blocked: true,
-            prepared_color_delivery: None,
-            color_delivery_policy_sequence: 0,
-            color_delivery_generation: 0,
-            last_color_delivery_policy: None,
-            internalized_external_frame: None,
-            owns_scanout_color_state: false,
-            presented_locked_frames: Vec::new(),
-        }));
-
-        let handle_clone = handle.clone();
-        let token = event_loop_handle
-            .insert_source(notifier, move |event, metadata, state| match event {
-                DrmEvent::VBlank(crtc) => {
-                    let presented = {
-                        let mut kms = handle_clone.borrow_mut();
-                        kms.on_vblank(
-                            crtc,
-                            metadata,
-                            state.color_manager.as_ref(),
-                            state.presentation_generation,
-                        );
-                        state.scanout_hint = kms.confirmed_scanout().window;
-                        kms.take_presented_locked_frames()
-                    };
-                    for (output_name, epoch) in presented {
-                        state.note_locked_frame_presented(&output_name, epoch);
-                    }
-                }
-                DrmEvent::Error(err) => {
-                    log::warn!("{}: {err:?}", renderer_ctx("process DRM event"));
-                }
-            })
-            .map_err(|error| {
-                KmsInitError::InitializeOutput(format!("failed to register DRM notifier: {error}"))
+        // Create outputs for all connected connectors with a usable (distinct) CRTC.
+        let pending: Vec<PendingOutputInit> = {
+            let drm_device = drm_output_manager.device();
+            let res = drm_device.resource_handles().map_err(|e| {
+                KmsInitError::InitializeOutput(format!("resource_handles failed: {e:?}"))
             })?;
 
-        handle.borrow_mut().registration_token = Some(token);
+            let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
+            let mut pending = Vec::new();
 
-        // Do not inherit a previous DRM master's color blobs under an empty
-        // userspace tracker. This is deliberately the constructor's final
-        // fallible hardware step and one all-output transaction:
-        // `maybe_reinit_kms` keeps the old KMS state alive until construction
-        // succeeds, so a partial reset would make its next framebuffer use the
-        // wrong domain. Only the CRTCs/connectors selected and initialized
-        // above are touched. DEGAMMA is reset because an inherited decoder
-        // changes the input domain; HDR_OUTPUT_METADATA is reset because an
-        // inherited output signal would make the sink reinterpret safe sRGB.
-        let reset_result = {
-            let mut state = handle.borrow_mut();
-            let crtcs: Vec<_> = state.outputs.iter().map(|output| output.crtc).collect();
-            let connectors: Vec<_> = state
-                .outputs
-                .iter()
-                .map(|output| output.connector)
-                .collect();
-            let mgr = state.drm_output_manager.lock();
-            Self::reset_scanout_color_properties(mgr.device(), &crtcs, &connectors)
-        };
-        let cleared = match reset_result {
-            Ok(cleared) => cleared,
-            Err(error) => {
-                // Remove the callback's strong Rc before returning. Because
-                // owns_scanout_color_state is still false, dropping this failed
-                // construction cannot retry the reset and mutate color state
-                // still tracked by the old live KMS instance.
-                if let Some(token) = handle.borrow_mut().registration_token.take() {
-                    let _ = event_loop_handle.remove(token);
+            for conn_handle in res.connectors() {
+                let conn = drm_device.get_connector(*conn_handle, true).map_err(|e| {
+                    KmsInitError::InitializeOutput(format!("get_connector failed: {e:?}"))
+                })?;
+
+                if conn.state() != connector::State::Connected || conn.modes().is_empty() {
+                    continue;
                 }
-                return Err(KmsInitError::InitializeOutput(format!(
-                    "failed to establish neutral scanout color state: {error}"
-                )));
-            }
-        };
-        {
-            let mut state = handle.borrow_mut();
-            state.owns_scanout_color_state = true;
-            state.color_pipeline_delivery_blocked = false;
-        }
-        if cleared > 0 {
-            log::info!(
-                "[kms-cm] reset {cleared} inherited DEGAMMA_LUT/CTM/GAMMA_LUT/HDR_OUTPUT_METADATA/Colorspace properties"
-            );
-        }
 
-        Ok(handle)
-    }
+                let Some(crtc) = pick_crtc(drm_device, &res, &conn, &used_crtcs) else {
+                    continue;
+                };
+                used_crtcs.insert(crtc);
 
-    fn scan_output_candidates(
-        drm_device: &DrmDevice,
-        dev_id: u64,
-        output_layout: &std::collections::HashMap<u64, (i32, i32)>,
-        existing: &[KmsOutputState],
-        force_probe: bool,
-    ) -> Result<Vec<PendingOutputInit>, KmsInitError> {
-        let res = drm_device.resource_handles().map_err(|e| {
-            KmsInitError::InitializeOutput(format!("resource_handles failed: {e:?}"))
-        })?;
+                let Some(mode) = conn
+                    .modes()
+                    .iter()
+                    .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+                    .copied()
+                    .or_else(|| conn.modes().first().copied())
+                else {
+                    log::warn!(
+                        "[kms] connector {:?}-{} reported no usable mode; skipping",
+                        conn.interface(),
+                        conn.interface_id()
+                    );
+                    continue;
+                };
 
-        let mut connected = Vec::new();
-        for &handle in res.connectors() {
-            let conn = drm_device.get_connector(handle, force_probe).map_err(|e| {
-                KmsInitError::InitializeOutput(format!("get_connector failed: {e:?}"))
-            })?;
-            if conn.state() == connector::State::Connected && !conn.modes().is_empty() {
-                connected.push(conn);
-            }
-        }
+                let wl_mode = WlMode::from(mode);
+                let (frame_callback_throttle, refresh_interval) = refresh_timing_for_mode(wl_mode);
 
-        // Reserve working CRTCs before allocating any new ones. A dock can
-        // add a connector earlier than the built-in panel in DRM order.
-        let live_crtc = |connector| {
-            existing
-                .iter()
-                .find(|out| out.connector == connector && res.crtcs().contains(&out.crtc))
-                .map(|out| out.crtc)
-        };
-        let mut used_crtcs: HashSet<_> = connected
-            .iter()
-            .filter_map(|conn| live_crtc(conn.handle()))
-            .collect();
-        let mut pending = Vec::new();
-        for conn in connected {
-            let Some(crtc) = live_crtc(conn.handle())
-                .or_else(|| pick_crtc(drm_device, &res, &conn, &used_crtcs))
-            else {
-                continue;
-            };
-            used_crtcs.insert(crtc);
-
-            let Some(mode) = conn
-                .modes()
-                .iter()
-                .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-                .copied()
-                .or_else(|| conn.modes().first().copied())
-            else {
-                log::warn!(
-                    "[kms] connector {:?}-{} reported no usable mode; skipping",
-                    conn.interface(),
-                    conn.interface_id()
+                let (phys_w, phys_h) = conn.size().unwrap_or((0, 0));
+                let output_name = format!("{:?}-{}", conn.interface(), conn.interface_id());
+                let output = Output::new(
+                    output_name,
+                    PhysicalProperties {
+                        size: (phys_w as i32, phys_h as i32).into(),
+                        subpixel: Subpixel::Unknown,
+                        make: "Unknown".into(),
+                        model: "Unknown".into(),
+                        serial_number: "Unknown".into(),
+                    },
                 );
-                continue;
-            };
 
-            let wl_mode = WlMode::from(mode);
-            let (frame_callback_throttle, refresh_interval) = refresh_timing_for_mode(wl_mode);
+                for m in conn.modes() {
+                    output.add_mode(WlMode::from(*m));
+                }
+                output.set_preferred(wl_mode);
 
-            let (phys_w, phys_h) = conn.size().unwrap_or((0, 0));
-            let output_name = format!("{:?}-{}", conn.interface(), conn.interface_id());
-            let output = Output::new(
-                output_name,
-                PhysicalProperties {
-                    size: (phys_w as i32, phys_h as i32).into(),
-                    subpixel: Subpixel::Unknown,
-                    make: "Unknown".into(),
-                    model: "Unknown".into(),
-                    serial_number: "Unknown".into(),
-                },
-            );
+                let key = (dev_id << 32) | (u32::from(*conn_handle) as u64);
+                let (ox, oy) = output_layout.get(&key).copied().unwrap_or((0, 0));
+                output.change_current_state(Some(wl_mode), None, None, Some((ox, oy).into()));
 
-            for m in conn.modes() {
-                output.add_mode(WlMode::from(*m));
+                pending.push(PendingOutputInit {
+                    crtc,
+                    mode,
+                    connector: conn.handle(),
+                    output,
+                    mode_size: (mode.size().0 as i32, mode.size().1 as i32),
+                    origin: (ox, oy),
+                    frame_callback_throttle,
+                    refresh_interval,
+                });
             }
-            output.set_preferred(wl_mode);
 
-            let key = (dev_id << 32) | (u32::from(conn.handle()) as u64);
-            let (ox, oy) = output_layout.get(&key).copied().unwrap_or((0, 0));
-            output.change_current_state(Some(wl_mode), None, None, Some((ox, oy).into()));
+            pending
+        };
 
-            pending.push(PendingOutputInit {
-                crtc,
-                mode,
-                connector: conn.handle(),
-                output,
-                mode_size: (mode.size().0 as i32, mode.size().1 as i32),
-                origin: (ox, oy),
-                frame_callback_throttle,
-                refresh_interval,
-            });
-        }
-
-        Ok(pending)
-    }
-
-    fn initialize_outputs(
-        pending: Vec<PendingOutputInit>,
-        drm_output_manager: &mut KmsOutputManager,
-        renderer: &mut GlesRenderer,
-        display_handle: &smithay::reexports::wayland_server::DisplayHandle,
-        event_loop_handle: &LoopHandle<'static, crate::backend::wayland::state::JwmWaylandState>,
-    ) -> Result<Vec<KmsOutputState>, KmsInitError> {
         let render_elements: DrmOutputRenderElements<GlesRenderer, SolidColorRenderElement> =
             DrmOutputRenderElements::default();
         let mut outputs: Vec<KmsOutputState> = Vec::new();
 
         for p in pending {
-            let drm_output = drm_output_manager
-                .lock()
-                .initialize_output::<_, SolidColorRenderElement>(
-                    p.crtc,
-                    p.mode,
-                    &[p.connector],
-                    &p.output,
-                    None,
-                    renderer,
-                    &render_elements,
-                )
-                .map_err(|e| KmsInitError::InitializeOutput(format!("{e}")))?;
-
             // Owned by the output state from here on, so a failed
             // construction or the replaced state's teardown withdraws it.
             let wl_output_global = OutputGlobal {
@@ -9643,6 +9067,19 @@ impl KmsState {
                 event_loop: event_loop_handle.clone(),
                 removal_grace: OUTPUT_GLOBAL_REMOVAL_GRACE,
             };
+
+            let drm_output = drm_output_manager
+                .lock()
+                .initialize_output::<_, SolidColorRenderElement>(
+                    p.crtc,
+                    p.mode,
+                    &[p.connector],
+                    &p.output,
+                    None,
+                    &mut renderer,
+                    &render_elements,
+                )
+                .map_err(|e| KmsInitError::InitializeOutput(format!("{e}")))?;
 
             // VRR is *not* asserted here any more. It used to be written
             // straight onto the CRTC property at init, which never survived:
@@ -9743,23 +9180,14 @@ impl KmsState {
             // `use_vrr` falls back to a modesetting test commit there and
             // leaves the surface with pending state, turning the next frame
             // into a full commit.
-            let vrr_support =
-                drm_output.with_compositor(|compositor| compositor.vrr_supported(p.connector));
-            let vrr_supported_without_modeset = matches!(
-                vrr_support,
-                Ok(smithay::backend::drm::VrrSupport::Supported)
-            );
+            let vrr_supported_without_modeset = drm_output
+                .with_compositor(|compositor| compositor.vrr_supported(p.connector))
+                .is_ok_and(|support| {
+                    matches!(support, smithay::backend::drm::VrrSupport::Supported)
+                });
             // Smithay reads the CRTC's current `VRR_ENABLED` into its state
             // at surface creation; start the record from what it holds.
             let vrr_applied = drm_output.with_compositor(|compositor| compositor.vrr_enabled());
-            crate::backend::wayland_udev::output_management::init_adaptive_sync(
-                &p.output,
-                matches!(
-                    vrr_support,
-                    Ok(smithay::backend::drm::VrrSupport::NotSupported)
-                ) && drm_output.with_compositor(|c| !c.surface().is_legacy()),
-                vrr_applied,
-            );
             let output_params =
                 crate::backend::wayland_udev::color_management::params_for_output(&p.output);
             let (output_tf, output_ctm) = output_color_target(&output_params);
@@ -9773,15 +9201,9 @@ impl KmsState {
                 _wl_output_global: wl_output_global,
                 drm_output,
                 frame_pending: false,
-                redraw: kms_pacing::Redraw::default(),
-                desktop_damage: DesktopDamage::default(),
-                scanout: None,
-                confirmed_scanout: Default::default(),
-                decision: Default::default(),
                 frame_pending_boundary: None,
                 presentation_output_generation: next_presentation_identity(),
                 presentation_submission: None,
-                flips: FlipTracker::default(),
                 presentation_uncertain: false,
                 color_delivery_observation_uncertain: false,
                 color_delivery_retry_required: false,
@@ -9828,235 +9250,162 @@ impl KmsState {
             });
         }
 
-        Ok(outputs)
-    }
-
-    /// The live device owns DRM master, its notifier, and all current framebuffers.
-    pub(super) fn active_card(&self, id: u64, path: &Path) -> Option<&DrmDevice> {
-        let device = self.drm_output_manager.device();
-        (self.dev_path == path && self.dev_t() == id && device.is_active()).then_some(device)
-    }
-
-    fn invalidate_output_set(&mut self) {
-        self.fbo_presentation = None;
-        self.direct_presentation_waiting.clear();
-        self.presented_locked_frames.clear();
-        self.cancel_routed_screenshots();
-        self.prepared_color_delivery = None;
-        self.internalized_external_frame = None;
-        self.last_color_delivery_policy = None;
-        self.needs_render = true;
-    }
-
-    pub(super) fn session_suspended(&self) -> bool {
-        self.session_suspended
-    }
-
-    pub(super) fn suspend_session(
-        &mut self,
-        color_manager: Option<&crate::backend::wayland_udev::color_management::ColorManagerState>,
-    ) {
-        self.session_suspended = true;
-        self.retry_drm_at = None;
-        self.invalidate_output_set();
-        // libseat has already acknowledged the seat's revocation. A second
-        // DROP_MASTER on the same open file would race the incoming owner.
-        self.drm_output_manager
-            .device_mut()
-            .pause_after_master_revocation();
-        self.owns_scanout_color_state = false;
-        for index in 0..self.outputs.len() {
-            self.drop_hdr_claim(index, color_manager);
-            let out = &mut self.outputs[index];
-            if out.frame_pending {
-                out.cancel_pending_frame(false);
-            }
-            out.scanout = None;
-            out.confirmed_scanout.invalidate();
-            out.decision = Default::default();
-            out.color_delivery.invalidate();
-            out.send_frame_callbacks = false;
-            out.frame_callback_roots.clear();
-            out.frame_callback_visible.clear();
-            out.desktop_damage.invalidate();
+        if outputs.is_empty() {
+            return Err(KmsInitError::NoConnector);
         }
-    }
 
-    /// Reactivate the seat's original DRM file. Retaking the same device
-    /// through a second DrmDeviceFd would give two owners of the master lock.
-    /// Reset even on a retry following a partially failed modeset. Keep
-    /// rendering suspended until discovery and the color reset succeed.
-    pub(super) fn reactivate_device(&mut self) -> Result<(), KmsInitError> {
-        let device = self.drm_output_manager.device_mut();
-        device.activate(false).map_err(KmsInitError::DrmInit)?;
-        device.reset_state().map_err(KmsInitError::DrmInit)?;
-        Ok(())
-    }
+        // Cursor shape (theme) and size follow the `[appearance]` config, with
+        // the XCURSOR_THEME/XCURSOR_SIZE environment as a compatibility fallback.
+        let (cursor_theme_name, cursor_size) = crate::config::CONFIG.load().resolved_cursor();
+        let cursor_theme = CursorTheme::load(&cursor_theme_name);
+        log::info!("[cursor] theme={cursor_theme_name:?} size={cursor_size}px");
 
-    pub(super) fn resume_session(&mut self) -> Result<(), KmsInitError> {
-        let crtcs: Vec<_> = self.outputs.iter().map(|out| out.crtc).collect();
-        let connectors: Vec<_> = self.outputs.iter().map(|out| out.connector).collect();
-        Self::reset_scanout_color_properties(self.drm_output_manager.device(), &crtcs, &connectors)
-            .map_err(|error| {
-                KmsInitError::InitializeOutput(format!(
-                    "failed to establish neutral color on session activation: {error}"
-                ))
-            })?;
-        self.owns_scanout_color_state = true;
-        for out in &mut self.outputs {
-            // reset_state disabled the old planes synchronously. The next
-            // frame must reprogram the mode, full plane state and color.
-            out.drm_output.prepare_color_transition();
-            out.presentation_output_generation = next_presentation_identity();
-            out.presentation_uncertain = false;
-            out.color_delivery_observation_uncertain = false;
-            out.color_delivery_retry_required = true;
-            out.desired_color_generation = out.applied_color_generation.wrapping_add(1);
-            out.client_gamma_pending = out.client_gamma.is_some();
-            out.last_hardware_pair_active = false;
-            out.last_software_region_planned = false;
-            out.vrr.attempt = None;
-            out.redraw = Default::default();
-            out.flips = Default::default();
-            out.confirmed_scanout = Default::default();
-            out.last_vblank = None;
-            out.last_vblank_received_at = None;
-        }
-        self.last_presentation_time = None;
-        self.session_started_ns = monotonic_ns();
-        self.session_suspended = false;
-        self.needs_render = true;
-        Ok(())
-    }
+        crate::backend::compositor_common::companion_scene::presentation_route(Vec::new(), false);
+        let handle: KmsHandle = Rc::new(RefCell::new(KmsState {
+            dev_path: dev_path.to_path_buf(),
+            drm_device_fd: fd.clone(),
+            registration_token: None,
+            flush_tx,
+            flush_pending,
+            drm_output_manager,
+            gbm,
+            renderer,
+            needs_render: true,
+            compositor_texture_cache: None,
+            fbo_presentation: None,
+            direct_presentation_waiting: Vec::new(),
+            capture_texture_cache: None,
+            compositor_texture_keepalive: Vec::new(),
+            background_id: Id::new(),
 
-    /// A seat can lose DRM master before calloop dispatches PauseSession.
-    /// Give that notification a chance to cancel recovery before trying to
-    /// acquire master again. A persistent failure cannot spin the frame loop.
-    pub(super) fn retry_drm_access(&mut self) {
-        let Some(deadline) = self.retry_drm_at else {
-            return;
-        };
-        if self.session_suspended || std::time::Instant::now() < deadline {
-            return;
-        }
-        match self.drm_output_manager.lock().activate(false) {
-            Ok(()) => {
-                self.retry_drm_at = None;
-                self.needs_render = true;
-            }
-            Err(error) => {
-                self.retry_drm_at =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
-                log::warn!("{}: {error:?}", renderer_ctx("reactivate DRM backend"));
-            }
-        }
-    }
+            cursor_theme,
+            cursor_theme_name,
+            cursor_size,
+            cursor_images: HashMap::new(),
+            cursor_cache: HashMap::new(),
+            cursor_cache_generation: 0,
 
-    /// Reconcile connectors on the live DRM master. Opening a second handle
-    /// while this manager owns framebuffer ids can fail property discovery,
-    /// and dropping a second seat handle can release this one's mastership.
-    /// A disconnected last head leaves the device ready for the next plug.
-    pub(super) fn refresh_connectors(
-        &mut self,
-        dev_id: u64,
-        output_layout: &std::collections::HashMap<u64, (i32, i32)>,
-        replaced: &HashSet<String>,
-        display_handle: &smithay::reexports::wayland_server::DisplayHandle,
-        event_loop_handle: LoopHandle<'static, crate::backend::wayland::state::JwmWaylandState>,
-    ) -> Result<bool, KmsInitError> {
-        // The policy scan has just force-probed these connectors on this fd.
-        let pending = Self::scan_output_candidates(
-            self.drm_output_manager.device(),
-            dev_id,
-            output_layout,
-            &self.outputs,
-            false,
-        )?;
-        let order: Vec<_> = pending.iter().map(|p| p.connector).collect();
-        let keep: HashSet<_> = self
-            .outputs
-            .iter()
-            .filter(|out| {
-                !replaced.contains(&out.output_name)
-                    && !out.drm_mode_uncertain
-                    && pending.iter().any(|p| {
-                        p.connector == out.connector
-                            && p.crtc == out.crtc
-                            && output_can_survive_hotplug(&out.output, &p.output)
-                    })
+            cursor_fallback_body_ids: (0..CURSOR_RECTS.len()).map(|_| Id::new()).collect(),
+            cursor_fallback_shadow_ids: (0..CURSOR_RECTS.len()).map(|_| Id::new()).collect(),
+
+            screenshot_requests: Default::default(),
+            routed_screenshots: Default::default(),
+            screencopy_pending: None,
+            image_capture_pending: None,
+            capture_counters: None,
+
+            outputs,
+            screencopy_offscreen: None,
+            image_capture_toplevel_offscreen: None,
+            last_presentation_time: None,
+            last_direct_scanout_outputs: Vec::new(),
+            last_presentation_outputs: Vec::new(),
+            previous_presentation_outputs: Vec::new(),
+            driver_supports_async_flip,
+            driver_supports_monotonic_timestamp,
+            // Construction has not established the neutral hardware baseline
+            // yet. Even though the event loop cannot dispatch this handle until
+            // `new` returns, keep the invariant explicit in the state itself.
+            color_pipeline_delivery_blocked: true,
+            prepared_color_delivery: None,
+            color_delivery_policy_sequence: 0,
+            color_delivery_generation: 0,
+            last_color_delivery_policy: None,
+            internalized_external_frame: None,
+            owns_scanout_color_state: false,
+            presented_locked_frames: Vec::new(),
+        }));
+
+        let handle_clone = handle.clone();
+        let token = event_loop_handle
+            .insert_source(notifier, move |event, metadata, state| match event {
+                DrmEvent::VBlank(crtc) => {
+                    let presented = {
+                        let mut kms = handle_clone.borrow_mut();
+                        kms.on_vblank(
+                            crtc,
+                            metadata,
+                            state.color_manager.as_ref(),
+                            state.presentation_generation,
+                        );
+                        kms.take_presented_locked_frames()
+                    };
+                    for (output_name, epoch) in presented {
+                        state.note_locked_frame_presented(&output_name, epoch);
+                    }
+                }
+                DrmEvent::Error(err) => {
+                    log::warn!("{}: {err:?}", renderer_ctx("process DRM event"));
+                }
             })
-            .map(|out| out.connector)
-            .collect();
-        if keep.len() == self.outputs.len() && keep.len() == pending.len() {
-            return Ok(false);
+            .map_err(|error| {
+                KmsInitError::InitializeOutput(format!("failed to register DRM notifier: {error}"))
+            })?;
+
+        handle.borrow_mut().registration_token = Some(token);
+
+        // Do not inherit a previous DRM master's color blobs under an empty
+        // userspace tracker. This is deliberately the constructor's final
+        // fallible hardware step and one all-output transaction:
+        // `maybe_reinit_kms` keeps the old KMS state alive until construction
+        // succeeds, so a partial reset would make its next framebuffer use the
+        // wrong domain. Only the CRTCs/connectors selected and initialized
+        // above are touched. DEGAMMA is reset because an inherited decoder
+        // changes the input domain; HDR_OUTPUT_METADATA is reset because an
+        // inherited output signal would make the sink reinterpret safe sRGB.
+        let reset_result = {
+            let mut state = handle.borrow_mut();
+            let crtcs: Vec<_> = state.outputs.iter().map(|output| output.crtc).collect();
+            let connectors: Vec<_> = state
+                .outputs
+                .iter()
+                .map(|output| output.connector)
+                .collect();
+            let mgr = state.drm_output_manager.lock();
+            Self::reset_scanout_color_properties(mgr.device(), &crtcs, &connectors)
+        };
+        let cleared = match reset_result {
+            Ok(cleared) => cleared,
+            Err(error) => {
+                // Remove the callback's strong Rc before returning. Because
+                // owns_scanout_color_state is still false, dropping this failed
+                // construction cannot retry the reset and mutate color state
+                // still tracked by the old live KMS instance.
+                if let Some(token) = handle.borrow_mut().registration_token.take() {
+                    let _ = event_loop_handle.remove(token);
+                }
+                return Err(KmsInitError::InitializeOutput(format!(
+                    "failed to establish neutral scanout color state: {error}"
+                )));
+            }
+        };
+        {
+            let mut state = handle.borrow_mut();
+            state.owns_scanout_color_state = true;
+            state.color_pipeline_delivery_blocked = false;
+        }
+        if cleared > 0 {
+            log::info!(
+                "[kms-cm] reset {cleared} inherited DEGAMMA_LUT/CTM/GAMMA_LUT/HDR_OUTPUT_METADATA/Colorspace properties"
+            );
         }
 
-        // The old frame's proof and color plan refer to the old output set.
-        // Pending submissions on surviving CRTCs keep their own userdata and
-        // must still be retired by the matching DRM event.
-        self.invalidate_output_set();
-        let retired: Vec<_> = self
-            .outputs
-            .extract_if(.., |out| !keep.contains(&out.connector))
-            .collect();
-        for out in &mut self.outputs {
-            out.desktop_damage.invalidate();
-            out.redraw.deferred = false;
-        }
-        Self::release_output_colors(
-            &mut self.drm_output_manager,
-            &retired,
-            self.owns_scanout_color_state,
-        );
-        // Release CRTCs before initializing their replacements, outside the
-        // manager lock. DrmOutput::drop takes that same lock.
-        drop(retired);
-        let first_origin = pending.first().map_or((0, 0), |p| p.origin);
-        let fresh = Self::initialize_outputs(
-            pending
-                .into_iter()
-                .filter(|p| !keep.contains(&p.connector))
-                .collect(),
-            &mut self.drm_output_manager,
-            &mut self.renderer,
-            display_handle,
-            &event_loop_handle,
-        )?;
-        if !fresh.is_empty() && !self.session_suspended {
-            // A new signal must start neutral without disturbing the live
-            // gamma ramps, CTMs or HDR claims on any surviving connector.
-            let crtcs: Vec<_> = fresh.iter().map(|out| out.crtc).collect();
-            let connectors: Vec<_> = fresh.iter().map(|out| out.connector).collect();
-            Self::reset_scanout_color_properties(
-                self.drm_output_manager.device(),
-                &crtcs,
-                &connectors,
-            )
-            .map_err(|error| {
-                KmsInitError::InitializeOutput(format!(
-                    "failed to establish neutral color on new outputs: {error}"
-                ))
-            })?;
-        }
-        self.outputs.extend(fresh);
-        self.outputs.sort_by_key(|out| {
-            order
-                .iter()
-                .position(|&connector| connector == out.connector)
-        });
-        // As at startup, pack a changed set left to right. Use the actual
-        // selected mode of each surviving output, even when it differs from
-        // the preferred mode in the discovery snapshot.
-        let mut origin = first_origin;
-        for out in &mut self.outputs {
-            if out.origin != origin {
-                out.origin = origin;
-                out.output
-                    .change_current_state(None, None, None, Some(origin.into()));
+        Ok(handle)
+    }
+
+    pub(super) fn probe_connectors(&mut self) {
+        let manager = self.drm_output_manager.lock();
+        let device = manager.device();
+        match device.resource_handles() {
+            Ok(resources) => {
+                for &connector in resources.connectors() {
+                    if let Err(error) = device.get_connector(connector, true) {
+                        log::debug!("failed to reprobe DRM connector {connector:?}: {error}");
+                    }
+                }
             }
-            origin.0 = origin.0.saturating_add(out.mode_size.0.max(1));
+            Err(error) => log::debug!("failed to enumerate DRM connectors for reprobe: {error}"),
         }
-        Ok(true)
     }
 
     pub(super) fn native_presentation_supported(&self) -> bool {
@@ -10070,9 +9419,7 @@ impl KmsState {
     pub(super) fn render_if_needed(
         &mut self,
         state: &crate::backend::wayland::state::JwmWaylandState,
-        cursor_override: Option<StdCursorKind>,
-        cursor_motion: bool,
-        primary_repaint: Option<PrimaryRepaint>,
+        cursor_kind: StdCursorKind,
         compositor: Option<&super::super::compositor::WaylandCompositor>,
         builtin_session_lock_shield: bool,
     ) {
@@ -10092,26 +9439,10 @@ impl KmsState {
         // must be answered even when nothing on screen needs a frame.
         self.fail_unservable_output_captures(&state.soft_disabled_outputs);
         self.poll_routed_screenshots(&state.soft_disabled_outputs);
-        // A client commit, policy damage or retry always replaces the
-        // desktop identity, including when it arrives with pointer motion.
-        let desktop_changed = self.needs_render;
-        let fresh = self.needs_render || cursor_motion || primary_repaint.is_some();
-        let ready_deferred = || {
-            self.outputs.iter().any(|out| {
-                out.redraw.deferred && !out.frame_pending && Self::output_participates(out, state)
-            })
-        };
-        if self.color_pipeline_delivery_blocked || (!fresh && !ready_deferred()) {
+        if !self.needs_render || self.color_pipeline_delivery_blocked {
             return;
         }
-        if primary_repaint.is_some() {
-            // Only raw client elements may be used for this submission.
-            // Even a refused import requires a fresh desktop before fallback.
-            self.desktop_stale = true;
-        } else if self.desktop_stale && compositor.is_some() {
-            self.needs_render = true;
-            return;
-        }
+
         // A disabled effects compositor still has a concrete, diagnosable
         // encoded-sRGB delivery path even though no color-policy refresh ran.
         // Force replacement of a plan retained from the last composited frame.
@@ -10126,7 +9457,7 @@ impl KmsState {
         // actually internalized into its output texture (pinned to that exact
         // texture by id+generation), so a staged class is never drawn twice
         // and a texture without the staged content is never skipped.
-        let mut external_plan = self.external_element_color_plan(state, cursor_override);
+        let mut external_plan = self.external_element_color_plan(state);
         if let Some(compositor) = compositor
             && let Some(frame) = self.internalized_external_frame
         {
@@ -10137,25 +9468,19 @@ impl KmsState {
             );
         }
 
+        self.last_direct_scanout_outputs.clear();
+        self.previous_presentation_outputs = std::mem::take(&mut self.last_presentation_outputs);
         // One lock per frame, not one per output: the render body has an
         // explicit no-allocation, no-churn contract.
         let tearing_control_enabled = state.tearing_hints.is_some();
-        let (vrr_configured, allow_async_flip, fullscreen_unredirect, direct_scanout_enabled) = {
-            let config = crate::config::CONFIG.load();
-            let b = config.behavior();
-            (
-                b.vrr_enabled,
-                b.wayland_allow_async_flip,
-                b.fullscreen_unredirect,
-                b.direct_scanout_enabled,
-            )
-        };
+        let vrr_configured = crate::config::CONFIG.load().behavior().vrr_enabled;
         // Same rule: the IME anchors are global — they are built from the
         // parent window's geometry, never from the output's — so they are
         // resolved once per frame. Per output they cost a `Vec` and a
         // `WlSurface` clone per popup, on every output, for as long as a
         // candidate window is up.
         let im_popups = state.im_popup_positions();
+        let mut any_skipped = false;
         let mut any_failed = false;
         let single_presentation_output = self.outputs.len() == 1;
         let direct_presentation_roots = self.direct_presentation_roots(state, compositor.is_none());
@@ -10180,17 +9505,6 @@ impl KmsState {
             valid
         });
         for out_idx in 0..self.outputs.len() {
-            if primary_repaint.is_some_and(|update| {
-                self.outputs[out_idx].presentation_output_generation != update.output_generation
-            }) {
-                continue;
-            }
-            // Invalidate before any skip. When the busy head resumes with
-            // no new input it must draw the latest scene even if the same
-            // texture allocation was reused by a faster head.
-            if desktop_changed || primary_repaint.is_some() {
-                self.outputs[out_idx].desktop_damage.invalidate();
-            }
             // Outputs marked soft-disabled by wlr-output-management
             // `disable_head` Apply stop receiving frames but keep their
             // DrmOutput alive so a later `enable_head` Apply can resume.
@@ -10215,29 +9529,15 @@ impl KmsState {
                 // to the modeset test and leave pending state behind for the
                 // wake-up frame. The row reports what took last, and the
                 // policy re-applies on the first presenting frame.
-                self.outputs[out_idx].redraw.deferred = false;
-                self.outputs[out_idx].desktop_damage.invalidate();
-                self.outputs[out_idx].scanout = Some((false, "output not presenting"));
-                self.outputs[out_idx].confirmed_scanout.invalidate();
-                self.outputs[out_idx].decision = kms_flip::Decision {
-                    asked: false,
-                    blocker: Some(PresentationBlocker::OutputNotPresenting),
-                };
+                self.record_skipped_presentation(out_idx, PresentationBlocker::OutputNotPresenting);
                 continue;
             }
-            // The plan is aligned with the output list. A deferred scene
-            // must still resume even if the pointer has since left it.
-            let Some(external_output) = external_plan.output(out_idx) else {
-                continue;
-            };
-            let cursor_visible = external_output.shows(ExternalElementClass::Cursor);
-            let head = &mut self.outputs[out_idx];
-            let changed = desktop_changed
-                || primary_repaint.is_some()
-                || (cursor_motion && head.desktop_damage.cursor_damage(cursor_visible));
-            if !head.redraw.take(changed, head.frame_pending) {
+            let frame_pending = self.outputs[out_idx].frame_pending;
+            if frame_pending {
+                any_skipped = true;
                 // Nothing about this output changed; repeat last frame's
                 // verdict rather than dropping it out of the report.
+                self.repeat_last_presentation(out_idx);
                 continue;
             }
             if self.outputs[out_idx].presentation_uncertain {
@@ -10245,10 +9545,17 @@ impl KmsState {
                 // commit on this output while a canceled flip can race it.
                 // Other outputs can keep making progress.
                 any_failed = true;
+                self.repeat_last_presentation(out_idx);
                 continue;
             }
             let color_delivery_retry_required = self.outputs[out_idx].color_delivery_retry_required;
             let manual_surface_path = compositor.is_none();
+            // The plan is aligned with `self.outputs` by index; the early
+            // continue above already established this output participates.
+            let Some(external_output) = external_plan.output(out_idx) else {
+                continue;
+            };
+
             let scale: Scale<f64> = self.outputs[out_idx]
                 .output
                 .current_scale()
@@ -10282,12 +9589,11 @@ impl KmsState {
             // an unrepresentable coordinate contributes a blocker but no
             // placement, so nothing is drawn for it.
             if external_output.assembles(ExternalElementClass::Cursor)
-                && let FrameCursor::Named(cursor_kind) = external_plan.cursor
                 && let Some((cursor_x, cursor_y)) = external_output.cursor_position
             {
                 // Approximate a cursor scale factor from the output scale.
                 let cursor_scale = scale.x.max(1.0).ceil() as u32;
-                let cursor_bitmap = self.cursor_bitmaps.bitmap(cursor_kind, cursor_scale);
+                let cursor_bitmap = self.cursor_bitmap(cursor_kind, cursor_scale);
 
                 if let Some(bitmap) = cursor_bitmap.as_ref() {
                     let loc: Point<i32, Physical> =
@@ -10353,25 +9659,6 @@ impl KmsState {
             )]
             let mut visible_surfaces: HashSet<wayland_server::Weak<WlSurface>> = HashSet::new();
             let mut frame_roots: Vec<WlSurface> = Vec::new();
-
-            // Client cursor trees participate in visibility and callbacks
-            // exactly like other surfaces. Keep them outside the trusted
-            // software-cursor prefix used for presentation feedback proofs.
-            if external_output.shows(ExternalElementClass::Cursor)
-                && let FrameCursor::Surface(client) = &external_plan.cursor
-                && let Some((x, y)) = external_output.cursor_position
-            {
-                client.enter(&out.output, &mut frame_roots, &mut visible_surfaces);
-                if external_output.assembles(ExternalElementClass::Cursor) {
-                    let pos = (x.saturating_sub(ox), y.saturating_sub(oy));
-                    elements.extend(
-                        client
-                            .elements(&mut self.renderer, pos, scale)
-                            .into_iter()
-                            .map(KmsRenderElement::Surface),
-                    );
-                }
-            }
 
             if state.session_locked {
                 if external_output.assembles(ExternalElementClass::SessionLock)
@@ -10552,6 +9839,86 @@ impl KmsState {
             // Respect both direct-scanout controls. `fullscreen_unredirect`
             // keeps parity with the X11 fullscreen bypass, while
             // `direct_scanout_enabled` is the explicit KMS fast-path gate.
+            let (fullscreen_unredirect, direct_scanout_enabled) = {
+                let cfg = crate::config::CONFIG.load();
+                let behavior = cfg.behavior();
+                (
+                    behavior.fullscreen_unredirect,
+                    behavior.direct_scanout_enabled,
+                )
+            };
+            let system_ui_active = compositor.as_ref().is_some_and(|c| c.has_system_ui());
+            let recording_requires_composition = compositor
+                .as_ref()
+                .is_some_and(|c| c.recording_requires_composition());
+            let compositor_effect_reason = compositor
+                .as_ref()
+                .and_then(|c| c.direct_scanout_block_reason(output_rect_global_physical));
+            let (direct_scanout_policy_eligible, direct_scanout_policy_reason) =
+                if recording_requires_composition {
+                    (
+                        false,
+                        "recording or recording-region overlay requires composition".to_string(),
+                    )
+                } else if system_ui_active {
+                    (false, "JWM system UI requires composition".to_string())
+                } else if !direct_scanout_enabled {
+                    (false, "direct_scanout_enabled disabled".to_string())
+                } else if !fullscreen_unredirect {
+                    (false, "fullscreen_unredirect disabled".to_string())
+                } else if let Some(reason) = compositor_effect_reason {
+                    (false, reason.to_string())
+                } else if !elements.is_empty() {
+                    (
+                        false,
+                        "cursor or overlay/layer surface requires composition".to_string(),
+                    )
+                } else if state.window_stack.len() != 1 {
+                    (
+                        false,
+                        format!(
+                            "expected exactly 1 stacked window, got {}",
+                            state.window_stack.len()
+                        ),
+                    )
+                } else {
+                    let win = state.window_stack[0];
+                    let fullscreen = state
+                        .window_is_fullscreen
+                        .get(&win)
+                        .copied()
+                        .unwrap_or(false);
+                    let mapped = state.mapped_windows.contains(&win);
+                    if fullscreen && mapped {
+                        (true, "eligible".to_string())
+                    } else if !mapped {
+                        (false, format!("window {:?} is not mapped", win))
+                    } else {
+                        (false, format!("window {:?} is not fullscreen", win))
+                    }
+                };
+            let direct_scanout_eligible = direct_scanout_allowed_for_color_retry(
+                direct_scanout_policy_eligible,
+                color_delivery_retry_required,
+            );
+            let direct_scanout_reason =
+                if direct_scanout_policy_eligible && !direct_scanout_eligible {
+                    "color-delivery observation retry requires one composited frame".to_string()
+                } else {
+                    direct_scanout_policy_reason
+                };
+            self.last_direct_scanout_outputs
+                .push(crate::backend::api::DirectScanoutOutputStatus {
+                    output_name: out.output_name.clone(),
+                    eligible: direct_scanout_eligible,
+                    reason: direct_scanout_reason,
+                });
+
+            // Presentation policy. Whether a fullscreen client *covers* this
+            // output is a containment test, deliberately not the
+            // direct-scanout verdict: that one is global in its window test
+            // and false whenever a cursor is up, and neither of those is a
+            // reason to change a refresh rate.
             let covering_window = covering_window_in(&state.window_stack, |win| {
                 state.mapped_windows.contains(&win)
                     && state
@@ -10560,113 +9927,35 @@ impl KmsState {
                         .copied()
                         .unwrap_or(false)
                     && state.window_geometry.get(&win).is_some_and(|geo| {
-                        output_coverage(*geo, (ox, oy), (out_w, out_h)) == OutputCoverage::Covers
+                        rect_overlaps_output(
+                            (geo.x, geo.y),
+                            (
+                                i32::try_from(geo.w).unwrap_or(i32::MAX),
+                                i32::try_from(geo.h).unwrap_or(i32::MAX),
+                            ),
+                            self.outputs[out_idx].origin,
+                            self.outputs[out_idx].mode_size,
+                        )
                     })
             });
-            let system_ui_active = compositor.as_ref().is_some_and(|c| c.has_system_ui());
-            let recording_requires_composition = compositor
-                .as_ref()
-                .is_some_and(|c| c.recording_requires_composition());
-            let compositor_effect_reason = compositor.as_ref().and_then(|c| {
-                c.output_scanout_block_reason(
-                    output_rect_global_physical,
-                    Some(covering_window?.raw()),
-                )
+            let client_asked_to_tear = state.tearing_hints.as_ref().is_some_and(|hints| {
+                covering_window.is_some_and(|win| {
+                    state.surface_for_window(win).is_some_and(|surface| {
+                        crate::backend::wayland_udev::tearing_control::committed_hint(
+                            hints,
+                            &surface.id(),
+                        ) == crate::backend::wayland_udev::tearing_control::TearingHint::Async
+                    })
+                })
             });
-            let (direct_scanout_policy_eligible, direct_scanout_policy_reason) =
-                if state.session_locked || builtin_session_lock_shield || out.drm_mode_uncertain {
-                    (false, "session lock or uncertain display mode")
-                } else if recording_requires_composition {
-                    (
-                        false,
-                        "recording or recording-region overlay requires composition",
-                    )
-                } else if system_ui_active {
-                    (false, "JWM system UI requires composition")
-                } else if !direct_scanout_enabled {
-                    (false, "direct_scanout_enabled disabled")
-                } else if !fullscreen_unredirect {
-                    (false, "fullscreen_unredirect disabled")
-                } else if covering_window.is_none() {
-                    (false, "no mapped fullscreen window covers output")
-                } else if let Some(reason) = compositor_effect_reason {
-                    (false, reason)
-                } else if !elements.is_empty() {
-                    (
-                        false,
-                        "cursor or overlay/layer surface requires composition",
-                    )
-                } else if covering_window.is_some_and(|candidate| {
-                    scanout_stack_obstructed(
-                        &state.window_stack,
-                        candidate,
-                        compositor.is_some(),
-                        |win| {
-                            state.mapped_windows.contains(&win).then(|| {
-                                state
-                                    .window_geometry
-                                    .get(&win)
-                                    .map_or(OutputCoverage::Unknown, |geo| {
-                                        output_coverage(*geo, (ox, oy), (out_w, out_h))
-                                    })
-                            })
-                        },
-                    )
-                }) {
-                    (
-                        false,
-                        "another mapped window may cover the fullscreen surface",
-                    )
-                } else if !state.popups.is_empty() || !im_popups.is_empty() {
-                    (false, "popup requires composition")
-                } else if let Some(reason) = covering_window.and_then(|win| {
-                    committed_primary_blocker(state, win, &self.outputs[out_idx], self.scanout_node)
-                }) {
-                    (false, reason)
-                } else {
-                    (true, "eligible")
-                };
-            let direct_scanout_eligible = direct_scanout_allowed_for_color_retry(
-                direct_scanout_policy_eligible,
-                color_delivery_retry_required,
-            );
-            let direct_scanout_reason =
-                if direct_scanout_policy_eligible && !direct_scanout_eligible {
-                    "color-delivery observation retry requires one composited frame"
-                } else {
-                    direct_scanout_policy_reason
-                };
-            self.outputs[out_idx].scanout = Some((direct_scanout_eligible, direct_scanout_reason));
-            if primary_repaint.is_some_and(|update| {
-                !direct_scanout_eligible || covering_window != Some(update.window)
-            }) {
-                // Policy changed during update. Leave callbacks with the
-                // current surface and retry via a new compositor frame.
-                any_failed = true;
-                break;
-            }
-
-            // A committed hint belongs to the actual surface, not a window
-            // number shared by its toplevel, subsurfaces and popups.
-            let covering_surface = covering_window.and_then(|win| state.surface_for_window(win));
-            let hinted_surface = state.tearing_hints.as_ref().and_then(|hints| {
-                use crate::backend::wayland_udev::tearing_control::{TearingHint, committed_hint};
-                let surface = covering_surface.as_ref()?;
-                (committed_hint(hints, &surface.id()) == TearingHint::Async)
-                    .then(|| Id::from_wayland_resource(surface))
-            });
-            self.outputs[out_idx]
-                .flips
-                .observe_hint(hinted_surface.as_ref());
-            let client_asked_to_tear = hinted_surface.is_some();
             let out = &self.outputs[out_idx];
             // `vrr_supported` walks the connector's properties and rebuilds
             // its whole info struct — two ioctls with allocations, for an
             // answer that only changes on hotplug. It is probed once at init.
             let vrr_supported_without_modeset = out.vrr_supported_without_modeset;
-            let (commit_pending, submission_supports_async_flip) = out
+            let commit_pending = out
                 .drm_output
-                .with_compositor(|c| (c.surface().commit_pending(), !c.surface().is_legacy()));
+                .with_compositor(|compositor| compositor.surface().commit_pending());
             let evidence = PresentationEvidence {
                 vrr_configured,
                 vrr_supported_without_modeset,
@@ -10678,25 +9967,11 @@ impl KmsState {
                 color_delivery_retry_required,
                 commit_pending,
                 output_presenting: true,
-                submission_supports_async_flip,
-                allow_async_flip,
+                submission_supports_async_flip: SUBMISSION_SUPPORTS_ASYNC_FLIP,
                 vrr_override: out.vrr_override,
             };
             let mut plan = presentation_plan(&evidence);
             if self.apply_vrr(out_idx, plan.vrr) {
-                let out = &self.outputs[out_idx];
-                if crate::backend::wayland_udev::output_management::update_adaptive_sync(
-                    &out.output,
-                    out.vrr.applied,
-                ) && state.output_management.as_ref().is_some_and(|manager| {
-                    manager.refresh(
-                        &state.display_handle,
-                        &state.outputs,
-                        &state.soft_disabled_outputs,
-                    )
-                }) {
-                    state.request_client_flush();
-                }
                 // An attempt can leave the surface with pending state (the
                 // modeset fallback whose restore failed), and the evidence
                 // above was read before it. The row must name the submission
@@ -10711,16 +9986,19 @@ impl KmsState {
                     });
                 }
             }
+            let out = &self.outputs[out_idx];
+            self.last_presentation_outputs
+                .push(crate::backend::api::PresentationOutputStatus {
+                    output_name: out.output_name.clone(),
+                    client_asked_to_tear,
+                    // What took, not what was asked for: a refused `use_vrr`
+                    // is cached so it is not retried, and reading that cache
+                    // as the outcome said `true` for the rest of the session.
+                    vrr: out.vrr.applied,
+                    tearing: plan.tearing,
+                    blocker: plan.blocker.map(|blocker| blocker.wire_name().to_string()),
+                });
             let out = &mut self.outputs[out_idx];
-            // Empty frames, render errors and failed submissions never
-            // advertise speculative success. Update only after queueing.
-            out.decision = kms_flip::Decision {
-                asked: client_asked_to_tear,
-                blocker: Some(
-                    plan.blocker
-                        .unwrap_or(PresentationBlocker::FrameNotSubmitted),
-                ),
-            };
 
             let use_compositor = compositor.is_some() && !direct_scanout_eligible;
 
@@ -10789,25 +10067,31 @@ impl KmsState {
                 // Position is output-relative: subtract the output's global origin so each
                 // output sees the correct slice of the single full-screen FBO.
                 compositor_element_index = Some(elements.len());
-                let (desktop_id, reused) = out.desktop_damage.for_frame(
-                    comp.output_texture_id(),
-                    comp.output_texture_generation(),
-                    !desktop_changed,
-                    cursor_visible,
-                );
-                if reused {
-                    out.redraw.cursor_reuses = out.redraw.cursor_reuses.saturating_add(1);
-                }
                 elements.push(Self::compositor_frame_element(
                     &self.renderer,
                     output_tex,
                     (ox, oy),
-                    desktop_id,
                 ));
             } else {
                 // smithay's try_assign_overlay_plane only considers Kind::ScanoutCandidate
                 // elements; the kernel atomic test still has final say.
-                let overlay_candidate_window = covering_window.filter(|_| direct_scanout_eligible);
+                let overlay_candidate_window = if fullscreen_unredirect && direct_scanout_enabled {
+                    let mut fs = None;
+                    for w in &state.window_stack {
+                        if state.mapped_windows.contains(w)
+                            && state.window_is_fullscreen.get(w).copied().unwrap_or(false)
+                        {
+                            if fs.is_some() {
+                                fs = None;
+                                break;
+                            }
+                            fs = Some(*w);
+                        }
+                    }
+                    fs
+                } else {
+                    None
+                };
                 for win in state.window_stack.iter().rev() {
                     if !state.mapped_windows.contains(win) {
                         continue;
@@ -11167,12 +10451,8 @@ impl KmsState {
                     internal_format,
                     generation,
                 );
-                let capture_element = Self::compositor_frame_element(
-                    &self.renderer,
-                    capture_tex,
-                    (ox, oy),
-                    Id::new(),
-                );
+                let capture_element =
+                    Self::compositor_frame_element(&self.renderer, capture_tex, (ox, oy));
                 swapped_compositor_element = Some(std::mem::replace(
                     &mut elements[element_index],
                     capture_element,
@@ -11338,37 +10618,23 @@ impl KmsState {
                 out.drm_output.reset_buffers();
             }
             let output_generation = out.presentation_output_generation;
-            let fbo_for_output = fbo_presentation
-                .as_ref()
-                .and_then(|proof| proof.output())
-                .is_some_and(|route| route.generation == output_generation);
+            let fbo_for_output = use_compositor
+                && fbo_presentation
+                    .as_ref()
+                    .and_then(|proof| proof.output())
+                    .is_some_and(|route| route.generation == output_generation);
             let direct_for_output = !use_compositor
                 && direct_presentation_roots
                     .iter()
                     .any(|root| root.output_generation == output_generation);
-            let approved_primary = covering_surface
-                .as_ref()
-                .filter(|_| direct_scanout_eligible)
-                .and_then(|surface| {
-                    imported_primary_format(
-                        &mut self.renderer,
-                        &elements,
-                        surface,
-                        self.scanout_node,
-                    )
-                });
-            if primary_repaint.is_some() && approved_primary.is_none() {
-                any_failed = true;
-                break;
-            }
-            let frame_flags = frame_flags_for_color_delivery(
-                color_delivery_retry_required,
-                manual_surface_path,
-                approved_primary,
-                out.swapchain_fourcc,
+            let frame_flags = presentation_proof_frame_flags(
+                frame_flags_for_color_delivery(
+                    color_delivery_retry_required,
+                    manual_surface_path,
+                    direct_scanout_eligible,
+                ),
+                fbo_for_output || direct_for_output,
             );
-            let frame_flags =
-                presentation_proof_frame_flags(frame_flags, fbo_for_output || direct_for_output);
 
             match out.drm_output.render_frame(
                 &mut self.renderer,
@@ -11377,18 +10643,6 @@ impl KmsState {
                 frame_flags,
             ) {
                 Ok(res) => {
-                    // Smithay cannot attach a native fence on every driver.
-                    // Never submit an unfinished swapchain buffer in that case.
-                    if !res.is_empty
-                        && res.needs_sync()
-                        && let PrimaryPlaneElement::Swapchain(primary) = &res.primary_element
-                        && let Err(error) = primary.sync.wait()
-                    {
-                        log::warn!("{}: {error:?}", renderer_ctx("wait for DRM frame"));
-                        out.drm_output.reset_buffers();
-                        any_failed = true;
-                        continue;
-                    }
                     // Render and callback extraction occur without dispatching
                     // another client commit. Direct surfaces use actual element
                     // states; the narrow FBO route consumes only the earlier
@@ -11439,49 +10693,9 @@ impl KmsState {
                         },
                     );
                     callbacks.append(&mut waited_callbacks);
-                    let client_direct_scanout = client_direct_scanout_presented(
-                        direct_scanout_eligible && approved_primary.is_some(),
-                        matches!(
-                            &res.primary_element,
-                            PrimaryPlaneElement::Element(element)
-                                if matches!(element, KmsRenderElement::Surface(_) | KmsRenderElement::PhysicalSurface(_))
-                                    && covering_surface.as_ref().is_some_and(|surface| element.id() == &Id::from_wayland_resource(surface))
-                                    && res.cursor_element.is_none()
-                                    && res.overlay_elements.is_empty()
-                                    && exclusive_zero_copy(&res.states, element.id())
-                        ),
-                    );
-                    let scanout_fallback = (direct_scanout_eligible && !client_direct_scanout)
-                        .then(|| {
-                            primary_fallback_reason(
-                                approved_primary.is_some(),
-                                covering_surface
-                                    .as_ref()
-                                    .and_then(|surface| res.states.element_render_state(surface))
-                                    .map(|state| state.presentation_state),
-                            )
-                        });
-                    // The import pass can own the only callback list by the
-                    // time the actual primary is known. A raw surface sampled
-                    // into Smithay's swapchain still reached the frame when
-                    // its attempted plane assignment was refused.
-                    if direct_rendered
-                        && direct_scanout_eligible
-                        && fbo_for_output
-                        && let Some(surface) = covering_surface.as_ref()
-                        && presentation_element_visible(&res.states, surface)
-                        && let Some(proof) = fbo_presentation.take()
-                    {
-                        callbacks.extend(proof.into_rendered_root_callbacks(
-                            state,
-                            surface,
-                            output_generation,
-                        ));
-                    }
                     let direct_feedback_count = callbacks.len();
                     let mut compositor_feedback_debug = None;
-                    if use_compositor
-                        && fbo_for_output
+                    if fbo_for_output
                         && let (Some(proof), Some(comp)) = (fbo_presentation.take(), compositor)
                     {
                         let local_target = proof
@@ -11548,10 +10762,27 @@ impl KmsState {
                             callbacks.extend(feedback);
                         }
                     }
+                    let queue_boundary = FrameQueueBoundary::now();
+                    let submission = Submission {
+                        output_generation: out.presentation_output_generation,
+                        serial: next_presentation_identity(),
+                    };
+                    let presentation = PresentationBatch::new(
+                        submission,
+                        queue_boundary.monotonic,
+                        callbacks,
+                        PresentationFeedbackCallback::discarded,
+                    );
+                    let client_direct_scanout = client_direct_scanout_presented(
+                        direct_scanout_eligible,
+                        matches!(
+                            &res.primary_element,
+                            PrimaryPlaneElement::Element(
+                                KmsRenderElement::Surface(_) | KmsRenderElement::PhysicalSurface(_)
+                            )
+                        ),
+                    );
                     if res.is_empty {
-                        callbacks
-                            .into_iter()
-                            .for_each(PresentationFeedbackCallback::discarded);
                         if out.color_delivery_retry_required {
                             // Keep the outer render wakeup armed and try again
                             // after resetting damage/buffer history.
@@ -11570,13 +10801,6 @@ impl KmsState {
                         continue;
                     }
 
-                    let primary = match &res.primary_element {
-                        PrimaryPlaneElement::Element(element) if client_direct_scanout => {
-                            Some(element.id())
-                        }
-                        _ => None,
-                    };
-
                     // Built only now, for the route actually taken. Both
                     // plans used to be assembled for every output on every
                     // frame — six owned strings each, plus the output-params
@@ -11592,61 +10816,12 @@ impl KmsState {
                             log::warn!(
                                 "[kms-cm] refusing framebuffer with invalid color properties: {error}"
                             );
-                            callbacks
-                                .into_iter()
-                                .for_each(PresentationFeedbackCallback::discarded);
                             any_failed = true;
                             continue;
                         }
                     };
                     let out = &mut self.outputs[out_idx];
-                    let companion = compositor
-                        .and_then(|comp| comp.companion_frame_evidence.clone())
-                        .map(|mut ticket| {
-                            ticket.body_drawn &= ticket.rect.is_some_and(|r| {
-                                r[0] < (ox + out_w) as f32
-                                    && r[1] < (oy + out_h) as f32
-                                    && r[0] + r[2] > ox as f32
-                                    && r[1] + r[3] > oy as f32
-                            });
-                            ticket
-                        });
-                    let request = out
-                        .flips
-                        .request(
-                            plan,
-                            hinted_surface.as_ref(),
-                            primary,
-                            std::time::Instant::now(),
-                        )
-                        .and_then(|()| {
-                            if !properties.is_empty()
-                                || out.desired_color_generation != out.applied_color_generation
-                            {
-                                Err(PresentationBlocker::ColorDeliveryRetryPending)
-                            } else {
-                                Ok(())
-                            }
-                        });
-
-                    // Sample only after color, companion and plane preparation.
-                    // Failed queues discard the callbacks with this framebuffer.
-                    let queue_boundary = FrameQueueBoundary::now();
-                    let submission = Submission {
-                        output_generation: out.presentation_output_generation,
-                        serial: next_presentation_identity(),
-                    };
-                    let presentation = PresentationBatch::new(
-                        submission,
-                        queue_boundary.monotonic,
-                        callbacks,
-                        PresentationFeedbackCallback::discarded,
-                    );
                     let frame_data = QueuedFrameData {
-                        scanout_window: covering_window
-                            .filter(|_| client_direct_scanout)
-                            .map(|id| id.raw()),
-                        scanout_fallback,
                         presentation: Some(presentation),
                         presentation_generation: state.presentation_generation,
                         color_transaction: Some(FrameColorTransaction {
@@ -11654,102 +10829,108 @@ impl KmsState {
                             hdr: out.installed_hdr_metadata_blob.is_some(),
                         }),
                         color_delivery,
-                        companion,
+                        companion: compositor
+                            .and_then(|comp| comp.companion_frame_evidence.clone())
+                            .map(|mut ticket| {
+                                ticket.body_drawn &= ticket.rect.is_some_and(|r| {
+                                    r[0] < (ox + out_w) as f32
+                                        && r[1] < (oy + out_h) as f32
+                                        && r[0] + r[2] > ox as f32
+                                        && r[1] + r[3] > oy as f32
+                                });
+                                ticket
+                            }),
                     };
-                    let result = if request.is_ok() {
-                        out.drm_output.queue_frame_prefer_async(frame_data)
-                    } else {
-                        out.drm_output
-                            .queue_frame_with_properties(frame_data, properties)
-                            .map(|()| FrameSubmission::Synchronous)
-                    };
-                    match result {
-                        Err(err) => {
-                            out.flips.queue_failed();
-                            let color_rejected = match &err {
-                                smithay::backend::drm::compositor::FrameError::DrmError(
-                                    smithay::backend::drm::DrmError::TestFailed(_),
-                                ) => true,
-                                smithay::backend::drm::compositor::FrameError::DrmError(
-                                    smithay::backend::drm::DrmError::Access(access),
-                                ) => {
-                                    color_commit_verdict_from_errno(access.source.raw_os_error())
-                                        == ColorCommitVerdict::DriverRefused
-                                }
-                                _ => false,
-                            };
-                            if color_rejected
-                                && out.desired_color_generation != out.applied_color_generation
-                            {
-                                out.scanout_color_commit_rejected = true;
-                                if out.installed_hdr_metadata_blob.is_some() {
-                                    out.hdr_connector_commit_rejected = true;
-                                }
+                    // The boundary was sampled before extracting this batch;
+                    // callbacks travel only with this exact framebuffer.
+                    if let Err(err) = out
+                        .drm_output
+                        .queue_frame_with_properties(frame_data, properties)
+                    {
+                        let color_rejected = match &err {
+                            smithay::backend::drm::compositor::FrameError::DrmError(
+                                smithay::backend::drm::DrmError::TestFailed(_),
+                            ) => true,
+                            smithay::backend::drm::compositor::FrameError::DrmError(
+                                smithay::backend::drm::DrmError::Access(access),
+                            ) => {
+                                color_commit_verdict_from_errno(access.source.raw_os_error())
+                                    == ColorCommitVerdict::DriverRefused
                             }
-                            any_failed = true;
-                            log::warn!("{}: {err:?}", renderer_ctx("queue DRM frame"));
-
-                            self.retry_drm_at = Some(
-                                std::time::Instant::now() + std::time::Duration::from_millis(250),
-                            );
-                            break;
+                            _ => false,
+                        };
+                        if color_rejected
+                            && out.desired_color_generation != out.applied_color_generation
+                        {
+                            out.scanout_color_commit_rejected = true;
+                            if out.installed_hdr_metadata_blob.is_some() {
+                                out.hdr_connector_commit_rejected = true;
+                            }
                         }
-                        Ok(outcome) => {
-                            if primary_repaint.is_some() && client_direct_scanout {
-                                out.redraw.direct_repaints =
-                                    out.redraw.direct_repaints.saturating_add(1);
+                        any_failed = true;
+                        log::warn!("{}: {err:?}", renderer_ctx("queue DRM frame"));
+
+                        // If we started while not being DRM master (e.g. GNOME was active),
+                        // switching VTs later can make us eligible to become master. Try to
+                        // (re-)activate the DRM backend so subsequent frames can be queued.
+                        match self.drm_output_manager.lock().activate(false) {
+                            Ok(_) => {
+                                log::info!(
+                                    "drm backend activated after queue_frame failure; will retry rendering"
+                                );
+                                self.needs_render = true;
                             }
-                            let now = std::time::Instant::now();
-                            let blocker = out.flips.queued(
-                                submission,
-                                queue_boundary.monotonic,
-                                outcome,
-                                request,
-                                hinted_surface.as_ref(),
-                                now,
-                            );
-                            out.decision.blocker = blocker;
-                            debug_assert_eq!(
-                                blocker.is_none(),
-                                outcome == FrameSubmission::AsyncAccepted
-                            );
-                            if let FrameSubmission::AsyncFallback(errno) = outcome {
-                                log::debug!(
-                                    "[kms] {} async flip refused (errno {errno}), queued synchronously",
-                                    out.output_name
+                            Err(act_err) => {
+                                log::warn!(
+                                    "{}: {act_err:?}",
+                                    renderer_ctx(
+                                        "reactivate DRM backend after queue_frame failure"
+                                    )
                                 );
                             }
-                            if direct_feedback_count != 0 {
-                                log::debug!(target: "jwm::kms::presentation",
+                        }
+                    } else {
+                        if direct_feedback_count != 0 {
+                            log::debug!(target: "jwm::kms::presentation",
                                 "output={} submission={} direct_feedback_callbacks={direct_feedback_count}",
                                 out.output_name, submission.serial);
-                            }
-                            if let Some((count, visible_rect, local_rect, overlapping)) =
-                                compositor_feedback_debug
-                            {
-                                log::debug!(target: "jwm::kms::presentation",
+                        }
+                        if let Some((count, visible_rect, local_rect, overlapping)) =
+                            compositor_feedback_debug
+                        {
+                            log::debug!(target: "jwm::kms::presentation",
                                 "output={} submission={} compositor_feedback_callbacks={count} visible_rect={visible_rect:?} overlapping_cursor_elements={overlapping} output_visible_rect={local_rect:?}",
                                 out.output_name, submission.serial);
-                            }
-                            out.frame_pending = true;
-                            out.frame_pending_since = Some(now);
-                            out.frame_pending_boundary = Some(queue_boundary);
-                            out.presentation_submission = Some(submission);
-                            out.frame_pending_lock_epoch =
-                                state.session_locked.then_some(state.session_lock_epoch);
-                            out.send_frame_callbacks = true;
-                            out.frame_callback_roots = frame_roots;
-                            out.frame_callback_visible = visible_surfaces;
                         }
+                        out.frame_pending = true;
+                        out.frame_pending_since = Some(std::time::Instant::now());
+                        out.frame_pending_boundary = Some(queue_boundary);
+                        out.presentation_submission = Some(submission);
+                        out.frame_pending_lock_epoch =
+                            state.session_locked.then_some(state.session_lock_epoch);
+                        out.send_frame_callbacks = true;
+                        out.frame_callback_roots = frame_roots;
+                        out.frame_callback_visible = visible_surfaces;
                     }
                 }
                 Err(err) => {
                     any_failed = true;
                     log::warn!("{}: {err:?}", renderer_ctx("render DRM frame"));
 
-                    self.retry_drm_at =
-                        Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
-                    break;
+                    match self.drm_output_manager.lock().activate(false) {
+                        Ok(_) => {
+                            log::info!(
+                                "drm backend activated after render_frame failure; will retry rendering"
+                            );
+                            self.needs_render = true;
+                        }
+                        Err(act_err) => {
+                            log::warn!(
+                                "{}: {act_err:?}",
+                                renderer_ctx("reactivate DRM backend after render_frame failure")
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -11766,7 +10947,9 @@ impl KmsState {
             );
         }
 
-        self.needs_render = any_failed || !self.direct_presentation_waiting.is_empty();
+        if !any_skipped && !any_failed {
+            self.needs_render = !self.direct_presentation_waiting.is_empty();
+        }
 
         // Rendering can enqueue Wayland events (enter/leave, etc.).
         if !self.flush_pending.swap(true, Ordering::SeqCst) {
@@ -11801,9 +10984,7 @@ impl KmsState {
                 vblank_is_not_older_than_queue(metadata.as_ref(), boundary)
             });
             if !matches_queue {
-                // A stale event cannot clear uncertainty about the pending
-                // frame, nor contribute a queue-to-flip measurement.
-                out.flips.stale_event();
+                out.color_delivery_observation_uncertain = false;
                 log::debug!(
                     "[kms-cm] ignored a page-flip event older than the queued frame on {}",
                     out.output_name
@@ -11829,7 +11010,6 @@ impl KmsState {
                     None
                 }
             };
-            let mut observation = presentation_batch::BatchOutcome::default();
             if let Some(frame) = submitted_frame.as_mut()
                 && let Some(batch) = frame.presentation.take()
             {
@@ -11839,46 +11019,33 @@ impl KmsState {
                         monotonic_time: presentation_time,
                         uncertain: out.presentation_uncertain
                             || uncertain
-                            || submission.output_generation != out.presentation_output_generation,
-                        scene_current: presentation_generation.is_some()
-                            && frame.presentation_generation == presentation_generation,
+                            || submission.output_generation != out.presentation_output_generation
+                            || presentation_generation.is_none()
+                            || frame.presentation_generation != presentation_generation,
                     };
                     let callbacks = batch.callback_count();
                     let sequence = metadata.as_ref().map_or(0, |m| u64::from(m.sequence));
-                    let flags = if frame.scanout_window.is_some() {
-                        PresentationKind::ZeroCopy
-                    } else {
-                        PresentationKind::empty()
-                    };
-                    observation = batch.complete(evidence, |callback, time| {
+                    let completed = batch.complete(evidence, |callback, time| {
                         // A DRM event can carry a software timestamp. Its
                         // monotonic clock alone cannot certify hw_clock.
-                        callback.presented(&out.output, time, Refresh::Unknown, sequence, flags);
+                        callback.presented(
+                            &out.output,
+                            time,
+                            Refresh::Unknown,
+                            sequence,
+                            smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::empty(),
+                        );
                     });
                     if callbacks > 0 {
                         log::debug!(target: "jwm::kms::presentation",
                             "output={} submission={} flip_ns={} sequence={} callbacks={} completed={}",
                             out.output_name, submission.serial,
                             presentation_time.map_or(0, |time| time.as_nanos()),
-                            sequence, callbacks, observation.scene_confirmed);
+                            sequence, callbacks, completed);
                     }
                 }
                 // Missing queue identity drops the batch and discards.
             }
-            let window = submitted_frame
-                .as_ref()
-                .and_then(|frame| frame.scanout_window);
-            let confirmed = out
-                .flips
-                .completed(observation.matched_flip, window.is_some());
-            let fallback = submitted_frame
-                .as_ref()
-                .and_then(|frame| frame.scanout_fallback);
-            out.confirmed_scanout.observe(
-                confirmed.filter(|_| observation.scene_confirmed),
-                window,
-                fallback,
-            );
             if !uncertain {
                 if let Some(transaction) = submitted_frame
                     .as_ref()
@@ -11981,26 +11148,10 @@ impl Drop for KmsState {
     /// master/session ownership has already been revoked.
     fn drop(&mut self) {
         crate::backend::compositor_common::companion_scene::presentation_route(Vec::new(), false);
-        Self::release_output_colors(
-            &mut self.drm_output_manager,
-            &self.outputs,
-            self.owns_scanout_color_state,
-        );
-    }
-}
-
-impl KmsState {
-    fn release_output_colors(
-        manager: &mut KmsOutputManager,
-        outputs: &[KmsOutputState],
-        owns_scanout_color_state: bool,
-    ) {
-        if outputs.is_empty() {
-            return;
-        }
-        let crtcs: Vec<_> = outputs.iter().map(|output| output.crtc).collect();
-        let connectors: Vec<_> = outputs.iter().map(|output| output.connector).collect();
-        let blobs: Vec<u64> = outputs
+        let crtcs: Vec<_> = self.outputs.iter().map(|output| output.crtc).collect();
+        let connectors: Vec<_> = self.outputs.iter().map(|output| output.connector).collect();
+        let blobs: Vec<u64> = self
+            .outputs
             .iter()
             .flat_map(|o| {
                 o.installed_gamma_lut
@@ -12011,9 +11162,9 @@ impl KmsState {
                     .chain(o.retired_color_blobs.iter().copied())
             })
             .collect();
-        let mgr = manager.lock();
+        let mgr = self.drm_output_manager.lock();
         let dev = mgr.device();
-        if owns_scanout_color_state {
+        if self.owns_scanout_color_state {
             match Self::reset_scanout_color_properties(dev, &crtcs, &connectors) {
                 Ok(cleared) if cleared > 0 => {
                     log::debug!(
@@ -12089,17 +11240,6 @@ fn smithay_transform_to_wl(transform: Transform) -> i32 {
         Transform::Flipped180 => 6,
         Transform::Flipped270 => 7,
     }
-}
-
-fn output_can_survive_hotplug(current: &Output, probed: &Output) -> bool {
-    let modes = probed.modes();
-    current.name() == probed.name()
-        && current.physical_properties().size == probed.physical_properties().size
-        && current.preferred_mode() == probed.preferred_mode()
-        && current
-            .current_mode()
-            .is_some_and(|mode| modes.contains(&mode))
-        && current.modes() == modes
 }
 
 fn pick_crtc(
@@ -12269,19 +11409,20 @@ mod compositor_texture_ownership_tests {
         ExternalElementDisposition, FrameQueueBoundary, HdrEnableEvidence, HdrScanoutChainGap,
         InternalizedExternalFrame, LinearTailBlocker, OutputColorDeliveryTracker,
         OutputColorRegionCandidate, OutputExternalElementPlan, OutputScanoutColorGoal,
-        PresentationEvidence, QueuedFrameData, ScanoutColorPropertyHandles, ScanoutColorTarget,
-        build_atomic_color_request, class_is_staging_candidate, classify_external_element,
-        client_direct_scanout_presented, commit_staged_internalization,
-        compositor_output_texture_identity_matches, connector_color_property_neutral_value,
-        crtc_color_property, direct_scanout_allowed_for_color_retry,
-        frame_flags_for_color_delivery, frame_watchdog_remaining, frame_watchdog_timeout,
-        gamma_ramp_is_identity, hdr_enable_refusal, hdr_scanout_chain_gap,
-        legacy_color_delivery_attempt_needed, linear_tail_blocker_names, output_color_target,
-        plan_output_configuration_rollback, plan_software_color_regions, point_in_output,
-        prepared_color_delivery, presentation_plan, rect_overlaps_output,
-        rollback_mode_requires_restore, rounded_pointer_location, scanout_color_goal_matches,
-        scanout_format_channel_bits, smithay_transform_to_wl, submitted_color_delivery_observation,
-        vblank_is_not_older_than_queue, wl_transform_to_smithay,
+        PresentationEvidence, QueuedFrameData, SUBMISSION_SUPPORTS_ASYNC_FLIP,
+        ScanoutColorPropertyHandles, ScanoutColorTarget, build_atomic_color_request,
+        class_is_staging_candidate, classify_external_element, client_direct_scanout_presented,
+        commit_staged_internalization, compositor_output_texture_identity_matches,
+        connector_color_property_neutral_value, crtc_color_property,
+        direct_scanout_allowed_for_color_retry, frame_flags_for_color_delivery,
+        frame_watchdog_remaining, frame_watchdog_timeout, gamma_ramp_is_identity,
+        hdr_enable_refusal, hdr_scanout_chain_gap, legacy_color_delivery_attempt_needed,
+        linear_tail_blocker_names, output_color_target, plan_output_configuration_rollback,
+        plan_software_color_regions, point_in_output, prepared_color_delivery, presentation_plan,
+        rect_overlaps_output, rollback_mode_requires_restore, rounded_pointer_location,
+        scanout_color_goal_matches, scanout_format_channel_bits, smithay_transform_to_wl,
+        submitted_color_delivery_observation, vblank_is_not_older_than_queue,
+        wl_transform_to_smithay,
     };
     use crate::backend::wayland_udev::color_management::ParametricParams;
     use crate::backend::wayland_udev::color_pipeline::{IDENTITY_CTM, TransferKind};
@@ -13197,138 +12338,6 @@ mod compositor_texture_ownership_tests {
     }
 
     #[test]
-    fn fullscreen_coverage_is_output_local_and_does_not_count_the_border() {
-        use super::{OutputCoverage::*, output_coverage};
-        use crate::backend::api::Geometry;
-        let left = Geometry {
-            x: -1920,
-            y: 120,
-            w: 1920,
-            h: 1080,
-            border: 0,
-        };
-        let at = |g| output_coverage(g, (0, 0), (2560, 1440));
-        assert_eq!(output_coverage(left, (-1920, 120), (1920, 1080)), Covers);
-        assert_eq!(at(left), Disjoint);
-        assert_eq!(at(Geometry { border: 1, ..left }), Intersects);
-        assert_eq!(at(Geometry { x: -1919, ..left }), Intersects);
-        assert_eq!(at(Geometry { h: 0, ..left }), Unknown);
-        let right = Geometry {
-            x: 0,
-            y: 0,
-            w: 2560,
-            h: 1440,
-            border: 0,
-        };
-        assert_eq!(at(right), Covers);
-        assert_eq!(
-            at(Geometry {
-                h: 1439,
-                border: 1,
-                ..right
-            }),
-            Intersects
-        );
-        assert_eq!(
-            at(Geometry {
-                x: -2,
-                w: 2562,
-                ..right
-            }),
-            Covers
-        );
-        assert_eq!(
-            at(Geometry {
-                x: i32::MIN,
-                w: u32::MAX,
-                ..right
-            }),
-            Covers
-        );
-        assert_eq!(
-            at(Geometry {
-                x: i32::MAX,
-                w: u32::MAX,
-                ..right
-            }),
-            Disjoint
-        );
-        assert_eq!(output_coverage(right, (0, 0), (0, 0)), Unknown);
-    }
-
-    #[test]
-    fn scanout_waits_for_the_committed_view_at_the_right_size_and_origin() {
-        use crate::backend::api::Geometry;
-        let window = Geometry {
-            x: 1920,
-            y: 0,
-            w: 2560,
-            h: 1440,
-            border: 0,
-        };
-        let eligible = |rect| super::scanout_rect_matches(window, rect, (1920, 0), (2560, 1440));
-        assert!(eligible(Some((1920, 0, 2560, 1440))));
-        for pending in [
-            None,
-            Some((1920, 0, 800, 600)),
-            Some((1920, 0, 2559, 1440)),
-            Some((1919, 0, 2560, 1440)),
-            Some((0, 0, 4480, 1440)),
-        ] {
-            assert!(!eligible(pending));
-        }
-    }
-
-    #[test]
-    fn scanout_requires_matching_stack_order_to_skip_a_lower_client() {
-        use super::{OutputCoverage::*, scanout_stack_obstructed};
-        use crate::backend::common_define::WindowId;
-        let client = WindowId::from_raw(1);
-        let other = WindowId::from_raw(2);
-        for overlap in [Covers, Intersects] {
-            assert!(!scanout_stack_obstructed(
-                &[other, client],
-                client,
-                true,
-                |_| Some(overlap)
-            ));
-            assert!(scanout_stack_obstructed(
-                &[client, other],
-                client,
-                true,
-                |_| Some(overlap)
-            ));
-            assert!(scanout_stack_obstructed(
-                &[other, client],
-                client,
-                false,
-                |_| Some(overlap)
-            ));
-        }
-        for elsewhere in [None, Some(Disjoint)] {
-            assert!(!scanout_stack_obstructed(
-                &[client, other],
-                client,
-                true,
-                |_| elsewhere
-            ));
-        }
-        assert!(scanout_stack_obstructed(
-            &[other, client],
-            client,
-            true,
-            |_| Some(Unknown)
-        ));
-        assert!(scanout_stack_obstructed(&[other], client, true, |_| None));
-        assert!(scanout_stack_obstructed(
-            &[client, client],
-            client,
-            true,
-            |_| None
-        ));
-    }
-
-    #[test]
     fn the_covering_window_is_the_one_the_user_can_see() {
         use super::covering_window_in;
         use crate::backend::common_define::WindowId;
@@ -13643,46 +12652,6 @@ mod compositor_texture_ownership_tests {
     }
 
     #[test]
-    fn hotplug_keeps_a_custom_mode_only_on_a_compatible_panel() {
-        use super::output_can_survive_hotplug;
-        use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-        let preferred = Mode {
-            size: (1920, 1080).into(),
-            refresh: 74_993,
-        };
-        let selected = Mode {
-            size: (1280, 720).into(),
-            refresh: 59_940,
-        };
-        let panel = |width: i32| {
-            let output = Output::new(
-                "DP-1".to_string(),
-                PhysicalProperties {
-                    size: (width, 300).into(),
-                    subpixel: Subpixel::Unknown,
-                    make: "test".into(),
-                    model: "test".into(),
-                    serial_number: "test".into(),
-                },
-            );
-            output.set_preferred(preferred);
-            output.add_mode(selected);
-            output.change_current_state(Some(preferred), None, None, None);
-            output
-        };
-        let current = panel(600);
-        current.change_current_state(Some(selected), None, None, Some((200, 50).into()));
-        assert!(output_can_survive_hotplug(&current, &panel(600)));
-        assert!(!output_can_survive_hotplug(&current, &panel(700)));
-        let changed = panel(600);
-        changed.set_preferred(selected);
-        assert!(!output_can_survive_hotplug(&current, &changed));
-        let missing = panel(600);
-        missing.delete_mode(selected);
-        assert!(!output_can_survive_hotplug(&current, &missing));
-    }
-
-    #[test]
     fn a_capture_no_render_pass_will_reach_is_failed_instead_of_left_queued() {
         use super::{QueuedCaptureDisposition, queued_capture_disposition};
         use smithay::output::{Output, PhysicalProperties, Subpixel};
@@ -13732,7 +12701,9 @@ mod compositor_texture_ownership_tests {
         let drain = body
             .find("self.fail_unservable_output_captures(&state.soft_disabled_outputs);")
             .expect("the frame loop fails unservable captures");
-        let early_return = body.find("return;").expect("the frame loop's early return");
+        let early_return = body
+            .find("if !self.needs_render || self.color_pipeline_delivery_blocked")
+            .expect("the frame loop's early return");
         assert!(drain < early_return);
     }
 
@@ -14072,8 +13043,9 @@ mod compositor_texture_ownership_tests {
             color_delivery_retry_required: false,
             commit_pending: false,
             output_presenting: true,
+            // The one field that is false in every real build. Held as
+            // evidence so the rest of the chain is still reachable here.
             submission_supports_async_flip: true,
-            allow_async_flip: true,
             vrr_override: None,
         }
     }
@@ -14086,14 +13058,7 @@ mod compositor_texture_ownership_tests {
         // could ask for an async flip — the frame tears and nothing is
         // reported. Every case below spoils exactly one field.
         let ready = presentation_plan(&tearing_ready());
-        assert_eq!(
-            presentation_plan(&PresentationEvidence {
-                allow_async_flip: false,
-                ..tearing_ready()
-            })
-            .blocker,
-            Some(B::AsyncFlipDisabled)
-        );
+        assert!(ready.tearing);
         assert_eq!(ready.blocker, None);
 
         let spoil = |mutate: fn(&mut PresentationEvidence)| {
@@ -14156,9 +13121,15 @@ mod compositor_texture_ownership_tests {
     fn a_permanently_impossible_flip_reports_the_permanent_reason_whatever_is_on_screen() {
         use super::PresentationBlocker as B;
 
-        // Legacy KMS cannot request an atomic asynchronous flip.
+        // This is the build every user runs: the submission path cannot ask
+        // for `PAGE_FLIP_ASYNC` at all, so nothing on screen can change the
+        // answer. Reporting a content reason there — "hide the cursor", "a
+        // colour retry is pending" — invites the user to chase a fix that
+        // does not exist, and hides the one true reason behind whatever
+        // happened to be composited.
+        assert!(!SUBMISSION_SUPPORTS_ASYNC_FLIP, "flip this when it can");
         let mut incapable = tearing_ready();
-        incapable.submission_supports_async_flip = false;
+        incapable.submission_supports_async_flip = SUBMISSION_SUPPORTS_ASYNC_FLIP;
         for spoil in [
             |e: &mut PresentationEvidence| e.client_asked_to_tear = false,
             |e: &mut PresentationEvidence| e.composited_frame_required = true,
@@ -14170,7 +13141,7 @@ mod compositor_texture_ownership_tests {
             let mut evidence = incapable;
             spoil(&mut evidence);
             let plan = presentation_plan(&evidence);
-            assert!(plan.blocker.is_some());
+            assert!(!plan.tearing);
             assert!(
                 matches!(
                     plan.blocker,
@@ -14196,6 +13167,24 @@ mod compositor_texture_ownership_tests {
             presentation_plan(&disabled).blocker,
             Some(B::TearingControlDisabled)
         );
+
+        // And the frame loop feeds the real constant, so the report cannot
+        // claim a capability the build does not have. The needle is built at
+        // runtime and the haystack narrowed to the evidence assembly, so it
+        // cannot match its own literal.
+        const SOURCE: &str = include_str!("udev_kms.rs");
+        let body = SOURCE
+            .split_once("let evidence = PresentationEvidence {")
+            .expect("the frame loop assembles the evidence")
+            .1
+            .split_once("};")
+            .expect("the initializer closes")
+            .0;
+        let needle = format!(
+            "submission_supports_async_flip: {}",
+            "SUBMISSION_SUPPORTS_ASYNC_FLIP"
+        );
+        assert!(body.contains(&needle), "{body}");
     }
 
     #[test]
@@ -14263,7 +13252,7 @@ mod compositor_texture_ownership_tests {
         let mut composited = tearing_ready();
         composited.composited_frame_required = true;
         assert!(presentation_plan(&composited).vrr);
-        assert!(presentation_plan(&composited).blocker.is_some());
+        assert!(!presentation_plan(&composited).tearing);
         let mut retrying = tearing_ready();
         retrying.color_delivery_retry_required = true;
         assert!(presentation_plan(&retrying).vrr);
@@ -14319,13 +13308,6 @@ mod compositor_texture_ownership_tests {
             B::ModesetCommitPending,
             B::DriverCannotFlipAsync,
             B::SubmissionCannotRequestAsyncFlip,
-            B::AsyncFlipDisabled,
-            B::NoMatchingPrimary,
-            B::PlaneStateChanged,
-            B::AsyncFlipRejected,
-            B::AsyncCompletionTimeout,
-            B::FrameNotSubmitted,
-            B::SubmissionDeferred,
         ];
         let mut names: Vec<&str> = all.iter().map(|b| b.wire_name()).collect();
         names.sort_unstable();
@@ -14352,109 +13334,25 @@ mod compositor_texture_ownership_tests {
     }
 
     #[test]
-    fn primary_fallback_only_names_causes_known_to_the_renderer() {
-        use super::primary_fallback_reason as reason;
-        use smithay::backend::renderer::element::{
-            RenderElementPresentationState::Rendering, RenderingReason::*,
-        };
-        assert_eq!(reason(false, None), "primary_buffer_unavailable");
-        assert_eq!(reason(true, None), "primary_not_visible");
-        assert_eq!(
-            reason(true, Some(Rendering { reason: None })),
-            "primary_composited"
-        );
-        assert_eq!(
-            reason(
-                true,
-                Some(Rendering {
-                    reason: Some(FormatUnsupported)
-                })
-            ),
-            "primary_format_unsupported"
-        );
-        assert_eq!(
-            reason(
-                true,
-                Some(Rendering {
-                    reason: Some(ScanoutFailed)
-                })
-            ),
-            "primary_scanout_failed"
-        );
-    }
-
-    #[test]
-    fn zero_copy_feedback_requires_one_visible_direct_root() {
-        use smithay::backend::renderer::element::{
-            Id, RenderElementPresentationState as State, RenderElementState, RenderElementStates,
-        };
-        let root = Id::new();
-        let other = Id::new();
-        let mut states = RenderElementStates::default();
-        let element = |visible_area, presentation_state| RenderElementState {
-            visible_area,
-            presentation_state,
-            needs_capture: false,
-        };
-        assert!(!super::exclusive_zero_copy(&states, &root));
-        for state in [
-            element(0, State::ZeroCopy),
-            element(0, State::Skipped),
-            element(80, State::Rendering { reason: None }),
-        ] {
-            states.states.insert(root.clone(), state);
-            assert!(!super::exclusive_zero_copy(&states, &root));
-        }
-        states
-            .states
-            .insert(root.clone(), element(80, State::ZeroCopy));
-        states
-            .states
-            .insert(other.clone(), element(0, State::Skipped));
-        assert!(super::exclusive_zero_copy(&states, &root));
-        assert!(!super::exclusive_zero_copy(&states, &other));
-        for state in [State::Rendering { reason: None }, State::ZeroCopy] {
-            states.states.insert(other.clone(), element(1, state));
-            assert!(!super::exclusive_zero_copy(&states, &root));
-        }
-    }
-
-    #[test]
     fn trustworthy_retry_temporarily_forces_a_composited_frame() {
-        use smithay::backend::allocator::Fourcc;
-        let client = Some(Fourcc::Xrgb8888);
-        let swapchain = Fourcc::Argb8888;
         assert!(direct_scanout_allowed_for_color_retry(true, false));
         assert!(!direct_scanout_allowed_for_color_retry(true, true));
         assert!(!direct_scanout_allowed_for_color_retry(false, false));
 
         assert_eq!(
-            frame_flags_for_color_delivery(true, false, client, swapchain),
+            frame_flags_for_color_delivery(true, false, true),
             FrameFlags::empty(),
             "retry must disable every KMS plane fast path"
         );
         assert_eq!(
-            frame_flags_for_color_delivery(false, true, None, swapchain),
+            frame_flags_for_color_delivery(false, true, false),
             FrameFlags::empty(),
             "manual surfaces must not bypass a rejected direct-scanout policy"
         );
         assert_eq!(
-            frame_flags_for_color_delivery(false, false, None, swapchain),
-            FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+            frame_flags_for_color_delivery(false, true, true),
+            FrameFlags::DEFAULT
         );
-        assert_eq!(
-            frame_flags_for_color_delivery(false, true, client, swapchain),
-            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
-        );
-        assert!(
-            frame_flags_for_color_delivery(false, true, client, swapchain)
-                .intersects(FrameFlags::ALLOW_SCANOUT)
-        );
-        for format in [Fourcc::Xrgb2101010, Fourcc::Nv12, Fourcc::Xrgb16161616f] {
-            assert!(
-                frame_flags_for_color_delivery(false, true, Some(format), swapchain).is_empty()
-            );
-        }
     }
 
     #[test]
@@ -14567,7 +13465,6 @@ mod compositor_texture_ownership_tests {
             output.observe(class, disposition, "test");
         }
         ExternalElementColorPlan {
-            cursor: Default::default(),
             cursor_position,
             outputs: vec![output],
         }
@@ -15434,8 +14331,6 @@ mod compositor_texture_ownership_tests {
         // fail-closed and arm a replacement frame.
         let (first, retry) = submitted_color_delivery_observation(
             Some(QueuedFrameData {
-                scanout_window: None,
-                scanout_fallback: None,
                 presentation: None,
                 presentation_generation: None,
                 color_transaction: None,
@@ -15449,8 +14344,6 @@ mod compositor_texture_ownership_tests {
 
         let (second, retry) = submitted_color_delivery_observation(
             Some(QueuedFrameData {
-                scanout_window: None,
-                scanout_fallback: None,
                 presentation: None,
                 presentation_generation: None,
                 color_transaction: None,
@@ -16082,7 +14975,6 @@ pub(in crate::backend::wayland_udev) fn composite_scaled_buffer_for_tests(
     buffer_scale: i32,
     scale: f64,
 ) -> Option<((i32, i32), Vec<u8>)> {
-    use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
     let buffer_size = (logical_size.0 * buffer_scale, logical_size.1 * buffer_scale);
     let pixels = [255u8, 0, 0, 255].repeat((buffer_size.0 * buffer_size.1) as usize);
     let buffer = MemoryRenderBuffer::from_slice(
@@ -16674,7 +15566,7 @@ pub(crate) fn compositor_frame_element_for_test(
     texture: GlesTexture,
     origin: (i32, i32),
 ) -> KmsRenderElement {
-    KmsState::compositor_frame_element(renderer, texture, origin, Id::new())
+    KmsState::compositor_frame_element(renderer, texture, origin)
 }
 
 #[cfg(test)]
@@ -16693,166 +15585,6 @@ pub(crate) fn composite_fbo_elements_for_test(
         )
         .ok()?;
     Some(renderer.map_texture(&mapping).ok()?.to_vec())
-}
-
-#[cfg(test)]
-mod desktop_damage_tests {
-    use super::*;
-    use crate::backend::wayland_udev::compositor::headless_render::HeadlessSmithayGles;
-    use smithay::backend::renderer::{Color32F, ImportMem};
-
-    #[test]
-    fn desktop_identity_never_survives_a_redraw_or_recycled_gl_name() {
-        let mut desktop = DesktopDamage::default();
-        let (initial, reused) = desktop.for_frame(7, 11, true, true);
-        assert!(!reused);
-        assert_eq!(
-            desktop.for_frame(7, 11, true, true),
-            (initial.clone(), true)
-        );
-        let (redraw, reused) = desktop.for_frame(7, 11, false, true);
-        assert!(!reused);
-        assert_ne!(redraw, initial);
-        let (resized, reused) = desktop.for_frame(7, 12, true, true);
-        assert!(!reused);
-        assert_ne!(resized, redraw);
-        let (different, reused) = desktop.for_frame(8, 12, true, true);
-        assert!(!reused);
-        assert_ne!(different, resized);
-    }
-
-    #[test]
-    fn cursor_motion_skips_the_other_head_but_repairs_a_departure_once() {
-        let mut left = DesktopDamage::default();
-        let mut right = DesktopDamage::default();
-        assert!(right.cursor_damage(false));
-        left.for_frame(7, 11, false, true);
-        right.for_frame(7, 11, false, false);
-        assert!(left.cursor_damage(true));
-        assert!(!right.cursor_damage(false));
-        assert!(left.cursor_damage(false));
-        assert!(right.cursor_damage(true));
-        left.for_frame(7, 11, true, false);
-        right.for_frame(7, 11, true, true);
-        assert!(!left.cursor_damage(false));
-        assert!(right.cursor_damage(false));
-        left.invalidate();
-        assert!(left.cursor_damage(false));
-    }
-
-    #[test]
-    fn deferred_heads_keep_independent_damage_until_a_scene_redraw() {
-        let mut fast = DesktopDamage::default();
-        let mut slow = DesktopDamage::default();
-        let mut redraw = kms_pacing::Redraw::default();
-        let (first, _) = fast.for_frame(7, 11, false, true);
-        let (second, _) = slow.for_frame(7, 11, false, true);
-        assert_ne!(first, second);
-
-        assert!(!redraw.take(true, true));
-        assert_eq!(fast.for_frame(7, 11, true, true), (first.clone(), true));
-        assert!(redraw.take(false, false));
-        assert_eq!(slow.for_frame(7, 11, true, true), (second.clone(), true));
-
-        fast.invalidate();
-        slow.invalidate();
-        assert!(!redraw.take(true, true));
-        let (updated, _) = fast.for_frame(7, 11, false, true);
-        assert_ne!(updated, first);
-        assert!(!slow.matches(7, 11));
-        assert!(redraw.take(false, false));
-        let (resumed, reused) = slow.for_frame(7, 11, true, true);
-        assert!(!reused);
-        assert_ne!(resumed, second);
-        assert_ne!(resumed, updated);
-    }
-
-    #[test]
-    fn cursor_only_motion_repairs_both_rectangles_without_redrawing_the_desktop() {
-        let Some(mut gl) = HeadlessSmithayGles::new() else {
-            return;
-        };
-        let renderer = &mut gl.renderer;
-        let size = (128, 80);
-        let pixels = 128 * 80;
-        let texture = renderer
-            .import_memory(
-                &[0, 0, 255, 255].repeat(pixels),
-                Fourcc::Abgr8888,
-                size.into(),
-                false,
-            )
-            .unwrap();
-        let mut buffer: GlesRenderbuffer =
-            Offscreen::create_buffer(renderer, Fourcc::Abgr8888, size.into()).unwrap();
-        let mut target = renderer.bind(&mut buffer).unwrap();
-        let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
-        let mut desktop = DesktopDamage::default();
-        let cursor = Id::new();
-        let full = Rectangle::from_size(size.into());
-        // Keep the same real framebuffer (age 1) so stale pixels are visible.
-        for (frame, (x, cursor_only)) in [(10, false), (95, true), (95, true), (95, false)]
-            .into_iter()
-            .enumerate()
-        {
-            let (id, reused) = desktop.for_frame(texture.tex_id(), 1, cursor_only, true);
-            assert_eq!(reused, cursor_only);
-            if frame == 3 {
-                renderer
-                    .update_memory(&texture, &[0, 255, 0, 255].repeat(pixels), full)
-                    .unwrap();
-            }
-            let elements = [
-                KmsRenderElement::Solid(SolidColorRenderElement::new(
-                    cursor.clone(),
-                    Rectangle::new((x, 30).into(), (6, 4).into()),
-                    0usize,
-                    Color32F::new(1.0, 0.0, 0.0, 1.0),
-                    Kind::Cursor,
-                )),
-                KmsState::compositor_frame_element(renderer, texture.clone(), (0, 0), id),
-            ];
-            let result = tracker
-                .render_output(
-                    renderer,
-                    &mut target,
-                    usize::from(frame > 0),
-                    &elements,
-                    Color32F::BLACK,
-                )
-                .unwrap();
-            let area: i32 = result
-                .damage
-                .into_iter()
-                .flatten()
-                .map(|r| r.size.w * r.size.h)
-                .sum();
-            match frame {
-                1 => assert!((48..1024).contains(&area), "cursor damage {area}"),
-                2 => assert_eq!(area, 0, "stationary pointer"),
-                _ => assert_eq!(area, pixels as i32),
-            }
-            let map = renderer
-                .copy_framebuffer(&target, full, Fourcc::Abgr8888)
-                .unwrap();
-            let rgba = renderer.map_texture(&map).unwrap();
-            let base = if frame == 3 {
-                [0, 255, 0, 255]
-            } else {
-                [0, 0, 255, 255]
-            };
-            let mut red = 0;
-            for (index, color) in rgba.chunks_exact(4).enumerate() {
-                if color == [255, 0, 0, 255] {
-                    assert!((x..x + 6).contains(&((index % 128) as i32)));
-                    red += 1;
-                } else {
-                    assert_eq!(color, base, "frame {frame}, pixel {index}");
-                }
-            }
-            assert_eq!(red, 24);
-        }
-    }
 }
 
 #[cfg(test)]

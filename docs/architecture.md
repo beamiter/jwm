@@ -8,12 +8,6 @@ backend. X11 (`x11rb` / `xcb`) shares the same policy tree and remains fully
 supported. Nested Wayland (`wayland-x11`, `wayland-winit`) is for CI and
 development smoke only — not a substitute for real hardware validation.
 
-Both windowed Wayland backends build client, layer, cursor, preview and
-lock elements in `wayland_nested/scene.rs`. IME pointer regions become
-active only after successful host submission. EGL binding, damage history
-and presentation remain specific to each host. The [nested acceptance
-test](native-wayland-terminal-exit.md) covers both Xvfb and private DRI3.
-
 ```text
 src/main.rs                 process setup (CLI, logging, locale, D-Bus)
     |
@@ -177,8 +171,8 @@ tools/jwm_remote.rs         separate trusted-LAN X11 helper
   rings are drained before the aggregate ready list, and bar teardown removes
   its interest before destroying the ring and joining the waiter thread.
 - X11RB/XCB share one calloop pacing policy: continuous handler/compositor work
-  uses the fastest active cached RandR mode (60 Hz fallback). X damage renders immediately after
-  dispatch. Timer-driven updates suppress a redundant post-dispatch swap and
+  selects a 16 ms adaptive update cadence, X damage renders immediately after
+  dispatch, timer-driven updates suppress a redundant post-dispatch swap, and
   recording contributes its own deadline. Their update Timer is retained as a
   mutable calloop Dispatcher: non-update events may only tighten its promise,
   while a completed handler update may reset it in either direction. JWM's

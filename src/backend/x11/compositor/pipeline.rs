@@ -1,205 +1,5 @@
 use super::*;
 
-/// Match the final drawable, after color processing. GLX/EGL selection
-/// requests minimum component sizes and an HDR setting can change without
-/// replacing the drawable. Query the actual attachment only on allocation.
-pub(super) unsafe fn create_presented_scene_target(
-    gl: &glow::Context,
-    w: u32,
-    h: u32,
-) -> Result<(glow::Framebuffer, glow::Texture), String> {
-    unsafe {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        let back = if gl.version().is_embedded {
-            glow::BACK
-        } else if gl.get_parameter_bool(glow::DOUBLEBUFFER) {
-            glow::BACK_LEFT
-        } else {
-            glow::FRONT_LEFT
-        };
-        let ten_bit = requires_ten_bit(gl, back);
-        log::debug!("compositor: presented scene {w}x{h} ten_bit={ten_bit}");
-        allocate_capture_target(gl, w, h, "presented_scene", ten_bit)
-    }
-}
-
-/// Keep the wide target if any channel is wide or precision is unknown.
-unsafe fn requires_ten_bit(gl: &glow::Context, attachment: u32) -> bool {
-    [
-        glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE,
-        glow::FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
-        glow::FRAMEBUFFER_ATTACHMENT_BLUE_SIZE,
-    ]
-    .into_iter()
-    .any(|component| unsafe {
-        gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, component) != 8
-    })
-}
-
-/// A presented image never depends on back buffer contents after a swap.
-/// Preserve the caller's scissor enable and box across both full and partial copies.
-pub(super) unsafe fn copy_presented_scene(
-    gl: &glow::Context,
-    destination: glow::Framebuffer,
-    (x, y, width, height): (i32, i32, i32, i32),
-) {
-    unsafe {
-        let scissor_enabled = gl.is_enabled(glow::SCISSOR_TEST);
-        if scissor_enabled {
-            gl.disable(glow::SCISSOR_TEST);
-        }
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(destination));
-        gl.blit_framebuffer(
-            x,
-            y,
-            x + width,
-            y + height,
-            x,
-            y,
-            x + width,
-            y + height,
-            glow::COLOR_BUFFER_BIT,
-            glow::NEAREST,
-        );
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        if scissor_enabled {
-            gl.enable(glow::SCISSOR_TEST);
-        }
-    }
-}
-
-unsafe fn allocate_capture_target(
-    gl: &glow::Context,
-    w: u32,
-    h: u32,
-    label: &str,
-    ten_bit: bool,
-) -> Result<(glow::Framebuffer, glow::Texture), String> {
-    let (internal_format, data_type) = if ten_bit {
-        (glow::RGB10_A2, glow::UNSIGNED_INT_2_10_10_10_REV)
-    } else {
-        (glow::RGBA8, glow::UNSIGNED_BYTE)
-    };
-    unsafe {
-        let tex = gl
-            .create_texture()
-            .map_err(|e| format!("{label} tex: {e}"))?;
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            internal_format as i32,
-            w as i32,
-            h as i32,
-            0,
-            glow::RGBA,
-            data_type,
-            glow::PixelUnpackData::Slice(None),
-        );
-        for (name, value) in [
-            (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
-            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
-            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
-            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
-        ] {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
-        }
-
-        let fbo = match gl.create_framebuffer() {
-            Ok(fbo) => fbo,
-            Err(error) => {
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.delete_texture(tex);
-                return Err(format!("{label}: {error}"));
-            }
-        };
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-        gl.framebuffer_texture_2d(
-            glow::FRAMEBUFFER,
-            glow::COLOR_ATTACHMENT0,
-            glow::TEXTURE_2D,
-            Some(tex),
-            0,
-        );
-        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-        if status != glow::FRAMEBUFFER_COMPLETE {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.delete_framebuffer(fbo);
-            gl.delete_texture(tex);
-            return Err(format!(
-                "{label} incomplete (format=0x{internal_format:04x}, status=0x{status:04x})"
-            ));
-        }
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        Ok((fbo, tex))
-    }
-}
-
-#[cfg(all(test, feature = "wayland-backends"))]
-pub(crate) fn check_presented_scene_for_test(gl: &glow::Context) {
-    // The test pbuffer has 8-bit RGBA channels. Choose an alpha that cannot
-    // survive RGB10_A2 and distinct red/blue values to catch a BGRA swap.
-    unsafe {
-        let (snapshot, texture) = create_presented_scene_target(gl, 8, 4).unwrap();
-        gl.disable(glow::DITHER);
-        gl.clear_color(17. / 255., 68. / 255., 239. / 255., 119. / 255.);
-        gl.clear(glow::COLOR_BUFFER_BIT);
-        gl.scissor(1, 0, 1, 1);
-        gl.enable(glow::SCISSOR_TEST);
-        copy_presented_scene(gl, snapshot, (0, 0, 8, 4));
-        assert!(gl.is_enabled(glow::SCISSOR_TEST));
-        gl.disable(glow::SCISSOR_TEST);
-        gl.clear_color(1., 0., 0., 1.);
-        gl.clear(glow::COLOR_BUFFER_BIT);
-        copy_presented_scene(gl, snapshot, (2, 1, 4, 2));
-        assert!(!gl.is_enabled(glow::SCISSOR_TEST));
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(snapshot));
-        assert!(!requires_ten_bit(gl, glow::COLOR_ATTACHMENT0));
-        let mut pixels = [0; 8 * 4 * 4];
-        gl.read_pixels(
-            0,
-            0,
-            8,
-            4,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelPackData::Slice(Some(&mut pixels)),
-        );
-        for (i, got) in pixels.chunks_exact(4).enumerate() {
-            let (x, y) = (i % 8, i / 8);
-            let want = if (2..6).contains(&x) && (1..3).contains(&y) {
-                [255, 0, 0, 255]
-            } else {
-                [17, 68, 239, 119]
-            };
-            assert_eq!(got, want, "snapshot pixel ({x}, {y})");
-        }
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.delete_framebuffer(snapshot);
-        gl.delete_texture(texture);
-
-        // A wide source must keep the original 10-bit allocation path.
-        let (hdr, texture) = allocate_capture_target(gl, 8, 4, "test_hdr", true).unwrap();
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(hdr));
-        assert!(requires_ten_bit(gl, glow::COLOR_ATTACHMENT0));
-        assert_eq!(
-            gl.get_framebuffer_attachment_parameter_i32(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE
-            ),
-            10
-        );
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.delete_framebuffer(hdr);
-        gl.delete_texture(texture);
-        assert_eq!(gl.get_error(), glow::NO_ERROR);
-    }
-}
-
 impl<C: CompositorConnection> Compositor<C> {
     /// Create the dual Kawase blur FBO mipmap chain.
     /// Each level is half the size of the previous.
@@ -299,7 +99,75 @@ impl<C: CompositorConnection> Compositor<C> {
         w: u32,
         h: u32,
     ) -> Result<(glow::Framebuffer, glow::Texture), String> {
-        unsafe { allocate_capture_target(gl, w, h, "scene_fbo", true) }
+        unsafe {
+            let tex = gl
+                .create_texture()
+                .map_err(|e| format!("scene_fbo tex: {e}"))?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            // Use 10-bit internal format for HDR-ready pipeline
+            const GL_RGB10_A2: u32 = 0x8059;
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                GL_RGB10_A2 as i32,
+                w as i32,
+                h as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_INT_2_10_10_10_REV,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+
+            let fbo = match gl.create_framebuffer() {
+                Ok(fbo) => fbo,
+                Err(error) => {
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    gl.delete_texture(tex);
+                    return Err(format!("scene_fbo: {error}"));
+                }
+            };
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(tex);
+                return Err(format!(
+                    "scene_fbo incomplete (RGB10_A2, status=0x{status:04x})"
+                ));
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            Ok((fbo, tex))
+        }
     }
 
     /// Create the recording capture FBO.
@@ -317,7 +185,61 @@ impl<C: CompositorConnection> Compositor<C> {
         w: u32,
         h: u32,
     ) -> Result<(glow::Framebuffer, glow::Texture), String> {
-        unsafe { allocate_capture_target(gl, w, h, "recording_fbo", false) }
+        unsafe {
+            let tex = gl
+                .create_texture()
+                .map_err(|e| format!("recording_fbo tex: {e}"))?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w as i32,
+                h as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            for (name, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
+            }
+
+            let fbo = match gl.create_framebuffer() {
+                Ok(fbo) => fbo,
+                Err(error) => {
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    gl.delete_texture(tex);
+                    return Err(format!("recording_fbo: {error}"));
+                }
+            };
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(tex);
+                return Err(format!(
+                    "recording_fbo incomplete (RGBA8, status=0x{status:04x})"
+                ));
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            Ok((fbo, tex))
+        }
     }
 
     /// Capture the current framebuffer into scene_fbo, then run dual Kawase blur passes.

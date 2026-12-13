@@ -831,8 +831,12 @@ pub struct BehaviorConfig {
     /// Allow wlr-output-management clients (kanshi, wlr-randr) to perform a
     /// real DRM modeset on Apply.
     /// Default false: jwm advertises mode information but rejects mode changes
-    /// at the Apply step until explicitly enabled. Also permits staged GLES
-    /// framebuffer resizing for supported layouts on the transactional path.
+    /// at the Apply step until explicitly enabled. Position/scale/transform
+    /// changes are honored when the resulting physical framebuffer envelope
+    /// stays the same. Runtime envelope growth/shrink is rejected even with
+    /// this flag enabled until KMS configuration and transactional GLES target
+    /// preparation can be committed as one operation; a failed modeset or GPU
+    /// allocation must never leave the output and compositor at different sizes.
     #[serde(default)]
     pub wlr_output_mgmt_allow_modeset: bool,
 
@@ -843,16 +847,6 @@ pub struct BehaviorConfig {
     /// Publish wp_tearing_control_manager_v1 for game/latency hints.
     #[serde(default = "default_true")]
     pub wayland_enable_tearing_control: bool,
-    /// Honor committed async hints on eligible native KMS direct flips.
-    /// Keep the experimental opt-in out of generated defaults so installing
-    /// this version alone does not reset a customized configuration.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub wayland_allow_async_flip: bool,
-    /// Let a faster KMS display advance during a slower display's page
-    /// flip. Shared color, lock, capture and recovery transactions stay
-    /// serialized. Experimental until validated on physical mixed modes.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub wayland_mixed_refresh: bool,
     /// Publish wp_color_manager_v1. Default off until users opt into advanced
     /// client color protocol negotiation.
     #[serde(default)]
@@ -2483,8 +2477,6 @@ impl Default for Config {
                     wlr_output_mgmt_allow_modeset: false,
                     wayland_enable_screencopy: true,
                     wayland_enable_tearing_control: true,
-                    wayland_allow_async_flip: false,
-                    wayland_mixed_refresh: false,
                     wayland_enable_color_management: false,
                     wayland_enable_output_management: true,
                     wayland_enable_output_power: true,
@@ -5919,12 +5911,6 @@ impl Config {
                     );
                 }
                 self.inner.appearance.status_bar_padding = padding as i32;
-            }
-            "behavior.wayland_mixed_refresh" => {
-                self.inner.behavior.wayland_mixed_refresh = as_bool()?;
-            }
-            "behavior.wayland_allow_async_flip" => {
-                self.inner.behavior.wayland_allow_async_flip = as_bool()?;
             }
             "behavior.active_opacity" => {
                 let v = as_f32()?;
@@ -11964,33 +11950,6 @@ border_px = 3
                 .is_err()
         );
         assert_eq!(serde_json::to_value(&source.inner).unwrap(), before);
-    }
-
-    #[test]
-    fn async_flip_is_explicit_hot_tunable_and_not_a_template_migration() {
-        let mut cfg = Config::default();
-        let key = "behavior.wayland_allow_async_flip";
-        assert!(!cfg.behavior().wayland_allow_async_flip);
-        let defaults = toml::to_string(&cfg.inner).unwrap();
-        assert!(!defaults.contains("wayland_allow_async_flip"));
-        assert!(!defaults.contains("wayland_mixed_refresh"));
-        let mixed = "behavior.wayland_mixed_refresh";
-        cfg.set_value(mixed, &serde_json::json!(true)).unwrap();
-        assert!(cfg.behavior().wayland_mixed_refresh);
-        assert!(cfg.set_value(mixed, &serde_json::json!(1)).is_err());
-        assert!(!cfg.behavior().wayland_allow_async_flip);
-        cfg.set_value(mixed, &serde_json::json!(false)).unwrap();
-        cfg.set_value(key, &serde_json::json!(true)).unwrap();
-        assert!(cfg.behavior().wayland_allow_async_flip);
-        assert!(
-            toml::to_string(&cfg.inner)
-                .unwrap()
-                .contains("wayland_allow_async_flip = true")
-        );
-        assert!(cfg.set_value(key, &serde_json::json!("false")).is_err());
-        assert!(cfg.behavior().wayland_allow_async_flip);
-        cfg.set_value(key, &serde_json::json!(false)).unwrap();
-        assert_eq!(toml::to_string(&cfg.inner).unwrap(), defaults);
     }
 
     #[test]

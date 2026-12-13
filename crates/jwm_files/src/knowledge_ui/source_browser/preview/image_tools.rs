@@ -428,7 +428,7 @@ fn oriented_size(width: u32, height: u32, rotation: u8) -> (u32, u32) {
 
 fn surface(image: &ImagePreview) -> Result<cairo::ImageSurface, cairo::Error> {
     let mut pixels = Vec::with_capacity(image.rgba.len());
-    for rgba in image.rgba.as_chunks::<4>().0 {
+    for rgba in image.rgba.chunks_exact(4) {
         let alpha = u32::from(rgba[3]);
         let channel = |value| ((u32::from(value) * alpha + 127) / 255) as u8;
         let pixel = u32::from_be_bytes([

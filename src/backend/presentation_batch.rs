@@ -19,17 +19,7 @@ pub(super) struct Submission {
 pub(super) struct Completion {
     pub submission: Submission,
     pub monotonic_time: Option<Duration>,
-    /// An output/session change or ambiguous hardware observation.
     pub uncertain: bool,
-    /// A client may have gone away after the plane was queued, including
-    /// on a different head. Never deliver feedback across that boundary.
-    pub scene_current: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct BatchOutcome {
-    pub matched_flip: Option<(Submission, Duration)>,
-    pub scene_confirmed: bool,
 }
 
 /// A non-Clone owner. The discard function must not panic.
@@ -68,26 +58,19 @@ impl<F> PresentationBatch<F> {
         mut self,
         evidence: Completion,
         mut present: impl FnMut(F, Duration),
-    ) -> BatchOutcome {
+    ) -> bool {
         let Some(time) = evidence.monotonic_time else {
-            return BatchOutcome::default();
+            return false;
         };
         if evidence.uncertain || evidence.submission != self.submission || time < self.queued_after
         {
-            return BatchOutcome::default();
+            return false;
         }
-        // A scene change invalidates all callbacks and the current client
-        // identity. It cannot retroactively unqueue a verified DRM flip.
-        if evidence.scene_current {
-            // Keep unprocessed callbacks owned by self even if a callback panics.
-            while let Some(callback) = self.callbacks.pop() {
-                present(callback, time);
-            }
+        // Keep unprocessed callbacks owned by self even if a callback panics.
+        while let Some(callback) = self.callbacks.pop() {
+            present(callback, time);
         }
-        BatchOutcome {
-            matched_flip: Some((self.submission, time)),
-            scene_confirmed: evidence.scene_current,
-        }
+        true
     }
 }
 
@@ -123,7 +106,6 @@ mod tests {
             submission: ID,
             monotonic_time: Some(Duration::from_secs(2)),
             uncertain: false,
-            scene_current: true,
         }
     }
     fn batch(log: &Log) -> PresentationBatch<Callback> {
@@ -137,31 +119,8 @@ mod tests {
     #[test]
     fn matching_completion_presents_once_without_discard() {
         let log = Log::default();
-        let outcome = batch(&log).complete(evidence(), present);
-        assert!(outcome.scene_confirmed);
-        assert_eq!(outcome.matched_flip, Some((ID, Duration::from_secs(2))));
+        assert!(batch(&log).complete(evidence(), present));
         assert_eq!(*log.borrow(), [(1, true)]);
-    }
-    #[test]
-    fn a_later_scene_change_cannot_erase_a_measured_flip_or_revive_a_client() {
-        let log = Log::default();
-        let completion = Completion {
-            scene_current: false,
-            ..evidence()
-        };
-        let outcome = batch(&log).complete(completion, present);
-        assert_eq!(outcome.matched_flip, Some((ID, Duration::from_secs(2))));
-        assert!(!outcome.scene_confirmed);
-        assert_eq!(*log.borrow(), [(1, false)]);
-        let uncertain = Completion {
-            uncertain: true,
-            ..completion
-        };
-        assert_eq!(
-            batch(&log).complete(uncertain, present),
-            BatchOutcome::default()
-        );
-        assert_eq!(*log.borrow(), [(1, false), (1, false)]);
     }
     #[test]
     fn failed_submission_or_cancelled_userdata_discards_once() {
@@ -179,16 +138,13 @@ mod tests {
             Submission { serial: 41, ..ID },
         ] {
             let log = Log::default();
-            assert_eq!(
-                batch(&log).complete(
-                    Completion {
-                        submission: id,
-                        ..evidence()
-                    },
-                    present
-                ),
-                BatchOutcome::default()
-            );
+            assert!(!batch(&log).complete(
+                Completion {
+                    submission: id,
+                    ..evidence()
+                },
+                present
+            ));
             assert_eq!(*log.borrow(), [(1, false)]);
         }
     }
@@ -209,10 +165,7 @@ mod tests {
             },
         ] {
             let log = Log::default();
-            assert_eq!(
-                batch(&log).complete(completion, present),
-                BatchOutcome::default()
-            );
+            assert!(!batch(&log).complete(completion, present));
             assert_eq!(*log.borrow(), [(1, false)]);
         }
     }
@@ -227,7 +180,7 @@ mod tests {
             discard,
         );
         current.push(Callback(2, log.clone())); // client commit after queue
-        assert!(queued.complete(evidence(), present).scene_confirmed);
+        assert!(queued.complete(evidence(), present));
         assert_eq!(*log.borrow(), [(1, true)]);
         assert_eq!(current.len(), 1);
         drop(PresentationBatch::new(
@@ -251,21 +204,14 @@ mod tests {
             discard,
         ));
         assert_eq!(*log.borrow(), [(1, false)]);
-        assert!(
-            queued
-                .take()
-                .unwrap()
-                .complete(
-                    Completion {
-                        submission: next,
-                        monotonic_time: Some(Duration::from_secs(2)),
-                        uncertain: false,
-                        scene_current: true,
-                    },
-                    present
-                )
-                .scene_confirmed
-        );
+        assert!(queued.take().unwrap().complete(
+            Completion {
+                submission: next,
+                monotonic_time: Some(Duration::from_secs(2)),
+                uncertain: false,
+            },
+            present
+        ));
         assert_eq!(*log.borrow(), [(1, false), (2, true)]);
     }
 
@@ -283,7 +229,7 @@ mod tests {
             vec![Callback(2, log.clone())],
             discard,
         );
-        assert!(a.complete(evidence(), present).scene_confirmed);
+        assert!(a.complete(evidence(), present));
         assert_eq!(*log.borrow(), [(1, true)]);
         drop(b); // hot-unplug before its own flip
         assert_eq!(*log.borrow(), [(1, true), (2, false)]);

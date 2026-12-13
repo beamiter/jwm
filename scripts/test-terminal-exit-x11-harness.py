@@ -3,7 +3,6 @@
 import contextlib
 import importlib.util
 import io
-import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -15,68 +14,6 @@ SPEC.loader.exec_module(FIXTURE)
 
 
 class ExitHarnessTests(unittest.TestCase):
-    def test_isolated_display_does_not_inherit_the_login_desktop(self):
-        inherited = {
-            "XDG_CURRENT_DESKTOP": "jwm:GNOME", "DISPLAY": ":1", "WAYLAND_SOCKET": "5",
-            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/wrong", "NOTIFY_SOCKET": "/parent",
-            "XDG_RUNTIME_DIR": "/run/parent", "JWM_COMPOSITOR_API": "external",
-            "WINIT_UNIX_BACKEND": "wayland", "XDG_PICTURES_DIR": "/parent",
-            "LP_NUM_THREADS": "3", "LIBGL_ALWAYS_SOFTWARE": "1", "PATH": "/bin",
-        }
-        with patch.dict(os.environ, inherited, clear=True):
-            self.assertEqual(FIXTURE.FIXTURE.isolated_environment(), {
-                "LP_NUM_THREADS": "3", "LIBGL_ALWAYS_SOFTWARE": "1", "PATH": "/bin",
-            })
-
-    def test_private_display_waits_for_the_whole_startup_line(self):
-        for data, expected in ((b"123\n", "123"), (b"\n", None), (b"12", None),
-                               (b"err\n", None), (b"3"*32 + b"\n", None)):
-            with self.subTest(data=data):
-                read, write = os.pipe()
-                try:
-                    os.write(write, data)
-                    os.close(write)
-                    # Reproduce Xvfb writing the number and newline separately.
-                    read_one = os.read
-                    with patch.object(os, "read", lambda fd, _: read_one(fd, 1)):
-                        if expected is None:
-                            with self.assertRaises(RuntimeError):
-                                FIXTURE.FIXTURE.read_display_number(read, 1)
-                        else:
-                            self.assertEqual(FIXTURE.FIXTURE.read_display_number(read, 1), expected)
-                finally:
-                    os.close(read)
-
-    def test_private_fixture_disables_implicit_and_explicit_shell(self):
-        for text in ("", "[desktop_shell]\nenabled = true\n", "[behavior]\ncompositor = true\n"):
-            disabled = FIXTURE.FIXTURE.disable_desktop_shell(text)
-            self.assertFalse(FIXTURE.tomllib.loads(disabled)["desktop_shell"]["enabled"])
-            self.assertEqual(FIXTURE.FIXTURE.disable_desktop_shell(disabled), disabled)
-
-    def test_dri3_requires_a_render_node_and_an_isolated_display(self):
-        desktop = FIXTURE.FIXTURE
-        for path in (Path(__file__), Path("/dev/null")):
-            with self.subTest(path=path), self.assertRaises(ValueError):
-                desktop.checked_render_node(path)
-        node = Path("/dev/dri/renderD128")
-        with patch.object(desktop, "checked_render_node", return_value=node):
-            for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"):
-                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "isolated environment"):
-                    desktop.Children().xwayland({name: "inherited"}, Path("."), node)
-
-    def test_dri3_preflight_only_needs_the_selected_host(self):
-        desktop = FIXTURE.FIXTURE
-        node = Path("/dev/dri/renderD128")
-        argv = ["desktop-ipc.py", "--preflight", "--jwm", __file__,
-                "--backends", "wayland-x11", "--dri3-render-node", str(node)]
-        with (patch.object(desktop.sys, "argv", argv),
-              patch.object(desktop, "checked_render_node", return_value=node),
-              patch.object(desktop.shutil, "which", side_effect=lambda name: name) as which,
-              contextlib.redirect_stdout(io.StringIO())):
-            self.assertEqual(desktop.main(), 0)
-        self.assertEqual({call.args[0] for call in which.call_args_list},
-                         {"dbus-run-session", "sway", "Xwayland", "xdpyinfo"})
-
     @staticmethod
     def ximage_metadata(**changes):
         metadata = {"width": 2, "height": 2, "xoffset": 0, "format": 2,

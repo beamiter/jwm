@@ -37,43 +37,6 @@ use crate::sync_ext::MutexExt;
 
 static SERIAL_COUNTER: AtomicU32 = AtomicU32::new(1);
 
-/// Keep the driver's capability probe separate from the enabled bit. A
-/// missing or failed probe must never be treated as proof of a fixed rate.
-/// The data belongs to this Smithay Output and expires on a KMS rebuild.
-struct OutputAdaptiveSync {
-    fixed_rate: bool,
-    enabled: AtomicBool,
-}
-
-#[cfg(any(test, feature = "backend-wayland-udev"))]
-pub(crate) fn init_adaptive_sync(output: &Output, fixed_rate: bool, enabled: bool) {
-    output
-        .user_data()
-        .insert_if_missing_threadsafe(|| OutputAdaptiveSync {
-            fixed_rate: fixed_rate && !enabled,
-            enabled: AtomicBool::new(enabled),
-        });
-}
-
-#[cfg(any(test, feature = "backend-wayland-udev"))]
-pub(crate) fn update_adaptive_sync(output: &Output, enabled: bool) -> bool {
-    output
-        .user_data()
-        .get::<OutputAdaptiveSync>()
-        .is_some_and(|sync| sync.enabled.swap(enabled, Ordering::AcqRel) != enabled)
-}
-
-fn send_adaptive_sync(head: &ZwlrOutputHeadV1, enabled: bool) {
-    use zwlr_output_head_v1::AdaptiveSyncState;
-    if head.version() >= 4 {
-        head.adaptive_sync(if enabled {
-            AdaptiveSyncState::Enabled
-        } else {
-            AdaptiveSyncState::Disabled
-        });
-    }
-}
-
 fn next_serial() -> u32 {
     SERIAL_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
@@ -248,7 +211,6 @@ struct HeadSnapshot {
     /// Index into `modes`.
     current_mode: Option<usize>,
     enabled: bool,
-    adaptive_sync: bool,
     position: (i32, i32),
     transform: Transform,
     scale: f64,
@@ -285,11 +247,6 @@ impl HeadSnapshot {
             // soft-disabled by an earlier `disable_head` Apply are reported
             // as disabled.
             enabled: !soft_disabled,
-            adaptive_sync: !soft_disabled
-                && output
-                    .user_data()
-                    .get::<OutputAdaptiveSync>()
-                    .is_some_and(|sync| sync.enabled.load(Ordering::Acquire)),
             position: (location.x, location.y),
             transform: output.current_transform(),
             scale: output.current_scale().fractional_scale(),
@@ -387,9 +344,6 @@ impl SentHead {
         }
         if old.scale != new.scale {
             self.head.scale(new.scale);
-        }
-        if old.adaptive_sync != new.adaptive_sync {
-            send_adaptive_sync(&self.head, new.adaptive_sync);
         }
     }
 }
@@ -634,7 +588,10 @@ fn send_head(
         head.serial_number(snapshot.serial_number.clone());
     }
 
-    send_adaptive_sync(&head, snapshot.adaptive_sync);
+    if version >= 4 {
+        // We do not track per-output adaptive sync activation here; report disabled.
+        head.adaptive_sync(zwlr_output_head_v1::AdaptiveSyncState::Disabled);
+    }
 
     Some(SentHead {
         output_name: name,
@@ -900,18 +857,12 @@ pub(crate) fn proposed_output_framebuffer_size(
     Ok((width, height))
 }
 
-/// wlr-randr echoes every head's disabled state even for a position-only
-/// operation. Only a verified fixed-rate connector can satisfy that request
-/// without owning a VRR transition or overriding automatic fullscreen policy.
-fn adaptive_sync_request_supported(output: &Output, request: Option<bool>) -> bool {
-    match request {
-        None => true,
-        Some(true) => false,
-        Some(false) => output
-            .user_data()
-            .get::<OutputAdaptiveSync>()
-            .is_some_and(|sync| sync.fixed_rate && !sync.enabled.load(Ordering::Acquire)),
-    }
+/// The advertised protocol head currently reports adaptive sync disabled and
+/// the output transaction snapshot does not own VRR state. Reject either
+/// explicit value instead of acknowledging a request the backend would
+/// silently ignore.
+fn adaptive_sync_request_supported(request: Option<bool>) -> bool {
+    request.is_none()
 }
 
 /// Validate the pending configuration against live outputs and lower it into a
@@ -1014,7 +965,7 @@ fn build_changes(
             }
         }
 
-        if !adaptive_sync_request_supported(output, pending.adaptive_sync) {
+        if !adaptive_sync_request_supported(pending.adaptive_sync) {
             let requested = if pending.adaptive_sync == Some(true) {
                 "enabled"
             } else {
@@ -1069,8 +1020,7 @@ fn build_changes(
             position: pending.position,
             transform: pending.transform,
             scale: pending.scale,
-            // A permitted explicit value was a verified no-op above.
-            adaptive_sync: None,
+            adaptive_sync: pending.adaptive_sync,
         });
     }
 
@@ -1571,17 +1521,13 @@ mod tests {
     const HEAD_ENABLED: u16 = 4;
     const HEAD_POSITION: u16 = 6;
     const HEAD_FINISHED: u16 = 9;
-    const HEAD_ADAPTIVE_SYNC: u16 = 13;
     // zwlr_output_mode_v1.finished
     const MODE_FINISHED: u16 = 3;
     // zwlr_output_configuration_v1 requests and events.
     const CONFIGURATION_APPLY: u16 = 2;
     const CONFIGURATION_TEST: u16 = 3;
     const CONFIGURATION_SUCCEEDED: u16 = 0;
-    const CONFIGURATION_FAILED: u16 = 1;
     const CONFIGURATION_CANCELLED: u16 = 2;
-    const CONFIGURATION_ENABLE_HEAD: u16 = 0;
-    const CONFIG_HEAD_SET_ADAPTIVE_SYNC: u16 = 5;
 
     fn words(values: &[u32]) -> Vec<u8> {
         values
@@ -1827,7 +1773,6 @@ mod tests {
             modes: vec![(1920, 1080, 60_000, true), (1280, 720, 60_000, false)],
             current_mode: Some(0),
             enabled: true,
-            adaptive_sync: false,
             position,
             transform: Transform::Normal,
             scale: 1.0,
@@ -1967,76 +1912,10 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_sync_is_published_on_bind_and_each_applied_change() {
-        let (mut client, management, manager) = bound_manager(&["WIRE-1"]);
-        super::init_adaptive_sync(&client.state.outputs[0], false, true);
-        let initial = client.roundtrip();
-        let head = announced_heads(&initial, manager)[0];
-        let sync_values = |events: &[WireEvent]| {
-            events
-                .iter()
-                .filter(|e| e.sender == head && e.opcode == HEAD_ADAPTIVE_SYNC)
-                .map(|e| e.word(0))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(sync_values(&initial), vec![1]);
-        assert!(!super::update_adaptive_sync(&client.state.outputs[0], true));
-        assert!(!refresh(&client, &management));
-        assert!(super::update_adaptive_sync(&client.state.outputs[0], false));
-        assert!(refresh(&client, &management));
-        let changed = client.roundtrip();
-        assert_eq!(sync_values(&changed), vec![0]);
-        assert_eq!(opcodes(&changed, head), vec![HEAD_ADAPTIVE_SYNC]);
-        assert_ne!(
-            done_serial(&changed, manager),
-            done_serial(&initial, manager)
-        );
-    }
-
-    #[test]
-    fn wlr_randr_v4_can_echo_disabled_on_fixed_rate_outputs_only() {
-        for (fixed_rate, requested, response) in [
-            (true, 0, CONFIGURATION_SUCCEEDED),
-            (true, 1, CONFIGURATION_FAILED),
-            (false, 0, CONFIGURATION_FAILED),
-        ] {
-            let (mut client, _management, manager) = bound_manager(&["WIRE-1"]);
-            super::init_adaptive_sync(&client.state.outputs[0], fixed_rate, false);
-            let initial = client.roundtrip();
-            let head = announced_heads(&initial, manager)[0];
-            let serial = done_serial(&initial, manager).unwrap();
-            let configuration = client.new_id();
-            let pending = client.new_id();
-            client.request(
-                manager,
-                MANAGER_CREATE_CONFIGURATION,
-                &words(&[configuration, serial]),
-            );
-            client.request(
-                configuration,
-                CONFIGURATION_ENABLE_HEAD,
-                &words(&[pending, head]),
-            );
-            client.request(pending, CONFIG_HEAD_SET_ADAPTIVE_SYNC, &words(&[requested]));
-            client.request(configuration, CONFIGURATION_TEST, &[]);
-            let reply = client.roundtrip();
-            assert_eq!(opcodes(&reply, configuration), vec![response]);
-        }
-    }
-
-    #[test]
-    fn adaptive_sync_only_allows_a_proven_fixed_rate_echo() {
-        for (fixed_rate, enabled) in [(true, false), (true, true), (false, true), (false, false)] {
-            let output = test_output("DP-1");
-            assert!(adaptive_sync_request_supported(&output, None));
-            assert!(!adaptive_sync_request_supported(&output, Some(false)));
-            super::init_adaptive_sync(&output, fixed_rate, enabled);
-            assert!(!adaptive_sync_request_supported(&output, Some(true)));
-            assert_eq!(
-                adaptive_sync_request_supported(&output, Some(false)),
-                fixed_rate && !enabled
-            );
-        }
+    fn adaptive_sync_requests_are_rejected_instead_of_silently_ignored() {
+        assert!(adaptive_sync_request_supported(None));
+        assert!(!adaptive_sync_request_supported(Some(false)));
+        assert!(!adaptive_sync_request_supported(Some(true)));
     }
 
     #[test]

@@ -35,8 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use smithay::reexports::drm;
-use smithay::reexports::drm::control::{ModeTypeFlags, connector};
+use drm::control::{Device as ControlDevice, ModeTypeFlags, connector};
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
@@ -468,9 +467,13 @@ fn wm_button_hidden_by_popup(popup_hit: bool, on_toast: bool) -> bool {
     popup_hit && !on_toast
 }
 
-/// True when at least one output has VRR enabled in KMS.
-fn any_output_vrr_active(statuses: impl IntoIterator<Item = bool>) -> bool {
-    statuses.into_iter().any(|enabled| enabled)
+/// The VRR the hardware actually ran this frame: true when any output
+/// presented with `VRR_ENABLED` programmed. The compositor's own
+/// `game_window_focused` answers a different question and cannot stand in for
+/// it — a windowed game sets it with VRR off, a fullscreen video leaves it
+/// clear with VRR on.
+fn any_output_vrr_active(statuses: &[crate::backend::api::PresentationOutputStatus]) -> bool {
+    statuses.iter().any(|status| status.vrr)
 }
 
 fn should_run_handler_update(
@@ -511,19 +514,20 @@ fn readiness_source_action(
 }
 
 fn render_work_is_pending(
-    can_present: bool,
+    session_active: bool,
     handler_needs_tick: bool,
     kms_pending: bool,
     state_needs_redraw: bool,
     compositor_pending: bool,
 ) -> bool {
-    can_present && (handler_needs_tick || kms_pending || state_needs_redraw || compositor_pending)
+    session_active
+        && (handler_needs_tick || kms_pending || state_needs_redraw || compositor_pending)
 }
 
 fn event_loop_timeout(
     has_pending_events: bool,
     poll_session_activation: bool,
-    render_wakeup: Option<Duration>,
+    render_work_pending: bool,
     handler_wakeup: Option<Duration>,
     compositor_wakeup: Option<Duration>,
     frame_watchdog_wakeup: Option<Duration>,
@@ -531,7 +535,7 @@ fn event_loop_timeout(
     [
         has_pending_events.then_some(Duration::ZERO),
         poll_session_activation.then_some(Duration::from_millis(100)),
-        render_wakeup,
+        render_work_pending.then_some(Duration::from_millis(16)),
         handler_wakeup,
         compositor_wakeup,
         frame_watchdog_wakeup,
@@ -823,8 +827,6 @@ struct SharedState {
 
     kms_needs_reinit: bool,
     kms_connectors_need_probe: bool,
-    kms_pause_pending: bool,
-    removed_drm_devices: HashSet<u64>,
     session_active: bool,
 
     /// True while the WM screenshot region-select grab is active.
@@ -869,8 +871,6 @@ impl Default for SharedState {
 
             kms_needs_reinit: false,
             kms_connectors_need_probe: false,
-            kms_pause_pending: false,
-            removed_drm_devices: HashSet::new(),
             session_active: true,
             screenshot_grab_active: false,
             scroll_capture_active: false,
@@ -885,14 +885,6 @@ impl Default for SharedState {
 }
 
 impl SharedState {
-    fn cursor_override(&self) -> Option<StdCursorKind> {
-        (self.cursor_kind != StdCursorKind::LeftPtr
-            || self.system_ui_grab_active
-            || self.screenshot_grab_active
-            || self.scroll_capture_active)
-            .then_some(self.cursor_kind)
-    }
-
     /// A panel may retain exactly the WM sequence that drew it. Expose owns
     /// four-finger navigation; every other modal keeps all swipe tails out.
     fn allows_wm_swipe(&self, id: u64, fingers: u32) -> bool {
@@ -1884,8 +1876,6 @@ pub struct UdevBackend {
     // here so initial creation, hot enable, and KMS-context recreation all
     // converge on the same monitor/minimize state.
     compositor_desired: CompositorDesiredState,
-    /// Kept across a busy CRTC. Policy still processes every motion.
-    cursor_motion: bool,
     drag: Option<UdevDragState>,
     last_inactive_session_log: Option<Instant>,
     output_management_tx_seq: u64,
@@ -2097,20 +2087,6 @@ struct UdevDragState {
 }
 
 impl UdevBackend {
-    fn presentation_pacing(&self) -> kms::Pacing {
-        self.kms.as_ref().map_or_else(kms::Pacing::default, |kms| {
-            kms.borrow().pacing(
-                &self.state,
-                self.compositor
-                    .as_ref()
-                    .is_some_and(|c| c.recording_requires_composition())
-                    || self
-                        .compositor_desired
-                        .needs_lock_shield(self.compositor.is_some()),
-            )
-        })
-    }
-
     /// The two frame-shaped facts the HDR gate reads, built exactly as the
     /// render loop builds them.
     ///
@@ -2143,9 +2119,7 @@ impl UdevBackend {
         let Some(kms) = self.kms.as_ref() else {
             return (false, scene_linear_active);
         };
-        let plan = kms
-            .borrow()
-            .external_element_color_plan(&self.state, self.shared.lock_safe().cursor_override());
+        let plan = kms.borrow().external_element_color_plan(&self.state);
         (
             kms::hdr_gate_linear_tail_safe(
                 compositor_tail_safe,
@@ -2164,7 +2138,6 @@ impl UdevBackend {
     }
 
     fn desired_monitor_refresh_rates(&self) -> Vec<(u32, u32)> {
-        use crate::backend::compositor_common::frame_clock::refresh_millihz_to_hz;
         let shared = self.shared.lock_safe();
         self.compositor_desired
             .monitors
@@ -2173,10 +2146,9 @@ impl UdevBackend {
                 let hz = shared
                     .outputs
                     .iter()
-                    .filter(|output| output.x == x && output.y == y)
-                    .map(|output| refresh_millihz_to_hz(output.refresh_rate))
-                    .max()
-                    .unwrap_or(0);
+                    .find(|output| output.x == x && output.y == y)
+                    .map(|output| (output.refresh_rate / 1000).max(1))
+                    .unwrap_or(60);
                 (id, hz)
             })
             .collect()
@@ -2308,19 +2280,11 @@ impl UdevBackend {
     }
 
     fn schedule_kms_reinit_retry(&mut self, delay: Duration) {
-        self.schedule_kms_retry(delay, false);
-    }
-
-    fn schedule_kms_retry(&mut self, delay: Duration, reprobe: bool) {
         let shared = self.shared.clone();
         match self.event_loop.handle().insert_source(
             Timer::from_duration(delay),
             move |_, _, _state| {
-                if reprobe {
-                    shared.lock_safe().kms_connectors_need_probe = true;
-                } else {
-                    queue_kms_reinit(&shared);
-                }
+                queue_kms_reinit(&shared);
                 TimeoutAction::Drop
             },
         ) {
@@ -2512,7 +2476,7 @@ impl UdevBackend {
         let active = self
             .kms
             .as_ref()
-            .is_some_and(|kms| any_output_vrr_active(kms.borrow().presentation_vrr_states()));
+            .is_some_and(|kms| any_output_vrr_active(&kms.borrow().presentation_output_statuses()));
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_output_vrr_active(active);
         }
@@ -2563,151 +2527,34 @@ impl UdevBackend {
         }
     }
 
-    fn reprobe_connectors(&mut self) -> Result<(), BackendError> {
-        let live = self.kms.clone().filter(|kms| {
-            let shared = self.shared.lock_safe();
-            !shared.kms_needs_reinit && shared.device_paths.contains_key(&kms.borrow().dev_t())
-        });
-        let resuming = live
-            .as_ref()
-            .is_some_and(|kms| kms.borrow().session_suspended());
-        if resuming && let Some(kms) = &live {
-            kms.borrow_mut()
-                .reactivate_device()
-                .map_err(|error| BackendError::Message(error.to_string()))?;
-        }
-        let mut scan = OutputInventory::discover(
-            &self.shared,
-            live.as_ref().map(|kms| kms.borrow()).as_deref(),
-        )?;
-        let selected = {
-            let shared = self.shared.lock_safe();
-            choose_kms_device(&shared, output_device_ids(&scan.outputs, &scan.key_to_id))
-        };
-        let has_device = selected.is_some();
-        let same_device = live
-            .zip(selected)
-            .filter(|(kms, (id, path))| kms.borrow().active_card(*id, path).is_some());
-        let Some((kms, (id, _))) = same_device else {
-            if scan.publish(&self.shared, &self.pending_events, None)
-                || self.kms.is_some()
-                || has_device
-            {
-                self.notify_connector_change(false);
-                queue_kms_reinit(&self.shared);
-            }
-            return Ok(());
-        };
-
-        let previous = self.shared.lock_safe().outputs.clone();
-        let replaced = replaced_panels(&previous, &scan.outputs);
-        let layout = output_layout(&scan.outputs, &scan.key_to_id);
-        let mut result = kms.borrow_mut().refresh_connectors(
-            id,
-            &layout,
-            &replaced,
-            &self.display_handle,
-            self.event_loop.handle(),
-        );
-        if resuming && result.is_ok() {
-            result = kms.borrow_mut().resume_session().map(|()| true);
-        }
-        let current = kms.borrow().outputs();
-        let topology_changed = self.state.outputs != current;
-        if result.is_err() && !topology_changed {
-            // A failed probe or addition has left all advertised heads intact.
-            return result
-                .map(|_| ())
-                .map_err(|error| BackendError::Message(error.to_string()));
-        }
-        // A failed replacement can still have retired a disconnected head.
-        // Never announce an uninitialized output or a scan's preferred size
-        // instead of the mode actually being driven by the surviving CRTC.
-        let heads: Vec<_> = current.iter().filter_map(KmsOutputGeometry::of).collect();
-        scan.outputs.retain(|info| {
-            let on_card = scan
-                .key_to_id
-                .iter()
-                .any(|(key, output)| *key >> 32 == id && *output == info.id);
-            !on_card || heads.iter().any(|head| head.name == info.name)
-        });
-        self.state.soft_disabled_outputs.retain(|name| {
-            current
-                .iter()
-                .any(|output| output.name() == *name && self.state.outputs.contains(output))
-        });
-        let disabled = &self.state.soft_disabled_outputs;
-        write_back_kms_output_geometry(&mut scan.outputs, &heads, disabled, disabled);
-        let changed = scan.publish(&self.shared, &self.pending_events, Some(disabled));
-        if topology_changed || changed || (resuming && result.is_ok()) {
-            self.notify_connector_change(true);
-        }
-        result
-            .map(|_| ())
-            .map_err(|error| BackendError::Message(error.to_string()))
-    }
-
-    fn notify_connector_change(&mut self, live: bool) {
-        self.state.invalidate_presentation_generation();
-        self.deferred_fbo_presentation = None;
-        if live {
-            self.state.needs_redraw = true;
-            if let Some(compositor) = self.compositor.as_mut() {
-                compositor.force_full_redraw();
-            }
-            self.sync_wayland_state_from_kms(true);
-            self.request_flush();
-        }
-        sync_output_rects(&mut self.state, &self.shared);
-        if let Some(grab_win) = self.state.popup_grab_toplevel {
-            self.state.reconstrain_popups_for_toplevel(grab_win);
-        }
-        self.pending_events
-            .lock_safe()
-            .push_back(BackendEvent::ScreenLayoutChanged);
-    }
-
     fn maybe_reinit_kms(&mut self) {
         self.release_retired_kms_devices();
-        if std::mem::take(&mut self.shared.lock_safe().kms_pause_pending) {
-            self.deferred_fbo_presentation = None;
-            if let Some(kms) = &self.kms {
-                kms.borrow_mut()
-                    .suspend_session(self.state.color_manager.as_ref());
-            }
-        }
         if !self.shared.lock_safe().session_active {
             return;
         }
 
-        let removed = std::mem::take(&mut self.shared.lock_safe().removed_drm_devices);
-        if !removed.is_empty()
-            && self
-                .kms
-                .as_ref()
-                .is_some_and(|kms| removed.contains(&kms.borrow().dev_t()))
-        {
-            // A replacement GPU can have the same /dev path and dev_t.
-            queue_kms_reinit(&self.shared);
-        }
         let probe = std::mem::take(&mut self.shared.lock_safe().kms_connectors_need_probe);
         if probe {
-            if let Some(token) = self.kms_reinit_retry_timer.take() {
-                self.event_loop.handle().remove(token);
+            // GETCONNECTOR on a separate fd can only read cached status while
+            // KMS owns DRM master. Refresh that cache before the policy scan.
+            if let Some(kms) = &self.kms {
+                kms.borrow_mut().probe_connectors();
             }
-            match self.reprobe_connectors() {
-                Ok(()) => self.kms_reinit_retry.reset(),
-                Err(error) => {
-                    if let Some(delay) = self.kms_reinit_retry.on_failure() {
-                        log::warn!(
-                            "[udev] connector refresh failed, retrying in {delay:?}: {error}"
-                        );
-                        self.schedule_kms_retry(delay, true);
-                    } else {
-                        log::warn!(
-                            "[udev] connector refresh failed after bounded retries: {error}"
-                        );
+            match rebuild_outputs(&self.shared, &self.pending_events) {
+                Ok(true) => {
+                    self.state.invalidate_presentation_generation();
+                    sync_output_rects(&mut self.state, &self.shared);
+                    if let Some(grab_win) = self.state.popup_grab_toplevel {
+                        self.state.reconstrain_popups_for_toplevel(grab_win);
                     }
+                    queue_kms_reinit(&self.shared);
+                    self.pending_events
+                        .lock_safe()
+                        .push_back(BackendEvent::ScreenLayoutChanged);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!("failed to rebuild outputs after connector reprobe: {error}")
                 }
             }
         }
@@ -2746,8 +2593,8 @@ impl UdevBackend {
         let output_layout = output_layout_from_shared(&self.shared);
 
         // Everything the user latched through IPC, taken before the rebuild
-        // replaces the outputs it lives on. A change of DRM device builds
-        // a fresh `KmsState` whose outputs start with
+        // replaces the outputs it lives on. A VT switch back and every
+        // connector hotplug build a fresh `KmsState` whose outputs start with
         // `hdr_requested: false` and `vrr_override: None`; without this an
         // HDR request or a VRR override was silently gone afterwards, with
         // the connector reset to SDR by the old state's teardown and nothing
@@ -2837,11 +2684,27 @@ impl UdevBackend {
 
         if session_active {
             self.shared.lock_safe().session_active = true;
-            log::info!("[udev] session became active; refreshing outputs");
+            log::info!("[udev] session became active; rebuilding outputs and KMS");
             let seat_name = self.session.seat();
             refresh_preferred_device_id(&self.shared, &seat_name);
-            self.shared.lock_safe().kms_connectors_need_probe = true;
-            self.request_flush();
+            match rebuild_outputs(&self.shared, &self.pending_events) {
+                Ok(_) => {
+                    sync_output_rects(&mut self.state, &self.shared);
+                    self.pending_events
+                        .lock_safe()
+                        .push_back(BackendEvent::ScreenLayoutChanged);
+                    queue_kms_reinit(&self.shared);
+                    self.request_flush();
+                }
+                Err(err) => {
+                    let err = err.with_context(crate::backend::error::BackendErrorContext::new(
+                        "wayland-udev",
+                        ErrorBoundary::Device,
+                        "rebuild outputs after session activation",
+                    ));
+                    log::warn!("{err}");
+                }
+            }
         } else if was_active {
             // Treat libseat's polled inactive state as advisory only. LightDM can
             // leave libseat reporting inactive during session handoff even after
@@ -3392,6 +3255,7 @@ impl UdevBackend {
                                 output = output_at(s.enabled_outputs(), x, y);
                             }
                             state.pointer_location = location;
+                            state.needs_redraw = true;
 
                             // If a popup grab is active, leaving the grab area dismisses the popups.
                             if let Some(grab_win) = state.popup_grab_toplevel {
@@ -3479,6 +3343,7 @@ impl UdevBackend {
                                 output = output_at(s.enabled_outputs(), x, y);
                             }
                             state.pointer_location = location;
+                            state.needs_redraw = true;
 
                             // If a popup grab is active, leaving the grab area dismisses the popups.
                             if let Some(grab_win) = state.popup_grab_toplevel {
@@ -4454,11 +4319,7 @@ impl UdevBackend {
                         state.gesture_swipe_device = None;
                         input_devices_for_session.borrow_mut().set_active(false);
                         cancel_key_repeat_timer(&state.loop_handle, &shared);
-                        {
-                            let mut shared = shared.lock_safe();
-                            shared.session_active = false;
-                            shared.kms_pause_pending = true;
-                        }
+                        shared.lock_safe().session_active = false;
                         crate::backend::wayland_scroll::set_mode(
                             state,
                             crate::backend::scroll::ScrollMode::Suspended,
@@ -4485,7 +4346,18 @@ impl UdevBackend {
                         pending_events
                             .lock_safe()
                             .push_back(BackendEvent::ScreenLayoutChanged);
-                        shared.lock_safe().kms_connectors_need_probe = true;
+                        if let Err(err) = rebuild_outputs(&shared, &pending_events).backend_context(
+                            "wayland-udev",
+                            ErrorBoundary::Device,
+                            "rebuild outputs after VT-switch activation",
+                        ) {
+                            log::warn!("{err}");
+                        }
+                        sync_output_rects(state, &shared);
+                        if let Some(grab_win) = state.popup_grab_toplevel {
+                            state.reconstrain_popups_for_toplevel(grab_win);
+                        }
+                        queue_kms_reinit(&shared);
                     }
                 })
                 .map_err(|e| {
@@ -4497,30 +4369,60 @@ impl UdevBackend {
 
         {
             let shared = shared.clone();
+            let pending_events = pending_events.clone();
             let seat_name = seat_name.clone();
             event_loop
                 .handle()
-                .insert_source(udev_backend, move |event, _, state| {
-                    let lifecycle = {
-                        let mut shared = shared.lock_safe();
-                        shared.kms_connectors_need_probe = true;
-                        match event {
-                            UdevEvent::Added { device_id, path } => {
-                                shared.device_paths.insert(device_id, path.to_path_buf());
-                                true
-                            }
-                            UdevEvent::Changed { .. } => false,
-                            UdevEvent::Removed { device_id } => {
-                                shared.device_paths.remove(&device_id);
-                                shared.removed_drm_devices.insert(device_id);
-                                true
-                            }
+                .insert_source(udev_backend, move |event, _, _state| {
+                    let device_lifecycle_changed = match event {
+                        UdevEvent::Added { device_id, path } => {
+                            shared
+                                .lock_safe()
+                                .device_paths
+                                .insert(device_id, path.to_path_buf());
+                            true
+                        }
+                        UdevEvent::Changed { .. } => {
+                            shared.lock_safe().kms_connectors_need_probe = true;
+                            return;
+                        }
+                        UdevEvent::Removed { device_id } => {
+                            shared.lock_safe().device_paths.remove(&device_id);
+                            true
                         }
                     };
-                    if lifecycle {
+                    if device_lifecycle_changed {
                         refresh_preferred_device_id(&shared, &seat_name);
-                        // A pending flip can share this dispatch with removal.
-                        state.invalidate_presentation_generation();
+                    }
+
+                    if !shared.lock_safe().session_active {
+                        log::debug!("[udev] delaying output refresh while session is inactive");
+                        return;
+                    }
+
+                    let outputs_changed = rebuild_outputs(&shared, &pending_events)
+                        .backend_context(
+                            "wayland-udev",
+                            ErrorBoundary::Device,
+                            "rebuild outputs after device hotplug",
+                        )
+                        .unwrap_or_else(|err| {
+                            log::warn!("{err}");
+                            false
+                        });
+
+                    if outputs_changed {
+                        // This callback precedes the later KMS rebuild and
+                        // can share dispatch with a flip from the old layout.
+                        _state.invalidate_presentation_generation();
+                        sync_output_rects(_state, &shared);
+                        if let Some(grab_win) = _state.popup_grab_toplevel {
+                            _state.reconstrain_popups_for_toplevel(grab_win);
+                        }
+                        queue_kms_reinit(&shared);
+                        pending_events
+                            .lock_safe()
+                            .push_back(BackendEvent::ScreenLayoutChanged);
                     }
                 })
                 .map_err(|e| {
@@ -4603,7 +4505,6 @@ impl UdevBackend {
             deferred_fbo_presentation: None,
             last_fbo_presentation_window: None,
             compositor_desired: CompositorDesiredState::default(),
-            cursor_motion: false,
             drag: None,
             last_inactive_session_log: None,
             output_management_tx_seq: 0,
@@ -4719,10 +4620,10 @@ fn write_back_kms_output_geometry(
             info.height = head.height;
             info.scale = head.scale as f32;
             info.transform = head.transform;
-            // Use the same exact mHz as the original connector scan. Two
-            // distinct modes can have identical integer vrefresh values.
+            // The DRM scan reports whole hertz; rounding the exact mHz the
+            // same way keeps an untouched mode from reading as a change.
             if head.refresh_mhz > 0 {
-                info.refresh_rate = head.refresh_mhz as u32;
+                info.refresh_rate = (head.refresh_mhz.unsigned_abs() + 500) / 1000 * 1000;
             }
         }
         let was_enabled = !disabled_before.contains(&info.name);
@@ -4880,16 +4781,9 @@ impl BackendDiagnostics for UdevBackend {
     }
 
     fn compositor_get_metrics(&self) -> Option<crate::backend::api::CompositorMetrics> {
-        let mut metrics = self.compositor.as_ref()?.get_metrics();
-        let confirmed = self
-            .kms
+        self.compositor
             .as_ref()
-            .map(|kms| kms.borrow().confirmed_scanout())
-            .unwrap_or_default();
-        metrics.direct_scanout_active = confirmed.active;
-        metrics.direct_scanout_count = confirmed.count;
-        metrics.direct_scanout_bypass_time_ms = confirmed.bypass_ms;
-        Some(metrics)
+            .map(|compositor| compositor.get_metrics())
     }
 
     fn compositor_scene_linear_active(&self) -> bool {
@@ -4906,23 +4800,12 @@ impl BackendDiagnostics for UdevBackend {
 
     fn compositor_direct_scanout_status(&self) -> Option<crate::backend::api::DirectScanoutStatus> {
         let compositor = self.compositor.as_ref()?;
-        let (outputs, confirmed) = self
+        let kms_outputs = self
             .kms
             .as_ref()
-            .map(|kms| {
-                let kms = kms.borrow();
-                (
-                    kms.direct_scanout_output_statuses(),
-                    kms.confirmed_scanout(),
-                )
-            })
+            .map(|kms| kms.borrow().direct_scanout_output_statuses())
             .unwrap_or_default();
-        let mut status = compositor.get_direct_scanout_status(outputs);
-        status.active = confirmed.active;
-        status.current_window = confirmed.window;
-        status.scanout_count = confirmed.count;
-        status.bypass_time_ms = confirmed.bypass_ms;
-        Some(status)
+        Some(compositor.get_direct_scanout_status(kms_outputs))
     }
 
     fn compositor_presentation_timing_status(
@@ -6140,15 +6023,6 @@ impl DisplayControl for UdevBackend {
 }
 
 impl RenderScheduler for UdevBackend {
-    fn request_pointer_motion_render(&mut self) {
-        if self.drag.is_some() {
-            self.request_render();
-        } else {
-            self.cursor_motion = true;
-            self.request_flush();
-        }
-    }
-
     fn request_render(&mut self) {
         self.state.needs_redraw = true;
         if let Some(kms) = &self.kms {
@@ -7423,10 +7297,8 @@ impl Backend for UdevBackend {
                 let compositor_tail_status = compositor.linear_tail_status();
                 let compositor_tail_safe = compositor_tail_status.linear_tail_safe();
                 let scene_linear_color_path = compositor.scene_linear_color_path_active();
-                let mut external_element_plan = kms.borrow().external_element_color_plan(
-                    &self.state,
-                    self.shared.lock_safe().cursor_override(),
-                );
+                let mut external_element_plan =
+                    kms.borrow().external_element_color_plan(&self.state);
                 // Capture consumers (screenshot/screencopy/image-capture)
                 // derive their pixels from the compositor's explicitly encoded
                 // capture view; the physical route decision does not depend on
@@ -7448,9 +7320,12 @@ impl Backend for UdevBackend {
                     && scene_linear_color_path
                     && external_element_plan.internalization_could_make_safe()
                 {
-                    let staged = kms
-                        .borrow_mut()
-                        .stage_external_elements_for_linear(&self.state, &external_element_plan);
+                    let cursor_kind = self.shared.lock_safe().cursor_kind;
+                    let staged = kms.borrow_mut().stage_external_elements_for_linear(
+                        &self.state,
+                        &external_element_plan,
+                        cursor_kind,
+                    );
                     let (committed_plan, committed) =
                         kms::commit_staged_internalization(&external_element_plan, &staged.classes);
                     external_element_plan = committed_plan;
@@ -7755,7 +7630,6 @@ impl Backend for UdevBackend {
                         None
                     };
                     let mut kms_ref = kms.borrow_mut();
-                    kms_ref.desktop_rendered();
                     kms_ref.set_internalized_external_frame(verdict);
                     kms_ref.request_render();
                 }
@@ -8286,16 +8160,13 @@ impl Backend for UdevBackend {
             }
 
             // Make cursor changes visible even if nothing else requests a redraw.
-            let (cursor_dirty, session_active) = {
+            // Read cursor_kind in the same lock scope so the render path below
+            // doesn't have to re-acquire the shared lock every frame.
+            let (cursor_dirty, cursor_kind) = {
                 let mut shared = self.shared.lock_safe();
-                (
-                    std::mem::take(&mut shared.cursor_dirty),
-                    shared.session_active
-                        && !self
-                            .kms
-                            .as_ref()
-                            .is_some_and(|kms| kms.borrow().session_suspended()),
-                )
+                let dirty = shared.cursor_dirty;
+                shared.cursor_dirty = false;
+                (dirty, shared.cursor_kind)
             };
             if cursor_dirty {
                 self.state.needs_redraw = true;
@@ -8305,11 +8176,9 @@ impl Backend for UdevBackend {
             // Lost page-flip events must be retired before `can_present` is
             // computed. Otherwise the pending flag suppresses the very render
             // method that previously contained the recovery path.
+            let session_active = self.shared.lock_safe().session_active;
             if let Some(kms) = &self.kms {
                 let mut kms = kms.borrow_mut();
-                if session_active {
-                    kms.retry_drm_access();
-                }
                 kms.recover_stale_frames(&self.state);
                 // Routed screenshots must terminate even while session/DPMS/
                 // frame-pending gates prevent all rendering.
@@ -8325,22 +8194,11 @@ impl Backend for UdevBackend {
             // accept a new frame. This prevents the GPU from doing expensive
             // rendering that will be discarded because the previous page-flip
             // hasn't completed yet.
-            let pacing = self.presentation_pacing();
-            let can_present = session_active && pacing.can_update;
-            let resume_only = session_active && !can_present && pacing.can_resume;
-            if self.cursor_motion
-                && (self.state.needs_redraw
-                    || self.shared.lock_safe().cursor_override().is_some()
-                    || !self.kms.as_ref().zip(self.compositor.as_ref()).is_some_and(
-                        |(kms, compositor)| {
-                            kms.borrow()
-                                .can_move_external_cursor(&self.state, compositor)
-                        },
-                    ))
-            {
-                self.state.needs_redraw = true;
-                self.cursor_motion = false;
-            }
+            let can_present = session_active
+                && self
+                    .kms
+                    .as_ref()
+                    .map_or(true, |k| !k.borrow().any_frame_pending());
 
             if let Some(deferred) = &self.deferred_fbo_presentation {
                 let now = Instant::now();
@@ -8355,39 +8213,6 @@ impl Backend for UdevBackend {
                 }
             }
 
-            if can_present
-                && self
-                    .kms
-                    .as_ref()
-                    .is_some_and(|kms| kms.borrow().needs_desktop_repair())
-            {
-                self.state.needs_redraw = true;
-            }
-            // Only a new buffer from the previously confirmed fullscreen
-            // root can advance without producing a new desktop texture.
-            // Keep the dirty bit while a presenting head is unavailable.
-            let primary_repaint =
-                if can_present && let Some(window) = self.state.scanout_repaint.take() {
-                    let update = self
-                        .kms
-                        .as_ref()
-                        .zip(self.compositor.as_ref())
-                        .filter(|_| {
-                            !self.cursor_motion
-                                && self.deferred_fbo_presentation.is_none()
-                                && self.shared.lock_safe().cursor_override().is_none()
-                        })
-                        .and_then(|(kms, compositor)| {
-                            kms.borrow()
-                                .primary_repaint(&self.state, compositor, window)
-                        });
-                    if update.is_none() {
-                        self.state.needs_redraw = true;
-                    }
-                    update
-                } else {
-                    None
-                };
             let needs_redraw = self.state.needs_redraw;
             if needs_redraw && can_present {
                 if let Some(c) = self.compositor.as_mut() {
@@ -8427,42 +8252,14 @@ impl Backend for UdevBackend {
             }
 
             if let Some(kms) = &self.kms {
-                // Policy may have started recording, requested a capture or
-                // changed color/monitor settings while a slower head was busy.
-                // Recheck the barrier before consuming the scene's dirty bit.
-                let can_present = can_present
-                    && (!kms.borrow().any_frame_pending() || self.presentation_pacing().can_update);
-                // Handler work can retire the compositor, request a capture,
-                // change focus or start recording. Never fall back to a
-                // desktop texture that predates the new buffer.
-                let interrupted = primary_repaint.is_some()
-                    && (!can_present
-                        || self.state.needs_redraw
-                        || self.cursor_motion
-                        || kms.borrow().needs_render
-                        || kms.borrow().capture_readback_pending()
-                        || self.compositor.as_ref().is_none_or(|compositor| {
-                            compositor.needs_render() || compositor.recording_requires_composition()
-                        }));
-                if interrupted {
-                    self.state.needs_redraw = true;
-                } else if self.state.needs_redraw && can_present {
+                if self.state.needs_redraw && can_present {
                     kms.borrow_mut().request_render();
                     self.state.needs_redraw = false;
                 }
-                if !interrupted && (can_present || (resume_only && !self.state.needs_redraw)) {
-                    if primary_repaint.is_some()
-                        && let Some(compositor) = self.compositor.as_mut()
-                    {
-                        compositor.invalidate_after_scanout();
-                    }
-                    // Input policy can change the cursor during handler.update.
-                    let cursor_override = self.shared.lock_safe().cursor_override();
+                if can_present {
                     kms.borrow_mut().render_if_needed(
                         &*self.state,
-                        cursor_override,
-                        std::mem::take(&mut self.cursor_motion),
-                        primary_repaint,
+                        cursor_kind,
                         self.compositor.as_ref(),
                         self.compositor_desired
                             .needs_lock_shield(self.compositor.is_some()),
@@ -8511,13 +8308,9 @@ impl Backend for UdevBackend {
 
             // Determine the nearest calloop wakeup:
             // - Zero-poll for queued Wayland events that need draining
-            // - One refresh interval for unqueued animation/render work
+            // - 16ms when animations/rendering need ticking (capped at vsync)
             // - Handler deadlines for periodic work such as config polling
             // - Block otherwise (a backend event will wake us)
-            // Recheck after submission. If blocked, the DRM fd or watchdog
-            // will wake this loop, even if an animation is continuously dirty.
-            let pacing = self.presentation_pacing();
-            let can_present = session_active && pacing.can_update;
             let has_pending_events = !self.pending_events.lock_safe().is_empty();
             let needs_tick = handler.needs_tick();
             let kms_pending = self.kms.as_ref().map_or(false, |k| k.borrow().needs_render);
@@ -8526,10 +8319,10 @@ impl Backend for UdevBackend {
                 .as_ref()
                 .is_some_and(|compositor| compositor.needs_render());
             let render_work_pending = render_work_is_pending(
-                can_present,
+                session_active,
                 needs_tick,
                 kms_pending,
-                self.state.needs_redraw || self.state.scanout_repaint.is_some(),
+                self.state.needs_redraw,
                 compositor_pending,
             );
             let poll_session_activation = !session_active && self.kms.is_none();
@@ -8545,7 +8338,7 @@ impl Backend for UdevBackend {
             // turn the dispatch into a non-blocking poll for as long as
             // something downstream (a blocked KMS delivery, a vanished DRM
             // device) keeps the frame from being produced. When work is pending
-            // the output cadence governs the retry; the
+            // the 16 ms `render_work_pending` cadence governs the retry; the
             // deadline is only interesting while there is nothing to do yet.
             // The X11 loops get this from testing `compositor_needs_render()`
             // before falling back to `compositor_frame_deadline()`.
@@ -8575,7 +8368,7 @@ impl Backend for UdevBackend {
             let timeout = event_loop_timeout(
                 has_pending_events,
                 poll_session_activation,
-                render_work_pending.then_some(pacing.retry),
+                render_work_pending,
                 handler_wakeup,
                 compositor_wakeup,
                 frame_watchdog_wakeup,
@@ -8650,10 +8443,7 @@ impl Backend for UdevBackend {
 
 fn selected_kms_device(shared: &Arc<Mutex<SharedState>>) -> Option<(u64, PathBuf)> {
     let s = shared.lock_safe();
-    choose_kms_device(&s, current_output_device_ids(&s))
-}
-
-fn choose_kms_device(s: &SharedState, output_device_ids: HashSet<u64>) -> Option<(u64, PathBuf)> {
+    let output_device_ids = current_output_device_ids(&s);
     let has_outputs = |device_id: u64| output_device_ids.contains(&device_id);
 
     if let Some(device_id) = s.preferred_device_id {
@@ -8686,13 +8476,16 @@ fn choose_kms_device(s: &SharedState, output_device_ids: HashSet<u64>) -> Option
 }
 
 fn current_output_device_ids(shared: &SharedState) -> HashSet<u64> {
-    output_device_ids(&shared.outputs, &shared.output_key_to_id)
-}
+    let id_to_key: HashMap<OutputId, u64> = shared
+        .output_key_to_id
+        .iter()
+        .map(|(key, id)| (*id, *key))
+        .collect();
 
-fn output_device_ids(outputs: &[OutputInfo], keys: &HashMap<u64, OutputId>) -> HashSet<u64> {
-    keys.iter()
-        .filter(|(_, id)| outputs.iter().any(|out| out.id == **id))
-        .map(|(key, _)| *key >> 32)
+    shared
+        .outputs
+        .iter()
+        .filter_map(|output| id_to_key.get(&output.id).map(|key| *key >> 32))
         .collect()
 }
 
@@ -8748,15 +8541,13 @@ fn match_drm_node_to_device_id(path: &Path, device_paths: &HashMap<u64, PathBuf>
 
 fn output_layout_from_shared(shared: &Arc<Mutex<SharedState>>) -> HashMap<u64, (i32, i32)> {
     let s = shared.lock_safe();
-    output_layout(&s.outputs, &s.output_key_to_id)
-}
+    let id_to_key: HashMap<OutputId, u64> = s
+        .output_key_to_id
+        .iter()
+        .map(|(key, id)| (*id, *key))
+        .collect();
 
-fn output_layout(
-    outputs: &[OutputInfo],
-    keys: &HashMap<u64, OutputId>,
-) -> HashMap<u64, (i32, i32)> {
-    let id_to_key: HashMap<OutputId, u64> = keys.iter().map(|(key, id)| (*id, *key)).collect();
-    outputs
+    s.outputs
         .iter()
         .filter_map(|output| {
             id_to_key
@@ -9593,6 +9384,16 @@ mod udev_backend_selection_tests {
         crate::backend::compositor_common::toast::ToastRects { id, card, buttons }
     }
 
+    fn presentation_status(name: &str, vrr: bool) -> crate::backend::api::PresentationOutputStatus {
+        crate::backend::api::PresentationOutputStatus {
+            output_name: name.to_string(),
+            client_asked_to_tear: false,
+            vrr,
+            tearing: false,
+            blocker: None,
+        }
+    }
+
     #[test]
     fn a_press_on_a_card_belongs_to_the_card_not_the_client_under_it() {
         let cards = [
@@ -9723,10 +9524,16 @@ mod udev_backend_selection_tests {
 
     #[test]
     fn the_vrr_metric_follows_the_presentation_statuses() {
-        assert!(!any_output_vrr_active([]));
-        assert!(!any_output_vrr_active([false, false]));
-        assert!(any_output_vrr_active([false, true]));
-        assert!(any_output_vrr_active([true]));
+        assert!(!any_output_vrr_active(&[]));
+        assert!(!any_output_vrr_active(&[
+            presentation_status("DP-1", false),
+            presentation_status("HDMI-A-1", false),
+        ]));
+        assert!(any_output_vrr_active(&[
+            presentation_status("DP-1", false),
+            presentation_status("HDMI-A-1", true),
+        ]));
+        assert!(any_output_vrr_active(&[presentation_status("DP-1", true)]));
     }
 
     #[test]
@@ -9741,8 +9548,8 @@ mod udev_backend_selection_tests {
                 .expect("metric feed body terminator missing");
         let body = &source[start..end];
         let reader = format!(
-            "{}(kms.borrow().{}())",
-            "any_output_vrr_active", "presentation_vrr_states"
+            "{}(&kms.borrow().{}())",
+            "any_output_vrr_active", "presentation_output_statuses"
         );
         assert!(
             body.contains(&reader),
@@ -9803,20 +9610,13 @@ mod udev_backend_selection_tests {
     fn lost_page_flip_keeps_the_event_loop_watchdog_armed() {
         let watchdog = Duration::from_millis(73);
         assert_eq!(
-            event_loop_timeout(false, false, None, None, None, Some(watchdog)),
+            event_loop_timeout(false, false, false, None, None, Some(watchdog)),
             Some(watchdog),
             "a pending frame needs its own wakeup even when presentation blocks all other work"
         );
         assert_eq!(
-            event_loop_timeout(
-                false,
-                false,
-                Some(Duration::from_micros(4166)),
-                None,
-                None,
-                Some(watchdog)
-            ),
-            Some(Duration::from_micros(4166)),
+            event_loop_timeout(false, false, true, None, None, Some(watchdog)),
+            Some(Duration::from_millis(16)),
             "normal render cadence may wake the loop sooner"
         );
     }
@@ -9841,58 +9641,6 @@ mod udev_backend_selection_tests {
             preferred_height: 0,
             preferred_refresh_mhz: 0,
         }
-    }
-
-    #[test]
-    fn hotplug_diff_does_not_remove_a_disabled_head_twice_or_announce_a_failed_addition() {
-        let shared = two_head_shared();
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let left = test_output(OutputId(1), "DP-1");
-        let right = test_output(OutputId(2), "DP-2");
-        let inventory = |outputs| OutputInventory {
-            outputs,
-            key_to_id: HashMap::from([(1, left.id), (2, right.id)]),
-            next_raw: 3,
-        };
-        shared
-            .lock_safe()
-            .disabled_outputs
-            .insert(right.name.clone());
-        assert!(!inventory(vec![left.clone()]).publish(&shared, &queue, Some(&HashSet::new())));
-        assert!(queue.lock_safe().is_empty());
-        assert!(shared.lock_safe().disabled_outputs.is_empty());
-        assert!(!inventory(vec![left.clone()]).publish(&shared, &queue, Some(&HashSet::new())));
-        let mut reconnected = right.clone();
-        reconnected.x = left.width;
-        assert!(inventory(vec![left.clone(), reconnected]).publish(
-            &shared,
-            &queue,
-            Some(&HashSet::new())
-        ));
-        assert!(
-            matches!(queue.lock_safe().pop_front(), Some(BackendEvent::OutputAdded(output)) if output.id == right.id && output.x == left.width)
-        );
-        assert!(inventory(vec![left.clone()]).publish(&shared, &queue, Some(&HashSet::new())));
-        assert!(
-            matches!(queue.lock_safe().pop_front(), Some(BackendEvent::OutputRemoved(id)) if id == right.id)
-        );
-        assert!(queue.lock_safe().is_empty());
-    }
-
-    #[test]
-    fn hotplug_replacement_detects_identity_changes_but_ignores_geometry() {
-        let first = test_output(OutputId(1), "DP-1");
-        let old = [first.clone()];
-        let mut probed = [first];
-        probed[0].x = 800;
-        probed[0].width = 1280;
-        probed[0].refresh_rate = 74_993;
-        assert!(replaced_panels(&old, &probed).is_empty());
-        probed[0].identity.serial_number = Some(42);
-        assert_eq!(
-            replaced_panels(&old, &probed),
-            HashSet::from(["DP-1".to_owned()])
-        );
     }
 
     #[test]
@@ -10230,7 +9978,6 @@ mod udev_backend_selection_tests {
     #[test]
     fn kms_write_back_moves_policy_outputs_to_the_scanned_out_layout() {
         let shared = two_head_shared();
-        shared.lock_safe().outputs[0].refresh_rate = 59_951;
         let ops = UdevOutputOps {
             shared: shared.clone(),
         };
@@ -10242,7 +9989,6 @@ mod udev_backend_selection_tests {
             kms_head("DP-2", 1920, 60_000, 1.0),
         ];
         assert!(write_back(&shared, &untouched, &[]).is_empty());
-        assert_eq!(ops.enumerate_outputs()[0].refresh_rate, 59_951);
 
         // `wlr-randr --output DP-1 --pos 1920,0 --output DP-2 --pos 0,0`
         // keeps the framebuffer envelope, so KMS swaps the origins.
@@ -10510,26 +10256,6 @@ mod udev_backend_selection_tests {
                 .unwrap_or_else(|| panic!("{arm}: the outputs are republished"));
             assert!(drop_at < sync_at, "{arm}: the sync follows the drop");
         }
-    }
-
-    #[test]
-    fn kms_write_back_preserves_fractional_refresh_and_reports_only_changes() {
-        let shared = two_head_shared();
-        let heads = [
-            kms_head("DP-1", 0, 59_940, 1.0),
-            kms_head("DP-2", 1920, 60_004, 1.0),
-        ];
-        let events = write_back(&shared, &heads, &[]);
-        assert!(matches!(
-            &events[..],
-            [BackendEvent::OutputChanged(left), BackendEvent::OutputChanged(right)]
-                if left.refresh_rate == 59_940 && right.refresh_rate == 60_004
-        ));
-        assert!(write_back(&shared, &heads, &[]).is_empty());
-        let mut unknown = heads;
-        unknown[0].refresh_mhz = 0;
-        assert!(write_back(&shared, &unknown, &[]).is_empty());
-        assert_eq!(shared.lock_safe().outputs[0].refresh_rate, 59_940);
     }
 
     #[test]
@@ -10873,157 +10599,87 @@ fn rebuild_outputs(
     shared: &Arc<Mutex<SharedState>>,
     pending_events: &Arc<Mutex<VecDeque<BackendEvent>>>,
 ) -> Result<bool, BackendError> {
-    let scan = OutputInventory::discover(shared, None)?;
-    Ok(scan.publish(shared, pending_events, None))
-}
+    let (old_outputs, device_paths, mut key_to_id, mut next_raw) = {
+        let s = shared.lock_safe();
+        (
+            s.outputs.clone(),
+            s.device_paths.clone(),
+            s.output_key_to_id.clone(),
+            s.next_output_raw,
+        )
+    };
 
-/// Keep discovery separate from publication. Policy should only learn about
-/// the modes and heads that survived reconciliation with the live manager.
-struct OutputInventory {
-    outputs: Vec<OutputInfo>,
-    key_to_id: HashMap<u64, OutputId>,
-    next_raw: u64,
-}
-
-impl OutputInventory {
-    fn discover(
-        shared: &Arc<Mutex<SharedState>>,
-        live: Option<&KmsState>,
-    ) -> Result<Self, BackendError> {
-        let (device_paths, mut key_to_id, mut next_raw) = {
-            let s = shared.lock_safe();
-            (
-                s.device_paths.clone(),
-                s.output_key_to_id.clone(),
-                s.next_output_raw,
-            )
-        };
-
-        let mut new_outputs: Vec<(u64, OutputInfo)> = Vec::new();
-        let mut x_cursor = 0i32;
-        let mut device_paths: Vec<(u64, PathBuf)> = device_paths.into_iter().collect();
-        device_paths.sort_by_key(|(id, _)| *id);
-        for (dev_id, path) in device_paths {
-            let scanned = if let Some(card) = live.and_then(|kms| kms.active_card(dev_id, &path)) {
-                // Only the master can force a reprobe. A failed master scan
-                // must never be treated as a successful unplug of every head.
-                scan_card_outputs(dev_id, card)?
-            } else {
-                match scan_drm_outputs(dev_id, &path) {
-                    Ok(scanned) => scanned,
-                    Err(err) => {
-                        log::warn!("[udev] failed to scan DRM outputs for {:?}: {err:?}", path);
-                        continue;
-                    }
-                }
-            };
-            for (key, mut info) in scanned {
-                info.x = x_cursor;
-                info.y = 0;
-                x_cursor = x_cursor.saturating_add(info.width.max(1));
-                new_outputs.push((key, info));
+    let mut new_outputs: Vec<(u64, OutputInfo)> = Vec::new();
+    let mut x_cursor = 0i32;
+    let mut device_paths: Vec<(u64, PathBuf)> = device_paths.into_iter().collect();
+    device_paths.sort_by_key(|(id, _)| *id);
+    for (dev_id, path) in device_paths {
+        let scanned = match scan_drm_outputs(dev_id, &path) {
+            Ok(scanned) => scanned,
+            Err(err) => {
+                log::warn!("[udev] failed to scan DRM outputs for {:?}: {err:?}", path);
+                continue;
             }
+        };
+        for (key, mut info) in scanned {
+            info.x = x_cursor;
+            info.y = 0;
+            x_cursor += info.width.max(1);
+            new_outputs.push((key, info));
         }
-
-        let mut final_outputs: Vec<OutputInfo> = Vec::new();
-        for (key, mut info) in new_outputs {
-            let id = key_to_id.entry(key).or_insert_with(|| {
-                let raw = next_raw;
-                next_raw = next_raw.wrapping_add(1);
-                OutputId(raw)
-            });
-            info.id = *id;
-            final_outputs.push(info);
-        }
-
-        Ok(Self {
-            outputs: final_outputs,
-            key_to_id,
-            next_raw,
-        })
     }
 
-    fn publish(
-        self,
-        shared: &Arc<Mutex<SharedState>>,
-        pending_events: &Arc<Mutex<VecDeque<BackendEvent>>>,
-        disabled: Option<&HashSet<String>>,
-    ) -> bool {
-        let changes = {
-            let mut s = shared.lock_safe();
-            let disabled_after = disabled.unwrap_or(&s.disabled_outputs);
-            let changes = output_changes(
-                &s.outputs,
-                &s.disabled_outputs,
-                &self.outputs,
-                disabled_after,
-            );
-            s.outputs = self.outputs;
-            s.output_key_to_id = self.key_to_id;
-            s.next_output_raw = self.next_raw;
-            if let Some(disabled) = disabled {
-                s.disabled_outputs.clone_from(disabled);
-            }
-            changes
-        };
-        let changed = !changes.is_empty();
-        pending_events.lock_safe().extend(changes);
-        changed
+    let mut final_outputs: Vec<OutputInfo> = Vec::new();
+    for (key, mut info) in new_outputs {
+        let id = key_to_id.entry(key).or_insert_with(|| {
+            let raw = next_raw;
+            next_raw = next_raw.wrapping_add(1);
+            OutputId(raw)
+        });
+        info.id = *id;
+        final_outputs.push(info);
     }
-}
 
-fn output_changes(
-    previous: &[OutputInfo],
-    previously_disabled: &HashSet<String>,
-    current: &[OutputInfo],
-    disabled: &HashSet<String>,
-) -> Vec<BackendEvent> {
-    let before = |id| {
-        previous
-            .iter()
-            .find(|out| out.id == id && !previously_disabled.contains(&out.name))
-    };
-    let after = |id| {
-        current
-            .iter()
-            .find(|out| out.id == id && !disabled.contains(&out.name))
-    };
-    let mut events = Vec::new();
-    for old in previous
-        .iter()
-        .filter(|out| !previously_disabled.contains(&out.name))
+    let mut old_by_id: HashMap<OutputId, OutputInfo> = HashMap::new();
+    for o in old_outputs {
+        old_by_id.insert(o.id, o);
+    }
+
+    let mut new_by_id: HashMap<OutputId, OutputInfo> = HashMap::new();
+    for o in &final_outputs {
+        new_by_id.insert(o.id, o.clone());
+    }
+
+    let mut changed = false;
     {
-        if after(old.id).is_none() {
-            events.push(BackendEvent::OutputRemoved(old.id));
-        }
-    }
-    for new in current.iter().filter(|out| !disabled.contains(&out.name)) {
-        match before(new.id) {
-            None => events.push(BackendEvent::OutputAdded(new.clone())),
-            Some(old) if !output_info_equivalent(old, new) => {
-                events.push(BackendEvent::OutputChanged(new.clone()));
+        let mut q = pending_events.lock_safe();
+        for (id, old) in &old_by_id {
+            if !new_by_id.contains_key(id) {
+                changed = true;
+                q.push_back(BackendEvent::OutputRemoved(*id));
+            } else {
+                let new = new_by_id.get(id).unwrap();
+                if !output_info_equivalent(old, new) {
+                    changed = true;
+                    q.push_back(BackendEvent::OutputChanged(new.clone()));
+                }
             }
-            Some(_) => (),
+        }
+        for (id, new) in &new_by_id {
+            if !old_by_id.contains_key(id) {
+                changed = true;
+                q.push_back(BackendEvent::OutputAdded(new.clone()));
+            }
         }
     }
-    events
-}
 
-fn replaced_panels(previous: &[OutputInfo], current: &[OutputInfo]) -> HashSet<String> {
-    current
-        .iter()
-        .filter(|new| {
-            previous.iter().any(|old| {
-                old.id == new.id
-                    && (!output_identity_equivalent(&old.identity, &new.identity)
-                        || !hdr_metadata_equivalent(
-                            old.hdr_metadata.as_ref(),
-                            new.hdr_metadata.as_ref(),
-                        ))
-            })
-        })
-        .map(|new| new.name.clone())
-        .collect()
+    {
+        let mut s = shared.lock_safe();
+        s.outputs = final_outputs;
+        s.output_key_to_id = key_to_id;
+        s.next_output_raw = next_raw;
+    }
+    Ok(changed)
 }
 
 fn output_info_equivalent(a: &OutputInfo, b: &OutputInfo) -> bool {
@@ -11075,18 +10731,6 @@ fn hdr_metadata_equivalent(
     }
 }
 
-/// Use Smithay's pixel-clock calculation so discovery, wl_output, the KMS
-/// scheduler and mode changes agree. Some virtual/legacy modes lack totals.
-fn drm_refresh_millihz(mode: &drm::control::Mode) -> u32 {
-    if mode.clock() != 0 && mode.hsync().2 != 0 && mode.vsync().2 != 0 {
-        let refresh = smithay::output::Mode::from(*mode).refresh;
-        if refresh > 0 {
-            return refresh as u32;
-        }
-    }
-    mode.vrefresh().saturating_mul(1000)
-}
-
 fn scan_drm_outputs(dev_id: u64, path: &Path) -> Result<Vec<(u64, OutputInfo)>, BackendError> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -11104,13 +10748,8 @@ fn scan_drm_outputs(dev_id: u64, path: &Path) -> Result<Vec<(u64, OutputInfo)>, 
     impl drm::Device for DrmCard {}
     impl drm::control::Device for DrmCard {}
 
-    scan_card_outputs(dev_id, &DrmCard(file))
-}
+    let card = DrmCard(file);
 
-fn scan_card_outputs<D: drm::control::Device>(
-    dev_id: u64,
-    card: &D,
-) -> Result<Vec<(u64, OutputInfo)>, BackendError> {
     let res = card.resource_handles().map_err(|e| {
         BackendError::Other(Box::new(io::Error::new(
             io::ErrorKind::Other,
@@ -11143,12 +10782,18 @@ fn scan_card_outputs<D: drm::control::Device>(
 
         let width = mode.size().0 as i32;
         let height = mode.size().1 as i32;
-        let refresh_rate = drm_refresh_millihz(mode);
+        let refresh_rate = mode.vrefresh().saturating_mul(1000);
         let preferred = conn
             .modes()
             .iter()
             .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-            .map(|m| (m.size().0 as i32, m.size().1 as i32, drm_refresh_millihz(m)))
+            .map(|m| {
+                (
+                    m.size().0 as i32,
+                    m.size().1 as i32,
+                    m.vrefresh().saturating_mul(1000),
+                )
+            })
             .unwrap_or((width, height, refresh_rate));
         let (physical_width_mm, physical_height_mm) = {
             let size = conn.size();
@@ -11160,7 +10805,7 @@ fn scan_card_outputs<D: drm::control::Device>(
 
         let name = format!("{:?}-{}", conn.interface(), conn.interface_id());
         let key = ((dev_id as u64) << 32) | (u32::from(*conn_handle) as u64);
-        let (edid_identity, hdr_metadata) = query_connector_edid_metadata(card, *conn_handle);
+        let (edid_identity, hdr_metadata) = query_connector_edid_metadata(&card, *conn_handle);
         let stable_key = match &edid_identity {
             Some(identity) => format!(
                 "{}:{}:{:04x}:{:08x}",

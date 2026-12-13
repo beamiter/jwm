@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diagnostic native Wayland exit fixture, on an owned Xvfb or DRI3 nested output.
+"""Diagnostic native Wayland exit fixture, on an owned Xvfb nested output.
 
 A failing invariant always produces status=failure and exits nonzero, including
 --diagnose. X is only the output host/input injector, never the client protocol.
@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
@@ -38,56 +39,6 @@ def native_row(rows, pid):
     return X11.producer_row(rows, {'pid': pid})
 
 
-def cursor_region_matches(image, x, y, hotspot):
-    """Only the requested 24x18 magenta surface may cover the blue client."""
-    for row in range(y - 32, y + 32):
-        for col in range(x - 32, x + 32):
-            r, g, b = image.getpixel((col, row))
-            mark = (hotspot is not None
-                    and 0 <= col - x + hotspot[0] < 24
-                    and 0 <= row - y + hotspot[1] < 18)
-            if mark:
-                if r < 210 or g > 40 or b < 210:
-                    return False
-            elif r > 70 or g > 70 or b < 180:
-                return False
-    return True
-
-
-def verify_cursor(capture, log, outer, output, run, wait):
-    # offset(3,-2) subtracts from (7,5) exactly once. The last two
-    # set_cursor calls reuse the attachment and only change its hotspot.
-    cases = [('custom', 240, 0, (7, 5)), ('hidden', 640, 1, None),
-             ('offset', 880, 2, (4, 7)), ('hotspot', 1080, 3, (13, 9)),
-             ('restored', 240, 0, (7, 5))]
-    results = []
-    previous = None
-    y = 320
-    for label, x, phase, hotspot in cases:
-        start = len(events(log))
-        run('xdotool', 'mousemove', '--window', outer, x, y)
-        wait(lambda: any(row[2:4] == ['cursor_request', str(phase)]
-                         for row in events(log)[start:]), 'cursor request ' + label, timeout=4)
-        if hotspot:
-            wait(lambda: any(row[2] == 'cursor_frame' for row in events(log)[start:]),
-                 'cursor frame callback ' + label, timeout=4)
-        def shown():
-            image = capture.grab()
-            return (cursor_region_matches(image, x, y, hotspot)
-                    and (previous is None or cursor_region_matches(image, previous, y, None))
-                    and image)
-        try:
-            frame = wait(shown, 'cursor pixels ' + label, timeout=4)
-        except AssertionError:
-            capture.grab().save(output / ('cursor-failure-' + label + '.png'))
-            raise
-        frame.crop((x-32, y-32, x+32, y+32)).save(output / ('cursor-' + label + '.png'))
-        results.append({'phase': label, 'position': [x, y], 'hotspot': hotspot,
-                        'events': events(log)[start:]})
-        previous = x
-    return results
-
-
 def first_capture_then_focus(grab, read_focus, clock=time.monotonic):
     """Keep IPC off the first capture path; timestamps bound the whole grab."""
     begin = clock()
@@ -98,69 +49,13 @@ def first_capture_then_focus(grab, read_focus, clock=time.monotonic):
     return (begin, image, end), focus_row, focus_observed
 
 
-def xpresent_probe(display_name, outer, move):
-    """Count real host Present events and require an input-driven control."""
-    import ctypes as C
-    present = C.CDLL('libXpresent.so.1')
-    probe = X11.RootCapture(display_name)
-    lib, display = probe.lib, probe.display
-    integer = C.c_int
-    p, xid = C.c_void_p, C.c_ulong
-    lib.XSync.argtypes = [p, integer]
-    lib.XPending.argtypes = [p]
-    lib.XNextEvent.argtypes = [p,p]
-    present.XPresentSelectInput.argtypes = [p, xid, C.c_uint]
-    present.XPresentSelectInput.restype = xid
-    present.XPresentQueryExtension.argtypes = [p] + [C.POINTER(integer)] * 3
-
-    class GenericEvent(C.Structure):
-        _fields_ = [('type',integer),('serial',xid),('sent',integer),('display',p),
-                    ('extension',integer),('evtype',integer)]
-
-    def drain():
-        lib.XSync(display, 0)
-        data = (C.c_long*24)()  # XEvent
-        count = 0
-        for _ in range(lib.XPending(display)):
-            lib.XNextEvent(display, C.byref(data))
-            ev = GenericEvent.from_buffer(data)
-            if ev.type == 35 and ev.extension == opcode.value and ev.evtype == 1:
-                count += 1
-        return count
-    try:
-        opcode, base, error = integer(), integer(), integer()
-        if not present.XPresentQueryExtension(display, C.byref(opcode), C.byref(base), C.byref(error)):
-            raise RuntimeError('missing X Present extension')
-        if not present.XPresentSelectInput(display, outer, 2):  # PresentCompleteNotifyMask
-            raise RuntimeError('could not subscribe to X Present')
-        lib.XSync(display, 0)
-        time.sleep(2)
-        drain()
-        time.sleep(2)
-        idle = drain()
-        for x in (100,400,700,1100):
-            move(x,300)
-            time.sleep(.12)
-        time.sleep(.2)
-        motion = drain()
-        time.sleep(2)
-        quiet = drain()
-        return dict(idle=idle, motion=motion, quiet=quiet, idle_seconds=2)
-    finally:
-        probe.close()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=['wayland-winit', 'wayland-x11'], default='wayland-winit')
-    parser.add_argument('--dri3-render-node', type=Path,
-                        help='Use a private headless Sway/Xwayland with this DRM render node')
     parser.add_argument('--bin-dir', type=Path, default=ROOT / 'target/release')
     parser.add_argument('--client-bin', type=Path, default=ROOT / 'crates/jwm_shell/target/debug/examples/native_shell_client')
     parser.add_argument('--evidence-dir', type=Path, default=ROOT / 'artifacts/terminal-exit-wayland')
     parser.add_argument('--diagnose', action='store_true', help='Collect later cases after a failed invariant; never converts failure to success')
-    parser.add_argument('--check-cursor', action='store_true',
-                        help='Also verify native custom/hidden pointer pixels and callbacks')
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
     if args.self_test:
@@ -174,11 +69,12 @@ def main():
                 'Pointer during-hide probe covers ordinary floating overlap; other cases check after-hide receipt',
                 'Host XGetImage captures presented native composition, not XWayland clients']}
     children, pending, capture = [], {}, None
-    host = X11.FIXTURE.Children()
     term_pid = None
     with tempfile.TemporaryDirectory(prefix='jwm-native-exit-') as directory:
         work = Path(directory)
-        env = X11.FIXTURE.isolated_environment()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('JWM_', 'OPENAI_', 'PULSE_', 'PIPEWIRE_', 'WATCHDOG')) and k not in
+               ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'WINIT_UNIX_BACKEND', 'NOTIFY_SOCKET',
+                'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'DBUS_SYSTEM_BUS_ADDRESS')}
         for key, leaf in [('HOME', 'home'), ('XDG_RUNTIME_DIR', 'runtime'), ('XDG_CONFIG_HOME', 'config'),
                           ('XDG_CACHE_HOME', 'cache'), ('XDG_DATA_HOME', 'data'), ('XDG_STATE_HOME', 'state')]:
             (work / leaf).mkdir(mode=0o700)
@@ -219,37 +115,30 @@ def main():
             run('xdotool', 'key', '--clearmodifiers', 'alt+shift+n')
             return start, time.monotonic()
         try:
-            servers = ('sway', 'Xwayland', 'xdpyinfo') if args.dri3_render_node else ('Xvfb',)
-            for tool in (*servers, 'xdotool', 'dbus-run-session'):
+            for tool in ('Xvfb', 'xdotool', 'dbus-run-session'):
                 assert shutil.which(tool), f'missing {tool}'
             for executable in (args.bin_dir / 'jwm', args.bin_dir / 'jwm-tool', args.client_bin):
                 assert executable.is_file() and os.access(executable, os.X_OK), f'missing executable {executable}'
-            if args.dri3_render_node:
-                env['DISPLAY'] = host.xwayland(env, output, args.dri3_render_node)
-                report['host'] = {'server': 'Xwayland', 'dri3': True,
-                                  'render_node': str(args.dri3_render_node.resolve())}
-            else:
-                report['host'] = {'server': 'Xvfb'}
-                read, write = os.pipe()
-                try:
-                    spawn(['Xvfb', '-displayfd', write, '-screen', '0', '1280x800x24', '-nolisten', 'tcp', '-noreset'], pass_fds=(write,))
+            read, write = os.pipe()
+            try:
+                spawn(['Xvfb', '-displayfd', write, '-screen', '0', '1280x800x24', '-nolisten', 'tcp', '-noreset'], pass_fds=(write,))
+                os.close(write)
+                write = None
+                assert select.select([read], [], [], 10)[0], 'Xvfb readiness timeout'
+                env['DISPLAY'] = ':' + os.read(read, 32).decode().strip()
+            finally:
+                os.close(read)
+                if write is not None:
                     os.close(write)
-                    write = None
-                    env['DISPLAY'] = ':' + X11.FIXTURE.read_display_number(read, 10)
-                finally:
-                    os.close(read)
-                    if write is not None:
-                        os.close(write)
             binary = args.bin_dir.resolve() / 'jwm'
             run(binary, '--backend', args.backend, '--gen-config')
             config = work / 'config/jwm/config_wayland.toml'
             text = config.read_text()
             for section, key, value, required in [('status_bar', 'show_bar', 'false', True),
-                    ('status_bar', 'name', '"/bin/true"', True),
+                    ('status_bar', 'name', '"/bin/true"', True), ('desktop_shell', 'enabled', 'false', False),
                     ('animation', 'enabled', 'true', True), ('animation', 'duration_ms', '1000', True),
                     ('animation', 'speed', '"normal"', True), ('animation', 'easing', '"ease-out"', True)]:
                 text = X11.FIXTURE.edit_setting(text, section, key, value, required)
-            text = X11.FIXTURE.disable_desktop_shell(text)
             config.write_text(text)
             (output / 'config_wayland.toml').write_text(text)
             run(binary, '--backend', args.backend, '--check-config')
@@ -258,44 +147,12 @@ def main():
             run('xdotool', 'windowsize', outer, 1280, 800)
             run('xdotool', 'windowfocus', outer)
             wait(lambda: any(row['w'] == 1280 and row['h'] == 800 for row in msg('get_monitors')), 'physical nested output')
-            shell = msg('get_desktop_shell')
-            assert shell['host'].get('pid') is None, 'unexpected Shell in private compositor'
             wayland = wait(lambda: next((p.name for p in (work / 'runtime').glob('wayland-*') if p.is_socket()), None), 'owned native socket')
             capture = X11.RootCapture(env['DISPLAY'])
             capture.root = outer  # Capture output drawable, independent of host position/borders.
             report['outer_xid'] = outer
             report['wayland_socket'] = wayland
             report['client_environment'] = {'DISPLAY': None, 'WAYLAND_DISPLAY': wayland, 'XDG_RUNTIME_DIR': str(work / 'runtime')}
-            if args.dri3_render_node and args.backend == 'wayland-x11':
-                counts = xpresent_probe(env['DISPLAY'], outer,
-                    lambda x, y: run('xdotool', 'mousemove', '--window', outer, x, y))
-                report['present_probe'] = counts
-                check(counts['motion'] > 0, 'X Present control motion produced no completion')
-                check(counts['idle'] == counts['quiet'] == 0, 'idle redraw after X Present completion')
-            if args.check_cursor:
-                run('xdotool', 'mousemove', '--window', outer, 640, 400)
-                cursor_log = output / 'cursor.events'
-                cursor_log.write_text('')
-                client_env = dict(env, WAYLAND_DISPLAY=wayland, JWM_TEST_EVENT_LOG=str(cursor_log))
-                client_env.pop('DISPLAY', None)
-                client = spawn([args.client_bin.resolve(), '--fullscreen', '--cursor-probe',
-                                '--title', 'NativeCursorProbe', '--color', '2020ef'], client_env)
-                wait(lambda: (native_row(msg('get_windows'), client.pid) or {}).get('is_fullscreen'),
-                     'fullscreen native cursor client')
-                wait(lambda: any(row[2:5] == ['commit', '1280', '800'] for row in events(cursor_log)),
-                     'fullscreen native cursor buffer')
-                # The host pointer can already be at center before the
-                # client maps. Establish focus through a real motion event.
-                run('xdotool', 'mousemove', '--window', outer, 600, 320)
-                wait(lambda: any(row[2:4] == ['cursor_request', '1'] for row in events(cursor_log)),
-                     'initial hidden cursor')
-                time.sleep(1.2)
-                report['cursor'] = verify_cursor(capture, cursor_log, outer, output, run, wait)
-                os.killpg(client.pid, signal.SIGTERM)
-                client.wait(timeout=5)
-                wait(lambda: not native_row(msg('get_windows'), client.pid), 'cursor client retired')
-                run('xdotool', 'mousemove', '--window', outer, 640, 400)
-                time.sleep(1.2)
             term_log = output / 'term.events'
             term_log.write_text('')
             # env exec preserves PID; DISPLAY is absent in the real native client.
@@ -363,20 +220,19 @@ def main():
                         pending[name] = image
                         rect = X11.overlap_during_capture(term, bg, begin-started, end-started, dispatch_bound)
                         sample = {'seconds': end-started, 'capture_start': begin-started, 'png': name+'.png',
-                                  'rect': rect, 'checked': False}
+                                  'rect': rect, 'checked': False, 'total_term_pixels': X11.color_pixels(image, 'term')}
                         if rect and (rect[2]-rect[0])*(rect[3]-rect[1]) >= 400:
                             area = (rect[2]-rect[0])*(rect[3]-rect[1])
                             sample.update(checked=True, red_fraction=X11.color_pixels(image, 'term', rect)/area)
                             check(sample['red_fraction'] > .9, f'{kind}: occluded exit frame {index}')
                         case['frames'].append(sample)
                         if index == 0:
-                            # Do not stop sampling pixels while xdotool sleeps
-                            # between key transitions in the short PiP overlap.
-                            input_probe = spawn(['xdotool', 'key', 'c'])
+                            # Capture the earliest frame before another synchronous
+                            # key command consumes the short PiP overlap interval.
+                            run('xdotool', 'key', 'c')
                         if end >= deadline:
                             break
                         time.sleep(.008)
-                    check(input_probe.wait(timeout=3) == 0, kind+': input probe failed')
                     horizon = X11.overlap_horizon(term, bg, dispatch_bound)
                     case['horizon'] = horizon
                     try:
@@ -388,12 +244,7 @@ def main():
                     check(any(row[2] == 'keyboard_leave' for row in term_events), kind+': no terminal keyboard leave')
                     check(not key_received(term_events, 46), kind+': hidden terminal received c')
                     check(key_received(bg_events, 46), kind+': background did not receive c during hide')
-                    # Keep full-frame scans out of the short PiP sampling window.
-                    # Count the same captured images after reading the input log.
-                    for frame in case['frames']:
-                        saved = pending[frame['png'].removesuffix('.png')]
-                        frame['total_term_pixels'] = X11.color_pixels(saved, 'term')
-                    check(case['frames'][-1]['total_term_pixels'] < 40, kind+': terminal remains after completion')
+                    check(X11.color_pixels(image, 'term') < 40, kind+': terminal remains after completion')
                     click_offset = len(events(bg_log))
                     run('xdotool', 'mousemove', '--window', outer, bg['x']+bg['w']//2, bg['y']+bg['h']//2)
                     run('xdotool', 'click', '1')
@@ -474,7 +325,6 @@ def main():
                     except subprocess.TimeoutExpired:
                         os.killpg(child.pid, signal.SIGKILL)
                         child.wait(timeout=4)
-            host.close()
             log.close()
             report['status'] = 'failure' if report['failures'] else 'success'
             (output / 'report.json').write_text(json.dumps(report, indent=2)+'\n')
@@ -483,18 +333,6 @@ def main():
 
 
 class Offline(unittest.TestCase):
-    def test_exact_cursor_region_and_hidden_background(self):
-        from PIL import Image
-        image = Image.new("RGB", (64, 64), "#2020ef")
-        self.assertTrue(cursor_region_matches(image, 32, 32, None))
-        self.assertFalse(cursor_region_matches(image, 32, 32, (7, 5)))
-        image.paste("#ff00ff", (25, 27, 49, 45))
-        self.assertTrue(cursor_region_matches(image, 32, 32, (7, 5)))
-        self.assertFalse(cursor_region_matches(image, 32, 32, (6, 5)))
-        self.assertFalse(cursor_region_matches(image, 32, 32, None))
-        image.putpixel((50, 42), (255, 0, 255))
-        self.assertFalse(cursor_region_matches(image, 32, 32, (7, 5)))
-
     def test_pid_not_window_id(self):
         self.assertEqual(native_row([{'id': 4, 'pid': 201}], 201)['id'], 4)
         self.assertIsNone(native_row([{'id': 201, 'pid': 99}], 201))

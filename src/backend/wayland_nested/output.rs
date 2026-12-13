@@ -25,10 +25,10 @@ impl Host {
         }
     }
 
-    pub(crate) fn create_output(
+    pub(crate) fn create_output<H>(
         self,
         state: &mut JwmWaylandState,
-        shared: &Mutex<SharedState>,
+        shared: &Mutex<SharedState<H>>,
         size: (i32, i32),
     ) -> Output {
         let output = Output::new(
@@ -52,10 +52,10 @@ impl Host {
         output
     }
 
-    pub(crate) fn resize_output(
+    pub(crate) fn resize_output<H>(
         self,
         state: &mut JwmWaylandState,
-        shared: &Mutex<SharedState>,
+        shared: &Mutex<SharedState<H>>,
         output: &Output,
         size: (i32, i32),
     ) {
@@ -85,10 +85,10 @@ impl Host {
         state.needs_redraw = true;
     }
 
-    fn publish(
+    fn publish<H>(
         self,
         state: &JwmWaylandState,
-        shared: &Mutex<SharedState>,
+        shared: &Mutex<SharedState<H>>,
         output: &Output,
         (width, height): (i32, i32),
     ) {
@@ -152,14 +152,14 @@ impl NestedOutput {
     }
 }
 
-impl SharedState {
+impl<H> SharedState<H> {
     pub(super) fn output_at(&self, x: i32, y: i32) -> Option<OutputId> {
         let o = self.output?;
         (x >= 0 && y >= 0 && x < o.width && y < o.height).then_some(NestedOutput::ID)
     }
 }
 
-impl OutputOps for Mutex<SharedState> {
+impl<H: Send> OutputOps for Mutex<SharedState<H>> {
     fn enumerate_outputs(&self) -> Vec<OutputInfo> {
         let snapshot = self.lock_safe().output;
         snapshot.map_or_else(Vec::new, |o| vec![o.info()])
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn one_output_keeps_its_identity_and_event_order_across_resizes() {
         for (host, name, scale) in [(Host::X11, "x11", 1.0), (Host::Winit, "winit", 1.25)] {
-            let shared = Mutex::new(SharedState::new());
+            let shared = Mutex::new(SharedState::new(()));
             let mut server = Server::new();
             assert!(shared.enumerate_outputs().is_empty());
             assert_eq!(shared.output_at(0, 0), None);

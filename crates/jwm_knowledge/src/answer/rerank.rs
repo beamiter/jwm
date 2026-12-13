@@ -139,10 +139,6 @@ impl LocalReranker {
 impl PreparedSources {
     /// Rerank ordinary PDF evidence within the existing search scope when the
     /// local ranker and source ranking agree on the same document.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep the public search scope, ranking inputs and cancellation explicit"
-    )]
     pub fn rerank_pdf_evidence(
         self,
         index: &SemanticIndex<'_>,

@@ -29,7 +29,3 @@ xbar_core = { path = "../xbar_core", default-features = false, features = [
     "x11-connection",
 ] }
 xbar_linux_actions = { path = "../xbar_core/crates/xbar_linux_actions" }
-
-[dev-dependencies]
-drm = "0.15.0"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }

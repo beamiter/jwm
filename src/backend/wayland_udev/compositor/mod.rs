@@ -636,19 +636,6 @@ pub(crate) struct MonitorWallpaper {
     pub load_failed: bool,
 }
 
-// Keep attribute zero backed for the whole client strip even on drivers
-// that validate enabled arrays unused by the current gl_VertexID shader.
-const QUAD_BUFFER_FLOATS: usize = {
-    use crate::backend::compositor_common::client_edges::CLIENT_RING;
-    2 * (CLIENT_RING.0 + CLIENT_RING.1) as usize
-};
-
-fn quad_vertices() -> [f32; QUAD_BUFFER_FLOATS] {
-    let mut vertices = [0.0; QUAD_BUFFER_FLOATS];
-    vertices[..8].copy_from_slice(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
-    vertices
-}
-
 // ---------------------------------------------------------------------------
 // Blur quality
 // ---------------------------------------------------------------------------
@@ -1534,6 +1521,7 @@ pub(crate) struct WaylandCompositor {
     // Performance infrastructure
     dirty_region_tracker: dirty_region::DirtyRegionTracker,
     per_monitor_renderer: per_monitor::PerMonitorRenderer,
+    frame_rate_limiter: frame_rate::FrameRateLimiter,
     adaptive_frame_rate: frame_rate::AdaptiveFrameRate,
     power_saving_mgr: power_saving::PowerSavingManager,
     predictive_render_mgr: predictive_render::PredictiveRenderManager,
@@ -1621,13 +1609,16 @@ pub(crate) struct WaylandCompositor {
     prev_focused: Option<u64>,
 
     // --- VRR ---
-    /// Nominal rate of the fastest live monitor. An instantaneous VRR rate
-    /// cannot be inferred from a client class or from a configured limit.
-    frame_clock: crate::backend::compositor_common::frame_clock::FrameClock,
+    is_game_window: HashMap<u64, bool>,
+    /// The focused window's class matched `game_classes`. A hint the refresh
+    /// suggestion is derived from — never a statement about the hardware,
+    /// which programs VRR from per-output fullscreen coverage in KMS.
+    game_window_focused: bool,
     /// VRR as KMS actually programmed it for the last presented frame, fed
     /// from the presentation statuses. This is what the HUD row and
     /// `get_metrics().vrr_active` report.
     output_vrr_active: bool,
+    vrr_last_check: Instant,
 
     // --- Temporal blur ---
     temporal_blur_enabled: bool,
@@ -1651,7 +1642,8 @@ pub(crate) struct WaylandCompositor {
     blur_quality_by_monitor: HashMap<u32, BlurQuality>,
     blur_strength_by_hz: Vec<(u32, u32)>,
     monitor_refresh_rates: HashMap<u32, u32>,
-    blur_budget: crate::backend::compositor_common::rules::BlurBudget,
+    last_gpu_load: u32,
+    last_gpu_load_update: Instant,
     /// GLES draws issued during the in-progress frame (Cell so `&self` helpers can count).
     frame_draw_calls: Cell<u32>,
     /// GLES draws from the last completed `render_frame` (what `get_metrics` reports).
@@ -2284,20 +2276,16 @@ impl WaylandCompositor {
             )?;
             let minimized_thumbnails =
                 minimized_thumbnail::MinimizedThumbnailState::from_program(gl, thumbnail_program);
-            let shadow_program = construction.compile_program(
-                shaders::SHADOW_VERTEX_SHADER,
-                shaders::SHADOW_FRAGMENT_SHADER,
-            )?;
+            let shadow_program = construction
+                .compile_program(shaders::VERTEX_SHADER, shaders::SHADOW_FRAGMENT_SHADER)?;
             let blur_down_program = construction
                 .compile_program(shaders::BLUR_DOWN_VERTEX, shaders::BLUR_DOWN_FRAGMENT)?;
             let blur_up_program = construction
                 .compile_program(shaders::BLUR_DOWN_VERTEX, shaders::BLUR_UP_FRAGMENT)?;
-            let border_program = construction.compile_program(
-                shaders::BORDER_VERTEX_SHADER,
-                shaders::BORDER_FRAGMENT_SHADER,
-            )?;
+            let border_program = construction
+                .compile_program(shaders::VERTEX_SHADER, shaders::BORDER_FRAGMENT_SHADER)?;
             let gradient_border_program = construction.compile_program(
-                shaders::BORDER_VERTEX_SHADER,
+                shaders::VERTEX_SHADER,
                 shaders::GRADIENT_BORDER_FRAGMENT_SHADER,
             )?;
             let postprocess_program = construction.compile_program(
@@ -2654,7 +2642,12 @@ impl WaylandCompositor {
             // VAO/VBO/pointer state aggressively even for shaders that do not.
             let quad_vao = construction.create_vertex_array("quad VAO")?;
             let quad_vbo = construction.create_buffer("quad VBO")?;
-            let quad_vertices = quad_vertices();
+            let quad_vertices: [f32; 8] = [
+                0.0, 0.0, //
+                1.0, 0.0, //
+                0.0, 1.0, //
+                1.0, 1.0,
+            ];
             gl.BindVertexArray(quad_vao);
             gl.BindBuffer(ffi::ARRAY_BUFFER, quad_vbo);
             gl.BufferData(
@@ -3066,6 +3059,7 @@ impl WaylandCompositor {
                 // Performance infrastructure
                 dirty_region_tracker: dirty_region::DirtyRegionTracker::new(screen_w, screen_h),
                 per_monitor_renderer: per_monitor::PerMonitorRenderer::new(),
+                frame_rate_limiter: frame_rate::FrameRateLimiter::new(60),
                 adaptive_frame_rate: frame_rate::AdaptiveFrameRate::new(15, 60),
                 power_saving_mgr: power_saving::PowerSavingManager::new(
                     power_saving::PowerSavingConfig::default(),
@@ -3139,8 +3133,10 @@ impl WaylandCompositor {
                 prev_focused: None,
 
                 // VRR
-                frame_clock: Default::default(),
+                is_game_window: HashMap::new(),
+                game_window_focused: false,
                 output_vrr_active: false,
+                vrr_last_check: now,
 
                 // Temporal blur (default-on; config may override via apply_config)
                 temporal_blur_enabled: true,
@@ -3160,7 +3156,8 @@ impl WaylandCompositor {
                 blur_quality_by_monitor: HashMap::new(),
                 blur_strength_by_hz: Vec::new(),
                 monitor_refresh_rates: HashMap::new(),
-                blur_budget: Default::default(),
+                last_gpu_load: 0,
+                last_gpu_load_update: now,
                 frame_draw_calls: Cell::new(0),
                 last_draw_calls: 0,
                 last_gl_state_changes_avoided: 0,
@@ -3681,13 +3678,15 @@ mod vrr_report_contract_tests {
     }
 
     #[test]
-    fn refresh_metric_comes_from_the_output_clock() {
-        let metrics = compact_item(
-            include_str!("mod.rs"),
-            &format!("pub(crate) fn {}(", "get_metrics"),
+    fn the_class_derived_flag_only_feeds_the_refresh_rate_suggestion() {
+        let source = include_str!("rules.rs");
+        let refresh = compact_item(
+            source,
+            &format!("pub(crate) fn {}(", "get_vrr_refresh_rate"),
         );
-        assert!(metrics.contains("current_refresh_rate:self.frame_clock.hz"));
-        assert!(!metrics.contains("vrr_max_fps"));
+        assert!(refresh.contains(&format!("self.{}", "game_window_focused")));
+        let update = compact_item(source, &format!("pub(crate) fn {}(", "update_vrr_state"));
+        assert!(!update.contains(&format!("self.{}", "output_vrr_active")));
     }
 
     #[test]
@@ -5017,25 +5016,14 @@ impl WaylandCompositor {
         kms_outputs: Vec<crate::backend::api::DirectScanoutOutputStatus>,
     ) -> crate::backend::api::DirectScanoutStatus {
         let ds_stats = self.direct_scanout_mgr.stats();
-        // The global diagnostic compares against the entire desktop FBO.
-        // An eligible per-output client need only cover its own monitor.
-        let eligible_heads = kms_outputs.iter().filter(|head| head.eligible).count();
-        let reason = if eligible_heads != 0 {
-            "eligible"
-        } else {
-            self.direct_scanout_mgr.last_reason()
-        };
         crate::backend::api::DirectScanoutStatus {
             enabled: self.direct_scanout_mgr.is_enabled(),
             active: self.direct_scanout_mgr.is_active(),
             current_window: self.direct_scanout_mgr.current_scanout(),
             scanout_count: ds_stats.scanout_count,
             bypass_time_ms: ds_stats.bypass_time_ms,
-            candidate_count: self
-                .direct_scanout_mgr
-                .candidate_count()
-                .max(eligible_heads),
-            compositor_reason: reason.to_string(),
+            candidate_count: self.direct_scanout_mgr.candidate_count(),
+            compositor_reason: self.direct_scanout_mgr.last_reason().to_string(),
             kms_outputs,
         }
     }
@@ -5061,14 +5049,14 @@ impl WaylandCompositor {
         });
         crate::backend::api::CompositorMetrics {
             renderer_api: "egl/gles".to_string(),
-            fps: self.fps(),
+            fps: self.fps,
             frame_count: self.frame_count,
             avg_frame_time_ms: avg,
             max_frame_time_ms: max,
             min_frame_time_ms: min,
             frame_time_p95_ms: p95,
             frame_time_p99_ms: p99,
-            gpu_load_percent: self.perf_metrics.work_percent(self.frame_clock.period),
+            gpu_load_percent: self.perf_metrics.gpu_load(),
             cpu_load_percent: self.perf_metrics.cpu_load(),
             draw_calls: self.last_draw_calls,
             texture_memory_bytes,
@@ -5086,12 +5074,10 @@ impl WaylandCompositor {
             blur_quality: format!("{:?}", self.blur_quality),
             vrr_enabled: crate::config::CONFIG.load().behavior().vrr_enabled,
             vrr_active: self.output_vrr_active,
-            current_refresh_rate: self.frame_clock.hz,
+            current_refresh_rate: self.get_vrr_refresh_rate(),
             // Wayland does not yet accumulate input→present samples the way the
             // X11 compositor does; leave these at zero rather than inventing a
             // number from frame time alone.
-            input_latency_measurement: None,
-            input_latency_samples: 0,
             input_latency_avg_ms: 0.0,
             input_latency_p50_ms: 0.0,
             input_latency_p95_ms: 0.0,

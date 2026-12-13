@@ -173,21 +173,86 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         self.vrr_last_check = std::time::Instant::now();
 
-        // X11 only supplies a focused-game hint here.
+        // Enable VRR for game windows, disable for desktop
         let should_vrr = self.is_focused_window_game(focused_win);
         if should_vrr != self.vrr_active {
             self.vrr_active = should_vrr;
-            log::debug!("X11 VRR game hint: {should_vrr}");
+            log::info!("VRR {}", if should_vrr { "enabled" } else { "disabled" });
         }
     }
 
-    pub(crate) fn frame_clock(&self) -> crate::backend::compositor_common::frame_clock::FrameClock {
-        self.frame_clock
+    /// Get current VRR refresh rate target (Hz)
+    pub(crate) fn get_vrr_refresh_rate(&self) -> u32 {
+        if self.vrr_active {
+            let cfg = crate::config::CONFIG.load();
+            let behavior = cfg.behavior();
+            behavior.vrr_max_fps
+        } else {
+            60 // Default refresh rate for non-game windows
+        }
     }
 
     /// Record input event for latency tracking (Task 8)
     pub(crate) fn record_input_event(&mut self) {
         self.frame_stats.last_input_time = Some(std::time::Instant::now());
+    }
+
+    /// Compute and record input→display latency when frame is rendered.
+    /// Returns only a new sample for this frame, independently of HUD history.
+    pub(super) fn record_latency_sample(&mut self) -> Option<f32> {
+        if let Some(input_time) = self.frame_stats.last_input_time {
+            let now = std::time::Instant::now();
+            let input_to_render_ms = now.duration_since(input_time).as_secs_f32() * 1000.0;
+
+            // Estimate GPU→display latency using OML sync or vblank period
+            let gpu_to_display_ms = if let Some(oml) = &self.oml {
+                // If OML available, estimate remaining time to vblank
+                if let Some((ust, _msc, _sbc)) = oml.get_sync_values() {
+                    // Assume 60Hz default; in practice, would query RandR for actual refresh rate
+                    let vblank_interval_ns = 16_666_667u64; // 60Hz = 16.67ms
+                    let frame_age_ns = ust % vblank_interval_ns;
+                    let time_to_next_vblank_ns = vblank_interval_ns - frame_age_ns;
+                    (time_to_next_vblank_ns as f32 / 1_000_000.0) + 1.0 // +1ms buffer for display pipeline
+                } else {
+                    // Fallback: assume 1 frame time (~16.67ms at 60Hz)
+                    16.67
+                }
+            } else {
+                // Fallback without OML: assume 1-2 frames of pipeline latency
+                33.33
+            };
+
+            let total_latency_ms = input_to_render_ms + gpu_to_display_ms;
+
+            self.frame_stats.latency_samples.push_back(total_latency_ms);
+            // Ring buffer: keep最多 300 samples (~5 seconds at 60fps).
+            // VecDeque::pop_front is O(1); Vec::remove(0) was an O(N) memmove.
+            if self.frame_stats.latency_samples.len() > 300 {
+                self.frame_stats.latency_samples.pop_front();
+            }
+
+            // Diagnostic logging for high latency
+            if total_latency_ms > 100.0 {
+                log::warn!(
+                    "compositor: high input latency detected: {:.1}ms (input→render: {:.1}ms, gpu→display: {:.1}ms)",
+                    total_latency_ms,
+                    input_to_render_ms,
+                    gpu_to_display_ms
+                );
+            } else if total_latency_ms > 50.0 {
+                log::debug!(
+                    "compositor: elevated input latency: {:.1}ms (input→render: {:.1}ms, gpu→display: {:.1}ms)",
+                    total_latency_ms,
+                    input_to_render_ms,
+                    gpu_to_display_ms
+                );
+            }
+
+            // Clear the input timestamp after recording
+            self.frame_stats.last_input_time = None;
+            return Some(total_latency_ms);
+        }
+        None
     }
 
     /// Compute latency statistics (p50, p95, p99)
@@ -292,9 +357,6 @@ impl<C: CompositorConnection> Compositor<C> {
     pub(crate) fn refresh_monitor_layout(&mut self, root: u32) {
         self.monitor_rects = Self::build_monitor_rects(&self.conn, root);
         self.monitor_refresh_rates = Self::build_monitor_refresh_rates(&self.conn, root);
-        self.frame_clock = crate::backend::compositor_common::frame_clock::FrameClock::from_rates(
-            self.monitor_refresh_rates.values().copied(),
-        );
         log::info!(
             "compositor: monitor layout refreshed: {} monitors",
             self.monitor_rects.len()
@@ -322,10 +384,10 @@ impl<C: CompositorConnection> Compositor<C> {
         let is_focused = focused.map_or(false, |f| f == wt.x11_win);
 
         // Check if window is visible on screen (simple heuristic)
-        let is_onscreen = i64::from(wt.x) + i64::from(wt.w) > 0
-            && i64::from(wt.y) + i64::from(wt.h) > 0
-            && i64::from(wt.x) < i64::from(self.screen_w)
-            && i64::from(wt.y) < i64::from(self.screen_h);
+        let is_onscreen = wt.x + (wt.w as i32) > 0
+            && wt.y + (wt.h as i32) > 0
+            && wt.x < self.screen_w as i32
+            && wt.y < self.screen_h as i32;
 
         // Frosted chrome must keep steady-state frost. `render_frame`
         // overwrites `self.blur_quality` with Minimal for the whole tag-switch
@@ -351,8 +413,73 @@ impl<C: CompositorConnection> Compositor<C> {
             return override_quality.min(max_quality);
         }
 
-        self.blur_budget
-            .window(is_focused, is_onscreen, max_quality)
+        // Estimate GPU load from recent frame times (naive approach)
+        // Assume 60Hz = 16.67ms ideal frame time; if actual is higher, GPU is under pressure
+        let current_gpu_load = {
+            let target_frame_time_ms = 1000.0 / 60.0; // 60Hz baseline
+            if self.frame_stats.frame_times.is_empty() {
+                0 // No data yet
+            } else {
+                let avg_frame_time_ms = self.frame_stats.frame_times.iter().sum::<f32>()
+                    / self.frame_stats.frame_times.len() as f32;
+                let load = (avg_frame_time_ms / target_frame_time_ms * 100.0) as u32;
+                load.min(100)
+            }
+        };
+
+        // Apply hysteresis: only update if delta > 5% or elapsed > 0.5s
+        // This prevents rapid quality oscillation when load hovers around thresholds
+        let gpu_load = if current_gpu_load > self.last_gpu_load + 5
+            || current_gpu_load + 5 < self.last_gpu_load
+            || self.last_gpu_load_update.elapsed().as_millis() > 500
+        {
+            // Update the cached load
+            // Note: We can't mutate self here, so we use current_gpu_load
+            // The actual update happens in the blur rendering pass
+            current_gpu_load
+        } else {
+            // Use previous value for stability
+            self.last_gpu_load
+        };
+
+        // Under high GPU load (>80%), only focused window keeps full quality
+        // Unfocused/off-screen windows degrade to minimal to reduce GPU pressure
+        let per_window_quality = if gpu_load > 80 {
+            // Critical load: protect focused window, minimize others
+            if is_focused {
+                BlurQuality::Full // Focused: maintain full quality
+            } else {
+                BlurQuality::Minimal // Unfocused/off-screen: minimal
+            }
+        } else if gpu_load > 70 {
+            // Moderate load: reduce unfocused windows only
+            if is_focused {
+                BlurQuality::Full // Focused: full quality
+            } else if !is_onscreen {
+                BlurQuality::Minimal // Off-screen: minimal
+            } else {
+                BlurQuality::Reduced // Inactive but visible: reduced
+            }
+        } else {
+            // Low load: normal priority-based tiering
+            if is_focused {
+                BlurQuality::Full
+            } else if !is_onscreen {
+                BlurQuality::Minimal
+            } else {
+                BlurQuality::Reduced
+            }
+        };
+
+        // Apply global cap (animation/overview can further reduce)
+        match max_quality {
+            BlurQuality::Minimal => BlurQuality::Minimal,
+            BlurQuality::Reduced => match per_window_quality {
+                BlurQuality::Full => BlurQuality::Reduced,
+                other => other,
+            },
+            BlurQuality::Full => per_window_quality,
+        }
     }
 
     /// Parse blur_strength_by_hz config string: "60:2,75:2.5,144:3.5" -> [(60, 2), (75, 2), (144, 3)]

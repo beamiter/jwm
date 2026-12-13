@@ -182,27 +182,6 @@ impl Proof {
         self.output
     }
 
-    /// The compositor may have taken this commit's callbacks before KMS
-    /// chose the raw client surface. Transfer them only for the same live,
-    /// complete root. This works for direct primary scanout and Smithay's
-    /// swapchain fallback. Neither route sampled the desktop texture.
-    pub(crate) fn into_rendered_root_callbacks(
-        mut self,
-        state: &JwmWaylandState,
-        surface: &WlSurface,
-        generation: u64,
-    ) -> Vec<PresentationFeedbackCallback> {
-        if self.output.is_some_and(|route| {
-            route.generation == generation && route.desktop_rect == self.source_rect()
-        }) && self.prepared.surface == *surface
-            && self.prepared.live(state)
-        {
-            std::mem::take(&mut self.prepared.callbacks)
-        } else {
-            Vec::new()
-        }
-    }
-
     pub(crate) fn consume(
         mut self,
         state: &JwmWaylandState,

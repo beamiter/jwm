@@ -9,7 +9,15 @@ pub(super) fn range(question: &str, quote: &str) -> Option<Range<usize>> {
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>();
     let value = match words.as_slice() {
-        ["how", "many", noun, rest @ ..] if unqualified_count_suffix(rest) => {
+        ["how", "many", noun, rest @ ..]
+            if matches!(
+                rest,
+                [] | ["are" | "were", "included" | "counted" | "used"]
+                    | ["are" | "were", "in", "the", "dataset" | "sample"]
+                    | ["do" | "did", "they", "use" | "count" | "include"]
+                    | ["do" | "did", "they", "look", "at"]
+            ) =>
+        {
             count_from_enumeration(quote.trim(), noun)?
         }
         [
@@ -30,16 +38,6 @@ pub(super) fn range(question: &str, quote: &str) -> Option<Range<usize>> {
     };
     let range = quote_offset(quote, value)?;
     (range.len() < quote.len() && !value.is_empty()).then_some(range)
-}
-
-fn unqualified_count_suffix(words: &[&str]) -> bool {
-    matches!(
-        words,
-        [] | ["are" | "were", "included" | "counted" | "used"]
-            | ["are" | "were", "in", "the", "dataset" | "sample"]
-            | ["do" | "did", "they", "use" | "count" | "include"]
-            | ["do" | "did", "they", "look", "at"]
-    )
 }
 
 fn count_from_enumeration<'a>(quote: &'a str, noun: &str) -> Option<&'a str> {

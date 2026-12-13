@@ -686,7 +686,10 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
         report["limits"] = ["private software-GL X11 focus state sequence only; no pixel coverage claim",
                             "native reversal phase is observed, not forced; exact clock coverage lives in Rust tests"]
     try:
-        env = FIXTURE.isolated_environment()
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("JWM_", "OPENAI_", "PULSE_", "PIPEWIRE_"))
+               and key not in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+                               "DBUS_SYSTEM_BUS_ADDRESS", "NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")}
         for key, leaf in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
                           ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"), ("XDG_RUNTIME_DIR", "runtime")):
             (work / leaf).mkdir(mode=0o700)
@@ -708,12 +711,11 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
             text = config.read_text()
             for section, key, literal, required in (
                 ("status_bar", "show_bar", "false", True), ("status_bar", "name", '"/bin/true"', True),
-                ("behavior", "compositor", "true", True),
+                ("desktop_shell", "enabled", "false", False), ("behavior", "compositor", "true", True),
                 ("behavior", "wallpaper_effect", '"off"', False),
                 ("animation", "enabled", "true", True), ("animation", "duration_ms", "1000", True),
                 ("animation", "speed", '"normal"', True), ("animation", "easing", '"ease-out"', True)):
                 text = FIXTURE.edit_setting(text, section, key, literal, required)
-            text = FIXTURE.disable_desktop_shell(text)
             config.write_text(text)
             generated = tomllib.loads(text)
             report.setdefault("fixture_config", {})[config.name] = {
@@ -764,8 +766,6 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
             journal.record("command-finish", name=name)
             return value
         wait(lambda: socket.exists() and query("get_execution_context"), "private compositor IPC")
-        shell = query("get_desktop_shell")
-        assert shell["host"].get("pid") is None, "unexpected Shell in private compositor"
         def row(producer):
             item = producer_row(query("get_windows"), producer)
             if item:

@@ -74,15 +74,7 @@ impl PolicyOps {
     }
 
     #[inline]
-    fn place(&self, win: WindowId, mut geometry: Geometry, force: bool) {
-        let state = &mut *self.state.borrow_mut();
-        geometry.x += geometry.border as i32;
-        geometry.y += geometry.border as i32;
-        state.window_geometry.insert(win, geometry);
-        Self::send_configure(state, win, geometry, force);
-    }
-
-    fn send_configure(state: &mut JwmWaylandState, win: WindowId, geometry: Geometry, force: bool) {
+    fn send_configure(state: &mut JwmWaylandState, win: WindowId, geometry: Geometry) {
         // The pending set is normally empty after a window's first configure.
         if !state.pending_initial_configure.is_empty() {
             state.pending_initial_configure.remove(&win);
@@ -93,9 +85,9 @@ impl PolicyOps {
                 s.size = Some((w as i32, h as i32).into());
             });
         }
-        // Explicit configures always resend. An animation needs a wire
-        // configure only for initial state, an owed reply or a real change.
-        state.send_toplevel_configure(win, force);
+        // Nested outputs always resend, including any owed maximize reply
+        // with the state and size staged by policy.
+        state.send_toplevel_configure(win, true);
         if let Some(x11) = state.x11_surfaces.get(&win) {
             let _ = x11.configure(Some(Rectangle::new(
                 (x, y).into(),
@@ -137,16 +129,17 @@ impl WindowOps for PolicyOps {
         h: u32,
         border: u32,
     ) -> Result<(), BackendError> {
-        self.place(win, Geometry { x, y, w, h, border }, true);
-        Ok(())
-    }
-
-    fn configure_animation_frame(
-        &self,
-        win: WindowId,
-        frame: Geometry,
-    ) -> Result<(), BackendError> {
-        self.place(win, frame, false);
+        let state = &mut *self.state.borrow_mut();
+        let bw = border as i32;
+        let geometry = Geometry {
+            x: x + bw,
+            y: y + bw,
+            w,
+            h,
+            border,
+        };
+        state.window_geometry.insert(win, geometry);
+        Self::send_configure(state, win, geometry);
         Ok(())
     }
 
@@ -258,7 +251,7 @@ impl WindowOps for PolicyOps {
             border,
         };
         *current = geometry;
-        Self::send_configure(state, win, geometry, true);
+        Self::send_configure(state, win, geometry);
         Ok(())
     }
 }
