@@ -726,7 +726,15 @@ impl Pane {
         } else if search.has_more || !session.trail.is_empty() {
             format!("本页 {} 个命中。{coverage}。", search.hits.len())
         } else if search.hits.is_empty() {
-            format!("已索引来源没有命中。{coverage}。")
+            if session
+                .saved
+                .as_ref()
+                .is_some_and(|page| !page.hits.is_empty() || page.next.is_some())
+            {
+                format!("已索引来源没有命中。{coverage}。")
+            } else {
+                format!("没有命中。到「来源文件」打开原文。{coverage}。")
+            }
         } else {
             format!("{} 个命中。{coverage}。", search.hits.len())
         };
