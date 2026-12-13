@@ -1,4 +1,4 @@
-name: Isolate local Glass control paint in one binary
+Confirm current-master Glass controls at compact X11 size
 on:
   pull_request:
     paths:
@@ -39,133 +39,44 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/integrated-glass-x11-narrow.yml scripts/probe-native-dnd-narrow.py)"
-          test "$(git show -s --format=%P HEAD)" = "928d08982e9e6517085d0208026868c07d37b8cb d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/integrated-glass-x11-narrow.yml' 'scripts/probe-native-dnd-narrow.py')"
+          test "$(git show -s --format=%P HEAD)" = "ad79bfc7d94c935885ab04fac1adc9362060e8a1 0088139bd453dcd903ece283a26ae51b04c622f7"
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
           product="$RUNNER_TEMP/glass-x11-product"
           target="$RUNNER_TEMP/glass-x11-target"
           receipt="$RUNNER_TEMP/dnd-switch"
           mkdir -p "$receipt"
-          git merge-base --is-ancestor "d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b" HEAD
-          git worktree add --detach "$product" "d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
-          test "$(git -C "$product" rev-parse HEAD)" = "d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
-          test "$(git -C "$product" rev-parse HEAD^)" = "06120a23dac6a64f1d8f8f3eeab3300e7cfaec04"
-          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "d1ab5143aa45627b61575a1454805d301fd2075c"
+          git merge-base --is-ancestor "0088139bd453dcd903ece283a26ae51b04c622f7" HEAD
+          git worktree add --detach "$product" "0088139bd453dcd903ece283a26ae51b04c622f7"
+          test "$(git -C "$product" rev-parse HEAD)" = "0088139bd453dcd903ece283a26ae51b04c622f7"
+          test "$(git -C "$product" rev-parse HEAD^)" = "dacb3d8bbc4b5fc8fbba390f1872f0a286503c78"
+          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "8d70aa12efedaed6879237986f18540de6b9e2af"
           test -z "$(git -C "$product" status --porcelain)"
           test -z "$(git -C "$product" diff --name-only HEAD^ HEAD -- .github/workflows crates/jwm_apps)"
           git -C "$product" diff --check HEAD^ HEAD
           (cd "$product"; cargo fmt --all --check)
           { git -C "$product" rev-parse HEAD^; git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; } > "$receipt/exact-product.txt"
-          python3 -m py_compile scripts/probe-native-dnd-narrow.py
-          rel=src/backend/x11/compositor/render.rs
-          python3 - "$product/$rel" <<'PY'
-          import pathlib,sys
-          p=pathlib.Path(sys.argv[1]); src=p.read_text()
-          a="            let dnd_state = overlay"
-          b="                if overlay.locked || self.glass_backdrop.is_none() {"
-          c="                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {"
-          for token in (a,b,c):
-              assert src.count(token)==1, token
-          scope="""            static SKIP_LOCAL_GLASS_DRAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                      let skip_local_glass_draw = *SKIP_LOCAL_GLASS_DRAW.get_or_init(|| {
-                          std::env::var_os("JWM_DIAGNOSTIC_SKIP_LOCAL_GLASS_DRAW").is_some()
-                      });
-          """
-          src=src.replace(a,scope+a)
-          src=src.replace(b,"                if skip_local_glass_draw || overlay.locked || self.glass_backdrop.is_none() {")
-          src=src.replace(c,"                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 })\n"
-              "                    .filter(|_| !skip_local_glass_draw)\n                {")
-          p.write_text(src)
-          PY
-          test "$(git -C "$product" diff --name-only)" = "$rel"
-          git -C "$product" diff --check
-          git -C "$product" diff > "$receipt/diagnostic-optics-toggle.diff"
-          cargo build --locked --release --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
-          exe="$target/release/jwm"
-          sha256sum "$exe" > "$receipt/binary.sha256"
-          cat > "$receipt/damage-driver.c" <<'C'
-          #define _POSIX_C_SOURCE 200809L
-          #include <X11/Xlib.h>
-          #include <stdio.h>
-          #include <time.h>
-          int main(void) {
-              Display *d = XOpenDisplay(NULL);
-              if (!d) return 1;
-              int screen = DefaultScreen(d);
-              XSetWindowAttributes attrs = {.override_redirect = True, .background_pixel = 0x18304c};
-              Window w = XCreateWindow(d, RootWindow(d, screen), 10, 560, 48, 24, 0,
-                                       CopyFromParent, InputOutput, CopyFromParent,
-                                       CWOverrideRedirect | CWBackPixel, &attrs);
-              XMapWindow(d, w);
-              XSync(d, False);
-              for (unsigned i = 0; ; ++i) {
-                  XSetWindowBackground(d, w, i % 2 ? 0x204648 : 0x18304c);
-                  XClearWindow(d, w);
-                  XFlush(d);
-                  if (i % 50 == 0) { printf("damage=%u\n", i + 1); fflush(stdout); }
-                  const struct timespec delay = {.tv_sec = 0, .tv_nsec = 14000000};
-                  nanosleep(&delay, NULL);
-              }
-          }
-          C
-          cc -std=c11 -O2 -Wall -Wextra -Werror "$receipt/damage-driver.c" -o "$target-damage-driver" -lX11
+          harness="$GITHUB_WORKSPACE/scripts/.probe-native-dnd-exact.py"
+          git show "a294ffefa6110d561b21817418e573f08cabf227:scripts/probe-native-dnd-narrow.py" > "$harness"
+          test "$(git hash-object "$harness")" = "1ae1df8d9fafe83eed3aad39d0e04450690c6d88"
+          python3 -m py_compile "$harness"
+          cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib dnd_switch_decoration_stays_in_its_row_and_leaves_room_for_text
+          cargo test --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --lib dnd_label_width_reserves_the_wider_text_state
+          cargo build --locked --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
+          sha256sum "$target/debug/jwm" > "$receipt/binary.sha256"
           sed 's/1280x800/800x600/g' "$product/eva/tests/desktop-ipc.py" > scripts/.dnd-private-800x600.py
           grep -q "'800x600x24'" scripts/.dnd-private-800x600.py
           grep -q "'800x600'" scripts/.dnd-private-800x600.py
-          orders=("full alias no-local" "full no-local alias"
-                  "alias full no-local" "alias no-local full"
-                  "no-local full alias" "no-local alias full")
-          for i in {1..12}; do
-            order=forward
-            if (( i > 6 )); then order=reverse; fi
-            for arm in ${orders[$(((i-1)%6))]}; do
-              flags=()
-              if [[ $arm == no-local ]]; then flags=(--skip-local-glass-draw); fi
-              python3 scripts/probe-native-dnd-narrow.py --jwm "$exe" "${flags[@]}" \
-                --damage-driver "$target-damage-driver" --probe-compact-panel-cost --perf-order "$order" --dnd-font-size 14 \
-                --evidence-dir "$receipt/trial-$i-$arm"
-            done
+          for font in 14 18; do
+            if python3 "$harness" --jwm "$target/debug/jwm" \
+              --probe-dnd-switch --dnd-font-size "$font" --evidence-dir "$RUNNER_TEMP/dnd-switch/font-$font"; then
+              touch "$RUNNER_TEMP/dnd-switch/font-$font.ok"
+            fi
           done
-          python3 - "$receipt" <<'PY'
-          import json,pathlib,statistics,sys
-          p=pathlib.Path(sys.argv[1])
-          D={}
-          labels=set()
-          for i in range(1,13):
-              for arm in ("full","alias","no-local"):
-                  data=json.loads((p/f"trial-{i}-{arm}/result.json").read_text())
-                  assert data["status"]=="compact_panel_cost_measured"
-                  assert data["skip_local_glass_draw"]==(arm=="no-local")
-                  for state in data["measurements"]:
-                      r=state["report"]
-                      labels.add(json.dumps(r["system"],sort_keys=True))
-                      D[arm,i,state["theme"],state["panel_open"]]={
-                          f"{zone}_{metric}":r[zone][f"{metric}_ms"]
-                          for zone in ("frame_time","cadence","swap_duration") for metric in ("p50","p95","p99")
-                      }
-                      for zone in ("overlays","snapshot","textures"):
-                          for metric in ("p50","p95","p99"):
-                              D[arm,i,state["theme"],state["panel_open"]][f"{zone}_{metric}"]=r["zones"][zone][f"{metric}_ms"]
-          assert len(labels)==1 and len(D)==144
-          result={}
-          for theme in ("glass","paper"):
-              for panel in (False,True):
-                  out={}
-                  for metric in D["full",1,theme,panel]:
-                      bases=[D["full",i,theme,panel][metric] for i in range(1,13)]
-                      for arm in ("alias","no-local"):
-                          ratios=[D[arm,i,theme,panel][metric]/bases[i-1]-1 for i in range(1,13) if bases[i-1]>0]
-                          if not ratios: continue
-                          out[metric+"_"+arm]=dict(paired_median_pct=statistics.median(ratios)*100,
-                                                   max_pct=max(ratios)*100,
-                                                   min_pct=min(ratios)*100)
-                  result[f"{theme}_{'open' if panel else 'closed'}"]=out
-          summary=json.dumps(result,indent=2)
-          print(summary)
-          (p/"summary.json").write_text(summary+"\n")
-          PY
+          test -f "$RUNNER_TEMP/dnd-switch/font-14.ok"
+          test -f "$RUNNER_TEMP/dnd-switch/font-18.ok"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: compact-glass-local-optics-attribution
+          name: integrated-native-glass-dnd-x11
           path: ${{ runner.temp }}/dnd-switch
           if-no-files-found: warn
