@@ -27,7 +27,7 @@ jobs:
           master=037f2040b215b68b76d52b479f2d94eef321b5b3
           baseline=f1b5f5ee98d88eef7d382fc7429a6010a575251b
           test "$(git rev-parse HEAD)" = "$EXACT"
-          test "$(git rev-parse HEAD^)" = "d3116b7068057b3ce10a0dcbf1621b379d72ba8e"
+          test "$(git rev-parse HEAD^)" = "f91c07318d93f23e7120ef2bd896b5f31828a7d9"
           test "$(git diff --name-only "$master" HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/private-files-live-filter-scale.yml
           test "$(git rev-parse "$master^")" = "$baseline"
@@ -89,9 +89,13 @@ jobs:
                   let bound = format!("前 {} KiB",cut/1024);
                   until(|| summary.text().contains("没有命中") && summary.text().contains(&bound)
                       && results.row_at_index(0).is_none(),"outside index bound misses with reason");
-                  let browse = find("jwm-knowledge-source-browser");
-                  let stack: gtk::Stack = browse.parent().unwrap().downcast().unwrap();
-                  stack.set_visible_child_name("browse");
+                  let browse: gtk::ToggleButton = find("jwm-knowledge-mode-browse").downcast().unwrap();
+                  if browse.is_active() {
+                      browse.emit_clicked();
+                  } else {
+                      browse.set_active(true);
+                  }
+                  until(|| browse.is_active() && !results.is_mapped(), "native browse toggle retires submitted search");
                   let list: gtk::ListBox = find("jwm-knowledge-source-files").downcast().unwrap();
                   until(|| list.is_mapped() && list.row_at_index(0).is_some(), "source browser open");
                   list.unselect_all();
