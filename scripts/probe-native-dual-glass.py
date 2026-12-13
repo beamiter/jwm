@@ -274,39 +274,30 @@ def click_right_output(head):
             else:
                 raise RuntimeError(f"Pointer did not reach screenshot target: {position}, {midpoint}")
 
-            def locate(frame, seed, cursor_away=None):
+            def locate_witness(frame, seed):
                 sx,sy = seed
                 scores=[]
                 for y in range(max(0,sy-28),min(768-48,sy+29)):
                     for x in range(max(0,sx-28),min(1024-42,sx+29)):
                         score=0
-                        changes=0
                         for dx,dy,white in stencil:
-                            pt = (x+dx,y+dy)
-                            px=frame.getpixel(pt)
-                            matches = min(px)>=235 if white else max(px)<=18
-                            score += matches
-                            if matches and cursor_away is not None:
-                                base = cursor_away.getpixel(pt)
-                                changes += max(abs(a-b) for a,b in zip(px,base,strict=True)) >= 12
-                        rank = score if cursor_away is None else changes
-                        scores.append((rank,score,x,y))
-                rank,score,x,y=max(scores)
-                far=max(v for v,_,tx,ty in scores if max(abs(x-tx),abs(y-ty))>3)
-                assert score >= len(stencil)*.83 and rank-far >= max(4,len(stencil)*.1), (rank,score,far,len(stencil))
-                if cursor_away is not None:
-                    assert rank >= len(stencil)*.45, (rank, len(stencil))
-                return [x,y],score,rank
+                            px=frame.getpixel((x+dx,y+dy))
+                            score += (min(px)>=235 if white else max(px)<=18)
+                        scores.append((score,x,y))
+                score,x,y=max(scores)
+                far=max(v for v,tx,ty in scores if max(abs(x-tx),abs(y-ty))>3)
+                assert score >= len(stencil)*.83 and score-far >= max(4,len(stencil)*.1), (score,far,len(stencil))
+                return [x,y],score
 
             time.sleep(.28)
             _, frame = shot("cursor-target-witness")
-            witness_tip, witness_score, _ = locate(frame,[round(x+b) for x,b in zip(rough(position),bias,strict=True)])
+            witness_tip, witness_score = locate_witness(frame,[round(x+b) for x,b in zip(rough(position),bias,strict=True)])
             assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
             ipc("command", "control_center")
             assert ipc("query", "get_system_ui")["kind"] == "control_center"
             time.sleep(.65)
-            # Compare the panel to itself with the cursor away. This rejects
-            # static dark artwork that resembles a predominantly dark cursor.
+            # Client and compositor cursors can have different size and hotspot.
+            # Verify the compositor's own silhouette at two positions instead.
             offset = 105 if witness_tip[0] < 512 else -105
             private_move(offset, 0)
             time.sleep(.40)
@@ -316,17 +307,36 @@ def click_right_output(head):
             private_move(-offset, 0)
             time.sleep(.40)
             before, frame = shot("before-native-click")
-            pixels, product_score, differential_score = locate(frame,witness_tip,cursor_away)
-            assert all(abs(a-b)<=2 for a,b in zip(pixels,witness_tip,strict=True)), (pixels,witness_tip)
+
+            def movement_component(seed):
+                sx,sy = seed
+                pts = {(x,y) for y in range(max(0,sy-40),min(768,sy+72))
+                       for x in range(max(0,sx-40),min(1024,sx+58))
+                       if max(abs(a-b) for a,b in zip(frame.getpixel((x,y)),
+                                                     cursor_away.getpixel((x,y)),strict=True))>=36}
+                assert 120 <= len(pts) <= 1600, (seed,len(pts))
+                x0,y0 = min(x for x,_ in pts),min(y for _,y in pts)
+                assert 8 <= max(x for x,_ in pts)-x0 <= 40
+                assert 12 <= max(y for _,y in pts)-y0 <= 57
+                return [x0,y0],{(x-x0,y-y0) for x,y in pts}
+
+            pixels, product_stencil = movement_component(witness_tip)
+            displaced, moved_stencil = movement_component([witness_tip[0]+offset,witness_tip[1]])
+            displacement = [b-a for a,b in zip(pixels,displaced,strict=True)]
+            assert abs(displacement[0]-offset) <= 2 and abs(displacement[1]) <= 2, displacement
+            overlap = len(product_stencil & moved_stencil)/len(product_stencil | moved_stencil)
+            assert overlap >= .85, (pixels,displaced,overlap)
             fresh = box
-            assert fresh["left"] <= pixels[0] < fresh["left"]+fresh["width"], (pixels,fresh)
-            assert fresh["top"] <= pixels[1] < fresh["top"]+fresh["height"], (pixels,fresh)
+            for tip in (witness_tip,pixels):
+                assert fresh["left"] <= tip[0] < fresh["left"]+fresh["width"], (tip,fresh)
+                assert fresh["top"] <= tip[1] < fresh["top"]+fresh["height"], (tip,fresh)
             assert "JWM" in command("tesseract",str(before),"stdout","--psm","11").split()
             (out / "pointer-calibration.json").write_text(json.dumps(
                 {"widget_sample":position,"template_points":len(stencil),"template_tips":[tip1,tip2],
                  "witness_tip":witness_tip,"product_tip":pixels,"witness_score":witness_score,
-                 "product_score":product_score,"product_differential_score":differential_score,
-                 "source":"actual composited pointer differential"},indent=2))
+                 "live_displaced_tip":displaced,"live_displacement":displacement,"live_mask_overlap":overlap,
+                 "live_mask_size":len(product_stencil),
+                 "source":"two translated compositor cursor silhouettes"},indent=2))
             private_input("click")
             reply = wait_value(lambda: (ui if (ui := ipc("query", "get_system_ui")) == {"active": True, "kind": "notification_center"} else None),
                                "Notifications after one native click")
