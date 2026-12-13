@@ -68,10 +68,62 @@ index c1ffc8d..5dfb277 100644
                      .age
                      .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |age| {
 diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
-index 3f471cf..079456b 100644
+index 3f471cf..ca98e63 100644
 --- a/src/backend/drm/compositor/mod.rs
 +++ b/src/backend/drm/compositor/mod.rs
-@@ -965,6 +965,7 @@ where
+@@ -175,7 +175,7 @@ use crate::{
+ };
+ 
+ use super::{
+-    DrmSurface, Framebuffer, PlaneClaim, PlaneInfo, Planes,
++    DrmSurface, FrameSubmission, Framebuffer, PlaneClaim, PlaneInfo, Planes,
+     error::AccessError,
+     exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter, gbm::NodeFilter},
+     surface::VrrSupport,
+@@ -743,18 +743,38 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         )
+     }
+ 
++    // The first normal flip establishes the plane state. Only allow a
++    // replacement buffer for the same client element on the same primary,
++    // with no secondary plane in use or being disabled by this update.
++    fn async_replacement(&self, current: &Self, primary: plane::Handle) -> bool {
++        let (Some(next), Some(old)) = (self.plane_state(primary), current.plane_state(primary)) else {
++            return false;
++        };
++        !next.skip
++            && next.is_compatible(old)
++            && matches!(next.buffer().map(|b| &b.buffer), Some(ScanoutBuffer::Wayland(_)))
++            && matches!(
++                (&next.element_state, &old.element_state),
++                (Some(a), Some(b)) if a.id == b.id
++            )
++            && self.planes.iter().all(|(handle, state)| {
++                *handle == primary || (state.skip && state.config.is_none() && !current.is_assigned(*handle))
++            })
++    }
++
+     #[profiling::function]
+     fn page_flip(
+         &mut self,
+         surface: &DrmSurface,
+         supports_fencing: bool,
+         allow_partial_update: bool,
+-        event: bool,
+-    ) -> Result<(), crate::backend::drm::error::Error> {
++        prefer_async: bool,
++    ) -> Result<FrameSubmission, crate::backend::drm::error::Error> {
+         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
+-        surface.page_flip(
++        surface.page_flip_with_mode(
+             self.build_planes(surface, supports_fencing, allow_partial_update),
+-            event,
++            true,
++            prefer_async,
+         )
+     }
+ 
+@@ -965,6 +985,7 @@ where
  struct QueuedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
      prepared_frame: PreparedFrame<A, F>,
      user_data: U,
@@ -79,7 +131,7 @@ index 3f471cf..079456b 100644
  }
  
  impl<A, F, U> std::fmt::Debug for QueuedFrame<A, F, U>
-@@ -989,6 +990,10 @@ enum PreparedFrameKind {
+@@ -989,6 +1010,10 @@ enum PreparedFrameKind {
      Partial,
  }
  
@@ -90,7 +142,7 @@ index 3f471cf..079456b 100644
  struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
      frame: CompositorFrameState<A, F>,
      kind: PreparedFrameKind,
-@@ -2439,6 +2444,17 @@ where
+@@ -2439,6 +2464,34 @@ where
      /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
      #[profiling::function]
      pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
@@ -105,10 +157,27 @@ index 3f471cf..079456b 100644
 +        user_data: U,
 +        properties: Vec<super::FrameProperty>,
 +    ) -> FrameResult<(), A, F> {
++        self.queue_prepared_frame(user_data, properties, false)
++            .map(|_| ())
++    }
++
++    /// Like [`Self::queue_frame`], but prefer an atomic asynchronous flip for
++    /// an immediately submittable primary-plane replacement. The preference
++    /// cannot carry across a queued frame, color transition or modeset.
++    pub fn queue_frame_prefer_async(&mut self, user_data: U) -> FrameResult<FrameSubmission, A, F> {
++        self.queue_prepared_frame(user_data, Vec::new(), true)
++    }
++
++    fn queue_prepared_frame(
++        &mut self,
++        user_data: U,
++        properties: Vec<super::FrameProperty>,
++        prefer_async: bool,
++    ) -> FrameResult<FrameSubmission, A, F> {
          if !self.surface.is_active() {
              return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
          }
-@@ -2448,6 +2464,15 @@ where
+@@ -2448,6 +2501,15 @@ where
              return Err(FrameErrorType::<A, F>::EmptyFrame);
          }
  
@@ -124,15 +193,28 @@ index 3f471cf..079456b 100644
          if let Some(plane_state) = prepared_frame.frame.plane_state(self.surface.plane()) {
              if !plane_state.skip {
                  let slot = plane_state.buffer().and_then(|config| match &config.buffer {
-@@ -2464,6 +2489,7 @@ where
+@@ -2464,11 +2526,13 @@ where
          self.queued_frame = Some(QueuedFrame {
              prepared_frame,
              user_data,
 +            properties,
          });
          if self.pending_frame.is_none() {
-             self.submit()?;
-@@ -2542,10 +2568,19 @@ where
+-            self.submit()?;
++            self.submit(prefer_async)
++        } else {
++            Ok(FrameSubmission::Deferred)
+         }
+-        Ok(())
+     }
+ 
+     /// Commits the current frame for scan-out.
+@@ -2538,21 +2602,42 @@ where
+     }
+ 
+     #[profiling::function]
+-    fn submit(&mut self) -> FrameResult<(), A, F> {
++    fn submit(&mut self, prefer_async: bool) -> FrameResult<FrameSubmission, A, F> {
          let QueuedFrame {
              mut prepared_frame,
              user_data,
@@ -142,18 +224,64 @@ index 3f471cf..079456b 100644
          let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
 -        let flip = if self.surface.commit_pending() {
 +        let flip = if !properties.is_empty() {
-+            self.surface.commit_with_properties(
-+                prepared_frame
-+                    .frame
-+                    .build_planes(&self.surface, self.supports_fencing, false),
-+                true,
-+                &properties,
-+            )
++            self.surface
++                .commit_with_properties(
++                    prepared_frame
++                        .frame
++                        .build_planes(&self.surface, self.supports_fencing, false),
++                    true,
++                    &properties,
++                )
++                .map(|_| FrameSubmission::Synchronous)
 +        } else if self.surface.commit_pending() {
              prepared_frame
                  .frame
                  .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
-@@ -2632,6 +2667,12 @@ where
++                .map(|_| FrameSubmission::Synchronous)
+         } else {
+-            prepared_frame
+-                .frame
+-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
++            let try_async = prefer_async
++                && allow_partial_update
++                && !self.reset_pending
++                && prepared_frame
++                    .frame
++                    .async_replacement(&self.current_frame, self.surface.plane());
++            prepared_frame.frame.page_flip(
++                &self.surface,
++                self.supports_fencing,
++                allow_partial_update,
++                try_async,
++            )
+         };
+ 
+         let res = self.handle_flip(&prepared_frame, flip);
+@@ -2567,11 +2652,11 @@ where
+         res
+     }
+ 
+-    fn handle_flip(
++    fn handle_flip<T>(
+         &mut self,
+         prepared_frame: &PreparedFrame<A, F>,
+-        flip: Result<(), crate::backend::drm::error::Error>,
+-    ) -> FrameResult<(), A, F> {
++        flip: Result<T, crate::backend::drm::error::Error>,
++    ) -> FrameResult<T, A, F> {
+         match flip {
+             Ok(_) => {
+                 if prepared_frame.kind == PreparedFrameKind::Full {
+@@ -2619,7 +2704,7 @@ where
+         if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
+             std::mem::swap(&mut frame, &mut self.current_frame);
+             if self.queued_frame.is_some() {
+-                self.submit()?;
++                self.submit(false)?;
+             }
+             Ok(Some(user_data))
+         } else {
+@@ -2632,6 +2717,12 @@ where
          self.swapchain.reset_buffers();
      }
  
@@ -166,7 +294,7 @@ index 3f471cf..079456b 100644
      /// Reset the age for all buffers.
      ///
      /// This can be used to efficiently clear the damage history without having to
-@@ -4443,3 +4484,23 @@ fn drm_compositor_is_send() {
+@@ -4443,3 +4534,23 @@ fn drm_compositor_is_send() {
      is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
      );
  }
@@ -225,16 +353,48 @@ index d0b02e6..4e3632e 100644
          }
  
          DrmDeviceFd(Arc::new(dev))
+diff --git a/src/backend/drm/device/mod.rs b/src/backend/drm/device/mod.rs
+index 0075a9e..267694e 100644
+--- a/src/backend/drm/device/mod.rs
++++ b/src/backend/drm/device/mod.rs
+@@ -412,8 +412,7 @@ impl DrmDevice {
+     /// Note that calls directly utilizing the underlying file descriptor, like the traits of the `drm-rs` crate,
+     /// will ignore this state. Use [`DrmDevice::is_active`] to guard these calls.
+     pub fn pause(&mut self) {
+-        self.set_active(false);
+-        self.surfaces.retain(|surface| surface.strong_count() != 0);
++        self.pause_after_master_revocation();
+         if self.device_fd().is_privileged() {
+             if let Err(err) = self.release_master_lock() {
+                 error!("Failed to drop drm master state Error: {}", err);
+@@ -421,6 +420,15 @@ impl DrmDevice {
+         }
+     }
+ 
++    /// Marks the device inactive after a seat manager has already revoked DRM master.
++    ///
++    /// Use only for a session-managed file whose master lock is released by
++    /// the session controller. For a self-managed file use [`Self::pause`].
++    pub fn pause_after_master_revocation(&mut self) {
++        self.set_active(false);
++        self.surfaces.retain(|surface| surface.strong_count() != 0);
++    }
++
+     /// Activates a previously paused device.
+     ///
+     /// Specifying `true` for `disable_connectors` will call [`DrmDevice::reset_state`] if
 diff --git a/src/backend/drm/mod.rs b/src/backend/drm/mod.rs
-index b33a96a..4f6d8c0 100644
+index b33a96a..f4a383c 100644
 --- a/src/backend/drm/mod.rs
 +++ b/src/backend/drm/mod.rs
-@@ -98,11 +98,11 @@ pub use error::Error as DrmError;
+@@ -98,11 +98,13 @@ pub use error::Error as DrmError;
  use indexmap::IndexSet;
  #[cfg(feature = "backend_gbm")]
  pub use surface::gbm::{Error as GbmBufferedSurfaceError, GbmBufferedSurface};
 -pub use surface::{DrmSurface, PlaneConfig, PlaneDamageClips, PlaneState, VrrSupport};
-+pub use surface::{DrmSurface, FrameProperty, PlaneConfig, PlaneDamageClips, PlaneState, VrrSupport};
++pub use surface::{
++    DrmSurface, FrameProperty, FrameSubmission, PlaneConfig, PlaneDamageClips, PlaneState, VrrSupport,
++};
  
  use drm::{
 +    control::{crtc, framebuffer, plane, Device as ControlDevice, PlaneType},
@@ -243,7 +403,7 @@ index b33a96a..4f6d8c0 100644
  };
  use tracing::trace;
  
-@@ -402,7 +402,8 @@ fn plane_formats(dev: &(impl ControlDevice + DevPath), plane: plane::Handle) ->
+@@ -402,7 +404,8 @@ fn plane_formats(dev: &(impl ControlDevice + DevPath), plane: plane::Handle) ->
  
      trace!(
          "Supported scan-out formats for plane ({:?}): {:?}",
@@ -254,7 +414,7 @@ index b33a96a..4f6d8c0 100644
  
      Ok(FormatSet::from_formats(formats))
 diff --git a/src/backend/drm/output.rs b/src/backend/drm/output.rs
-index c19163b..c0b9a8a 100644
+index c19163b..8850bb1 100644
 --- a/src/backend/drm/output.rs
 +++ b/src/backend/drm/output.rs
 @@ -8,28 +8,28 @@ use std::{
@@ -302,7 +462,7 @@ index c19163b..c0b9a8a 100644
      /// Marks the current frame as submitted.
      ///
      /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`]
-@@ -727,6 +732,16 @@ where
+@@ -727,6 +732,22 @@ where
          self.with_compositor(|compositor| compositor.queue_frame(user_data))
      }
  
@@ -316,11 +476,17 @@ index c19163b..c0b9a8a 100644
 +        self.with_compositor(|compositor| compositor.queue_frame_with_properties(user_data, properties))
 +    }
 +
++    /// Prefer an asynchronous primary-plane replacement for this frame only.
++    /// See [`DrmCompositor::queue_frame_prefer_async`].
++    pub fn queue_frame_prefer_async(&mut self, user_data: U) -> FrameResult<super::FrameSubmission, A, F> {
++        self.with_compositor(|compositor| compositor.queue_frame_prefer_async(user_data))
++    }
++
      /// Commits the current frame for scan-out.
      ///
      /// If `render_frame` has not been called prior to this function or returned no damage
 diff --git a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
-index e63f0ef..9e1e5f3 100644
+index e63f0ef..486189d 100644
 --- a/src/backend/drm/surface/atomic.rs
 +++ b/src/backend/drm/surface/atomic.rs
 @@ -1,9 +1,9 @@
@@ -335,7 +501,7 @@ index e63f0ef..9e1e5f3 100644
  };
  
  #[cfg(debug_assertions)]
-@@ -13,8 +13,8 @@ use std::collections::HashSet;
+@@ -13,21 +13,21 @@ use std::collections::HashSet;
  use std::fmt;
  use std::os::unix::io::AsRawFd;
  use std::sync::{
@@ -345,7 +511,9 @@ index e63f0ef..9e1e5f3 100644
  };
  
  use crate::backend::drm::error::AccessError;
-@@ -23,11 +23,10 @@ use crate::{
++use super::FrameSubmission;
+ use crate::utils::{Coordinate, Rectangle, Transform};
+ use crate::{
      backend::{
          allocator::format::{get_bpp, get_depth},
          drm::{
@@ -359,7 +527,86 @@ index e63f0ef..9e1e5f3 100644
          },
      },
      utils::DevPath,
-@@ -175,6 +174,26 @@ pub struct AtomicDrmSurface {
+@@ -35,13 +35,29 @@ use crate::{
+ 
+ use tracing::{debug, info, info_span, instrument, trace, warn};
+ 
+-use super::{PlaneConfig, PlaneState, VrrSupport};
++use super::{PlaneConfig, PlaneState, PropertyBlob, VrrSupport};
++
++fn create_mode_blob(fd: &DrmDeviceInternal, mode: &Mode) -> Result<Arc<PropertyBlob>, Error> {
++    let blob = fd.create_property_blob(mode).map_err(|source| {
++        Error::Access(AccessError {
++            errmsg: "Failed to create Property Blob for mode",
++            dev: fd.dev_path(),
++            source,
++        })
++    })?;
++    Ok(Arc::new(PropertyBlob {
++        drm: fd.device_fd().clone(),
++        blob,
++    }))
++}
+ 
+ #[derive(Debug, Clone)]
+ pub struct State {
+     pub active: bool,
+     pub mode: Mode,
+-    pub blob: property::Value<'static>,
++    // Only blobs created by this surface have a userspace owner. Copies of
++    // pending/current state share it until a real commit or a reset.
++    blob: Option<Arc<PropertyBlob>>,
+     pub vrr: bool,
+     pub connectors: HashSet<connector::Handle>,
+ }
+@@ -57,6 +73,10 @@ impl PartialEq for State {
+ }
+ 
+ impl State {
++    fn mode_blob(&self) -> Option<property::Value<'static>> {
++        self.blob.as_ref().map(|blob| blob.blob)
++    }
++
+     fn current_state<A: DevPath + ControlDevice>(
+         fd: &A,
+         crtc: crtc::Handle,
+@@ -75,17 +95,6 @@ impl State {
+         // we need to be sure, we require a mode to always be set without relying on the compiler.
+         // So we cheat, because it works and is easier to handle later.
+         let current_mode = crtc_info.mode().unwrap_or_else(|| unsafe { std::mem::zeroed() });
+-        let current_blob = match crtc_info.mode() {
+-            Some(mode) => fd.create_property_blob(&mode).map_err(|source| {
+-                Error::Access(AccessError {
+-                    errmsg: "Failed to create Property Blob for mode",
+-                    dev: fd.dev_path(),
+-                    source,
+-                })
+-            })?,
+-            None => property::Value::Unknown(0),
+-        };
+-
+         let res_handles = fd.resource_handles().map_err(|source| {
+             Error::Access(AccessError {
+                 errmsg: "Error loading drm resources",
+@@ -146,7 +155,7 @@ impl State {
+             // This is highly unlikely, but having a false negative should do no harm.
+             active: active.unwrap_or(false),
+             mode: current_mode,
+-            blob: current_blob,
++            blob: None,
+             // If we don't know the VRR state, the driver doesn't support the property
+             vrr: vrr.unwrap_or(false),
+             connectors: current_connectors,
+@@ -155,7 +164,7 @@ impl State {
+ 
+     fn clear(&mut self) {
+         self.mode = unsafe { std::mem::zeroed() };
+-        self.blob = property::Value::Unknown(0);
++        self.blob = None;
+         self.connectors.clear();
+         self.active = false;
+         self.vrr = false;
+@@ -175,6 +184,53 @@ pub struct AtomicDrmSurface {
      pub(super) span: tracing::Span,
  }
  
@@ -383,10 +630,149 @@ index e63f0ef..9e1e5f3 100644
 +    submit(flags, request).map_err(|source| FrameRequestFailure { test: false, source })
 +}
 +
++// A rejected async update must not cause Smithay to blacklist a working
++// scanout plane. Retry the identical request once, retaining its input fence
++// and event. Do not retry device loss, permission or unrelated I/O faults.
++fn submit_page_flip(
++    request: AtomicModeReq,
++    event: bool,
++    prefer_async: bool,
++    mut submit: impl FnMut(AtomicCommitFlags, AtomicModeReq) -> std::io::Result<()>,
++) -> std::io::Result<FrameSubmission> {
++    let mut flags = AtomicCommitFlags::NONBLOCK;
++    flags.set(AtomicCommitFlags::PAGE_FLIP_EVENT, event);
++    if prefer_async && event {
++        match submit(flags | AtomicCommitFlags::PAGE_FLIP_ASYNC, request.clone()) {
++            Ok(()) => return Ok(FrameSubmission::AsyncAccepted),
++            Err(error) => match error.raw_os_error() {
++                Some(errno @ (libc::EINVAL | libc::ERANGE | libc::EOPNOTSUPP | libc::EBUSY)) => {
++                    submit(flags, request)?;
++                    return Ok(FrameSubmission::AsyncFallback(errno));
++                }
++                _ => return Err(error),
++            },
++        }
++    }
++    submit(flags, request)?;
++    Ok(FrameSubmission::Synchronous)
++}
++
  impl AtomicDrmSurface {
      #[allow(clippy::too_many_arguments)]
      pub fn new(
-@@ -750,6 +769,15 @@ impl AtomicDrmSurface {
+@@ -194,17 +250,10 @@ impl AtomicDrmSurface {
+         );
+ 
+         let state = State::current_state(&*fd, crtc, &mut prop_mapping.write().unwrap())?;
+-        let blob = fd.create_property_blob(&mode).map_err(|source| {
+-            Error::Access(AccessError {
+-                errmsg: "Failed to create Property Blob for mode",
+-                dev: fd.dev_path(),
+-                source,
+-            })
+-        })?;
+         let pending = State {
+             active: true,
+             mode,
+-            blob,
++            blob: Some(create_mode_blob(&fd, &mode)?),
+             vrr: false,
+             connectors: connectors.iter().copied().collect(),
+         };
+@@ -360,7 +409,7 @@ impl AtomicDrmSurface {
+             let req = AtomicRequest::build_request(
+                 &prop_mapping,
+                 self.crtc,
+-                Some(pending.blob),
++                pending.mode_blob(),
+                 pending.vrr,
+                 &connectors,
+                 [],
+@@ -419,7 +468,7 @@ impl AtomicDrmSurface {
+         let req = AtomicRequest::build_request(
+             &prop_mapping,
+             self.crtc,
+-            Some(pending.blob),
++            pending.mode_blob(),
+             pending.vrr,
+             &connectors,
+             [&conn],
+@@ -476,7 +525,7 @@ impl AtomicDrmSurface {
+         let req = AtomicRequest::build_request(
+             &prop_mapping,
+             self.crtc,
+-            Some(pending.blob),
++            pending.mode_blob(),
+             pending.vrr,
+             &conns,
+             removed,
+@@ -504,14 +553,7 @@ impl AtomicDrmSurface {
+         let mut pending = self.pending.write().unwrap();
+ 
+         // check if new config is supported
+-        let new_blob = self.fd.create_property_blob(&mode).map_err(|source| {
+-            Error::Access(AccessError {
+-                errmsg: "Failed to create Property Blob for mode",
+-                dev: self.fd.dev_path(),
+-                source,
+-            })
+-        })?;
+-
++        let new_blob = create_mode_blob(&self.fd, &mode)?;
+         let test_buffer = self.create_test_buffer(mode.size(), self.plane)?;
+ 
+         let prop_mapping = self.prop_mapping.read().unwrap();
+@@ -530,27 +572,22 @@ impl AtomicDrmSurface {
+         let req = AtomicRequest::build_request(
+             &prop_mapping,
+             self.crtc,
+-            Some(new_blob),
++            Some(new_blob.blob),
+             pending.vrr,
+             pending.connectors.iter(),
+             [],
+             [&plane_state],
+         )?;
+-        if let Err(err) = self
+-            .fd
++        self.fd
+             .atomic_commit(
+                 AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
+                 req.build()?,
+             )
+-            .map_err(|_| Error::TestFailed(self.crtc))
+-        {
+-            let _ = self.fd.destroy_property_blob(new_blob.into());
+-            return Err(err);
+-        }
++            .map_err(|_| Error::TestFailed(self.crtc))?;
+ 
+         // seems to be, lets change the mode
+         pending.mode = mode;
+-        pending.blob = new_blob;
++        pending.blob = Some(new_blob);
+ 
+         Ok(())
+     }
+@@ -653,7 +690,7 @@ impl AtomicDrmSurface {
+         let req = AtomicRequest::build_request(
+             &prop_mapping,
+             self.crtc,
+-            Some(pending.blob),
++            pending.mode_blob(),
+             value,
+             &pending.connectors,
+             &[],
+@@ -723,7 +760,7 @@ impl AtomicDrmSurface {
+         let req = AtomicRequest::build_request(
+             &prop_mapping,
+             self.crtc,
+-            Some(pending.blob),
++            pending.mode_blob(),
+             pending.vrr,
+             &pending_conns,
+             removed,
+@@ -750,6 +787,15 @@ impl AtomicDrmSurface {
          &self,
          planes: impl IntoIterator<Item = PlaneState<'a>>,
          event: bool,
@@ -402,7 +788,15 @@ index e63f0ef..9e1e5f3 100644
      ) -> Result<(), Error> {
          if !self.active.load(Ordering::SeqCst) {
              return Err(Error::DeviceInactive);
-@@ -802,54 +830,68 @@ impl AtomicDrmSurface {
+@@ -795,61 +841,70 @@ impl AtomicDrmSurface {
+             let req = AtomicRequest::build_request(
+                 &prop_mapping,
+                 self.crtc,
+-                Some(pending.blob),
++                pending.mode_blob(),
+                 pending.vrr,
+                 &pending_conns,
+                 removed,
                  &*planes,
              )?;
  
@@ -502,15 +896,77 @@ index e63f0ef..9e1e5f3 100644
          if result.is_ok() {
 +            // TEST_ONLY does not transfer ownership. A failed real commit
 +            // must retain the old mode blob so the current scanout is valid.
-+            if current.mode != pending.mode {
-+                if let Err(err) = self.fd.destroy_property_blob(current.blob.into()) {
-+                    warn!("Failed to destroy old mode property blob: {}", err);
-+                }
-+            }
              *current = pending.clone();
              for plane in planes.iter() {
                  if plane.config.is_some() {
-@@ -1675,3 +1717,95 @@ impl<'a> AtomicRequest<'a> {
+@@ -869,7 +924,8 @@ impl AtomicDrmSurface {
+         &self,
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         event: bool,
+-    ) -> Result<(), Error> {
++        prefer_async: bool,
++    ) -> Result<FrameSubmission, Error> {
+         if !self.active.load(Ordering::SeqCst) {
+             return Err(Error::DeviceInactive);
+         }
+@@ -893,23 +949,21 @@ impl AtomicDrmSurface {
+         // If we would set anything here, that would require a modeset, this would fail,
+         // indicating a problem in our assumptions.
+         trace!(?planes, "Queueing page flip: {:?}", req);
+-        let res = self
+-            .fd
+-            .atomic_commit(
+-                if event {
+-                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
+-                } else {
+-                    AtomicCommitFlags::NONBLOCK
+-                },
+-                req.build()?,
+-            )
+-            .map_err(|source| {
+-                Error::Access(AccessError {
+-                    errmsg: "Page flip commit failed",
+-                    dev: self.fd.dev_path(),
+-                    source,
+-                })
+-            });
++        let primary_only =
++            matches!(&planes[..], [plane] if plane.handle == self.plane && plane.config.is_some());
++        let res = submit_page_flip(
++            req.build()?,
++            event,
++            prefer_async && primary_only,
++            |flags, request| self.fd.atomic_commit(flags, request),
++        )
++        .map_err(|source| {
++            Error::Access(AccessError {
++                errmsg: "Page flip commit failed",
++                dev: self.fd.dev_path(),
++                source,
++            })
++        });
+ 
+         if res.is_ok() {
+             for plane in planes.iter() {
+@@ -1011,16 +1065,7 @@ impl AtomicDrmSurface {
+ 
+         // Re-initialize the mode blob which might got lost after suspend/resume
+         let mut pending = self.pending.write().unwrap();
+-        let blob = self.fd.create_property_blob(&pending.mode).map_err(|source| {
+-            Error::Access(AccessError {
+-                errmsg: "Failed to create Property Blob for mode",
+-                dev: self.fd.dev_path(),
+-                source,
+-            })
+-        })?;
+-
+-        let old_blob = std::mem::replace(&mut pending.blob, blob);
+-        let _ = self.fd.destroy_property_blob(old_blob.into());
++        pending.blob = Some(create_mode_blob(&self.fd, &pending.mode)?);
+ 
+         Ok(())
+     }
+@@ -1675,3 +1720,166 @@ impl<'a> AtomicRequest<'a> {
          Ok(req)
      }
  }
@@ -533,6 +989,80 @@ index e63f0ef..9e1e5f3 100644
 +            color_blob,
 +        );
 +        request
++    }
++
++    #[test]
++    fn async_flip_success_requests_one_event_and_never_modesets() {
++        let mut calls = Vec::new();
++        let outcome = submit_page_flip(request(7, 0), true, true, |flags, _| {
++            calls.push(flags);
++            Ok(())
++        })
++        .unwrap();
++        assert_eq!(outcome, FrameSubmission::AsyncAccepted);
++        assert_eq!(
++            calls,
++            [AtomicCommitFlags::PAGE_FLIP_ASYNC
++                | AtomicCommitFlags::PAGE_FLIP_EVENT
++                | AtomicCommitFlags::NONBLOCK]
++        );
++    }
++
++    #[test]
++    fn async_flip_rejection_retries_the_identical_buffer_once_and_does_not_latch() {
++        for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::ERANGE, libc::EBUSY] {
++            let mut calls = Vec::new();
++            let outcome = submit_page_flip(request(999, 44), true, true, |flags, req| {
++                calls.push((flags, format!("{req:?}")));
++                if calls.len() == 1 {
++                    return Err(std::io::Error::from_raw_os_error(errno));
++                }
++                Ok(())
++            })
++            .unwrap();
++            assert_eq!(outcome, FrameSubmission::AsyncFallback(errno));
++            assert_eq!(calls.len(), 2);
++            assert_eq!(calls[0].1, calls[1].1);
++            assert_eq!(calls[0].0, calls[1].0 | AtomicCommitFlags::PAGE_FLIP_ASYNC);
++            assert_eq!(
++                calls[1].0,
++                AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
++            );
++        }
++        for (event, prefer_async) in [(true, false), (false, true), (false, false)] {
++            let mut calls = 0;
++            let outcome = submit_page_flip(request(1000, 0), event, prefer_async, |flags, _| {
++                calls += 1;
++                let mut expected = AtomicCommitFlags::NONBLOCK;
++                expected.set(AtomicCommitFlags::PAGE_FLIP_EVENT, event);
++                assert_eq!(flags, expected);
++                Ok(())
++            })
++            .unwrap();
++            assert_eq!(calls, 1);
++            assert_eq!(outcome, FrameSubmission::Synchronous);
++        }
++    }
++
++    #[test]
++    fn async_flip_device_loss_and_failed_retry_propagate_real_failure() {
++        for (first, count) in [(libc::ENODEV, 1), (libc::EACCES, 1), (libc::EINVAL, 2)] {
++            let mut calls = 0;
++            let error = submit_page_flip(request(5, 0), true, true, |_, _| {
++                calls += 1;
++                Err(std::io::Error::from_raw_os_error(if calls == 1 {
++                    first
++                } else {
++                    libc::EIO
++                }))
++            })
++            .unwrap_err();
++            assert_eq!(calls, count);
++            assert_eq!(
++                error.raw_os_error(),
++                Some(if count == 1 { first } else { libc::EIO })
++            );
++        }
 +    }
 +
 +    #[test]
@@ -600,14 +1130,11 @@ index e63f0ef..9e1e5f3 100644
 +            .split_once("pub fn page_flip")
 +            .unwrap()
 +            .0;
-+        assert!(
-+            body.find("if result.is_ok()").unwrap()
-+                < body.find("destroy_property_blob(current.blob.into())").unwrap()
-+        );
++        assert!(body.find("if result.is_ok()").unwrap() < body.find("*current = pending.clone();").unwrap());
 +    }
 +}
 diff --git a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
-index 70c1f73..ae4bbbd 100644
+index 70c1f73..21d02b5 100644
 --- a/src/backend/drm/surface/mod.rs
 +++ b/src/backend/drm/surface/mod.rs
 @@ -1,10 +1,10 @@
@@ -623,7 +1150,7 @@ index 70c1f73..ae4bbbd 100644
  
  use libc::dev_t;
  
-@@ -13,14 +13,28 @@ pub(super) mod atomic;
+@@ -13,14 +13,44 @@ pub(super) mod atomic;
  pub(super) mod gbm;
  pub(super) mod legacy;
  use super::{
@@ -637,6 +1164,22 @@ index 70c1f73..ae4bbbd 100644
  use atomic::AtomicDrmSurface;
  use legacy::LegacyDrmSurface;
  
++/// Submission result for an individual queue operation. Only a completion
++/// event can establish that the submitted buffer reached the display engine.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FrameSubmission {
++    /// Another frame is pending. The deferred frame will use the normal path.
++    Deferred,
++    /// Submitted without PAGE_FLIP_ASYNC (including full updates).
++    Synchronous,
++    /// The kernel accepted PAGE_FLIP_ASYNC. A driver may still synchronize
++    /// the first flip when entering asynchronous mode.
++    AsyncAccepted,
++    /// The async request was refused with this errno. The same framebuffer
++    /// and fences were then accepted without PAGE_FLIP_ASYNC.
++    AsyncFallback(i32),
++}
++
 +/// One application-owned CRTC/connector property bound to a specific frame.
 +///
 +/// The caller must keep referenced property blobs alive until the frame has
@@ -654,7 +1197,115 @@ index 70c1f73..ae4bbbd 100644
  /// An open crtc + plane combination that can be used for scan-out
  #[derive(Debug)]
  pub struct DrmSurface {
-@@ -333,13 +347,21 @@ impl DrmSurface {
+@@ -35,30 +65,86 @@ pub struct DrmSurface {
+ }
+ 
+ #[derive(Debug)]
+-struct PlaneDamageInner {
+-    drm: DrmDeviceFd,
+-    blob: Option<drm::control::property::Value<'static>>,
++struct PropertyBlob<D: ControlDevice = DrmDeviceFd> {
++    drm: D,
++    blob: drm::control::property::Value<'static>,
+ }
+ 
+-impl Drop for PlaneDamageInner {
++impl<D: ControlDevice> Drop for PropertyBlob<D> {
+     fn drop(&mut self) {
+-        // There is nothing we can do if that fails
+-        if let Some(drm::control::property::Value::Blob(id)) = self.blob.take() {
+-            let _ = self.drm.destroy_property_blob(id);
++        if let drm::control::property::Value::Blob(id) = self.blob {
++            if id != 0 {
++                if let Err(error) = self.drm.destroy_property_blob(id) {
++                    tracing::debug!(id, ?error, "Failed to destroy DRM property blob");
++                }
++            }
+         }
+     }
+ }
+ 
++#[cfg(test)]
++mod property_blob_tests {
++    use super::*;
++    use drm::control::property::Value;
++    use std::sync::Mutex;
++
++    #[derive(Debug, Clone, Default)]
++    struct Recorder(Arc<Mutex<Vec<u64>>>);
++
++    impl AsFd for Recorder {
++        fn as_fd(&self) -> BorrowedFd<'_> {
++            unreachable!("the recorder never accesses a real DRM device")
++        }
++    }
++
++    impl BasicDevice for Recorder {}
++
++    impl ControlDevice for Recorder {
++        fn destroy_property_blob(&self, id: u64) -> io::Result<()> {
++            self.0.lock().unwrap().push(id);
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn a_blob_survives_failed_and_superseded_modesets_until_its_last_owner() {
++        let drm = Recorder::default();
++        let create = |id| {
++            Arc::new(PropertyBlob {
++                drm: drm.clone(),
++                blob: Value::Blob(id),
++            })
++        };
++        let mut pending = create(7);
++        let mut current = pending.clone();
++        pending = create(8);
++        assert!(drm.0.lock().unwrap().is_empty());
++        drop(create(9)); // Failed TEST_ONLY drops the candidate only.
++        assert_eq!(*drm.0.lock().unwrap(), [9]);
++        assert_eq!(u64::from(pending.blob), 8);
++        pending = create(10);
++        assert_eq!(*drm.0.lock().unwrap(), [9, 8]);
++        assert_eq!(u64::from(current.blob), 7);
++        current = pending.clone(); // Successful real commit.
++        assert_eq!(*drm.0.lock().unwrap(), [9, 8, 7]);
++        drop(pending);
++        assert_eq!(*drm.0.lock().unwrap(), [9, 8, 7]);
++        drop(current);
++        drop(create(0));
++        assert_eq!(*drm.0.lock().unwrap(), [9, 8, 7, 10]);
++    }
++}
++
+ #[derive(Debug)]
+ /// Helper for `FB_DAMAGE_CLIPS`
+ pub struct PlaneDamageClips {
+-    inner: Arc<PlaneDamageInner>,
++    inner: Arc<PropertyBlob>,
+ }
+ 
+ impl PlaneDamageClips {
+     /// Returns the underlying blob
+     pub fn blob(&self) -> drm::control::property::Value<'_> {
+-        self.inner.blob.unwrap()
++        self.inner.blob
+     }
+ }
+ 
+@@ -113,9 +199,9 @@ impl PlaneDamageClips {
+         let blob = drm_ffi::mode::create_property_blob(device.as_fd(), data)?;
+ 
+         Ok(Some(PlaneDamageClips {
+-            inner: Arc::new(PlaneDamageInner {
++            inner: Arc::new(PropertyBlob {
+                 drm: device.clone(),
+-                blob: Some(drm::control::property::Value::Blob(blob.blob_id as u64)),
++                blob: drm::control::property::Value::Blob(blob.blob_id as u64),
+             }),
+         }))
+     }
+@@ -333,13 +419,21 @@ impl DrmSurface {
      /// Doing so might cause [`DrmSurface::commit_pending`] to return `true`.
      /// Check [`DrmSurface::vrr_supported`], which indicates if VRR can be
      /// used without a modeset on the attached connectors.
@@ -680,7 +1331,7 @@ index 70c1f73..ae4bbbd 100644
          }
      }
  
-@@ -419,6 +441,24 @@ impl DrmSurface {
+@@ -419,6 +513,24 @@ impl DrmSurface {
          }
      }
  
@@ -705,6 +1356,29 @@ index 70c1f73..ae4bbbd 100644
      /// Page-flip the underlying [`crtc`](drm::control::crtc)
      /// to a new given set of [`framebuffer`]s.
      ///
+@@ -432,11 +544,20 @@ impl DrmSurface {
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         event: bool,
+     ) -> Result<(), Error> {
++        self.page_flip_with_mode(planes, event, false).map(|_| ())
++    }
++
++    pub(super) fn page_flip_with_mode<'a>(
++        &self,
++        planes: impl IntoIterator<Item = PlaneState<'a>>,
++        event: bool,
++        prefer_async: bool,
++    ) -> Result<FrameSubmission, Error> {
+         match &*self.internal {
+-            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, event),
++            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, event, prefer_async),
+             DrmSurfaceInternal::Legacy(surf) => {
+                 let fb = ensure_legacy_planes(self, planes)?;
+-                surf.page_flip(fb, event)
++                surf.page_flip(fb, event).map(|_| FrameSubmission::Synchronous)
+             }
+         }
+     }
 diff --git a/src/backend/renderer/gles/mod.rs b/src/backend/renderer/gles/mod.rs
 index 28b4458..7518d19 100644
 --- a/src/backend/renderer/gles/mod.rs
@@ -867,11 +1541,121 @@ index 28b4458..7518d19 100644
 +        assert_eq!(unsafe { renderer.gl.IsTexture(texture_id) }, ffi::FALSE);
 +    }
 +}
+diff --git a/src/backend/session/libseat.rs b/src/backend/session/libseat.rs
+index 8a47aaa..a685109 100644
+--- a/src/backend/session/libseat.rs
++++ b/src/backend/session/libseat.rs
+@@ -211,24 +211,42 @@ impl EventSource for LibSeatSessionNotifier {
+     where
+         F: FnMut(SessionEvent, &mut ()),
+     {
++        let internal = &self.internal;
++        let mut deliver = |event| match event {
++            SeatEvent::Enable => {
++                internal.active.store(true, Ordering::SeqCst);
++                callback(SessionEvent::ActivateSession, &mut ());
++            }
++            SeatEvent::Disable => {
++                internal.active.store(false, Ordering::SeqCst);
++                // Pause even when acknowledging the handoff fails. The
++                // device can already have been revoked by the seat manager.
++                if let Err(err) = internal.seat.borrow_mut().disable() {
++                    tracing::error!(?err, "failed to acknowledge seat disable");
++                }
++                callback(SessionEvent::PauseSession, &mut ());
++            }
++        };
+         if Some(token) == self.token {
+-            self.internal.seat.borrow_mut().dispatch(0).unwrap();
++            internal
++                .seat
++                .borrow_mut()
++                .dispatch(0)
++                .map_err(|_| Error::SessionLost)?;
++            // The channel's ping has a different calloop token. Waiting for
++            // that token leaves a whole dispatch turn in which the seat may
++            // have revoked DRM master but the compositor still sees it active.
++            // Deliver after releasing the seat borrow so callbacks can close
++            // or reopen devices. A later ping finds these events consumed.
++            while let Ok(event) = self.rx.try_recv() {
++                deliver(event);
++            }
++            return Ok(PostAction::Continue);
+         }
+ 
+-        let internal = &self.internal;
+         self.rx
+             .process_events(readiness, token, |event, _| match event {
+-                channel::Event::Msg(event) => match event {
+-                    SeatEvent::Enable => {
+-                        internal.active.store(true, Ordering::SeqCst);
+-                        callback(SessionEvent::ActivateSession, &mut ());
+-                    }
+-                    SeatEvent::Disable => {
+-                        internal.active.store(false, Ordering::SeqCst);
+-                        internal.seat.borrow_mut().disable().unwrap();
+-                        callback(SessionEvent::PauseSession, &mut ());
+-                    }
+-                },
++                channel::Event::Msg(event) => deliver(event),
+                 channel::Event::Closed => {
+                     // Tx is stored inside of Seat, and Rc<Seat> is stored in LibSeatSessionNotifier so this is unreachable
+                 }
 diff --git a/src/input/keyboard/mod.rs b/src/input/keyboard/mod.rs
-index 530bddf..7312480 100644
+index 530bddf..937d713 100644
 --- a/src/input/keyboard/mod.rs
 +++ b/src/input/keyboard/mod.rs
-@@ -164,6 +164,14 @@ impl Xkb {
+@@ -6,6 +6,7 @@ use downcast_rs::{Downcast, impl_downcast};
+ use std::collections::{HashMap, HashSet};
+ #[cfg(feature = "wayland_frontend")]
+ use std::sync::RwLock;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::{
+     default::Default,
+     fmt, io,
+@@ -32,6 +33,41 @@ pub use modifiers_state::{ModifiersState, SerializedMods};
+ mod xkb_config;
+ pub use xkb_config::XkbConfig;
+ 
++// Saturation permanently disables new authorization rather than allowing ABA.
++pub(crate) fn invalidate_keyboard_authority(generation: &AtomicU64) {
++    // CAS preserves the repository's Rust 1.89 MSRV; try_update is newer.
++    let mut current = generation.load(Ordering::Acquire);
++    while current != u64::MAX {
++        match generation.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
++            Ok(_) => return,
++            Err(observed) => current = observed,
++        }
++    }
++}
++
++/// Compositor-owned snapshot for narrowly scoped keyboard delivery.
++///
++/// This is not a client capability. The compositor must additionally enforce
++/// its connection, surface lifetime, lock, and local-input revocation policy.
++#[cfg(feature = "wayland_frontend")]
++#[derive(Debug)]
++pub struct AuthorizedKeyboardSnapshot {
++    target: wayland_server::protocol::wl_surface::WlSurface,
++    focus_serial: Serial,
++    generation: u64,
++    keymap_id: KeymapFileId,
++    keymap_text: String,
++    receivers: Vec<wayland_server::protocol::wl_keyboard::WlKeyboard>,
++}
++
++#[cfg(feature = "wayland_frontend")]
++impl AuthorizedKeyboardSnapshot {
++    /// Fixed seat keymap used to construct the lease's independent XKB state.
++    pub fn keymap_text(&self) -> &str {
++        &self.keymap_text
++    }
++}
++
+ /// Trait representing object that can receive keyboard interactions
+ pub trait KeyboardTarget<D>: IsAlive + fmt::Debug + Send
+ where
+@@ -164,6 +200,14 @@ impl Xkb {
          &self.state
      }
  
@@ -886,7 +1670,40 @@ index 530bddf..7312480 100644
      /// Get the active layout of the keyboard.
      pub fn active_layout(&self) -> Layout {
          (0..self.keymap.num_layouts())
-@@ -584,6 +592,32 @@ impl XkbContext<'_> {
+@@ -225,6 +269,7 @@ impl KeyboardSource {
+ }
+ 
+ pub(crate) struct KbdInternal<D: SeatHandler> {
++    pub(crate) authority_generation: Arc<AtomicU64>,
+     pub(crate) focus: Option<(<D as SeatHandler>::KeyboardFocus, Serial)>,
+     pending_focus: Option<<D as SeatHandler>::KeyboardFocus>,
+     pub(crate) pressed_keys: HashSet<Keycode>,
+@@ -278,6 +323,7 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
+         let led_mapping = LedMapping::from_keymap(&keymap);
+         let led_state = LedState::from_state(&state, &led_mapping);
+         Ok(KbdInternal {
++            authority_generation: Arc::new(AtomicU64::new(0)),
+             focus: None,
+             pending_focus: None,
+             pressed_keys: HashSet::new(),
+@@ -380,6 +426,7 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
+                 if let Some(ref surface) = handler.start_data().focus {
+                     if !surface.alive() {
+                         handler.unset(data);
++                        invalidate_keyboard_authority(&self.authority_generation);
+                         self.grab = GrabStatus::None;
+                         f(
+                             data,
+@@ -423,6 +470,8 @@ pub enum Error {
+ }
+ 
+ pub(crate) struct KbdRc<D: SeatHandler> {
++    #[cfg(feature = "wayland_frontend")]
++    pub(crate) authority_generation: Arc<AtomicU64>,
+     pub(crate) internal: Mutex<KbdInternal<D>>,
+     #[cfg(feature = "wayland_frontend")]
+     pub(crate) keymap: Mutex<KeymapFile>,
+@@ -584,6 +633,32 @@ impl XkbContext<'_> {
          *self.leds_changed = self.leds_state.update_with(&xkb.state, self.leds_mapping);
      }
  
@@ -919,7 +1736,24 @@ index 530bddf..7312480 100644
      /// Switches layout forward cycling when it reaches the end.
      pub fn cycle_next_layout(&mut self) {
          let xkb = self.xkb.lock().unwrap();
-@@ -845,6 +879,44 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+@@ -766,6 +841,8 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+         drop(_guard);
+         Ok(Self {
+             arc: Arc::new(KbdRc {
++                #[cfg(feature = "wayland_frontend")]
++                authority_generation: internal.authority_generation.clone(),
+                 #[cfg(feature = "wayland_frontend")]
+                 keymap: Mutex::new(keymap_file),
+                 internal: Mutex::new(internal),
+@@ -816,6 +893,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+         if new_id == *self.arc.active_keymap.read().unwrap() {
+             return false;
+         }
++        invalidate_keyboard_authority(&self.arc.authority_generation);
+         *self.arc.active_keymap.write().unwrap() = new_id;
+ 
+         // Update keymap for every wl_keyboard.
+@@ -845,8 +923,242 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
          true
      }
  
@@ -961,10 +1795,232 @@ index 530bddf..7312480 100644
 +        }
 +    }
 +
++    /// Snapshot an already-focused native surface without changing seat state.
++    /// No grabbed or physically held keyboard is eligible. A compositor must
++    /// reject competing virtual sources and revoke on every local input edge.
++    #[cfg(feature = "wayland_frontend")]
++    pub fn snapshot_authorized_keyboard(
++        &self,
++        expected: &wayland_server::protocol::wl_surface::WlSurface,
++    ) -> Option<AuthorizedKeyboardSnapshot>
++    where
++        D::KeyboardFocus: crate::wayland::seat::WaylandFocus,
++    {
++        use crate::wayland::seat::WaylandFocus;
++        // Match normal input/keymap updates: internal -> keymap -> receivers.
++        let internal = self.arc.internal.lock().unwrap();
++        let keymap = self.arc.keymap.lock().unwrap();
++        let generation = internal.authority_generation.load(Ordering::Acquire);
++        let (focus, serial) = internal.focus.as_ref()?;
++        if generation == u64::MAX
++            || !expected.is_alive()
++            || focus.wl_surface().as_deref() != Some(expected)
++            || !matches!(internal.grab, GrabStatus::None)
++            || !internal.pressed_keys.is_empty()
++            || internal.mods_state.serialized.depressed != 0
++            || internal.mods_state.serialized.latched != 0
++            || internal.mods_state.serialized.locked != 0
++            || internal.mods_state.serialized.layout_effective != 0
++            || keymap.id() != *self.arc.active_keymap.read().unwrap()
++        {
++            return None;
++        }
++        let client = expected.client()?;
++        let receivers: Vec<_> = self
++            .arc
++            .known_kbds
++            .lock()
++            .unwrap()
++            .iter()
++            .filter_map(|kbd| kbd.upgrade().ok())
++            .filter(|kbd| kbd.is_alive() && kbd.client().is_some_and(|c| c.id() == client.id()))
++            .collect();
++        if receivers.is_empty() {
++            return None;
++        }
++        let keymap_text = internal.xkb.lock().unwrap().keymap_as_string();
++        Some(AuthorizedKeyboardSnapshot {
++            target: expected.clone(),
++            focus_serial: *serial,
++            generation,
++            keymap_id: keymap.id(),
++            keymap_text,
++            receivers,
++        })
++    }
++
++    /// Deliver only to the snapshot's unchanged focused receiver set.
++    /// Does not run grabs, IME, shortcuts, broadcast a keymap, or mutate physical
++    /// key/XKB state. The compositor owns independent held-key pairing/modifiers.
++    #[cfg(feature = "wayland_frontend")]
++    pub fn deliver_authorized_keyboard(
++        &self,
++        snapshot: &AuthorizedKeyboardSnapshot,
++        modifiers: ModifiersState,
++        key: (Keycode, KeyState, Serial, InputTime),
++    ) -> bool
++    where
++        D::KeyboardFocus: crate::wayland::seat::WaylandFocus,
++    {
++        let (code, state, serial, time) = key;
++        if !(8..=775).contains(&code.raw()) {
++            return false;
++        }
++        self.with_authorized_keyboard(snapshot, |receivers| {
++            let mods = modifiers.serialized;
++            for kbd in receivers {
++                kbd.modifiers(
++                    serial.into(),
++                    mods.depressed,
++                    mods.latched,
++                    mods.locked,
++                    mods.layout_effective,
++                );
++                kbd.key(serial.into(), time.millis(), code.raw() - 8, state.into());
++            }
++        })
++    }
++
++    /// Recheck a lease without generating any protocol input.
++    #[cfg(feature = "wayland_frontend")]
++    pub fn authorized_keyboard_snapshot_is_current(&self, snapshot: &AuthorizedKeyboardSnapshot) -> bool
++    where
++        D::KeyboardFocus: crate::wayland::seat::WaylandFocus,
++    {
++        self.with_authorized_keyboard(snapshot, |_| {})
++    }
++
++    #[cfg(feature = "wayland_frontend")]
++    fn with_authorized_keyboard(
++        &self,
++        snapshot: &AuthorizedKeyboardSnapshot,
++        send: impl FnOnce(&[wayland_server::protocol::wl_keyboard::WlKeyboard]),
++    ) -> bool
++    where
++        D::KeyboardFocus: crate::wayland::seat::WaylandFocus,
++    {
++        use crate::wayland::seat::WaylandFocus;
++        // Match normal input/keymap updates: internal -> keymap -> receivers.
++        let internal = self.arc.internal.lock().unwrap();
++        let keymap = self.arc.keymap.lock().unwrap();
++        let generation = internal.authority_generation.load(Ordering::Acquire);
++        let Some((focus, focus_serial)) = internal.focus.as_ref() else {
++            return false;
++        };
++        if generation == u64::MAX
++            || generation != snapshot.generation
++            || !snapshot.target.is_alive()
++            || focus.wl_surface().as_deref() != Some(&snapshot.target)
++            || *focus_serial != snapshot.focus_serial
++            || !matches!(internal.grab, GrabStatus::None)
++            || !internal.pressed_keys.is_empty()
++            || internal.mods_state.serialized.depressed != 0
++            || internal.mods_state.serialized.latched != 0
++            || internal.mods_state.serialized.locked != 0
++            || internal.mods_state.serialized.layout_effective != 0
++            || keymap.id() != snapshot.keymap_id
++            || *self.arc.active_keymap.read().unwrap() != snapshot.keymap_id
++        {
++            return false;
++        }
++        let Some(client) = snapshot.target.client() else {
++            return false;
++        };
++        let known = self.arc.known_kbds.lock().unwrap();
++        let receivers: Vec<_> = known
++            .iter()
++            .filter_map(|kbd| kbd.upgrade().ok())
++            .filter(|kbd| kbd.is_alive() && kbd.client().is_some_and(|c| c.id() == client.id()))
++            .collect();
++        if receivers.len() != snapshot.receivers.len()
++            || snapshot.receivers.iter().any(|kbd| !receivers.contains(kbd))
++        {
++            return false;
++        }
++        send(&snapshot.receivers);
++        true
++    }
++
++    /// Balance only the lease's old receivers while they retain the original
++    /// focus. Newly bound keyboards never receive these releases. A grab may
++    /// exist, but cannot redirect cleanup. Physical keys are never released.
++    /// Call before handling a local input event, or before changing focus.
++    #[cfg(feature = "wayland_frontend")]
++    pub fn cleanup_authorized_keyboard(
++        &self,
++        snapshot: &AuthorizedKeyboardSnapshot,
++        held: &[Keycode],
++        serial: Serial,
++        time: InputTime,
++    ) -> bool
++    where
++        D::KeyboardFocus: crate::wayland::seat::WaylandFocus,
++    {
++        use crate::wayland::seat::WaylandFocus;
++        let internal = self.arc.internal.lock().unwrap();
++        let Some((focus, focus_serial)) = internal.focus.as_ref() else {
++            return false;
++        };
++        if !snapshot.target.is_alive()
++            || focus.wl_surface().as_deref() != Some(&snapshot.target)
++            || *focus_serial != snapshot.focus_serial
++        {
++            return false;
++        }
++        let mods = internal.mods_state.serialized;
++        for kbd in snapshot.receivers.iter().filter(|kbd| kbd.is_alive()) {
++            for code in held {
++                if (8..=775).contains(&code.raw()) && !internal.pressed_keys.contains(code) {
++                    kbd.key(
++                        serial.into(),
++                        time.millis(),
++                        code.raw() - 8,
++                        KeyState::Released.into(),
++                    );
++                }
++            }
++            kbd.modifiers(
++                serial.into(),
++                mods.depressed,
++                mods.latched,
++                mods.locked,
++                mods.layout_effective,
++            );
++        }
++        true
++    }
++
      fn update_xkb_state(&self, data: &mut D, keymap: xkb::Keymap) {
          let mut internal = self.arc.internal.lock().unwrap();
++        invalidate_keyboard_authority(&internal.authority_generation);
  
-@@ -1156,6 +1228,44 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+         let mut state = xkb::State::new(&keymap);
+         for key in &internal.pressed_keys {
+@@ -938,6 +1250,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+             let result = callback(state);
+ 
+             if mods_changed {
++                invalidate_keyboard_authority(&internal.authority_generation);
+                 if let Some((focus, _)) = internal.focus.as_mut() {
+                     let seat = self.get_seat(data);
+                     focus.modifiers(&seat, data, internal.mods_state, SERIAL_COUNTER.next_serial());
+@@ -963,6 +1276,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+         if let GrabStatus::Active(_, handler) = &mut inner.grab {
+             handler.unset(data);
+         }
++        invalidate_keyboard_authority(&inner.authority_generation);
+         inner.grab = GrabStatus::Active(serial, Box::new(grab));
+     }
+ 
+@@ -972,6 +1286,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+         if let GrabStatus::Active(_, handler) = &mut inner.grab {
+             handler.unset(data);
+         }
++        invalidate_keyboard_authority(&inner.authority_generation);
+         inner.grab = GrabStatus::None;
+     }
+ 
+@@ -1156,6 +1471,44 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
          serial: Serial,
          time: InputTime,
          mods_changed: bool,
@@ -1009,7 +2065,7 @@ index 530bddf..7312480 100644
      ) {
          let mut guard = self.arc.internal.lock().unwrap();
          match state {
-@@ -1174,9 +1284,17 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+@@ -1174,9 +1527,17 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
          let seat = self.get_seat(data);
          let mods = guard.mods_state;
          let modifiers = mods_changed.then_some(mods);
@@ -1030,7 +2086,52 @@ index 530bddf..7312480 100644
          if guard.focus.is_some() {
              trace!("Input forwarded to client");
          } else {
-@@ -1523,6 +1641,15 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
+@@ -1200,6 +1561,20 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+         });
+     }
+ 
++    /// Retire compositor delivery bookkeeping for selected keys without sending
++    /// events to any focus or grab. Physical pressed keys and XKB state are
++    /// unchanged and must still receive their real input releases.
++    ///
++    /// This is delivery cleanup when a compositor ends an input handoff, not
++    /// input authorization. Call before changing focus so a later enter cannot
++    /// replay the retired presses, including when a grab redirects that change.
++    pub fn retire_forwarded_keys(&self, keys: &[Keycode]) {
++        let mut guard = self.arc.internal.lock().unwrap();
++        for key in keys {
++            guard.forwarded_pressed_keys.remove(key);
++        }
++    }
++
+     /// Return the key codes of the currently pressed keys.
+     pub fn pressed_keys(&self) -> HashSet<Keycode> {
+         let guard = self.arc.internal.lock().unwrap();
+@@ -1285,6 +1660,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
+             (leds_changed, led_state, modifiers_changed, serialized)
+         };
+ 
++        invalidate_keyboard_authority(&internal.authority_generation);
+         internal.mods_state = mods_state;
+         internal.mods_state.serialized = serialized;
+ 
+@@ -1495,6 +1871,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
+         grab: G,
+     ) {
+         handler.unset(data);
++        invalidate_keyboard_authority(&self.inner.authority_generation);
+         self.inner.grab = GrabStatus::Active(serial, Box::new(grab));
+     }
+ 
+@@ -1510,6 +1887,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
+         restore_focus: bool,
+     ) {
+         handler.unset(data);
++        invalidate_keyboard_authority(&self.inner.authority_generation);
+         self.inner.grab = GrabStatus::None;
+         // restore the focus
+         if restore_focus {
+@@ -1523,6 +1901,15 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
          self.inner.focus.as_ref().map(|f| &f.0)
      }
  
@@ -1046,7 +2147,7 @@ index 530bddf..7312480 100644
      /// Convert a given keycode as a [`KeysymHandle`] modified by this keyboards state
      pub fn keysym_handle(&self, keycode: Keycode) -> KeysymHandle<'_> {
          KeysymHandle {
-@@ -1563,12 +1690,10 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
+@@ -1563,12 +1950,10 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
              keycode,
          };
  
@@ -1060,6 +2161,119 @@ index 530bddf..7312480 100644
      }
  
      /// Iterate over the currently pressed keys.
+@@ -1638,6 +2023,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
+         } else if let Some((old_focus, _)) = self.inner.focus.take() {
+             trace!("Focus unset");
+             old_focus.leave(self.seat, data, serial);
++            data.focus_changed(self.seat, None);
+         }
+     }
+ }
+@@ -1675,3 +2061,25 @@ impl<D: SeatHandler + 'static> KeyboardGrab<D> for DefaultGrab {
+ 
+     fn unset(&mut self, _data: &mut D) {}
+ }
++
++#[cfg(test)]
++mod authorized_keyboard_generation_tests {
++    use super::{AtomicU64, Ordering, invalidate_keyboard_authority};
++
++    #[test]
++    fn keyboard_authority_history_never_reuses_a_generation() {
++        let generation = AtomicU64::new(0);
++        invalidate_keyboard_authority(&generation);
++        assert_eq!(generation.load(Ordering::Acquire), 1);
++        invalidate_keyboard_authority(&generation);
++        assert_eq!(generation.load(Ordering::Acquire), 2);
++    }
++
++    #[test]
++    fn keyboard_authority_generation_saturates_permanently() {
++        let generation = AtomicU64::new(u64::MAX - 1);
++        invalidate_keyboard_authority(&generation);
++        invalidate_keyboard_authority(&generation);
++        assert_eq!(generation.load(Ordering::Acquire), u64::MAX);
++    }
++}
+diff --git a/src/input/pointer/mod.rs b/src/input/pointer/mod.rs
+index 5beae9b..136377f 100644
+--- a/src/input/pointer/mod.rs
++++ b/src/input/pointer/mod.rs
+@@ -12,6 +12,9 @@ use crate::{
+     utils::{IsAlive, Logical, Point},
+ };
+ 
++#[cfg(feature = "wayland_frontend")]
++pub use crate::wayland::seat::pointer::{AuthorizedPointerSnapshot, PrivatePointerSnapshot};
++
+ mod cursor_image;
+ pub use cursor_icon::CursorIcon;
+ pub use cursor_image::{CursorImageAttributes, CursorImageStatus, CursorImageSurfaceData};
+@@ -198,6 +201,11 @@ impl<D: SeatHandler + 'static> PointerHandle<D> {
+         !matches!(guard.grab, GrabStatus::None)
+     }
+ 
++    /// Whether physical button state is empty, without changing focus or grabs.
++    pub fn has_pressed_buttons(&self) -> bool {
++        !self.inner.lock().unwrap().pressed_buttons.is_empty()
++    }
++
+     /// Returns the start data for the grab, if any.
+     pub fn grab_start_data(&self) -> Option<GrabStartData<D>> {
+         let guard = self.inner.lock().unwrap();
+@@ -703,8 +711,10 @@ pub(crate) struct PointerInternal<D: SeatHandler> {
+     pub(crate) focus: Option<(<D as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+     pending_focus: Option<(<D as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+     pub(crate) location: Point<f64, Logical>,
+-    grab: GrabStatus<dyn PointerGrab<D>>,
+-    pressed_buttons: Vec<u32>,
++    pub(crate) grab: GrabStatus<dyn PointerGrab<D>>,
++    pub(crate) pressed_buttons: Vec<u32>,
++    // Saturation permanently disables scoped authority instead of wrapping.
++    pub(crate) authority_generation: u64,
+ }
+ 
+ // image_callback does not implement debug, so we have to impl Debug manually
+@@ -729,6 +739,7 @@ impl<D: SeatHandler + 'static> PointerInternal<D> {
+             location: (0.0, 0.0).into(),
+             grab: GrabStatus::None,
+             pressed_buttons: Vec::new(),
++            authority_generation: 0,
+         }
+     }
+ 
+@@ -740,6 +751,7 @@ impl<D: SeatHandler + 'static> PointerInternal<D> {
+         grab: G,
+         focus: Focus,
+     ) {
++        self.authority_generation = self.authority_generation.saturating_add(1);
+         if let GrabStatus::Active(_, handler) = &mut self.grab {
+             handler.unset(data);
+         }
+@@ -768,6 +780,7 @@ impl<D: SeatHandler + 'static> PointerInternal<D> {
+         time: InputTime,
+         restore_focus: bool,
+     ) {
++        self.authority_generation = self.authority_generation.saturating_add(1);
+         if let GrabStatus::Active(_, handler) = &mut self.grab {
+             handler.unset(data);
+         }
+@@ -796,6 +809,7 @@ impl<D: SeatHandler + 'static> PointerInternal<D> {
+         focus: Option<(<D as SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+         event: &MotionEvent,
+     ) {
++        self.authority_generation = self.authority_generation.saturating_add(1);
+         self.location = event.location;
+         if let Some((focus, loc)) = focus {
+             let event = MotionEvent {
+@@ -888,6 +902,7 @@ impl<D: SeatHandler + 'static> PointerInternal<D> {
+     where
+         F: FnOnce(&mut D, &mut PointerInnerHandle<'_, D>, &mut dyn PointerGrab<D>),
+     {
++        self.authority_generation = self.authority_generation.saturating_add(1);
+         let mut grab = std::mem::replace(&mut self.grab, GrabStatus::Borrowed);
+         match grab {
+             GrabStatus::Borrowed => panic!("Accessed a pointer grab from within a pointer grab access."),
 diff --git a/src/input/tablet/tool/mod.rs b/src/input/tablet/tool/mod.rs
 index 9b83121..b931530 100644
 --- a/src/input/tablet/tool/mod.rs
@@ -1140,10 +2354,34 @@ index 199aa33..db36948 100644
                      focus.cancel(seat, data, marker);
                  }
 diff --git a/src/wayland/compositor/handlers.rs b/src/wayland/compositor/handlers.rs
-index c18aef3..84c326c 100644
+index c18aef3..870c98a 100644
 --- a/src/wayland/compositor/handlers.rs
 +++ b/src/wayland/compositor/handlers.rs
-@@ -390,20 +390,28 @@ where
+@@ -20,6 +20,7 @@ use crate::utils::{
+     alive_tracker::{AliveTracker, IsAlive},
+ };
+ 
++use crate::wayland::presentation::PresentationFeedbackCachedState;
+ use crate::wayland::{Dispatch2, GlobalData, GlobalDispatch2};
+ 
+ use super::{
+@@ -275,6 +276,15 @@ where
+ 
+                 PrivateSurfaceData::invoke_pre_commit_hooks(state, handle, surface);
+ 
++                PrivateSurfaceData::with_states(surface, |states| {
++                    if states.cached_state.has::<PresentationFeedbackCachedState>() {
++                        states
++                            .cached_state
++                            .get::<PresentationFeedbackCachedState>()
++                            .pending()
++                            .mark_surface_commit();
++                    }
++                });
+                 PrivateSurfaceData::commit(surface, handle, state);
+             }
+             wl_surface::Request::SetBufferTransform { transform } => {
+@@ -390,20 +400,28 @@ where
          let client_scale = state.client_compositor_state(client).client_scale();
  
          match request {
@@ -1431,7 +2669,7 @@ index 66dfe8d..b1e2d08 100644
  
          state.frame_aborted(frame_ref);
 diff --git a/src/wayland/input_method/input_method_handle.rs b/src/wayland/input_method/input_method_handle.rs
-index fc73a97..5e6c8d0 100644
+index fc73a97..d13f004 100644
 --- a/src/wayland/input_method/input_method_handle.rs
 +++ b/src/wayland/input_method/input_method_handle.rs
 @@ -57,9 +57,9 @@ pub struct InputMethodHandle {
@@ -1485,7 +2723,7 @@ index fc73a97..5e6c8d0 100644
      pub(crate) fn set_text_input_rectangle<D: SeatHandler + 'static>(
          &self,
          state: &mut D,
-@@ -203,6 +227,31 @@ where
+@@ -203,28 +227,49 @@ where
          _dh: &DisplayHandle,
          data_init: &mut DataInit<'_, D>,
      ) {
@@ -1516,8 +2754,35 @@ index fc73a97..5e6c8d0 100644
 +        }
          match request {
              zwp_input_method_v2::Request::CommitString { text } => {
-                 self.text_input_handle.with_active_text_input(|ti, _surface| {
-@@ -300,6 +349,8 @@ where
+-                self.text_input_handle.with_active_text_input(|ti, _surface| {
+-                    ti.commit_string(Some(text.clone()));
+-                });
++                self.text_input_handle.send_input_method_text(text);
+             }
+             zwp_input_method_v2::Request::SetPreeditString {
+                 text,
+                 cursor_begin,
+                 cursor_end,
+             } => {
+-                self.text_input_handle.with_active_text_input(|ti, _surface| {
+-                    ti.preedit_string(Some(text.clone()), cursor_begin, cursor_end);
+-                });
++                self.text_input_handle
++                    .send_input_method_preedit(text, cursor_begin, cursor_end);
+             }
+             zwp_input_method_v2::Request::DeleteSurroundingText {
+                 before_length,
+                 after_length,
+             } => {
+-                self.text_input_handle.with_active_text_input(|ti, _surface| {
+-                    ti.delete_surrounding_text(before_length, after_length);
+-                });
++                self.text_input_handle
++                    .send_input_method_delete(before_length, after_length);
+             }
+             zwp_input_method_v2::Request::Commit { serial } => {
+                 let current_serial = self
+@@ -300,6 +345,8 @@ where
                  if let Err(err) = res {
                      warn!(err = ?err, "Failed to send keymap to client");
                  } else {
@@ -1526,7 +2791,7 @@ index fc73a97..5e6c8d0 100644
                      // Modifiers can be latched when taking the grab, thus we must send them to keep
                      // them in sync.
                      let mods = guard.mods_state.serialized;
-@@ -319,8 +370,11 @@ where
+@@ -319,8 +366,12 @@ where
          }
      }
  
@@ -1537,6 +2802,7 @@ index fc73a97..5e6c8d0 100644
 +        // Only the active instance leaving frees the seat.
 +        if self.handle.is_active_instance(input_method) {
 +            self.handle.inner.lock().unwrap().instance = None;
++            self.text_input_handle.set_authorized_input_method(None);
 +            self.text_input_handle.leave();
 +        }
      }
@@ -1660,11 +2926,177 @@ index bf80676..7507441 100644
          self.keyboard_handle.unset_grab(state);
      }
  
+diff --git a/src/wayland/input_method/mod.rs b/src/wayland/input_method/mod.rs
+index 297eebf..d7f21e9 100644
+--- a/src/wayland/input_method/mod.rs
++++ b/src/wayland/input_method/mod.rs
+@@ -219,6 +219,9 @@ where
+                     },
+                 );
+                 handle.add_instance(&instance);
++                if handle.is_active_instance(&instance) {
++                    text_input_handle.set_authorized_input_method(Some(instance.clone()));
++                }
+             }
+             zwp_input_method_manager_v2::Request::Destroy => {
+                 // Nothing to do
+diff --git a/src/wayland/presentation/mod.rs b/src/wayland/presentation/mod.rs
+index 54b5ce6..b649ce8 100644
+--- a/src/wayland/presentation/mod.rs
++++ b/src/wayland/presentation/mod.rs
+@@ -296,9 +296,14 @@ impl PresentationFeedbackCallback {
+ pub struct PresentationFeedbackCachedState {
+     /// Holds the registered presentation feedbacks
+     pub callbacks: Vec<PresentationFeedbackCallback>,
++    surface_commit: bool,
+ }
+ 
+ impl PresentationFeedbackCachedState {
++    pub(crate) fn mark_surface_commit(&mut self) {
++        self.surface_commit = true;
++    }
++
+     fn add_callback(
+         &mut self,
+         surface: &wl_surface::WlSurface,
+@@ -315,22 +320,26 @@ impl PresentationFeedbackCachedState {
+ 
+ impl Cacheable for PresentationFeedbackCachedState {
+     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
++        // A parent can snapshot an unchanged synchronized child without a
++        // wl_surface.commit. Its pending callbacks still belong to the next
++        // explicit child commit.
++        if !std::mem::take(&mut self.surface_commit) {
++            return Self::default();
++        }
+         PresentationFeedbackCachedState {
+             callbacks: std::mem::take(&mut self.callbacks),
++            surface_commit: true,
+         }
+     }
+ 
+     fn merge_into(mut self, into: &mut Self, _dh: &DisplayHandle) {
+-        // In case our cached state does not contain any callbacks we can
+-        // exit early. This is important for commits on a subsurface tree
+-        // where we might end up merging the state multiple times which
+-        // would override the callbacks without this check.
+-        if self.callbacks.is_empty() {
++        if !self.surface_commit {
+             return;
+         }
++        into.surface_commit = true;
+ 
+-        // discard unprocessed callbacks as defined by the spec
+-        // ...the user did not see the content update because it was superseded...
++        // An explicit commit supersedes old feedback even when the new
++        // commit has no feedback of its own.
+         for callback in std::mem::replace(&mut into.callbacks, std::mem::take(&mut self.callbacks)) {
+             callback.discarded();
+         }
+diff --git a/src/wayland/seat/keyboard.rs b/src/wayland/seat/keyboard.rs
+index f13e1e3..de5ffa2 100644
+--- a/src/wayland/seat/keyboard.rs
++++ b/src/wayland/seat/keyboard.rs
+@@ -59,6 +59,10 @@ where
+     pub(crate) fn new_kbd(&self, kbd: WlKeyboard) {
+         trace!("Sending keymap to client");
+ 
++        // Match input/keymap updates and authorized snapshots: internal first.
++        // Keep registration atomic with respect to focus and keymap changes.
++        let guard = self.arc.internal.lock().unwrap();
++        crate::input::keyboard::invalidate_keyboard_authority(&guard.authority_generation);
+         // prepare a tempfile with the keymap, to send it to the client
+         let keymap_file = self.arc.keymap.lock().unwrap();
+         let ret = keymap_file.send(&kbd);
+@@ -71,7 +75,6 @@ where
+             return;
+         };
+ 
+-        let guard = self.arc.internal.lock().unwrap();
+         if kbd.version() >= 4 {
+             kbd.repeat_info(guard.repeat_rate, guard.repeat_delay);
+         }
+@@ -135,6 +138,9 @@ where
+ 
+     fn destroyed(&self, _state: &mut D, _client_id: ClientId, keyboard: &WlKeyboard) {
+         if let Some(ref handle) = self.handle {
++            // Serialize lifecycle invalidation with snapshot validation/delivery.
++            let guard = handle.arc.internal.lock().unwrap();
++            crate::input::keyboard::invalidate_keyboard_authority(&guard.authority_generation);
+             handle
+                 .arc
+                 .known_kbds
 diff --git a/src/wayland/seat/mod.rs b/src/wayland/seat/mod.rs
-index 3740623..2aec3f7 100644
+index 3740623..e7e534d 100644
 --- a/src/wayland/seat/mod.rs
 +++ b/src/wayland/seat/mod.rs
-@@ -280,6 +280,12 @@ where
+@@ -148,6 +148,7 @@ impl<D: SeatHandler> Inner<D> {
+ /// Global data of WlSeat
+ pub struct SeatGlobalData<D: SeatHandler> {
+     arc: Arc<SeatRc<D>>,
++    owner: Option<ClientId>,
+ }
+ 
+ impl<D: SeatHandler> fmt::Debug for SeatGlobalData<D> {
+@@ -174,11 +175,56 @@ impl<D: SeatHandler + 'static> SeatState<D> {
+     {
+         let Seat { arc } = self.new_seat(name);
+ 
+-        let global_id = display.create_global::<D, _, _>(9, SeatGlobalData { arc: arc.clone() });
++        let global_id = display.create_global::<D, _, _>(
++            9,
++            SeatGlobalData {
++                arc: arc.clone(),
++                owner: None,
++            },
++        );
+         arc.inner.lock().unwrap().global = Some(global_id);
+ 
+         Seat { arc }
+     }
++
++    /// Retire a compositor-owned seat global and its advertised capabilities.
++    /// Existing protocol resources become inert; no registry seat is retained.
++    pub fn retire_wl_seat(&mut self, display: &DisplayHandle, seat: &Seat<D>)
++    where
++        D: 'static,
++    {
++        let mut inner = seat.arc.inner.lock().unwrap();
++        if let Some(global) = inner.global.take() {
++            display.remove_global::<D>(global);
++        }
++        inner.pointer = None;
++        inner.keyboard = None;
++        inner.touch = None;
++        inner.send_all_caps();
++        drop(inner);
++        self.seats.retain(|known| !Arc::ptr_eq(&known.arc, &seat.arc));
++    }
++
++    /// Create a compositor-owned seat visible only to one exact client.
++    /// This grants no input authority; callers own lifetime and delivery policy.
++    pub fn new_client_wl_seat<N>(&mut self, display: &DisplayHandle, name: N, owner: ClientId) -> Seat<D>
++    where
++        D: GlobalDispatch<WlSeat, SeatGlobalData<D>> + SeatHandler + 'static,
++        <D as SeatHandler>::PointerFocus: WaylandFocus,
++        <D as SeatHandler>::KeyboardFocus: WaylandFocus,
++        N: Into<String>,
++    {
++        let Seat { arc } = self.new_seat(name);
++        let global = display.create_global::<D, _, _>(
++            9,
++            SeatGlobalData {
++                arc: arc.clone(),
++                owner: Some(owner),
++            },
++        );
++        arc.inner.lock().unwrap().global = Some(global);
++        Seat { arc }
++    }
+ }
+ 
+ impl<D: SeatHandler + 'static> Seat<D> {
+@@ -280,6 +326,12 @@ where
                      h.new_kbd(keyboard);
                  } else {
                      // same as pointer, should error but cannot
@@ -1677,6 +3109,525 @@ index 3740623..2aec3f7 100644
                  }
              }
              wl_seat::Request::GetTouch { id } => {
+@@ -326,14 +378,22 @@ where
+     D: SeatHandler,
+     D: 'static,
+ {
++    fn can_view(&self, client: &Client) -> bool {
++        self.owner.as_ref().is_none_or(|owner| *owner == client.id())
++    }
++
+     fn bind(
+         &self,
+         _state: &mut D,
+         _dh: &DisplayHandle,
+-        _client: &wayland_server::Client,
++        client: &wayland_server::Client,
+         resource: New<WlSeat>,
+         data_init: &mut DataInit<'_, D>,
+     ) {
++        if !self.can_view(client) {
++            data_init.post_error(resource, 0u32, "seat is not available to this client");
++            return;
++        }
+         let data = SeatUserData {
+             arc: self.arc.clone(),
+         };
+diff --git a/src/wayland/seat/pointer.rs b/src/wayland/seat/pointer.rs
+index c41d6b7..ea05db8 100644
+--- a/src/wayland/seat/pointer.rs
++++ b/src/wayland/seat/pointer.rs
+@@ -1,3 +1,4 @@
++use crate::utils::Logical;
+ use std::sync::{Arc, Mutex, atomic::Ordering};
+ 
+ use portable_atomic::AtomicF64;
+@@ -16,7 +17,7 @@ use wayland_server::{
+ use crate::{
+     backend::input::{Axis, AxisSource, ButtonState, InputTime},
+     input::{
+-        Seat,
++        GrabStatus, Seat,
+         pointer::{
+             AxisFrame, ButtonEvent, CursorImageAttributes, CursorImageStatus, GestureHoldBeginEvent,
+             GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+@@ -59,6 +60,452 @@ impl<D: SeatHandler + 'static> PointerHandle<D> {
+     }
+ }
+ 
++/// Compositor-owned snapshot for a single already-focused surface.
++/// This is not a client capability: callers must additionally enforce owner,
++/// mapped lifetime, presentation tickets, bounds, lock and local-input policy.
++#[derive(Debug)]
++pub struct AuthorizedPointerSnapshot {
++    target: WlSurface,
++    generation: u64,
++    enter: Serial,
++    receivers: Vec<WlPointer>,
++}
++
++/// Exact receiver set for a compositor-owned private seat with no ordinary
++/// focus, buttons or grab. Raw delivery never creates general serial authority.
++#[derive(Debug)]
++pub struct PrivatePointerSnapshot {
++    owner: ClientId,
++    generation: u64,
++    receivers: Vec<WlPointer>,
++    focused: Option<WlSurface>,
++}
++
++impl<D: SeatHandler + 'static> PointerHandle<D>
++where
++    D::PointerFocus: WaylandFocus,
++{
++    /// Freeze all current receivers of an otherwise unused private pointer.
++    pub fn snapshot_private_pointer(&self, owner: ClientId) -> Option<PrivatePointerSnapshot> {
++        let inner = self.inner.lock().unwrap();
++        if inner.authority_generation == u64::MAX
++            || inner.focus.is_some()
++            || !matches!(inner.grab, GrabStatus::None)
++            || !inner.pressed_buttons.is_empty()
++        {
++            return None;
++        }
++        let pointers = self.wl_pointer.known_pointers.lock().unwrap();
++        let receivers: Vec<_> = pointers.iter().filter_map(|p| p.upgrade().ok()).collect();
++        if receivers.is_empty()
++            || receivers.len() > 16
++            || receivers.iter().any(|p| {
++                !p.is_alive()
++                    || p.client().is_none_or(|c| c.id() != owner)
++                    || p.data::<PointerUserData<D>>()
++                        .is_none_or(|d| d.client_scale.load(Ordering::Acquire) != 1.0)
++            })
++        {
++            return None;
++        }
++        Some(PrivatePointerSnapshot {
++            owner,
++            generation: inner.authority_generation,
++            receivers,
++            focused: None,
++        })
++    }
++
++    /// Check the frozen private receiver set without creating seat focus.
++    pub fn private_pointer_is_current(&self, snapshot: &PrivatePointerSnapshot) -> bool {
++        self.with_private_pointer(snapshot, |_| {})
++    }
++
++    fn with_private_pointer(
++        &self,
++        snapshot: &PrivatePointerSnapshot,
++        send: impl FnOnce(&[WlPointer]),
++    ) -> bool {
++        let inner = self.inner.lock().unwrap();
++        if inner.authority_generation == u64::MAX
++            || inner.authority_generation != snapshot.generation
++            || inner.focus.is_some()
++            || !matches!(inner.grab, GrabStatus::None)
++            || !inner.pressed_buttons.is_empty()
++        {
++            return false;
++        }
++        let pointers = self.wl_pointer.known_pointers.lock().unwrap();
++        let live: Vec<_> = pointers.iter().filter_map(|p| p.upgrade().ok()).collect();
++        if live.len() != snapshot.receivers.len()
++            || snapshot.receivers.is_empty()
++            || snapshot.receivers.iter().any(|p| {
++                !p.is_alive()
++                    || !live.contains(p)
++                    || p.client().is_none_or(|c| c.id() != snapshot.owner)
++                    || p.data::<PointerUserData<D>>()
++                        .is_none_or(|d| d.client_scale.load(Ordering::Acquire) != 1.0)
++            })
++        {
++            return false;
++        }
++        send(&snapshot.receivers);
++        true
++    }
++
++    /// Deliver one exact family-target event group. The compositor must validate
++    /// the target, fresh captured hit-test proof and bounded coordinates first.
++    /// Enter and click serials are NOT installed in last_enter or implicit grab.
++    pub fn send_private_pointer(
++        &self,
++        snapshot: &mut PrivatePointerSnapshot,
++        target: &WlSurface,
++        position: (f64, f64),
++        click: bool,
++        serial: Serial,
++        time: InputTime,
++    ) -> bool {
++        let (x, y) = position;
++        if !target.is_alive()
++            || target.client().is_none_or(|c| c.id() != snapshot.owner)
++            || !x.is_finite()
++            || !y.is_finite()
++            || !(0.0..=16384.0).contains(&x)
++            || !(0.0..=16384.0).contains(&y)
++        {
++            return false;
++        }
++        let changed = snapshot.focused.as_ref() != Some(target);
++        let sent = self.with_private_pointer(snapshot, |receivers| {
++            for pointer in receivers {
++                if changed {
++                    if let Some(old) = &snapshot.focused {
++                        if old.is_alive() {
++                            pointer.leave(serial.into(), old);
++                        }
++                    }
++                    pointer.enter(serial.into(), target, x, y);
++                }
++                pointer.motion(time.millis(), x, y);
++                if click {
++                    pointer.button(serial.into(), time.millis(), 0x110, WlButtonState::Pressed);
++                    pointer.button(serial.into(), time.millis(), 0x110, WlButtonState::Released);
++                }
++                if pointer.version() >= 5 {
++                    pointer.frame();
++                }
++            }
++        });
++        if sent {
++            snapshot.focused = Some(target.clone());
++        }
++        sent
++    }
++
++    /// End only this private focus. No physical or newly bound receiver is touched.
++    pub fn cleanup_private_pointer(&self, snapshot: &mut PrivatePointerSnapshot, serial: Serial) {
++        if let Some(surface) = snapshot.focused.take() {
++            if surface.is_alive() {
++                for pointer in snapshot.receivers.iter().filter(|p| p.is_alive()) {
++                    pointer.leave(serial.into(), &surface);
++                    if pointer.version() >= 5 {
++                        pointer.frame();
++                    }
++                }
++            }
++        }
++    }
++}
++
++impl<D: SeatHandler + 'static> PointerHandle<D>
++where
++    D::PointerFocus: WaylandFocus,
++{
++    /// Snapshot only the exact existing focus with no physical button or grab.
++    /// Remote delivery never enters a surface or changes the compositor focus.
++    pub fn snapshot_authorized_pointer(&self, expected: &WlSurface) -> Option<AuthorizedPointerSnapshot> {
++        let inner = self.inner.lock().unwrap();
++        if inner.authority_generation == u64::MAX
++            || !expected.is_alive()
++            || inner.focus.as_ref()?.0.wl_surface().as_deref() != Some(expected)
++            || !matches!(inner.grab, GrabStatus::None)
++            || !inner.pressed_buttons.is_empty()
++        {
++            return None;
++        }
++        let client = expected.client()?;
++        let pointers = self.wl_pointer.known_pointers.lock().unwrap();
++        let receivers: Vec<_> = pointers
++            .iter()
++            .filter_map(|pointer| pointer.upgrade().ok())
++            .filter(|pointer| pointer.is_alive() && pointer.client().is_some_and(|c| c.id() == client.id()))
++            .collect();
++        if receivers.is_empty()
++            || receivers.iter().any(|pointer| {
++                pointer
++                    .data::<PointerUserData<D>>()
++                    .is_none_or(|data| data.client_scale.load(Ordering::Acquire) != 1.0)
++            })
++        {
++            return None;
++        }
++        Some(AuthorizedPointerSnapshot {
++            target: expected.clone(),
++            generation: inner.authority_generation,
++            enter: self.last_enter()?,
++            receivers,
++        })
++    }
++
++    fn with_authorized_pointer(
++        &self,
++        snapshot: &AuthorizedPointerSnapshot,
++        deliver: impl FnOnce(&[WlPointer], Point<f64, Logical>),
++    ) -> bool {
++        let inner = self.inner.lock().unwrap();
++        if inner.authority_generation == u64::MAX
++            || inner.authority_generation != snapshot.generation
++            || !snapshot.target.is_alive()
++            || inner
++                .focus
++                .as_ref()
++                .and_then(|(focus, _)| focus.wl_surface())
++                .as_deref()
++                != Some(&snapshot.target)
++            || !matches!(inner.grab, GrabStatus::None)
++            || !inner.pressed_buttons.is_empty()
++        {
++            return false;
++        }
++        let pointers = self.wl_pointer.known_pointers.lock().unwrap();
++        if snapshot.receivers.is_empty()
++            || snapshot.receivers.iter().any(|pointer| {
++                !pointer.is_alive()
++                    || !pointers.iter().any(|known| known.id() == pointer.id())
++                    || pointer
++                        .data::<PointerUserData<D>>()
++                        .is_none_or(|data| data.client_scale.load(Ordering::Acquire) != 1.0)
++            })
++        {
++            return false;
++        }
++        // Keep both locks through the entire atomic motion/click, so receiver
++        // registration or focus mutation cannot interleave with the pair.
++        let local = inner.location - inner.focus.as_ref().unwrap().1;
++        deliver(&snapshot.receivers, local);
++        true
++    }
++
++    /// Recheck the exact snapshot without generating any input.
++    pub fn authorized_pointer_snapshot_is_current(&self, snapshot: &AuthorizedPointerSnapshot) -> bool {
++        self.with_authorized_pointer(snapshot, |_, _| {})
++    }
++
++    /// Deliver exactly one vertical wheel detent to the original authorized
++    /// receivers. No global pointer coordinates, axis accumulators, buttons,
++    /// serials, implicit grabs or seat dispatch routes are mutated. The caller
++    /// must separately authorize scroll and validate a fresh frame and bounds.
++    pub fn send_authorized_scroll(
++        &self,
++        snapshot: &AuthorizedPointerSnapshot,
++        x: f64,
++        y: f64,
++        step: i32,
++        time: InputTime,
++    ) -> bool {
++        self.send_authorized_scroll_axis(snapshot, x, y, Axis::Vertical, step, time)
++    }
++
++    /// Deliver one detent on one explicitly authorized axis to the exact
++    /// receiver snapshot. This never changes the seat or synthesizes an
++    /// implicit grab. Axis authorization remains the caller's responsibility.
++    pub fn send_authorized_scroll_axis(
++        &self,
++        snapshot: &AuthorizedPointerSnapshot,
++        x: f64,
++        y: f64,
++        axis: Axis,
++        step: i32,
++        time: InputTime,
++    ) -> bool {
++        let axis = match axis {
++            Axis::Vertical => WlAxis::VerticalScroll,
++            Axis::Horizontal => WlAxis::HorizontalScroll,
++        };
++        if !matches!(step, -1 | 1)
++            || !x.is_finite()
++            || !y.is_finite()
++            || x < 0.0
++            || y < 0.0
++            || x > 16384.0
++            || y > 16384.0
++        {
++            return false;
++        }
++        self.with_authorized_pointer(snapshot, |receivers, _| {
++            for pointer in receivers {
++                pointer.motion(time.millis(), x, y);
++                if pointer.version() >= 5 {
++                    pointer.axis_source(WlAxisSource::Wheel);
++                }
++                if pointer.version() >= 8 {
++                    pointer.axis_value120(axis, step * 120);
++                } else if pointer.version() >= 5 {
++                    pointer.axis_discrete(axis, step);
++                }
++                pointer.axis(time.millis(), axis, f64::from(step) * 10.0);
++                if pointer.version() >= 5 {
++                    pointer.frame();
++                }
++            }
++        })
++    }
++
++    /// Send one surface-local motion and optionally an indivisible left click.
++    /// Does not mutate seat coordinates, held buttons, grabs, enter serials or
++    /// shortcuts. The serial is deliberately not registered as a seat grab,
++    /// so it cannot authorize xdg move/resize, popup grabs or drag-and-drop.
++    /// Callers must validate the fresh frame ticket and exact surface bounds.
++    pub fn send_authorized_pointer(
++        &self,
++        snapshot: &AuthorizedPointerSnapshot,
++        x: f64,
++        y: f64,
++        click: bool,
++        serial: Serial,
++        time: InputTime,
++    ) -> bool {
++        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x > 16384.0 || y > 16384.0 {
++            return false;
++        }
++        self.with_authorized_pointer(snapshot, |receivers, _| {
++            for pointer in receivers {
++                pointer.motion(time.millis(), x, y);
++                if click {
++                    pointer.button(serial.into(), time.millis(), 0x110, WlButtonState::Pressed);
++                    pointer.button(serial.into(), time.millis(), 0x110, WlButtonState::Released);
++                }
++                if pointer.version() >= 5 {
++                    pointer.frame();
++                }
++            }
++        })
++    }
++
++    /// Deliver motion or an atomic click to a validated subsurface and restore the
++    /// client's original pointer focus. The compositor keeps its original
++    /// focus, position and grabs. The new serial does not grant seat authority.
++    pub fn send_authorized_subsurface(
++        &self,
++        snapshot: &AuthorizedPointerSnapshot,
++        target: &WlSurface,
++        position: (f64, f64),
++        click: bool,
++        serial: Serial,
++        time: InputTime,
++    ) -> bool {
++        let (x, y) = position;
++        if !target.is_alive()
++            || target == &snapshot.target
++            || target.client().map(|client| client.id()) != snapshot.target.client().map(|client| client.id())
++            || !(0.0..=16384.0).contains(&x)
++            || !(0.0..=16384.0).contains(&y)
++        {
++            return false;
++        }
++        self.with_authorized_pointer(snapshot, |receivers, root_position| {
++            for pointer in receivers {
++                pointer.leave(serial.into(), &snapshot.target);
++                pointer.enter(serial.into(), target, x, y);
++                pointer.motion(time.millis(), x, y);
++                if pointer.version() >= 5 {
++                    pointer.frame();
++                }
++                if click {
++                    pointer.button(serial.into(), time.millis(), 0x110, WlButtonState::Pressed);
++                    pointer.button(serial.into(), time.millis(), 0x110, WlButtonState::Released);
++                    if pointer.version() >= 5 {
++                        pointer.frame();
++                    }
++                }
++                pointer.leave(serial.into(), target);
++                pointer.enter(
++                    snapshot.enter.into(),
++                    &snapshot.target,
++                    root_position.x,
++                    root_position.y,
++                );
++                if pointer.version() >= 5 {
++                    pointer.frame();
++                }
++            }
++        })
++    }
++
++    /// Begin an in-surface drag on the original receivers. This serial is
++    /// never recorded in the seat and cannot authorize a compositor grab.
++    pub fn start_authorized_drag(
++        &self,
++        snapshot: &AuthorizedPointerSnapshot,
++        position: (f64, f64),
++        serial: Serial,
++        time: InputTime,
++    ) -> bool {
++        let (x, y) = position;
++        if !(0.0..=16384.0).contains(&x) || !(0.0..=16384.0).contains(&y) {
++            return false;
++        }
++        self.with_authorized_pointer(snapshot, |receivers, _| {
++            for pointer in receivers {
++                pointer.motion(time.millis(), x, y);
++                pointer.button(serial.into(), time.millis(), 0x110, WlButtonState::Pressed);
++                if pointer.version() >= 5 {
++                    pointer.frame();
++                }
++            }
++        })
++    }
++
++    /// Balance exactly the old receivers that retain the original enter.
++    /// New receivers never observe a release. A leave has already ended
++    /// the old sequence, even if the same surface later regains focus.
++    pub fn cleanup_authorized_drag(
++        &self,
++        snapshot: &AuthorizedPointerSnapshot,
++        serial: Serial,
++        time: InputTime,
++    ) -> bool {
++        let inner = self.inner.lock().unwrap();
++        if inner.pressed_buttons.contains(&0x110) {
++            return false;
++        }
++        self.cleanup_authorized_drag_after_keyboard_leave(snapshot, serial, time)
++    }
++
++    /// Balance the original pointer enter when the keyboard loses focus.
++    /// This does not acquire the pointer dispatch lock, which can already be
++    /// held during a pointer-driven keyboard focus change. The compositor
++    /// must revoke synthetic input before dispatching any local input edge.
++    pub fn cleanup_authorized_drag_after_keyboard_leave(
++        &self,
++        snapshot: &AuthorizedPointerSnapshot,
++        serial: Serial,
++        time: InputTime,
++    ) -> bool {
++        let current_enter = self.wl_pointer.last_enter.lock().unwrap();
++        if !snapshot.target.is_alive() || *current_enter != Some(snapshot.enter) {
++            return false;
++        }
++        for pointer in snapshot.receivers.iter().filter(|pointer| pointer.is_alive()) {
++            pointer.button(serial.into(), time.millis(), 0x110, WlButtonState::Released);
++            if pointer.version() >= 5 {
++                pointer.frame();
++            }
++        }
++        true
++    }
++}
++
+ #[derive(Debug, Default)]
+ pub(crate) struct WlPointerHandle {
+     pub(crate) last_enter: Mutex<Option<Serial>>,
+@@ -70,10 +517,11 @@ impl WlPointerHandle {
+     where
+         <D as SeatHandler>::PointerFocus: WaylandFocus,
+     {
+-        self.known_pointers.lock().unwrap().push(pointer.downgrade());
+-
+         let data = pointer.data::<PointerUserData<D>>().unwrap();
+-        let guard = data.handle.as_ref().unwrap().inner.lock().unwrap();
++        // All authorization and normal delivery use internal -> receivers.
++        let mut guard = data.handle.as_ref().unwrap().inner.lock().unwrap();
++        guard.authority_generation = guard.authority_generation.saturating_add(1);
++        self.known_pointers.lock().unwrap().push(pointer.downgrade());
+         if let Some((focus, location)) = &guard.focus {
+             if focus.same_client_as(&pointer.id()) {
+                 if let Some(surface) = focus.wl_surface() {
+@@ -477,6 +925,8 @@ where
+ 
+     fn destroyed(&self, _state: &mut D, _: ClientId, pointer: &WlPointer) {
+         if let Some(ref handle) = self.handle {
++            let mut inner = handle.inner.lock().unwrap();
++            inner.authority_generation = inner.authority_generation.saturating_add(1);
+             handle
+                 .wl_pointer
+                 .known_pointers
 diff --git a/src/wayland/shell/xdg/decoration.rs b/src/wayland/shell/xdg/decoration.rs
 index 941a075..bbe55ac 100644
 --- a/src/wayland/shell/xdg/decoration.rs
@@ -1733,6 +3684,581 @@ index 41576b1..cf2a007 100644
                  with_toplevel_pending_state(self, |toplevel_data| {
                      toplevel_data.min_size = (width, height).into();
                  });
+diff --git a/src/wayland/text_input/mod.rs b/src/wayland/text_input/mod.rs
+index b03ceca..152670f 100644
+--- a/src/wayland/text_input/mod.rs
++++ b/src/wayland/text_input/mod.rs
+@@ -57,8 +57,8 @@ use crate::{
+     wayland::{Dispatch2, GlobalData, GlobalDispatch2},
+ };
+ 
+-pub use text_input_handle::TextInputHandle;
+ pub use text_input_handle::TextInputUserData;
++pub use text_input_handle::{AuthorizedTextTarget, TextInputHandle};
+ 
+ use super::input_method::InputMethodHandle;
+ 
+diff --git a/src/wayland/text_input/text_input_handle.rs b/src/wayland/text_input/text_input_handle.rs
+index 026cf2e..4e02c52 100644
+--- a/src/wayland/text_input/text_input_handle.rs
++++ b/src/wayland/text_input/text_input_handle.rs
+@@ -1,5 +1,5 @@
+ use std::mem;
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, Weak};
+ 
+ use tracing::debug;
+ use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
+@@ -18,9 +18,95 @@ pub(crate) struct TextInput {
+     focus: Option<WlSurface>,
+     active_text_input_id: Option<ObjectId>,
+     compositor_input_method: bool,
++    text_authority: TextAuthority,
++}
++
++/// Opaque, single-use authority for an already enabled text-input context.
++/// This neither enables an input method nor grants compositor input permissions.
++#[derive(Debug)]
++pub struct AuthorizedTextTarget {
++    handle: Weak<Mutex<TextInput>>,
++    resource: ZwpTextInputV3,
++    surface: WlSurface,
++    revision: u64,
++}
++
++#[derive(Debug)]
++struct TextAuthority {
++    revision: Option<u64>,
++    input_method:
++        Option<wayland_protocols_misc::zwp_input_method_v2::server::zwp_input_method_v2::ZwpInputMethodV2>,
++    batch_dirty: bool,
++    pending_preedit: Option<bool>,
++    preedit_active: bool,
++    uncertain: bool,
++}
++impl Default for TextAuthority {
++    fn default() -> Self {
++        Self {
++            revision: Some(0),
++            input_method: None,
++            batch_dirty: false,
++            pending_preedit: None,
++            preedit_active: false,
++            uncertain: false,
++        }
++    }
++}
++impl TextAuthority {
++    fn invalidate(&mut self) {
++        self.revision = self.revision.and_then(|v| v.checked_add(1));
++    }
++    fn begin_batch(&mut self, preedit: Option<bool>) {
++        self.invalidate();
++        self.batch_dirty = true;
++        if preedit.is_some() {
++            self.pending_preedit = preedit;
++        }
++    }
++    fn finish_batch(&mut self, discard: bool) {
++        self.invalidate();
++        if discard {
++            self.uncertain = true;
++        } else if let Some(active) = self.pending_preedit.take() {
++            self.preedit_active = active;
++        }
++        self.batch_dirty = false;
++        self.pending_preedit = None;
++    }
++    fn clean(&self) -> bool {
++        self.revision.is_some()
++            && !self.batch_dirty
++            && !self.preedit_active
++            && !self.uncertain
++            && self.input_method.as_ref().is_some_and(Resource::is_alive)
++    }
+ }
+ 
+ impl TextInput {
++    fn authorized_instance(&self, surface: &WlSurface) -> Option<&Instance> {
++        if !surface.is_alive()
++            || self.focus.as_ref() != Some(surface)
++            || self.compositor_input_method
++            || !self.text_authority.clean()
++        {
++            return None;
++        }
++        let id = self.active_text_input_id.as_ref()?;
++        self.instances.iter().find(|i| {
++            !i.pending_context
++                && i.instance.is_alive()
++                && i.instance.id() == *id
++                && i.instance.id().same_client_as(&surface.id())
++        })
++    }
++    fn matches_authorized(&self, target: &AuthorizedTextTarget) -> bool {
++        self.text_authority.revision == Some(target.revision)
++            && target.resource.is_alive()
++            && self
++                .authorized_instance(&target.surface)
++                .is_some_and(|i| i.instance == target.resource)
++    }
+     fn with_focused_client_all_text_inputs<F>(&mut self, mut f: F)
+     where
+         F: FnMut(&ZwpTextInputV3, &WlSurface, u32),
+@@ -70,10 +156,12 @@ pub struct TextInputHandle {
+ impl TextInputHandle {
+     pub(super) fn add_instance(&self, instance: &ZwpTextInputV3) {
+         let mut inner = self.inner.lock().unwrap();
++        inner.text_authority.invalidate();
+         inner.instances.push(Instance {
+             instance: instance.clone(),
+             serial: 0,
+             pending_state: Default::default(),
++            pending_context: false,
+         });
+     }
+ 
+@@ -86,8 +174,85 @@ impl TextInputHandle {
+             .iter_mut()
+             .find(|instance| instance.instance == *text_input)
+         {
+-            instance.serial += 1
++            instance.serial = instance.serial.wrapping_add(1)
++        }
++    }
++
++    /// Freeze the exact active resource of the expected surface. Requires an
++    /// existing real IME, a committed context and no pending/local composition.
++    pub fn snapshot_authorized_text(&self, surface: &WlSurface) -> Option<AuthorizedTextTarget> {
++        let inner = self.inner.lock().unwrap();
++        let instance = inner.authorized_instance(surface)?;
++        Some(AuthorizedTextTarget {
++            handle: Arc::downgrade(&self.inner),
++            resource: instance.instance.clone(),
++            surface: surface.clone(),
++            revision: inner.text_authority.revision?,
++        })
++    }
++
++    /// Check a frozen context without enabling, switching or refreshing it.
++    pub fn authorized_text_is_current(&self, target: &AuthorizedTextTarget) -> bool {
++        if !target.handle.ptr_eq(&Arc::downgrade(&self.inner)) {
++            return false;
++        }
++        self.inner.lock().unwrap().matches_authorized(target)
++    }
++
++    /// Deliver exactly one bounded UTF-8 commit to the frozen resource. Both
++    /// events and authority consumption happen under one text-input lock; no
++    /// focus lookup, IME callback, keyboard or clipboard fallback follows it.
++    /// Success means events queued, not that the application accepted text.
++    pub fn commit_authorized_text(&self, target: &AuthorizedTextTarget, text: &str) -> bool {
++        if text.is_empty()
++            || text.len() > 4000
++            || text.contains('\0')
++            || !target.handle.ptr_eq(&Arc::downgrade(&self.inner))
++        {
++            return false;
+         }
++        let mut inner = self.inner.lock().unwrap();
++        if !inner.matches_authorized(target) {
++            return false;
++        }
++        let serial = inner.authorized_instance(&target.surface).unwrap().serial;
++        inner.text_authority.invalidate();
++        // Overflow must fail closed before producing either event.
++        if inner.text_authority.revision.is_none() {
++            return false;
++        }
++        target.resource.commit_string(Some(text.to_owned()));
++        target.resource.done(serial);
++        true
++    }
++
++    pub(crate) fn set_authorized_input_method(
++        &self,
++        method: Option<
++            wayland_protocols_misc::zwp_input_method_v2::server::zwp_input_method_v2::ZwpInputMethodV2,
++        >,
++    ) {
++        let mut inner = self.inner.lock().unwrap();
++        inner.text_authority.invalidate();
++        inner.text_authority.input_method = method;
++        // Do not declare pending/preedit state clean merely because the IME
++        // changed. A partially delivered local batch cannot be reconstructed.
++    }
++
++    pub(crate) fn send_input_method_text(&self, text: String) {
++        let mut inner = self.inner.lock().unwrap();
++        inner.text_authority.begin_batch(None);
++        inner.with_active_text_input(|ti, _, _| ti.commit_string(Some(text.clone())));
++    }
++    pub(crate) fn send_input_method_preedit(&self, text: String, begin: i32, end: i32) {
++        let mut inner = self.inner.lock().unwrap();
++        inner.text_authority.begin_batch(Some(!text.is_empty()));
++        inner.with_active_text_input(|ti, _, _| ti.preedit_string(Some(text.clone()), begin, end));
++    }
++    pub(crate) fn send_input_method_delete(&self, before: u32, after: u32) {
++        let mut inner = self.inner.lock().unwrap();
++        inner.text_authority.begin_batch(None);
++        inner.with_active_text_input(|ti, _, _| ti.delete_surrounding_text(before, after));
+     }
+ 
+     /// Return the currently focused surface.
+@@ -99,13 +264,16 @@ impl TextInputHandle {
+     ///
+     /// This doesn't send any 'enter' or 'leave' events.
+     pub fn set_focus(&self, surface: Option<WlSurface>) {
+-        self.inner.lock().unwrap().focus = surface;
++        let mut inner = self.inner.lock().unwrap();
++        inner.text_authority.invalidate();
++        inner.focus = surface;
+     }
+ 
+     /// Send `leave` on the text-input instance for the currently focused
+     /// surface.
+     pub fn leave(&self) {
+         let mut inner = self.inner.lock().unwrap();
++        inner.text_authority.invalidate();
+         // Leaving clears the active text input.
+         inner.active_text_input_id = None;
+         // NOTE: we implement it in a symmetrical way with `enter`.
+@@ -118,6 +286,7 @@ impl TextInputHandle {
+     /// surface.
+     pub fn enter(&self) {
+         let mut inner = self.inner.lock().unwrap();
++        inner.text_authority.invalidate();
+         // NOTE: protocol states that if we have multiple text inputs enabled, `enter` must
+         // be send for each of them.
+         inner.with_focused_client_all_text_inputs(|text_input, focus, _| {
+@@ -137,6 +306,7 @@ impl TextInputHandle {
+             if inner.compositor_input_method == active {
+                 return;
+             }
++            inner.text_authority.invalidate();
+             inner.compositor_input_method = active;
+         }
+         if active {
+@@ -156,6 +326,7 @@ impl TextInputHandle {
+     /// the state should be discarded and wrong serial sent.
+     pub fn done(&self, discard_state: bool) {
+         let mut inner = self.inner.lock().unwrap();
++        inner.text_authority.finish_batch(discard_state);
+         inner.with_active_text_input(|text_input, _, serial| {
+             if discard_state {
+                 debug!("discarding text-input state due to serial");
+@@ -228,6 +399,15 @@ where
+         _dhandle: &wayland_server::DisplayHandle,
+         _data_init: &mut wayland_server::DataInit<'_, D>,
+     ) {
++        {
++            let mut inner = self.handle.inner.lock().unwrap();
++            inner.text_authority.invalidate();
++            if let Some(instance) = inner.instances.iter_mut().find(|i| i.instance == *resource) {
++                // Keep the context unavailable throughout a Commit's multiple
++                // subsystem calls. Only its successful completion clears this.
++                instance.pending_context = true;
++            }
++        }
+         // Always increment serial to not desync with clients.
+         if matches!(request, zwp_text_input_v3::Request::Commit) {
+             self.handle.increment_serial(resource);
+@@ -350,6 +530,13 @@ where
+                 self.input_method_handle.with_instance(|input_method| {
+                     input_method.done();
+                 });
++                // No IME lock is held here. A concurrent snapshot cannot see
++                // the new revision paired with the pre-Commit active context.
++                let mut inner = self.handle.inner.lock().unwrap();
++                inner.text_authority.invalidate();
++                if let Some(instance) = inner.instances.iter_mut().find(|i| i.instance == *resource) {
++                    instance.pending_context = false;
++                }
+             }
+             zwp_text_input_v3::Request::Destroy => {
+                 // Nothing to do
+@@ -362,6 +549,10 @@ where
+         let destroyed_id = text_input.id();
+         let deactivate_im = {
+             let mut inner = self.handle.inner.lock().unwrap();
++            inner.text_authority.invalidate();
++            if inner.active_text_input_id.as_ref() == Some(&destroyed_id) {
++                inner.active_text_input_id = None;
++            }
+             inner.instances.retain(|inst| inst.instance.id() != destroyed_id);
+             let destroyed_focused = inner
+                 .focus
+@@ -389,6 +580,7 @@ struct Instance {
+     instance: ZwpTextInputV3,
+     serial: u32,
+     pending_state: TextInputState,
++    pending_context: bool,
+ }
+ 
+ #[derive(Debug, Default)]
+@@ -399,3 +591,54 @@ struct TextInputState {
+     cursor_rectangle: Option<Rectangle<i32, Logical>>,
+     text_change_cause: Option<ChangeCause>,
+ }
++
++#[cfg(test)]
++mod authorized_text_tests {
++    use super::TextAuthority;
++
++    #[test]
++    fn authorized_text_revision_never_restores_or_wraps() {
++        let mut state = TextAuthority::default();
++        let initial = state.revision;
++        state.begin_batch(None);
++        state.finish_batch(false);
++        assert_ne!(state.revision, initial);
++        state.revision = Some(u64::MAX);
++        state.invalidate();
++        assert_eq!(state.revision, None);
++        state.begin_batch(Some(false));
++        state.finish_batch(false);
++        assert_eq!(state.revision, None);
++        assert!(!state.clean());
++    }
++
++    #[test]
++    fn authorized_text_preedit_survives_done_until_explicit_empty_done() {
++        let mut state = TextAuthority::default();
++        state.begin_batch(Some(true));
++        assert!(state.batch_dirty);
++        state.finish_batch(false);
++        assert!(state.preedit_active);
++        assert!(!state.batch_dirty);
++        state.begin_batch(None); // unrelated commit/delete is not preedit cancellation
++        state.finish_batch(false);
++        assert!(state.preedit_active);
++        state.begin_batch(Some(false));
++        assert!(state.preedit_active && state.batch_dirty);
++        state.finish_batch(false);
++        assert!(!state.preedit_active && !state.batch_dirty);
++        assert!(!state.clean(), "no real input method is never authorized");
++    }
++
++    #[test]
++    fn authorized_text_invalid_done_cannot_restore_clean_state() {
++        let mut state = TextAuthority::default();
++        state.begin_batch(Some(true));
++        state.finish_batch(true);
++        assert!(state.uncertain);
++        state.begin_batch(Some(false));
++        state.finish_batch(false);
++        assert!(state.uncertain);
++        assert!(!state.clean());
++    }
++}
+diff --git a/src/wayland/virtual_keyboard/input.rs b/src/wayland/virtual_keyboard/input.rs
+new file mode 100644
+index 0000000..218af51
+--- /dev/null
++++ b/src/wayland/virtual_keyboard/input.rs
+@@ -0,0 +1,202 @@
++//! [`InputBackend`] event types for virtual keyboard devices.
++
++use std::path::PathBuf;
++use std::sync::Arc;
++
++use wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
++use wayland_server::protocol::wl_seat::WlSeat;
++use wayland_server::{Client, Resource};
++
++use crate::backend::input::{self, InputBackend, InputTime, UnusedEvent};
++use crate::input::keyboard::KeyboardSource;
++
++use super::VirtualKeyboardData;
++
++/// Backend type identifying events from `zwp_virtual_keyboard_v1`.
++///
++/// This backend is never constructed since virtual keyboards are created by the
++/// client; only the associated event types are used.
++#[derive(Debug)]
++pub struct VirtualKeyboardBackend;
++
++impl InputBackend for VirtualKeyboardBackend {
++    type Device = VirtualKeyboardDevice;
++    type KeyboardKeyEvent = VirtualKeyboardKeyEvent;
++
++    type PointerAxisEvent = UnusedEvent;
++    type PointerButtonEvent = UnusedEvent;
++    type PointerMotionEvent = UnusedEvent;
++    type PointerMotionAbsoluteEvent = UnusedEvent;
++
++    type GestureSwipeBeginEvent = UnusedEvent;
++    type GestureSwipeUpdateEvent = UnusedEvent;
++    type GestureSwipeEndEvent = UnusedEvent;
++    type GesturePinchBeginEvent = UnusedEvent;
++    type GesturePinchUpdateEvent = UnusedEvent;
++    type GesturePinchEndEvent = UnusedEvent;
++    type GestureHoldBeginEvent = UnusedEvent;
++    type GestureHoldEndEvent = UnusedEvent;
++
++    type TouchDownEvent = UnusedEvent;
++    type TouchUpEvent = UnusedEvent;
++    type TouchMotionEvent = UnusedEvent;
++    type TouchCancelEvent = UnusedEvent;
++    type TouchFrameEvent = UnusedEvent;
++
++    type TabletToolAxisEvent = UnusedEvent;
++    type TabletToolProximityEvent = UnusedEvent;
++    type TabletToolTipEvent = UnusedEvent;
++    type TabletToolButtonEvent = UnusedEvent;
++
++    type SwitchToggleEvent = UnusedEvent;
++
++    type SpecialEvent = VirtualKeyboardSpecialEvent;
++}
++
++/// A keyboard device created by a `zwp_virtual_keyboard_v1` client.
++///
++/// The device is only actually added once the client has sent a keymap request,
++/// which may or may not carry a keymap (see [`Self::keymap`]).
++#[derive(Debug, Clone)]
++pub struct VirtualKeyboardDevice {
++    pub(super) keyboard: ZwpVirtualKeyboardV1,
++    pub(super) data: Arc<VirtualKeyboardData>,
++}
++
++impl PartialEq for VirtualKeyboardDevice {
++    fn eq(&self, other: &Self) -> bool {
++        self.keyboard == other.keyboard
++    }
++}
++
++impl Eq for VirtualKeyboardDevice {}
++
++impl std::hash::Hash for VirtualKeyboardDevice {
++    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++        self.keyboard.hash(state)
++    }
++}
++
++impl VirtualKeyboardDevice {
++    /// The seat this virtual keyboard was created for.
++    pub fn wl_seat(&self) -> &WlSeat {
++        &self.data.seat
++    }
++
++    /// The client that created this virtual keyboard, if it's still alive.
++    pub fn client(&self) -> Option<Client> {
++        self.keyboard.client()
++    }
++
++    /// The [`KeyboardSource`] for this device's key events.
++    ///
++    /// Pass this to `KeyboardHandle::input_from_source` so a key event sent for
++    /// a key already down isn't released prematurely (i.e., so it's released on
++    /// the last release rather than the first one).
++    pub fn source(&self) -> KeyboardSource {
++        self.data.source
++    }
++
++    /// The client's keymap, as `XKB_KEYMAP_FORMAT_TEXT_V1`.
++    ///
++    /// This device's keycodes must be processed using the keymap, which isn't
++    /// usually the default one, so it needs to be activated (e.g. with
++    /// [`KeyboardHandle::set_keymap_from_string`](crate::input::keyboard::KeyboardHandle::set_keymap_from_string))
++    /// before processing the device's key events.
++    ///
++    /// [`None`] when the client sent the `no_keymap` format, meaning its
++    /// keycodes are to be read with whatever keymap the seat already has, so
++    /// there is nothing to activate. Also [`None`] before the device is added.
++    pub fn keymap(&self) -> Option<Arc<str>> {
++        self.data.keymap.lock().unwrap().clone()
++    }
++}
++
++impl input::Device for VirtualKeyboardDevice {
++    fn id(&self) -> String {
++        format!("virtual-keyboard-{}", self.keyboard.id())
++    }
++
++    fn name(&self) -> String {
++        String::from("virtual keyboard")
++    }
++
++    fn has_capability(&self, capability: input::DeviceCapability) -> bool {
++        matches!(capability, input::DeviceCapability::Keyboard)
++    }
++
++    fn usb_id(&self) -> Option<(u32, u32)> {
++        None
++    }
++
++    fn syspath(&self) -> Option<PathBuf> {
++        None
++    }
++}
++
++/// A key event generated by a virtual keyboard.
++#[derive(Debug)]
++pub struct VirtualKeyboardKeyEvent {
++    pub(super) device: VirtualKeyboardDevice,
++    pub(super) time: u32,
++    pub(super) key: u32,
++    pub(super) state: input::KeyState,
++}
++
++impl input::Event<VirtualKeyboardBackend> for VirtualKeyboardKeyEvent {
++    fn time(&self) -> InputTime {
++        InputTime::from_millis(self.time)
++    }
++
++    fn device(&self) -> VirtualKeyboardDevice {
++        self.device.clone()
++    }
++}
++
++impl input::KeyboardKeyEvent<VirtualKeyboardBackend> for VirtualKeyboardKeyEvent {
++    fn key_code(&self) -> input::Keycode {
++        // Keycodes from the protocol are offset by 8 from raw xkb keycodes,
++        // matching `wl_keyboard` and evdev.
++        input::Keycode::from(self.key.saturating_add(8))
++    }
++
++    fn state(&self) -> input::KeyState {
++        self.state
++    }
++
++    fn count(&self) -> u32 {
++        1
++    }
++}
++
++/// Virtual keyboard requests that have no generic [`InputEvent`] equivalent.
++///
++/// [`InputEvent`]: crate::backend::input::InputEvent
++#[derive(Debug)]
++pub enum VirtualKeyboardSpecialEvent {
++    /// The client replaced the keymap of a device that was already added.
++    ///
++    /// [`VirtualKeyboardDevice::keymap`] now returns the new one.
++    KeymapChanged {
++        /// The virtual keyboard device
++        device: VirtualKeyboardDevice,
++    },
++    /// The client set the modifier state directly, rather than through key
++    /// presses.
++    ///
++    /// The masks are relative to the device's keymap (or the seat's, if it sent
++    /// no keymap) and must be applied only while that keymap is active, using
++    /// [`XkbContext::set_modifier_mask`](crate::input::keyboard::XkbContext::set_modifier_mask).
++    Modifiers {
++        /// The virtual keyboard device
++        device: VirtualKeyboardDevice,
++        /// Depressed (pressed) modifier mask
++        mods_depressed: u32,
++        /// Latched modifier mask
++        mods_latched: u32,
++        /// Locked modifier mask
++        mods_locked: u32,
++        /// Locked layout group index
++        group: u32,
++    },
++}
 diff --git a/src/wayland/virtual_keyboard/mod.rs b/src/wayland/virtual_keyboard/mod.rs
 index a803900..ccfd58d 100644
 --- a/src/wayland/virtual_keyboard/mod.rs
@@ -2205,6 +4731,222 @@ index a803900..ccfd58d 100644
 +
 +    Some(keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1))
 +}
+diff --git a/src/wayland/virtual_keyboard/virtual_keyboard_handle.rs b/src/wayland/virtual_keyboard/virtual_keyboard_handle.rs
+deleted file mode 100644
+index 40e3ee4..0000000
+--- a/src/wayland/virtual_keyboard/virtual_keyboard_handle.rs
++++ /dev/null
+@@ -1,210 +0,0 @@
+-use std::os::unix::io::OwnedFd;
+-use std::{
+-    fmt,
+-    sync::{Arc, Mutex},
+-};
+-
+-use tracing::debug;
+-use wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_v1::Error::NoKeymap;
+-use wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_v1::{
+-    self, ZwpVirtualKeyboardV1,
+-};
+-use wayland_server::{
+-    Client, DataInit, DisplayHandle, Resource,
+-    protocol::wl_keyboard::{KeyState, KeymapFormat},
+-};
+-use xkbcommon::xkb;
+-
+-use crate::input::keyboard::{KeyboardTarget, KeymapFile, ModifiersState};
+-use crate::{
+-    input::{Seat, SeatHandler},
+-    utils::SERIAL_COUNTER,
+-    wayland::{
+-        Dispatch2,
+-        seat::{WaylandFocus, keyboard::for_each_focused_kbds},
+-    },
+-};
+-
+-#[derive(Debug, Default)]
+-pub(crate) struct VirtualKeyboard {
+-    state: Option<VirtualKeyboardState>,
+-}
+-
+-struct VirtualKeyboardState {
+-    keymap: KeymapFile,
+-    mods: ModifiersState,
+-    state: xkb::State,
+-}
+-
+-impl fmt::Debug for VirtualKeyboardState {
+-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        f.debug_struct("VirtualKeyboardState")
+-            .field("keymap", &self.keymap)
+-            .field("mods", &self.mods)
+-            .field("state", &self.state.get_raw_ptr())
+-            .finish()
+-    }
+-}
+-
+-// This is OK because all parts of `xkb` will remain on the
+-// same thread
+-unsafe impl Send for VirtualKeyboard {}
+-
+-/// Handle to a virtual keyboard instance
+-#[derive(Debug, Clone, Default)]
+-pub(crate) struct VirtualKeyboardHandle {
+-    pub(crate) inner: Arc<Mutex<VirtualKeyboard>>,
+-}
+-
+-/// User data of ZwpVirtualKeyboardV1 object
+-pub struct VirtualKeyboardUserData<D: SeatHandler> {
+-    pub(super) handle: VirtualKeyboardHandle,
+-    pub(crate) seat: Seat<D>,
+-}
+-
+-impl<D: SeatHandler> fmt::Debug for VirtualKeyboardUserData<D> {
+-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        f.debug_struct("VirtualKeyboardUserData")
+-            .field("handle", &self.handle)
+-            .field("seat", &self.seat.arc)
+-            .finish()
+-    }
+-}
+-
+-impl<D> Dispatch2<ZwpVirtualKeyboardV1, D> for VirtualKeyboardUserData<D>
+-where
+-    D: SeatHandler + 'static,
+-    <D as SeatHandler>::KeyboardFocus: WaylandFocus,
+-{
+-    fn request(
+-        &self,
+-        user_data: &mut D,
+-        _client: &Client,
+-        virtual_keyboard: &ZwpVirtualKeyboardV1,
+-        request: zwp_virtual_keyboard_v1::Request,
+-        _dh: &DisplayHandle,
+-        _data_init: &mut DataInit<'_, D>,
+-    ) {
+-        match request {
+-            zwp_virtual_keyboard_v1::Request::Keymap { format, fd, size } => {
+-                update_keymap(self, format, fd, size as usize);
+-            }
+-            zwp_virtual_keyboard_v1::Request::Key { time, key, state } => {
+-                // Ensure keymap was initialized.
+-                let mut virtual_data = self.handle.inner.lock().unwrap();
+-                let vk_state = match virtual_data.state.as_mut() {
+-                    Some(vk_state) => vk_state,
+-                    None => {
+-                        virtual_keyboard.post_error(NoKeymap, "`key` sent before keymap.");
+-                        return;
+-                    }
+-                };
+-
+-                // Ensure virtual keyboard's keymap is active.
+-                let keyboard_handle = self.seat.get_keyboard().unwrap();
+-                let mut internal = keyboard_handle.arc.internal.lock().unwrap();
+-                let focus = internal.focus.as_mut().map(|(focus, _)| focus);
+-                keyboard_handle.send_keymap(user_data, &focus, &vk_state.keymap, vk_state.mods);
+-
+-                if let Some(wl_surface) = focus.and_then(|f| f.wl_surface()) {
+-                    for_each_focused_kbds(&self.seat, &wl_surface, |kbd| {
+-                        // This should be wl_keyboard::KeyState, but the protocol does not state
+-                        // the parameter is an enum.
+-                        let key_state = if state == 1 {
+-                            KeyState::Pressed
+-                        } else {
+-                            KeyState::Released
+-                        };
+-
+-                        kbd.key(SERIAL_COUNTER.next_serial().0, time, key, key_state);
+-                    });
+-                }
+-            }
+-            zwp_virtual_keyboard_v1::Request::Modifiers {
+-                mods_depressed,
+-                mods_latched,
+-                mods_locked,
+-                group,
+-            } => {
+-                // Ensure keymap was initialized.
+-                let mut virtual_data = self.handle.inner.lock().unwrap();
+-                let state = match virtual_data.state.as_mut() {
+-                    Some(state) => state,
+-                    None => {
+-                        virtual_keyboard.post_error(NoKeymap, "`modifiers` sent before keymap.");
+-                        return;
+-                    }
+-                };
+-
+-                // Update virtual keyboard's modifier state.
+-                state
+-                    .state
+-                    .update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+-                state.mods.update_with(&state.state);
+-
+-                // Ensure virtual keyboard's keymap is active.
+-                let keyboard_handle = self.seat.get_keyboard().unwrap();
+-                let mut internal = keyboard_handle.arc.internal.lock().unwrap();
+-                let focus = internal.focus.as_mut().map(|(focus, _)| focus);
+-                let keymap_changed =
+-                    keyboard_handle.send_keymap(user_data, &focus, &state.keymap, state.mods);
+-
+-                // Report modifiers change to all keyboards.
+-                if !keymap_changed {
+-                    if let Some(focus) = focus {
+-                        focus.modifiers(&self.seat, user_data, state.mods, SERIAL_COUNTER.next_serial());
+-                    }
+-                }
+-            }
+-            zwp_virtual_keyboard_v1::Request::Destroy => {
+-                // Nothing to do
+-            }
+-            _ => unreachable!(),
+-        }
+-    }
+-}
+-
+-/// Handle the zwp_virtual_keyboard_v1::keymap request.
+-///
+-/// The `true` returns when keymap was properly loaded.
+-fn update_keymap<D>(data: &VirtualKeyboardUserData<D>, format: u32, fd: OwnedFd, size: usize)
+-where
+-    D: SeatHandler + 'static,
+-{
+-    // Only libxkbcommon compatible keymaps are supported.
+-    if format != KeymapFormat::XkbV1 as u32 {
+-        debug!("Unsupported keymap format: {format:?}");
+-        return;
+-    }
+-
+-    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+-    // SAFETY: we can map the keymap into the memory.
+-    let new_keymap = match unsafe {
+-        xkb::Keymap::new_from_fd(
+-            &context,
+-            fd,
+-            size,
+-            xkb::KEYMAP_FORMAT_TEXT_V1,
+-            xkb::KEYMAP_COMPILE_NO_FLAGS,
+-        )
+-    } {
+-        Ok(Some(new_keymap)) => new_keymap,
+-        Ok(None) => {
+-            debug!("Invalid libxkbcommon keymap");
+-            return;
+-        }
+-        Err(err) => {
+-            debug!("Could not map the keymap: {err:?}");
+-            return;
+-        }
+-    };
+-
+-    // Store active virtual keyboard map.
+-    let mut inner = data.handle.inner.lock().unwrap();
+-    let mods = inner.state.take().map(|state| state.mods).unwrap_or_default();
+-    inner.state = Some(VirtualKeyboardState {
+-        mods,
+-        keymap: KeymapFile::new(&new_keymap),
+-        state: xkb::State::new(&new_keymap),
+-    });
+-}
 diff --git a/src/xwayland/xwm/mod.rs b/src/xwayland/xwm/mod.rs
 index 29e2f57..e744669 100644
 --- a/src/xwayland/xwm/mod.rs
