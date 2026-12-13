@@ -34,6 +34,7 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("@font:11", "Font · Sans 11"),
     ("@font:14", "Font · Sans 14"),
     ("@font:18", "Font · Sans 18 · large text"),
+    ("@font:20", "Font · Sans 20 · extra large"),
     ("@surface:0.85", "Surface opacity · 85% · text stays opaque"),
     ("@surface:0.95", "Surface opacity · 95% · text stays opaque"),
     ("@surface:1", "Surface opacity · 100% · authored coverage"),
@@ -82,6 +83,7 @@ pub(crate) fn changes_for_choice(choice: &str) -> Result<Vec<(String, Value)>, S
         "@font:11" => vec![("appearance.system_ui_font", json!("Sans 11"))],
         "@font:14" => vec![("appearance.system_ui_font", json!("Sans 14"))],
         "@font:18" => vec![("appearance.system_ui_font", json!("Sans 18"))],
+        "@font:20" => vec![("appearance.system_ui_font", json!("Sans 20"))],
         "@surface:0.85" => vec![("appearance.ui_surface_opacity", json!(0.85))],
         "@surface:0.95" => vec![("appearance.ui_surface_opacity", json!(0.95))],
         "@surface:1" => vec![("appearance.ui_surface_opacity", json!(1.0))],
@@ -208,6 +210,19 @@ impl ThemePreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extra_large_font_preset_reaches_the_supported_rendering_limit() {
+        let changes = changes_for_choice("@font:20").unwrap();
+        assert_eq!(
+            changes,
+            vec![("appearance.system_ui_font".to_string(), json!("Sans 20"))]
+        );
+        assert_eq!(
+            crate::backend::compositor_font::ui_font_pixel_size("Sans 20"),
+            32.0
+        );
+    }
+
     #[test]
     fn cancel_restores_only_the_revision_owned_by_the_preview() {
         let applied = Arc::new(Config::default());
