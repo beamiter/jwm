@@ -1567,7 +1567,7 @@ impl Engine {
         )
         .seqnum(seq)
         .build();
-        if !self.inner.pipeline.send_event(event) {
+        if !subtitle_timing::send_seek(&self.inner.pipeline, event, flushing) {
             return Err("Playback seek was rejected".into());
         }
         let mut control = self

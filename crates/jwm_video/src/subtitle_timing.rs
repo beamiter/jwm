@@ -143,6 +143,49 @@ fn parser(pad: &gst::Pad, delay: Arc<AtomicI64>) {
         },
     );
 }
+
+fn is_subparse(element: &gst::Element) -> bool {
+    element
+        .factory()
+        .is_some_and(|factory| factory.name() == "subparse")
+}
+
+// A flushing seek restarts the external subtitle source before subparse
+// finishes updating its time segment. Let events through, but hold the new
+// bytes until subparse can clip cues against the new segment.
+pub(super) fn send_seek(pipeline: &gst::Element, event: gst::Event, flushing: bool) -> bool {
+    let mut blocked = Vec::new();
+    if flushing
+        && pipeline
+            .property::<Option<String>>("current-suburi")
+            .is_some()
+        && let Some(bin) = pipeline.downcast_ref::<gst::Bin>()
+    {
+        for element in bin
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .filter(is_subparse)
+        {
+            if let Some(pad) = element.static_pad("sink")
+                && let Some(id) = pad.add_probe(
+                    gst::PadProbeType::BLOCK
+                        | gst::PadProbeType::BUFFER
+                        | gst::PadProbeType::BUFFER_LIST,
+                    |_, _| gst::PadProbeReturn::Ok,
+                )
+            {
+                blocked.push((pad, id));
+            }
+        }
+    }
+    let accepted = pipeline.send_event(event);
+    for (pad, id) in blocked {
+        pad.remove_probe(id);
+    }
+    accepted
+}
+
 pub(super) fn install(pipeline: &gst::Element, delay: Arc<AtomicI64>) {
     let Ok(bin) = pipeline.clone().dynamic_cast::<gst::Bin>() else {
         return;
@@ -152,9 +195,7 @@ pub(super) fn install(pipeline: &gst::Element, delay: Arc<AtomicI64>) {
         if element.is::<gst::Bin>() {
             return;
         }
-        let is_parser = element
-            .factory()
-            .is_some_and(|factory| factory.name() == "subparse");
+        let is_parser = is_subparse(element);
         let Some(pad) = element.static_pad(if is_parser { "src" } else { "text_sink" }) else {
             return;
         };

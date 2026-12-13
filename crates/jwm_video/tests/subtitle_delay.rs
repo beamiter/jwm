@@ -58,6 +58,9 @@ fn white(engine: &Engine, window: &gtk::Window) -> usize {
 }
 fn sample(engine: &Engine, window: &gtk::Window, time: f64) -> usize {
     engine.seek(time).unwrap();
+    displayed_pixels(engine, window, time)
+}
+fn displayed_pixels(engine: &Engine, window: &gtk::Window, time: f64) -> usize {
     until(engine, || {
         engine.is_paused()
             && engine
@@ -183,6 +186,13 @@ fn real_cue_pixels_follow_signed_delay_and_preserve_source_state() {
                         }
                     );
                 }
+            }
+            if source == &external {
+                // Check the reset itself. Seeking again could hide a cue
+                // clipped against the previous subtitle segment.
+                assert_eq!(sample(&engine, &window, 2.4), 0);
+                set_delay(&engine, 0.);
+                assert!(displayed_pixels(&engine, &window, 2.4) > 10);
             }
         }
         engine.select_subtitle(None).unwrap();
