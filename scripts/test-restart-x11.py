@@ -128,10 +128,7 @@ def run_case(binary, backend, compositor, triggers, windows, keep, case_timeout,
               "status": "failed", "steps": [], "stale_published_owner": stale_owner}
     wm_pid = None
     try:
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("JWM_", "OPENAI_", "PULSE_", "PIPEWIRE_"))
-               and key not in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
-                               "DBUS_SYSTEM_BUS_ADDRESS", "NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")}
+        env = FIXTURE.isolated_environment()
         for key, leaf in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
                           ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"), ("XDG_RUNTIME_DIR", "runtime")):
             (work / leaf).mkdir(mode=0o700)
@@ -149,11 +146,10 @@ def run_case(binary, backend, compositor, triggers, windows, keep, case_timeout,
         wallpaper = work / "wallpaper.png"
         png(wallpaper)
         for config in (work / "config/jwm").glob("config_*.toml"):
-            text = config.read_text()
+            text = FIXTURE.disable_desktop_shell(config.read_text())
             for section, key, literal, required in (
                     ("status_bar", "show_bar", "false", True),
                     ("status_bar", "name", json.dumps("/bin/true"), True),
-                    ("desktop_shell", "enabled", "false", False),
                     ("behavior", "compositor", str(compositor).lower(), True),
                     ("behavior", "wallpaper", json.dumps(str(wallpaper)), True),
                     ("behavior", "wallpaper_effect", '"off"', False)):
@@ -205,6 +201,11 @@ def run_case(binary, backend, compositor, triggers, windows, keep, case_timeout,
         def context():
             return FIXTURE.query(socket, "get_execution_context")
 
+        def verify_private_session():
+            shell = FIXTURE.query(socket, "get_desktop_shell")
+            if shell["host"].get("pid") is not None:
+                raise RuntimeError("unexpected Shell in private restart session")
+
         def wallpaper_ready(min_uploads=1):
             if compositor:
                 # A running compositor paints its own texture; by design it
@@ -249,6 +250,7 @@ def run_case(binary, backend, compositor, triggers, windows, keep, case_timeout,
             return state
 
         before = wait(context, "initial IPC")
+        verify_private_session()
         wm_pid = int(pid_file.read_text())
         wm_identity = identity(wm_pid)
         assert wm_identity is not None
@@ -434,6 +436,7 @@ def run_case(binary, backend, compositor, triggers, windows, keep, case_timeout,
                         "wallpaper": geometry, "outputs": prior_outputs, "native_focus": prior_focused_xid}
 
             report["steps"].append(wait(restored, f"{trigger} restart with native wallpaper"))
+            verify_private_session()
             report.pop("restart_probe", None)
             # A response immediately before a delayed BadPixmap/connection
             # failure is insufficient. Observe this same owner after settling.

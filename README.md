@@ -41,6 +41,10 @@ not a new tiling paradigm and not a feature-count race.
 - Tags, per-monitor state, overview/expose, display layout UI, screenshots,
   screen/audio recording, session restore, gestures, accessibility filters,
   HDR/VRR/color-management plumbing, and direct-scanout diagnostics.
+- [Frame pacing and presentation](docs/wayland/frame-pacing.md) with
+  per-output KMS completion timings, experimental mixed-refresh scheduling
+  and opt-in asynchronous flips. Both X11 backends follow RandR refresh
+  changes and report [swap and input timings](docs/performance.md).
 - [Music and video playback](docs/media-playback.md) from the Shell Hub, with
   searchable local libraries, playlists, a native player window, and shared
   media keys / now-playing controls (`mpv` runtime).

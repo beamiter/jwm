@@ -1,0 +1,345 @@
+#!/bin/sh
+# PID 1 of the disposable test-virtual-kms.py initramfs only.
+[ "$$" -eq 1 ] && [ -f /jwm-test-guest ] || exit 1
+export PATH=/bin:/sbin:/usr/bin
+/bin/busybox --install -s /bin
+finish() {
+    echo "JWM_EXIT $?"
+    for f in /client.log /wm.log /seat.log; do [ ! -f "$f" ] || tail -n 36 "$f"; done
+    if test -f /wm.log; then
+        grep -E 'queue DRM frame|KMS re-init failed|connector refresh failed|Failed to drop drm master' /wm.log || true
+    fi
+    poweroff -f
+}
+trap finish EXIT
+set -eu
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm /run/udev /run/user/0
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o size=256m tmpfs /dev/shm
+chmod 700 /run/user/0
+ln -s /proc/self/fd /dev/fd
+ln -s /proc/self/fd/0 /dev/stdin
+export HOME=/root XDG_CONFIG_HOME=/root/.config XDG_RUNTIME_DIR=/run/user/0 XDG_PICTURES_DIR=/pics XDG_SESSION_TYPE=wayland
+export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu
+export LIBSEAT_BACKEND=seatd SEATD_VTBOUND=1 JWM_DRM_DEVICE=/dev/dri/card0
+export RUST_LOG=info RUST_BACKTRACE=1 LP_NUM_THREADS=3 LIBGL_ALWAYS_SOFTWARE=1
+while read -r module; do insmod "$module"; done < /modules
+systemd-udevd --daemon --resolve-names=never
+udevadm trigger --action=add --subsystem-match=drm
+udevadm trigger --action=add --subsystem-match=input
+udevadm settle --timeout=5
+seatd -l info >/seat.log 2>&1 &
+
+dual=false
+if grep -qw jwm_dual /proc/cmdline; then dual=true; fi
+jwm --backend wayland-udev --gen-config
+config="$XDG_CONFIG_HOME/jwm/config_wayland.toml"
+sed -i -e 's|^wallpaper = .*|wallpaper = ""|' \
+    -e '/^\[status_bar\]$/,/^\[/{s|^name = .*|name = "/bin/true"|;s/^show_bar = true/show_bar = false/;}' "$config"
+if grep -q '^\[desktop_shell\]$' "$config"; then
+    sed -i '/^\[desktop_shell\]$/,/^\[/s/^enabled = true/enabled = false/' "$config"
+else
+    printf '\n[desktop_shell]\nenabled = false\n' >> "$config"
+fi
+if $dual; then
+    export JWM_DMABUF=1 JWM_DMABUF_FEEDBACK=1
+    sed -i -e '/^\[behavior\]$/a wayland_mixed_refresh = true' \
+        -e '/^\[behavior\]$/a wayland_allow_async_flip = true' \
+        -e 's/^wlr_output_mgmt_allow_modeset = false/wlr_output_mgmt_allow_modeset = true/' "$config"
+fi
+jwm --backend wayland-udev --check-config
+jwm --backend wayland-udev >/wm.log 2>&1 &
+wm=$!
+i=0
+while [ ! -S "$XDG_RUNTIME_DIR/jwm-ipc.sock" ]; do
+    kill -0 "$wm"
+    i=$((i+1))
+    [ "$i" -lt 150 ] || exit 1
+    sleep .1
+done
+sleep 1
+WAYLAND_DISPLAY=
+for socket in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+    if [ -S "$socket" ]; then
+        WAYLAND_DISPLAY=$(basename "$socket")
+        break
+    fi
+done
+export WAYLAND_DISPLAY
+test -n "$WAYLAND_DISPLAY"
+
+report() {
+    echo "JWM_BEGIN $1"
+    shift
+    "$@"
+    echo "JWM_END"
+}
+step() {
+    echo "JWM_STEP $1"
+    read -r ack
+    [ "$ack" = go ]
+}
+status() {
+    # A transition can still be in flight on the slower output after the
+    # primary has settled. Require two idle samples with the same queue
+    # counts. The host still checks every completion, error and generation.
+    i=0
+    previous=
+    while :; do
+        jwm-tool wayland-status --json >/current-status
+        current=$(awk -v direct="${2:-no}" '
+            /^    "direct_scanout": \{/ { in_route=1; next }
+            in_route { active = /"active": true/; in_route=0 }
+            /"any_frame_pending": false/ { ready=1 }
+            /"(frame_pending|redraw_deferred)": true/ { busy=1 }
+            /"queued": [0-9]+/ { queues = queues " " $2 }
+            END { if (ready && !busy && (direct != "yes" || active)) print queues }
+        ' /current-status)
+        if [ -n "$current" ] && [ "$current" = "$previous" ]; then
+            report "$1" cat /current-status
+            return
+        fi
+        previous=$current
+        i=$((i+1))
+        [ "$i" -lt 100 ] || { cat /current-status; exit 1; }
+        sleep .1
+    done
+}
+wait_for_scanout() {
+    # A screenshot toast can temporarily keep the entire scene composited.
+    status "$1" yes
+}
+capture() {
+    report "${1}capture" jwm-tool msg screenshot_fullscreen
+    i=0
+    while ! test -s /pics/screenshot-*.png; do
+        i=$((i+1))
+        [ "$i" -lt 100 ] || exit 1
+        sleep .1
+    done
+    sleep .3
+    report "${1}png" base64 /pics/screenshot-*.png
+    rm /pics/screenshot-*.png
+}
+switch_vt() {
+    test "$(cat /sys/class/tty/tty0/active)" = tty1
+    chvt 2 </dev/tty0
+    sleep 1
+    test "$(cat /sys/class/tty/tty0/active)" = tty2
+    chvt 1 </dev/tty0
+}
+recover_primary() {
+    # Keep one client buffer attached across two independent lifetime changes.
+    switch_vt
+    sleep 2
+    test "$(cat /sys/class/tty/tty0/active)" = tty1
+    status recovery_vt
+    step recovery_vt
+    step unplug
+    sleep 2
+    status recovery_unplugged
+    step recovery_unplugged
+    step plug
+    sleep 2
+    status recovery_plugged
+    step recovery_plugged
+    change recovery_reset --output Virtual-2 --mode 1280x768 --pos 1024,0
+    step back
+    sleep 1
+    wait_for_scanout recovery_restored
+    step recovery_restored
+}
+dma_stream() {
+    phase=$1
+    frames=$2
+    shift 2
+    export JWM_TEST_EVENT_LOG="/$phase.log"
+    if [ "$phase" != composed ]; then
+        mkfifo "/$phase.resume"
+        exec 3<>"/$phase.resume"
+        set -- --pause-after 24 "$@"
+    else
+        exec 3</dev/null
+    fi
+    native_shell_client --fullscreen --title JwmDma --color 2020ef \
+        --dmabuf-probe /dev/dri/card0 --frames "$frames" --async-hint "$@" <&3 3<&- >/client.log 2>&1 &
+    client=$!
+    # Native pointer enter is driven by actual guest input. In the first
+    # run the pointer remains visible, in subsequent runs the client hides it.
+    i=0
+    while ! grep -q ' dma_commit 2 ' "$JWM_TEST_EVENT_LOG" 2>/dev/null; do
+        kill -0 "$client"
+        i=$((i+1))
+        [ "$i" -lt 150 ] || exit 1
+        sleep .1
+    done
+    if [ "$phase" != composed ]; then
+        if [ "$phase" = dma ]; then step back; else step move; fi
+        i=0
+        while ! grep -q ' paused 24$' "$JWM_TEST_EVENT_LOG"; do
+            kill -0 "$client"
+            i=$((i+1))
+            [ "$i" -lt 200 ] || exit 1
+            sleep .1
+        done
+        sleep .6
+        wait_for_scanout "${phase}_ready"
+        step "${phase}_first"
+        if [ "$phase" = dma ]; then
+            jwm-tool perf kms --seconds 6 --require-direct >/dma-timing &
+            probe=$!
+            sleep .5
+        else
+            recover_primary
+        fi
+        echo go >&3
+    else
+        step move
+    fi
+    exec 3<&-
+    i=0
+    while ! grep -q " dma_presented $frames " "$JWM_TEST_EVENT_LOG"; do
+        kill -0 "$client"
+        i=$((i+1))
+        [ "$i" -lt 300 ] || exit 1
+        sleep .1
+    done
+    sleep .5
+    report "${phase}_events" cat "$JWM_TEST_EVENT_LOG"
+    status "$phase"
+}
+close_client() {
+    jwm-tool msg killclient
+    wait "$client"
+    sleep .5
+}
+change() {
+    label=$1
+    shift
+    wlr-randr "$@"
+    sleep .8
+    status "$label"
+    step "$label"
+}
+if $dual; then
+    wlr-randr --output Virtual-2 --mode 1280x768
+    sleep .8
+fi
+status before
+report empty jwm-tool perf kms --seconds 2
+native_shell_client --fullscreen --title JwmKms --color 2020ef --cursor-probe --async-hint >/client.log 2>&1 &
+client=$!
+sleep 2
+step blue
+status mapped
+report idle jwm-tool perf kms --seconds 2
+step move
+sleep .5
+step visible
+jwm-tool perf kms --seconds 4 --require-async > /motion 2>/motion-error &
+probe=$!
+sleep .5
+step motion
+# A wl_shm client cannot supply an async primary framebuffer. The CLI
+# must fail the requirement while still returning the measured JSON.
+if wait "$probe"; then exit 1; fi
+grep -q 'No newly queued asynchronous flip' /motion-error
+report motion cat /motion
+if $dual; then
+    step to_second
+    sleep .6
+    step second
+    step back
+    sleep .6
+    step primary
+fi
+step hide
+sleep .5
+step hidden
+report away jwm-tool msg view --args '{"value":2}'
+sleep 1
+step empty
+report return jwm-tool msg view --args '{"value":1}'
+sleep 1
+step restored
+if $dual; then
+    # The final mode matches the initial mode and the sampled primary
+    # never changed. The secondary's intervening modesets still invalidate
+    # the measurement, even when --output filters it out of the report.
+    jwm-tool perf kms --seconds 10 --output Virtual-1 >/mode-cycle 2>/mode-cycle-error &
+    probe=$!
+    sleep .5
+    for size in 800x600 1360x768 1280x768; do
+        change "$size" --output Virtual-2 --mode "$size"
+    done
+    if wait "$probe"; then exit 1; fi
+    grep -q 'Virtual-2 changed mode during measurement' /mode-cycle-error
+    change off --output Virtual-2 --off
+    change on --output Virtual-2 --on --mode 1280x768 --pos 1024,0
+    change small --output Virtual-1 --mode 800x600 --output Virtual-2 --pos 800,0
+    # A connector removal is different from a soft disable. Keep the primary
+    # on a non-preferred mode, and span the unplug with a timing measurement.
+    jwm-tool perf kms --seconds 3 >/crossing 2>/crossing-error &
+    probe=$!
+    sleep .5
+    step unplug
+    if wait "$probe"; then exit 1; fi
+    grep -q 'KMS outputs changed during measurement' /crossing-error
+    status unplugged
+    step unplugged
+    step plug
+    sleep 2
+    status plugged
+    step plugged
+    change reset --output Virtual-1 --mode 1024x768@74.993Hz --output Virtual-2 --mode 1280x768 --pos 1024,0
+fi
+# The serial console is independent of the guest virtual terminals. Verify
+# the kernel actually switched, then check delivery after reacquiring KMS.
+status pre_vt
+jwm-tool perf kms --seconds 5 >/vt-timing 2>/vt-error &
+probe=$!
+sleep .6
+switch_vt
+if wait "$probe"; then exit 1; fi
+grep -q 'KMS session or presentation settings changed during measurement' /vt-error
+test "$(cat /sys/class/tty/tty0/active)" = tty1
+status post_vt
+step vt
+report away_vt jwm-tool msg view --args '{"value":2}'
+sleep 1
+step dark_vt
+report return_vt jwm-tool msg view --args '{"value":1}'
+sleep 1
+step blue_vt
+status final_vt
+capture ""
+status after
+close_client
+status released
+if $dual; then
+    dma_stream composed 24 --keep-pointer
+    close_client
+    dma_stream dma 144
+    wait "$probe"
+    report dma_timing cat /dma-timing
+    step dma_visible
+    capture dma_
+    step to_second
+    sleep .6
+    status dma_unfocused
+    step back
+    sleep .6
+    wait_for_scanout dma_restored
+    step dma_again
+    close_client
+    status dma_released
+    dma_stream recovery 84
+    step recovery_final
+    close_client
+    status recovery_released
+fi
+jwm-tool msg quit
+wait "$wm"

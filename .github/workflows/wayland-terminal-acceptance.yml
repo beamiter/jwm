@@ -85,10 +85,10 @@ jobs:
           for filter in nested_exit_geometry nested_terminal_visual native_visual_hook promotion_is_visual_only; do
             cargo test --locked --release --no-default-features --features backend-wayland-nested --lib "$filter"
           done
-      - name: Real native pixels and stationary-pointer handoff
+      - name: Real native pixels, client cursors and stationary-pointer handoff
         timeout-minutes: 5
         run: |
-          python3 scripts/test-terminal-exit-wayland.py --backend '${{ matrix.backend }}' --bin-dir target/release --client-bin crates/jwm_shell/target/debug/examples/native_shell_client --evidence-dir artifacts/native-wayland-terminal --diagnose
+          python3 scripts/test-terminal-exit-wayland.py --backend '${{ matrix.backend }}' --bin-dir target/release --client-bin crates/jwm_shell/target/debug/examples/native_shell_client --evidence-dir artifacts/native-wayland-terminal --diagnose --check-cursor
       - name: Drive Files into a real Wayland terminal
         timeout-minutes: 5
         run: |

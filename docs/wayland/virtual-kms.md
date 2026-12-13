@@ -1,0 +1,114 @@
+# Virtual KMS regression check
+
+Use this opt-in check to exercise `wayland-udev` without taking over a login
+session. It boots Linux in KVM with a virtio GPU, virtual tablet and keyboard.
+The guest runs real seatd, udev, libinput, DRM/KMS, Mesa software rendering,
+JWM and a native Wayland client. No host disk, GPU, input device or network is
+assigned to the VM. The host runner uses a private session bus, temporary home
+and initramfs. Never run the guest `init` script on the host.
+
+## Run
+
+The runner targets an x86-64 Ubuntu 24.04 compatible userspace. It needs
+read/write access to `/dev/kvm`, a readable `/boot/vmlinuz-RELEASE`, matching
+modules in `/lib/modules/RELEASE`, and about 3 GiB of available RAM plus space
+for a temporary initramfs. Use a kernel configured for virtio PCI, DRM, input,
+virtual terminals and zstd initramfs. The builder reads module dependencies with
+`modprobe --show-depends`. Only guest PID 1 inserts modules.
+
+The tested setup used Linux 6.14, QEMU 8.2 with the D-Bus display module,
+SeaBIOS, seatd 0.8, wlr-randr 0.3, a static BusyBox, udev, Xwayland, xkbcomp,
+libinput, DejaVu fonts, Mesa EGL/GBM and the software DRI drivers. Host tools
+include Python 3.11+ with Pillow, Bash, cpio, zstd, kmod, dbus-daemon and
+gdbus. Use trusted builds and system libraries, as the initramfs builder
+resolves dynamic dependencies with `ldd`.
+
+```sh
+cargo build --locked --release --bin jwm --bin jwm-tool
+cargo build --locked --manifest-path crates/jwm_shell/Cargo.toml --example native_shell_client
+python3 scripts/test-virtual-kms.py --kernel-release 6.14.0-37-generic \
+  --evidence-dir artifacts/kms-$(date +%s)
+```
+
+Select a locally available kernel release. It defaults to `uname -r`.
+The evidence directory must be new. Use `--bin-dir` and `--client` for custom
+targets. If QEMU, SeaBIOS, seatd and wlr-randr were extracted from distribution
+packages into a temporary directory, pass its root via `--tools-prefix`.
+The runner expects the standard `usr/bin`, `usr/sbin`, `usr/share` and
+`usr/lib/x86_64-linux-gnu` layout beneath that directory. It installs nothing.
+Use `--topology single` to skip the second boot.
+
+## What passes
+
+- The single-output guest uses the default presentation policy. The dual
+  guest uses QEMU's [D-Bus display interface](https://www.qemu.org/docs/master/interop/dbus-display.html)
+  to attach a second console. It opts into mixed refresh, async flip attempts
+  and modesetting only in its own generated configuration. The mode fixture expects a primary
+  1024×768 at 74.993 Hz and a secondary 1280×768 at 59.870 Hz on virtio.
+- Two idle windows of two seconds each produce no submissions, first on an
+  empty desktop and then with a fullscreen client. A four-second sample
+  includes 75 injected motions over that client. The active head must complete
+  flips while reusing the desktop. The other head must do neither. Coalescing
+  can cause fewer than 75 completions. The fixture checks queue accounting,
+  stale events, errors, refresh units and timings in all three windows.
+- The client commits a real asynchronous presentation hint on its shared
+  memory surface. It must appear on the correct head and be removed on
+  disconnect. On this fixture flips must stay synchronous. The
+  `perf kms --require-async` process must return a nonzero status, a reason
+  and a complete machine-readable report.
+- QMP screenshots independently verify the 24×18 client cursor, its hotspot,
+  hiding, tag changes, inactive monitor and cursor ownership across a seam.
+  The compositor screenshot is checked against the restored solid client.
+- In the dual guest, wlr-randr shrinks and grows the secondary, moves it as
+  the primary changes size, restores both heads and disables and re-enables
+  the secondary. Each transaction must succeed with the expected layout and
+  pixels.
+- The dual guest holds the primary at a non-preferred 800×600 while the
+  host disconnects and reconnects the secondary via `SetUIInfo`. This
+  exercises a kernel connector event. The primary must keep its generation
+  and continue presenting. The secondary must leave both the output list
+  and the timing report, then return with a new generation at 1280×720.
+  Captures from both consoles verify the sizes and every pixel before and
+  after restoring the original layout. A `perf kms` sample spanning the
+  unplug must refuse the changed output set.
+- In both guests the VT-bound seat switches from tty1 to tty2 and back.
+  The serial test driver checks the guest kernel's active terminal, the new
+  KMS session clock, mode and generation of each head, refusal of a timing
+  sample spanning the switch, and successful delivery of fresh frames after
+  returning. The client must still cover the primary when returning to its
+  tag. Both the client and compositor must exit cleanly.
+- The dual guest enables DMA-BUF import and feedback in its own environment.
+  The client rotates three immutable XRGB8888 buffers from the guest DRM
+  node and reserves a fourth color for the final commit. A visible pointer
+  keeps the first run in composition for 24 commits. A second client hides
+  the pointer and pauses after 24 warmup commits. Once the primary is
+  confirmed, the guest resumes the stream for exactly 120 more commits.
+  All 120 must receive zero-copy feedback, complete on the primary and skip
+  desktop redraw. The secondary must make no submissions in this interval.
+  Each commit, including warmup, must have exactly one terminal callback.
+  The initial resize and focus transitions can discard buffers.
+- The final buffer color must match both QMP and JWM screenshots. Moving
+  focus to the other display and back must retire and restore direct
+  presentation. A screenshot notification can temporarily hold the scene
+  in composition during that transition. The fixed six-second timing sample
+  is separate from the count-based check and may capture part of the stream.
+- A third client holds one of its DMA-BUFs across a VT switch and a secondary
+  unplug and replug. The primary framebuffer must remain visible and the
+  output lifetimes must match the hardware transitions. That same client
+  must then advance another 60 direct frames without touching the secondary.
+  Disconnecting it must retire the active scanout.
+
+The guest changes the secondary's mode three times and returns to the
+original resolution and refresh rate. A concurrent measurement filtered to
+the primary must reject that interval. Only the secondary's `modesets`
+counter may advance.
+
+After a transition, status snapshots require two consecutive samples with
+no outstanding or deferred frames and unchanged per-head queue counts.
+The host checks that every queued frame completed on the expected output.
+Inspect `summary.json`, `inputs.json`, the per-boot PNGs, IPC snapshots and
+`serial.log`. A timeout, broken guest or unexpected pixel fails the run.
+Virtual results provide regression evidence only. They cannot establish
+physical panel behavior, hardware cursor use, async acceptance, VRR, HDR,
+hardware VT recovery or input-to-photon latency. See the [hardware gate](../hardware-validation.md)
+and [presentation diagnostics](frame-pacing.md).
