@@ -1,4 +1,4 @@
-Confirm current-master Glass controls at compact X11 size
+name: Confirm current-master Glass controls at compact X11 size
 on:
   pull_request:
     paths:
@@ -39,7 +39,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/integrated-glass-x11-narrow.yml scripts/probe-native-dnd-narrow.py)"
-          test "$(git show -s --format=%P HEAD)" = "ad79bfc7d94c935885ab04fac1adc9362060e8a1 0088139bd453dcd903ece283a26ae51b04c622f7"
+          test "$(git show -s --format=%P HEAD)" = "1d5b48653b14bc3c77b5754f15b7ee1e44090a15 0088139bd453dcd903ece283a26ae51b04c622f7"
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
           product="$RUNNER_TEMP/glass-x11-product"
           target="$RUNNER_TEMP/glass-x11-target"
