@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git show -s --format=%P HEAD)" = "1d0002e7a30d0c9503dc5688f71580f9cea450f0"
+          test "$(git show -s --format=%P HEAD)" = "ae6a36a45c42249ea90dc461787a1a058ae1b17e"
           git merge-base --is-ancestor "0088139bd453dcd903ece283a26ae51b04c622f7" HEAD
           test "$(git diff --name-only "09ef664cb59f9d65e3acc560da585654e9cb0b52" HEAD)" = "$(printf '%s\n' '.github/workflows/glass-dual-native-layout.yml' 'scripts/fixtures/private-glass-evdev.py' 'scripts/probe-native-dual-glass.py')"
           git merge-base --is-ancestor "26e1625fb32558ab3e8e408ce058f07a6520916d" HEAD

@@ -466,18 +466,26 @@ def exercise_volume_drag(head, screenshot, receipt, state_file):
     try:
         first = level_after(1)
         assert abs(first["level"]-press_expected) <= 3, (press_expected,first)
-        move_relative(round((goal(81)-x)*.68),0)
+        # A settled one-axis packet traversed about 0.8 pixels/unit in
+        # the previous native proof. Keep a single packet and judge the
+        # resulting cursor from pixels, not this aiming multiplier.
+        request_x=max(1,min(102,round((goal(81)-x)*1.13)))
+        private_move(request_x,0)
         last = level_after(2)
         end_x,end_y=visible_tip("volume-held")
         end_expected = round(100*(end_x-left)/width)
-        assert 72 <= end_expected <= 92 and abs(end_y-y) <= 3, (end_x,end_y,end_expected)
-        assert abs(last["level"]-end_expected) <= 3, (end_expected,last)
+        (out/"volume-held-receipt.json").write_text(json.dumps(
+            {"start":[x,y],"end":[end_x,end_y],"request_x":request_x,"expected":end_expected,
+             "press":first,"held":last},indent=2))
     finally:
         private_input("release")
-    time.sleep(.65)
-    settled = json.loads(state_file.read_text())
+        time.sleep(.65)
+        settled = json.loads(state_file.read_text())
+        (out/"volume-release-state.json").write_text(json.dumps(settled,indent=2))
     assert settled == last, ("release emitted another write", last, settled)
     command("grim","-s","1.5","-o",head,str(out/f"{head}-volume-released.png"))
+    assert 72 <= end_expected <= 92 and abs(end_y-y) <= 3, (end_x,end_y,end_expected,last)
+    assert abs(last["level"]-end_expected) <= 3, (end_expected,last)
     return {"rail": [left,right,rail_y],"screen_cursor_at_press":[x,y],"screen_cursor_while_held":[end_x,end_y],
             "observed_rail_band":rail_band,"expected_from_measured_press":press_expected,
             "expected_from_measured_drag":end_expected,"press":first,"drag":last,"released":settled,"release_duplicate_writes":0}
