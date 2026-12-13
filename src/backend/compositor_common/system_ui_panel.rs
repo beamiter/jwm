@@ -294,6 +294,63 @@ pub(crate) struct PanelContents {
     pub(crate) fixed_items_clip: Option<Rect>,
 }
 
+/// Glass geometry and the exact span whose old block-glyph ink it replaces.
+pub(crate) struct ControlGlass {
+    pub(crate) track: Rect,
+    pub(crate) fill: Option<Rect>,
+    pub(crate) thumb: Rect,
+    pub(crate) ink_cutout: Rect,
+}
+
+/// Keep the surrounding text and any inherited clip; only this row's rail
+/// becomes native geometry. For all other rows this remains a single draw.
+fn exclude_rail_ink(outer: Rect, mask: Rect) -> [Option<Rect>; 4] {
+    let Some([x, y, w, h]) = clip_rect(mask, outer) else {
+        return [Some(outer), None, None, None];
+    };
+    let [ox, oy, ow, oh] = outer;
+    [
+        [ox, oy, ow, y - oy],
+        [ox, y + h, ow, oy + oh - y - h],
+        [ox, y, x - ox, h],
+        [x + w, y, ox + ow - x - w, h],
+    ]
+    .map(|rect| (rect[2] > 0.0 && rect[3] > 0.0).then_some(rect))
+}
+
+/// At most two rails. No rail in this texture pass means one unchanged draw.
+pub(crate) fn control_text_clips(
+    texture: Rect,
+    clip: Option<Rect>,
+    cutouts: [Option<Rect>; 2],
+) -> impl Iterator<Item = Option<Rect>> {
+    let outer = clip.unwrap_or(texture);
+    let mut visible = [None; 16];
+    let mut count = 1;
+    if cutouts
+        .into_iter()
+        .flatten()
+        .any(|mask| clip_rect(mask, outer).is_some())
+    {
+        visible[0] = Some(Some(outer));
+        for mask in cutouts.into_iter().flatten() {
+            let mut next = [None; 16];
+            let mut used = 0;
+            for region in visible.into_iter().take(count).flatten().flatten() {
+                for rect in exclude_rail_ink(region, mask).into_iter().flatten() {
+                    next[used] = Some(Some(rect));
+                    used += 1;
+                }
+            }
+            visible = next;
+            count = used;
+        }
+    } else {
+        visible[0] = Some(clip);
+    }
+    visible.into_iter().take(count).flatten()
+}
+
 impl PanelContents {
     /// Origin/clip for a texture row; status rows follow the clipped list.
     pub(crate) fn row_origin(&self, row: usize) -> Option<([f32; 2], Option<Rect>)> {
@@ -308,6 +365,81 @@ impl PanelContents {
             origin[1] -= view.rows.saturating_sub(view.visible_rows) as f32 * self.row_height;
             Some((origin, self.fixed_items_clip))
         }
+    }
+
+    /// Add a decorative switch only within a complete visible label row.
+    pub(crate) fn dnd_track(&self, card: Rect, row: usize, text_width: u32) -> Option<Rect> {
+        let (origin, clip) = self.row_origin(row)?;
+        let row_y = origin[1] + TEXT_PAD + row as f32 * self.row_height;
+        const WIDTH: f32 = 34.0;
+        const HEIGHT: f32 = 17.0;
+        // Keep the switch with its text, rather than across a wide panel.
+        let x = origin[0] + text_width as f32 + 12.0;
+        let right_limit = card[0] + card[2] - 18.0;
+        let track = [x, row_y + (self.row_height - HEIGHT) * 0.5, WIDTH, HEIGHT];
+        if self.row_height < HEIGHT
+            || x + WIDTH > right_limit
+            || !track.into_iter().all(f32::is_finite)
+            || clip_rect(track, card) != Some(track)
+            || clip.is_some_and(|bounds| {
+                let full_row = [x, row_y, WIDTH, self.row_height];
+                clip_rect(full_row, bounds) != Some(full_row)
+            })
+        {
+            return None;
+        }
+        Some(track)
+    }
+
+    /// A guard or partially clipped row keeps its text rail. Do not replace
+    /// any ink until a complete visual control can fit inside the panel.
+    pub(crate) fn control_glass(
+        &self,
+        card: Rect,
+        rail: crate::backend::api::SystemUiControlRail,
+        motion_enabled: bool,
+    ) -> Option<ControlGlass> {
+        let (origin, clip) = self.row_origin(rail.row)?;
+        let [start, width] = rail.span;
+        let x = origin[0] + start;
+        let row_y = origin[1] + TEXT_PAD + rail.row as f32 * self.row_height;
+        let left = (x - 1.0).floor();
+        let right = (x + width + 1.0).ceil();
+        // On native Wayland, legacy Volume and Brightness block glyphs
+        // both leave antialias ink one pixel above the raster row.
+        let top = row_y.round() - 1.0;
+        let bottom = (row_y + self.row_height).round();
+        let admitted_ink = [left, top, right - left, bottom - top];
+        if !admitted_ink.into_iter().all(f32::is_finite)
+            || width < 14.0
+            || self.row_height < 14.0
+            || clip_rect(admitted_ink, card) != Some(admitted_ink)
+            || clip.is_some_and(|bounds| clip_rect(admitted_ink, bounds) != Some(admitted_ink))
+        {
+            return None;
+        }
+        // At compact font sizes the rasterized legacy rail can also spill one
+        // two antialias pixels below its row. Extend only the mask, not the hit
+        // area or the full-row admission, and never mask outside that pass.
+        let compact_bleed = if self.row_height < 18.0 { 2.0 } else { 0.0 };
+        let extended = [left, top, right - left, bottom - top + compact_bleed];
+        let ink_cutout = clip_rect(extended, card)
+            .and_then(|mask| clip.map_or(Some(mask), |bounds| clip_rect(mask, bounds)))?;
+        let level = f32::from(rail.percent.min(100)) / 100.0;
+        let center_y = (row_y + self.row_height * 0.5).round();
+        let fill = width * level;
+        let size = if rail.pressed && motion_enabled {
+            12.0
+        } else {
+            14.0
+        };
+        let thumb_x = (x + fill - size * 0.5).clamp(x, x + width - size);
+        Some(ControlGlass {
+            track: [x, center_y - 3.0, width, 6.0],
+            fill: (fill >= 2.0).then_some([x, center_y - 3.0, fill, 6.0]),
+            thumb: [thumb_x, center_y - size * 0.5, size, size],
+            ink_cutout,
+        })
     }
 
     pub(crate) fn texture_passes(&self) -> Vec<([f32; 2], Option<Rect>)> {
@@ -339,6 +471,133 @@ impl PanelContents {
 }
 
 /// Thumb origin for a drag at fraction `t` of `track`.
+#[test]
+fn dnd_switch_decoration_stays_in_its_row_and_leaves_room_for_text() {
+    let layout = PanelContents {
+        items: Some([20.0, 20.0]),
+        row_height: 18.0,
+        ..PanelContents::default()
+    };
+    let card = [10.0, 10.0, 220.0, 80.0];
+    let track = layout.dnd_track(card, 1, 140).unwrap();
+    assert_eq!(track[0], 172.0);
+    // Adding card width must not move a switch away from its label.
+    assert_eq!(
+        layout.dnd_track([10.0, 10.0, 600.0, 80.0], 1, 140),
+        Some(track)
+    );
+    assert_eq!(track[2..], [34.0, 17.0]);
+    assert!(layout.dnd_track(card, 1, 151).is_none());
+    assert!(layout.dnd_track(card, 8, 140).is_none());
+    let compact = PanelContents {
+        items: Some([20.0, 20.0]),
+        row_height: 16.0,
+        ..PanelContents::default()
+    };
+    assert!(compact.dnd_track(card, 1, 140).is_none());
+}
+
+#[test]
+fn brightness_glass_stays_in_its_rail_and_respects_reduced_motion() {
+    use crate::backend::api::SystemUiControlRail;
+
+    let layout = PanelContents {
+        items: Some([10.0, 20.0]),
+        row_height: 18.0,
+        ..PanelContents::default()
+    };
+    let rail = SystemUiControlRail {
+        row: 1,
+        span: [60.0, 100.0],
+        percent: 0,
+        pressed: true,
+    };
+    let card = [10.0, 20.0, 200.0, 70.0];
+    let left = layout.control_glass(card, rail, true).unwrap();
+    assert_eq!(left.track, [70.0, 46.0, 100.0, 6.0]);
+    assert_eq!(left.thumb, [70.0, 43.0, 12.0, 12.0]);
+    assert_eq!(left.ink_cutout, [69.0, 39.0, 102.0, 19.0]);
+    let compact = PanelContents {
+        row_height: 16.0,
+        ..layout
+    };
+    let unclipped = compact.control_glass(card, rail, true).unwrap();
+    assert_eq!(unclipped.ink_cutout, [69.0, 37.0, 102.0, 19.0]);
+    let bottom_edge = compact
+        .control_glass([10.0, 20.0, 200.0, 34.0], rail, true)
+        .unwrap();
+    assert_eq!(bottom_edge.ink_cutout, [69.0, 37.0, 102.0, 17.0]);
+    assert_eq!(bottom_edge.track, unclipped.track);
+    assert_eq!(bottom_edge.thumb, unclipped.thumb);
+    assert_eq!(left.fill, None);
+    let right = layout
+        .control_glass(
+            card,
+            SystemUiControlRail {
+                percent: 100,
+                ..rail
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(right.thumb, [156.0, 42.0, 14.0, 14.0]);
+    assert_eq!(right.fill, Some(right.track));
+    assert_eq!(right.ink_cutout, left.ink_cutout);
+    assert_eq!(
+        control_text_clips(card, None, [Some(left.ink_cutout), None]).collect::<Vec<_>>(),
+        [
+            Some([10.0, 20.0, 200.0, 19.0]),
+            Some([10.0, 58.0, 200.0, 32.0]),
+            Some([10.0, 39.0, 59.0, 19.0]),
+            Some([171.0, 39.0, 39.0, 19.0]),
+        ]
+    );
+    let clipped = PanelContents {
+        list_viewport: Some(crate::backend::api::SystemUiListViewport {
+            rows: 2,
+            visible_rows: 1,
+            fraction: 0.0,
+        }),
+        list_clip: Some([10.0, 20.0, 200.0, 20.0]),
+        ..layout
+    };
+    assert!(clipped.control_glass(card, rail, true).is_none());
+}
+
+#[test]
+fn two_control_rail_masks_respect_neighbors_and_remain_bounded() {
+    let clip = [0.0, 0.0, 260.0, 80.0];
+    let masks = [
+        Some([60.0, 22.0, 160.0, 18.0]),
+        Some([56.0, 39.0, 164.0, 19.0]),
+    ];
+    let passes = control_text_clips(clip, Some(clip), masks)
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(!passes.is_empty() && passes.len() <= 16);
+    for (i, rect) in passes.iter().enumerate() {
+        assert_eq!(clip_rect(*rect, clip), Some(*rect));
+        assert!(
+            masks
+                .into_iter()
+                .flatten()
+                .all(|mask| clip_rect(*rect, mask).is_none())
+        );
+        assert!(
+            passes[i + 1..]
+                .iter()
+                .all(|other| clip_rect(*rect, *other).is_none())
+        );
+    }
+    // Exact area goes only to the non-rail text; 160 square pixels overlap.
+    let total: f32 = passes.iter().map(|rect| rect[2] * rect[3]).sum();
+    assert_eq!(total, 260.0 * 80.0 - 160.0 * 18.0 - 164.0 * 19.0 + 160.0);
+    assert_eq!(
+        control_text_clips(clip, None, [None, None]).collect::<Vec<_>>(),
+        [None]
+    );
+}
+
 #[must_use]
 pub(crate) fn scroll_thumb_at(track: Rect, thumb: Rect, t: f32) -> Rect {
     let t = if t.is_finite() {
