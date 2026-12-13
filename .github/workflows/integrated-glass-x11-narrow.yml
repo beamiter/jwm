@@ -1,4 +1,4 @@
-name: Compare compact Glass overlay cost with A/A control
+name: Isolate local Glass control paint in one binary
 on:
   pull_request:
     paths:
@@ -39,8 +39,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
           git merge-base --is-ancestor "$expected" HEAD
           test "$(git diff --name-only "$expected" HEAD | sort)" = "$(printf '%s\n' .github/workflows/integrated-glass-x11-narrow.yml scripts/probe-native-dnd-narrow.py)"
-          test "$(git show -s --format=%P HEAD)" = "afc90c5ca7e4413cd6eeb46fd0fefef43401209f d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/integrated-glass-x11-narrow.yml'
+          test "$(git show -s --format=%P HEAD)" = "928d08982e9e6517085d0208026868c07d37b8cb d2d96dfc73d319f061c2bf3f6df3e4b44e83e25b"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/integrated-glass-x11-narrow.yml' 'scripts/probe-native-dnd-narrow.py')"
           product="$RUNNER_TEMP/glass-x11-product"
           target="$RUNNER_TEMP/glass-x11-target"
           receipt="$RUNNER_TEMP/dnd-switch"
@@ -56,19 +56,32 @@ jobs:
           (cd "$product"; cargo fmt --all --check)
           { git -C "$product" rev-parse HEAD^; git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; } > "$receipt/exact-product.txt"
           python3 -m py_compile scripts/probe-native-dnd-narrow.py
-          baseline="$RUNNER_TEMP/glass-x11-baseline"
-          master=06120a23dac6a64f1d8f8f3eeab3300e7cfaec04
-          git worktree add --detach "$baseline" "$master"
-          test "$(git -C "$baseline" rev-parse HEAD)" = "$master"
-          test -z "$(git -C "$baseline" status --porcelain)"
-          for arm in baseline product; do
-            src="${!arm}"
-            cargo build --locked --release --manifest-path "$src/Cargo.toml" --target-dir "$target-$arm" --no-default-features --features backend-x11rb --bin jwm
-          done
-          left="$target-baseline/release/jwm"
-          right="$target-product/release/jwm"
-          sha256sum "$left" "$right" > "$receipt/binaries.sha256"
-          test "$(cut -d ' ' -f 1 "$receipt/binaries.sha256" | sort -u | wc -l)" -eq 2
+          rel=src/backend/x11/compositor/render.rs
+          python3 - "$product/$rel" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1]); src=p.read_text()
+          a="            let dnd_state = overlay"
+          b="                if overlay.locked || self.glass_backdrop.is_none() {"
+          c="                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {"
+          for token in (a,b,c):
+              assert src.count(token)==1, token
+          scope="""            static SKIP_LOCAL_GLASS_DRAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                      let skip_local_glass_draw = *SKIP_LOCAL_GLASS_DRAW.get_or_init(|| {
+                          std::env::var_os("JWM_DIAGNOSTIC_SKIP_LOCAL_GLASS_DRAW").is_some()
+                      });
+          """
+          src=src.replace(a,scope+a)
+          src=src.replace(b,"                if skip_local_glass_draw || overlay.locked || self.glass_backdrop.is_none() {")
+          src=src.replace(c,"                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 })\n"
+              "                    .filter(|_| !skip_local_glass_draw)\n                {")
+          p.write_text(src)
+          PY
+          test "$(git -C "$product" diff --name-only)" = "$rel"
+          git -C "$product" diff --check
+          git -C "$product" diff > "$receipt/diagnostic-optics-toggle.diff"
+          cargo build --locked --release --manifest-path "$product/Cargo.toml" --target-dir "$target" --no-default-features --features backend-x11rb --bin jwm
+          exe="$target/release/jwm"
+          sha256sum "$exe" > "$receipt/binary.sha256"
           cat > "$receipt/damage-driver.c" <<'C'
           #define _POSIX_C_SOURCE 200809L
           #include <X11/Xlib.h>
@@ -95,21 +108,19 @@ jobs:
           }
           C
           cc -std=c11 -O2 -Wall -Wextra -Werror "$receipt/damage-driver.c" -o "$target-damage-driver" -lX11
-          sed 's/1280x800/800x600/g' "$baseline/eva/tests/desktop-ipc.py" > scripts/.dnd-private-800x600.py
+          sed 's/1280x800/800x600/g' "$product/eva/tests/desktop-ipc.py" > scripts/.dnd-private-800x600.py
           grep -q "'800x600x24'" scripts/.dnd-private-800x600.py
           grep -q "'800x600'" scripts/.dnd-private-800x600.py
-          mkdir -p "$target-control/release"
-          cp "$left" "$target-control/release/jwm"
-          cmp "$left" "$target-control/release/jwm"
-          sha256sum "$target-control/release/jwm" >> "$receipt/binaries.sha256"
-          orders=("baseline control product" "baseline product control"
-                  "control baseline product" "control product baseline"
-                  "product baseline control" "product control baseline")
+          orders=("full alias no-local" "full no-local alias"
+                  "alias full no-local" "alias no-local full"
+                  "no-local full alias" "no-local alias full")
           for i in {1..12}; do
             order=forward
             if (( i > 6 )); then order=reverse; fi
             for arm in ${orders[$(((i-1)%6))]}; do
-              python3 scripts/probe-native-dnd-narrow.py --jwm "$target-$arm/release/jwm" \
+              flags=()
+              if [[ $arm == no-local ]]; then flags=(--skip-local-glass-draw); fi
+              python3 scripts/probe-native-dnd-narrow.py --jwm "$exe" "${flags[@]}" \
                 --damage-driver "$target-damage-driver" --probe-compact-panel-cost --perf-order "$order" --dnd-font-size 14 \
                 --evidence-dir "$receipt/trial-$i-$arm"
             done
@@ -120,9 +131,10 @@ jobs:
           D={}
           labels=set()
           for i in range(1,13):
-              for arm in ("baseline","control","product"):
+              for arm in ("full","alias","no-local"):
                   data=json.loads((p/f"trial-{i}-{arm}/result.json").read_text())
                   assert data["status"]=="compact_panel_cost_measured"
+                  assert data["skip_local_glass_draw"]==(arm=="no-local")
                   for state in data["measurements"]:
                       r=state["report"]
                       labels.add(json.dumps(r["system"],sort_keys=True))
@@ -130,15 +142,19 @@ jobs:
                           f"{zone}_{metric}":r[zone][f"{metric}_ms"]
                           for zone in ("frame_time","cadence","swap_duration") for metric in ("p50","p95","p99")
                       }
+                      for zone in ("overlays","snapshot","textures"):
+                          for metric in ("p50","p95","p99"):
+                              D[arm,i,state["theme"],state["panel_open"]][f"{zone}_{metric}"]=r["zones"][zone][f"{metric}_ms"]
           assert len(labels)==1 and len(D)==144
           result={}
           for theme in ("glass","paper"):
               for panel in (False,True):
                   out={}
-                  for metric in D["baseline",1,theme,panel]:
-                      bases=[D["baseline",i,theme,panel][metric] for i in range(1,13)]
-                      for arm in ("control","product"):
-                          ratios=[D[arm,i,theme,panel][metric]/bases[i-1]-1 for i in range(1,13)]
+                  for metric in D["full",1,theme,panel]:
+                      bases=[D["full",i,theme,panel][metric] for i in range(1,13)]
+                      for arm in ("alias","no-local"):
+                          ratios=[D[arm,i,theme,panel][metric]/bases[i-1]-1 for i in range(1,13) if bases[i-1]>0]
+                          if not ratios: continue
                           out[metric+"_"+arm]=dict(paired_median_pct=statistics.median(ratios)*100,
                                                    max_pct=max(ratios)*100,
                                                    min_pct=min(ratios)*100)
@@ -150,6 +166,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: compact-glass-x11-aa-ab
+          name: compact-glass-local-optics-attribution
           path: ${{ runner.temp }}/dnd-switch
           if-no-files-found: warn

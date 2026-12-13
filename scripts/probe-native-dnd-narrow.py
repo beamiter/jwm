@@ -37,6 +37,7 @@ def main():
     parser.add_argument("--evidence-dir",type=Path,required=True)
     parser.add_argument("--probe-compact-panel-cost",action="store_true")
     parser.add_argument("--damage-driver",type=Path)
+    parser.add_argument("--skip-local-glass-draw",action="store_true")
     parser.add_argument("--perf-order",choices=("forward","reverse"),default="forward")
     parser.add_argument("--probe-initial",action="store_true",help="Capture idle initial modal at 0.1/0.6/1.5 seconds with software frame counters")
     parser.add_argument("--probe-entry",choices=("rpc","hotkey"),default="rpc")
@@ -98,6 +99,10 @@ def main():
         fontconfig.write_text('<fontconfig><include>/etc/fonts/fonts.conf</include>'+''.join('<dir>'+escape(str(path.resolve(strict=True)))+'</dir>'for path in args.font_dir)+'<cachedir>'+str(private/'cache/fontconfig')+'</cachedir></fontconfig>')
         env["FONTCONFIG_FILE"]=str(fontconfig)
         report["explicit_fixture_font_dirs"]=[str(path.resolve())for path in args.font_dir]
+    if args.skip_local_glass_draw:
+        assert args.probe_compact_panel_cost
+        env["JWM_DIAGNOSTIC_SKIP_LOCAL_GLASS_DRAW"]="1"
+    report["skip_local_glass_draw"]=args.skip_local_glass_draw
     (private/"config/jwm").mkdir(mode=0o700)
     subprocess.run([str(binary),"--backend","x11rb","--gen-config"],env=env,check=True,capture_output=True,timeout=30)
     config=next((private/"config/jwm").glob("config_*.toml"))
