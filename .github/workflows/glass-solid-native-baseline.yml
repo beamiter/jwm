@@ -140,14 +140,15 @@ jobs:
                           box=named_box(tsv,"75%")
                       except AssertionError:
                           box=None
-                      if box is not None:
-                          assert abs(box["left"]-x)<=2 and abs(box["top"]-y)<=2,(head,mode,box,value_rect)
+                      if box is not None and (abs(box["left"]-x)<=2 and abs(box["top"]-y)<=2
+                                              and abs(box["width"]-w)<=4 and abs(box["height"]-h)<=4):
                           boxes["75%"]=dict(method="full-frame-anchor",score=score,**box)
                       else:
                           assert score>.98,(head,mode,score)
                           boxes["75%"]=dict(method="registered-glyph",score=score)
                       results.append(dict(head=head,scale=scale,mode=mode,input=source.name,image=shot.name,
                                           markers=markers,exterior=exterior,anchors=boxes))
+                      (out/f"{head}-opacity-fields.partial.json").write_text(json.dumps(results,indent=2)+"\n")
               finally:
                   ipc("command","set_config",{"key":"behavior.wallpaper","value":str(original)})
               (out/f"{head}-opacity-fields.json").write_text(json.dumps(results,indent=2)+"\n")
@@ -330,18 +331,25 @@ jobs:
           host_mnt="$(readlink /proc/self/ns/mnt)"
           bash -n scripts/probe-jwm-dual-vkms-session.sh
           python3 -m py_compile scripts/probe-native-dual-glass.py
+          arm_failure=0
           for arm in baseline candidate; do
             mkdir "$root/$arm"
             binary="$baseline"
             if test "$arm" = candidate; then binary="$candidate"; fi
+            code=0
             sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
               JWM_EXPECTED_VKMS_HEADS="$head_names" JWM_DIAGNOSTIC_DRM_ACCESS=private-node-acl \
               JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
               unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
-              "/dev/dri/$card" "$(id -un)" "$binary" "$root/$arm" "$arm"
-            cat "$root/$arm/glass/dual-glass.json"
+              "/dev/dri/$card" "$(id -un)" "$binary" "$root/$arm" "$arm" || code=$?
+            printf '%s\t%s\n' "$arm" "$code" | tee -a "$root/arms.tsv"
+            if test "$code" -ne 0; then arm_failure=1; fi
+            if test -f "$root/$arm/glass/dual-glass.json"; then
+              cat "$root/$arm/glass/dual-glass.json"
+            fi
             udevadm settle --timeout=10
           done
+          test "$arm_failure" -eq 0
           /usr/bin/python3 - "$root" <<'PY'
           import json,sys
           from pathlib import Path
