@@ -8417,7 +8417,8 @@ impl WaylandCompositor {
                     .then_some(self.scene_texture)
                     .and_then(std::num::NonZeroU32::new);
                 if let (Some(texture), Some(mut params)) = (sharp, lens.glass) {
-                    params.refraction = (params.refraction * 3.0).min(gw * 0.5);
+                    params.refraction = (params.refraction * 3.0).min(gw * 0.5)
+                        * space.map_or(1.0, |space| space.scale());
                     let mut tint = ui.chip;
                     if theme == ui_theme::UiTheme::GlassDark {
                         // The dark grip has no text in it. Let more scene colour
