@@ -136,8 +136,16 @@ jobs:
                       with Image.open(template_path) as template_image, Image.open(shot) as current:
                           ref=norm(template_image)
                           score=max(float(ref@norm(current,dx,dy)) for dx in range(-2,3) for dy in range(-2,3))
-                      assert score>.98,(head,mode,score)
-                      boxes["75%"]=dict(method="registered-glyph",score=score)
+                      try:
+                          box=named_box(tsv,"75%")
+                      except AssertionError:
+                          box=None
+                      if box is not None:
+                          assert abs(box["left"]-x)<=2 and abs(box["top"]-y)<=2,(head,mode,box,value_rect)
+                          boxes["75%"]=dict(method="full-frame-anchor",score=score,**box)
+                      else:
+                          assert score>.98,(head,mode,score)
+                          boxes["75%"]=dict(method="registered-glyph",score=score)
                       results.append(dict(head=head,scale=scale,mode=mode,input=source.name,image=shot.name,
                                           markers=markers,exterior=exterior,anchors=boxes))
               finally:
