@@ -169,6 +169,10 @@ jobs:
                   for k,v in {"wallpaper_mode":"fill","wallpaper_effect":"off","wallpaper_rotation":"off",
                               "wallpaper_crossfade":False,"wallpaper_colors":False}.items():
                       setting("behavior."+k,v)
+                  # Close the tiled appearance fixture so it cannot occlude the wallpaper.
+                  client.terminate()
+                  client.wait(timeout=5)
+                  wait(lambda:not ready_window(),"remove fullscreen fixture from wallpaper path")
                   setting("appearance.ui_theme","glass")
                   wait(lambda:query("get_ui_theme")["theme"]=="glass","configured Glass theme")
                   key("alt+F10")
@@ -177,13 +181,13 @@ jobs:
                   assert before[0]=="glass",before
                   subprocess.run(["xdotool","mousemove","12","690"],env=env,check=True,timeout=4)
                   base=step("black","theme-black")
-                  control=ocr("theme-black","volume")
+                  control=ocr("theme-black","disturb")
                   x,y,w,h=control
                   assert 40<x<1140 and 40<y<600,control
                   setting("appearance.control_center_solid",True)
                   assert query("get_ui_theme")["control_center_solid"] is True and appearance()==before
                   a=step("black","solid-black")
-                  ca=ocr("solid-black","volume")
+                  ca=ocr("solid-black","disturb")
                   assert max(abs(i-j) for i,j in zip(control,ca))<=3,(control,ca)
                   b=step("white","solid-white")
                   c=step("checker","solid-checker")
