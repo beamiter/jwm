@@ -1,0 +1,240 @@
+name: Measure Control Center opacity on private X11
+on:
+  push:
+    branches: ['diag/control-center-opaque-x11-pixels']
+    paths: ['.github/workflows/control-center-opaque-x11-pixels.yml']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  EGL_PLATFORM: surfaceless
+jobs:
+  product:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify runner and exact policy scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = "refs/heads/diag/control-center-opaque-x11-pixels"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor c97d21ac9df885fa2ab5340e5078581210fb39b2 HEAD
+          test "$(git diff --name-only c97d21ac9df885fa2ab5340e5078581210fb39b2 HEAD)" = '.github/workflows/control-center-opaque-x11-pixels.yml'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d5aa803d9717076c3c2546d93e2824d9d552a82a
+          path: product
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Check exact source and install the native build prerequisites
+        working-directory: product
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/opaque-product"
+          mkdir "$proof"
+          test "$(git rev-parse HEAD)" = d5aa803d9717076c3c2546d93e2824d9d552a82a
+          test "$(git rev-parse HEAD^)" = 0796d875a6909300558f332080ceb0072f152685
+          test "$(git rev-parse 'HEAD^{tree}')" = aebacd286b016876fd64d84aef0c44fec2977b79
+          git diff --check c97d21ac9df885fa2ab5340e5078581210fb39b2 HEAD
+          git diff --name-only c97d21ac9df885fa2ab5340e5078581210fb39b2 HEAD | tee "$proof/paths.txt"
+          test "$(wc -l < "$proof/paths.txt")" -eq 9
+          ! grep -E '(^\.github/|^bridge/|^crates/jwm_apps/|^crates/jwm_(music|notes|video)/)' "$proof/paths.txt"
+          test -z "$(git status --porcelain)"
+          { git rev-parse HEAD; git rev-parse 'HEAD^{tree}'; rustc -Vv; } | tee "$proof/identity.txt"
+          bash scripts/ci-install-deps.sh \
+            build-essential \
+            pkg-config \
+            libglib2.0-dev \
+            libcairo2-dev \
+            libpango1.0-dev \
+            libasound2-dev \
+            libdbus-1-dev \
+            libudev-dev \
+            libinput-dev \
+            libseat-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxext-dev \
+            libxxf86vm-dev \
+            libxcb1-dev \
+            libxcb-composite0-dev \
+            libxcb-damage0-dev \
+            libxcb-present-dev \
+            libxcb-randr0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcursor-dev \
+            libxfixes-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxrender-dev \
+            xauth \
+            xwayland \
+            xserver-xephyr \
+            xdotool \
+            x11-xserver-utils \
+            x11-apps \
+            x11-utils \
+            python3-pil python3-numpy imagemagick tesseract-ocr \
+            dbus-daemon \
+            xvfb dbus-x11 fonts-dejavu-core x11-utils libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - name: Measure product X11 pixels with registered backdrop controls
+        working-directory: product
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/opaque-product"
+          cargo build --locked --bin jwm 2>&1 | tee "$proof/build.log"
+          sha256sum target/debug/jwm | tee "$proof/binary.sha256"
+          /usr/bin/python3 - <<'PATCH'
+          from pathlib import Path
+          original=Path("scripts/test-appearance-settings.py")
+          source=original.read_text()
+          anchor='        if args.probe_initial:'
+          assert source.count(anchor)==1
+          probe=r'''
+                  # Independent exterior registration before using any control pixels.
+                  from PIL import Image
+                  import numpy as np
+                  import re
+                  assert query("get_ui_theme")["control_center_solid"] is False
+                  def setting(k,v):
+                      fixture.command(path,"set_config",{"key":k,"value":v})
+                  def frame(name):
+                      target=out/(name+".png")
+                      subprocess.run(["import","-window","root",str(target)],env=env,check=True,capture_output=True,timeout=5)
+                      with Image.open(target) as image:
+                          assert image.size==(1280,800),image.size
+                          return np.array(image.convert("RGB"),dtype=np.int16)
+                  def ocr(name,word):
+                      result=subprocess.run(["tesseract",str(out/(name+".png")),"stdout","--psm","11","tsv"],
+                                            check=True,capture_output=True,text=True,timeout=12).stdout
+                      (out/(name+".tsv")).write_text(result)
+                      boxes=[tuple(map(int,row.split("\t")[6:10])) for row in result.splitlines()[1:]
+                             if re.sub(r"[^A-Za-z]","",row.split("\t")[-1]).lower()==word]
+                      assert len(boxes)==1,(word,boxes)
+                      return boxes[0]
+                  def appearance():
+                      t=query("get_ui_theme")
+                      return tuple(t[x] for x in ("theme","surface_opacity","density","font"))
+                  def step(mode,name):
+                      src=private/(name+".png")
+                      img=Image.new("RGB",(1280,800),((12,)*3 if mode=="black" else (243,)*3))
+                      if mode=="checker":
+                          from PIL import ImageDraw
+                          draw=ImageDraw.Draw(img)
+                          for iy,y in enumerate(range(0,800,100)):
+                              for ix,x in enumerate(range(0,1280,128)):
+                                  draw.rectangle((x,y,x+127,y+99),fill=((35,)*3 if (ix+iy)%2==0 else (218,)*3))
+                      marks={"black":(12,243),"white":(243,12),"checker":(75,169)}[mode]
+                      img.paste((marks[0],)*3,(27,740,62,779))
+                      img.paste((marks[1],)*3,(1217,740,1252,779))
+                      img.save(src)
+                      setting("behavior.wallpaper",str(src))
+                      poll=[]
+                      for attempt in range(22):
+                          time.sleep(.18)
+                          p=frame(name)
+                          a,b=[int(p[757,x].mean()) for x in (44,1233)]
+                          e=[int(p[y,20].mean()) for y in (210,315,420)]
+                          poll.append([a,b,e])
+                          if ((mode=="black" and a-b < -85 and max(e)<38)
+                              or (mode=="white" and a-b > 85 and min(e)>105)
+                              or (mode=="checker" and -98 < a-b < -24 and max(e)-min(e)>68)):
+                              break
+                      else:
+                          raise AssertionError((mode,poll))
+                      assert query("get_system_ui")=={"active":True,"kind":"control_center"}
+                      report.setdefault("captures",{})[name]={"markers":[a,b],"exterior":e}
+                      return p
+                  for k,v in {"wallpaper_mode":"fill","wallpaper_effect":"off","wallpaper_rotation":"off",
+                              "wallpaper_crossfade":False,"wallpaper_colors":False}.items():
+                      setting("behavior."+k,v)
+                  setting("appearance.ui_theme","glass")
+                  wait(lambda:query("get_ui_theme")["theme"]=="glass","configured Glass theme")
+                  key("alt+F10")
+                  wait(lambda:query("get_system_ui")["kind"]=="control_center","native Glass Control Center")
+                  before=appearance()
+                  assert before[0]=="glass",before
+                  subprocess.run(["xdotool","mousemove","12","690"],env=env,check=True,timeout=4)
+                  base=step("black","theme-black")
+                  control=ocr("theme-black","volume")
+                  x,y,w,h=control
+                  assert 40<x<1140 and 40<y<600,control
+                  setting("appearance.control_center_solid",True)
+                  assert query("get_ui_theme")["control_center_solid"] is True and appearance()==before
+                  a=step("black","solid-black")
+                  ca=ocr("solid-black","volume")
+                  assert max(abs(i-j) for i,j in zip(control,ca))<=3,(control,ca)
+                  b=step("white","solid-white")
+                  c=step("checker","solid-checker")
+                  a2=step("black","solid-black-repeat")
+                  setting("appearance.control_center_solid",False)
+                  assert query("get_ui_theme")["control_center_solid"] is False and appearance()==before
+                  base2=step("black","theme-black-repeat")
+                  d=step("white","theme-white")
+                  def delta(p,q):
+                      return np.abs(p-q).max(axis=2)
+                  # Registration uses physical anchors independent of the output comparison.
+                  # Learn a backing-paint mask only from the two black frames, not the held-out wallpapers.
+                  x0,x1=max(0,x-8),min(1280,x+380)
+                  y0,y1=max(0,y-16),min(800,y+180)
+                  r=np.s_[y0:y1,x0:x1]
+                  interior=delta(a,base)[r]>25
+                  assert int(interior.sum())>=1800,("not enough backing pixels",int(interior.sum()),control)
+                  inside=lambda p,q:delta(p,q)[r][interior]
+                  outside=np.s_[180:430,8:26]
+                  def stats(z):
+                      return {"p50":float(np.median(z)),"p95":float(np.percentile(z,95)),"max":int(z.max())}
+                  report["roi"]=(x0,y0,x1,y1)
+                  report["mask_pixels"]=int(interior.sum())
+                  report["deltas"]={key:stats(value) for key,value in {
+                      "solid_white":inside(a,b),"solid_checker":inside(a,c),"solid_repeat":inside(a,a2),
+                      "theme_white":inside(base,d),"theme_repeat":inside(base,base2),
+                      "exterior_white":delta(a,b)[outside],"exterior_toggle":delta(a,base)[outside],
+                  }.items()}
+                  m=report["deltas"]
+                  assert all(m[k]["p95"]<=1 and m[k]["p50"]==0 for k in ("solid_white","solid_checker","solid_repeat")),m
+                  assert m["theme_repeat"]["p95"]<=1 and m["theme_white"]["p50"]>15,m
+                  assert m["exterior_white"]["p50"]>90 and m["exterior_toggle"]["p95"]<=1,m
+                  report["scope"]="isolated_x11_panel_pixels_no_visible_bar"
+                  report["status"]="passed"
+                  return
+          '''
+          updated=source.replace(anchor,probe+anchor)
+          compile(updated,"probe-control-center-opacity","exec")
+          original.with_name("probe-control-center-opacity.py").write_text(updated)
+          PATCH
+          set +e
+          /usr/bin/python3 -B scripts/probe-control-center-opacity.py \
+            --jwm target/debug/jwm --evidence-dir "$proof/x11-pixels" 2>&1 | tee "$proof/run.log"
+          probe_status=${PIPESTATUS[0]}
+          set -e
+          if test -f "$proof/x11-pixels/result.json"; then cat "$proof/x11-pixels/result.json"; fi
+          exit "$probe_status"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: opaque-control-center-x11-pixels
+          path: ${{ runner.temp }}/opaque-product
+          if-no-files-found: warn
+          retention-days: 5
