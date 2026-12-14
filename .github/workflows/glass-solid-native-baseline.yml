@@ -124,10 +124,29 @@ jobs:
                       tsv=command("tesseract",str(shot),"stdout","--psm","11","tsv")
                       (out/f"{name}.tsv").write_text(tsv)
                       boxes={}
-                      for word,reference in [("Volume",label_rect),("75%",value_rect)]:
-                          box=named_box(tsv,word)
-                          assert abs(box["left"]-reference["left"])<=2 and abs(box["top"]-reference["top"])<=2,(head,mode,word,box,reference)
-                          boxes[word]=box
+                      label=named_box(tsv,"Volume")
+                      assert abs(label["left"]-label_rect["left"])<=2 and abs(label["top"]-label_rect["top"])<=2,(head,mode,label,label_rect)
+                      boxes["Volume"]=label
+                      try:
+                          box=named_box(tsv,"75%")
+                          assert abs(box["left"]-value_rect["left"])<=2 and abs(box["top"]-value_rect["top"])<=2
+                          boxes["75%"]=dict(method="full-frame",**box)
+                      except AssertionError:
+                          # Full-frame segmentation can mistake the genuine 7 for 1 over black.
+                          # Require the exact value in the same independently calibrated rectangle.
+                          from PIL import ImageOps
+                          left,top=value_rect["left"],value_rect["top"]
+                          right,bottom=left+value_rect["width"],top+value_rect["height"]
+                          support=(left-4,top-4,right+4,bottom+4)
+                          patch=out/f"{name}-numeric-ocr.png"
+                          with Image.open(shot) as image:
+                              crop=image.convert("L").crop(support)
+                              crop=crop.resize((crop.width*4,crop.height*4),Image.Resampling.BICUBIC)
+                              ImageOps.expand(crop,border=12,fill=255).save(patch)
+                          value=command("tesseract",str(patch),"stdout","--psm","7","-c",
+                                        "tessedit_char_whitelist=0123456789%").strip()
+                          assert value=="75%",(head,mode,value,support)
+                          boxes["75%"]=dict(method="anchored-enlarged-crop",support=support)
                       results.append(dict(head=head,scale=scale,mode=mode,input=source.name,image=shot.name,
                                           markers=markers,exterior=exterior,anchors=boxes))
               finally:
