@@ -1,0 +1,450 @@
+name: Verify default Xilem transmission on dual-scale native Wayland
+on:
+  push:
+    branches: ['diag/control-center-opaque-native-visible-bar']
+    paths: ['.github/workflows/control-center-opaque-native-visible-bar.yml']
+permissions:
+  contents: read
+jobs:
+  topology:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Create and account for two outputs on one disposable VKMS card
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = "refs/heads/diag/control-center-opaque-native-visible-bar"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "c97d21ac9df885fa2ab5340e5078581210fb39b2" HEAD
+          test "$(git diff --name-only "c97d21ac9df885fa2ab5340e5078581210fb39b2" HEAD)" = ".github/workflows/control-center-opaque-native-visible-bar.yml"
+          fixture="b7584822dbafde2de999e198a73652043fca5fde"
+          if ! git cat-file -e "$fixture^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin refs/pull/728/head
+            test "$(git rev-parse FETCH_HEAD)" = "$fixture"
+          fi
+          for path in scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-glass-evdev.py \
+             scripts/fixtures/private-wpctl-volume.py scripts/probe-jwm-dual-vkms-session.sh \
+             scripts/probe-native-dual-glass.py scripts/probe-vkms-dual-layout.c; do
+            mkdir -p "$(dirname "$path")"
+            git show "$fixture:$path" > "$path"
+          done
+          root="$RUNNER_TEMP/dual-vkms-proof"
+          mkdir -p "$root"
+          bash scripts/ci-install-deps.sh acl build-essential pkg-config libgtk-4-dev libjpeg-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev \
+            libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
+            seatd xwayland grim python3-pil python3-numpy python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core libvulkan-dev mesa-vulkan-drivers clang cmake
+          command -v Xwayland
+          /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
+          cat > scripts/probe-native-dual-glass.py <<'PY'
+          #!/usr/bin/env python3
+          """Read two independent Wayland outputs; never reads or changes the host seat."""
+          import csv
+          import io
+          import json
+          import os
+          import re
+          import socket
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+          from PIL import Image
+          
+          def pointer_witness(connector, state_path):
+              import gi
+              gi.require_version("Gtk", "4.0")
+              gi.require_version("Gdk", "4.0")
+              gi.require_foreign("cairo")
+              from gi.repository import Gdk, Gtk
+              app = Gtk.Application(application_id="org.jwm.PrivateDualPointerWitness")
+          
+              def start(app):
+                  monitors = Gdk.Display.get_default().get_monitors()
+                  matches = [monitors.get_item(i) for i in range(monitors.get_n_items())
+                             if monitors.get_item(i).get_connector() == connector]
+                  assert len(matches) == 1, connector
+                  win = Gtk.ApplicationWindow(application=app)
+                  win.set_title("Private mixed-DPI pointer witness")
+                  area = Gtk.DrawingArea()
+                  # Flat witness: only the actual cursor moves between captures.
+                  def paint(_area, canvas, _width, _height):
+                      canvas.set_source_rgb(.06, .29, .37)
+                      canvas.paint()
+          
+                  area.set_draw_func(paint)
+                  sensor = Gtk.EventControllerMotion.new()
+          
+                  def motion(_sensor, x, y):
+                      sample = [connector, x, y, area.get_width(), area.get_height(), time.monotonic()]
+                      temp = state_path.with_suffix(".tmp")
+                      temp.write_text(json.dumps(sample))
+                      temp.replace(state_path)
+          
+                  sensor.connect("motion", motion)
+                  sensor.connect("enter", motion)
+                  area.add_controller(sensor)
+                  win.set_child(area)
+                  win.fullscreen_on_monitor(matches[0])
+                  win.present()
+          
+              app.connect("activate", start)
+              return app.run([sys.argv[0]])
+          
+          
+          if len(sys.argv) == 4 and sys.argv[1] == "--pointer-witness":
+              raise SystemExit(pointer_witness(sys.argv[2], Path(sys.argv[3])))
+          
+          sock, out, info = map(Path, sys.argv[1:])
+          heads = os.environ["JWM_EXPECTED_VKMS_HEADS"].split()
+          assert len(set(heads)) == 2 and all(re.fullmatch(r"Virtual-\d+", h) for h in heads)
+          
+          def command(*argv):
+              return subprocess.check_output(argv, text=True, timeout=12)
+          
+          def ipc(kind, name, args=None):
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                  client.settimeout(3)
+                  client.connect(str(sock))
+                  client.sendall(json.dumps({kind: name, "args": args or {}}).encode() + b"\n")
+                  with client.makefile("rb") as stream:
+                      frame = json.loads(stream.readline(1048576))
+              assert frame["success"], frame
+              return frame.get("data")
+          
+          def snapshot(label, expected):
+              txt = command("wlr-randr")
+              (out / f"{label}-wlr-randr.txt").write_text(txt)
+              blocks = dict(re.findall(r"(?ms)^(Virtual-\d+)[^\n]*\n(.*?)(?=^Virtual-\d+|\Z)", txt))
+              assert set(blocks) == set(heads), txt
+              observed = {}
+              for head in heads:
+                  body = blocks[head]
+                  match = re.search(r"(?m)^\s*Scale:\s*([0-9.]+)\s*$", body)
+                  pos = re.search(r"(?m)^\s*Position:\s*(-?\d+),\s*(-?\d+)\s*$", body)
+                  assert match and pos, (head, body)
+                  observed[head] = [float(match[1]), int(pos[1]), int(pos[2])]
+              assert observed == expected, (observed, expected)
+              raw = command("wayland-info")
+              (out / f"{label}-wayland-info.txt").write_text(raw)
+              assert len(re.findall(r"interface: 'wl_output'", raw)) == 2
+              return observed
+          
+          before = info.read_text()
+          assert set(re.findall(r"(?m)^\s+name: (Virtual-\d+)$", before)) == set(heads)
+          a, b = heads
+          (out / "before-layout-wlr-randr.txt").write_text(command("wlr-randr"))
+          tool = Path(__file__).with_name(".probe-vkms-dual-layout")
+          (out / "position-and-scale-receipt.txt").write_text(command(str(tool), a, b))
+          time.sleep(.6)
+          layout = snapshot("mixed", {a: [1.0, 0, 0], b: [1.5, 1024, 0]})
+          
+          def private_input(request):
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                  client.settimeout(3)
+                  client.connect(os.environ["JWM_POINTER_FIXTURE_SOCKET"])
+                  client.sendall((request + "\n").encode())
+                  with client.makefile("rb") as stream:
+                      assert stream.readline() == b"ok\n"
+          
+          def private_move(x, y=0):
+              assert abs(x) <= 180 and abs(y) <= 180
+              private_input(f"move {x} {y}")
+          
+          context = ipc("query", "get_execution_context")
+          (out / "execution-context.json").write_text(json.dumps(context, indent=2))
+          by_connector = {m["connector"]: m for m in context["monitors"]}
+          assert set(by_connector) == set(heads), context
+          assert by_connector[a]["geometry"] == [0, 0, 1024, 768]
+          assert by_connector[b]["geometry"] == [1024, 0, 1024, 768]
+          tokens = {head: by_connector[head]["monitor_token"] for head in heads}
+          
+          def move_to(expected, x):
+              records = []
+              for _ in range(20):
+                  fresh = ipc("query", "get_execution_context")
+                  token = fresh["selected_monitor_token"]
+                  assert token in tokens.values(), token
+                  records.append(token)
+                  if token == tokens[expected]:
+                      (out / f"{expected}-focus-receipt.json").write_text(json.dumps(records, indent=2))
+                      return
+                  private_move(x)
+                  time.sleep(.12)
+              (out / f"{expected}-focus-receipt.json").write_text(json.dumps(records, indent=2))
+              raise RuntimeError(f"native pointer never switched focus to {expected}")
+          
+          
+          from PIL import Image
+          import hashlib
+          import numpy as np
+          exe=Path(os.environ["JWM_TEST_XILEM"]).resolve(strict=True)
+          runner_uid=os.getuid()
+          def owners():
+              result=[]
+              for p in Path("/proc").glob("[0-9]*"):
+                  try:
+                      if p.stat().st_uid!=runner_uid or (p/"exe").resolve(strict=True)!=exe:
+                          continue
+                      env=(p/"environ").read_bytes().split(b"\0")
+                      if f"XDG_RUNTIME_DIR={os.environ['XDG_RUNTIME_DIR']}".encode() in env:
+                          result.append(int(p.name))
+                  except (OSError,RuntimeError):
+                      continue
+              return sorted(result)
+          def wait(test,label):
+              for _ in range(80):
+                  v=test()
+                  if v:
+                      return v
+                  time.sleep(.15)
+              raise RuntimeError(label)
+          pids=wait(owners,"no current stock Xilem process on private Wayland")
+          cfg=ipc("query","get_ui_theme")
+          assert cfg["control_center_solid"] is False
+          def setting(k,v):
+              ipc("command","set_config",{"key":k,"value":v})
+          for k,v in {"wallpaper_mode":"fill","wallpaper_effect":"off","wallpaper_rotation":"off",
+                      "wallpaper_crossfade":False,"wallpaper_colors":False}.items():
+              setting("behavior."+k,v)
+          setting("appearance.ui_theme","glass")
+          def snap(head,scale,name,wall):
+              source=out/f"{name}-wall.png"
+              level,marks=(12,(12,243)) if wall=="dark" else (243,(243,12))
+              im=Image.new("RGB",(1024,768),(level,)*3)
+              for x,mark in zip((25,970),marks,strict=True):
+                  im.paste((mark,)*3,(x,702,x+30,734))
+              im.save(source)
+              setting("behavior.wallpaper",str(source))
+              time.sleep(.7)
+              dest=out/f"{name}.png"
+              for i in range(22):
+                  command("grim","-s",str(scale),"-o",head,str(dest))
+                  with Image.open(dest) as f:
+                      assert f.size==(1024,768),f.size
+                      image=np.asarray(f.convert("RGB"),dtype=np.int16)
+                  a,b=(int(image[716,x].mean()) for x in (40,985))
+                  exterior=int(np.median(image[200:450,10:20]))
+                  if wall=="dark" and a-b < -100 and exterior<35:break
+                  if wall=="light" and a-b > 100 and exterior>120:break
+                  time.sleep(.14)
+              else:
+                  raise RuntimeError((head,name,a,b,exterior))
+              return image
+          def stats(d):
+              return dict(p50=float(np.median(d)),p95=float(np.percentile(d,95)),max=int(d.max()),pixels=int(d.size))
+          def compare(head,scale):
+              bar=ipc("query","get_show_bar")
+              assert bar["show_bar"] is True and bar["bar_visible"] is True,bar
+              assert ipc("query","get_execution_context")["selected_monitor_token"]==tokens[head]
+              assert ipc("query","get_system_ui")=={"active":True,"kind":"control_center"}
+              before=ipc("query","get_ui_theme")
+              assert before["theme"]=="glass" and before["control_center_solid"] is False,before
+              frames={}
+              for name,enabled,wall in (("off-dark",False,"dark"),("off-light",False,"light"),
+                                        ("off-dark-repeat",False,"dark"),("on-dark",True,"dark"),
+                                        ("on-light",True,"light"),("restore-light",False,"light")):
+                  if ipc("query","get_ui_theme")["control_center_solid"] is not enabled:
+                      setting("appearance.control_center_solid",enabled)
+                  assert ipc("query","get_ui_theme")["control_center_solid"] is enabled
+                  frames[name]=snap(head,scale,head+"-"+name,wall)
+                  assert ipc("query","get_system_ui")=={"active":True,"kind":"control_center"}
+                  assert ipc("query","get_show_bar")==bar
+                  mid=ipc("query","get_ui_theme")
+                  assert all(mid[k]==before[k] for k in ("theme","surface_opacity","density","font"))
+              ys=(12,30)
+              def strip(p):
+                  return np.concatenate([p[ys[0]:ys[1],l:r].reshape(-1,3) for l,r in ((18,122),(902,1006))])
+              def diff(k,m):
+                  return np.abs(strip(frames[k])-strip(frames[m])).max(1)
+              def ink(k):
+                  q=frames[k][8:35,18:175]
+                  exterior=np.median(frames[k][140:300,10:20],axis=(0,1))
+                  return int((np.abs(q-exterior).max(2)>20).sum())
+              data={"scale":scale,"bar_query":bar,"ink":[ink("off-dark"),ink("on-dark")],
+                    "wallpaper_off":stats(diff("off-dark","off-light")),"wallpaper_on":stats(diff("on-dark","on-light")),
+                    "repeat_dark":stats(diff("off-dark","off-dark-repeat")),"switch_dark":stats(diff("off-dark-repeat","on-dark")),
+                    "switch_light":stats(diff("off-light","on-light")),"restore_light":stats(diff("off-light","restore-light"))}
+              (out/f"{head}-visible-bar.json").write_text(json.dumps(data,indent=2))
+              print(json.dumps({head:data}),flush=True)
+              assert min(data["ink"])>120,(head,data)
+              assert data["wallpaper_off"]["p50"]>80 and data["wallpaper_on"]["p50"]>80,(head,data)
+              assert all(data[k]["p95"]<=2 for k in ("repeat_dark","switch_dark","switch_light","restore_light")),data
+              return data
+          results={}
+          for head,scale,dx in ((a,1,-180),(b,1.5,180)):
+              if ipc("query","get_system_ui")["active"]:
+                  ipc("command","control_center")
+              move_to(head,dx)
+              wait(lambda:ipc("query","get_show_bar")["bar_visible"],"status bar visible")
+              ipc("command","control_center")
+              time.sleep(2)
+              results[head]=compare(head,scale)
+          assert owners()==pids, (pids,owners())
+          report={"scope":"private native VKMS, current default Xilem and live Hub","frontend_pids":pids,
+                  "frontend_sha256":hashlib.sha256(exe.read_bytes()).hexdigest(),"outputs":results}
+          (out/"visible-bar.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report))
+          PY
+          /usr/bin/python3 - <<'PATCH'
+          from pathlib import Path
+          p=Path("scripts/probe-jwm-dual-vkms-session.sh")
+          s=p.read_text()
+          needle='context=(env -i "PATH=$audio:$mock:/usr/bin:/bin"'
+          assert s.count(needle)==1
+          s=s.replace(needle,'context=(env -i "PATH=$audio:$mock:${binary%/*}:/usr/bin:/bin" "JWM_TEST_XILEM=${binary%/*}/xilem_bar"')
+          p.write_text(s)
+          PATCH
+          protocol="$RUNNER_TEMP/wlr-output-protocol"
+          mkdir "$protocol"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+             https://archive.ubuntu.com/ubuntu/pool/universe/w/wlroots/wlroots_0.17.1.orig.tar.gz -o "$protocol/wlroots.tar.gz"
+          (cd "$protocol" && echo 'b4b1b08daf0728cd2648fb57660493e5b3eafe4fcc081c138de864895181cdfe  wlroots.tar.gz' | sha256sum --check)
+          tar -xzf "$protocol/wlroots.tar.gz" -C "$protocol" wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml
+          xml="$protocol/wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml"
+          wayland-scanner client-header "$xml" "$protocol/output-client.h"
+          wayland-scanner private-code "$xml" "$protocol/output-client.c"
+          cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-dual-layout.c \
+             "$protocol/output-client.c" -o scripts/.probe-vkms-dual-layout $(pkg-config --cflags --libs wayland-client)
+          product="$RUNNER_TEMP/dual-vkms-product"
+          git worktree add --detach "$product" "d5aa803d9717076c3c2546d93e2824d9d552a82a"
+          test "$(git -C "$product" rev-parse HEAD)" = "d5aa803d9717076c3c2546d93e2824d9d552a82a"
+          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "aebacd286b016876fd64d84aef0c44fec2977b79"
+          git -C "$product" merge-base --is-ancestor "c97d21ac9df885fa2ab5340e5078581210fb39b2" HEAD
+          git -C "$product" diff --check "c97d21ac9df885fa2ab5340e5078581210fb39b2" HEAD
+          test "$(git -C "$product" diff --name-only "c97d21ac9df885fa2ab5340e5078581210fb39b2" HEAD | wc -l)" -eq 9
+          test -z "$(git -C "$product" status --porcelain)"
+          { git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; printf '%s\n' "$fixture"; } > "$root/exact-product.txt"
+          cargo fmt --manifest-path "$product/Cargo.toml" --package jwm -- --check | tee "$root/format.log"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+          baseline="$product/target/debug/jwm"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/bars/xilem_bar/Cargo.toml" --target-dir "$product/target"
+          sha256sum "$baseline" "$product/target/debug/xilem_bar" | tee "$root/binary.sha256"
+
+          exec > >(tee "$root/run.log") 2>&1
+          uname -a
+          modinfo vkms > "$root/module.txt"
+          if ! modinfo -p vkms | grep -E '^create_default_dev:'; then
+            echo "This runner lacks a selectable private VKMS instance."
+            exit 2
+          fi
+          if test -d /sys/module/vkms; then
+            echo "VKMS already exists; device and module left unchanged."
+            exit 2
+          fi
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-before.txt"
+          config="$(mktemp -d "$RUNNER_TEMP/vkms-config.XXXXXX")"
+          instance="$config/vkms/jwm-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mounted=0
+          loaded=0
+          created=0
+          input_loaded=0
+          cleanup() {
+            set +e
+            if ((created)); then
+              echo 0 | sudo -n tee "$instance/enabled" >/dev/null
+              for q in 1 0; do
+                sudo -n rm -f -- "$instance/connectors/out$q/possible_encoders/encoder$q"
+                sudo -n rm -f -- "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+                sudo -n rm -f -- "$instance/planes/plane$q/possible_crtcs/crtc$q"
+                sudo -n rmdir -- "$instance/connectors/out$q" "$instance/encoders/encoder$q" \
+                  "$instance/planes/plane$q" "$instance/crtcs/crtc$q"
+              done
+              sudo -n rmdir -- "$instance"
+            fi
+            if ((input_loaded)); then sudo -n modprobe -r uinput; fi
+            if ((loaded)); then sudo -n modprobe -r vkms; fi
+            if ((mounted)); then sudo -n umount -- "$config"; fi
+            rmdir -- "$config"
+          }
+          trap cleanup EXIT
+          sudo -n mount -t configfs none "$config"
+          mounted=1
+          sudo -n modprobe vkms create_default_dev=0
+          loaded=1
+          test -d "$config/vkms"
+          test "$(cat /sys/module/vkms/parameters/create_default_dev)" = N
+          sudo -n mkdir -- "$instance"
+          created=1
+          for q in 0 1; do
+            sudo -n mkdir -- "$instance/planes/plane$q" "$instance/crtcs/crtc$q" \
+              "$instance/encoders/encoder$q" "$instance/connectors/out$q"
+            echo 1 | sudo -n tee "$instance/planes/plane$q/type" >/dev/null
+            echo 1 | sudo -n tee "$instance/connectors/out$q/status" >/dev/null
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/planes/plane$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/encoders/encoder$q" "$instance/connectors/out$q/possible_encoders/encoder$q"
+          done
+          echo 1 | sudo -n tee "$instance/enabled" >/dev/null
+          udevadm settle --timeout=10
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-after.txt"
+          comm -13 "$root/drm-before.txt" "$root/drm-after.txt" | tee "$root/drm-new.txt"
+          mapfile -t cards < <(grep -E '^card[0-9]+$' "$root/drm-new.txt")
+          test "$(printf '%s\n' "${cards[@]}" | grep -Ec '^card[0-9]+$')" -eq 1
+          card="$(cat "$root/drm-new.txt" | grep -E '^card[0-9]+$')"
+          test -c "/dev/dri/$card"
+          readlink -f "/sys/class/drm/$card" | tee "$root/card-path.txt"
+          owned_name="$(basename -- "$instance")"
+          test "$(cat "$root/card-path.txt")" = "/sys/devices/faux/$owned_name/drm/$card"
+          # Only this newly created private VKMS node is made readable for
+          # startup inventory; the build remains unmodified.
+          sudo -n setfacl -m "u:$(id -un):rw" "/dev/dri/$card"
+          test -r "/dev/dri/$card"
+          test -w "/dev/dri/$card"
+          getfacl -p "/dev/dri/$card" > "$root/private-card-acl.txt"
+          count=0
+          while IFS= read -r conn; do
+            case "$conn" in
+              "$card"-Virtual-*)
+                state="$(cat "/sys/class/drm/$conn/status")"
+                printf '%s\t%s\n' "$conn" "$state" | tee -a "$root/connectors.tsv"
+                if test "$state" = connected; then
+                  cat "/sys/class/drm/$conn/modes" > "$root/$conn-modes.txt"
+                  test -s "$root/$conn-modes.txt"
+                  count=$((count + 1))
+                fi
+                ;;
+            esac
+          done < "$root/drm-new.txt"
+          test "$count" -eq 2
+          head_names="$(awk -v card="$card-" '$2=="connected" {sub("^" card, "", $1); print $1}' "$root/connectors.tsv" | paste -sd' ' -)"
+          test "$(wc -w <<< "$head_names")" -eq 2
+          if test ! -c /dev/uinput; then sudo -n modprobe uinput; input_loaded=1; fi
+          test -c /dev/uinput
+          host_mnt="$(readlink /proc/self/ns/mnt)"
+          bash -n scripts/probe-jwm-dual-vkms-session.sh
+          python3 -m py_compile scripts/probe-native-dual-glass.py
+          arm_failure=0
+          for arm in candidate; do
+            mkdir "$root/$arm"
+            binary="$baseline"
+            code=0
+            sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+              JWM_EXPECTED_VKMS_HEADS="$head_names" JWM_DIAGNOSTIC_DRM_ACCESS=private-node-acl \
+              JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
+              unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
+              "/dev/dri/$card" "$(id -un)" "$binary" "$root/$arm" "$arm" || code=$?
+            printf '%s\t%s\n' "$arm" "$code" | tee -a "$root/arms.tsv"
+            if test "$code" -ne 0; then arm_failure=1; fi
+            if test -f "$root/$arm/glass/dual-glass.json"; then
+              cat "$root/$arm/glass/dual-glass.json"
+            fi
+            udevadm settle --timeout=10
+          done
+          test "$arm_failure" -eq 0
+          cat "$root/candidate/glass/visible-bar.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: solid-material-native-visible-bar
+          path: ${{ runner.temp }}/dual-vkms-proof
+          if-no-files-found: warn
