@@ -163,6 +163,12 @@ jobs:
                               break
                       else:
                           raise AssertionError((mode,poll))
+                      # Wallpaper registration can precede a stable panel repaint.
+                      time.sleep(.8)
+                      q=frame(name)
+                      probes=[(757,44),(757,1233),*( (y,20) for y in (210,315,420))]
+                      assert all(int(np.abs(p[y,x]-q[y,x]).max())<=1 for y,x in probes),(mode,poll)
+                      p=q
                       assert query("get_system_ui")=={"active":True,"kind":"control_center"}
                       report.setdefault("captures",{})[name]={"markers":[a,b],"exterior":e}
                       return p
@@ -180,6 +186,8 @@ jobs:
                   before=appearance()
                   assert before[0]=="glass",before
                   subprocess.run(["xdotool","mousemove","12","690"],env=env,check=True,timeout=4)
+                  # Capture settled geometry, not a frame in the island spring overshoot.
+                  time.sleep(2.0)
                   base=step("black","theme-black")
                   control=ocr("theme-black","notifications")
                   x,y,w,h=control
