@@ -577,6 +577,9 @@ pub struct AppearanceConfig {
     /// Multiplier for JWM-owned surface alpha; text opacity remains independent.
     #[serde(default = "default_ui_surface_opacity")]
     pub ui_surface_opacity: f32,
+    /// Use an opaque Control Center without changing the theme or status bar.
+    #[serde(default)]
+    pub control_center_solid: bool,
     /// Logical density shared by semantic UI adapters; 1 preserves existing spacing.
     #[serde(default = "default_ui_density")]
     pub ui_density: f32,
@@ -2427,6 +2430,7 @@ impl Default for Config {
                     gap_px: 5,
                     snap: 32,
                     ui_surface_opacity: default_ui_surface_opacity(),
+                    control_center_solid: false,
                     ui_density: 1.0,
                     system_ui_font: "SauceCodePro Nerd Font Regular 11".to_string(),
                     status_bar_padding: 5,
@@ -3617,6 +3621,10 @@ impl Config {
     /// Design language for JWM's own overlays: `"material"` or `"glass"`.
     pub fn ui_density(&self) -> f32 {
         self.inner.appearance.ui_density
+    }
+
+    pub fn control_center_solid(&self) -> bool {
+        self.inner.appearance.control_center_solid
     }
 
     pub fn ui_surface_opacity(&self) -> f32 {
@@ -5811,6 +5819,9 @@ impl Config {
                     return Err("appearance.ui_density must be in 0.8..=1.25".into());
                 }
                 self.inner.appearance.ui_density = density;
+            }
+            "appearance.control_center_solid" => {
+                self.inner.appearance.control_center_solid = as_bool()?;
             }
             "appearance.ui_surface_opacity" => {
                 let opacity = as_f32()?;

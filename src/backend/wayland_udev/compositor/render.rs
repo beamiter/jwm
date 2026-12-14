@@ -7867,6 +7867,8 @@ impl WaylandCompositor {
         let (hint_w, hint_h) = dims(3);
 
         let ui = ui_theme::palette();
+        let solid =
+            overlay.solid_control_center(crate::config::CONFIG.load().control_center_solid());
         let radius = ui.panel_radius;
         let [viewport_x, viewport_y, viewport_w, viewport_h] = viewport;
 
@@ -7994,7 +7996,7 @@ impl WaylandCompositor {
         // The scrim is part of what the panel covers, so the backdrop is taken
         // after it — otherwise the glass would show an undimmed desktop inside
         // a dimmed one. Forced rather than lazy for the same reason.
-        if !overlay.locked {
+        if !overlay.locked && !solid {
             self.capture_glass_backdrop(gl, ui, physical_projection, scene_linear);
         }
 
@@ -8031,20 +8033,28 @@ impl WaylandCompositor {
             // Card surface, then the query-field bar and selection pill on the
             // border program's rounded-fill mode. The overlay draws onto the
             // display-encoded output, so scene-linear conversion stays off.
-            self.ui_fill_island(
-                gl,
-                projection,
-                ui,
-                x,
-                y,
-                panel_w,
-                panel_h,
-                radius,
-                radius_top,
-                panel_fill,
-                1.0,
-                scene_linear,
-            );
+            if solid {
+                panel_fill[3] = 1.0;
+                gl.UseProgram(self.border_program);
+                self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+                gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));
+                self.sysui_fill_island(gl, x, y, panel_w, panel_h, radius, radius_top, panel_fill);
+            } else {
+                self.ui_fill_island(
+                    gl,
+                    projection,
+                    ui,
+                    x,
+                    y,
+                    panel_w,
+                    panel_h,
+                    radius,
+                    radius_top,
+                    panel_fill,
+                    1.0,
+                    scene_linear,
+                );
+            }
 
             let layout = panel::contents_scrolled(
                 [x, y, panel_w, panel_h],
@@ -8221,9 +8231,9 @@ impl WaylandCompositor {
                     UiPalette::ink(ui.item_ink, 0.55 * content_a),
                 );
             }
-            let dnd_state = overlay
-                .dnd_switch
-                .filter(|_| !overlay.locked && ui.glass.is_some() && self.glass_backdrop.is_some());
+            let dnd_state = overlay.dnd_switch.filter(|_| {
+                !overlay.locked && ui.glass.is_some() && (solid || self.glass_backdrop.is_some())
+            });
             let dnd_track = dnd_state.and_then(|(row, _, text_width)| {
                 layout.dnd_track([x, y, panel_w, panel_h], row, text_width)
             });
@@ -8255,7 +8265,10 @@ impl WaylandCompositor {
                 );
                 let size = sh - 4.0;
                 let knob_x = sx + 2.0 + progress * (sw - size - 4.0);
-                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {
+                if let Some(mut lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {
+                    if solid {
+                        lens.glass = None;
+                    }
                     self.ui_fill_surface(
                         gl,
                         projection,
@@ -8366,13 +8379,16 @@ impl WaylandCompositor {
             // These rails borrow the panel's scene sample. No control
             // adds a capture, changes its pointer span, or paints clipped rows.
             let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {
-                if overlay.locked || self.glass_backdrop.is_none() {
+                if overlay.locked || (!solid && self.glass_backdrop.is_none()) {
                     return None;
                 }
                 let rail = rail?;
                 let geom = layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
-                let lens = ui.control_lens(geom.thumb[2], pressure)?;
+                let mut lens = ui.control_lens(geom.thumb[2], pressure)?;
+                if solid {
+                    lens.glass = None;
+                }
                 Some((geom, lens))
             });
             for (index, control) in controls.iter().enumerate() {
@@ -8413,9 +8429,10 @@ impl WaylandCompositor {
                     theme,
                     ui_theme::UiTheme::Glass | ui_theme::UiTheme::GlassDark
                 );
-                let sharp = (index == 1 && motion_enabled && !scene_linear && wants_sharp)
-                    .then_some(self.scene_texture)
-                    .and_then(std::num::NonZeroU32::new);
+                let sharp =
+                    (!solid && index == 1 && motion_enabled && !scene_linear && wants_sharp)
+                        .then_some(self.scene_texture)
+                        .and_then(std::num::NonZeroU32::new);
                 if let (Some(texture), Some(mut params)) = (sharp, lens.glass) {
                     params.refraction = (params.refraction * 3.0).min(gw * 0.5);
                     let mut tint = ui.chip;
@@ -8454,6 +8471,18 @@ impl WaylandCompositor {
                         ui.chip,
                         content_a,
                         scene_linear,
+                    );
+                }
+                if solid {
+                    self.sysui_stroke_rounded(
+                        gl,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        gh * 0.5,
+                        1.4,
+                        UiPalette::faded(ui.dnd_thumb_edge(false), content_a),
                     );
                 }
             }

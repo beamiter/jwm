@@ -81,6 +81,7 @@ def main():
         "@density:compact", "@density:comfortable", "@density:spacious",
         "@font:11", "@font:14", "@font:18", "@font:20",
         "@surface:0.85", "@surface:0.95", "@surface:1",
+        "@control-center:solid", "@control-center:theme",
         "@motion:reduced", "@motion:normal", "@effects:low", "@effects:balanced", "@effects:rich",
         "@save", "@keep", "@cancel",
     )
@@ -121,7 +122,9 @@ def main():
         active_config=query("get_config_status")
         report["config_path_identity"]={"matches_x11_fixture":active_config["path"]==str(config),"exists":active_config["exists"]}
         assert report["config_path_identity"]=={"matches_x11_fixture":True,"exists":True}, active_config
-        baseline=query("get_config");disk=config.read_text();original_tokens=query("get_ui_theme")["tokens"]
+        baseline=query("get_config");disk=config.read_text();original_theme=query("get_ui_theme")
+        original_tokens=original_theme["tokens"]
+        assert original_theme["control_center_solid"] is False
         if args.probe_initial:
             before=query("get_metrics")
             if args.probe_entry=="hotkey":open_theme()
@@ -157,12 +160,19 @@ def main():
         choose("@font:20");wait(lambda:query("get_config")["system_ui_font"]=="Sans 20","extra-large font preview")
         choose("@surface:0.85");theme=wait(lambda:(j if (j:=query("get_ui_theme"))["surface_opacity"]<.9 else None),"surface preview")
         assert theme["scope"]=="preview" and theme["tokens"]["text"]==original_tokens["text"]
+        choose("@control-center:solid")
+        solid=wait(lambda:(j if (j:=query("get_ui_theme"))["control_center_solid"] is True else None),
+                   "solid control-center preview")
+        assert solid["scope"]=="preview"
+        assert all(solid[key]==theme[key] for key in ("theme","surface_opacity","density","font","tokens"))
         assert config.read_text()==disk,"preview wrote the config file"
         capture("extra-large-text-preview")
         key("Escape");wait(lambda:query("get_config")["system_ui_font"]==baseline["system_ui_font"],"cancel font rollback")
         assert query("get_config")["gap_px"]==baseline["gap_px"] and config.read_text()==disk
+        assert query("get_ui_theme")["control_center_solid"] is False
         key("Escape");report["steps"].append("multiple preset preview and Escape restore owned values without writing")
-        open_theme();choose("@density:spacious");choose("@font:18");choose("@motion:reduced");choose("@save")
+        open_theme();choose("@density:spacious");choose("@font:18");choose("@motion:reduced")
+        choose("@control-center:solid");choose("@save")
         wait(lambda:not query("get_system_ui")["active"],"explicit Save")
         saved=query("get_config");assert saved["gap_px"]==12 and saved["status_bar_height"]==44 and saved["system_ui_font"]=="Sans 18" and not saved["animation_enabled"]
         assert abs(saved["ui_density"]-1.2)<1e-6
@@ -175,6 +185,7 @@ def main():
             "gap_px": written_appearance.get("gap_px"),
             "status_bar_height": written_appearance.get("status_bar_height"),
             "ui_density": written_appearance.get("ui_density"),
+            "control_center_solid": written_appearance.get("control_center_solid"),
             "animation_enabled": on_disk.get("animation", {}).get("enabled"),
         }
         report["save_file_receipt"]=persisted
@@ -182,9 +193,17 @@ def main():
         assert isinstance(density,float) and abs(density-1.2)<1e-6, persisted
         assert {key:value for key,value in persisted.items() if key!="ui_density"}=={
             "retained_comment": True, "system_ui_font": "Sans 18", "gap_px": 12,
-            "status_bar_height": 44, "animation_enabled": False,
+            "status_bar_height": 44, "animation_enabled": False, "control_center_solid": True,
         }, persisted
-        report["steps"].append("explicit Save persists density, font and motion atomically and retains comments")
+        report["steps"].append("explicit Save persists density, font, motion and opaque Control Center atomically and retains comments")
+        open_theme();choose("@control-center:theme")
+        wait(lambda:query("get_ui_theme")["control_center_solid"] is False,"preview theme Control Center")
+        assert config.read_text()==written
+        key("Escape")
+        wait(lambda:query("get_ui_theme")["control_center_solid"] is True,"cancel restores saved solid Control Center")
+        key("Escape")
+        wait(lambda:not query("get_system_ui")["active"],"exit Hub after rollback")
+        report["steps"].append("theme-background preview cancels back to saved solid material without writing")
         open_theme();choose("@font:14")
         fixture.command(path,"set_config",{"key":"appearance.gap_px","value":31})
         key("Escape");wait(lambda:query("get_config")["gap_px"]==31,"newer revision retained")

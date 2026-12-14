@@ -800,6 +800,7 @@ impl Jwm {
                 selected: parts.selected,
                 hint: parts.hint,
                 scroll: parts.scroll,
+                control_center: self.features.system_ui.is_control_center(),
                 locked: self.features.system_ui.is_locked(),
                 monitor_lock: self.features.system_ui.monitor_lock_target().is_some(),
                 viewport,
