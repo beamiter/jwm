@@ -1372,6 +1372,7 @@ pub enum SystemUiHitTarget {
 
 impl SystemUiOverlay {
     /// Material eligibility stays separate from lock security and user preference.
+    #[cfg(any(test, feature = "x11-backends", feature = "backend-wayland-udev"))]
     pub(crate) fn solid_control_center(&self, enabled: bool) -> bool {
         enabled && self.control_center && !self.locked
     }
