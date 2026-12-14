@@ -27,6 +27,10 @@ mod server;
 pub use server::run_relay;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+// After pairing, the desktop handshake through HelloAck takes about 3.5
+// end-to-end RTTs. A 1.5s RTT already exceeds the direct session's 5s budget.
+// Both desktops still enforce one absolute deadline for this phase.
+pub(super) const DESKTOP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const KEEPALIVE: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_MS: u16 = 200;

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Exercise the headless relay, desktop authentication and input on two owned Xvfb servers."""
 import argparse
-from contextlib import ExitStack
+import ipaddress
 import json
 import os
-from pathlib import Path
 import re
 import runpy
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 launch = runpy.run_path(str(HERE / 'test-remote-viewer-e2e.py'))['launch']
@@ -85,9 +88,13 @@ table ip filter {{
     }}
 }}
 """)
-        # 20 ms each way per leg gives a desktop-to-desktop RTT of 80 ms.
-        for ns, name in ((router, wan), (None, uplink)):
-            execute(ns, 'tc', 'qdisc', 'add', 'dev', name, 'root', 'netem', 'delay', '20ms')
+    def set_delay(ms):
+        # Each desktop-to-desktop round trip traverses four delayed links.
+        for index, router in enumerate(routers):
+            for ns, name in ((router, f'wan{index}'), (None, f'uplink{index}')):
+                execute(ns, 'tc', 'qdisc', 'replace', 'dev', name, 'root', 'netem', 'delay', f'{ms}ms')
+
+    set_delay(20)
 
     def check_traffic():
         for router in routers:
@@ -95,10 +102,124 @@ table ip filter {{
             require(re.search(r'counter packets [1-9]', rules), 'a desktop bypassed its NAT')
 
     host, viewer = desktops
-    return server, {'host': host, 'connect': viewer, 'session': viewer, 'pick': viewer}, check_traffic
+    prefixes = {'host': host, 'connect': viewer, 'session': viewer, 'pick': viewer}
+    return server, prefixes, check_traffic, set_delay
 
 
-def run(binary, directory, *, nat=False):
+def relay_peer(child):
+    """Read the live TCP peer of just this test process, including on dual-stack hosts."""
+    import psutil
+    process = psutil.Process(child.pid)
+    connections = process.net_connections if hasattr(process, 'net_connections') else process.connections
+    sockets = connections(kind='tcp')
+    require(not any(s.status == psutil.CONN_LISTEN for s in sockets), 'unexpected TCP listener')
+    peers = {s.raddr for s in sockets if s.status == psutil.CONN_ESTABLISHED}
+    require(len(peers) == 1, 'expected a single established relay endpoint')
+    peer, = peers
+    address = ipaddress.ip_address(peer.ip)
+    return getattr(address, 'ipv4_mapped', None) or address, peer.port
+
+
+def check_existing_relay(binary, source, display, route, start, command, log, require_public):
+    """Use only a fresh test ID. Never restart, probe or reconfigure a shared relay."""
+    from Xlib import X
+    from Xlib import display as xdisplay
+
+    with ExitStack() as cleanup:
+        origin = xdisplay.Display(source)
+        cleanup.callback(origin.close)
+        screen = xdisplay.Display(display)
+        cleanup.callback(screen.close)
+        root = origin.screen().root
+        host = start('host', 'host', '--display', source, '--capture-source', 'root',
+                     '--allow-input', '--fixed-jpeg-quality', *route)
+
+        def registrations():
+            return log('host').count('registered at relay')
+
+        def paint(color):
+            root.change_attributes(background_pixel=color)
+            root.clear_area()
+            origin.sync()
+
+        def exercise(mode):
+            paint(0x2468bc)
+            args = ['connect', '--toggle', f'--{mode}', '--display', display,
+                    '--window-size', '640x400', '--jpeg', *route]
+            before = time.monotonic()
+            viewer = start(mode, *args)
+            wait_for('desktop connection', lambda: 'connected; ' in log(mode), host, viewer, timeout=25)
+            label = 'view-only' if mode == 'view-only' else 'keyboard + pointer'
+            require(f'connected; {label}; clipboard off' in log(mode), 'unexpected session permissions')
+            peer, port = relay_peer(host)
+            require(relay_peer(viewer) == (peer, port), 'desktops reached different relay endpoints')
+            public = peer.is_global and not peer.is_multicast and not peer.is_reserved
+            require(public or not require_public, 'the established relay TCP peer is not public')
+            window, = command('xdotool', 'search', '--onlyvisible', '--name', 'JWM Remote',
+                              display=display).stdout.split()
+            surface = screen.create_resource_object('window', int(window))
+
+            def matches(color):
+                # The owned Xvfb screens have 24-bit TrueColor visuals. Sample
+                # away from the pointer and tolerate JPEG rounding.
+                pixel = surface.get_image(160, 120, 1, 1, X.ZPixmap, 0xffffff).data
+                order = 'little' if screen.display.info.image_byte_order == X.LSBFirst else 'big'
+                rgb = int.from_bytes(pixel, order)
+                return all(abs((rgb >> n & 255) - (color >> n & 255)) <= 12 for n in (0, 8, 16))
+
+            wait_for('first desktop pixels', lambda: matches(0x2468bc), host, viewer)
+            first = time.monotonic() - before
+            held = X.ShiftMask | X.Button1Mask
+            # Observe both modes under the same viewer actions. On the empty
+            # source X server even a transient input event is a view-only failure.
+            if mode == 'view-only':
+                root.change_attributes(event_mask=X.KeyPressMask | X.ButtonPressMask | X.PointerMotionMask)
+                origin.sync()
+            command('xdotool', 'windowfocus', '--sync', window, 'mousemove', '--window', window,
+                    '320', '200', 'click', '1', 'mousemove', '--window', window, '100', '100',
+                    display=display)
+            pressed = time.monotonic()
+            command('xdotool', 'keydown', 'Shift_L', 'mousedown', '1', display=display)
+            require(screen.screen().root.query_pointer().mask & held == held, 'viewer input not held')
+
+            def received():
+                point = root.query_pointer()
+                return (abs(point.root_x - 200) <= 3 and abs(point.root_y - 200) <= 3
+                        and point.mask & held == held)
+
+            if mode == 'grab-input':
+                wait_for('remote pointer, key and button press', received, host, viewer)
+                result = f'input observed in {time.monotonic() - pressed:.3f}s'
+            else:
+                result = 'no input on host'
+            # Keep input held until a fresh frame has crossed the link.
+            changed = time.monotonic()
+            paint(0xd07438)
+            wait_for('changed pixels on viewer', lambda: matches(0xd07438), host, viewer)
+            update = time.monotonic() - changed
+            command('xdotool', 'keyup', 'Shift_L', 'mouseup', '1', display=display)
+            wait_for('remote key and button release', lambda: not root.query_pointer().mask & held,
+                     host, viewer)
+            previous = registrations()
+            command(binary, *args)
+            require(viewer.wait(timeout=10) == 0, 'viewer did not close cleanly')
+            wait_for('host re-registration', lambda: registrations() > previous, host, timeout=25)
+            if mode == 'view-only':
+                root.change_attributes(event_mask=X.NoEventMask)
+                origin.sync()
+                require(not origin.pending_events(), 'view-only input reached the host')
+            print(f'{mode}: both TCP peers {peer} port {port}, public={public}, '
+                  f'first pixels {first:.3f}s, update {update:.3f}s, {result}, host re-registered',
+                  flush=True)
+
+        wait_for('external relay registration', registrations, host, timeout=25)
+        exercise('view-only')
+        exercise('grab-input')
+        host.terminate()
+        require(host.wait(timeout=5) == 0, 'waiting host did not shut down cleanly')
+
+
+def run(binary, directory, *, nat=False, external_relay=None, relay_key_file=None, require_public=False):
     env = {k: v for k, v in os.environ.items()
            if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'WAYLAND_SOCKET')
            and not k.startswith('JWM_REMOTE_')}
@@ -124,7 +245,7 @@ def run(binary, directory, *, nat=False):
         cleanup.callback(stop, viewer_x)
         address, prefixes = '127.0.0.1', {}
         if nat:
-            address, prefixes, check_traffic = isolated_networks(cleanup)
+            address, prefixes, check_traffic, set_delay = isolated_networks(cleanup)
 
         def start(name, *args):
             stdout = cleanup.enter_context((directory / f'{name}.stdout').open('wb'))
@@ -134,8 +255,16 @@ def run(binary, directory, *, nat=False):
             cleanup.callback(stop, process)
             return process
 
-        desktop, relay_key, wrong = [directory / name for name in ('desk.key', 'relay.key', 'wrong.key')]
-        for key in (desktop, relay_key, wrong):
+        desktop = directory / 'desk.key'
+        command(binary, 'keygen', '--output', desktop)
+        if external_relay:
+            target = f'e2e-{secrets.token_hex(12)}@{external_relay}'
+            route_args = ['--relay', target, '--relay-key-file', relay_key_file, '--key-file', desktop]
+            check_existing_relay(binary, source, display, route_args, start, command, log, require_public)
+            return
+
+        relay_key, wrong = directory / 'relay.key', directory / 'wrong.key'
+        for key in (relay_key, wrong):
             command(binary, 'keygen', '--output', key)
         relay = start('relay', 'relay', '--listen', f'{address}:0', '--relay-key-file', relay_key)
         server = wait_for('relay listener', lambda: re.search(r'relay listening on (\S+)', log('relay')), relay)[1]
@@ -164,13 +293,13 @@ def run(binary, directory, *, nat=False):
         require(f'desk · Relay {target}' in listed and 'desktop unchecked' in listed, listed)
         require(registered() == 2, 'a picker probe disturbed the host')
 
-        def control_viewer(name, current_host):
+        def control_viewer(name, current_host, *, timeout=12):
             client = start(name, 'session', '--display', display, '--control', '--jpeg',
                            '--window-size', '640x400', *route())
             events = directory / f'{name}.stdout'
             wait_for('first desktop presentation', lambda: any(
                 row.get('state') == 'viewing' and row.get('catalog') and row['clipboard']['mode'] is None
-                for row in records(events)), current_host, relay, client)
+                for row in records(events)), current_host, relay, client, timeout=timeout)
             window, = command('xdotool', 'search', '--onlyvisible', '--name', 'JWM Remote',
                               display=display).stdout.split()
             command('xdotool', 'windowfocus', '--sync', window, 'mousemove', '--window', window,
@@ -212,10 +341,13 @@ def run(binary, directory, *, nat=False):
         wait_for('persistent host ready for another viewer', lambda: registrations() >= 3, standby, relay)
         require(not (history / 'inbound.json').exists(), 'relay server was recorded as a direct peer')
         if nat:
-            # Cut an active connection with keys held. Observe server-side
-            # input state directly, before releasing the viewer's local keys.
-            from Xlib import X, display as xdisplay
-            client = control_viewer('held', standby)
+            from Xlib import X
+            from Xlib import display as xdisplay
+
+            # At 1.8s RTT the desktop handshake alone takes over five seconds.
+            set_delay(450)
+            client = control_viewer('held', standby, timeout=25)
+            # Observe host state before releasing the viewer's local keys.
             session = xdisplay.Display(source)
             cleanup.callback(session.close)
             root = session.screen().root
@@ -240,17 +372,30 @@ def run(binary, directory, *, nat=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('--nat', action='store_true',
-                        help='isolate both desktops behind separate Linux NATs with 80 ms RTT')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--nat', action='store_true',
+                      help='isolate desktops behind separate NATs at 80 ms and 1800 ms RTT')
+    mode.add_argument('--external-relay', metavar='HOST[:PORT]',
+                      help='test an existing private relay using a random routing ID')
+    parser.add_argument('--relay-key-file', type=Path, help='existing relay access key, read by jwm-remote')
+    parser.add_argument('--require-public', action='store_true',
+                        help='fail unless both desktops connect to a public TCP peer')
     args = parser.parse_args()
+    if args.external_relay is not None and (not args.external_relay or '@' in args.external_relay):
+        parser.error('use --external-relay HOST[:PORT] without a routing ID')
+    if bool(args.external_relay) != bool(args.relay_key_file):
+        parser.error('--external-relay and --relay-key-file must be supplied together')
+    if args.require_public and not args.external_relay:
+        parser.error('--require-public needs --external-relay')
     with tempfile.TemporaryDirectory(prefix='jwm-relay-test-') as name:
         work = Path(name)
         try:
-            run(args.binary.resolve(), work, nat=args.nat)
+            run(args.binary.resolve(), work, nat=args.nat, external_relay=args.external_relay,
+                relay_key_file=args.relay_key_file, require_public=args.require_public)
         except Exception:
             for path in sorted(work.glob('*.stderr')):
                 print(path.name, path.read_text(errors='replace')[-2500:], file=sys.stderr)
             raise
         print('Relay desktop authentication, presentation, input and shutdown passed.')
         if args.nat:
-            print('Both NATs carried traffic. Held inputs were released on abrupt relay loss.')
+            print('Both NATs carried traffic. The 1800 ms RTT session released held inputs on relay loss.')

@@ -1266,7 +1266,7 @@ fn run_client_session(
     {
         return Ok(());
     }
-    let stream = if let Some(relay) = relay {
+    let (stream, handshake_timeout) = if let Some(relay) = relay {
         let Some(stream) = run_recovery_io(
             recovery_window.as_deref_mut().and_then(Option::as_mut),
             stream,
@@ -1276,9 +1276,9 @@ fn run_client_session(
         else {
             return Ok(());
         };
-        stream
+        (stream, super::relay::DESKTOP_HANDSHAKE_TIMEOUT)
     } else {
-        stream
+        (stream, HANDSHAKE_TIMEOUT)
     };
     *stage = ClientStage::Negotiate;
     eprintln!("jwm-remote: connection opened; authenticating and negotiating permissions");
@@ -1323,7 +1323,7 @@ fn run_client_session(
                 request_cursor_plane,
                 options.frame_limits,
                 requested_codec,
-                HANDSHAKE_TIMEOUT,
+                handshake_timeout,
             )
         },
     )?

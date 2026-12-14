@@ -3299,7 +3299,11 @@ fn accept_relay_sessions(
 ) -> RemoteResult<()> {
     let active = Arc::new(AtomicU8::new(VIEWER_IDLE));
     while let Some(stream) = relay.next_host_stream(shutdown)? {
-        let peer = match authenticate_peer(stream, key) {
+        let peer = match authenticate_peer_with_timeout(
+            stream,
+            key,
+            super::relay::DESKTOP_HANDSHAKE_TIMEOUT,
+        ) {
             Ok(peer) => peer,
             Err(error) => {
                 eprintln!("jwm-remote: relayed viewer was not admitted: {error}");
@@ -3628,17 +3632,24 @@ struct AuthenticatedPeer {
     application_offer: ApplicationProfile,
 }
 
-/// Run the handshake and read the peer's `Hello`, all under one absolute
-/// `HANDSHAKE_TIMEOUT` so a peer that drips bytes cannot extend it.
-fn authenticate_peer(mut stream: TcpStream, key: &[u8]) -> RemoteResult<AuthenticatedPeer> {
+fn authenticate_peer(stream: TcpStream, key: &[u8]) -> RemoteResult<AuthenticatedPeer> {
+    authenticate_peer_with_timeout(stream, key, HANDSHAKE_TIMEOUT)
+}
+
+/// Run the handshake and read the peer's `Hello` under one absolute deadline.
+fn authenticate_peer_with_timeout(
+    mut stream: TcpStream,
+    key: &[u8],
+    timeout: Duration,
+) -> RemoteResult<AuthenticatedPeer> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let mut handshake_deadline = TcpStreamDeadline::arm(&stream, HANDSHAKE_TIMEOUT)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let mut handshake_deadline = TcpStreamDeadline::arm(&stream, timeout)?;
     let session_keys = server_handshake(&mut stream, key, rand::random())?;
     let correlation_id = session_keys.correlation_id;
     let reader_stream = stream.try_clone()?;
-    reader_stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    reader_stream.set_read_timeout(Some(timeout))?;
     let (receive_key, send_key) = session_keys.into_server();
     let mut reader = SessionReader::new(reader_stream, receive_key);
     reader.set_max_payload_len(MAX_INBOUND_PAYLOAD_LEN);

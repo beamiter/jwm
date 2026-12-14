@@ -162,6 +162,10 @@ restrictions apply. The helpers never fall back to a direct connection.
   private desktop key. The server sees addresses, IDs, traffic sizes and
   timing. It can drop or misroute traffic, but the relay key alone cannot
   authenticate a desktop session or decrypt its contents.
+- After pairing, each desktop has one absolute eight-second deadline for
+  desktop authentication and capability negotiation. These exchanges span
+  both network legs several times. Direct desktop negotiation keeps its
+  five-second deadline. Upgrade both desktops to use the longer relay deadline.
 - A missing host fails immediately. Check the ID and host registration.
   A duplicate host cannot take over an ID. A second viewer is refused
   while the host is busy. Registration failures point to the relay address
@@ -179,6 +183,25 @@ restrictions apply. The helpers never fall back to a direct connection.
   The relay makes no outbound connections and provides no account directory,
   NAT hole punching or hosted public service.
 
+### Test an existing Internet relay
+
+On Linux, install Xvfb, xdotool, python3-xlib and python3-psutil. Replace the
+example endpoint with your relay. The test generates its own routing ID and
+desktop key and leaves the running server and its key unchanged.
+
+```sh
+python3 -B scripts/test-remote-relay.py target/release/jwm-remote \
+  --external-relay relay.example.org:48221 \
+  --relay-key-file "$HOME/.config/jwm/remote/relay.key" --require-public
+```
+
+Two private Xvfb displays on this computer use the same relay. The test reads
+actual viewer pixels, checks that view-only input stays local, verifies pointer,
+key and button state in control mode, and waits for host re-registration after
+each disconnect. `--require-public` checks both established TCP connections
+for the same public IP and port. Omit it to test a private address. Testing
+from one network covers only that network's path to the relay.
+
 ### Test without a public server
 
 The test starts two private Xvfb displays and generates temporary keys.
@@ -193,8 +216,9 @@ python3 -B scripts/test-remote-relay.py target/release/jwm-remote --nat
 
 The optional `--nat` run puts each desktop at `10.22.0.2` behind a separate
 router in temporary Linux network namespaces. Both routers allow outbound
-TCP only to the test relay. Traffic crosses both NATs with 80 ms simulated
-round-trip delay. The test also stops the relay while a modifier and a mouse
+TCP only to the test relay. The test starts with an 80 ms simulated
+round-trip delay, then pairs a new viewer at 1,800 ms RTT to exercise slow
+desktop negotiation. It stops the relay while a modifier and a mouse
 button are held and checks their release on the host. This requires Python
 3.12+, `python3-xlib`, unprivileged user namespaces,
 `unshare`, `nsenter`, `ip`, `tc` with netem, `nft` and `sysctl`.
@@ -1399,7 +1423,7 @@ address, a firewall, or a host that had died. It is now authenticated, told
 milliseconds.
 
 Authentication comes first deliberately: only a peer holding the key learns
-that a session is in progress. Every connection is authenticated on its own
+that a session is in progress. Each direct connection is authenticated on its own
 thread under the five-second handshake deadline, and the single viewer slot is
 claimed only after a peer has completed the handshake and sent its `Hello`.
 A connection that says nothing therefore cannot make the host look busy to the

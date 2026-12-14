@@ -82,10 +82,26 @@ D="$HOME/.config/jwm/remote"
 
 `home` 是双方约定的设备标识，区分大小写。只查看时，被控端去掉 `--allow-input`，控制端把 `--grab-input` 换为 `--view-only`。也可在控制端运行 `./jwm-remote pick`，选择 **Add connection… → Internet relay**，填写相同的路由和两个密钥路径。更多选项见 [Internet relay](remote-control.md#internet-relay)。
 
+## 4. 验证公网链路
+
+在装有 `xvfb`、`xdotool`、`python3-xlib` 和 `python3-psutil` 的一台 Linux 电脑上，从仓库根目录运行。把 `relay.example.org:48221` 换成自己的中继地址，无需填写设备标识。
+
+```bash
+python3 -B scripts/test-remote-relay.py target/remote-relay/jwm-remote \
+  --external-relay relay.example.org:48221 \
+  --relay-key-file "$HOME/.config/jwm/remote/relay.key" --require-public
+```
+
+脚本在本机启动两个独立的虚拟桌面，生成临时设备标识和桌面密钥，依次测试只读和键鼠控制。两端必须连到同一公网 IP 和端口。脚本读取查看器中的实际像素，检查只读时被控端收不到输入、控制时能收到鼠标移动和按键按下及释放，并确认断开后被控端能重新注册。它不会访问日常桌面、打开剪贴板或重启中继。
+
+两轮都应显示 `public=True` 并通过。此测试覆盖从当前网络到中继的往返，异地电脑所在网络的可达性需在当地验证。省略 `--require-public` 可测试内网中继。
+
 ## 维护与排查
 
 - **连不上服务器**。在两台电脑上分别用 `nc -vz -w 5 203.0.113.10 48221` 检查 TCP 是否可达。超时先查公网地址、安全组、主机防火墙和客户端网络出口。
 - **服务启动失败**。在服务器执行 `sudo journalctl -u jwm-remote-relay -n 50 --no-pager`。检查文件属主、权限和 `ldd /usr/local/libexec/jwm-remote-relay` 是否缺少运行库。
 - **端口可达但无法配对**。确认被控端已注册、两端路由完全相同、三处的中继密钥一致、两处的桌面密钥一致且与中继密钥不同。每个设备标识同时只接待一个控制端。
+- **高延迟下配对后连不上桌面**。配对后桌面认证和能力协商需要多次往返。请把两端的 `jwm-remote` 都更新到支持中继桌面协商 8 秒时限的版本。直连仍为 5 秒。若画面或输入持续延迟，优先选择到两端往返延迟都较低的中继。
+- **鼠标可用，键盘不可用**。如果看到 `X11 keymaps differ`，请查看被控端日志列出的键码。即使两端布局名称相同，不同版本的 XKB 数据也可能让同一键码对应不同符号。对齐两端的键盘映射后重新连接，详见 [键盘映射检查](remote-control.md#keyboard-layouts)。
 - **升级服务端**。只重新上传程序、服务文件和安装脚本，执行 `sudo bash ./install-remote-relay.sh`。安装脚本会保留已安装的密钥，重启服务会中断现有会话。
 - **停用中继**。执行 `sudo systemctl disable --now jwm-remote-relay`，并撤销安全组和防火墙中为中继添加的规则。
