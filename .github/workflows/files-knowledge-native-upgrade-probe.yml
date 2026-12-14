@@ -218,22 +218,79 @@ jobs:
                       incumbent.wait(timeout=5)
           
           
+          
+          def activate_split_owner(old, current, desktop, root):
+              display = os.environ["DISPLAY"]
+              assert not window_owners(display) and bus_pid(APPID) is None
+              fm = "org.freedesktop.FileManager1"
+              assert bus_pid(fm) is None
+              subprocess.run(["dbus-update-activation-environment", "DISPLAY", "XAUTHORITY"],
+                             check=True, timeout=5)
+              start = call_bus("StartServiceByName", fm, "0")
+              start.check_returncode()
+              old_pid = wait_for(lambda: bus_pid(fm), "absolute FileManager1 service did not own its name")
+              old_receipt = process_receipt(old_pid)
+              with old.open("rb") as payload:
+                  assert old_receipt["sha256"] == hashlib.file_digest(payload, "sha256").hexdigest()
+              assert bus_pid(APPID) is None and not window_owners(display)
+              applications = root / "data" / "applications"
+              applications.mkdir()
+              entry = applications / (APPID + ".desktop")
+              shutil.copyfile(desktop, entry)
+              (root / "bin" / "jwm-files").symlink_to(current)
+              with current.open("rb") as payload:
+                  wanted = hashlib.file_digest(payload, "sha256").hexdigest()
+              menu_action(entry)
+              kb = wait_for(lambda: observed_window(display, {}, wanted), "current Knowledge window missing")
+              wait_for(lambda: visible_knowledge(kb["pid"]), "current Knowledge heading not exposed")
+              assert bus_pid(APPID) == kb["pid"]
+              assert old_pid != kb["pid"] and bus_pid(fm) == old_pid
+          
+              test_dir = root / "home" / "隔离来源"
+              test_dir.mkdir()
+              marker = test_dir / "pm-只读验证.txt"
+              marker.write_text("synthetic\n")
+              before = window_owners(display)
+              req = subprocess.run([
+                  "gdbus", "call", "--session", "--dest", fm, "--object-path", "/org/freedesktop/FileManager1",
+                  "--method", fm + ".ShowItems", json.dumps([marker.as_uri()]), "",
+              ], text=True, capture_output=True, check=True, timeout=10)
+              assert req.stdout.strip() == "()", req.stdout
+              reveal = wait_for(lambda: observed_window(display, before, old_receipt["sha256"]), "old service reveal window missing")
+              assert reveal["pid"] == old_pid
+              assert process_receipt(old_pid) == old_receipt
+              assert bus_pid(fm) == old_pid and bus_pid(APPID) == kb["pid"]
+              print(json.dumps(dict(case="stale-activation", knowledge=kb, reveal=reveal,
+                                    gtk_owner=kb["pid"], filemanager1_owner=old_pid,
+                                    knowledge_visible=True, show_items_reply=req.stdout.strip())), flush=True)
+          
+          
           def main():
               if len(sys.argv) == 7 and sys.argv[1] == "--isolated-child":
                   mode, old, current, desktop, root = sys.argv[2:]
                   root = Path(root)
                   assert root.parent == Path("/tmp") and root.name.startswith("jwm-files-install-receipt-")
                   assert Path(os.environ["HOME"]) == root / "home"
-                  run_case(mode, Path(old), Path(current), Path(desktop), root)
+                  if mode == "stale-activation":
+                      activate_split_owner(Path(old), Path(current), Path(desktop), root)
+                  else:
+                      run_case(mode, Path(old), Path(current), Path(desktop), root)
                   return
               assert len(sys.argv) == 4, "usage: fixture.py OLD_BIN CURRENT_BIN EXACT_DESKTOP"
               old, current, desktop = [str(Path(p).resolve(strict=True)) for p in sys.argv[1:]]
               assert old != current
-              for mode in ("clean", "upgrade", "stale-path"):
+              for mode in ("stale-activation",):
                   with tempfile.TemporaryDirectory(dir="/tmp", prefix="jwm-files-install-receipt-") as d:
                       root = Path(d)
                       for name in ("home", "data", "state", "config", "cache", "runtime", "bin"):
                           (root / name).mkdir(mode=0o700)
+                      services = root / "data" / "dbus-1" / "services"
+                      services.mkdir(parents=True)
+                      if any(c.isspace() for c in old):
+                          raise ValueError("isolated runner binary path must be space-free")
+                      (services / "org.freedesktop.FileManager1.service").write_text(
+                          "[D-BUS Service]\nName=org.freedesktop.FileManager1\n"
+                          + "Exec=" + old + " --file-manager-service --dbus-activated\n")
                       env = dict(os.environ)
                       for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET",
                                   "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "GTK_A11Y", "NO_AT_BRIDGE"):
