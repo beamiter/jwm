@@ -7867,7 +7867,8 @@ impl WaylandCompositor {
         let (hint_w, hint_h) = dims(3);
 
         let ui = ui_theme::palette();
-        let solid = overlay.solid_control_center(crate::config::CONFIG.load().control_center_solid());
+        let solid =
+            overlay.solid_control_center(crate::config::CONFIG.load().control_center_solid());
         let radius = ui.panel_radius;
         let [viewport_x, viewport_y, viewport_w, viewport_h] = viewport;
 
@@ -8230,12 +8231,9 @@ impl WaylandCompositor {
                     UiPalette::ink(ui.item_ink, 0.55 * content_a),
                 );
             }
-            let dnd_state = overlay
-                .dnd_switch
-                .filter(|_| {
-                    !overlay.locked && ui.glass.is_some()
-                        && (solid || self.glass_backdrop.is_some())
-                });
+            let dnd_state = overlay.dnd_switch.filter(|_| {
+                !overlay.locked && ui.glass.is_some() && (solid || self.glass_backdrop.is_some())
+            });
             let dnd_track = dnd_state.and_then(|(row, _, text_width)| {
                 layout.dnd_track([x, y, panel_w, panel_h], row, text_width)
             });
@@ -8431,9 +8429,10 @@ impl WaylandCompositor {
                     theme,
                     ui_theme::UiTheme::Glass | ui_theme::UiTheme::GlassDark
                 );
-                let sharp = (!solid && index == 1 && motion_enabled && !scene_linear && wants_sharp)
-                    .then_some(self.scene_texture)
-                    .and_then(std::num::NonZeroU32::new);
+                let sharp =
+                    (!solid && index == 1 && motion_enabled && !scene_linear && wants_sharp)
+                        .then_some(self.scene_texture)
+                        .and_then(std::num::NonZeroU32::new);
                 if let (Some(texture), Some(mut params)) = (sharp, lens.glass) {
                     params.refraction = (params.refraction * 3.0).min(gw * 0.5);
                     let mut tint = ui.chip;
@@ -8476,7 +8475,13 @@ impl WaylandCompositor {
                 }
                 if solid {
                     self.sysui_stroke_rounded(
-                        gl, gx, gy, gw, gh, gh * 0.5, 1.4,
+                        gl,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        gh * 0.5,
+                        1.4,
                         UiPalette::faded(ui.dnd_thumb_edge(false), content_a),
                     );
                 }

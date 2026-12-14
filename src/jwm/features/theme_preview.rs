@@ -40,7 +40,10 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("@surface:0.95", "Surface opacity · 95% · text stays opaque"),
     ("@surface:1", "Surface opacity · 100% · authored coverage"),
     ("@control-center:solid", "Control Center background · Solid"),
-    ("@control-center:theme", "Control Center background · Theme default"),
+    (
+        "@control-center:theme",
+        "Control Center background · Theme default",
+    ),
     ("@motion:reduced", "Motion · Reduced"),
     ("@motion:normal", "Motion · Normal"),
     (
@@ -237,15 +240,23 @@ mod tests {
             changes,
             vec![("appearance.control_center_solid".to_string(), json!(true))]
         );
-        let (staged, preview) = ThemePreview::stage(None, baseline.clone(), &changes, None).unwrap();
+        let (staged, preview) =
+            ThemePreview::stage(None, baseline.clone(), &changes, None).unwrap();
         assert!(staged.control_center_solid());
         assert_eq!(staged.ui_surface_opacity(), baseline.ui_surface_opacity());
         assert_eq!(staged.ui_theme(), baseline.ui_theme());
         assert_eq!(
             preview.rollback_changes(&staged),
-            Some(vec![("appearance.control_center_solid".to_string(), json!(false))])
+            Some(vec![(
+                "appearance.control_center_solid".to_string(),
+                json!(false)
+            )])
         );
-        assert!(preview.rollback_changes(&Arc::new((*staged).clone())).is_none());
+        assert!(
+            preview
+                .rollback_changes(&Arc::new((*staged).clone()))
+                .is_none()
+        );
     }
 
     #[test]

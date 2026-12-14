@@ -3007,7 +3007,8 @@ impl<C: CompositorConnection> Compositor<C> {
         let (hint_w, hint_h) = dims(3);
 
         let ui = ui_theme::palette();
-        let solid = overlay.solid_control_center(crate::config::CONFIG.load().control_center_solid());
+        let solid =
+            overlay.solid_control_center(crate::config::CONFIG.load().control_center_solid());
         let radius = ui.panel_radius;
         let [viewport_x, viewport_y, viewport_w, viewport_h] = viewport;
 
@@ -3376,12 +3377,9 @@ impl<C: CompositorConnection> Compositor<C> {
                     UiPalette::ink(ui.item_ink, 0.55 * content_a),
                 );
             }
-            let dnd_state = overlay
-                .dnd_switch
-                .filter(|_| {
-                    !overlay.locked && ui.glass.is_some()
-                        && (solid || self.glass_backdrop.is_some())
-                });
+            let dnd_state = overlay.dnd_switch.filter(|_| {
+                !overlay.locked && ui.glass.is_some() && (solid || self.glass_backdrop.is_some())
+            });
             let dnd_track = dnd_state.and_then(|(row, _, text_width)| {
                 layout.dnd_track([x, y, panel_w, panel_h], row, text_width)
             });
@@ -3558,7 +3556,12 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.ui_fill_surface(proj, lens, gx, gy, gw, gh, gh * 0.5, ui.chip, content_a);
                 if solid {
                     self.sysui_stroke_rounded(
-                        gx, gy, gw, gh, gh * 0.5, 1.4,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        gh * 0.5,
+                        1.4,
                         UiPalette::faded(ui.dnd_thumb_edge(false), content_a),
                     );
                 }

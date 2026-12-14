@@ -2430,7 +2430,7 @@ impl Default for Config {
                     gap_px: 5,
                     snap: 32,
                     ui_surface_opacity: default_ui_surface_opacity(),
-            control_center_solid: false,
+                    control_center_solid: false,
                     ui_density: 1.0,
                     system_ui_font: "SauceCodePro Nerd Font Regular 11".to_string(),
                     status_bar_padding: 5,
