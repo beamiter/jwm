@@ -1,4 +1,4 @@
-name: Measure stock Control Center against broad backgrounds (diagnostic only)
+name: Measure an opaque Control Center renderer prototype (diagnostic only)
 on:
   push:
     branches: ['diag/glass-solid-native-baseline']
@@ -82,7 +82,7 @@ jobs:
           s=put(s,"import io\n","import io\nimport math\n")
           s=put(s,"def ipc(kind, name):","def ipc(kind, name, args=None):")
           s=put(s,'{kind: name, "args": {}}','{kind: name, "args": args if args is not None else {}}')
-          phases=r'''def capture_opacity_fields(head, scale, label_rect, value_rect, state, expected):
+          phases=r'''def capture_opacity_fields(head, scale, label_rect, value_rect, state, expected, template_path):
               original=Path(os.environ["XDG_CONFIG_HOME"])/"jwm"/"glass-optics-calibration.png"
               assert original.is_file()
               assert ipc("query","get_system_ui")=={"active":True,"kind":"control_center"}
@@ -127,26 +127,17 @@ jobs:
                       label=named_box(tsv,"Volume")
                       assert abs(label["left"]-label_rect["left"])<=2 and abs(label["top"]-label_rect["top"])<=2,(head,mode,label,label_rect)
                       boxes["Volume"]=label
-                      try:
-                          box=named_box(tsv,"75%")
-                          assert abs(box["left"]-value_rect["left"])<=2 and abs(box["top"]-value_rect["top"])<=2
-                          boxes["75%"]=dict(method="full-frame",**box)
-                      except AssertionError:
-                          # Full-frame segmentation can mistake the genuine 7 for 1 over black.
-                          # Require the exact value in the same independently calibrated rectangle.
-                          from PIL import ImageOps
-                          left,top=value_rect["left"],value_rect["top"]
-                          right,bottom=left+value_rect["width"],top+value_rect["height"]
-                          support=(left-4,top-4,right+4,bottom+4)
-                          patch=out/f"{name}-numeric-ocr.png"
-                          with Image.open(shot) as image:
-                              crop=image.convert("L").crop(support)
-                              crop=crop.resize((crop.width*4,crop.height*4),Image.Resampling.BICUBIC)
-                              ImageOps.expand(crop,border=12,fill=255).save(patch)
-                          value=command("tesseract",str(patch),"stdout","--psm","7","-c",
-                                        "tessedit_char_whitelist=0123456789%").strip()
-                          assert value=="75%",(head,mode,value,support)
-                          boxes["75%"]=dict(method="anchored-enlarged-crop",support=support)
+                      import numpy as np
+                      x,y,w,h=(value_rect[k] for k in ("left","top","width","height"))
+                      def norm(frame,dx=0,dy=0):
+                          r=np.asarray(frame.crop((x+dx,y+dy,x+dx+w,y+dy+h)).convert("RGB"),dtype=float).mean(axis=2).ravel()
+                          r-=r.mean()
+                          return r/max(np.linalg.norm(r),1e-9)
+                      with Image.open(template_path) as template_image, Image.open(shot) as current:
+                          ref=norm(template_image)
+                          score=max(float(ref@norm(current,dx,dy)) for dx in range(-2,3) for dy in range(-2,3))
+                      assert score>.98,(head,mode,score)
+                      boxes["75%"]=dict(method="registered-glyph",score=score)
                       results.append(dict(head=head,scale=scale,mode=mode,input=source.name,image=shot.name,
                                           markers=markers,exterior=exterior,anchors=boxes))
               finally:
@@ -168,7 +159,7 @@ jobs:
           s=put(s,'(out/"volume-calibration.json").write_text',
                   '(out/f"{head}-volume-calibration.json").write_text')
           s=put(s,'receipt["native_drag"] = exercise_volume_drag(head,screenshot,receipt,state)',
-                  'assert json.loads(state.read_text()) == expected\n                    receipt["opacity_fields"] = capture_opacity_fields(head,scale,receipt["volume_label"],receipt["volume_percent"],state,expected)')
+                  'assert json.loads(state.read_text()) == expected\n                    receipt["opacity_fields"] = capture_opacity_fields(head,scale,receipt["volume_label"],receipt["volume_percent"],state,expected,screenshot)')
           s=put(s,'move_to(a, -160)\nprivate_move(100, 110)',r'''def capture_backdrop(head, scale):
               assert not ipc("query","get_system_ui")["active"]
               markers=((96,118,18),(924,132,234),(120,642,212),(910,648,29),(314,706,232),(699,173,24))
@@ -211,8 +202,30 @@ jobs:
           { git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; printf '%s\n' "$fixture"; } > "$root/exact-product.txt"
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
             --no-default-features --features backend-wayland-udev --bin jwm
-          baseline="$product/target/debug/jwm"
-          sha256sum "$baseline" > "$root/binary.sha256"
+          baseline="$RUNNER_TEMP/jwm-glass-stock"
+          candidate="$RUNNER_TEMP/jwm-glass-solid-probe"
+          cp -- "$product/target/debug/jwm" "$baseline"
+          /usr/bin/python3 - "$product/src/backend/wayland_udev/compositor/render.rs" <<'SOLIDPATCH'
+          import json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]); source=p.read_text()
+          start=source.index("    unsafe fn render_system_ui_panel(")
+          end=source.index("\n    }",start)+6
+          panel=source[start:end]
+          edits=json.loads("[[\"        let ui = ui_theme::palette();\\n        let radius\",\"        let ui = ui_theme::palette();\\n        // Diagnostic-only: this build does not expose a production mode.\\n        let solid_probe = !overlay.locked && (overlay.volume_rail.is_some() || overlay.brightness_rail.is_some() || overlay.dnd_switch.is_some());\\n        let radius\"],[\"        if !overlay.locked {\\n            self.capture_glass_backdrop\",\"        if !overlay.locked && !solid_probe {\\n            self.capture_glass_backdrop\"],[\"            self.ui_fill_island(\\n                gl,\\n                projection,\\n                ui,\\n                x,\\n                y,\\n                panel_w,\\n                panel_h,\\n                radius,\\n                radius_top,\\n                panel_fill,\\n                1.0,\\n                scene_linear,\\n            );\",\"            if solid_probe {\\n                panel_fill[3] = 1.0;\\n                gl.UseProgram(self.border_program);\\n                self.set_projection_uniform(gl, self.border_uniforms.projection, projection);\\n                gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));\\n                self.sysui_fill_island(gl, x, y, panel_w, panel_h, radius, radius_top, panel_fill);\\n            } else {\\n                self.ui_fill_island(\\n                    gl,\\n                    projection,\\n                    ui,\\n                    x,\\n                    y,\\n                    panel_w,\\n                    panel_h,\\n                    radius,\\n                    radius_top,\\n                    panel_fill,\\n                    1.0,\\n                    scene_linear,\\n                );\\n            }\"],[\".filter(|_| !overlay.locked && ui.glass.is_some() && self.glass_backdrop.is_some());\",\".filter(|_| !overlay.locked && ui.glass.is_some() && (solid_probe || self.glass_backdrop.is_some()));\"],[\"                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {\\n                    self.ui_fill_surface(\",\"                if let Some(mut lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {\\n                    if solid_probe { lens.glass = None; }\\n                    self.ui_fill_surface(\"],[\"                if overlay.locked || self.glass_backdrop.is_none() {\",\"                if overlay.locked || (!solid_probe && self.glass_backdrop.is_none()) {\"],[\"                let lens = ui.control_lens(geom.thumb[2], pressure)?;\\n                Some((geom, lens))\",\"                let mut lens = ui.control_lens(geom.thumb[2], pressure)?;\\n                if solid_probe { lens.glass = None; }\\n                Some((geom, lens))\"],[\"                let sharp = (index == 1 && motion_enabled && !scene_linear && wants_sharp)\",\"                let sharp = (!solid_probe && index == 1 && motion_enabled && !scene_linear && wants_sharp)\"]]")
+          for old,new in edits:
+              assert panel.count(old)==1,old[:100]
+              panel=panel.replace(old,new)
+          p.write_text(source[:start]+panel+source[end:])
+          SOLIDPATCH
+          git -C "$product" diff --check
+          test "$(git -C "$product" diff --name-only)" = src/backend/wayland_udev/compositor/render.rs
+          git -C "$product" diff > "$root/solid-probe.patch"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+          cp -- "$product/target/debug/jwm" "$candidate"
+          sha256sum "$baseline" "$candidate" | tee "$root/binary.sha256"
+          test "$(awk '{print $1}' "$root/binary.sha256" | sort -u | wc -l)" -eq 2
 
           exec > >(tee "$root/run.log") 2>&1
           uname -a
@@ -307,9 +320,10 @@ jobs:
           host_mnt="$(readlink /proc/self/ns/mnt)"
           bash -n scripts/probe-jwm-dual-vkms-session.sh
           python3 -m py_compile scripts/probe-native-dual-glass.py
-          for arm in baseline; do
+          for arm in baseline candidate; do
             mkdir "$root/$arm"
             binary="$baseline"
+            if test "$arm" = candidate; then binary="$candidate"; fi
             sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
               JWM_EXPECTED_VKMS_HEADS="$head_names" JWM_DIAGNOSTIC_DRM_ACCESS=private-node-acl \
               JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
@@ -324,35 +338,45 @@ jobs:
           import numpy as np
           from PIL import Image
           root=Path(sys.argv[1])
-          folder=root/"baseline"/"glass"
           report={}
           def stats(a,b,box):
               x0,y0,x1,y1=box
               d=np.abs(a[y0:y1,x0:x1]-b[y0:y1,x0:x1]).max(axis=2)
               return dict(pixel_count=int(d.size),changed=int((d!=0).sum()),p50=float(np.median(d)),
                           p95=float(np.quantile(d,.95)),maximum=int(d.max()))
-          for path in sorted(folder.glob("*-opacity-fields.json")):
-              rows=json.loads(path.read_text())
-              head=rows[0]["head"]; scale=rows[0]["scale"]
-              assert [r["mode"] for r in rows]==["black","white","checker","white","black"]
-              frames=[np.asarray(Image.open(folder/r["image"]).convert("RGB"),dtype=np.int16) for r in rows]
-              masks=dict(outside=(18,95,72,220),
-                         field=(640,95,690,220) if scale==1 else (790,95,825,220),
-                         volume=(400,364,404,368) if scale==1 else (614,493,619,498))
-              values={name:dict(black_white=stats(frames[0],frames[1],box),
-                                black_repeat=stats(frames[0],frames[4],box),
-                                white_repeat=stats(frames[1],frames[3],box),
-                                checker=stats(frames[0],frames[2],box)) for name,box in masks.items()}
-              assert values["outside"]["black_white"]["p50"]>130
-              assert values["volume"]["black_white"]["p50"]>5
-              report[head]=dict(scale=scale,values=values,masks=masks)
-          assert sorted(r["scale"] for r in report.values())==[1,1.5]
-          (root/"stock-broad-response.json").write_text(json.dumps(report,indent=2)+"\n")
+          for arm in ("baseline","candidate"):
+              folder=root/arm/"glass"
+              report[arm]={}
+              for path in sorted(folder.glob("*-opacity-fields.json")):
+                  rows=json.loads(path.read_text())
+                  head=rows[0]["head"]; scale=rows[0]["scale"]
+                  assert [r["mode"] for r in rows]==["black","white","checker","white","black"]
+                  frames=[np.asarray(Image.open(folder/r["image"]).convert("RGB"),dtype=np.int16) for r in rows]
+                  masks=dict(outside=(18,95,72,220),
+                             field=(640,95,690,220) if scale==1 else (790,95,825,220),
+                             volume=(400,364,404,368) if scale==1 else (614,493,619,498))
+                  values={name:dict(black_white=stats(frames[0],frames[1],box),
+                                    black_repeat=stats(frames[0],frames[4],box),
+                                    white_repeat=stats(frames[1],frames[3],box),
+                                    checker=stats(frames[0],frames[2],box)) for name,box in masks.items()}
+                  assert values["outside"]["black_white"]["p50"]>130
+                  if arm=="baseline":
+                      assert values["field"]["black_white"]["p50"]>5
+                      assert values["volume"]["black_white"]["p50"]>5
+                  else:
+                      for region in ("field","volume"):
+                          assert all(values[region][case]["maximum"]<=1 for case in ("black_white","checker","black_repeat","white_repeat")),(head,region,values[region])
+                  report[arm][head]=dict(scale=scale,values=values,masks=masks)
+              assert sorted(r["scale"] for r in report[arm].values())==[1,1.5]
+          assert set(report["baseline"])==set(report["candidate"])
+          for head in report["baseline"]:
+              assert report["baseline"][head]["scale"]==report["candidate"][head]["scale"]
+          (root/"solid-material-ab.json").write_text(json.dumps(report,indent=2)+"\n")
           print(json.dumps(report))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: stock-glass-broad-backgrounds
+          name: solid-material-ab-native
           path: ${{ runner.temp }}/dual-vkms-proof
           if-no-files-found: warn
