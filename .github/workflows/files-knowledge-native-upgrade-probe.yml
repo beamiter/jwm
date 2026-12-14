@@ -1,0 +1,330 @@
+name: Files Knowledge stock upgrade diagnostic (do not merge)
+on:
+  push:
+    branches: ['diag/files-knowledge-native-upgrade']
+    paths: ['.github/workflows/files-knowledge-native-upgrade-probe.yml']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: '1.92.0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Write and check the isolated launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = refs/heads/diag/files-knowledge-native-upgrade
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor c97d21ac9df885fa2ab5340e5078581210fb39b2 HEAD
+          test "$(git diff --name-only c97d21ac9df885fa2ab5340e5078581210fb39b2 HEAD)" = .github/workflows/files-knowledge-native-upgrade-probe.yml
+          p="$RUNNER_TEMP/knowledge-native"
+          mkdir -p "$p/receipts"
+          cat > "$p/receipt.py" <<'PYFILE'
+          """Collect executable identity for an observed X11 window, not for a launcher."""
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          
+          
+          def window_owners(display):
+              tree = subprocess.run(
+                  ["xwininfo", "-display", display, "-root", "-tree"],
+                  text=True, capture_output=True, check=True, timeout=3,
+              ).stdout
+              owners = {}
+              for xid in re.findall(r'^\s*(0x[0-9a-f]+) "JWM Files(?:[^"]*)":', tree, re.M):
+                  props = subprocess.run(
+                      ["xprop", "-display", display, "-id", xid, "_NET_WM_PID"],
+                      text=True, capture_output=True, timeout=3,
+                  ).stdout
+                  status = subprocess.run(
+                      ["xwininfo", "-display", display, "-id", xid],
+                      text=True, capture_output=True, timeout=3,
+                  ).stdout
+                  m = re.search(r"^_NET_WM_PID\(CARDINAL\) = (\d+)$", props, re.M)
+                  if m and re.search(r"^\s*Map State: IsViewable$", status, re.M):
+                      owners[xid] = int(m[1])
+              return owners
+          
+          
+          def start_time(raw):
+              # /proc comm can contain whitespace and parentheses; field 22
+              # is the twentieth whitespace-delimited field after the closing paren.
+              return raw.rsplit(b") ", 1)[1].split()[19].decode("ascii")
+          
+          
+          def process_receipt(pid):
+              proc = Path("/proc") / str(pid)
+              begin = start_time((proc / "stat").read_bytes())
+              with (proc / "exe").open("rb") as payload:
+                  fd = os.fstat(payload.fileno())
+                  digest = hashlib.file_digest(payload, "sha256").hexdigest()
+                  target = os.readlink(f"/proc/self/fd/{payload.fileno()}")
+              end = start_time((proc / "stat").read_bytes())
+              name = (proc / "exe").stat()
+              if begin != end or (fd.st_dev, fd.st_ino) != (name.st_dev, name.st_ino):
+                  raise RuntimeError("process identity changed during capture")
+              return dict(pid=pid, start_ticks=begin, target=target, sha256=digest)
+          
+          
+          def observed_window(display, before, expected_digest):
+              after = window_owners(display)
+              extra = after.keys() - before.keys()
+              if len(extra) != 1 or any(after.get(xid) != pid for xid, pid in before.items()):
+                  return None
+              xid, = extra
+              found = process_receipt(after[xid])
+              if window_owners(display) != after:
+                  return None
+              if found["sha256"] != expected_digest:
+                  raise AssertionError(f"expected {expected_digest}, opened {found} in {xid}")
+              return dict(xid=xid, **found)
+          PYFILE
+          cat > "$p/fixture.py" <<'PYFILE'
+          """Run as /usr/bin/python3 with two actual Files binaries and exact desktop entry."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          
+          from receipt import observed_window, process_receipt, window_owners
+          
+          APPID = "org.jwm.Files"
+          
+          
+          def wait_for(test, label):
+              deadline = time.monotonic() + 15
+              while time.monotonic() < deadline:
+                  if result := test():
+                      return result
+                  time.sleep(.15)
+              raise AssertionError(label)
+          
+          
+          def call_bus(method, *args):
+              return subprocess.run([
+                  "gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                  "--object-path", "/org/freedesktop/DBus",
+                  "--method", "org.freedesktop.DBus." + method, *args,
+              ], text=True, capture_output=True, timeout=3)
+          
+          
+          def bus_pid(name):
+              owner = call_bus("GetNameOwner", name)
+              if owner.returncode:
+                  if "NameHasNoOwner" in owner.stderr:
+                      return None
+                  owner.check_returncode()
+              value = re.fullmatch(r"\('(:[\d.]+)',\)", owner.stdout.strip())
+              assert value, owner.stdout
+              pid = call_bus("GetConnectionUnixProcessID", value[1])
+              pid.check_returncode()
+              value = re.fullmatch(r"\(uint32 (\d+),\)", pid.stdout.strip())
+              assert value, pid.stdout
+              return int(value[1])
+          
+          
+          def visible_knowledge(pid):
+              import gi
+              gi.require_version("Atspi", "2.0")
+              from gi.repository import Atspi, GLib
+              Atspi.init()
+              desktop = Atspi.get_desktop(0)
+              for i in range(desktop.get_child_count()):
+                  app = desktop.get_child_at_index(i)
+                  if app.get_process_id() != pid:
+                      continue
+                  pending = [app]
+                  for _ in range(10_000):
+                      if not pending:
+                          break
+                      node = pending.pop()
+                      try:
+                          states = node.get_state_set()
+                          if node.get_role_name() in ("label", "heading") and node.get_name() == "知识库" \
+                                  and states.contains(Atspi.StateType.SHOWING):
+                              return True
+                          pending.extend(node.get_child_at_index(j) for j in range(node.get_child_count()))
+                      except (AttributeError, GLib.Error):
+                          continue
+              return False
+          
+          
+          def menu_action(expected):
+              from gi.repository import Gio
+              entry = Gio.DesktopAppInfo.new(APPID + ".desktop")
+              assert entry and Path(entry.get_filename()) == expected
+              assert "Knowledge" in entry.list_actions()
+              entry.launch_action("Knowledge", None)
+          
+          
+          def run_case(mode, old, current, desktop, root):
+              display = os.environ["DISPLAY"]
+              assert not window_owners(display) and bus_pid(APPID) is None
+              assert bus_pid("org.freedesktop.FileManager1") is None
+              app_dir = root / "data" / "applications"
+              app_dir.mkdir()
+              entry = app_dir / (APPID + ".desktop")
+              shutil.copyfile(desktop, entry)
+              binaries = root / "bin"
+              chosen = old if mode == "stale-path" else current
+              (binaries / "jwm-files").symlink_to(chosen)
+              with chosen.open("rb") as payload:
+                  expected = hashlib.file_digest(payload, "sha256").hexdigest()
+              incumbent = None
+              try:
+                  if mode != "clean":
+                      incumbent = subprocess.Popen([str(old), "--", str(root / "home")])
+                      wait_for(lambda: bus_pid(APPID) == incumbent.pid, "old receiver did not own GTK app name")
+                      wait_for(lambda: list(window_owners(display).values()) == [incumbent.pid], "old window missing")
+                      old_receipt = process_receipt(incumbent.pid)
+                  before = window_owners(display)
+                  menu_action(entry)
+                  result = wait_for(lambda: observed_window(display, before, expected), "unexpected or no visible new window")
+                  wait_for(lambda: visible_knowledge(result["pid"]), "Knowledge heading not exposed")
+                  if incumbent:
+                      assert process_receipt(incumbent.pid) == old_receipt
+                      assert bus_pid(APPID) == incumbent.pid
+                      assert (result["pid"] == incumbent.pid) == (mode == "stale-path")
+                  else:
+                      assert bus_pid(APPID) == result["pid"]
+                  assert bus_pid("org.freedesktop.FileManager1") is None, "regular menu launch must not claim FileManager1"
+                  print(json.dumps(dict(case=mode, window=result, gtk_owner=bus_pid(APPID),
+                                        filemanager1_owner=None, knowledge_visible=True)), flush=True)
+              finally:
+                  if incumbent and incumbent.poll() is None:
+                      incumbent.terminate()
+                      incumbent.wait(timeout=5)
+          
+          
+          def main():
+              if len(sys.argv) == 7 and sys.argv[1] == "--isolated-child":
+                  mode, old, current, desktop, root = sys.argv[2:]
+                  root = Path(root)
+                  assert root.parent == Path("/tmp") and root.name.startswith("jwm-files-install-receipt-")
+                  assert Path(os.environ["HOME"]) == root / "home"
+                  run_case(mode, Path(old), Path(current), Path(desktop), root)
+                  return
+              assert len(sys.argv) == 4, "usage: fixture.py OLD_BIN CURRENT_BIN EXACT_DESKTOP"
+              old, current, desktop = [str(Path(p).resolve(strict=True)) for p in sys.argv[1:]]
+              assert old != current
+              for mode in ("clean", "upgrade", "stale-path"):
+                  with tempfile.TemporaryDirectory(dir="/tmp", prefix="jwm-files-install-receipt-") as d:
+                      root = Path(d)
+                      for name in ("home", "data", "state", "config", "cache", "runtime", "bin"):
+                          (root / name).mkdir(mode=0o700)
+                      env = dict(os.environ)
+                      for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET",
+                                  "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "GTK_A11Y", "NO_AT_BRIDGE"):
+                          env.pop(key, None)
+                      env.update(HOME=d + "/home", XDG_DATA_HOME=d + "/data", XDG_STATE_HOME=d + "/state",
+                                 XDG_CONFIG_HOME=d + "/config", XDG_CACHE_HOME=d + "/cache",
+                                 XDG_RUNTIME_DIR=d + "/runtime", XDG_DATA_DIRS="/usr/local/share:/usr/share",
+                                 GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="atspi", LC_ALL="C.UTF-8",
+                                 GIO_USE_VFS="local", GIO_USE_VOLUME_MONITOR="unix", PATH=d + "/bin:/usr/bin:/bin")
+                      subprocess.run([
+                          "dbus-run-session", "--", "xvfb-run", "-a",
+                          "-s", "-screen 0 1280x900x24 -nolisten tcp -noreset",
+                          "/usr/bin/python3", "-B", str(Path(__file__).resolve()), "--isolated-child",
+                          mode, old, current, desktop, d,
+                      ], env=env, cwd=root / "home", check=True, timeout=70)
+          
+          
+          if __name__ == "__main__":
+              main()
+          PYFILE
+          cat > "$p/smoke.py" <<'PYFILE'
+          import hashlib
+          import os
+          from pathlib import Path
+          import unittest
+          from unittest.mock import patch
+          
+          from receipt import observed_window, process_receipt, start_time
+          
+          
+          class ReceiptTests(unittest.TestCase):
+              def test_proc_identity(self):
+                  r = process_receipt(os.getpid())
+                  self.assertEqual(r["sha256"], hashlib.sha256(Path("/proc/self/exe").read_bytes()).hexdigest())
+                  self.assertTrue(r["start_ticks"].isdigit())
+          
+              def test_proc_comm_with_parens(self):
+                  self.assertEqual(start_time(b"7 (weird ) process) "+b" ".join(str(x).encode() for x in range(3, 23))), "22")
+          
+              def test_rejects_old_process_replacing_existing_window(self):
+                  with patch("receipt.window_owners", return_value={"0x10": 2, "0x11": 3}):
+                      self.assertIsNone(observed_window(":90", {"0x10": 1}, "new"))
+          
+              def test_rejects_stale_binary(self):
+                  with patch("receipt.window_owners", return_value={"0x10": 1, "0x11": 3}), \
+                          patch("receipt.process_receipt", return_value={"sha256": "old"}):
+                      with self.assertRaises(AssertionError):
+                          observed_window(":90", {"0x10": 1}, "new")
+          
+              def test_requires_new_stable_xid(self):
+                  with patch("receipt.window_owners", side_effect=[{"0x11": 3}, {"0x12": 4}]), \
+                          patch("receipt.process_receipt", return_value={"sha256": "new"}):
+                      self.assertIsNone(observed_window(":90", {}, "new"))
+          
+          
+          if __name__ == "__main__":
+              unittest.main()
+          PYFILE
+          cd "$p"
+          /usr/bin/python3 -B smoke.py
+          /usr/bin/python3 -c 'compile(open("fixture.py").read(), "fixture.py", "exec")'
+          sha256sum receipt.py smoke.py fixture.py | tee receipts/probe.sha256
+      - name: Build and compare exact stock Files binaries in native X11
+        shell: bash
+        run: |
+          set -euo pipefail
+          before=ed034e3dcd1485f2246506cd61318cc02a7440a3
+          after=c97d21ac9df885fa2ab5340e5078581210fb39b2
+          p="$RUNNER_TEMP/knowledge-native"
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev at-spi2-core gir1.2-atspi-2.0 python3-gi dbus-x11 xvfb xauth x11-utils xdg-utils fonts-noto-cjk
+          git cat-file -e "$before^{commit}"
+          git worktree add --detach "$p/old" "$before"
+          git worktree add --detach "$p/new" "$after"
+          for entry in old:"$before" new:"$after"; do
+            label="${entry%%:*}"
+            revision="${entry#*:}"
+            test "$(git -C "$p/$label" rev-parse HEAD)" = "$revision"
+            git -C "$p/$label" diff --exit-code HEAD --
+            ( cd "$p/$label"; cargo build --locked --manifest-path crates/jwm_files/Cargo.toml --target-dir "$p/target" --bin jwm-files ) \
+              2>&1 | tee "$p/receipts/$label-build.log"
+            mkdir -p "$p/binary/$label"
+            cp "$p/target/debug/jwm-files" "$p/binary/$label/jwm-files"
+            printf '%s %s\n' "$label" "$revision" | tee -a "$p/receipts/binary-source.txt"
+            sha256sum "$p/binary/$label/jwm-files" | tee -a "$p/receipts/binary-source.txt"
+          done
+          /usr/bin/python3 -B "$p/fixture.py" "$p/binary/old/jwm-files" "$p/binary/new/jwm-files" \
+            "$p/new/crates/jwm_files/data/org.jwm.Files.desktop" 2>&1 | tee "$p/receipts/native.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-knowledge-native-upgrade
+          path: ${{ runner.temp }}/knowledge-native/receipts
+          if-no-files-found: warn
+          retention-days: 5
