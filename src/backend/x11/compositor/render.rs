@@ -3007,6 +3007,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let (hint_w, hint_h) = dims(3);
 
         let ui = ui_theme::palette();
+        let solid = overlay.solid_control_center(crate::config::CONFIG.load().control_center_solid());
         let radius = ui.panel_radius;
         let [viewport_x, viewport_y, viewport_w, viewport_h] = viewport;
 
@@ -3151,7 +3152,7 @@ impl<C: CompositorConnection> Compositor<C> {
         // The scrim is part of what the panel covers, so the backdrop is taken
         // after it — otherwise the glass would show an undimmed desktop inside
         // a dimmed one. Forced rather than lazy for the same reason.
-        if !overlay.locked {
+        if !overlay.locked && !solid {
             self.capture_glass_backdrop(ui);
         }
 
@@ -3193,9 +3194,20 @@ impl<C: CompositorConnection> Compositor<C> {
 
             // Card surface, then the query-field bar and selection pill on the
             // border program's rounded-fill mode.
-            self.ui_fill_island(
-                proj, ui, x, y, panel_w, panel_h, radius, radius_top, panel_fill, 1.0,
-            );
+            if solid {
+                panel_fill[3] = 1.0;
+                self.gl.use_program(Some(self.border_program));
+                self.gl.uniform_matrix_4_f32_slice(
+                    self.border_uniforms.projection.as_ref(),
+                    false,
+                    proj,
+                );
+                self.sysui_fill_island(x, y, panel_w, panel_h, radius, radius_top, panel_fill);
+            } else {
+                self.ui_fill_island(
+                    proj, ui, x, y, panel_w, panel_h, radius, radius_top, panel_fill, 1.0,
+                );
+            }
 
             let layout = panel::contents_scrolled(
                 [x, y, panel_w, panel_h],
@@ -3366,7 +3378,10 @@ impl<C: CompositorConnection> Compositor<C> {
             }
             let dnd_state = overlay
                 .dnd_switch
-                .filter(|_| !overlay.locked && ui.glass.is_some() && self.glass_backdrop.is_some());
+                .filter(|_| {
+                    !overlay.locked && ui.glass.is_some()
+                        && (solid || self.glass_backdrop.is_some())
+                });
             let dnd_track = dnd_state.and_then(|(row, _, text_width)| {
                 layout.dnd_track([x, y, panel_w, panel_h], row, text_width)
             });
@@ -3397,7 +3412,10 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
                 let size = sh - 4.0;
                 let knob_x = sx + 2.0 + progress * (sw - size - 4.0);
-                if let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {
+                if let Some(mut lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {
+                    if solid {
+                        lens.glass = None;
+                    }
                     self.ui_fill_surface(
                         proj,
                         &lens,
@@ -3498,13 +3516,16 @@ impl<C: CompositorConnection> Compositor<C> {
             // These rails borrow the panel's scene sample. No control
             // adds a capture, changes its pointer span, or paints clipped rows.
             let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {
-                if overlay.locked || self.glass_backdrop.is_none() {
+                if overlay.locked || (!solid && self.glass_backdrop.is_none()) {
                     return None;
                 }
                 let rail = rail?;
                 let geom = layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
-                let lens = ui.control_lens(geom.thumb[2], pressure)?;
+                let mut lens = ui.control_lens(geom.thumb[2], pressure)?;
+                if solid {
+                    lens.glass = None;
+                }
                 Some((geom, lens))
             });
             for (geom, lens) in controls.iter().flatten() {
@@ -3535,6 +3556,12 @@ impl<C: CompositorConnection> Compositor<C> {
                 }
                 let [gx, gy, gw, gh] = geom.thumb;
                 self.ui_fill_surface(proj, lens, gx, gy, gw, gh, gh * 0.5, ui.chip, content_a);
+                if solid {
+                    self.sysui_stroke_rounded(
+                        gx, gy, gw, gh, gh * 0.5, 1.4,
+                        UiPalette::faded(ui.dnd_thumb_edge(false), content_a),
+                    );
+                }
             }
 
             // Text sections.

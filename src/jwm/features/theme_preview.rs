@@ -8,6 +8,7 @@ pub(crate) const OWNED_KEYS: &[&str] = &[
     "appearance.ui_theme",
     "appearance.system_ui_font",
     "appearance.ui_surface_opacity",
+    "appearance.control_center_solid",
     "appearance.ui_density",
     "appearance.gap_px",
     "appearance.status_bar_height",
@@ -38,6 +39,8 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("@surface:0.85", "Surface opacity · 85% · text stays opaque"),
     ("@surface:0.95", "Surface opacity · 95% · text stays opaque"),
     ("@surface:1", "Surface opacity · 100% · authored coverage"),
+    ("@control-center:solid", "Control Center background · Solid"),
+    ("@control-center:theme", "Control Center background · Theme default"),
     ("@motion:reduced", "Motion · Reduced"),
     ("@motion:normal", "Motion · Normal"),
     (
@@ -87,6 +90,8 @@ pub(crate) fn changes_for_choice(choice: &str) -> Result<Vec<(String, Value)>, S
         "@surface:0.85" => vec![("appearance.ui_surface_opacity", json!(0.85))],
         "@surface:0.95" => vec![("appearance.ui_surface_opacity", json!(0.95))],
         "@surface:1" => vec![("appearance.ui_surface_opacity", json!(1.0))],
+        "@control-center:solid" => vec![("appearance.control_center_solid", json!(true))],
+        "@control-center:theme" => vec![("appearance.control_center_solid", json!(false))],
         "@motion:reduced" => vec![("animation.enabled", json!(false))],
         "@motion:normal" => vec![("animation.enabled", json!(true))],
         "@effects:low" => vec![
@@ -221,6 +226,26 @@ mod tests {
             crate::backend::compositor_font::ui_font_pixel_size("Sans 20"),
             32.0
         );
+    }
+
+    #[test]
+    fn solid_control_center_is_opt_in_and_has_isolated_rollback() {
+        let baseline = Arc::new(Config::default());
+        assert!(!baseline.control_center_solid());
+        let changes = changes_for_choice("@control-center:solid").unwrap();
+        assert_eq!(
+            changes,
+            vec![("appearance.control_center_solid".to_string(), json!(true))]
+        );
+        let (staged, preview) = ThemePreview::stage(None, baseline.clone(), &changes, None).unwrap();
+        assert!(staged.control_center_solid());
+        assert_eq!(staged.ui_surface_opacity(), baseline.ui_surface_opacity());
+        assert_eq!(staged.ui_theme(), baseline.ui_theme());
+        assert_eq!(
+            preview.rollback_changes(&staged),
+            Some(vec![("appearance.control_center_solid".to_string(), json!(false))])
+        );
+        assert!(preview.rollback_changes(&Arc::new((*staged).clone())).is_none());
     }
 
     #[test]

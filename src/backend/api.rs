@@ -1270,6 +1270,8 @@ pub struct SystemUiOverlay {
     /// sending a slice of one. `None` means everything there is to show is on
     /// screen.
     pub scroll: Option<ScrollWindow>,
+    /// This panel can use the optional Control Center material.
+    pub control_center: bool,
     /// A lock overlay is opaque; other system UI dims the current desktop.
     pub locked: bool,
     /// Whether this lock card is one monitor's unlock prompt rather than the
@@ -1369,6 +1371,11 @@ pub enum SystemUiHitTarget {
 }
 
 impl SystemUiOverlay {
+    /// Material eligibility stays separate from lock security and user preference.
+    pub(crate) fn solid_control_center(&self, enabled: bool) -> bool {
+        enabled && self.control_center && !self.locked
+    }
+
     /// Viewport a renderer must use. Keeping the lock override here makes it
     /// impossible for either backend to accidentally weaken the lock screen
     /// by trusting a monitor-local rectangle.
@@ -4633,5 +4640,21 @@ mod restart_property_tests {
         assert!(!property.valid_value(&[0xff; 32]));
         assert!(property.valid_write(b"0123456789abcdef0123456789ABCDEF", 56));
         assert!(!property.valid_write(b"0123456789abcdef0123456789ABCDEF", 55));
+    }
+}
+
+#[cfg(test)]
+mod control_center_material_tests {
+    use super::SystemUiOverlay;
+
+    #[test]
+    fn opaque_material_requires_both_preference_and_unlocked_control_center() {
+        let mut overlay = SystemUiOverlay::default();
+        assert!(!overlay.solid_control_center(true));
+        overlay.control_center = true;
+        assert!(!overlay.solid_control_center(false));
+        assert!(overlay.solid_control_center(true));
+        overlay.locked = true;
+        assert!(!overlay.solid_control_center(true));
     }
 }

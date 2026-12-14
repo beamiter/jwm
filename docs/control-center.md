@@ -10,6 +10,14 @@ with negative or non-zero desktop coordinates), dock to that monitor's bar,
 and dim that output rather than an unrelated one. The lock screen remains the
 exception: it always covers the complete virtual desktop.
 
+The Appearance choices **Control Center background · Solid** and **Theme
+default** affect only the Shell Hub/Control Center surface. Solid mode keeps
+the current palette, navigation, and controls but does not sample the desktop
+for their background. It is off by default, independent of the global
+surface opacity or reduced motion, and does not affect the status bar or
+lock screen. Use the Appearance preview's save or cancel action as usual.
+The persisted key is `appearance.control_center_solid`.
+
 The first section routes to the shell's pages:
 
 | Key | Page | Live status |
