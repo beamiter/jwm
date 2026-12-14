@@ -1,4 +1,4 @@
-name: Capture calibrated Glass volume states on two private Wayland outputs
+name: Capture phase-stepped Glass backdrop on two private Wayland outputs
 on:
   pull_request:
     paths:
@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "4bd962d37692775231492f24fdb1f3c217d549d5"
+          test "$(git rev-parse HEAD^)" = "826fb780533de6907d7b3378a6c97693c454bb12"
           test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/glass-dual-native-layout.yml"
           fixture="b7584822dbafde2de999e198a73652043fca5fde"
           if ! git cat-file -e "$fixture^{commit}" 2>/dev/null; then
@@ -82,6 +82,62 @@ jobs:
           path.write_text(updated)'''
           sh.write_text(put(sh.read_text(),"path.write_text(updated)",setup))
           s=py.read_text()
+          s=put(s,"import io\n","import io\nimport math\n")
+          s=put(s,"def ipc(kind, name):","def ipc(kind, name, args=None):")
+          s=put(s,'{kind: name, "args": {}}','{kind: name, "args": args if args is not None else {}}')
+          phases=r'''def capture_optics_phases(head, scale, label_rect, value_rect, state, expected):
+              original=Path(os.environ["XDG_CONFIG_HOME"])/"jwm"/"glass-optics-calibration.png"
+              assert original.is_file()
+              assert ipc("query","get_system_ui")=={"active":True,"kind":"control_center"}
+              results=[]
+              try:
+                  for axis in ("x","y"):
+                      for phase in range(4):
+                          name=f"phase-{head}-{axis}-{phase}"
+                          source=out/f"{name}-input.png"; shot=out/f"{name}.png"
+                          line=[round(128+56*math.cos(2*math.pi*v/42+phase*math.pi/2)) for v in range(1024 if axis=="x" else 768)]
+                          pixels=bytes(line)*768 if axis=="x" else b"".join(bytes([v])*1024 for v in line)
+                          png=Image.frombytes("L",(1024,768),pixels).convert("RGB")
+                          level=(26,83,169,228)[phase]
+                          if axis=="y":
+                              level=255-level
+                          png.paste((level,)*3,(30,715,57,742))
+                          png.paste((255-level,)*3,(969,711,999,741))
+                          png.save(source)
+                          ipc("command","set_config",{"key":"behavior.wallpaper","value":str(source)})
+                          # Prove the two phase markers actually painted, in the same frame as the panel.
+                          for attempt in range(24):
+                              time.sleep(.2)
+                              assert ipc("query","get_system_ui")=={"active":True,"kind":"control_center"}
+                              assert ipc("query","get_execution_context")["selected_monitor_token"]==tokens[head]
+                              assert json.loads(state.read_text())==expected
+                              command("grim","-s",str(scale),"-o",head,str(shot))
+                              with Image.open(shot) as frame:
+                                  assert frame.size==(1024,768)
+                                  gray=frame.convert("L")
+                                  markers=[gray.getpixel((43,728)),gray.getpixel((984,726))]
+                              # The panel scrim remains enabled; the two widely separated marker levels
+                              # still identify polarity and strong-vs-weak magnitude independently.
+                              d=markers[0]-markers[1]
+                              if (d>0)==(level>127) and (abs(d)>=110 if abs(2*level-255)>180 else 44<=abs(d)<=102):
+                                  break
+                          else:
+                              raise RuntimeError(f"phase pixel registration failed: {head} {axis} {phase}: {markers}")
+                          tsv=command("tesseract",str(shot),"stdout","--psm","11","tsv")
+                          (out/f"{name}.tsv").write_text(tsv)
+                          for word,reference in [("Volume",label_rect),("75%",value_rect)]:
+                              box=named_box(tsv,word)
+                              assert abs(box["left"]-reference["left"])<=2 and abs(box["top"]-reference["top"])<=2,(head,phase,word,box,reference)
+                          results.append(dict(head=head,scale=scale,axis=axis,phase=phase,input=source.name,
+                                              image=shot.name,markers=markers,period_px=42))
+              finally:
+                  ipc("command","set_config",{"key":"behavior.wallpaper","value":str(original)})
+              (out/f"{head}-phase-captures.json").write_text(json.dumps(results,indent=2)+"\n")
+              return results
+
+          '''
+          s=put(s,"def capture_volume_track(head):",phases+"def capture_volume_track(head):")
+
           s=put(s,"def capture_volume_track(head):","def capture_volume_track(head, scale):")
           s=put(s,"        private_move(0, -100)\n        for attempt in range(25):",
                   "        if scale == 1.0:\n            private_move(-55, 110)\n        else:\n            private_move(0, -100)\n        for attempt in range(25):")
@@ -94,7 +150,7 @@ jobs:
           s=put(s,'(out/"volume-calibration.json").write_text',
                   '(out/f"{head}-volume-calibration.json").write_text')
           s=put(s,'receipt["native_drag"] = exercise_volume_drag(head,screenshot,receipt,state)',
-                  'assert json.loads(state.read_text()) == expected')
+                  'assert json.loads(state.read_text()) == expected\n                    receipt["phases"] = capture_optics_phases(head,scale,receipt["volume_label"],receipt["volume_percent"],state,expected)')
           s=put(s,'move_to(a, -160)\nprivate_move(100, 110)',r'''def capture_backdrop(head, scale):
               assert not ipc("query","get_system_ui")["active"]
               markers=((96,118,18),(924,132,234),(120,642,212),(910,648,29),(314,706,232),(699,173,24))
@@ -251,6 +307,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: private-dual-glass-calibration
+          name: private-dual-glass-phase-stepped
           path: ${{ runner.temp }}/dual-vkms-proof
           if-no-files-found: warn
