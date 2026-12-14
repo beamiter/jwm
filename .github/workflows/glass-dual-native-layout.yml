@@ -1,4 +1,4 @@
-name: Capture phase-stepped Glass backdrop on two private Wayland outputs
+name: Compare original and scale-corrected native Glass on the same private heads
 on:
   pull_request:
     paths:
@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "826fb780533de6907d7b3378a6c97693c454bb12"
+          test "$(git rev-parse HEAD^)" = "4e9d5f97be0c2d7458314125ed9692d56285d3e1"
           test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/glass-dual-native-layout.yml"
           fixture="b7584822dbafde2de999e198a73652043fca5fde"
           if ! git cat-file -e "$fixture^{commit}" 2>/dev/null; then
@@ -44,7 +44,7 @@ jobs:
             libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
             libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
-            seatd xwayland grim python3-pil python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
+            seatd xwayland grim python3-pil python3-numpy python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
           command -v Xwayland
           /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
           /usr/bin/python3 - <<'PATCH'
@@ -193,8 +193,24 @@ jobs:
           { git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; printf '%s\n' "$fixture"; } > "$root/exact-product.txt"
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
             --no-default-features --features backend-wayland-udev --bin jwm
-          binary="$product/target/debug/jwm"
-          sha256sum "$binary" > "$root/binary.sha256"
+          baseline="$RUNNER_TEMP/jwm-glass-baseline"
+          candidate="$RUNNER_TEMP/jwm-glass-refraction-scale"
+          cp -- "$product/target/debug/jwm" "$baseline"
+          /usr/bin/python3 - "$product/src/backend/wayland_udev/compositor/render.rs" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1]); text=p.read_text()
+          old="params.refraction = (params.refraction * 3.0).min(gw * 0.5);"
+          assert text.count(old)==1
+          p.write_text(text.replace(old,"params.refraction = (params.refraction * 3.0).min(gw * 0.5)\n                        * space.map_or(1.0, |space| space.scale());"))
+          PY
+          git -C "$product" diff --check
+          test "$(git -C "$product" diff --name-only)" = "src/backend/wayland_udev/compositor/render.rs"
+          git -C "$product" diff > "$root/candidate.patch"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+          cp -- "$product/target/debug/jwm" "$candidate"
+          sha256sum "$baseline" "$candidate" > "$root/binary.sha256"
+          test "$(awk '{print $1}' "$root/binary.sha256" | sort -u | wc -l)" -eq 2
 
           exec > >(tee "$root/run.log") 2>&1
           uname -a
@@ -286,16 +302,89 @@ jobs:
           test "$(wc -w <<< "$head_names")" -eq 2
           if test ! -c /dev/uinput; then sudo -n modprobe uinput; input_loaded=1; fi
           test -c /dev/uinput
-          mkdir "$root/session"
           host_mnt="$(readlink /proc/self/ns/mnt)"
           bash -n scripts/probe-jwm-dual-vkms-session.sh
           python3 -m py_compile scripts/probe-native-dual-glass.py
-          sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
-            JWM_EXPECTED_VKMS_HEADS="$head_names" JWM_DIAGNOSTIC_DRM_ACCESS=private-node-acl \
-            JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
-            unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
-            "/dev/dri/$card" "$(id -un)" "$binary" "$root/session" candidate
-          cat "$root/session/glass/dual-glass.json"
+          for arm in baseline candidate; do
+            mkdir "$root/$arm"
+            binary="$baseline"
+            if test "$arm" = candidate; then binary="$candidate"; fi
+            sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+              JWM_EXPECTED_VKMS_HEADS="$head_names" JWM_DIAGNOSTIC_DRM_ACCESS=private-node-acl \
+              JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
+              unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
+              "/dev/dri/$card" "$(id -un)" "$binary" "$root/$arm" "$arm"
+            cat "$root/$arm/glass/dual-glass.json"
+            udevadm settle --timeout=10
+          done
+          /usr/bin/python3 - "$root" <<'PY'
+          import json,sys
+          from pathlib import Path
+          import numpy as np
+          from PIL import Image
+          root=Path(sys.argv[1])
+          X,Y=np.meshgrid(np.arange(1024)+0.5,np.arange(768)+0.5)
+          report={}
+          def read(p):
+              with Image.open(p) as im:
+                  assert im.size==(1024,768)
+                  return np.asarray(im.convert("RGB"),dtype=np.float64).mean(axis=2)
+          def complex_phase(folder,patterns,source=False):
+              def one(k):return read(folder/patterns[k]["input" if source else "image"])
+              return one(0)-one(2)+1j*(one(3)-one(1))
+          for arm in ("baseline","candidate"):
+              folder=root/arm/"glass"
+              raw=json.loads((folder/"dual-glass.json").read_text())
+              assert raw["status"]=="passed"
+              report[arm]={}
+              for pos in ("left","right"):
+                  row=raw["volume_calibration"][pos]
+                  scale=row["scale"]
+                  head=row["head"]
+                  assert row["fixture_state"]=={"level":75,"muted":False,"writes":[]}
+                  target_y=row["volume_label"]["top"]+7*scale
+                  target_x=row["volume_percent"]["left"]-77*scale
+                  patterns={p["phase"]:p for p in row["phases"] if p["axis"]=="y"}
+                  assert sorted(patterns)==[0,1,2,3] and all(p["period_px"]==42 for p in patterns.values())
+                  signal=complex_phase(folder,patterns)
+                  source=complex_phase(folder,patterns,True)
+                  phase=np.angle(signal*np.conj(source))*42/(2*np.pi)
+                  amplitude=np.abs(signal)/2
+                  refmask=(X>32)&(X<67)&(Y>525)&(Y<650)
+                  controls=dict(median=float(np.median(phase[refmask])),
+                                p90_abs=float(np.quantile(np.abs(phase[refmask]),.90)),
+                                amplitude=float(np.median(amplitude[refmask])))
+                  assert abs(controls["median"])<=.12 and controls["p90_abs"]<=.14 and controls["amplitude"]>=32,controls
+                  readout=dict(head=head,scale=scale,label=row["volume_label"],value=row["volume_percent"],
+                               center=[target_x,target_y],reference=controls)
+                  for sign in (-1,1):
+                      normal=(Y-target_y)*sign/scale
+                      mask=(normal>=2.4)&(normal<=4.4)&(np.abs(X-target_x)<=1.5*scale)&(amplitude>=10)
+                      physical=sign*phase[mask]
+                      assert len(physical)>=6,(arm,pos,sign,len(physical))
+                      readout[str(sign)]={"physical":float(np.median(physical)),
+                                          "logical":float(np.median(physical)/scale),
+                                          "p10_logical":float(np.quantile(physical/scale,.1)),
+                                          "p90_logical":float(np.quantile(physical/scale,.9)),
+                                          "amplitude":float(np.median(amplitude[mask])),"pixel_count":len(physical)}
+                  report[arm][pos]=readout
+          tests={}
+          for sign in ("-1","1"):
+              base,patch=report["baseline"],report["candidate"]
+              for where in ("left","right"):
+                  assert base[where]["head"]==patch[where]["head"] and base[where]["scale"]==patch[where]["scale"]
+                  assert max(abs(a-b) for a,b in zip(base[where]["center"],patch[where]["center"]))<=2
+              a=base["right"][sign]["logical"]/base["left"][sign]["logical"]
+              b=patch["right"][sign]["logical"]/patch["left"][sign]["logical"]
+              l=patch["left"][sign]["logical"]-base["left"][sign]["logical"]
+              tests[sign]=dict(unchanged_scale_ratio=a,corrected_scale_ratio=b,
+                               unchanged_100_logical_difference=l,verified=.52<=a<=.80 and .84<=b<=1.16 and abs(l)<=.18)
+          summary=dict(scope="Native software Wayland on the same private VKMS connectors. Vertical slab interior of the sharp Glass volume thumb only; no HDR, bevel, physical GPU or generalized visual parity claim.",
+                       report=report,checks=tests)
+          (root/"optical-summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          print(json.dumps(summary,indent=2))
+          assert all(t["verified"] for t in tests.values()),tests
+          PY
           cleanup
           trap - EXIT
           set -e
@@ -307,6 +396,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: private-dual-glass-phase-stepped
+          name: private-dual-glass-optical-ab
           path: ${{ runner.temp }}/dual-vkms-proof
           if-no-files-found: warn
