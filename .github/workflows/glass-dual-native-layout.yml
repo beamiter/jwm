@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = "c97d21ac9df885fa2ab5340e5078581210fb39b2"
+          test "$(git rev-parse HEAD^)" = "4bd962d37692775231492f24fdb1f3c217d549d5"
           test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/glass-dual-native-layout.yml"
           fixture="b7584822dbafde2de999e198a73652043fca5fde"
           if ! git cat-file -e "$fixture^{commit}" 2>/dev/null; then
@@ -83,6 +83,10 @@ jobs:
           sh.write_text(put(sh.read_text(),"path.write_text(updated)",setup))
           s=py.read_text()
           s=put(s,"def capture_volume_track(head):","def capture_volume_track(head, scale):")
+          s=put(s,"        private_move(0, -100)\n        for attempt in range(25):",
+                  "        if scale == 1.0:\n            private_move(-55, 110)\n        else:\n            private_move(0, -100)\n        for attempt in range(25):")
+          s=put(s,'raise RuntimeError("could not prove 75% and Volume were rendered in the same native right-output row")',
+                  'raise RuntimeError(f"could not prove 75% and Volume were rendered in the same native row on {head} at {scale}")')
           s=put(s,'command("grim", "-s", "1.5", "-o", head, str(screenshot))',
                   'command("grim", "-s", str(scale), "-o", head, str(screenshot))')
           s=put(s,'receipt = {"head": head, "scale": 1.5, "frame": screenshot.name,',
