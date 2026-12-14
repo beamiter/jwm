@@ -181,13 +181,13 @@ jobs:
                   assert before[0]=="glass",before
                   subprocess.run(["xdotool","mousemove","12","690"],env=env,check=True,timeout=4)
                   base=step("black","theme-black")
-                  control=ocr("theme-black","disturb")
+                  control=ocr("theme-black","notifications")
                   x,y,w,h=control
                   assert 40<x<1140 and 40<y<600,control
                   setting("appearance.control_center_solid",True)
                   assert query("get_ui_theme")["control_center_solid"] is True and appearance()==before
                   a=step("black","solid-black")
-                  ca=ocr("solid-black","disturb")
+                  ca=ocr("solid-black","notifications")
                   assert max(abs(i-j) for i,j in zip(control,ca))<=3,(control,ca)
                   b=step("white","solid-white")
                   c=step("checker","solid-checker")
