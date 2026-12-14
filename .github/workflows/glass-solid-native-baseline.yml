@@ -1,0 +1,339 @@
+name: Measure stock Control Center against broad backgrounds (diagnostic only)
+on:
+  push:
+    branches: ['diag/glass-solid-native-baseline']
+    paths: ['.github/workflows/glass-solid-native-baseline.yml']
+permissions:
+  contents: read
+jobs:
+  topology:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Create and account for two outputs on one disposable VKMS card
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = "refs/heads/diag/glass-solid-native-baseline"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "c97d21ac9df885fa2ab5340e5078581210fb39b2" HEAD
+          test "$(git diff --name-only "c97d21ac9df885fa2ab5340e5078581210fb39b2" HEAD)" = ".github/workflows/glass-solid-native-baseline.yml"
+          fixture="b7584822dbafde2de999e198a73652043fca5fde"
+          if ! git cat-file -e "$fixture^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin refs/pull/728/head
+            test "$(git rev-parse FETCH_HEAD)" = "$fixture"
+          fi
+          for path in scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-glass-evdev.py \
+             scripts/fixtures/private-wpctl-volume.py scripts/probe-jwm-dual-vkms-session.sh \
+             scripts/probe-native-dual-glass.py scripts/probe-vkms-dual-layout.c; do
+            mkdir -p "$(dirname "$path")"
+            git show "$fixture:$path" > "$path"
+          done
+          root="$RUNNER_TEMP/dual-vkms-proof"
+          mkdir -p "$root"
+          bash scripts/ci-install-deps.sh acl build-essential pkg-config libgtk-4-dev libjpeg-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev \
+            libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
+            seatd xwayland grim python3-pil python3-numpy python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
+          command -v Xwayland
+          /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
+          /usr/bin/python3 - <<'PATCH'
+          from pathlib import Path
+          sh=Path("scripts/probe-jwm-dual-vkms-session.sh")
+          py=Path("scripts/probe-native-dual-glass.py")
+          def put(source,anchor,new):
+              assert source.count(anchor)==1,anchor
+              return source.replace(anchor,new)
+          setup=r'''from PIL import Image
+          import math, json
+          w,h=1024,768
+          marker=((96,118,18),(924,132,234),(120,642,212),(910,648,29),(314,706,232),(699,173,24))
+          xterm=[int(24*math.sin(2*math.pi*x/23)+13*math.sin(2*math.pi*x/37)) for x in range(w)]
+          yterm=[int(33*math.cos(2*math.pi*y/41)) for y in range(h)]
+          img=Image.frombytes("L",(w,h),bytes(127+xterm[x]+yterm[y] for y in range(h) for x in range(w))).convert("RGB")
+          for x,y,val in marker:
+              img.paste((val,val,val),(x-12,y-12,x+13,y+13))
+          wallpaper=path.with_name("glass-optics-calibration.png")
+          img.save(wallpaper)
+          proposed={"wallpaper":str(wallpaper),"wallpaper_mode":"fill","wallpaper_effect":"off",
+                    "wallpaper_rotation":"off","wallpaper_crossfade":False,"wallpaper_colors":False}
+          headers=re.split(r"(?m)(^\[[^\]\n]+\][ \t]*$)",updated)
+          marker_header=[i for i,l in enumerate(headers) if l.strip()=="[behavior]"]
+          assert len(marker_header)==1
+          i=marker_header[0]+1
+          for key,value in proposed.items():
+              line=f"{key} = {json.dumps(value)}"
+              headers[i],hits=re.subn(rf"(?m)^{re.escape(key)}[ \t]*=[^\n]*$",lambda _:line,headers[i])
+              assert hits<=1
+              if hits==0: headers[i]="\n"+line+headers[i]
+              expected["behavior"][key]=value
+          updated="".join(headers)
+          assert tomllib.loads(updated)==expected
+          path.write_text(updated)'''
+          sh.write_text(put(sh.read_text(),"path.write_text(updated)",setup))
+          s=py.read_text()
+          s=put(s,"import io\n","import io\nimport math\n")
+          s=put(s,"def ipc(kind, name):","def ipc(kind, name, args=None):")
+          s=put(s,'{kind: name, "args": {}}','{kind: name, "args": args if args is not None else {}}')
+          phases=r'''def capture_opacity_fields(head, scale, label_rect, value_rect, state, expected):
+              original=Path(os.environ["XDG_CONFIG_HOME"])/"jwm"/"glass-optics-calibration.png"
+              assert original.is_file()
+              assert ipc("query","get_system_ui")=={"active":True,"kind":"control_center"}
+              assert ipc("query","get_ui_theme")["theme"]=="glass"
+              results=[]
+              try:
+                  for number,mode in enumerate(("black","white","checker","white","black")):
+                      name=f"opacity-{head}-{number}-{mode}"
+                      source=out/f"{name}-input.png"; shot=out/f"{name}.png"
+                      if mode=="checker":
+                          png=Image.frombytes("L",(1024,768),bytes(
+                              210 if ((x+11)//119+(y+23)//97)%2 else 28
+                              for y in range(768) for x in range(1024))).convert("RGB")
+                      else:
+                          base=(12 if mode=="black" else 243)
+                          png=Image.new("RGB",(1024,768),(base,)*3)
+                      level=(26 if mode=="black" else (228 if mode=="white" else 83))
+                      png.paste((level,)*3,(30,715,57,742))
+                      png.paste((255-level,)*3,(969,711,999,741))
+                      png.save(source)
+                      ipc("command","set_config",{"key":"behavior.wallpaper","value":str(source)})
+                      for attempt in range(28):
+                          time.sleep(.2)
+                          assert ipc("query","get_system_ui")=={"active":True,"kind":"control_center"}
+                          assert ipc("query","get_execution_context")["selected_monitor_token"]==tokens[head]
+                          assert json.loads(state.read_text())==expected
+                          command("grim","-s",str(scale),"-o",head,str(shot))
+                          with Image.open(shot) as frame:
+                              assert frame.size==(1024,768)
+                              gray=frame.convert("L")
+                              markers=[gray.getpixel((43,728)),gray.getpixel((984,726))]
+                              exterior=[gray.getpixel((20,y)) for y in (171,268,365)]
+                          d=markers[0]-markers[1]
+                          if mode=="black" and d < -110 and max(exterior)<28: break
+                          if mode=="white" and d > 110 and min(exterior)>140: break
+                          if mode=="checker" and -102<d<-44 and max(exterior)-min(exterior)>90: break
+                      else:
+                          raise RuntimeError(f"wrong or stale wallpaper for {head} {mode}: {markers} {exterior}")
+                      tsv=command("tesseract",str(shot),"stdout","--psm","11","tsv")
+                      (out/f"{name}.tsv").write_text(tsv)
+                      boxes={}
+                      for word,reference in [("Volume",label_rect),("75%",value_rect)]:
+                          box=named_box(tsv,word)
+                          assert abs(box["left"]-reference["left"])<=2 and abs(box["top"]-reference["top"])<=2,(head,mode,word,box,reference)
+                          boxes[word]=box
+                      results.append(dict(head=head,scale=scale,mode=mode,input=source.name,image=shot.name,
+                                          markers=markers,exterior=exterior,anchors=boxes))
+              finally:
+                  ipc("command","set_config",{"key":"behavior.wallpaper","value":str(original)})
+              (out/f"{head}-opacity-fields.json").write_text(json.dumps(results,indent=2)+"\n")
+              return results
+
+          '''
+          s=put(s,"def capture_volume_track(head):",phases+"def capture_volume_track(head):")
+          s=put(s,"def capture_volume_track(head):","def capture_volume_track(head, scale):")
+          s=put(s,"        private_move(0, -100)\n        for attempt in range(25):",
+                  "        if scale == 1.0:\n            private_move(-55, 110)\n        else:\n            private_move(0, -100)\n        for attempt in range(25):")
+          s=put(s,'raise RuntimeError("could not prove 75% and Volume were rendered in the same native right-output row")',
+                  'raise RuntimeError(f"could not prove 75% and Volume were rendered in the same native row on {head} at {scale}")')
+          s=put(s,'command("grim", "-s", "1.5", "-o", head, str(screenshot))',
+                  'command("grim", "-s", str(scale), "-o", head, str(screenshot))')
+          s=put(s,'receipt = {"head": head, "scale": 1.5, "frame": screenshot.name,',
+                  'receipt = {"head": head, "scale": scale, "frame": screenshot.name,')
+          s=put(s,'(out/"volume-calibration.json").write_text',
+                  '(out/f"{head}-volume-calibration.json").write_text')
+          s=put(s,'receipt["native_drag"] = exercise_volume_drag(head,screenshot,receipt,state)',
+                  'assert json.loads(state.read_text()) == expected\n                    receipt["opacity_fields"] = capture_opacity_fields(head,scale,receipt["volume_label"],receipt["volume_percent"],state,expected)')
+          s=put(s,'move_to(a, -160)\nprivate_move(100, 110)',r'''def capture_backdrop(head, scale):
+              assert not ipc("query","get_system_ui")["active"]
+              markers=((96,118,18),(924,132,234),(120,642,212),(910,648,29),(314,706,232),(699,173,24))
+              shot=out/f"{head}-calibration-wallpaper.png"
+              for _ in range(40):
+                  command("grim","-s",str(scale),"-o",head,str(shot))
+                  with Image.open(shot) as img:
+                      assert img.size==(1024,768),(head,img.size)
+                      gray=img.convert("L")
+                      values=[gray.getpixel((x,y)) for x,y,_ in markers]
+                  if all(abs(v-exp)<=12 for v,(_,_,exp) in zip(values,markers)):
+                      return dict(head=head,scale=scale,frame=shot.name,observed=values)
+                  time.sleep(.25)
+              raise RuntimeError(f"Independent wallpaper registration failed for {head}: {values}")
+
+          backgrounds=[capture_backdrop(a,1.0),capture_backdrop(b,1.5)]
+          (out/"calibration-backdrops.json").write_text(json.dumps(backgrounds,indent=2)+"\n")
+          move_to(a, -160)
+          private_move(100, 110)''')
+          s=put(s,"volume_calibration = capture_volume_track(b)",
+                  'volume_right = capture_volume_track(b,1.5)\nmove_to(a,-180)\nvolume_left = capture_volume_track(a,1.0)\nvolume_calibration = {"left":volume_left,"right":volume_right,"backgrounds":backgrounds}')
+          py.write_text(s)
+          PATCH
+          protocol="$RUNNER_TEMP/wlr-output-protocol"
+          mkdir "$protocol"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+             https://archive.ubuntu.com/ubuntu/pool/universe/w/wlroots/wlroots_0.17.1.orig.tar.gz -o "$protocol/wlroots.tar.gz"
+          (cd "$protocol" && echo 'b4b1b08daf0728cd2648fb57660493e5b3eafe4fcc081c138de864895181cdfe  wlroots.tar.gz' | sha256sum --check)
+          tar -xzf "$protocol/wlroots.tar.gz" -C "$protocol" wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml
+          xml="$protocol/wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml"
+          wayland-scanner client-header "$xml" "$protocol/output-client.h"
+          wayland-scanner private-code "$xml" "$protocol/output-client.c"
+          cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-dual-layout.c \
+             "$protocol/output-client.c" -o scripts/.probe-vkms-dual-layout $(pkg-config --cflags --libs wayland-client)
+          product="$RUNNER_TEMP/dual-vkms-product"
+          git worktree add --detach "$product" "c97d21ac9df885fa2ab5340e5078581210fb39b2"
+          test "$(git -C "$product" rev-parse HEAD)" = "c97d21ac9df885fa2ab5340e5078581210fb39b2"
+          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "d0614ef7d4667d8dfc7140c45f2abf289f5f9600"
+          test -z "$(git -C "$product" status --porcelain)"
+          { git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; printf '%s\n' "$fixture"; } > "$root/exact-product.txt"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+          baseline="$product/target/debug/jwm"
+          sha256sum "$baseline" > "$root/binary.sha256"
+
+          exec > >(tee "$root/run.log") 2>&1
+          uname -a
+          modinfo vkms > "$root/module.txt"
+          if ! modinfo -p vkms | grep -E '^create_default_dev:'; then
+            echo "This runner lacks a selectable private VKMS instance."
+            exit 2
+          fi
+          if test -d /sys/module/vkms; then
+            echo "VKMS already exists; device and module left unchanged."
+            exit 2
+          fi
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-before.txt"
+          config="$(mktemp -d "$RUNNER_TEMP/vkms-config.XXXXXX")"
+          instance="$config/vkms/jwm-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mounted=0
+          loaded=0
+          created=0
+          input_loaded=0
+          cleanup() {
+            set +e
+            if ((created)); then
+              echo 0 | sudo -n tee "$instance/enabled" >/dev/null
+              for q in 1 0; do
+                sudo -n rm -f -- "$instance/connectors/out$q/possible_encoders/encoder$q"
+                sudo -n rm -f -- "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+                sudo -n rm -f -- "$instance/planes/plane$q/possible_crtcs/crtc$q"
+                sudo -n rmdir -- "$instance/connectors/out$q" "$instance/encoders/encoder$q" \
+                  "$instance/planes/plane$q" "$instance/crtcs/crtc$q"
+              done
+              sudo -n rmdir -- "$instance"
+            fi
+            if ((input_loaded)); then sudo -n modprobe -r uinput; fi
+            if ((loaded)); then sudo -n modprobe -r vkms; fi
+            if ((mounted)); then sudo -n umount -- "$config"; fi
+            rmdir -- "$config"
+          }
+          trap cleanup EXIT
+          sudo -n mount -t configfs none "$config"
+          mounted=1
+          sudo -n modprobe vkms create_default_dev=0
+          loaded=1
+          test -d "$config/vkms"
+          test "$(cat /sys/module/vkms/parameters/create_default_dev)" = N
+          sudo -n mkdir -- "$instance"
+          created=1
+          for q in 0 1; do
+            sudo -n mkdir -- "$instance/planes/plane$q" "$instance/crtcs/crtc$q" \
+              "$instance/encoders/encoder$q" "$instance/connectors/out$q"
+            echo 1 | sudo -n tee "$instance/planes/plane$q/type" >/dev/null
+            echo 1 | sudo -n tee "$instance/connectors/out$q/status" >/dev/null
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/planes/plane$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/encoders/encoder$q" "$instance/connectors/out$q/possible_encoders/encoder$q"
+          done
+          echo 1 | sudo -n tee "$instance/enabled" >/dev/null
+          udevadm settle --timeout=10
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-after.txt"
+          comm -13 "$root/drm-before.txt" "$root/drm-after.txt" | tee "$root/drm-new.txt"
+          mapfile -t cards < <(grep -E '^card[0-9]+$' "$root/drm-new.txt")
+          test "$(printf '%s\n' "${cards[@]}" | grep -Ec '^card[0-9]+$')" -eq 1
+          card="$(cat "$root/drm-new.txt" | grep -E '^card[0-9]+$')"
+          test -c "/dev/dri/$card"
+          readlink -f "/sys/class/drm/$card" | tee "$root/card-path.txt"
+          owned_name="$(basename -- "$instance")"
+          test "$(cat "$root/card-path.txt")" = "/sys/devices/faux/$owned_name/drm/$card"
+          # Only this newly created private VKMS node is made readable for
+          # startup inventory; the build remains unmodified.
+          sudo -n setfacl -m "u:$(id -un):rw" "/dev/dri/$card"
+          test -r "/dev/dri/$card"
+          test -w "/dev/dri/$card"
+          getfacl -p "/dev/dri/$card" > "$root/private-card-acl.txt"
+          count=0
+          while IFS= read -r conn; do
+            case "$conn" in
+              "$card"-Virtual-*)
+                state="$(cat "/sys/class/drm/$conn/status")"
+                printf '%s\t%s\n' "$conn" "$state" | tee -a "$root/connectors.tsv"
+                if test "$state" = connected; then
+                  cat "/sys/class/drm/$conn/modes" > "$root/$conn-modes.txt"
+                  test -s "$root/$conn-modes.txt"
+                  count=$((count + 1))
+                fi
+                ;;
+            esac
+          done < "$root/drm-new.txt"
+          test "$count" -eq 2
+          head_names="$(awk -v card="$card-" '$2=="connected" {sub("^" card, "", $1); print $1}' "$root/connectors.tsv" | paste -sd' ' -)"
+          test "$(wc -w <<< "$head_names")" -eq 2
+          if test ! -c /dev/uinput; then sudo -n modprobe uinput; input_loaded=1; fi
+          test -c /dev/uinput
+          host_mnt="$(readlink /proc/self/ns/mnt)"
+          bash -n scripts/probe-jwm-dual-vkms-session.sh
+          python3 -m py_compile scripts/probe-native-dual-glass.py
+          for arm in baseline; do
+            mkdir "$root/$arm"
+            binary="$baseline"
+            sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+              JWM_EXPECTED_VKMS_HEADS="$head_names" JWM_DIAGNOSTIC_DRM_ACCESS=private-node-acl \
+              JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
+              unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
+              "/dev/dri/$card" "$(id -un)" "$binary" "$root/$arm" "$arm"
+            cat "$root/$arm/glass/dual-glass.json"
+            udevadm settle --timeout=10
+          done
+          /usr/bin/python3 - "$root" <<'PY'
+          import json,sys
+          from pathlib import Path
+          import numpy as np
+          from PIL import Image
+          root=Path(sys.argv[1])
+          folder=root/"baseline"/"glass"
+          report={}
+          def stats(a,b,box):
+              x0,y0,x1,y1=box
+              d=np.abs(a[y0:y1,x0:x1]-b[y0:y1,x0:x1]).max(axis=2)
+              return dict(pixel_count=int(d.size),changed=int((d!=0).sum()),p50=float(np.median(d)),
+                          p95=float(np.quantile(d,.95)),maximum=int(d.max()))
+          for path in sorted(folder.glob("*-opacity-fields.json")):
+              rows=json.loads(path.read_text())
+              head=rows[0]["head"]; scale=rows[0]["scale"]
+              assert [r["mode"] for r in rows]==["black","white","checker","white","black"]
+              frames=[np.asarray(Image.open(folder/r["image"]).convert("RGB"),dtype=np.int16) for r in rows]
+              masks=dict(outside=(18,95,72,220),
+                         field=(640,95,690,220) if scale==1 else (790,95,825,220),
+                         volume=(400,364,404,368) if scale==1 else (614,493,619,498))
+              values={name:dict(black_white=stats(frames[0],frames[1],box),
+                                black_repeat=stats(frames[0],frames[4],box),
+                                white_repeat=stats(frames[1],frames[3],box),
+                                checker=stats(frames[0],frames[2],box)) for name,box in masks.items()}
+              assert values["outside"]["black_white"]["p50"]>130
+              assert values["volume"]["black_white"]["p50"]>5
+              report[head]=dict(scale=scale,values=values,masks=masks)
+          assert sorted(r["scale"] for r in report.values())==[1,1.5]
+          (root/"stock-broad-response.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: stock-glass-broad-backgrounds
+          path: ${{ runner.temp }}/dual-vkms-proof
+          if-no-files-found: warn
