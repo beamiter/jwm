@@ -1,0 +1,48 @@
+name: Verify isolated Knowledge shortcut install lifecycle
+on:
+  push:
+    branches: ['diag/files-knowledge-launcher-lifecycle']
+    paths: ['.github/workflows/private-files-knowledge-launcher-lifecycle.yml']
+permissions:
+  contents: read
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate candidate, isolated upgrade and restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD^)" = c131c235f07d44dee4c328352c92597b6f0b95ba
+          test "$(git rev-parse 'HEAD^{tree}')" != dc18c7b268c893e42802535d5105aeab886ca246
+          test "$(git rev-parse 'HEAD^1^{tree}')" = dc18c7b268c893e42802535d5105aeab886ca246
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-files-knowledge-launcher-lifecycle.yml'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends desktop-file-utils zstd libglib2.0-bin
+          id=org.jwm.Files.Knowledge.desktop
+          proof="$RUNNER_TEMP/files-knowledge-install"
+          mkdir "$proof"
+          git diff --check d86bfae51270b1005e856fb7079f086cd96ee18d HEAD^
+          git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD^ > "$proof/changed-paths.txt"
+          test "$(wc -l < "$proof/changed-paths.txt")" -eq 10
+          sha256sum "crates/jwm_files/data/$id" > "$proof/desktop.sha256"
+          desktop-file-validate "crates/jwm_files/data/$id"
+          grep -Fxq 'Exec=jwm-files --knowledge' "crates/jwm_files/data/$id"
+          ! grep -Eq '^(MimeType|DBusActivatable)=' "crates/jwm_files/data/$id"
+          grep -Fxq 'MimeType=inode/directory;' crates/jwm_files/data/org.jwm.Files.desktop
+          env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS bash scripts/test-install-jwm-build.sh 2>&1 | tee "$proof/source-install.txt"
+          env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS bash scripts/test-install-lifecycle.sh 2>&1 | tee "$proof/lifecycle.txt"
+          env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS python3 scripts/test-release-install-failures.py 2>&1 | tee "$proof/rollback-faults.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-knowledge-lifecycle
+          path: ${{ runner.temp }}/files-knowledge-install
+          if-no-files-found: ignore
+          retention-days: 5
