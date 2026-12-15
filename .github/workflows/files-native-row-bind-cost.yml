@@ -1,0 +1,142 @@
+name: Files native X11 row binding costs by stage
+on:
+  push:
+    branches: ['diag/files-native-row-bind-cost']
+    paths: ['.github/workflows/files-native-row-bind-cost.yml']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+jobs:
+  observation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Instrument only an isolated Files checkout and drive the real GTK filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = refs/heads/diag/files-native-row-bind-cost
+          test "$(git rev-parse HEAD^)" = 38b9e880fc7e3e2094727eecb4242c49752d7b4b
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/files-native-row-bind-cost.yml
+          proof="$RUNNER_TEMP/files-bind-proof"
+          mkdir "$proof"
+          git worktree add --detach "$RUNNER_TEMP/core" 38b9e880fc7e3e2094727eecb4242c49752d7b4b
+          cd "$RUNNER_TEMP/core"
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus-x11 fonts-dejavu-core
+          { git rev-parse HEAD; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$proof/source.txt"
+          cd crates/jwm_files
+          python3 - <<'PY'
+          from pathlib import Path
+          def patch(path, pairs):
+              p=Path(path)
+              t=p.read_text()
+              for old,new in pairs:
+                  assert t.count(old)==1,(p,old)
+                  t=t.replace(old,new)
+              p.write_text(t)
+          patch("src/primary_list.rs",[
+              ("fn bind_row(child: &gtk::Widget, row: &RowPresentation) {",
+               """#[cfg(test)]
+          thread_local! {
+              static BIND_STAGE: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+          }
+          #[cfg(test)]
+          pub(crate) fn bind_stage_reset() { BIND_STAGE.with(|c| c.set([0; 5])); }
+          #[cfg(test)]
+          pub(crate) fn bind_stage_counts() -> [u64; 5] { BIND_STAGE.with(|c| c.get()) }
+          #[cfg(test)]
+          fn bind_stage_record(index: usize, start: std::time::Instant) {
+              let elapsed=start.elapsed().as_nanos() as u64;
+              BIND_STAGE.with(|c| { let mut x=c.get(); x[index]+=elapsed; c.set(x); });
+          }
+          fn bind_row(child: &gtk::Widget, row: &RowPresentation) {"""),
+              ('    if row.hidden {\n        child.add_css_class("jwm-entry-hidden");',
+               '''    #[cfg(test)]
+              let stage = std::time::Instant::now();
+              if row.hidden {
+                  child.add_css_class("jwm-entry-hidden");'''),
+              ("    bind_details(\n        &name,",
+               """    #[cfg(test)]
+              bind_stage_record(0, stage);
+              #[cfg(test)]
+              let stage = std::time::Instant::now();
+              bind_details(
+                  &name,"""),
+              ('    if let Some(size) = name.next_sibling().and_downcast::<gtk::Label>()\n        && let Some(time)',
+               '''    #[cfg(test)]
+              bind_stage_record(1, stage);
+              #[cfg(test)]
+              let stage = std::time::Instant::now();
+              if let Some(size) = name.next_sibling().and_downcast::<gtk::Label>()
+                  && let Some(time)'''),
+              ('    if let Some(tags) = child.last_child().and_downcast::<gtk::Box>()\n        && tags.has_css_class("jwm-tag-dots")\n    {\n        crate::file_tags::bind_dots(&tags, &row.path);\n    }\n}',
+               '''    #[cfg(test)]
+              bind_stage_record(2, stage);
+              #[cfg(test)]
+              let stage = std::time::Instant::now();
+              if let Some(tags) = child.last_child().and_downcast::<gtk::Box>()
+                  && tags.has_css_class("jwm-tag-dots")
+              {
+                  crate::file_tags::bind_dots(&tags, &row.path);
+              }
+              #[cfg(test)]
+              bind_stage_record(3, stage);
+              #[cfg(test)]
+              BIND_STAGE.with(|c| { let mut x=c.get(); x[4]+=1; c.set(x); });
+          }'''),
+          ])
+          patch("src/find_selection_acceptance/live_filter_bench.rs",[
+              ("    const TOTAL: u32 = 10_000;", "    const TOTAL: u32 = 100_000;"),
+              ("            let start = Instant::now();", "            crate::primary_list::bind_stage_reset();\n            let start = Instant::now();"),
+              ("            let usable = start.elapsed();", """            let usable = start.elapsed();
+                      if sample != 0 {
+                          let [a,b,c,d,n]=crate::primary_list::bind_stage_counts();
+                          println!("files_bind_stage,{kind},{sample},{a},{b},{c},{d},{n},{}",usable.as_nanos());
+                      }"""),
+          ])
+          PY
+          git diff --check
+          git diff -- src/primary_list.rs src/find_selection_acceptance/live_filter_bench.rs > "$proof/measurement.diff"
+          export HOME="$RUNNER_TEMP/private-home"
+          mkdir -m 700 "$HOME"
+          # Cargo registry/toolchain are only used for the isolated build.
+          export CARGO_HOME="$HOME/.cargo"
+          export RUSTUP_HOME="/home/runner/.rustup"
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            cargo test --locked --release native_live_filter_timing -- --ignored --nocapture 2>&1 | tee "$proof/gtk.log"
+          python3 - "$proof" <<'REPORT'
+          from pathlib import Path
+          import collections,json,statistics,sys
+          p=Path(sys.argv[1]); groups=collections.defaultdict(list)
+          for line in (p/"gtk.log").read_text().splitlines():
+              if line.startswith("files_bind_stage,"):
+                  _,kind,sample,*values=line.split(",")
+                  groups[kind].append([int(x) for x in values])
+          def s(values):
+              v=sorted(values)
+              return [statistics.median(v),v[(95*len(v)+99)//100-1]]
+          keys=("icon_name_ns","details_ns","kind_ns","tags_ns","bind_count","native_ready_ns")
+          assert set(groups)=={"code","documents"}
+          assert all(len(v)==8 and all(r[-2]>0 for r in v) for v in groups.values()),groups
+          result={k:{a:s(col) for a,col in zip(keys,zip(*v))} for k,v in groups.items()}
+          result["scope"]="same instrumented native list; inclusive GTK setters; explicit components not additive P95"
+          (p/"summary.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result))
+          REPORT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-native-row-bind
+          path: ${{ runner.temp }}/files-bind-proof
+          if-no-files-found: warn
+          retention-days: 5
