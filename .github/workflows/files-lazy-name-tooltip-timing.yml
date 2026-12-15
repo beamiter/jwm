@@ -96,37 +96,51 @@ jobs:
           git diff -- src/primary_list.rs src/find_selection_acceptance/live_filter_bench.rs > "$proof/instrumentation.diff"
           cat > "$proof/read-accessible.py" <<'AT'
           import gi,json,sys,time
+          from collections import deque
           gi.require_version("Atspi","2.0")
-          from gi.repository import Atspi
-          Atspi.init()
+          from gi.repository import Atspi,GLib
+          if Atspi.init()!=0:
+              raise SystemExit("AT-SPI transport could not initialize")
+          Atspi.set_timeout(750,1000)
           pid=int(sys.argv[1]); target=sys.argv[2]
           def children(node):
-              return [node.get_child_at_index(i) for i in range(min(node.get_child_count(),256))]
+              return [node.get_child_at_index(i) for i in range(min(node.get_child_count(),200))]
           deadline=time.monotonic()+8
-          final=[]
+          final=[]; focused=[]; app_seen=False; scanned=0; errors=[]
           while time.monotonic()<deadline:
               try:
                   app=next((x for x in children(Atspi.get_desktop(0)) if x and x.get_process_id()==pid),None)
                   if not app:
                       time.sleep(.10)
                       continue
-                  pending=[app]; remaining=1500; matches=[]
+                  app_seen=True
+                  pending=deque([app]);remaining=320;matches=[];focus=[]
                   while pending and remaining:
-                      n=pending.pop()
+                      n=pending.popleft()
                       if not n: continue
                       remaining-=1
                       name=n.get_name() or ""
-                      if name==target:
+                      role=n.get_role_name()
+                      if n.get_state_set().contains(Atspi.StateType.FOCUSED):
+                          focus.append({"role":role,"name":name})
+                      if target in name:
                           t=n.get_text_iface()
-                          matches.append({"role":n.get_role_name(),"name":name,"description":n.get_description() or "",
-                                          "text":t.get_text(0,-1) if t else None,
+                          # Accessible.get_text shadows the GI text interface; call it explicitly.
+                          count=Atspi.Text.get_character_count(t) if t else 0
+                          text=Atspi.Text.get_text(t,0,min(count,512)) if count else None
+                          matches.append({"role":role,"name":name,"description":n.get_description() or "",
+                                          "text":text,
                                           "showing":bool(n.get_state_set().contains(Atspi.StateType.SHOWING))})
                       pending.extend(children(n))
-                  final=matches
-                  if matches: break
-              except Exception:
-                  time.sleep(.15)
-          print(json.dumps({"pid":pid,"matches":final},sort_keys=True,ensure_ascii=False))
+                  final=matches;focused=focus;scanned=320-remaining
+                  if matches and focus: break
+              except (GLib.Error,TypeError,AttributeError) as err:
+                  if len(errors)<4: errors.append(repr(err))
+              time.sleep(.08)
+          print(json.dumps({"pid":pid,"app_seen":app_seen,"scanned":scanned,
+                            "focused":focused,"matches":final,"errors":errors},sort_keys=True,ensure_ascii=False))
+          if not app_seen or not focused or not any(m["name"]==target and m["showing"] for m in final):
+              raise SystemExit("missing live AT-SPI positive control for exact displayed filename")
           AT
           export NAME_TOOLTIP_ATSPI="$proof/read-accessible.py"
           python3 - <<'ACCEPT'
@@ -177,8 +191,8 @@ jobs:
                   .stdout(std::process::Stdio::piped()).spawn().unwrap();
               until(||probe.try_wait().unwrap().is_some(),"external AT-SPI reader finishes");
               let output=probe.wait_with_output().unwrap();
+              println!("tooltip_a11y {}",String::from_utf8_lossy(&output.stdout).trim());
               assert!(output.status.success(),"{output:?}");
-              println!("tooltip_a11y {}",String::from_utf8(output.stdout).unwrap().trim());
               xdo(&["key","ctrl+F1"]);
               let then=Instant::now();
               while then.elapsed()<Duration::from_millis(800) {
