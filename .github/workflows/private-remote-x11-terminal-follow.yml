@@ -20,7 +20,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 3e877daac41bd3baa9110436714ae45db84fce73
+          test "$(git rev-parse HEAD^)" = 37c8b0274490aeb6c02d8d9e652c40b0613d526f
           git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
           test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-remote-x11-terminal-follow.yml'
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-remote-x11-terminal-follow.yml'
@@ -98,7 +98,7 @@ jobs:
               time.sleep(.05)
           head=b"\x1b[48;2;231;32;50m    \x1b[0m"
           tail=b"\x1b[48;2;38;212;76m    \x1b[0m"
-          packet=b"\x1b[2J\x1b[H\x1b[?25l"+head+b"."*52+tail+b"Z"
+          packet=b"\x1b[2J\x1b[6;1H\x1b[?25l"+head+b"."*52+tail+b"Z"
           assert os.write(1,packet)==len(packet), "exactly one source write"
           time.sleep(80)
           PY
@@ -333,7 +333,7 @@ jobs:
                       with Image.open(path) as png:
                           rgb=png.convert("RGB")
                           found=[[],[]]
-                          for y in range(min(rgb.height,95)):
+                          for y in range(min(rgb.height,180)):
                               for x in range(rgb.width):
                                   red,green,blue=rgb.getpixel((x,y))
                                   if red>185 and green<90 and 20<blue<100:
