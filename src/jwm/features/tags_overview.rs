@@ -1,5 +1,4 @@
-//! The tags overview: a GNOME-style grid showing every tag of the selected
-//! monitor at once.
+//! The tags overview shows every tag of the unlocked monitors at once.
 //!
 //! One cell per tag, each carrying the tag's number and a line-drawn
 //! wireframe of its windows. The panel itself is drawn by the compositors
@@ -349,7 +348,12 @@ fn build_cells_with_ids(
     for client in clients {
         let effective_tags = client.tags & full_mask;
         let floats_everywhere = client.sticky || effective_tags == full_mask;
-        let draws_outline = !client.minimized && !client.swallowed;
+        // A sticky or multi-tag client has the same geometry in all its cells.
+        let outline = if client.minimized || client.swallowed {
+            None
+        } else {
+            normalize_rect(client.rect, wx, wy, ww, wh)
+        };
         for (index, cell) in cells.iter_mut().enumerate() {
             let on_tag = client.sticky || (effective_tags >> index) & 1 != 0;
             if !on_tag {
@@ -362,10 +366,7 @@ fn build_cells_with_ids(
                 // demands attention.
                 cell.urgent |= client.urgent;
             }
-            if !draws_outline {
-                continue;
-            }
-            if let Some(outline) = normalize_rect(client.rect, wx, wy, ww, wh) {
+            if let Some(outline) = outline {
                 cell.windows.push(outline);
                 window_ids[index].push(client.win);
             }
@@ -382,25 +383,29 @@ fn build_cells_with_ids(
 /// screen; every other cell keeps its wireframes, because a parked window's
 /// texture only holds the stale image from before it left the screen.
 pub fn live_cell(overview: &TagsOverviewState) -> Option<LiveTagsCell> {
-    let cell = overview.cells.iter().position(|cell| cell.active)?;
-    let outlines = &overview.cells[cell].windows;
-    let ids = overview.window_ids.get(cell)?;
-    let windows = ids
-        .iter()
-        .copied()
-        .zip(outlines.iter().copied())
-        .map(|(id, rect)| (WindowId::from_raw(id), rect))
-        .collect();
-    Some(LiveTagsCell { cell, windows })
+    primary_previews(overview).next()
 }
 
+/// Each monitor contributes at most one live preview, even in a view of all tags.
 pub fn live_cells(overview: &TagsOverviewState) -> Vec<LiveTagsCell> {
+    primary_previews(overview).collect()
+}
+
+fn primary_previews(overview: &TagsOverviewState) -> impl Iterator<Item = LiveTagsCell> + '_ {
+    let mut found_primary = false;
     overview
         .cells
         .iter()
         .enumerate()
-        .filter(|(_, cell)| cell.active)
-        .filter_map(|(index, cell)| {
+        .filter_map(move |(index, cell)| {
+            // Each output's cells start at tag 0, independent of how the grid wraps.
+            if cell.tag_index == 0 {
+                found_primary = false;
+            }
+            if !cell.active || found_primary {
+                return None;
+            }
+            found_primary = true;
             let ids = overview.window_ids.get(index)?;
             Some(LiveTagsCell {
                 cell: index,
@@ -412,7 +417,6 @@ pub fn live_cells(overview: &TagsOverviewState) -> Vec<LiveTagsCell> {
                     .collect(),
             })
         })
-        .collect()
 }
 
 /// Map a global window rectangle into a cell's `0.0..=1.0` frame, clipping
@@ -456,6 +460,9 @@ impl Jwm {
             return Ok(());
         }
         let sel_mon_key = self.state.sel_mon.ok_or("No selected monitor")?;
+        if self.monitor_key_is_locked(sel_mon_key) {
+            return Ok(());
+        }
         // Buttons and motion: the grid follows the pointer, so its grab needs
         // the expose mask rather than the click-only default.
         self.prepare_system_ui(
@@ -500,9 +507,9 @@ impl Jwm {
             .get(overview.selected)
             .copied()
             .or_else(|| overview.monitor.map(|monitor| (monitor, overview.selected)));
-        let Some((monitor, tag)) =
-            target.filter(|(monitor, _)| self.state.monitors.contains_key(*monitor))
-        else {
+        let Some((monitor, tag)) = target.filter(|(monitor, _)| {
+            self.state.monitors.contains_key(*monitor) && !self.monitor_key_is_locked(*monitor)
+        }) else {
             self.close_system_ui(backend);
             return Ok(());
         };
@@ -575,6 +582,14 @@ impl Jwm {
         backend: &mut dyn Backend,
         tag: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        // An activation and this key can arrive before the next panel flush.
+        // Follow the new monitor for a peek, preserving explicit choices.
+        if self.tags_overview_follows_another_monitor() {
+            if self.state.sel_mon.is_none() {
+                return Ok(());
+            }
+            self.refresh_tags_overview();
+        }
         let Some(overview) = self.features.system_ui.tags_overview() else {
             return Ok(());
         };
@@ -662,67 +677,65 @@ impl Jwm {
         let Some(pending) = self
             .features
             .system_ui
-            .tags_overview()
-            .and_then(|overview| overview.pending)
+            .tags_overview_mut()
+            .and_then(|overview| overview.pending.take())
         else {
             return Ok(());
         };
+        // The hit-test uses the current viewport. Never resolve a press
+        // from the old viewport against it, even before the next flush.
+        if self.tags_overview_follows_another_monitor() {
+            return Ok(());
+        }
         let release_cell = self.tags_overview_cell_at(x, y);
         match plan_release(pending, release_cell) {
-            TagsOverviewRelease::View(index) => {
-                // The click, settled: the digit jump's path — select, view,
-                // close. Closing drops the state, pending press included.
-                self.jump_tags_overview(backend, index)?;
-            }
+            TagsOverviewRelease::View(index) => self.jump_tags_overview(backend, index)?,
             TagsOverviewRelease::MoveToTag { window, target } => {
-                if let Some(overview) = self.features.system_ui.tags_overview_mut() {
-                    overview.pending = None;
-                }
-                let target_identity =
-                    self.features
-                        .system_ui
-                        .tags_overview()
-                        .and_then(|overview| {
-                            overview
-                                .targets
-                                .get(target)
-                                .copied()
-                                .or_else(|| overview.monitor.map(|monitor| (monitor, target)))
-                        });
-                let client_key = self
-                    .features
-                    .system_ui
-                    .tags_overview()
-                    .and_then(|overview| overview.client_keys.get(&window).copied())
-                    .filter(|key| {
-                        self.state
-                            .clients
-                            .get(*key)
-                            .is_some_and(|client| client.win.raw() == window)
-                    });
-                let valid_target = target_identity.filter(|(monitor, tag)| {
-                    self.state.monitors.contains_key(*monitor)
-                        && commit_mask(*tag, CONFIG.load().tags_length()).is_some()
-                });
-                if let (Some((monitor, tag)), Some(client_key)) = (valid_target, client_key) {
-                    let mask =
-                        commit_mask(tag, CONFIG.load().tags_length()).expect("validated target");
+                let Some(overview) = self.features.system_ui.tags_overview() else {
+                    return Ok(());
+                };
+                let Some(&(monitor, tag)) = overview.targets.get(target) else {
+                    return Ok(());
+                };
+                if let Some(client_key) = self.overview_drag_client(overview, pending.cell, window)
+                    && self.state.monitors.contains_key(monitor)
+                    && !self.monitor_key_is_locked(monitor)
+                    && let Some(mask) = commit_mask(tag, CONFIG.load().tags_length())
+                {
                     log::info!(
                         "[tags_overview] dragging window {window} to tag {}",
                         tag + 1
                     );
-                    // The arrange inside rebuilds the open panel's cells, so
-                    // the drop is visible without the panel closing.
+                    // Arrange rebuilds the cells without closing the panel.
                     self.move_client_to_monitor_tag(backend, client_key, monitor, mask)?;
                 }
             }
-            TagsOverviewRelease::Disarm => {
-                if let Some(overview) = self.features.system_ui.tags_overview_mut() {
-                    overview.pending = None;
-                }
-            }
+            TagsOverviewRelease::Disarm => {}
         }
         Ok(())
+    }
+
+    /// A state change can land between the last rebuild and release. Check
+    /// both the client generation and its eligibility in the original cell.
+    fn overview_drag_client(
+        &self,
+        overview: &TagsOverviewState,
+        source: usize,
+        window: u64,
+    ) -> Option<ClientKey> {
+        let key = *overview.client_keys.get(&window)?;
+        let (monitor, tag) = *overview.targets.get(source)?;
+        let client = self.state.clients.get(key)?;
+        let mask = commit_mask(tag, CONFIG.load().tags_length())?;
+        (client.win.raw() == window
+            && client.mon == Some(monitor)
+            && !self.monitor_key_is_locked(monitor)
+            && self.is_application_focus_eligible(key)
+            && !client.state.is_sticky
+            && !client.state.is_hidden
+            && !client.state.is_swallowed
+            && client.state.tags & mask != 0)
+            .then_some(key)
     }
 
     /// The cell a global pointer position sits on, if any. The hit-test reads
@@ -780,75 +793,71 @@ impl Jwm {
             .is_some_and(|overview| overview.monitor != self.state.sel_mon)
     }
 
-    /// Rebuild the cells after window changes while the panel is open (the
-    /// `arrange` tail calls here). The selection is a tag index, so a rebuild
-    /// cannot shift what it means; a tag list shrunk by a config reload
-    /// clamps it instead. A held pointer press survives the rebuild — an
-    /// unrelated arrange must not eat a gesture in flight — clamped like the
-    /// selection in case its cell went away.
+    /// Keep an explicit choice by monitor and tag across unrelated window
+    /// updates. An untouched peek follows the current view. If its target
+    /// vanished, reset to a peek so Return cannot switch to a replacement.
     pub(crate) fn refresh_tags_overview(&mut self) {
-        if !self.features.system_ui.is_tags_overview() {
+        let Some(overview) = self.features.system_ui.tags_overview() else {
             return;
-        }
+        };
         let Some(sel_mon_key) = self.state.sel_mon else {
             return;
         };
-        let rebuilt = self.tags_overview_state(sel_mon_key);
-        if let Some(overview) = self.features.system_ui.tags_overview_mut() {
-            let selected = overview.selected;
-            let selection_explicit = overview.selection_explicit;
-            let identity = overview.targets.get(selected).copied();
-            let pending = overview.pending.filter(|pending| {
-                overview.monitor == rebuilt.monitor
-                    && overview.targets == rebuilt.targets
-                    && overview.output_geometry == rebuilt.output_geometry
-                    && pending.cell < rebuilt.cells.len()
-                    && pending.window.is_none_or(|window| {
-                        overview.client_keys.get(&window) == rebuilt.client_keys.get(&window)
-                    })
-            });
-            *overview = rebuilt;
-            overview.selected = identity
-                .and_then(|target| overview.targets.iter().position(|entry| *entry == target))
-                .unwrap_or_else(|| {
-                    if identity.is_some() {
-                        overview.cells.len()
-                    } else {
-                        selected.min(overview.cells.len().saturating_sub(1))
-                    }
-                });
-            let selection_valid = overview.selected < overview.cells.len();
-            overview.selection_explicit = selection_explicit && selection_valid;
-            overview.pending = pending;
+        let mut rebuilt = self.tags_overview_state(sel_mon_key);
+        if overview.selection_explicit
+            && let Some(target) = overview.targets.get(overview.selected)
+            && let Some(index) = rebuilt.targets.iter().position(|entry| entry == target)
+        {
+            rebuilt.selected = index;
+            rebuilt.selection_explicit = true;
         }
+        rebuilt.pending = overview.pending.filter(|pending| {
+            overview.monitor == rebuilt.monitor
+                && overview.cols == rebuilt.cols
+                && overview.targets == rebuilt.targets
+                && overview.output_geometry == rebuilt.output_geometry
+                && pending.cell < rebuilt.cells.len()
+                && pending.window.is_none_or(|window| {
+                    self.overview_drag_client(overview, pending.cell, window)
+                        .is_some()
+                        && rebuilt.window_ids[pending.cell].contains(&window)
+                })
+        });
+        self.features.system_ui = SystemUiState::TagsOverview(rebuilt);
         self.mark_system_ui_dirty();
     }
 
-    /// The panel's contents for one monitor: the current tags snapshot in
-    /// grid form.
+    /// Snapshot all unlocked outputs and open on the selected monitor.
     fn tags_overview_state(&self, mon_key: MonitorKey) -> TagsOverviewState {
         let tags_length = CONFIG.load().tags_length();
         let mut desktop = TagsOverviewState {
             monitor: Some(mon_key),
             ..TagsOverviewState::empty()
         };
-        let mut has_selected_output = false;
         for &monitor in &self.state.monitor_order {
-            let local = self.tags_overview_monitor_state(monitor, tags_length);
-            let offset = desktop.cells.len();
-            let number = self.state.monitors.get(monitor).map(|monitor| monitor.num);
-            if let Some(output) = self.state.monitors.get(monitor) {
-                let g = &output.geometry;
-                desktop.output_geometry.push((
-                    monitor,
-                    [g.m_x, g.m_y, g.m_w, g.m_h, g.w_x, g.w_y, g.w_w, g.w_h],
-                ));
+            if self.monitor_key_is_locked(monitor) {
+                continue;
             }
+            let Some(output) = self.state.monitors.get(monitor) else {
+                continue;
+            };
+            let g = &output.geometry;
+            let local = TagsOverviewState::new(
+                &self.tags_overview_frames(monitor, &mut desktop.client_keys),
+                output.get_active_tags(),
+                [g.w_x, g.w_y, g.w_w, g.w_h],
+                tags_length,
+            );
+            let offset = desktop.cells.len();
+            desktop.output_geometry.push((
+                monitor,
+                [g.m_x, g.m_y, g.m_w, g.m_h, g.w_x, g.w_y, g.w_w, g.w_h],
+            ));
             desktop
                 .cells
                 .extend(local.cells.into_iter().map(|mut cell| {
                     if self.state.monitor_order.len() > 1 {
-                        cell.output_number = number;
+                        cell.output_number = Some(output.num);
                     }
                     cell
                 }));
@@ -857,60 +866,25 @@ impl Jwm {
             desktop
                 .targets
                 .extend((0..tags_length).map(|tag| (monitor, tag)));
-            if monitor == mon_key {
-                has_selected_output = true;
+            if monitor == mon_key || offset == 0 {
                 desktop.cols = local.cols;
                 desktop.selected = offset + local.selected;
             }
-        }
-        if !has_selected_output {
-            // Preserve the opening selection if output order is being rebuilt.
-            let local = self.tags_overview_monitor_state(mon_key, tags_length);
-            desktop.cols = local.cols;
-            desktop.selected = local.selected;
         }
         if self.state.monitor_order.len() > 1 {
             // One output per row makes the grouping and screen/tag labels explicit.
             desktop.cols = tags_length.max(1) as u32;
         }
-        desktop.client_keys = self
-            .state
-            .clients
-            .iter()
-            .map(|(key, client)| (client.win.raw(), key))
-            .collect();
         desktop
     }
 
-    fn tags_overview_monitor_state(
+    /// Snapshot each unlocked monitor's clients back to front. Record drag
+    /// identities here to avoid a second pass over all desktop clients.
+    fn tags_overview_frames(
         &self,
         mon_key: MonitorKey,
-        tags_length: usize,
-    ) -> TagsOverviewState {
-        let (active_tags, work) = self
-            .state
-            .monitors
-            .get(mon_key)
-            .map(|monitor| {
-                let geometry = &monitor.geometry;
-                (
-                    monitor.get_active_tags(),
-                    [geometry.w_x, geometry.w_y, geometry.w_w, geometry.w_h],
-                )
-            })
-            .unwrap_or((0, [0, 0, 1, 1]));
-        let mut state = TagsOverviewState::new(
-            &self.tags_overview_frames(mon_key),
-            active_tags,
-            work,
-            tags_length,
-        );
-        state.monitor = Some(mon_key);
-        state
-    }
-
-    /// Snapshot the monitor's clients as wireframe frames, back to front.
-    fn tags_overview_frames(&self, mon_key: MonitorKey) -> Vec<TagClientFrame> {
+        client_keys: &mut HashMap<u64, ClientKey>,
+    ) -> Vec<TagClientFrame> {
         let Some(stack) = self.state.monitor_stack.get(mon_key) else {
             return Vec::new();
         };
@@ -920,10 +894,11 @@ impl Jwm {
             .rev()
             .filter_map(|&client_key| {
                 let client = self.state.clients.get(client_key)?;
-                // Shell chrome (the bars) is not workspace content.
-                if client.state.is_dock {
+                // A desktop icon layer can cover every cell on the display.
+                if client.mon != Some(mon_key) || client.state.is_dock || client.state.is_desktop {
                     return None;
                 }
+                client_keys.insert(client.win.raw(), client_key);
                 let geometry = &client.geometry;
                 // Windows on other tags are parked off-screen; the visible
                 // rectangle lives in the restore slot.
@@ -947,6 +922,20 @@ impl Jwm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jwm::features::monitor_lock::test_support::{LockSpyBackend, jwm_on_two_monitors};
+
+    fn attach_window(jwm: &mut Jwm, monitor: MonitorKey, window: u64) -> ClientKey {
+        let mut client = crate::core::models::WMClient::new(WindowId::from_raw(window));
+        client.mon = Some(monitor);
+        client.state.tags = 1;
+        client.geometry.x = jwm.state.monitors[monitor].geometry.w_x + 100;
+        client.geometry.y = jwm.state.monitors[monitor].geometry.w_y + 100;
+        client.geometry.w = 300;
+        client.geometry.h = 200;
+        let key = jwm.insert_client(client);
+        jwm.attach_to_monitor(key, monitor);
+        key
+    }
 
     #[test]
     fn changing_overview_monitor_cancels_the_previous_drag() {
@@ -958,6 +947,7 @@ mod tests {
         let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
         let first = jwm.state.monitor_order[0];
         let second = jwm.state.monitor_order[1];
+        attach_window(&mut jwm, first, 42);
         let mut overview = jwm.tags_overview_state(first);
         overview.pending = Some(PendingCellPress {
             cell: 0,
@@ -983,6 +973,164 @@ mod tests {
             overview.pending.is_none(),
             "a drag cannot migrate to another monitor's grid"
         );
+        assert_eq!(overview.targets[overview.selected], (second, 0));
+        jwm.digit_tags_overview(&mut backend, 1).unwrap();
+        assert_eq!(jwm.state.monitors[first].get_active_tags(), 1);
+        assert_eq!(jwm.state.monitors[second].get_active_tags(), 2);
+    }
+
+    #[test]
+    fn a_focus_change_before_flush_disarms_a_drag_and_redirects_an_untouched_digit() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let key = attach_window(&mut jwm, left, 42);
+        let mut overview = jwm.tags_overview_state(left);
+        overview.pending = Some(PendingCellPress {
+            cell: 0,
+            window: Some(42),
+            dragging: true,
+        });
+        jwm.state.sel_mon = Some(right);
+        let grid = tags_grid::grid_geometry(
+            jwm.system_ui_viewport().rect(),
+            overview.cells.len(),
+            overview.cols,
+        );
+        let [x, y] = crate::backend::compositor_common::layout_strip::center(grid.cells[1].cell);
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        jwm.release_tags_overview(&mut backend, f64::from(x), f64::from(y))
+            .unwrap();
+        assert!(
+            jwm.features
+                .system_ui
+                .tags_overview()
+                .unwrap()
+                .pending
+                .is_none()
+        );
+        assert_eq!(jwm.state.clients[key].state.tags, 1);
+        jwm.digit_tags_overview(&mut backend, 1).unwrap();
+        assert_eq!(jwm.state.monitors[left].get_active_tags(), 1);
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 2);
+    }
+
+    #[test]
+    fn unplugging_a_locked_output_reflows_the_grid_and_cancels_a_press() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(left);
+        jwm.lock_monitor(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        let mut overview = jwm.tags_overview_state(left);
+        let cols = overview.cols;
+        overview.pending = Some(PendingCellPress {
+            cell: 0,
+            window: None,
+            dragging: false,
+        });
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        jwm.state.monitor_order.truncate(1);
+        jwm.refresh_tags_overview();
+        let rebuilt = jwm.features.system_ui.tags_overview().unwrap();
+        assert_ne!(rebuilt.cols, cols);
+        assert!(rebuilt.pending.is_none());
+    }
+
+    #[test]
+    fn a_monitor_lock_closes_the_grid_and_removes_its_row_when_reopened() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        attach_window(&mut jwm, right, 42);
+        let overview = jwm.tags_overview_state(left);
+        assert!(overview.window_ids.iter().flatten().any(|&id| id == 42));
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        jwm.lock_monitor(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        assert!(!jwm.features.system_ui.is_active());
+        let filtered = jwm.tags_overview_state(left);
+        assert_eq!(filtered.cells.len(), CONFIG.load().tags_length());
+        assert!(filtered.targets.iter().all(|&(monitor, _)| monitor == left));
+        assert!(filtered.window_ids.iter().all(Vec::is_empty));
+        assert!(!filtered.client_keys.contains_key(&42));
+        assert!(jwm.lift_monitor_lock(&mut backend, 1));
+        let restored = jwm.tags_overview_state(left);
+        assert!(restored.window_ids.iter().flatten().any(|&id| id == 42));
+    }
+
+    #[test]
+    fn live_previews_only_cover_the_primary_tag_on_each_display() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.monitors[left].view_tag(0b110, false);
+        jwm.state.monitors[right].view_tag(u32::MAX, false);
+        let overview = jwm.tags_overview_state(left);
+        let targets: Vec<_> = live_cells(&overview)
+            .iter()
+            .map(|live| overview.targets[live.cell])
+            .collect();
+        assert_eq!(targets, vec![(left, 1), (right, 0)]);
+        assert!(overview.cells[2].active, "secondary tags keep their frame");
+    }
+
+    #[test]
+    fn a_removed_target_resets_to_an_untouched_peek() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        jwm.state.monitors[left].view_tag(0b110, false);
+        let mut overview = jwm.tags_overview_state(left);
+        assert!(overview.jump_selection_edge(true));
+        let target = overview.targets[overview.selected];
+        assert_eq!(target.0, right);
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        jwm.state.monitor_order.reverse();
+        jwm.refresh_tags_overview();
+        let overview = jwm.features.system_ui.tags_overview().unwrap();
+        assert_eq!(overview.targets[overview.selected], target);
+        assert!(overview.selection_explicit);
+        jwm.state.monitor_order.retain(|&monitor| monitor != right);
+        jwm.refresh_tags_overview();
+        let overview = jwm.features.system_ui.tags_overview().unwrap();
+        assert_eq!(overview.targets[overview.selected], (left, 1));
+        assert!(!overview.selection_explicit);
+        jwm.confirm_tags_overview(&mut backend).unwrap();
+        assert_eq!(jwm.state.monitors[left].get_active_tags(), 0b110);
+    }
+
+    #[test]
+    fn desktop_layers_and_stale_sources_cannot_be_dragged() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let desktop = attach_window(&mut jwm, left, 41);
+        jwm.state.clients[desktop].state.is_desktop = true;
+        let client = attach_window(&mut jwm, left, 42);
+        let mut overview = jwm.tags_overview_state(left);
+        assert_eq!(overview.window_ids[0], vec![42]);
+        assert_eq!(jwm.overview_drag_client(&overview, 0, 42), Some(client));
+        overview.pending = Some(PendingCellPress {
+            cell: 0,
+            window: Some(42),
+            dragging: true,
+        });
+        jwm.state.clients[client].state.tags = 2;
+        assert_eq!(jwm.overview_drag_client(&overview, 0, 42), None);
+        jwm.state.clients[client].state.tags = 1;
+        jwm.state.clients[client].state.is_sticky = true;
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        jwm.refresh_tags_overview();
+        let overview = jwm.features.system_ui.tags_overview().unwrap();
+        assert_eq!(overview.window_ids[0], vec![42]);
+        assert!(overview.pending.is_none());
     }
 
     #[test]

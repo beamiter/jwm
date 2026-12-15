@@ -1,8 +1,12 @@
 # Tags overview
 
 `Alt+O` (`toggle_tags_overview`) opens a grid of workspaces on the selected
-monitor. With multiple displays, each display gets a labeled row, so you can
-see and act on workspaces across the desktop from one panel. Each cell carries the tag's number and a line-drawn
+monitor. With multiple displays, each unlocked display gets a labeled row.
+[Locking a monitor](monitor-lock.md) closes the open grid. Reopen it to
+work with the remaining displays. The locked display's row, previews and
+drop targets return after unlock.
+
+Each cell carries the tag's number and a line-drawn
 wireframe of its windows; the tags currently on screen keep a persistent
 accent frame. The key is a toggle — pressing it again closes the grid without
 changing the view. The dim behind the panel fades in on the same `opened²`
@@ -67,7 +71,8 @@ Left/Right. Middle-click confirms the selection like `Return`.
   is the one that cannot be dragged: it draws in every cell, but tagging it
   would rewrite a mask stickiness ignores and the next `view` would put back,
   so a press on it settles as the cell's click instead of arming a drag that
-  could not mean anything.
+  could not mean anything. A drag also cancels if the window leaves its
+  source cell, becomes sticky or is minimized before you release.
 - Clicking the dimmed desktop around the panel closes without switching,
   exactly like `Esc`. The cancel answers on the press; a release that lands
   on the scrim after starting on a cell never cancels, so a misdrag stays
@@ -83,6 +88,7 @@ Left/Right. Middle-click confirms the selection like `Return`.
   directly in the grid. A window whose texture is unavailable keeps its
   outline. Every other cell stays a wireframe — a parked window's texture
   only holds the stale image from before it left the screen.
+- Desktop icon layers, wallpaper surfaces and docks stay out of the grid.
 - Windows parked on another tag are drawn at the position they will return
   to, not at their off-screen parking spot.
 - Sticky windows (and clients spanning every tag) draw in every cell but,
@@ -100,17 +106,14 @@ Left/Right. Middle-click confirms the selection like `Return`.
 - Floating windows may hang off the work area; their wireframes are clipped
   at the cell edge rather than poking through the card.
 
-Window changes while the grid is open (a window appears, closes, moves tags)
-rebuild the cells in place; the highlight is a tag index, so a rebuild cannot
-shift what it means. If a config reload shrinks `tags_length` under an open
-grid, an out-of-range highlight commits as a cancel instead of jumping
-nowhere.
+Until you move the highlight, it follows the active tag on the selected
+monitor. If another app gains focus on a different monitor or IPC
+`focus_monitor` moves the panel, a digit will target that monitor.
 
-The grid follows the selected monitor as well. `focus_monitor` over IPC, or
-an activation of a window on the other head, moves the selection without
-arranging anything; the open grid notices on the next frame and rebuilds for
-the monitor it moved to, so the card, its cells and the hit-test never end up
-describing a screen you are not looking at.
+Once you move the highlight, it stays on your chosen display and tag
+across window changes and display reordering. If that display disconnects
+or a config reload removes the chosen tag, the highlight returns to the
+current view. Pressing `Return` then closes the grid without switching.
 
 ## Limitations
 

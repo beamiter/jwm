@@ -470,8 +470,11 @@ impl Jwm {
     /// a locked one, where it would be under the shade and still swallowing
     /// every key. The same teardown `prepare_system_ui` performs.
     fn leave_modes_showing_locked_windows(&mut self, backend: &mut dyn Backend) {
-        // Unlike a monitor-local panel, the switcher includes other outputs.
+        // Both the switcher and the tags grid include other outputs.
         self.cancel_window_switcher(backend);
+        if self.features.system_ui.is_tags_overview() {
+            self.cancel_tags_overview(backend);
+        }
         if self.features.overview.active
             && self
                 .features
