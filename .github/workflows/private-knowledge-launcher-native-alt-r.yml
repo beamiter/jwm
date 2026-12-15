@@ -1,4 +1,4 @@
-name: Verify the real JWM Alt+R Files launch command
+name: Pilot a direct Knowledge entry without changing the Files default
 on:
   push:
     branches: ['diag/knowledge-launcher-native-alt-r']
@@ -15,13 +15,14 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-      - name: Launch the exact Files entry from a private native JWM session
+      - name: Exercise separate Files and Knowledge entries with private X11 and MIME state
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-knowledge-launcher-native-alt-r.yml'
+          test "$(git rev-parse HEAD^)" = 188c6f46d6da6d07f1a8ea879f590061759dffb9
+          git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
+          test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-knowledge-launcher-native-alt-r.yml'
             bash scripts/ci-install-deps.sh \
               build-essential \
               pkg-config \
@@ -64,7 +65,7 @@ jobs:
               x11-utils \
               python3-pil imagemagick \
               dbus-daemon \
-              xvfb python3-gi libgl1-mesa-dri dbus-x11 fonts-dejavu-core fonts-noto-cjk
+              xvfb python3-gi libgl1-mesa-dri dbus-x11 fonts-dejavu-core fonts-noto-cjk desktop-file-utils libglib2.0-bin
           proof="$RUNNER_TEMP/knowledge-native-alt-r"
           mkdir "$proof"
           cat > "$proof/drive.py" <<'PY'
@@ -94,6 +95,37 @@ jobs:
           record.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$JWM_OWNED_LAUNCH_RECEIPT.tmp\"\nmv \"$JWM_OWNED_LAUNCH_RECEIPT.tmp\" \"$JWM_OWNED_LAUNCH_RECEIPT\"\n")
           record.chmod(0o700)
           env["PATH"]=str(bin_dir)+":"+env["PATH"]
+          def gio(*argv):
+              return subprocess.check_output(["gio",*argv],env=env,timeout=5,text=True)
+          def cache():
+              subprocess.run(["update-desktop-database",str(appdir)],env=env,check=True,timeout=5)
+          cache()
+          gio("mime","inode/directory","org.jwm.Files.desktop")
+          before=gio("mime","inode/directory")
+          assert before.splitlines()[0].endswith("org.jwm.Files.desktop"),before
+          knowledge=appdir/"org.jwm.Files.Knowledge.desktop"
+          knowledge.write_text("""[Desktop Entry]
+          Type=Application
+          Name=JWM Knowledge
+          Name[zh_CN]=JWM 知识库
+          Comment=Open the knowledge workspace in JWM Files
+          Comment[zh_CN]=打开 JWM Files 的知识库工作区
+          Exec=jwm-files --knowledge
+          TryExec=jwm-files
+          Icon=system-file-manager
+          Terminal=false
+          Categories=Utility;
+          """,encoding="utf-8")
+          subprocess.run(["desktop-file-validate",str(knowledge)],check=True,timeout=5)
+          cache()
+          assert gio("mime","inode/directory")==before
+          assert "org.jwm.Files.Knowledge.desktop" not in before
+          def snapshot_mime():
+              return {str(p.relative_to(root)):p.read_text() for p in root.rglob("mimeapps.list")}
+          mime_before=snapshot_mime()
+          assert mime_before,"private setting did not leave a persisted receipt"
+          (proof/"mime-before.txt").write_text(before)
+          (proof/"candidate.desktop").write_text(knowledge.read_text())
           assert shutil.which("jwm-files",path=env["PATH"])==str(record)
           config=root/"config/jwm";config.mkdir(mode=0o700)
           subprocess.run([str(wm),"--backend","x11rb","--gen-config"],env=env,check=True,capture_output=True,timeout=30)
@@ -123,30 +155,38 @@ jobs:
               assert os.readlink(f"/proc/{pid}/exe")==str(wm)
               def xdo(*args):
                   return subprocess.check_output(["xdotool",*args],env=env,timeout=8)
-              xdo("key","--clearmodifiers","alt+r")
-              time.sleep(.7)
-              xdo("type","--clearmodifiers","--delay","50","apps: jwm files")
-              time.sleep(.35)
-              xdo("key","--clearmodifiers","Return")
-              dest=proof/"argv.txt"
-              observed=until(lambda:dest.read_text().splitlines(),"native Alt+R search did not activate the private Files recorder")
-              assert observed==["--"],observed
-              result={"native_alt_r":True,"query":"apps: jwm files","argv":observed,"configured_backend":"x11rb",
-                      "synthetic_executable":True,"used_user_desktop":False}
+              def launch(label, argv):
+                  dest=proof/"argv.txt"
+                  dest.unlink(missing_ok=True)
+                  xdo("key","--clearmodifiers","alt+r")
+                  time.sleep(.7)
+                  xdo("type","--clearmodifiers","--delay","50",label)
+                  time.sleep(.35)
+                  xdo("key","--clearmodifiers","Return")
+                  observed=until(lambda:dest.read_text().splitlines(),f"native Alt+R failed: {label}")
+                  assert observed==argv,(label,observed,argv)
+                  return observed
+              normal=launch("apps: jwm files",["--"])
+              direct=launch("apps: jwm knowledge",["--knowledge"])
+              assert snapshot_mime()==mime_before,"launch rewrote private MIME transaction"
+              assert gio("mime","inode/directory")==before
+              result={"native_alt_r":True,"ordinary_files_argv":normal,"direct_knowledge_argv":direct,
+                      "default_manager":"org.jwm.Files.desktop","mime_bytes_unchanged":True,
+                      "configured_backend":"x11rb","synthetic_executable":True,"used_user_desktop":False}
               (proof/"result.json").write_text(json.dumps(result,indent=2)+"\n")
-              print("native JWM launcher opened default Files argv=['--']; no --knowledge")
+              print("native JWM direct Knowledge pilot passed; original Files MIME association unchanged")
           finally:
               children.close()
           PY
-          printf 'base=%s\n' "$(git rev-parse HEAD^)" > "$proof/identity.txt"
+          printf 'base=%s\n' "$(git rev-parse d86bfae51270b1005e856fb7079f086cd96ee18d)" > "$proof/identity.txt"
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features --features backend-x11rb --bin jwm 2>&1 | tee "$proof/build.log"
           sha256sum target/debug/jwm crates/jwm_files/data/org.jwm.Files.desktop >> "$proof/identity.txt"
           env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY             /usr/bin/python3 "$proof/drive.py" target/debug/jwm "$proof" "$RUNNER_TEMP/owned-launch-root" 2>&1 | tee "$proof/launch.log"
-          grep -F "native JWM launcher opened default Files" "$proof/launch.log"
+          grep -F "native JWM direct Knowledge pilot passed; original Files MIME association unchanged" "$proof/launch.log"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: knowledge-native-alt-r
+          name: knowledge-native-shortcut-pilot
           path: ${{ runner.temp }}/knowledge-native-alt-r/
           if-no-files-found: ignore
           retention-days: 5
