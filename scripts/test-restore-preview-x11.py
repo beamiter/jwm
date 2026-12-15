@@ -7,12 +7,13 @@ xdotool and xmessage. Exits nonzero on any missing dependency or assertion.
 import json
 import os
 from pathlib import Path
-import select
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
+
+from fixtures.xvfb import start_xvfb
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("JWM_TEST_BIN_DIR", ROOT / "target/debug"))
@@ -74,22 +75,7 @@ def main():
             time.sleep(0.15)
 
         try:
-            read_fd, write_fd = os.pipe()
-            try:
-                # The readiness pipe closes after the first display number.
-                # Resetting between clients would write to that closed pipe.
-                spawn("Xvfb", "-noreset", "-displayfd", str(write_fd), "-screen", "0", "1280x800x24",
-                      "-nolisten", "tcp", pass_fds=(write_fd,))
-                os.close(write_fd)
-                write_fd = None
-                assert select.select([read_fd], [], [], 10)[0], "Xvfb readiness timeout"
-                display = os.read(read_fd, 32).decode().strip()
-                assert display.isdigit(), display
-            finally:
-                os.close(read_fd)
-                if write_fd is not None:
-                    os.close(write_fd)
-            env["DISPLAY"] = ":" + display
+            env["DISPLAY"] = start_xvfb(spawn)
             run("xdpyinfo")
             run(str(BIN / "jwm"), "--backend", "x11rb", "--gen-config")
             config = work / "config/jwm/config_x11.toml"
@@ -111,12 +97,15 @@ def main():
             wait_for(lambda: current()["is_minimized"])
             hidden = current()
             key("alt+ctrl+n")
+            wait_for(lambda: msg("get_system_ui")["kind"] == "launcher")
             key("Escape")
+            wait_for(lambda: not msg("get_system_ui")["active"])
             after_cancel = current()
             for field in ["is_minimized", "tags", "x", "y", "w", "h", "is_focused"]:
                 assert after_cancel[field] == hidden[field], (field, hidden, after_cancel)
             msg("view", {"tag": 2})
             key("alt+ctrl+n")
+            wait_for(lambda: msg("get_system_ui")["kind"] == "launcher")
             key("Return")
             restored = wait_for(lambda: w if not (w := current())["is_minimized"] and w["is_focused"] else None)
             for field in ["tags", "x", "y", "w", "h"]:

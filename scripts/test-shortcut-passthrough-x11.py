@@ -9,12 +9,13 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
+
+from fixtures.xvfb import start_xvfb
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("JWM_TEST_BIN_DIR", ROOT / "target/debug"))
@@ -86,22 +87,7 @@ def main():
             return path.read_text().count(f", {sym}),")
 
         try:
-            read_fd, write_fd = os.pipe()
-            try:
-                # The readiness pipe closes after the first display number.
-                # Resetting between clients would write to that closed pipe.
-                spawn("Xvfb", "-noreset", "-displayfd", str(write_fd), "-screen", "0", "1280x800x24",
-                      "-nolisten", "tcp", pass_fds=(write_fd,))
-                os.close(write_fd)
-                write_fd = None
-                assert select.select([read_fd], [], [], 10)[0], "Xvfb readiness timeout"
-                display = os.read(read_fd, 32).decode().strip()
-                assert display.isdigit(), display
-            finally:
-                os.close(read_fd)
-                if write_fd is not None:
-                    os.close(write_fd)
-            env["DISPLAY"] = ":" + display
+            env["DISPLAY"] = start_xvfb(spawn)
             run("xdpyinfo")
             run(str(BIN / "jwm"), "--backend", BACKEND, "--gen-config")
             config = work / "config/jwm/config_x11.toml"
