@@ -49,7 +49,8 @@ jobs:
           install -m755 "$RUNNER_TEMP/tail-target/release/examples/directory_latency" "$out/batch8192"
           sha256sum "$out/base" "$out/batch8192"
           test "$(sha256sum "$out/base" | cut -d' ' -f1)" != "$(sha256sum "$out/batch8192" | cut -d' ' -f1)"
-          stock=$(git rev-parse HEAD^)
+          stock=d86bfae51270b1005e856fb7079f086cd96ee18d
+          test "$(git cat-file -p HEAD | awk '/^parent / {print $2; exit}')" = 169d7515aea803c4b97fb1654046eb6250610afe
           python3 benchmarks/jwm-files-scan-ab --baseline "$out/base" --candidate "$out/base" \
             --baseline-revision "$stock" --candidate-revision "$stock" --entries 10000,100000 --samples 24 --output "$out/aa"
           python3 benchmarks/jwm-files-scan-ab --baseline "$out/base" --candidate "$out/batch8192" \
