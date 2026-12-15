@@ -382,9 +382,12 @@ impl Jwm {
         show_bar: bool,
         connector: Option<&str>,
     ) -> WMMonitor {
-        // The X11 setup paths number monitors by position and append them,
-        // so the next number is the current length.
-        let num = self.state.monitor_order.len() as i32;
+        // IPC, secondary bars and saved layouts address this number for the
+        // monitor's lifetime. After a non-tail unplug even an enumeration
+        // fallback must fill a hole instead of colliding with a survivor.
+        let num = super::monitor::lowest_unused_monitor_num(
+            self.state.monitors.values().map(|monitor| &monitor.num),
+        );
         self.createmon_numbered(show_bar, num, connector)
     }
 

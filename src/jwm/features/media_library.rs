@@ -3,15 +3,16 @@
 //! Filesystem work runs on a worker, never on the compositor event thread.
 //! The player owns decoding and exposes MPRIS to the existing bridge.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::connectivity::BackgroundJob;
+use super::system_ui::ListRow;
 
 pub const MAX_QUEUE_FILES: usize = 512;
-const MAX_REQUEST_BYTES: usize = 128 * 1024;
+pub(super) const MAX_REQUEST_BYTES: usize = 128 * 1024;
 const MAX_FILES: usize = 2_000;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_DIRECTORIES: usize = 512;
@@ -53,11 +54,20 @@ impl MediaKind {
         let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
             return false;
         };
-        let extension = extension.to_ascii_lowercase();
+        // Most extensions are already lowercase. Skip an allocation for
+        // those files, including unrelated files in a shared directory.
+        let lower;
+        let extension = if extension.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            lower = extension.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            extension
+        };
         match self {
             Self::Music => matches!(
-                extension.as_str(),
+                extension,
                 "mp3"
+                    | "mp2"
                     | "flac"
                     | "wav"
                     | "ogg"
@@ -70,9 +80,26 @@ impl MediaKind {
                     | "ape"
                     | "wv"
                     | "alac"
+                    | "spx"
+                    | "m4b"
+                    | "aifc"
+                    | "wma"
+                    | "tta"
+                    | "mpc"
+                    | "mka"
+                    | "au"
+                    | "snd"
+                    | "caf"
+                    | "amr"
+                    | "awb"
+                    | "ac3"
+                    | "eac3"
+                    | "dts"
+                    | "dsf"
+                    | "dff"
             ),
             Self::Video => matches!(
-                extension.as_str(),
+                extension,
                 "mp4"
                     | "mkv"
                     | "webm"
@@ -168,9 +195,10 @@ pub fn scan(kind: MediaKind, roots: &[PathBuf]) -> MediaCatalog {
             directories.push_back((root, 0));
         }
     }
-    let mut seen_files = BTreeSet::new();
+    // A path determines its label. Keep just one copy of the path, with the
+    // folded label as primary sort key and the path as stable tie-breaker.
+    let mut files = BTreeMap::new();
     let mut seen_directories = BTreeSet::new();
-    let mut entries = Vec::new();
     let mut examined = 0;
     let mut limited = false;
     let mut unreadable = 0;
@@ -189,7 +217,7 @@ pub fn scan(kind: MediaKind, roots: &[PathBuf]) -> MediaCatalog {
         for entry in children {
             examined += 1;
             if examined > MAX_ENTRIES
-                || entries.len() >= MAX_FILES
+                || files.len() >= MAX_FILES
                 || started.elapsed() >= SCAN_BUDGET
             {
                 limited = true;
@@ -209,34 +237,35 @@ pub fn scan(kind: MediaKind, roots: &[PathBuf]) -> MediaCatalog {
                     }
                 }
             } else if file_type.is_file() && kind.accepts(&path) {
-                let Some(path_text) = path.to_str() else {
+                let Ok(path) = path.into_os_string().into_string() else {
                     continue;
                 };
-                if !seen_files.insert(path_text.to_string()) {
-                    continue;
-                }
-                let name = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(path_text);
                 let parent = directory
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("");
-                entries.push(MediaEntry {
-                    path: path_text.to_string(),
-                    label: format!("{}   ·   {}", display_text(name), display_text(parent)),
-                });
+                let label = media_label(Path::new(&path), parent);
+                files.insert((label.to_lowercase(), path), label);
             }
         }
-        if examined > MAX_ENTRIES || entries.len() >= MAX_FILES || started.elapsed() >= SCAN_BUDGET
-        {
+        if examined > MAX_ENTRIES || files.len() >= MAX_FILES || started.elapsed() >= SCAN_BUDGET {
             // Reaching a bound exactly at a directory boundary may omit queued folders.
             limited = true;
             break;
         }
     }
-    entries.sort_by_cached_key(|entry| (entry.label.to_lowercase(), entry.path.clone()));
+    // Use the exact sort key for grouping too. Unicode case variants may
+    // interleave files that would otherwise have identical display labels.
+    let mut entries = Vec::with_capacity(files.len());
+    let mut files = files.into_iter().peekable();
+    let mut group_start = 0;
+    while let Some(((key, path), label)) = files.next() {
+        entries.push(MediaEntry { path, label });
+        if files.peek().is_none_or(|((next, _), _)| *next != key) {
+            distinguish_duplicate_labels(&mut entries[group_start..]);
+            group_start = entries.len();
+        }
+    }
     let count = entries.len();
     let message = if limited {
         format!("{count} files · scan limit reached; open other files with jwm-player")
@@ -257,6 +286,51 @@ pub fn scan(kind: MediaKind, roots: &[PathBuf]) -> MediaCatalog {
     }
 }
 
+fn media_label(path: &Path, parent: &str) -> String {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    format!("{}   ·   {}", display_text(name), display_text(parent))
+}
+
+/// Two artists can both have an Album/01.flac. Show where their paths
+/// diverge without repeating the shared prefix. The ordinal also separates
+/// names made identical by control-character replacement or truncation.
+fn distinguish_duplicate_labels(group: &mut [MediaEntry]) {
+    if group.len() < 2 {
+        return;
+    }
+    // Paths within an equal sort key are in lexical order, so the first
+    // and last path determine the common directory for the whole group.
+    let last = Path::new(&group[group.len() - 1].path);
+    let common = Path::new(&group[0].path)
+        .ancestors()
+        .skip(1)
+        .find(|dir| last.starts_with(dir))
+        .unwrap_or(Path::new(""))
+        .to_owned();
+    for (index, entry) in group.iter_mut().enumerate() {
+        let path = Path::new(&entry.path);
+        let parent = path
+            .parent()
+            .and_then(|dir| dir.strip_prefix(&common).ok())
+            .and_then(Path::to_str)
+            .filter(|dir| !dir.is_empty());
+        if let Some(parent) = parent {
+            entry.label = media_label(path, parent);
+        }
+        entry.label = format!("[{}] {}", index + 1, entry.label);
+    }
+}
+
+/// Check the filtered list before copying paths. Large result sets fail
+/// the count check immediately, regardless of the total path length.
+pub(super) fn playlist_exceeds_limit(rows: &[ListRow]) -> bool {
+    rows.len() > MAX_QUEUE_FILES
+        || rows.iter().map(|row| row.key.len()).sum::<usize>() > MAX_REQUEST_BYTES
+}
+
 /// Only construct argv here; validation/canonicalization of real files belongs
 /// to the helper's worker, not an IPC handler on the compositor thread.
 pub fn player_arguments(
@@ -264,6 +338,22 @@ pub fn player_arguments(
     paths: &[String],
     enqueue: bool,
 ) -> Result<Vec<String>, String> {
+    validate_paths(paths)?;
+    Ok(player_argv(kind, paths.iter().cloned(), enqueue))
+}
+
+/// The launch queue already owns all paths. Move them into the argument
+/// vector without copying up to 128 KiB of names on the compositor thread.
+pub(super) fn into_player_arguments(
+    kind: Option<MediaKind>,
+    paths: Vec<String>,
+    enqueue: bool,
+) -> Result<Vec<String>, String> {
+    validate_paths(&paths)?;
+    Ok(player_argv(kind, paths.into_iter(), enqueue))
+}
+
+pub(super) fn validate_paths(paths: &[String]) -> Result<(), String> {
     if paths.is_empty() || paths.len() > MAX_QUEUE_FILES {
         return Err(format!(
             "choose between 1 and {MAX_QUEUE_FILES} media files"
@@ -281,6 +371,14 @@ pub fn player_arguments(
             return Err("open_media expects absolute local file paths".into());
         }
     }
+    Ok(())
+}
+
+fn player_argv(
+    kind: Option<MediaKind>,
+    paths: impl ExactSizeIterator<Item = String>,
+    enqueue: bool,
+) -> Vec<String> {
     let mut args = Vec::with_capacity(paths.len() + 3);
     if let Some(kind) = kind {
         args.push(kind.flag().into());
@@ -289,8 +387,8 @@ pub fn player_arguments(
         args.push("--enqueue".into());
     }
     args.push("--".into());
-    args.extend(paths.iter().cloned());
-    Ok(args)
+    args.extend(paths);
+    args
 }
 
 pub fn parse_open_request(
@@ -321,7 +419,7 @@ pub fn parse_open_request(
             .collect::<Result<Vec<_>, _>>()?,
         _ => return Err("open_media: provide path or paths (up to 512 files)".into()),
     };
-    player_arguments(kind, &paths, enqueue)?;
+    validate_paths(&paths)?;
     Ok((kind, paths, enqueue))
 }
 
@@ -373,6 +471,85 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn music_discovery_includes_the_players_extended_audio_formats() {
+        for extension in [
+            "mp2", "spx", "M4B", "aifc", "wma", "tta", "mpc", "mka", "au", "snd", "caf", "amr",
+            "awb", "ac3", "EAC3", "dts", "DSF", "dff",
+        ] {
+            let path = PathBuf::from(format!("track.{extension}"));
+            assert!(MediaKind::Music.accepts(&path), "{extension}");
+            assert!(!MediaKind::Video.accepts(&path), "{extension}");
+        }
+        assert!(!MediaKind::Music.accepts(Path::new("not-a-track.m4b.part")));
+    }
+
+    #[test]
+    fn repeated_album_and_track_names_show_the_distinguishing_folders() {
+        let dir = Fixture::new();
+        for artist in ["林", "李"] {
+            let album = dir.0.join(artist).join("Album");
+            std::fs::create_dir_all(&album).unwrap();
+            std::fs::write(album.join("01.flac"), []).unwrap();
+        }
+        std::fs::write(dir.0.join("林/Album/02.flac"), []).unwrap();
+        let catalog = scan(MediaKind::Music, std::slice::from_ref(&dir.0));
+        assert_eq!(catalog.entries.len(), 3);
+        for (entry, artist) in catalog.entries.iter().zip(["李", "林"]) {
+            assert!(entry.label.ends_with(&format!("{artist}/Album")));
+            assert!(!entry.label.contains(&dir.0.to_string_lossy()[..]));
+            assert_eq!(
+                Path::new(&entry.path),
+                dir.0.join(artist).join("Album/01.flac")
+            );
+        }
+        assert_eq!(catalog.entries[2].label, "02.flac   ·   Album");
+    }
+
+    #[test]
+    fn unicode_case_variants_share_the_same_duplicate_group_as_the_sort_key() {
+        let dir = Fixture::new();
+        for (artist, track) in [("C", "É.mp3"), ("B", "é.mp3"), ("A", "É.mp3")] {
+            let album = dir.0.join(artist).join("Album");
+            std::fs::create_dir_all(&album).unwrap();
+            std::fs::write(album.join(track), []).unwrap();
+        }
+        let catalog = scan(MediaKind::Music, std::slice::from_ref(&dir.0));
+        assert_eq!(catalog.entries.len(), 3);
+        for (entry, folder) in catalog
+            .entries
+            .iter()
+            .zip(["A/Album", "B/Album", "C/Album"])
+        {
+            assert!(entry.label.ends_with(folder), "{}", entry.label);
+        }
+    }
+
+    #[test]
+    fn visually_identical_files_are_distinct_after_sanitization() {
+        let dir = Fixture::new();
+        for file in ["a\nb.mp3", "a b.mp3"] {
+            std::fs::write(dir.0.join(file), []).unwrap();
+        }
+        let catalog = scan(MediaKind::Music, std::slice::from_ref(&dir.0));
+        let entries = &catalog.entries;
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].label, entries[1].label);
+        assert!(entries.iter().all(|e| !e.label.contains('\n')));
+        assert!(entries[0].path.contains('\n'));
+    }
+
+    #[test]
+    fn owned_queue_moves_paths_without_changing_argv_or_skipping_validation() {
+        let files = vec!["/one".to_owned(), "/two".to_owned()];
+        let first_buffer = files[0].as_ptr();
+        let borrowed = player_arguments(Some(MediaKind::Video), &files, true).unwrap();
+        let moved = into_player_arguments(Some(MediaKind::Video), files, true).unwrap();
+        assert_eq!(moved, borrowed);
+        assert_eq!(moved[3].as_ptr(), first_buffer);
+        assert!(into_player_arguments(None, vec!["relative".into()], false).is_err());
     }
 
     #[test]

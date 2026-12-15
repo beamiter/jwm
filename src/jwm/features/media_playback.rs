@@ -63,6 +63,9 @@ fn prepare_player(
             .into_string()
             .map_err(|_| "media file path is not UTF-8")?;
     }
+    // Resolving symlinks may have expanded the paths beyond the helper's
+    // request limit. Report this before starting a process that cannot play.
+    media_library::validate_paths(&args[first_file..])?;
     let mut command = Command::new(helper);
     command
         .args(args)
@@ -181,7 +184,7 @@ impl Jwm {
         if self.features.media_library.launch.is_some() {
             return Err("a player launch is already pending; try again shortly".into());
         }
-        let args = media_library::player_arguments(kind, &paths, enqueue)?;
+        let args = media_library::into_player_arguments(kind, paths, enqueue)?;
         let environment = backend.child_environment();
         let job = BackgroundJob::spawn(move || prepare_player(args, environment));
         if !job.started() {
@@ -298,6 +301,14 @@ impl Jwm {
         let Some(kind) = self.features.system_ui.media_library_kind() else {
             return;
         };
+        // The panel already shows the limit hint. Leave the selection and
+        // filter intact so the user can narrow the list or play one track.
+        if all
+            && let SystemUiState::ListPanel { rows, .. } = &self.features.system_ui
+            && media_library::playlist_exceeds_limit(rows)
+        {
+            return;
+        }
         let paths = self.features.system_ui.media_library_paths(all);
         if paths.is_empty() {
             return;
@@ -306,5 +317,71 @@ impl Jwm {
             Ok(()) => self.close_system_ui(backend),
             Err(error) => self.media_playback_error(backend, error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use media_library::{MAX_QUEUE_FILES, MAX_REQUEST_BYTES, MediaCatalog, MediaEntry};
+
+    fn library(paths: Vec<String>) -> SystemUiState {
+        let catalog = MediaCatalog {
+            kind: MediaKind::Music,
+            entries: paths
+                .into_iter()
+                .map(|path| MediaEntry {
+                    label: path.clone(),
+                    path,
+                })
+                .collect(),
+            message: "ready".into(),
+        };
+        SystemUiState::media_library(MediaKind::Music, Some(&catalog), false)
+    }
+
+    fn exceeds_limit(panel: &SystemUiState) -> bool {
+        let SystemUiState::ListPanel { rows, .. } = panel else {
+            panic!("expected a library panel");
+        };
+        media_library::playlist_exceeds_limit(rows)
+    }
+
+    #[test]
+    fn oversized_playlist_keeps_the_selection_and_can_be_narrowed() {
+        let mut panel = library(
+            (0..=MAX_QUEUE_FILES)
+                .map(|i| format!("/Music/{i:04}.flac"))
+                .collect(),
+        );
+        panel.move_selection(1);
+        let before = panel.media_library_paths(false);
+        assert!(exceeds_limit(&panel));
+        assert!(panel.overlay_parts().hint.contains("512 files max"));
+        assert_eq!(panel.media_library_paths(false), before);
+        for ch in "0001".chars() {
+            panel.push_char(ch);
+        }
+        assert!(!exceeds_limit(&panel));
+        let overlay = panel.overlay_parts();
+        assert!(overlay.hint.contains("play list"));
+        assert!(overlay.items.iter().any(|item| item.contains("ready")));
+        assert_eq!(panel.media_library_paths(true), before);
+    }
+
+    #[test]
+    fn playlist_checks_exact_limits_and_counts_unicode_bytes() {
+        let per_file = MAX_REQUEST_BYTES / MAX_QUEUE_FILES;
+        let mut paths: Vec<_> = (0..MAX_QUEUE_FILES)
+            .map(|i| {
+                let prefix = format!("/{i:03}/歌曲");
+                format!("{prefix}{}", "x".repeat(per_file - prefix.len()))
+            })
+            .collect();
+        assert!(!exceeds_limit(&library(paths.clone())));
+        paths[0].push('x');
+        let over = library(paths);
+        assert!(exceeds_limit(&over));
+        assert!(over.overlay_parts().hint.contains("128 KiB"));
     }
 }

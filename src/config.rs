@@ -9041,16 +9041,14 @@ mod tests {
                 path: String::new(),
                 mode: "Center".into(),
             });
-        config
-            .inner
-            .behavior
-            .gesture_swipe
-            .push(GestureSwipeConfig {
-                fingers: 3,
-                direction: "Left".into(),
-                function: "loopview".into(),
-                argument: ArgumentConfig::Int(1),
-            });
+        // A custom swipe list replaces the default list. Appending here
+        // would also test a collision with the default three-finger left.
+        config.inner.behavior.gesture_swipe = vec![GestureSwipeConfig {
+            fingers: 3,
+            direction: "Left".into(),
+            function: "loopview".into(),
+            argument: ArgumentConfig::Int(1),
+        }];
 
         let diagnostics = config.diagnostics();
         assert!(diagnostics.is_empty(), "{diagnostics}");

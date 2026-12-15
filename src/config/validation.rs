@@ -255,17 +255,18 @@ fn validate_choice_ignore_ascii_case(
     path: &str,
     value: &str,
     choices: &[&str],
-) {
-    if !choices
+) -> bool {
+    let valid = choices
         .iter()
-        .any(|choice| choice.eq_ignore_ascii_case(value))
-    {
+        .any(|choice| choice.eq_ignore_ascii_case(value));
+    if !valid {
         diagnostics.warning(
             path,
             format!("unknown value {value:?}"),
             Some(format!("expected one of: {}", choices.join(", "))),
         );
     }
+    valid
 }
 
 /// First axis error, shared by file diagnostics and hot overrides.
@@ -485,14 +486,17 @@ fn validate_finite_argument(
     false
 }
 
-fn validate_binding_argument_type(
+fn validate_binding_argument(
     diagnostics: &mut ConfigDiagnostics,
     path: &str,
     function: &str,
     argument: &ArgumentConfig,
 ) -> bool {
+    if !validate_finite_argument(diagnostics, path, argument) {
+        return false;
+    }
     if Config::binding_argument_type_is_valid(function, argument) {
-        return true;
+        return function != "spawn" || validate_spawn_argument(diagnostics, path, argument);
     }
     let (expected, example) = Config::binding_argument_expectation(function);
     diagnostics.warning(
@@ -534,18 +538,12 @@ fn validate_binding(
             None,
         );
     }
-    let argument_path = format!("{path}.argument");
-    let argument_is_finite =
-        validate_finite_argument(diagnostics, &argument_path, &binding.argument);
-    let argument_is_valid = argument_is_finite
-        && validate_binding_argument_type(
-            diagnostics,
-            &argument_path,
-            &binding.function,
-            &binding.argument,
-        )
-        && (binding.function != "spawn"
-            || validate_spawn_argument(diagnostics, &argument_path, &binding.argument));
+    let argument_is_valid = validate_binding_argument(
+        diagnostics,
+        &format!("{path}.argument"),
+        &binding.function,
+        &binding.argument,
+    );
 
     // These are the same gates used by `Config::convert_key_config`.
     // Invalid entries never reach the runtime binding list and therefore
@@ -1726,6 +1724,17 @@ impl Config {
             }
         }
 
+        // The chord leader runs before single-key dispatch. Unlike other
+        // bindings its raw modifier mask must equal the cleaned event mask,
+        // so a leader requiring CapsLock can never shadow another shortcut.
+        let chord_config = &self.inner.keybindings.chord;
+        let leader = (!chord_config.leader_key.is_empty()
+            && !chord_config
+                .leader_modifier
+                .iter()
+                .any(|modifier| canonical_modifier(modifier) == Some("CapsLock")))
+        .then(|| canonical_chord(&chord_config.leader_modifier, &chord_config.leader_key));
+
         // `Config::get_keys` appends four bindings for each of keys 1..9
         // after the configured bindings. Dispatch selects the first match, so
         // a configured collision silently makes the generated tag action
@@ -1759,11 +1768,19 @@ impl Config {
                                 .into(),
                         ),
                     );
+                } else if leader.as_ref() == Some(&chord) {
+                    diagnostics.warning(
+                        "keybindings.chord.leader_key",
+                        format!(
+                            "chord leader {chord} shadows JWM's generated {generated_function:?} shortcut for tag {}",
+                            tag_index + 1
+                        ),
+                        Some("change the leader or keybindings.modkey to keep the tag shortcut reachable".into()),
+                    );
                 }
             }
         }
 
-        let chord_config = &self.inner.keybindings.chord;
         if !chord_config.leader_key.is_empty() {
             validate_modifiers(
                 &mut diagnostics,
@@ -1799,16 +1816,9 @@ impl Config {
                     )),
                 );
             }
-            let leader = canonical_chord(&chord_config.leader_modifier, &chord_config.leader_key);
-            let leader_uses_lock = chord_config
-                .leader_modifier
-                .iter()
-                .any(|modifier| canonical_modifier(modifier) == Some("CapsLock"));
-            // Unlike normal/sequence bindings, the compiled leader mask is
-            // compared directly with the cleaned event mask. A leader that
-            // names lock state can never arm, so it cannot shadow the
-            // lock-free configured shortcut either.
-            if !leader_uses_lock && let Some((index, function)) = runtime_chords.get(&leader) {
+            if let Some(leader) = leader
+                && let Some((index, function)) = runtime_chords.get(&leader)
+            {
                 diagnostics.warning(
                     "keybindings.chord.leader_key",
                     format!(
@@ -1838,6 +1848,7 @@ impl Config {
             }
         }
 
+        let mut mouse_shortcuts = HashMap::new();
         for (index, button) in self.inner.mouse_bindings.buttons.iter().enumerate() {
             let path = format!("mouse_bindings.buttons[{index}]");
             validate_modifiers(
@@ -1845,7 +1856,8 @@ impl Config {
                 &format!("{path}.modifier"),
                 &button.modifier,
             );
-            if !matches!(button.click_type.as_str(), "ClkClientWin" | "ClkRootWin") {
+            let target_known = matches!(button.click_type.as_str(), "ClkClientWin" | "ClkRootWin");
+            if !target_known {
                 diagnostics.warning(
                     format!("{path}.click_type"),
                     format!("unknown click target {:?}", button.click_type),
@@ -1868,30 +1880,33 @@ impl Config {
                     Some("buttons 1 through 5 work on every backend".into()),
                 );
             }
-            if self.parse_function(&button.function).is_none() {
+            let function_known = self.parse_function(&button.function).is_some();
+            if !function_known {
                 diagnostics.warning(
                     format!("{path}.function"),
                     format!("unknown function {:?}", button.function),
                     None,
                 );
             }
-            let argument_is_finite = validate_finite_argument(
-                &mut diagnostics,
-                &format!("{path}.argument"),
-                &button.argument,
-            );
-            validate_binding_argument_type(
+            let argument_valid = validate_binding_argument(
                 &mut diagnostics,
                 &format!("{path}.argument"),
                 &button.function,
                 &button.argument,
             );
-            if button.function == "spawn" && argument_is_finite {
-                validate_spawn_argument(
-                    &mut diagnostics,
-                    &format!("{path}.argument"),
-                    &button.argument,
-                );
+            // Only converted buttons participate in first-match dispatch.
+            if target_known && button.button != 0 && function_known && argument_valid {
+                let chord = canonical_chord(&button.modifier, &format!("Button{}", button.button));
+                let first = mouse_shortcuts
+                    .entry((&button.click_type, chord))
+                    .or_insert(index);
+                if *first != index {
+                    diagnostics.warning(
+                        path,
+                        format!("mouse binding is unreachable because mouse_bindings.buttons[{first}] matches the same target, button and modifiers first"),
+                        Some("change the target, button or modifiers, or remove the duplicate".into()),
+                    );
+                }
             }
         }
 
@@ -2012,21 +2027,44 @@ impl Config {
             }
         }
 
+        let mut swipe_shortcuts = HashMap::new();
         for (index, gesture) in behavior.gesture_swipe.iter().enumerate() {
             let path = format!("behavior.gesture_swipe[{index}]");
-            if !(3..=5).contains(&gesture.fingers) {
+            let fingers_valid = (3..=5).contains(&gesture.fingers);
+            if !fingers_valid {
                 diagnostics.warning(
                     format!("{path}.fingers"),
                     format!("{} is outside the supported range [3, 5]", gesture.fingers),
                     None,
                 );
             }
-            validate_choice_ignore_ascii_case(
+            let direction_valid = validate_choice_ignore_ascii_case(
                 &mut diagnostics,
                 &format!("{path}.direction"),
                 &gesture.direction,
                 &["left", "right", "up", "down"],
             );
+            // Gesture arguments pass through JSON. Non-finite numbers would
+            // become null and could silently trigger an IPC default action.
+            validate_finite_argument(
+                &mut diagnostics,
+                &format!("{path}.argument"),
+                &gesture.argument,
+            );
+            // Both preview and dispatch look up the first matching swipe
+            // before checking the action, even if that action is unknown.
+            if fingers_valid && direction_valid {
+                let first = swipe_shortcuts
+                    .entry((gesture.fingers, gesture.direction.to_ascii_lowercase()))
+                    .or_insert(index);
+                if *first != index {
+                    diagnostics.warning(
+                        &path,
+                        format!("swipe is unreachable because behavior.gesture_swipe[{first}] matches the same finger count and direction first"),
+                        Some("change the finger count or direction, or remove the duplicate".into()),
+                    );
+                }
+            }
             if gesture.function.trim().is_empty() {
                 diagnostics.warning(
                     format!("{path}.function"),
@@ -2283,6 +2321,123 @@ mod tests {
         assert!(collision.message.contains("Alt+1"));
         assert!(collision.message.contains("tag 1"));
         assert!(collision.message.contains("unreachable"));
+    }
+
+    #[test]
+    fn only_reachable_chord_leaders_shadow_generated_tag_shortcuts() {
+        let mut config = Config::default();
+        config.inner.keybindings.keys.clear();
+        config.inner.keybindings.modkey = "Mod1".into();
+        config.inner.keybindings.chord.leader_key = "2".into();
+        config.inner.keybindings.chord.leader_modifier = vec!["Ctrl".into(), "Alt".into()];
+        let reports_collision = |config: &Config| {
+            config.diagnostics().issues().iter().any(|issue| {
+                issue.path == "keybindings.chord.leader_key"
+                    && issue
+                        .message
+                        .contains("generated \"toggleview\" shortcut for tag 2")
+            })
+        };
+        assert!(reports_collision(&config));
+        config
+            .inner
+            .keybindings
+            .chord
+            .leader_modifier
+            .push("Lock".into());
+        assert!(!reports_collision(&config));
+        config.inner.keybindings.chord.leader_modifier.pop();
+        config.inner.layout.tags_length = 1;
+        assert!(!reports_collision(&config));
+    }
+
+    #[test]
+    fn mouse_collision_uses_the_first_valid_binding_for_each_target() {
+        let mut config = Config::default();
+        let mut first = config.inner.mouse_bindings.buttons[0].clone();
+        first.modifier = vec!["Mod1".into(), "Ctrl".into()];
+        let mut invalid = first.clone();
+        invalid.function = "setmfact".into();
+        invalid.argument = ArgumentConfig::Int(1);
+        let mut duplicate = first.clone();
+        duplicate.function = "zoom".into();
+        duplicate.modifier = vec!["Control".into(), "Lock".into(), "Alt".into()];
+        let mut root = first.clone();
+        root.click_type = "ClkRootWin".into();
+        let mut right = first.clone();
+        right.button = 3;
+        config.inner.mouse_bindings.buttons = vec![invalid, first, root, right, duplicate];
+        assert_eq!(config.get_buttons().len(), 4);
+        let diagnostics = config.diagnostics();
+        assert!(!diagnostics.has_errors(), "{diagnostics}");
+        let collisions: Vec<_> = diagnostics
+            .issues()
+            .iter()
+            .filter(|issue| issue.message.contains("mouse binding is unreachable"))
+            .collect();
+        assert_eq!(collisions.len(), 1, "{diagnostics}");
+        assert_eq!(collisions[0].path, "mouse_bindings.buttons[4]");
+        assert!(collisions[0].message.contains("mouse_bindings.buttons[1]"));
+    }
+
+    #[test]
+    fn swipe_collision_tracks_the_first_selector_even_if_its_command_is_unknown() {
+        let mut config = Config::default();
+        let swipe = |fingers, direction: &str, function: &str| crate::config::GestureSwipeConfig {
+            fingers,
+            direction: direction.into(),
+            function: function.into(),
+            argument: ArgumentConfig::Int(1),
+        };
+        config.inner.behavior.gesture_swipe = vec![
+            swipe(3, "Left", "typo"),
+            swipe(4, "left", "loopview"),
+            swipe(3, "right", "loopview"),
+            swipe(3, "LEFT", "loopview"),
+            swipe(3, "left", "minimize"),
+        ];
+        let diagnostics = config.diagnostics();
+        assert!(!diagnostics.has_errors(), "{diagnostics}");
+        let collisions: Vec<_> = diagnostics
+            .issues()
+            .iter()
+            .filter(|issue| issue.message.contains("swipe is unreachable"))
+            .map(|issue| {
+                assert!(issue.message.contains("behavior.gesture_swipe[0]"));
+                issue.path.as_str()
+            })
+            .collect();
+        assert_eq!(
+            collisions,
+            ["behavior.gesture_swipe[3]", "behavior.gesture_swipe[4]"]
+        );
+    }
+
+    #[test]
+    fn loading_rejects_non_finite_swipe_arguments_before_ipc_can_default_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let mut config = Config::default();
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            config.inner.behavior.gesture_swipe[0].argument = ArgumentConfig::Float(value);
+            config.save_to_file(&path).unwrap();
+            let Err(crate::config::ConfigError::Validation(diagnostics)) =
+                Config::load_from_file(&path)
+            else {
+                panic!("expected validation failure for {value}");
+            };
+            assert!(
+                diagnostics.issues().iter().any(|issue| {
+                    issue.path == "behavior.gesture_swipe[0].argument"
+                        && issue.level == ConfigDiagnosticLevel::Error
+                        && issue.message.contains("not finite")
+                }),
+                "{diagnostics}"
+            );
+        }
+        config.inner.behavior.gesture_swipe[0].argument = ArgumentConfig::Int(-1);
+        config.save_to_file(&path).unwrap();
+        Config::load_from_file(&path).unwrap();
     }
 
     #[test]

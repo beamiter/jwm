@@ -803,6 +803,45 @@ fn benchmark_launcher(c: &mut Criterion) {
     group.finish();
 }
 
+fn benchmark_picker_filtering(c: &mut Criterion) {
+    use jwm::jwm::features::{
+        SystemUiState,
+        media_library::{MediaCatalog, MediaEntry, MediaKind},
+    };
+
+    let catalog = MediaCatalog {
+        kind: MediaKind::Music,
+        message: String::new(),
+        entries: (0..2000)
+            .map(|i| MediaEntry {
+                path: format!("/Music/Album {:03}/曲目 {i:04}.flac", i / 20),
+                label: format!("曲目 {i:04}.flac"),
+            })
+            .collect(),
+    };
+    let mut group = c.benchmark_group("Picker filtering");
+    for (case, query) in [
+        ("all", "album"),
+        ("narrow", "曲目 173"),
+        ("miss", "missing"),
+        ("multiple", "ALBUM 086 173"),
+    ] {
+        group.bench_function(case, |b| {
+            b.iter_batched_ref(
+                || SystemUiState::media_library(MediaKind::Music, Some(&catalog), false),
+                |panel| {
+                    for ch in query.chars() {
+                        panel.push_char(std::hint::black_box(ch));
+                    }
+                    std::hint::black_box(&*panel);
+                },
+                criterion::BatchSize::LargeInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 // 注册所有基准测试
 criterion_group!(
     benches,
@@ -814,6 +853,7 @@ criterion_group!(
     benchmark_swap_clients,
     benchmark_scrolling_state_steady_sync,
     benchmark_wallpaper_selection,
-    benchmark_launcher
+    benchmark_launcher,
+    benchmark_picker_filtering
 );
 criterion_main!(benches);

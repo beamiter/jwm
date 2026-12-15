@@ -889,6 +889,11 @@ struct DetailedRestorePlan {
 }
 
 impl DetailedRestorePlan {
+    fn wants_sticky(&self) -> bool {
+        // PiP pins the window unless fullscreen takes precedence.
+        self.is_sticky || (self.is_pip && !self.is_fullscreen)
+    }
+
     /// Keep the live value of every state group `recorded_version` never
     /// wrote.
     ///
@@ -938,6 +943,10 @@ impl DetailedRestorePlan {
 }
 
 impl SessionSnapshot {
+    fn unmatched(&self, matched_windows: usize) -> bool {
+        !self.clients.is_empty() && matched_windows == 0
+    }
+
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
@@ -1358,6 +1367,15 @@ fn captured_floating_rect(c: &WMClient) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// Desktop surfaces, docks, bars and windows parked on no tag must not claim
+/// an application's saved identity, even with the same class and instance.
+fn session_window(client: &WMClient, status_bar_name: &str) -> bool {
+    !client.state.is_dock
+        && !client.state.is_desktop
+        && client.state.tags != 0
+        && !client.is_status_bar(status_bar_name)
+}
+
 /// 从窗口状态构建快照，跳过状态栏与 dock。
 ///
 /// A window parked on no tag (a hidden scratchpad) is skipped too; see
@@ -1380,10 +1398,7 @@ pub fn capture_snapshot_excluding(
     excluded: &HashSet<ClientKey>,
 ) -> SessionSnapshot {
     let skipped = |key: ClientKey, c: &WMClient| {
-        c.state.is_dock
-            || c.is_status_bar(status_bar_name)
-            || c.state.tags == 0
-            || excluded.contains(&key)
+        !session_window(c, status_bar_name) || excluded.contains(&key)
     };
     let mut clients = Vec::new();
     for key in &state.client_order {
@@ -1684,7 +1699,8 @@ impl Jwm {
     }
     fn session_restore_matching(&self, snapshot: &SessionSnapshot) -> RestoreMatching {
         let scratchpads: HashSet<ClientKey> = self.scratchpads.values().copied().collect();
-        let current: Vec<_> = self
+        let config = CONFIG.load();
+        let current = self
             .state
             .client_order
             .iter()
@@ -1693,9 +1709,9 @@ impl Jwm {
                 self.state
                     .clients
                     .get(*key)
+                    .filter(|c| session_window(c, config.status_bar_name()))
                     .map(|c| (*key, c.class.as_str(), c.instance.as_str()))
-            })
-            .collect();
+            });
         let mut matching = plan_restore_detailed(snapshot, current);
         for (key, plan) in &mut matching.plans {
             if let Some(live) = self.state.clients.get(*key) {
@@ -1732,7 +1748,7 @@ impl Jwm {
                 .map(|m| m.get_active_tags())
                 .filter(|mask| *mask != 0)
                 .unwrap_or(1);
-            let tags = if plan.is_sticky || plan.is_pip {
+            let tags = if plan.wants_sticky() {
                 fallback
             } else {
                 sanitize_tags(plan.restore.tags, CONFIG.load().tagmask(), fallback)
@@ -1756,10 +1772,7 @@ impl Jwm {
                 "pip",
                 c.state.is_pip == (!plan.is_fullscreen && plan.is_pip)
             );
-            check!(
-                "sticky",
-                c.state.is_sticky == plan.is_sticky || plan.is_pip && c.state.is_sticky
-            );
+            check!("sticky", c.state.is_sticky == plan.wants_sticky());
             check!(
                 "factor",
                 (c.state.client_fact - sanitize_client_fact(plan.client_fact)).abs() < 0.0001
@@ -1850,14 +1863,18 @@ impl Jwm {
             }
         }
         let skipped = matching.ambiguous.len();
-        let status =
-            if verified == plans.len() && order_verified && skipped == 0 && order_skipped == 0 {
-                "succeeded"
-            } else if verified > 0 {
-                "partial"
-            } else {
-                "failed"
-            };
+        let status = if !snapshot.unmatched(plans.len())
+            && verified == plans.len()
+            && order_verified
+            && skipped == 0
+            && order_skipped == 0
+        {
+            "succeeded"
+        } else if verified > 0 {
+            "partial"
+        } else {
+            "failed"
+        };
         serde_json::json!({"status":status,"matched_windows":plans.len(),"verified_windows":verified,
             "ambiguous_windows_skipped":skipped,"monitor_orders_skipped":order_skipped,
             "order_verified":order_verified,"windows":outcomes})
@@ -1901,14 +1918,17 @@ impl Jwm {
     /// map so a later restore survives hole-fill renumbering.
     fn attach_session_connectors(&self, backend: &dyn Backend, snapshot: &mut SessionSnapshot) {
         let mut by_num: HashMap<u32, String> = HashMap::new();
-        for &mon_key in &self.state.monitor_order {
-            let Some(monitor) = self.state.monitors.get(mon_key) else {
-                continue;
+        // A single enumeration keeps every entry and order on the same
+        // topology even if a display is unplugged during the save.
+        for (num, connector, stable_key) in self.live_monitor_identities(backend) {
+            let key = if stable_key.is_empty() {
+                connector
+            } else {
+                stable_key
             };
-            let Ok(num) = u32::try_from(monitor.num) else {
-                continue;
-            };
-            if let Some(key) = self.output_key_for_monitor(backend, mon_key) {
+            if let Ok(num) = u32::try_from(num)
+                && !key.is_empty()
+            {
                 by_num.insert(num, key);
             }
         }
@@ -1961,8 +1981,13 @@ impl Jwm {
             }
         };
         let matched = self.apply_session_snapshot(backend, &snapshot);
-        log::info!("session restored: {matched} clients matched");
         self.broadcast_monitor_bar_all_monitors(backend);
+        if snapshot.unmatched(matched) {
+            return Err(
+                "session restore skipped: no saved window uniquely matches an open window".into(),
+            );
+        }
+        log::info!("session restored: {matched} clients matched");
         Ok(())
     }
 
@@ -2087,7 +2112,14 @@ impl Jwm {
                 .map(|monitor| monitor.get_active_tags() & tagmask)
                 .filter(|tags| *tags != 0)
                 .unwrap_or(1);
-            let restored_tags = sanitize_tags(restore.tags, tagmask, fallback_tags);
+            // set_client_sticky is a no-op for an already sticky client.
+            // Adopt the destination view here so unpinning after restore
+            // never sends that client back to a stale saved tag.
+            let restored_tags = if plan.wants_sticky() {
+                fallback_tags
+            } else {
+                sanitize_tags(restore.tags, tagmask, fallback_tags)
+            };
             let floating = restore.floating.and_then(|floating| {
                 monitor_key
                     .and_then(|key| self.monitor_work_area(key))
@@ -2394,15 +2426,17 @@ impl Jwm {
     ) -> Option<Vec<ClientKey>> {
         let mut current = Vec::new();
         let mut held = Vec::new();
+        let config = CONFIG.load();
         for &key in keys {
             let c = self.state.clients.get(key)?;
             if ambiguous.contains(&key) {
                 return None;
             }
-            if self
-                .scratchpads
-                .values()
-                .any(|&scratchpad| scratchpad == key)
+            if !session_window(c, config.status_bar_name())
+                || self
+                    .scratchpads
+                    .values()
+                    .any(|&scratchpad| scratchpad == key)
             {
                 held.push(key);
             } else {
@@ -4075,6 +4109,56 @@ mod tests {
     }
 
     #[test]
+    fn restore_distinguishes_an_empty_snapshot_from_no_matching_windows() {
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mut snapshot = snapshot_with_clients(Vec::new());
+        let empty = jwm.eva_restore_frozen_snapshot(&mut backend, &snapshot);
+        assert_eq!(empty["status"], "succeeded");
+        snapshot.clients.push(entry("Closed", "closed", 1));
+        let missing = jwm.eva_restore_frozen_snapshot(&mut backend, &snapshot);
+        assert_eq!(missing["status"], "failed");
+        assert_eq!(missing["matched_windows"], 0);
+        assert_eq!(missing["verified_windows"], 0);
+    }
+
+    #[test]
+    fn shell_and_parked_windows_cannot_claim_or_block_an_application_restore() {
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let mut snapshot = snapshot_with_clients(vec![entry("Term", "term", 2)]);
+        snapshot.monitor_orders.push(SessionMonitorOrder {
+            monitor_num: 0,
+            connector: None,
+            clients: vec![identity("Term", "term")],
+        });
+        let dock = insert_session_client(&mut jwm, monitor, 0x71, "Term", "term", 1);
+        jwm.state.clients[dock].state.is_dock = true;
+        assert_eq!(jwm.apply_session_snapshot(&mut backend, &snapshot), 0);
+
+        let bar = insert_session_client(&mut jwm, monitor, 0x72, "Term", "term", 1);
+        jwm.state.clients[bar].name = CONFIG.load().status_bar_name().to_owned();
+        let parked = insert_session_client(&mut jwm, monitor, 0x73, "Term", "term", 0);
+        let desktop = insert_session_client(&mut jwm, monitor, 0x75, "Term", "term", 1);
+        jwm.state.clients[desktop].state.is_desktop = true;
+        let captured = capture_snapshot(&jwm.state, CONFIG.load().status_bar_name());
+        assert!(captured.clients.is_empty());
+        assert!(captured.monitor_orders[0].clients.is_empty());
+        let app = insert_session_client(&mut jwm, monitor, 0x74, "Term", "term", 1);
+
+        assert_eq!(jwm.eva_restore_matching_keys(&snapshot), vec![app]);
+        let receipt = jwm.eva_restore_frozen_snapshot(&mut backend, &snapshot);
+        assert_eq!(receipt["status"], "succeeded", "{receipt}");
+        assert_eq!(receipt["order_verified"], true);
+        assert_eq!(jwm.state.clients[app].state.tags, 2);
+        assert_eq!(jwm.state.clients[dock].state.tags, 1);
+        assert_eq!(jwm.state.clients[bar].state.tags, 1);
+        assert_eq!(jwm.state.clients[parked].state.tags, 0);
+        assert_eq!(jwm.state.clients[desktop].state.tags, 1);
+    }
+
+    #[test]
     fn captured_session_skips_reversed_duplicates_and_single_survivor() {
         use crate::backend::api::OutputIdentity;
         for (distinct_instances, surviving_labels) in
@@ -4240,9 +4324,11 @@ mod tests {
 
         let mut left = output(1, 0, 0, 1920, 1080);
         left.identity = OutputIdentity::connector_only("eDP-1");
+        left.identity.stable_key = "panel-serial".into();
         left.name = "eDP-1".into();
         let mut right = output(2, 1920, 0, 1920, 1080);
         right.identity = OutputIdentity::connector_only("HDMI-A-1");
+        right.identity.stable_key.clear();
         right.name = "HDMI-A-1".into();
 
         let mut backend = DisplaySpyBackend::new(vec![left, right]);
@@ -4260,7 +4346,19 @@ mod tests {
 
         let mut snapshot = capture_snapshot(&jwm.state, "status-bar");
         assert!(snapshot.clients[0].connector.is_none());
+        backend
+            .output_ops
+            .enumeration_count
+            .store(0, Ordering::Relaxed);
         jwm.attach_session_connectors(&backend, &mut snapshot);
+        assert_eq!(
+            backend.output_ops.enumeration_count.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            snapshot.monitor_orders[0].connector.as_deref(),
+            Some("panel-serial")
+        );
         assert_eq!(snapshot.clients[0].monitor_num, 1);
         assert_eq!(snapshot.clients[0].connector.as_deref(), Some("HDMI-A-1"));
         let order = snapshot
@@ -4494,6 +4592,27 @@ mod tests {
             jwm.state.clients[key].state.is_sticky,
             "restore must re-apply sticky through set_client_sticky"
         );
+    }
+
+    #[test]
+    fn restoring_an_already_sticky_window_keeps_it_on_view_after_unpin() {
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let key = insert_session_client(&mut jwm, monitor, 0x75, "Notes", "notes", 1);
+        jwm.set_client_sticky(&mut backend, key, true);
+        let snapshot = capture_snapshot(&jwm.state, "status-bar");
+        assert_eq!(snapshot.clients[0].tags, 1);
+
+        jwm.state.monitors[monitor].view_tag(0b10, false);
+        jwm.state.clients[key].state.tags = 0b10;
+        let receipt = jwm.eva_restore_frozen_snapshot(&mut backend, &snapshot);
+        assert_eq!(receipt["status"], "succeeded", "{receipt}");
+        assert!(jwm.state.clients[key].state.is_sticky);
+        assert_eq!(jwm.state.clients[key].state.tags, 0b10);
+
+        jwm.set_client_sticky(&mut backend, key, false);
+        assert!(jwm.is_client_visible_by_key(key));
     }
 
     #[test]

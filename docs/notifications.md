@@ -197,7 +197,12 @@ Rules worth knowing, all unit tested:
   would slide every later label onto the wrong chip.
 - **A digit beyond the offered count does nothing.**
 - **Replacing a notification replaces its buttons**, so a progress
-  notification that stops offering *Cancel* stops showing it.
+  notification that stops offering *Cancel* stops showing it. If the sender
+  reorders or relabels the buttons while the row is selected, the cursor
+  follows the same action key. For repeated keys it prefers the same label,
+  then the nearest position. If the key disappears or an update introduces
+  buttons for the first time, the cursor uses the new row's usual default.
+  Digit keys always refer to the current display order.
 - jwm refuses to emit `ActionInvoked` for a key the record never offered.
 
 A notification arriving while you are choosing does not move your place: the
@@ -283,7 +288,8 @@ jwm-tool msg notify --args '{
 - `app`, `replaces_id` — optional; what the bridge forwards.
 - `actions` — optional; the flat `[key, label, key, label, …]` list D-Bus uses.
 - `default_action` — optional legacy single key, read only when `actions` is
-  absent.
+  absent. An empty `actions` array removes every button on replacement.
+  A malformed non-array value also leaves the row without buttons.
 
 The response carries the identifier: `{"success": true, "data": {"id": 12}}`.
 

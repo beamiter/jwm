@@ -260,6 +260,22 @@ it excludes filesystem reads, image decoding, and compositor rendering.
 Compare runs on the same host and toolchain. It does not measure frame time
 or replace the compositor budgets below.
 
+## Picker filtering microbenchmark
+
+Run the filter against a fixed catalog of 2,000 music files.
+
+```bash
+cargo bench --locked --bench wm_benchmark -- 'Picker filtering'
+```
+
+Each iteration types one complete query into a fresh picker. The four cases
+cover a term shared by every path, a mixed Unicode and numeric query, a
+miss, and a three-word filter. Catalog creation, scanning, drawing and player
+startup are outside the timed section. The music, video and wallpaper
+pickers share this filter. Only extensions of the normalized query reuse
+the visible rows. Backspace, clearing the query and adopting a new scan
+search the full catalog again.
+
 ## Budgets (v1)
 
 `jwm-tool perf budgets` prints the authoritative table; in summary:

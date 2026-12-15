@@ -138,6 +138,16 @@ This change does not alter Wayland restart behavior or promise to preserve
 Wayland/XWayland client connections across compositor replacement. The manual
 `save_session`/`restore_session` feature remains separate.
 
+Manual session saves take a single snapshot of the connected outputs for
+both window placement and tiling order. Restore matches ordinary windows by
+class and instance. Desktop surfaces, docks, status bars, scratchpads and
+windows parked on no tag cannot claim a saved application slot or make its
+identity ambiguous. When a snapshot contains windows and none uniquely match,
+the restore command and Eva report failure. An empty snapshot remains a
+successful no-op. A restored sticky window takes the destination monitor's
+current tags even if it was already sticky, so unpinning it keeps it on the
+current view.
+
 Pure state/codec and mock-backend tests cover identity, hotplug matching,
 write/readback failure ordering, focus history, maximization return order, and
 off-view adoption without creating a native connection. A private Xvfb test

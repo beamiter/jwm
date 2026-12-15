@@ -5,6 +5,28 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Display changes and session restore
+
+- Keep monitor IDs stable when a display disconnects. Reposition floating
+  windows when an output moves or shrinks, and recover off-screen windows
+  when a display returns.
+- Exclude desktop surfaces, bars, docks and parked windows from manual
+  session matching. Restored sticky windows stay on the current tags when
+  unpinned. Restoring a nonempty snapshot with no unique match reports failure.
+
+### Shell pickers and input diagnostics
+
+- Search clipboard history across line breaks and tabs, or by the size and
+  dimensions shown in image previews. Pasting keeps the original contents.
+- Keep the selected notification action by key when a sender reorders its
+  buttons. An explicit empty action list clears the buttons.
+- Filter music, video and wallpaper results in place as the search narrows.
+  Music discovery recognizes 18 more extensions. The media picker distinguishes
+  duplicate labels and shows when the filtered list exceeds player limits.
+- Warn about conflicting mouse bindings, duplicate swipe gestures and chord
+  leaders that shadow generated tag shortcuts. Reject non-finite swipe
+  arguments during configuration validation.
+
 ### Launcher and shell search
 
 - Search by words in any order, use `apps:` or `应用：` to limit results to

@@ -368,7 +368,7 @@ pub enum SystemUiState {
         list_scroll: Option<f64>,
         kind: ListKind,
         rows: Vec<ListRow>,
-        /// Immutable wallpaper catalog; `rows` is its current filtered view.
+        /// Immutable wallpaper or media catalog; `rows` is its filtered view.
         /// Other lists source their rows from live feature state and leave it
         /// empty. Sharing the catalog keeps render snapshots inexpensive.
         source_rows: Option<Arc<[ListRow]>>,
@@ -384,7 +384,7 @@ pub enum SystemUiState {
         message: String,
         /// What the panel is currently asking for, if anything.
         prompt: Option<PromptKind>,
-        /// Clipboard and wallpaper type-to-filter query. Their rows are the
+        /// Clipboard, wallpaper and media type-to-filter query. Their rows are the
         /// filtered view, so refreshes reapply it. Other list kinds leave this
         /// empty and render no query bar.
         query: String,
@@ -660,6 +660,28 @@ pub struct ListRow {
     pub key: String,
     pub text: String,
     pub data: RowData,
+}
+
+/// Rebuild from an immutable catalog after a wider query or a scan. When
+/// typing only narrows the view, keep the matching rows and their strings.
+fn filter_library_rows(
+    rows: &mut Vec<ListRow>,
+    selected: &mut usize,
+    catalog: Option<&[ListRow]>,
+    words: &[&str],
+) {
+    let previous = rows.get(*selected).map(|row| row.key.clone());
+    let matches =
+        |row: &ListRow| crate::jwm::features::wallpaper::matches_query(&row.key, &row.text, words);
+    if let Some(source) = catalog {
+        rows.clear();
+        rows.extend(source.iter().filter(|row| matches(row)).cloned());
+    } else {
+        rows.retain(matches);
+    }
+    *selected = previous
+        .and_then(|key| rows.iter().position(|row| row.key == key))
+        .unwrap_or(0);
 }
 
 impl RowData {
@@ -2236,10 +2258,24 @@ impl SystemUiState {
             return;
         }
         let viewport = self.list_viewport_anchor();
-        let selected = self.selected_notification_cursor();
         let mut next = Self::notification_center(center, now_unix_ms);
-        if let Some((id, cursor)) = selected {
-            next.restore_notification_cursor(id, cursor);
+        if let Some(ListRow {
+            data:
+                RowData::Notification {
+                    id,
+                    actions,
+                    cursor,
+                },
+            ..
+        }) = self.selected_row(ListKind::Notifications)
+            && let Some(record) = center.get(*id)
+        {
+            let index = crate::jwm::features::notifications::refreshed_action_index(
+                actions,
+                *cursor,
+                &record.actions,
+            );
+            next.restore_notification_cursor(*id, index);
         }
         next.restore_list_viewport_anchor(viewport);
         *self = next;
@@ -4460,15 +4496,36 @@ impl SystemUiState {
             return;
         }
         match self {
-            Self::Launcher { query, .. }
-            | Self::Info { query, .. }
-            | Self::ListPanel {
+            Self::Launcher { query, .. } | Self::Info { query, .. } => {
+                if !push_shell_query(query, ch) {
+                    return;
+                }
+            }
+            Self::ListPanel {
                 kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
                 query,
                 prompt: None,
+                rows,
+                selected,
+                list_scroll,
+                source_rows,
                 ..
             } => {
+                let end = query.len();
                 if !push_shell_query(query, ch) {
+                    return;
+                }
+                // Only the last word can narrow the current view. A Unicode
+                // lowercase mapping can change earlier characters (ΟΣ → ΟΣΑ),
+                // so fall through to a full search if the prefix changed.
+                let normalized = query.to_lowercase();
+                if source_rows.is_some() && normalized.starts_with(&query[..end].to_lowercase()) {
+                    *list_scroll = None;
+                    if !ch.is_whitespace()
+                        && let Some(word) = normalized.split_whitespace().next_back()
+                    {
+                        filter_library_rows(rows, selected, None, &[word]);
+                    }
                     return;
                 }
             }
@@ -6013,6 +6070,17 @@ impl SystemUiState {
                     icons,
                     hint: if forget_armed {
                         "d / middle-click  confirm forget    Esc  close".to_string()
+                    } else if matches!(kind, ListKind::Music | ListKind::Video)
+                        && prompt.is_none()
+                        && super::media_library::playlist_exceeds_limit(rows)
+                    {
+                        use super::media_library::{MAX_QUEUE_FILES, MAX_REQUEST_BYTES};
+                        let limit = if rows.len() > MAX_QUEUE_FILES {
+                            format!("{MAX_QUEUE_FILES} files")
+                        } else {
+                            format!("{} KiB of paths", MAX_REQUEST_BYTES / 1024)
+                        };
+                        format!("Ctrl+Enter  {limit} max · Filter or press Enter for one file")
                     } else if matches!(kind, ListKind::Notifications)
                         && prompt.is_none()
                         && rows.is_empty()
@@ -6154,6 +6222,12 @@ impl SystemUiState {
                 offset,
                 ..
             } => {
+                *offset = 0;
+                matches.clear();
+                if query.is_empty() {
+                    matches.extend(0..lines.len());
+                    return;
+                }
                 let needle = query.to_lowercase();
                 let mut scored: Vec<(usize, usize)> = lines
                     .iter()
@@ -6163,9 +6237,8 @@ impl SystemUiState {
                             .map(|score| (i, score))
                     })
                     .collect();
-                scored.sort_by_key(|&(i, score)| (Reverse(score), i));
-                *matches = scored.into_iter().map(|(i, _)| i).collect();
-                *offset = 0;
+                scored.sort_unstable_by_key(|&(i, score)| (Reverse(score), i));
+                matches.extend(scored.into_iter().map(|(i, _)| i));
             }
             Self::ListPanel {
                 kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
@@ -6175,19 +6248,9 @@ impl SystemUiState {
                 query,
                 ..
             } => {
-                let previous = rows.get(*selected).map(|row| row.key.clone());
                 let normalized = query.to_lowercase();
                 let words: Vec<_> = normalized.split_whitespace().collect();
-                *rows = source
-                    .iter()
-                    .filter(|row| {
-                        crate::jwm::features::wallpaper::matches_query(&row.key, &row.text, &words)
-                    })
-                    .cloned()
-                    .collect();
-                *selected = previous
-                    .and_then(|key| rows.iter().position(|row| row.key == key))
-                    .unwrap_or(0);
+                filter_library_rows(rows, selected, Some(source), &words);
             }
             Self::Inactive
             | Self::Locked { .. }
@@ -7483,6 +7546,51 @@ mod tests {
             panel.delete_search_word(&history);
             assert_eq!(panel.overlay_parts(), before);
         }
+    }
+
+    #[test]
+    fn incremental_library_filter_agrees_with_full_search_after_every_edit() {
+        use crate::jwm::features::media_library::MediaKind;
+
+        let catalog = media_catalog(&["ΟΣ", "ΟΣΑ", "曲目 Live", "LIVE 曲目", "İstanbul", "Other"]);
+        for kind in [MediaKind::Music, MediaKind::Video] {
+            for text in ["ΟΣΑ", "live　 曲目", "İstan", "no results", "  "] {
+                let mut panel = SystemUiState::media_library(kind, Some(&catalog), false);
+                panel.move_selection(3);
+                for ch in text.chars() {
+                    let mut reference = panel.clone();
+                    if let SystemUiState::ListPanel { query, .. } = &mut reference {
+                        query.push(ch);
+                    }
+                    reference.refresh_matches();
+                    panel.push_char(ch);
+                    assert_eq!(
+                        panel.media_library_paths(true),
+                        reference.media_library_paths(true)
+                    );
+                    assert_eq!(panel.overlay_parts(), reference.overlay_parts());
+                }
+                while panel.has_search_query() {
+                    panel.backspace();
+                }
+                assert_eq!(panel.media_library_paths(true).len(), catalog.entries.len());
+            }
+        }
+    }
+
+    #[test]
+    fn narrowing_wallpaper_search_reuses_rows_and_clearing_recovers_all_images() {
+        let paths = [PathBuf::from("/walls/a.png"), PathBuf::from("/walls/b.png")];
+        let mut panel = SystemUiState::wallpaper_picker(&paths, "/walls/b.png", "/walls");
+        let selected = panel.selected_wallpaper().unwrap().as_ptr();
+        for ch in "b.png".chars() {
+            panel.push_char(ch);
+            assert_eq!(panel.selected_wallpaper().map(str::as_ptr), Some(selected));
+        }
+        panel.clear_search_query();
+        assert_eq!(panel.selected_wallpaper(), Some("/walls/b.png"));
+        panel.move_selection(-1);
+        assert_eq!(panel.selected_wallpaper(), Some("/walls/a.png"));
     }
 
     #[test]
@@ -9700,6 +9808,43 @@ mod tests {
             rebuilt.selected_notification().expect("row").1.as_deref(),
             Some("notes")
         );
+    }
+
+    #[test]
+    fn notification_replacement_follows_the_selected_key_then_the_new_default() {
+        use crate::jwm::features::notifications::{NotificationRequest, parse_action_args};
+
+        let mut center = center_with_actions();
+        let mut panel = SystemUiState::notification_center(&center, 3_000);
+        panel.move_notification_action(-1); // Later
+        let (id, _) = panel.selected_notification_cursor().unwrap();
+        center.push(&NotificationRequest::default(), 4_000, false);
+
+        // Keep the user's choice even when another row arrives and the
+        // sender moves Restart now into the slot previously used by Later.
+        let mut replace = |buttons: &[&str], expected: Option<&str>| {
+            center.push(
+                &NotificationRequest {
+                    replaces_id: id,
+                    actions: parse_action_args(&serde_json::json!({"actions": buttons})),
+                    ..Default::default()
+                },
+                5_000,
+                false,
+            );
+            panel.refresh_notification_center(&center, 5_000);
+            assert_eq!(
+                panel.selected_notification(),
+                Some((id, expected.map(str::to_owned)))
+            );
+        };
+        replace(
+            &["default", "Restart now", "later", "Remind tomorrow"],
+            Some("later"),
+        );
+        replace(&["default", "Details", "delete", "Delete"], Some("default"));
+        replace(&[], None);
+        replace(&["delete", "Delete", "default", "Details"], Some("default"));
     }
 
     #[test]

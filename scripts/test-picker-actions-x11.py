@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Drive real picker actions on disposable X11RB and XCB desktops.
+
+Build jwm first. Requires Xvfb with GLX, dbus-run-session, xdotool and xclip.
+Playback stops at a private argv recorder. The fixture never starts a real
+player or uses the caller's display, clipboard, media library or IPC socket.
+"""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("private_desktop", ROOT / "eva/tests/desktop-ipc.py")
+FIXTURE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(FIXTURE)
+
+
+def run_case(binary, backend, work, children):
+    env = FIXTURE.isolated_environment()
+    for var in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME",
+                "XDG_STATE_HOME", "XDG_DATA_HOME"):
+        (work / var).mkdir(mode=0o700)
+        env[var] = str(work / var)
+    env.update(LIBGL_ALWAYS_SOFTWARE="1", JWM_COMPOSITOR_API="glx",
+               DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"))
+    env["DISPLAY"] = children.display("Xvfb", env, work)
+    ipc = work / "XDG_RUNTIME_DIR/jwm-ipc.sock"
+
+    # JWM prefers a sibling player. Give the test its own executable directory
+    # even when the developer has also built the production player.
+    local = work / "bin"
+    local.mkdir()
+    shutil.copy2(binary, local / "jwm")
+    env["PATH"] = str(local) + os.pathsep + env["PATH"]
+    (local / "mpv").symlink_to("/bin/false")
+    probe = local / "jwm-player"
+    probe.write_text("""#!/bin/sh
+printf '%s\\n' "$@" > "$HOME/args.tmp"
+mv "$HOME/args.tmp" "$HOME/args"
+""")
+    probe.chmod(0o700)
+    home = work / "HOME"
+    tracks = [home / "Music" / artist / "Album/Concert 01.M4B" for artist in ("Orchid", "Plum")]
+    for track in tracks:
+        track.parent.mkdir(parents=True)
+        track.touch()
+    for index in range(513):
+        (home / f"Music/{index:04}.mp3").touch()
+
+    def run(*args):
+        return subprocess.check_output(args, env=env, timeout=10)
+
+    run(local / "jwm", "--backend", backend, "--gen-config")
+    config = work / "XDG_CONFIG_HOME/jwm/config_x11.toml"
+    text = FIXTURE.disable_desktop_shell(config.read_text())
+    text = FIXTURE.edit_setting(text, "status_bar", "show_bar", "false")
+    text = FIXTURE.edit_setting(text, "behavior", "wallpaper_effect", '"off"', False)
+    config.write_text(text)
+    wm = children.spawn(["dbus-run-session", "--", local / "jwm", "--backend", backend],
+                        env, work / "jwm.log")
+
+    def wait(predicate, label):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and wm.poll() is None:
+            if predicate():
+                return
+            time.sleep(.05)
+        raise RuntimeError(f"{backend} did not reach {label}")
+
+    def key(chord):
+        run("xdotool", "key", "--clearmodifiers", chord)
+
+    def type_text(value):
+        run("xdotool", "type", "--clearmodifiers", "--delay", "40", value)
+
+    def panel():
+        return FIXTURE.query(ipc, "get_system_ui")["kind"]
+
+    wait(ipc.is_socket, "IPC socket")
+    assert FIXTURE.query(ipc, "get_version")["backend"] == backend
+    original = "Project\n    notes\t123"
+    for text in (original, "Other text"):
+        FIXTURE.command(ipc, "clipboard_record", {"text": text})
+    key("ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "clipboard")
+    type_text("project notes")
+    key("Return")
+    wait(lambda: not panel(), "clipboard selection")
+    assert run("xclip", "-selection", "clipboard", "-out") == original.encode()
+
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect(str(ipc))
+        client.sendall(b'{"subscribe":["notification"]}\n')
+        with client.makefile("rb") as events:
+            assert json.loads(events.readline())["success"]
+            notice = FIXTURE.command(ipc, "notify", {
+                "title": "Update", "actions": ["later", "Later", "restart", "Restart"]
+            })["data"]["id"]
+            key("alt+F11")
+            wait(lambda: panel() == "notification_center", "notification center")
+            FIXTURE.command(ipc, "notify", {
+                "title": "Updated", "replaces_id": notice,
+                "actions": ["restart", "Restart", "later", "Remind tomorrow"]
+            })
+            key("Return")
+            for _ in range(8):
+                event = json.loads(events.readline())
+                if event["event"] == "notification/action":
+                    assert event["payload"] == {"id": notice, "action": "later"}, event
+                    break
+            else:
+                raise AssertionError("missing notification action")
+    if panel():
+        key("Escape")
+    key("ctrl+alt+shift+m")
+    wait(lambda: panel() == "music_player", "music library")
+    # Wait for an actual launch to establish that the catalog is populated.
+    # A still-loading empty list would otherwise pass the overflow check.
+    type_text("plum concert")
+
+    def play_when_ready():
+        if panel() == "music_player":
+            key("Return")
+        return (home / "args").exists()
+
+    wait(play_when_ready, "selected track")
+    assert (home / "args").read_text().splitlines() == ["--music", "--", str(tracks[1])]
+    (home / "args").unlink()
+    key("ctrl+alt+shift+m")
+    wait(lambda: panel() == "music_player", "cached music library")
+    key("ctrl+Return")
+    type_text("concert")
+    assert panel() == "music_player" and not (home / "args").exists()
+    key("Down")
+    key("ctrl+Return")
+    wait((home / "args").exists, "filtered queue")
+    assert (home / "args").read_text().splitlines() == ["--music", "--", *map(str, reversed(tracks))]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jwm", type=Path, default=ROOT / "target/debug/jwm")
+    args = parser.parse_args()
+    for backend in ("x11rb", "xcb"):
+        with tempfile.TemporaryDirectory(prefix="jwm-pickers-") as tmp:
+            children = FIXTURE.Children()
+            try:
+                run_case(args.jwm, backend, Path(tmp), children)
+                print(f"PASS {backend} clipboard, notification replacement and media queue")
+            except Exception:
+                log = Path(tmp) / "jwm.log"
+                if log.exists():
+                    print(log.read_text(errors="replace")[-2000:])
+                raise
+            finally:
+                children.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -76,7 +76,9 @@ def main():
         try:
             read_fd, write_fd = os.pipe()
             try:
-                spawn("Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1280x800x24",
+                # The readiness pipe closes after the first display number.
+                # Resetting between clients would write to that closed pipe.
+                spawn("Xvfb", "-noreset", "-displayfd", str(write_fd), "-screen", "0", "1280x800x24",
                       "-nolisten", "tcp", pass_fds=(write_fd,))
                 os.close(write_fd)
                 write_fd = None
