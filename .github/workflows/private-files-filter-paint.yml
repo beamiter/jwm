@@ -1,0 +1,220 @@
+name: Measure the first correct Files filter client paint
+on:
+  push:
+    branches: ['diag/files-filter-visible-paint']
+    paths: ['.github/workflows/private-files-filter-paint.yml']
+permissions:
+  contents: read
+jobs:
+  x11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Measure X11 model update and GTK client after-paint separately
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          master=a49a9acc08ca75c7bb6bd9117480d26a1bd201e8
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$master"
+          test "$(git diff --name-only "$master" HEAD)" = '.github/workflows/private-files-filter-paint.yml'
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb dbus-x11 fonts-noto-cjk
+          root="$RUNNER_TEMP/files-filter-paint"
+          ws="$root/source"
+          proof="$root/proof"
+          mkdir -p "$proof"
+          git worktree add --detach "$ws" "$master"
+          printf '%s\n' "$master" "$GITHUB_SHA" > "$proof/source.txt"
+          rustc -Vv >> "$proof/source.txt"
+          pkg-config --modversion gtk4 >> "$proof/source.txt"
+          rel=crates/jwm_files/src/find_selection_acceptance/live_filter_bench.rs
+          cat > "$ws/$rel" <<'RUST'
+          use super::*;
+
+          #[test]
+          #[ignore = "requires a private X11 or Wayland display; run in its own process with --nocapture"]
+          fn native_live_filter_timing() {
+              use std::{cell::Cell, rc::Rc};
+              let total: u32 = std::env::var("JWM_FILTER_PAINT_ENTRIES").unwrap().parse().unwrap();
+              gtk::init().unwrap();
+              let fixture = Fixture::new();
+              let source = fixture.0.join("source");
+              fs::create_dir(&source).unwrap();
+              let mut code = Vec::new();
+              let mut docs = Vec::new();
+              for index in 0..total {
+                  let (extension, expected) = match index % 5 {
+                      0 | 1 => ("rs", &mut code),
+                      _ => ("txt", &mut docs),
+                  };
+                  let name = OsString::from(format!("sample-{index:05}.{extension}"));
+                  fs::File::create_new(source.join(&name)).unwrap();
+                  expected.push(name);
+              }
+
+              let app = gtk::Application::builder()
+                  .application_id("org.jwm.Files.LiveFilterTiming")
+                  .flags(gio::ApplicationFlags::NON_UNIQUE)
+                  .build();
+              app.register(gio::Cancellable::NONE).unwrap();
+              crate::open_window(
+                  &app,
+                  &source,
+                  &fixture.0,
+                  &[],
+                  &copy_ui::CopyBuffer::default(),
+              );
+              let window = app.active_window().unwrap();
+              let (list, selection, model) = primary(&window);
+              let viewport = list.ancestor(gtk::ScrolledWindow::static_type())
+                  .and_downcast::<gtk::ScrolledWindow>().expect("file viewport");
+              until(|| model.n_items() == total, "complete timing fixture");
+              action(&window, "win.find-in-folder");
+              let status: gtk::Label = named(&window, "jwm-files-folder-find-status");
+              let code_chip: gtk::ToggleButton = named(&window, "jwm-files-filter-kind-code");
+              let docs_chip: gtk::ToggleButton = named(&window, "jwm-files-filter-kind-documents");
+              until(
+                  || code_chip.is_mapped() && docs_chip.is_mapped(),
+                  "filter chips mapped",
+              );
+
+              let context = glib::MainContext::default();
+              let clock = window.frame_clock().expect("mapped Files frame clock");
+              for sample in 0..36 {
+                  for (kind, chip, expected) in [
+                      ("code", &code_chip, &code),
+                      ("documents", &docs_chip, &docs),
+                  ] {
+                      assert!(!chip.is_active());
+                      let count = expected.len() as u32;
+                      let summary = format!("已筛选 {count} / {total} 项");
+                      let marker = expected[0].to_str().unwrap().to_owned();
+                      let painted = Rc::new(Cell::new(None::<Instant>));
+                      let handler = clock.connect_after_paint({
+                          let (painted, list, viewport, model, status, summary) = (
+                              painted.clone(), list.clone(), viewport.clone(), model.clone(),
+                              status.clone(), summary.clone(),
+                          );
+                          move |_| {
+                              if painted.get().is_none()
+                                  && list.is_mapped()
+                                  && model.n_items() == count
+                                  && status.text().as_str() == summary.as_str()
+                                  && model.native_name_at(0).is_some_and(|name| name == marker.as_str())
+                                  && descendants(list.upcast_ref()).iter().any(|widget| {
+                                      widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
+                                          label.is_mapped() && label.text().as_str() == marker.as_str()
+                                              && label.compute_bounds(&viewport).is_some_and(|b| {
+                                                  b.width() > 0.0 && b.height() > 0.0
+                                                      && b.x() < viewport.width() as f32
+                                                      && b.y() < viewport.height() as f32
+                                                      && b.x() + b.width() > 0.0
+                                                      && b.y() + b.height() > 0.0
+                                              })
+                                      })
+                                  })
+                              {
+                                  painted.set(Some(Instant::now()));
+                              }
+                          }
+                      });
+                      let start = Instant::now();
+                      chip.set_active(true);
+                      let blocked = start.elapsed();
+                      // Return from the committing GTK callback before stopping the timer.
+                      // The shared until() sleeps 4 ms per poll, which would bias worker timings.
+                      while model.n_items() != count || status.text().as_str() != summary {
+                          assert!(
+                              start.elapsed() < Duration::from_secs(8),
+                              "missing {summary}"
+                          );
+                          if !context.iteration(false) {
+                              std::thread::sleep(Duration::from_micros(100));
+                          }
+                      }
+                      let usable = start.elapsed();
+                      while painted.get().is_none() {
+                          assert!(start.elapsed() < Duration::from_secs(8),
+                                  "native after-paint missing for {kind}: {summary}");
+                          if !context.iteration(false) {
+                              std::thread::sleep(Duration::from_micros(100));
+                          }
+                      }
+                      clock.disconnect(handler);
+                      let first_paint = painted.get().unwrap().duration_since(start);
+                      assert_eq!(selection.n_items(), count);
+                      let mut actual = (0..count)
+                          .map(|row| model.native_name_at(row).unwrap())
+                          .collect::<Vec<_>>();
+                      actual.sort_unstable();
+                      assert_eq!(&actual, expected);
+                      if sample >= 4 {
+                          println!(
+                              "live-filter kind={kind} sample={sample} entries={total} matches={count} blocked_us={} model_us={} client_after_paint_us={} exact=1",
+                              blocked.as_micros(),
+                              usable.as_micros(), first_paint.as_micros()
+                          );
+                      }
+                  }
+              }
+              window.close();
+          }
+          RUST
+          test "$(git -C "$ws" diff --name-only)" = "$rel"
+          git -C "$ws" diff --check
+          git -C "$ws" diff > "$proof/test-only.diff"
+          bin="$(cargo test --locked --release --manifest-path "$ws/crates/jwm_files/Cargo.toml" --target-dir "$root/target" \
+              --bin jwm-files --no-run --message-format=json | python3 -c '
+          import json,sys
+          items=[json.loads(line) for line in sys.stdin]
+          names=[r["executable"] for r in items if r.get("reason")=="compiler-artifact" and r["target"]["name"]=="jwm-files" and r["profile"]["test"] and r.get("executable")]
+          for r in items:
+              if r.get("reason")=="compiler-message" and r["message"].get("rendered"):
+                  sys.stderr.write(r["message"]["rendered"])
+          assert len(names)==1,names
+          print(names[0])')"
+          sha256sum "$bin" > "$proof/binary.sha256"
+          for count in 10000 100000; do
+            config="$root/cfg-$count"
+            mkdir -p "$config"
+            env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
+              XDG_CONFIG_HOME="$config" XDG_DATA_HOME="$config/data" XDG_STATE_HOME="$config/state" \
+              GDK_BACKEND=x11 JWM_FILTER_PAINT_ENTRIES="$count" \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              "$bin" --exact find_selection_acceptance::live_filter_bench::native_live_filter_timing \
+              --ignored --nocapture 2>&1 | tee "$proof/x11-$count.log"
+            grep -Eq 'test result: ok. 1 passed' "$proof/x11-$count.log"
+          done
+          python3 - "$proof" <<'PY'
+          from pathlib import Path
+          import json,math,re,statistics,sys
+          p=Path(sys.argv[1])
+          report={}
+          for count in (10000,100000):
+              s=(p/f"x11-{count}.log").read_text()
+              r=re.findall(r"live-filter kind=(\w+) sample=(\d+) entries=(\d+) matches=(\d+) blocked_us=(\d+) model_us=(\d+) client_after_paint_us=(\d+) exact=1",s)
+              assert len(r)==64,len(r)
+              for label,ratio in (("code",2),("documents",3)):
+                  group=[tuple(map(int,row[1:])) for row in r if row[0]==label]
+                  assert [a[0] for a in group]==list(range(4,36)),(count,label)
+                  assert all(a[1]==count and a[2]==count*ratio//5 for a in group)
+                  report[f"{count}-{label}"]={}
+                  for i,stage in ((3,"blocked_us"),(4,"model_us"),(5,"client_after_paint_us")):
+                      vals=sorted(a[i] for a in group)
+                      report[f"{count}-{label}"][stage]={"p50":statistics.median(vals),"p95":vals[math.ceil(len(vals)*.95)-1],"max":vals[-1]}
+          (p/"report.json").write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
+          print(json.dumps(report,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-filter-client-paint-x11
+          path: ${{ runner.temp }}/files-filter-paint/proof
+          if-no-files-found: error
+          retention-days: 5
