@@ -1,0 +1,144 @@
+name: Diagnostic native Wayland Flatpak folder chooser
+on:
+  push:
+    branches: [diag/files-flatpak-directory-wayland]
+    paths: [.github/workflows/private-files-flatpak-directory-wayland.yml]
+permissions:
+  contents: read
+jobs:
+  native-installed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+      - name: Install native packages on the ephemeral runner
+        shell: bash
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config git meson ninja-build clang libclang-dev libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libudev-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxext-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libpipewire-0.3-dev \
+            xvfb xauth xdotool x11-utils xwayland dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk \
+            imagemagick python3-gi fuse3 flatpak fonts-noto-cjk
+          mkdir -p evidence
+          dpkg-query -W xdg-desktop-portal xdg-desktop-portal-gtk > evidence/packages.txt
+          script=crates/jwm_files/tests/diag-portal-wayland-directory.py
+          /usr/bin/python3 -I -m py_compile "$script"
+          pkg=$(bash scripts/package-portal-metadata.sh "$RUNNER_TEMP/jwm-metadata-package")
+          # Normal distro-level discovery for a broker that lacks per-user .portal lookup.
+          sudo dpkg -i "$pkg"
+          cmp portal/dist/jwm.portal /usr/share/xdg-desktop-portal/portals/jwm.portal
+          dpkg-query -W jwm-portal-metadata >> evidence/packages.txt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: true
+      - name: Cache the private PipeWire prefix
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/jwm/pipewire-prefix
+          key: pipewire-prefix-${{ runner.os }}-1.6.10
+      - name: Ensure the required PipeWire >= 1.2 development metadata
+        run: bash scripts/ensure_pipewire.sh --env >> "$GITHUB_ENV"
+      - name: Build the exact nested compositor and ScreenCast backend
+        shell: bash
+        run: |
+          cargo build --locked --release --no-default-features --features backend-wayland-nested --bin jwm
+          cargo build --locked --release --manifest-path portal/Cargo.toml --target-dir "$PWD/target"
+          git rev-parse HEAD HEAD^{tree} > evidence/source.txt
+          sha256sum target/release/{jwm,jwm-portal} > evidence/binaries.txt
+      - name: Verify installed routing and grant exact sandbox documents
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          fixture="jwmfx${GITHUB_RUN_ID}"
+          runtime=
+          created=false
+          fixture_uid=
+          results="$PWD/evidence/native"
+          cleanup() {
+            if sudo test -d "$root/evidence"; then
+              sudo cp -a -- "$root/evidence" "$results"
+              sudo chown -R "$(id -u):$(id -g)" "$results"
+            fi
+            if [[ -n "$runtime" ]]; then
+              if mountpoint -q "$runtime/doc"; then
+                sudo -u "$fixture" /usr/bin/fusermount3 -uz "$runtime/doc" || true
+              fi
+              if ! mountpoint -q "$runtime/doc"; then sudo rm -rf -- "$runtime"; fi
+            fi
+            if [[ "$created" == true ]]; then
+              # These services were activated by the disposable test bus and
+              # may outlive the driver. Never signal processes of the CI user.
+              if [[ -n "$fixture_uid" ]] && [[ "$(id -u "$fixture")" == "$fixture_uid" ]] \
+                && [[ "$fixture_uid" != 0 && "$fixture_uid" != "$(id -u)" ]]; then
+                if pgrep -u "$fixture_uid" -a; then sudo pkill -TERM -u "$fixture_uid" || true; fi
+                for _ in {1..35}; do
+                  if ! pgrep -u "$fixture_uid" >/dev/null; then break; fi
+                  sleep .10
+                done
+                if pgrep -u "$fixture_uid" -a; then
+                  sudo pkill -KILL -u "$fixture_uid" || true
+                  for _ in {1..25}; do
+                    if ! pgrep -u "$fixture_uid" >/dev/null; then break; fi
+                    sleep .10
+                  done
+                fi
+              fi
+              sudo userdel "$fixture"
+            fi
+            sudo rm -rf -- "$root"
+          }
+          trap cleanup EXIT
+          ! getent passwd "$fixture" || { echo 'isolated fixture account exists' >&2; exit 1; }
+          sudo useradd --no-create-home --user-group --home-dir "$root/home" "$fixture"
+          created=true
+          fixture_uid=$(id -u "$fixture")
+          candidate="/run/user/$fixture_uid"
+          if [[ -e "$candidate" || -L "$candidate" ]]; then
+            echo 'fixture runtime directory already exists' >&2
+            exit 1
+          fi
+          sudo install -d -m 0700 -o "$fixture" -g "$fixture" "$candidate"
+          runtime="$candidate"
+          sudo -u "$fixture" test -z "$(sudo find "$runtime" -mindepth 1 -maxdepth 1 -print)"
+          install -d -m 0700 "$root/home/.local/libexec" "$root/config/xdg-desktop-portal" "$root/data/dbus-1/services" \
+            "$root/data/xdg-desktop-portal/portals" "$root/cache" "$root/state" "$root/bin"
+          binary="$root/home/.local/libexec/jwm-portal"
+          install -m755 target/release/jwm-portal "$binary"
+          install -m644 portal/dist/jwm.portal "$root/data/xdg-desktop-portal/portals/jwm.portal"
+          install -m644 portal/dist/jwm-portals.conf "$root/config/xdg-desktop-portal/jwm-portals.conf"
+          install -m644 portal/dist/jwm-portals.conf "$root/config/xdg-desktop-portal/JWM-portals.conf"
+          sed "s|@JWM_PORTAL_EXEC@|$binary|" portal/dist/jwm-portal.service > \
+            "$root/data/dbus-1/services/org.freedesktop.impl.portal.desktop.jwm.service"
+          broker=$(dpkg -L xdg-desktop-portal | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal$')
+          gtk=$(dpkg -L xdg-desktop-portal-gtk | grep -E '/(libexec|lib/xdg-desktop-portal)/xdg-desktop-portal-gtk$')
+          test -x "$broker" && test -x "$gtk"
+          install -m755 target/release/jwm "$root/bin/jwm"
+          install -m644 crates/jwm_files/tests/diag-portal-wayland-directory.py "$root/bin/driver.py"
+          install -m644 crates/jwm_files/tests/diag-portal-flatpak-directory.c "$root/bin/client.c"
+          sudo chown -R "$fixture:$fixture" "$root"
+          cd /
+          sudo -u "$fixture" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME="$root/home" \
+            XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XDG_CACHE_HOME="$root/cache" \
+            XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$runtime" XDG_CURRENT_DESKTOP=JWM \
+            JWM_INSTALLED_PORTAL_ISOLATED=1 GSETTINGS_BACKEND=memory \
+            timeout -k 10s 180s dbus-run-session -- /usr/bin/python3 -I \
+              "$root/bin/driver.py" --root "$root" --out "$root/evidence" \
+              --jwm "$root/bin/jwm" --broker "$broker" --gtk "$gtk" \
+              --flatpak-source "$root/bin/client.c"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-wayland-flatpak-directory
+          path: evidence
+          retention-days: 7
