@@ -5,6 +5,18 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Launcher and shell search
+
+- Search by words in any order, use `apps:` or `应用：` to limit results to
+  applications, and find translated desktop names and generic names. Changing
+  the display language preserves launch history.
+- Command previews, pointer targets and Enter now use the same result. A
+  missing selection stays inactive across background updates until the user
+  picks another result or edits the query.
+- Rank only the top 128 matches and skip application scoring for other
+  search scopes. Use `Ctrl+W` or `Ctrl+Backspace` to remove the last word
+  and `Ctrl+U` to clear the filter across six shell panels.
+
 ### Preserve recordings with unrepresentable concat paths
 
 - Multi-segment finalization rejects segment names containing line breaks or

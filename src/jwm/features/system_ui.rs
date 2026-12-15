@@ -1,8 +1,12 @@
 //! Backend-independent modal system UI state.
 
+mod launcher_results;
+pub use launcher_results::LauncherInline;
+use launcher_results::RefreshSource;
+
 use crate::core::models::ClientKey;
 use crate::jwm::features::connectivity::BackgroundJob;
-use crate::jwm::features::launcher::{LauncherRow, WindowEntry};
+use crate::jwm::features::launcher::{LauncherRow, QueryMode, WindowEntry};
 use crate::jwm::features::shell_hub::ShellHubRoute;
 
 /// Longest interactive filter accepted by shell panels.
@@ -60,7 +64,9 @@ struct ApplicationScanBudget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchEntry {
+    /// Stable, untranslated name for deduplication and launch history.
     pub name: String,
+    display_name: Option<String>,
     pub command: Vec<String>,
     /// `Terminal=true` in the desktop entry: the program draws no window of
     /// its own and has to be given one.
@@ -74,7 +80,7 @@ pub struct LaunchEntry {
     pub(crate) desktop_id: Option<String>,
     pub(crate) startup_wm_class: Option<String>,
     search: String,
-    /// Localized names and desktop keywords are search-only, never persisted as IDs.
+    /// Alternate names and desktop keywords are never persisted as IDs.
     aliases: Vec<String>,
     /// Lowercased display name retained beside the catalog entry so every
     /// query can use it as a sort tie-breaker without allocating in the
@@ -93,6 +99,7 @@ impl LaunchEntry {
         let sort_key = name.to_lowercase();
         Self {
             name,
+            display_name: None,
             command,
             terminal,
             icon,
@@ -102,6 +109,10 @@ impl LaunchEntry {
             aliases: Vec::new(),
             sort_key,
         }
+    }
+
+    fn label(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.name)
     }
 }
 
@@ -272,8 +283,8 @@ pub enum SystemUiState {
         selected: usize,
         /// Launch history, so what the user actually runs is at the top.
         usage: crate::jwm::features::launcher::UsageStore,
-        /// The query's value when it is arithmetic rather than a search.
-        computed: Option<String>,
+        /// A calculator answer or command replaces the entire result list.
+        inline: Option<LauncherInline>,
         /// No complete catalog exists yet and the first background scan is in
         /// flight. A stale refresh never sets this: its old rows stay usable.
         indexing: bool,
@@ -1364,7 +1375,7 @@ impl Clone for SystemUiState {
                 matches,
                 selected,
                 usage,
-                computed,
+                inline,
                 indexing,
                 restore_targets,
             } => Self::Launcher {
@@ -1377,7 +1388,7 @@ impl Clone for SystemUiState {
                 matches: matches.clone(),
                 selected: *selected,
                 usage: usage.clone(),
-                computed: computed.clone(),
+                inline: inline.clone(),
                 indexing: *indexing,
                 restore_targets: restore_targets.clone(),
             },
@@ -1650,7 +1661,7 @@ impl SystemUiState {
             matches: Vec::new(),
             selected: 0,
             usage,
-            computed: None,
+            inline: None,
             indexing,
             restore_targets: None,
         };
@@ -1678,7 +1689,7 @@ impl SystemUiState {
             matches: Vec::new(),
             selected: 0,
             usage: Default::default(),
-            computed: None,
+            inline: None,
             indexing: false,
             restore_targets: Some(targets),
         };
@@ -1713,91 +1724,27 @@ impl SystemUiState {
         }))
     }
 
-    /// Replace the catalog used by an open launcher and re-run its current
-    /// query. This is the hand-off from the background scanner to the event
-    /// loop; a closed launcher simply leaves the cache ready for next time.
-    ///
-    /// Preserve the highlighted application/window when it still exists so a
-    /// TTL refresh cannot make Enter target a different row under the user's
-    /// fingers.
-    fn launcher_row_key(&self, row: &LauncherRow) -> Option<String> {
+    /// Swap in the worker's immutable catalog. A refresh on a different
+    /// provider only updates the backing store for the next query edit.
+    pub fn set_launcher_entries(&mut self, new_entries: Arc<[LaunchEntry]>) -> bool {
         let Self::Launcher {
             entries,
-            windows,
-            sessions,
-            scenes,
+            indexing,
+            query,
+            restore_targets: None,
             ..
         } = self
         else {
-            return None;
-        };
-        match *row {
-            LauncherRow::App(index) => entries.get(index).map(|entry| {
-                format!(
-                    "app:{:?}:{:?}:{:?}:{}",
-                    entry.desktop_id, entry.name, entry.command, entry.terminal
-                )
-            }),
-            LauncherRow::Window(index) => windows
-                .get(index)
-                .map(|entry| format!("window:{}", entry.id)),
-            LauncherRow::Session(index) => sessions
-                .get(index)
-                .map(|entry| format!("session:{}", entry.session_id)),
-            LauncherRow::Setting(route) => Some(format!("setting:{}", route.label())),
-            LauncherRow::Scene(index) => scenes
-                .get(index)
-                .map(|entry| format!("scene:{}", entry.name)),
-        }
-    }
-
-    fn selected_launcher_key(&self) -> Option<String> {
-        let Self::Launcher {
-            matches, selected, ..
-        } = self
-        else {
-            return None;
-        };
-        self.launcher_row_key(matches.get(*selected)?)
-    }
-
-    fn restore_launcher_key(&mut self, key: Option<String>) {
-        let Some(key) = key else {
-            return;
-        };
-        let position = {
-            let state: &Self = self;
-            let Self::Launcher { matches, .. } = state else {
-                return;
-            };
-            matches
-                .iter()
-                .position(|row| state.launcher_row_key(row).as_ref() == Some(&key))
-        };
-        if let Self::Launcher {
-            matches, selected, ..
-        } = self
-        {
-            // A removed selection is deliberately inactive until the next navigation.
-            *selected = position.unwrap_or(matches.len());
-        }
-    }
-
-    pub fn set_launcher_entries(&mut self, new_entries: Arc<[LaunchEntry]>) -> bool {
-        if self.is_restore_preview() {
-            return false;
-        }
-        let key = self.selected_launcher_key();
-        let Self::Launcher {
-            entries, indexing, ..
-        } = self
-        else {
             return false;
         };
-        *entries = new_entries;
+        let previous = std::mem::replace(entries, new_entries);
         *indexing = false;
-        self.refresh_matches();
-        self.restore_launcher_key(key);
+        if matches!(
+            super::launcher::parse_query(query),
+            QueryMode::Search(_) | QueryMode::Apps(_)
+        ) {
+            self.refresh_launcher_matches(RefreshSource::Catalog(&previous));
+        }
         true
     }
 
@@ -2670,19 +2617,49 @@ impl SystemUiState {
         self.rebuild_clipboard_rows(history);
     }
 
-    /// Whether the panel has a typed search/filter that a click in the query
-    /// field can select for replace.
-    #[must_use]
-    pub fn has_search_query(&self) -> bool {
+    /// Empty search fields still consume editing shortcuts. Confirmation
+    /// prompts and secret fields own their input separately.
+    pub(crate) fn search_query(&self) -> Option<&str> {
         match self {
-            Self::Launcher { query, .. } | Self::Info { query, .. } => !query.is_empty(),
-            Self::ListPanel {
+            Self::Launcher { query, .. }
+            | Self::Info { query, .. }
+            | Self::ListPanel {
                 kind: ListKind::Clipboard | ListKind::Wallpaper | ListKind::Music | ListKind::Video,
                 query,
                 prompt: None,
                 ..
-            } => !query.is_empty(),
-            _ => false,
+            } => Some(query),
+            _ => None,
+        }
+    }
+
+    /// Whether a click in the search field can select text for replacement.
+    #[must_use]
+    pub fn has_search_query(&self) -> bool {
+        self.search_query().is_some_and(|query| !query.is_empty())
+    }
+
+    /// Delete the last whitespace-delimited word and any trailing spaces.
+    /// Refilter just once, even when the word contains many Unicode scalars.
+    pub(crate) fn delete_search_word(&mut self, history: &crate::jwm::features::ClipboardHistory) {
+        let Some(query) = self.search_query().filter(|query| !query.is_empty()) else {
+            return;
+        };
+        let keep = query
+            .trim_end()
+            .trim_end_matches(|ch: char| !ch.is_whitespace())
+            .len();
+        match self {
+            Self::Launcher { query, .. }
+            | Self::Info { query, .. }
+            | Self::ListPanel { query, .. } => query.truncate(keep),
+            _ => return,
+        }
+        if self.is_clipboard_picker() {
+            self.resume_keyboard_viewport();
+            self.rebuild_clipboard_rows(history);
+        } else {
+            self.refresh_matches();
         }
     }
 
@@ -4373,10 +4350,9 @@ impl SystemUiState {
 
     pub fn backspace(&mut self) {
         match self {
-            Self::Launcher { query, .. } | Self::Info { query, .. } => {
-                query.pop();
-            }
-            Self::ListPanel {
+            Self::Launcher { query, .. }
+            | Self::Info { query, .. }
+            | Self::ListPanel {
                 kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
                 query,
                 prompt: None,
@@ -4421,11 +4397,11 @@ impl SystemUiState {
                 list_scroll,
                 matches,
                 selected,
-                computed: None,
+                inline: None,
                 ..
             } => Some(ListSlice::new(
                 *list_scroll,
-                selected.saturating_sub(11),
+                (*selected).min(matches.len()).saturating_sub(11),
                 matches.len(),
                 12,
             )),
@@ -4634,10 +4610,12 @@ impl SystemUiState {
     pub fn visible_row_target(&self, visual_row: usize) -> Option<usize> {
         match self {
             Self::Launcher {
-                matches, computed, ..
+                matches, inline, ..
             } => {
-                if computed.is_some() && visual_row == 0 {
-                    return Some(0);
+                if let Some(response) = inline {
+                    return (visual_row == 0
+                        && !matches!(response, LauncherInline::CommandHint(_)))
+                    .then_some(0);
                 }
                 if matches.is_empty() {
                     return None;
@@ -4991,7 +4969,7 @@ impl SystemUiState {
         match self {
             Self::Launcher {
                 matches, selected, ..
-            } => *selected = stepped(*selected, matches.len(), 12, direction),
+            } => *selected = stepped((*selected).min(matches.len()), matches.len(), 12, direction),
             Self::Info {
                 matches, offset, ..
             } => {
@@ -5089,17 +5067,45 @@ impl SystemUiState {
     }
 
     pub fn set_agent_sessions(&mut self, snapshot: &serde_json::Value) {
-        let key = self.selected_launcher_key();
-        let Self::Launcher { sessions, .. } = self else {
+        let Self::Launcher {
+            sessions,
+            query,
+            inline,
+            restore_targets: None,
+            ..
+        } = self
+        else {
             return;
         };
         let replacement = super::launcher::AgentEntry::from_snapshot(snapshot);
         if *sessions == replacement {
             return;
         }
-        *sessions = replacement;
-        self.refresh_matches();
-        self.restore_launcher_key(key);
+        // A session update must not reset an unrelated pointer viewport,
+        // recheck a command path, or rerank an empty query's catalog.
+        let previous = std::mem::replace(sessions, replacement);
+        if inline.is_none()
+            && !query.trim().is_empty()
+            && matches!(
+                super::launcher::parse_query(query),
+                QueryMode::Search(_) | QueryMode::Sessions(_)
+            )
+        {
+            self.refresh_launcher_matches(RefreshSource::Sessions(&previous));
+        }
+    }
+
+    pub(crate) fn show_agent_sessions(&mut self) {
+        if let Self::Launcher {
+            query,
+            restore_targets: None,
+            ..
+        } = self
+        {
+            query.clear();
+            query.push_str("sessions:");
+            self.refresh_matches();
+        }
     }
 
     pub fn selected_agent_session(&self) -> Option<&super::launcher::AgentEntry> {
@@ -5179,7 +5185,20 @@ impl SystemUiState {
     /// The query's value when it is arithmetic rather than a search.
     pub fn computed_result(&self) -> Option<&str> {
         match self {
-            Self::Launcher { computed, .. } => computed.as_deref(),
+            Self::Launcher {
+                inline: Some(LauncherInline::Answer(result)),
+                ..
+            } => Some(result),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn launcher_command(&self) -> Option<&[String]> {
+        match self {
+            Self::Launcher {
+                inline: Some(LauncherInline::Command(argv)),
+                ..
+            } => Some(argv),
             _ => None,
         }
     }
@@ -5487,28 +5506,27 @@ impl SystemUiState {
                 windows,
                 matches,
                 selected,
-                computed,
+                inline,
                 indexing,
                 restore_targets,
                 sessions,
                 scenes,
                 ..
             } => {
-                if let Some(result) = computed {
-                    return OverlayParts {
-                        title: "\u{f1ec}  CALCULATOR".into(),
-                        query: Some(query.clone()),
-                        selected: Some(0),
-                        items: vec![format!("=  {result}")],
-                        icons: None,
-                        hint: "Click/Enter  copy    Esc  close".into(),
-                        scroll: None,
-                    };
+                if let Some(response) = inline {
+                    return response.parts(query);
                 }
-                let windows_only = matches!(
-                    crate::jwm::features::launcher::parse_query(query),
-                    crate::jwm::features::launcher::QueryMode::Windows(_)
-                );
+                let (title, empty) = if restore_targets.is_some() {
+                    ("\u{f2d0}  RESTORE MINIMIZED WINDOW", "  No matching minimized windows")
+                } else {
+                    match super::launcher::parse_query(query) {
+                        QueryMode::Windows(_) => ("\u{f2d0}  WINDOWS", "  No matching windows"),
+                        QueryMode::Sessions(_) => ("AGENT SESSIONS", "  No matching agent sessions"),
+                        QueryMode::Settings(_) => ("SETTINGS", "  No matching settings"),
+                        QueryMode::Scenes(_) => ("WORK SCENES", "  No matching work scenes"),
+                        _ => ("\u{f135}  APPLICATIONS", if *indexing { "  Indexing applications…" } else { "  No matching applications" }),
+                    }
+                };
                 let slice = self.pointer_list_slice().expect("launcher list");
                 let start = slice.first;
                 // Row icons are resolved here, one visible row at a time, never
@@ -5517,15 +5535,7 @@ impl SystemUiState {
                 // keeps a `None` — the text row is exactly what it was.
                 let mut row_icons: Vec<Option<String>> = Vec::new();
                 let items: Vec<String> = if matches.is_empty() {
-                    vec![if restore_targets.is_some() {
-                        "  No matching minimized windows".into()
-                    } else if windows_only {
-                        "  No matching windows".into()
-                    } else if *indexing {
-                        "  Indexing applications…".into()
-                    } else {
-                        "  No matching applications".into()
-                    }]
+                    vec![empty.into()]
                 } else {
                     matches
                         .iter()
@@ -5562,9 +5572,9 @@ impl SystemUiState {
                                     ),
                                 );
                                 if entry.terminal {
-                                    format!("{}  \u{f120}", entry.name)
+                                    format!("{}  \u{f120}", entry.label())
                                 } else {
-                                    entry.name.clone()
+                                    entry.label().to_owned()
                                 }
                             }
                         })
@@ -5577,18 +5587,7 @@ impl SystemUiState {
                     total: matches.len(),
                 });
                 OverlayParts {
-                    title: if restore_targets.is_some() {
-                        "\u{f2d0}  RESTORE MINIMIZED WINDOW".into()
-                    } else if windows_only {
-                        "\u{f2d0}  WINDOWS".into()
-                    } else {
-                        match crate::jwm::features::launcher::parse_query(query) {
-                            crate::jwm::features::launcher::QueryMode::Sessions(_) => "AGENT SESSIONS".into(),
-                            crate::jwm::features::launcher::QueryMode::Settings(_) => "SETTINGS".into(),
-                            crate::jwm::features::launcher::QueryMode::Scenes(_) => "WORK SCENES".into(),
-                            _ => "\u{f135}  APPLICATIONS".into(),
-                        }
-                    },
+                    title: title.into(),
                     query: Some(query.clone()),
                     selected: slice.selected(*selected),
                     items,
@@ -5598,7 +5597,7 @@ impl SystemUiState {
                     hint: if restore_targets.is_some() {
                         "Click/Enter  restore    ↑/↓  select    Esc  cancel".into()
                     } else {
-                        "Enter  open    / windows    settings: controls    sessions: agents    Esc close"
+                        "Enter open   / windows   apps:   settings:   sessions:   scenes:   Ctrl+U clear"
                             .into()
                     },
                     scroll,
@@ -5994,57 +5993,7 @@ impl SystemUiState {
     fn refresh_matches(&mut self) {
         self.resume_keyboard_viewport();
         match self {
-            Self::Launcher {
-                query,
-                entries,
-                windows,
-                sessions,
-                scenes,
-                matches,
-                selected,
-                usage,
-                computed,
-                restore_targets,
-                ..
-            } => {
-                use crate::jwm::features::launcher;
-
-                *selected = 0;
-                let mode = if restore_targets.is_some() {
-                    launcher::QueryMode::Windows(query.trim().to_lowercase())
-                } else {
-                    launcher::parse_query(query)
-                };
-                // Arithmetic replaces the list rather than sharing it. A
-                // query with an operator in it is a question, not a search,
-                // and one Enter with one meaning beats two rows competing for
-                // it.
-                *computed = match &mode {
-                    launcher::QueryMode::Answer(value) => Some(launcher::format_result(*value)),
-                    _ => None,
-                };
-                let now = launcher::now_seconds();
-                let candidates: Vec<launcher::AppCandidate<'_>> = entries
-                    .iter()
-                    .map(|entry| launcher::AppCandidate {
-                        search: &entry.search,
-                        aliases: &entry.aliases,
-                        sort_key: &entry.sort_key,
-                        usage: usage.score(&entry.name, now),
-                    })
-                    .collect();
-                // Every ordering rule — what was typed first, then windows
-                // before applications on a tie, then history — lives in the
-                // ranker, where it is a unit test rather than a live session.
-                *matches = launcher::rank_rows(&mode, &candidates, windows);
-                if restore_targets.is_none() {
-                    let mut session_rows = launcher::session_rows(&mode, sessions);
-                    session_rows.extend(launcher::scene_rows(&mode, scenes));
-                    session_rows.append(matches);
-                    session_rows.truncate(128);
-                    *matches = session_rows;
-                }
-            }
+            Self::Launcher { .. } => self.refresh_launcher_matches(RefreshSource::Edit),
             Self::Info {
                 query,
                 lines,
@@ -6311,9 +6260,14 @@ fn discover_applications() -> Vec<LaunchEntry> {
     let home = dirs::home_dir();
     let data_dirs = std::env::var_os("XDG_DATA_DIRS");
     let roots = application_data_roots(data_home.as_deref(), home.as_deref(), data_dirs.as_deref());
+    let locales = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
+        .map(|locale| desktop_locale_order(&locale))
+        .unwrap_or_default();
     let mut scan_budget = ApplicationScanBudget::default();
     for root in roots {
-        scan_desktop_dir(&root, &mut entries, &mut seen, &mut scan_budget);
+        scan_desktop_dir(&root, &mut entries, &mut seen, &mut scan_budget, &locales);
         if entries.len() >= MAX_DISCOVERED_APPLICATIONS {
             break;
         }
@@ -6414,6 +6368,7 @@ fn scan_desktop_dir(
     entries: &mut Vec<LaunchEntry>,
     seen: &mut HashSet<String>,
     budget: &mut ApplicationScanBudget,
+    locales: &[String],
 ) {
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -6459,7 +6414,7 @@ fn scan_desktop_dir(
             let mut has_entry = false;
             let mut name = None;
             let mut exec = None;
-            let mut aliases = Vec::new();
+            let mut labels = DesktopLabels::default();
             let mut startup_wm_class = None;
             let mut icon = None;
             let mut hidden = false;
@@ -6491,14 +6446,7 @@ fn scan_desktop_dir(
                     }
                     "Hidden" | "NoDisplay" if value == "true" => hidden = true,
                     "Terminal" if value == "true" => terminal = true,
-                    key if aliases.len() < MAX_DESKTOP_SEARCH_ALIASES => {
-                        if localized_desktop_key(key, "Name") {
-                            push_desktop_alias(&mut aliases, decode_desktop_string_escapes(value));
-                        } else if key == "Keywords" || localized_desktop_key(key, "Keywords") {
-                            push_desktop_keyword_aliases(&mut aliases, value);
-                        }
-                    }
-                    _ => {}
+                    _ => labels.collect(key, value, locales),
                 }
             }
             // Desktop IDs are relative paths with '/' replaced by '-'. An
@@ -6529,15 +6477,20 @@ fn scan_desktop_dir(
             if hidden || seen.contains(&name) {
                 continue;
             }
-            let command = expand_desktop_exec(&exec, &name, icon.as_deref(), Some(&path));
+            let (label, aliases) = labels.resolve(&name);
+            let command = expand_desktop_exec(&exec, &label, icon.as_deref(), Some(&path));
             if command.first().is_none_or(|program| program.is_empty()) {
                 continue;
             }
             // A malformed Exec still claims its desktop-file ID, but must not
             // hide a different, launchable entry with the same display name.
             seen.insert(name.clone());
-            let search = format!("{} {}", name.to_lowercase(), exec.to_lowercase());
+            let search = format!("{} {}", label.to_lowercase(), exec.to_lowercase());
             let mut entry = LaunchEntry::new(name, command, terminal, icon, search);
+            if label != entry.name {
+                entry.sort_key = label.to_lowercase();
+                entry.display_name = Some(label);
+            }
             entry.aliases = aliases;
             entry.desktop_id = desktop_id;
             entry.startup_wm_class = startup_wm_class;
@@ -6549,15 +6502,119 @@ fn scan_desktop_dir(
 // Bound per-keystroke work in addition to the catalog's existing byte budget.
 const MAX_DESKTOP_SEARCH_ALIASES: usize = 64;
 
-fn localized_desktop_key(key: &str, base: &str) -> bool {
-    key.strip_prefix(base)
-        .and_then(|suffix| suffix.strip_prefix('[')?.strip_suffix(']'))
-        .is_some_and(|locale| {
-            !locale.is_empty()
-                && locale
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.' | b'@'))
-        })
+fn valid_desktop_locale(locale: &str) -> bool {
+    (1..=128).contains(&locale.len())
+        && locale
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.' | b'@'))
+}
+
+/// Desktop Entry Specification §5. Drop the codeset and prefer a country
+/// match over a modifier match when the exact translation is absent.
+fn desktop_locale_order(locale: &str) -> Vec<String> {
+    if !valid_desktop_locale(locale) {
+        return Vec::new();
+    }
+    let (base, modifier) = locale.split_once('@').unwrap_or((locale, ""));
+    let base = base.split_once('.').map_or(base, |(base, _)| base);
+    let language = base.split_once('_').map_or(base, |(language, _)| language);
+    if matches!(language, "" | "C" | "POSIX") {
+        return Vec::new();
+    }
+    let mut order = Vec::with_capacity(4);
+    for prefix in [base, language] {
+        if !modifier.is_empty() {
+            order.push(format!("{prefix}@{modifier}"));
+        }
+        order.push(prefix.to_owned());
+        if base == language {
+            break;
+        }
+    }
+    order
+}
+
+/// Choose translations per field, independently of file order. A file with
+/// hundreds of translations may fill the alias budget before our locale.
+#[derive(Default)]
+struct DesktopLabels<'a> {
+    name: Option<(usize, &'a str)>,
+    generic: Option<(usize, &'a str)>,
+    keywords: Option<(usize, &'a str)>,
+    aliases: Vec<String>,
+}
+
+impl<'a> DesktopLabels<'a> {
+    fn collect(&mut self, key: &str, value: &'a str, locales: &[String]) {
+        let (field, rank) = match key.split_once('[') {
+            Some((field, suffix)) => {
+                let Some(locale) = suffix.strip_suffix(']').filter(|s| valid_desktop_locale(s))
+                else {
+                    return;
+                };
+                (field, locales.iter().position(|s| s == locale))
+            }
+            // Untranslated GenericName and Keywords are the last fallback
+            // if the requested language has no matching field.
+            None => (key, (!locales.is_empty()).then_some(locales.len())),
+        };
+        let selected = match field {
+            "Name" => &mut self.name,
+            "GenericName" => &mut self.generic,
+            "Keywords" => &mut self.keywords,
+            _ => return,
+        };
+        if let Some(rank) = rank
+            && selected.is_none_or(|(best, _)| rank < best)
+            && !value.trim().is_empty()
+        {
+            *selected = Some((rank, value));
+        }
+        if self.aliases.len() < MAX_DESKTOP_SEARCH_ALIASES {
+            if field == "Keywords" {
+                push_desktop_keyword_aliases(&mut self.aliases, value);
+            } else {
+                push_desktop_alias(&mut self.aliases, decode_desktop_string_escapes(value));
+            }
+        }
+    }
+
+    fn resolve(self, name: &str) -> (String, Vec<String>) {
+        let clean = |raw: &str| {
+            decode_desktop_string_escapes(raw).trim().replace(
+                |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'),
+                " ",
+            )
+        };
+        let fallback = clean(name);
+        let label = self
+            .name
+            .map(|(_, raw)| clean(raw))
+            .filter(|s| !s.is_empty());
+        let mut preferred = Vec::new();
+        if label.as_ref().is_some_and(|s| s != &fallback) {
+            push_desktop_alias(&mut preferred, fallback.clone());
+        }
+        if let Some((_, generic)) = self.generic {
+            push_desktop_alias(&mut preferred, decode_desktop_string_escapes(generic));
+        }
+        if let Some((_, keywords)) = self.keywords {
+            push_desktop_keyword_aliases(&mut preferred, keywords);
+        }
+        let label = label.unwrap_or(fallback);
+        if preferred.is_empty() {
+            return (label, self.aliases);
+        }
+        let mut aliases = self.aliases;
+        let primary = label.to_lowercase();
+        aliases.retain(|s| s != &primary && !preferred.contains(s));
+        preferred.extend(
+            aliases
+                .into_iter()
+                .take(MAX_DESKTOP_SEARCH_ALIASES - preferred.len()),
+        );
+        (label, preferred)
+    }
 }
 
 fn push_desktop_alias(aliases: &mut Vec<String>, value: String) {
@@ -7235,6 +7292,43 @@ mod tests {
                 .collect::<Vec<_>>()
                 .into(),
             message: "ready".into(),
+        }
+    }
+
+    #[test]
+    fn word_edit_refreshes_info_wallpaper_and_media_results() {
+        use crate::jwm::features::media_library::MediaKind;
+
+        let history = clipboard_history(&[]);
+        let catalog = media_catalog(&["Indigo River"]);
+        for mut panel in [
+            SystemUiState::info("KEYS", vec!["Indigo River".into()]),
+            SystemUiState::wallpaper_picker(&["/walls/Indigo River.png".into()], "", "/walls"),
+            SystemUiState::media_library(MediaKind::Music, Some(&catalog), false),
+            SystemUiState::media_library(MediaKind::Video, Some(&catalog), false),
+        ] {
+            for ch in "indigo missing".chars() {
+                panel.push_char(ch);
+            }
+            assert!(!panel.overlay_text().contains("Indigo"));
+            panel.delete_search_word(&history);
+            assert_eq!(panel.search_query(), Some("indigo "));
+            assert!(panel.overlay_text().contains("Indigo"));
+        }
+    }
+
+    #[test]
+    fn word_edit_excludes_lock_and_passphrase_fields() {
+        let history = clipboard_history(&[]);
+        let mut wifi_picker = SystemUiState::wifi_picker("");
+        wifi_picker.set_wifi_networks(&[wifi("Cafe", false)]);
+        wifi_picker.prompt_wifi_passphrase();
+        for mut panel in [SystemUiState::lock(), wifi_picker] {
+            panel.push_char('x');
+            assert_eq!(panel.search_query(), None);
+            let before = panel.overlay_parts();
+            panel.delete_search_word(&history);
+            assert_eq!(panel.overlay_parts(), before);
         }
     }
 
@@ -10239,6 +10333,7 @@ mod tests {
             &mut entries,
             &mut HashSet::new(),
             &mut ApplicationScanBudget::default(),
+            &[],
         );
         assert_eq!(entries.len(), 1);
         assert_eq!(
@@ -10265,6 +10360,7 @@ mod tests {
             &mut entries,
             &mut HashSet::new(),
             &mut ApplicationScanBudget::default(),
+            &[],
         );
         assert_eq!(entries.len(), 2);
         let entries: Arc<[LaunchEntry]> = entries.into();
@@ -10289,6 +10385,78 @@ mod tests {
             assert_eq!(choice.id, name, "query {query:?}");
             assert_eq!(choice.command, [executable, "--"], "query {query:?}");
             assert!(!choice.terminal);
+        }
+    }
+
+    #[test]
+    fn desktop_locales_ignore_codesets_and_prefer_country_to_modifier() {
+        assert_eq!(
+            desktop_locale_order("sr_RS.UTF-8@latin"),
+            ["sr_RS@latin", "sr_RS", "sr@latin", "sr"]
+        );
+        assert_eq!(desktop_locale_order("ca@valencia"), ["ca@valencia", "ca"]);
+        assert_eq!(desktop_locale_order("zh_CN.UTF-8"), ["zh_CN", "zh"]);
+        for locale in ["C.UTF-8", "POSIX", "", "bad]", &"a".repeat(129)] {
+            assert!(desktop_locale_order(locale).is_empty());
+        }
+    }
+
+    #[test]
+    fn desktop_labels_select_each_translation_even_after_the_alias_limit() {
+        let locales = desktop_locale_order("zh_CN.UTF-8");
+        let keywords = (0..MAX_DESKTOP_SEARCH_ALIASES)
+            .map(|i| format!("other{i};"))
+            .collect::<String>();
+        let mut labels = DesktopLabels::default();
+        labels.collect("Keywords[fr]", &keywords, &locales);
+        labels.collect("Name[zh_CN]", r"中文\n名称", &locales);
+        labels.collect("Name[zh]", "较低优先级", &locales);
+        labels.collect("GenericName[zh]", "图像查看器", &locales);
+        labels.collect("Keywords[zh]", "图形;", &locales);
+        labels.collect("Keywords[zh_CN]", r"照片;相册\;图库;", &locales);
+        let (label, aliases) = labels.resolve(r"Image\sViewer");
+        assert_eq!(label, "中文 名称");
+        assert_eq!(aliases.len(), MAX_DESKTOP_SEARCH_ALIASES);
+        assert_eq!(
+            &aliases[..4],
+            ["image viewer", "图像查看器", "照片", "相册;图库"]
+        );
+    }
+
+    #[test]
+    fn launcher_displays_and_expands_translations_without_changing_history_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "jwm-desktop-translations-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("tool.desktop"),
+            "[Desktop Entry]\nName=Original\nName[fr]=Éditeur\\s%k\nGenericName=Writer\nExec=tool %c\n",
+        )
+        .unwrap();
+        let mut entries = Vec::new();
+        scan_desktop_dir(
+            &root,
+            &mut entries,
+            &mut HashSet::new(),
+            &mut ApplicationScanBudget::default(),
+            &desktop_locale_order("fr_CA.UTF-8"),
+        );
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(entries[0].sort_key, "éditeur %k");
+        let entries: Arc<[LaunchEntry]> = entries.into();
+        for query in ["éditeur", "original", "writer"] {
+            let mut state = launcher_with(&[], "");
+            state.set_launcher_entries(Arc::clone(&entries));
+            for ch in query.chars() {
+                state.push_char(ch);
+            }
+            assert_eq!(state.overlay_parts().items[0], "Éditeur %k");
+            let choice = state.selected_launch().unwrap();
+            assert_eq!(choice.id, "Original");
+            assert_eq!(choice.command, ["tool", "Éditeur %k"]);
         }
     }
 
@@ -10321,6 +10489,7 @@ Keywords=action-only;
             &mut entries,
             &mut HashSet::new(),
             &mut ApplicationScanBudget::default(),
+            &[],
         );
         fs::remove_dir_all(root).unwrap();
         assert_eq!(entries.len(), 1);
@@ -10456,8 +10625,8 @@ Keywords=action-only;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         let mut budget = ApplicationScanBudget::default();
-        scan_desktop_dir(&user, &mut entries, &mut seen, &mut budget);
-        scan_desktop_dir(&system, &mut entries, &mut seen, &mut budget);
+        scan_desktop_dir(&user, &mut entries, &mut seen, &mut budget, &[]);
+        scan_desktop_dir(&system, &mut entries, &mut seen, &mut budget, &[]);
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         assert_eq!(
             entries
@@ -10558,6 +10727,7 @@ Keywords=action-only;
             &mut entries,
             &mut HashSet::new(),
             &mut ApplicationScanBudget::default(),
+            &[],
         );
         assert_eq!(entries.len(), 2);
         let notes = entries
@@ -10609,10 +10779,10 @@ Keywords=action-only;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         let mut budget = ApplicationScanBudget::default();
-        scan_desktop_dir(&user, &mut entries, &mut seen, &mut budget);
+        scan_desktop_dir(&user, &mut entries, &mut seen, &mut budget, &[]);
         assert!(entries.is_empty());
         assert!(seen.is_empty());
-        scan_desktop_dir(&system, &mut entries, &mut seen, &mut budget);
+        scan_desktop_dir(&system, &mut entries, &mut seen, &mut budget, &[]);
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         assert_eq!(
             entries
@@ -10653,7 +10823,7 @@ Keywords=action-only;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         let mut budget = ApplicationScanBudget::default();
-        scan_desktop_dir(&root, &mut entries, &mut seen, &mut budget);
+        scan_desktop_dir(&root, &mut entries, &mut seen, &mut budget, &[]);
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "Bounded App");
@@ -10763,7 +10933,7 @@ Keywords=action-only;
             matches: Vec::new(),
             selected: 0,
             usage: crate::jwm::features::launcher::UsageStore::default(),
-            computed: None,
+            inline: None,
             indexing: false,
             restore_targets: None,
         };
@@ -10829,7 +10999,7 @@ Keywords=action-only;
             matches: Vec::new(),
             selected: 0,
             usage: crate::jwm::features::launcher::UsageStore::parse(usage),
-            computed: None,
+            inline: None,
             indexing: false,
             restore_targets: None,
         };
@@ -11049,7 +11219,7 @@ Keywords=action-only;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         let mut budget = ApplicationScanBudget::default();
-        scan_desktop_dir(&root, &mut entries, &mut seen, &mut budget);
+        scan_desktop_dir(&root, &mut entries, &mut seen, &mut budget, &[]);
         std::fs::remove_dir_all(&root).unwrap();
 
         let icon_of = |name: &str| {
@@ -11105,7 +11275,7 @@ Keywords=action-only;
             matches: Vec::new(),
             selected: 0,
             usage: crate::jwm::features::launcher::UsageStore::default(),
-            computed: None,
+            inline: None,
             indexing: false,
             restore_targets: None,
         };
@@ -11461,6 +11631,121 @@ Keywords=action-only;
         assert!(rows.is_empty());
         assert!(row_icons.is_empty());
         assert_eq!(*selected, 0);
+    }
+
+    #[test]
+    fn launcher_command_has_one_click_target_and_no_hidden_window_or_session() {
+        let mut state = launcher_with_windows(
+            &[("editor", false)],
+            &[test_window("editor report", "editor")],
+            "",
+        );
+        state.set_agent_sessions(&serde_json::json!({"sessions":[
+            {"session_id":"agent","project_id":"editor report","revision":1}
+        ]}));
+        for ch in "editor report".chars() {
+            state.push_char(ch);
+        }
+        state.move_selection(1);
+        let parts = state.overlay_parts();
+        assert!(parts.title.contains("COMMAND"));
+        assert_eq!(parts.items.len(), 1);
+        assert_eq!(parts.selected, Some(0));
+        assert_eq!(parts.scroll, None);
+        assert_eq!(parts.icons, None);
+        assert_eq!(state.select_visible_row(0), Some(false));
+        assert_eq!(state.visible_row_target(1), None);
+        assert_eq!(state.launcher_command().unwrap(), ["editor", "report"]);
+        assert!(state.selected_window().is_none());
+        assert!(state.selected_agent_session().is_none());
+        assert!(state.selected_launch().is_none());
+
+        state.set_launcher_entries(Arc::from([]));
+        assert_eq!(state.launcher_command(), None);
+        assert_eq!(state.selected_window(), None);
+        assert_eq!(state.visible_row_target(0), None);
+        assert!(state.overlay_parts().items[0].contains("no longer available"));
+        state.backspace();
+        assert!(state.selected_agent_session().is_some());
+    }
+
+    #[test]
+    fn launcher_explicit_command_hints_never_activate_a_matching_window() {
+        for (query, hint) in [
+            (">", "Type a program"),
+            ("> editor '", "quoted"),
+            ("> editor \\", "escape"),
+            ("> missing", "not found"),
+        ] {
+            let mut state =
+                launcher_with_windows(&[("editor", false)], &[test_window(query, "editor")], "");
+            for ch in query.chars() {
+                state.push_char(ch);
+            }
+            let parts = state.overlay_parts();
+            assert!(parts.items[0].contains(hint), "{query}: {parts:?}");
+            assert_eq!(parts.selected, None);
+            assert!(state.launcher_command().is_none());
+            assert!(state.selected_window().is_none());
+            assert_eq!(state.select_visible_row(0), None);
+        }
+    }
+
+    #[test]
+    fn launcher_scoped_search_bypasses_command_recognition_and_other_providers() {
+        let mut state = launcher_with_windows(
+            &[("editor", false), ("Report Editor", false)],
+            &[test_window("editor report", "editor")],
+            "",
+        );
+        for ch in "应用：editor report".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.overlay_parts().items, ["Report Editor"]);
+        assert_eq!(state.selected_launch().unwrap().id, "Report Editor");
+        assert!(state.launcher_command().is_none());
+        state.show_agent_sessions();
+        assert_eq!(
+            state.overlay_parts().items,
+            ["  No matching agent sessions"]
+        );
+        assert!(state.selected_launch().is_none());
+        assert_eq!(state.visible_row_target(0), None);
+    }
+
+    #[test]
+    fn launcher_async_catalog_cannot_turn_a_window_selection_into_a_command() {
+        let mut state = launcher_with_windows(&[], &[test_window("editor report", "editor")], "");
+        for ch in "editor report".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.selected_window(), Some(42));
+        let entry = LaunchEntry::new(
+            "editor".into(),
+            vec!["editor".into()],
+            false,
+            None,
+            "editor".into(),
+        );
+        state.set_launcher_entries(Arc::from([entry]));
+        assert_eq!(state.selected_window(), Some(42));
+        assert!(state.launcher_command().is_none());
+        state.push_char('s');
+        assert_eq!(state.launcher_command().unwrap(), ["editor", "reports"]);
+    }
+
+    #[test]
+    fn launcher_removed_selection_stays_inactive_across_empty_and_repopulated_catalogs() {
+        let mut state = launcher_with(&[("original", false)], "");
+        state.set_launcher_entries(Arc::from([]));
+        for name in ["new", "another"] {
+            let entry = LaunchEntry::new(name.into(), vec![name.into()], false, None, name.into());
+            state.set_launcher_entries(Arc::from([entry]));
+            assert_eq!(state.overlay_parts().selected, None);
+            assert!(state.selected_launch().is_none());
+        }
+        state.page_selection(-1);
+        assert_eq!(state.selected_launch().unwrap().id, "another");
     }
 
     #[test]

@@ -428,20 +428,16 @@ impl Jwm {
         if self.features.system_ui.is_locked() || !self.features.monitor_lock.is_empty() {
             return Err("session_locked".into());
         }
+        if self.features.system_ui.is_restore_preview() {
+            return Err("restore_preview_active".into());
+        }
         if !self.features.system_ui.is_launcher() {
             self.app_launcher(backend, &WMArgEnum::Int(0))
                 .map_err(|error| error.to_string())?;
         }
         let snapshot = self.agent_sessions_snapshot();
         self.features.system_ui.set_agent_sessions(&snapshot);
-        if let super::system_ui::SystemUiState::Launcher { query, .. } =
-            &mut self.features.system_ui
-        {
-            query.clear();
-        }
-        for ch in "sessions:".chars() {
-            self.features.system_ui.push_char(ch);
-        }
+        self.features.system_ui.show_agent_sessions();
         self.mark_system_ui_dirty();
         Ok(())
     }

@@ -159,87 +159,6 @@ fn counter_ink(color: [u8; 4]) -> [f32; 4] {
     }
 }
 
-/// Parse direct launcher input when it is unambiguously a command.
-///
-/// Normal input requires both a known executable and at least one argument,
-/// preserving multi-word application searches. Prefixing the input with `>`
-/// explicitly selects command mode and also permits a single executable.
-fn parse_direct_launcher_command(
-    query: &str,
-    executable_available: impl Fn(&str) -> bool,
-) -> Option<Vec<String>> {
-    let trimmed = query.trim();
-    let (explicit, command_line) = match trimmed.strip_prefix('>') {
-        Some(rest) => (true, rest.trim_start()),
-        None => (false, trimmed),
-    };
-
-    // `/` is the launcher's window-search prefix. An absolute path remains
-    // available through explicit command mode: `> /path/to/program arg`.
-    if command_line.is_empty() || (!explicit && command_line.starts_with('/')) {
-        return None;
-    }
-
-    let command = crate::command_line::split_command_line(command_line).ok()?;
-    if command.is_empty() || (!explicit && command.len() < 2) {
-        return None;
-    }
-    executable_available(&command[0]).then_some(command)
-}
-
-fn is_executable_file(path: &std::path::Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn launcher_program_available(
-    program: &str,
-    entries: &[crate::jwm::features::system_ui::LaunchEntry],
-) -> bool {
-    if program.contains('/') {
-        return is_executable_file(std::path::Path::new(program));
-    }
-
-    entries.iter().any(|entry| {
-        entry.command.first().is_some_and(|candidate| {
-            candidate == program
-                || std::path::Path::new(candidate)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    == Some(program)
-        })
-    })
-}
-
-fn direct_command_from_launcher(
-    state: &crate::jwm::features::SystemUiState,
-) -> Option<Vec<String>> {
-    let crate::jwm::features::SystemUiState::Launcher { query, entries, .. } = state else {
-        return None;
-    };
-
-    if state.is_restore_preview() {
-        return None;
-    }
-    parse_direct_launcher_command(query, |program| {
-        launcher_program_available(program, entries)
-    })
-}
-
 /// What Escape does on the lock card that is on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LockEscape {
@@ -634,9 +553,12 @@ impl Jwm {
     }
 
     fn consume_system_ui_query_replace(&mut self) {
-        if !self.system_ui_query_replace {
-            return;
+        if self.system_ui_query_replace {
+            self.clear_system_ui_query();
         }
+    }
+
+    fn clear_system_ui_query(&mut self) {
         self.system_ui_query_replace = false;
         if self.features.system_ui.is_clipboard_picker() {
             self.features
@@ -731,21 +653,6 @@ impl Jwm {
             }
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
-            }
-            if direct_command_from_launcher(&self.features.system_ui).is_some() {
-                let typed = parts
-                    .query
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                parts.title = "\u{f120}  COMMAND".into();
-                parts.items = vec![format!("\u{f120}  Run command  {typed}")];
-                parts.selected = Some(0);
-                parts.hint = "Click/Enter  run command    Esc  close".into();
-                // One synthesised row replaces the match list, so whatever the
-                // launcher was scrolled to no longer describes what is drawn.
-                parts.scroll = None;
             }
             let [brightness_rail, volume_rail] = if self.features.system_ui.is_control_center() {
                 use crate::jwm::features::ControlKind;
@@ -2347,7 +2254,16 @@ impl Jwm {
             }
             return Ok(true);
         }
-        if let Some(command) = direct_command_from_launcher(&self.features.system_ui) {
+        if self.features.system_ui.invalidate_missing_launcher_path() {
+            self.sync_system_ui(backend);
+            return Ok(true);
+        }
+        if let Some(command) = self
+            .features
+            .system_ui
+            .launcher_command()
+            .map(<[String]>::to_vec)
+        {
             let id = command[0].clone();
             self.features.system_ui.note_launch(&id);
             log::info!("Launcher: running {id}");
@@ -2424,13 +2340,8 @@ impl Jwm {
             self.sync_system_ui(backend);
             return Ok(());
         }
-        let direct_command_row =
-            row == 0 && direct_command_from_launcher(&self.features.system_ui).is_some();
         let Some(changed) = self.features.system_ui.select_visible_row(row) else {
-            if !direct_command_row {
-                return Ok(());
-            }
-            return self.activate_launcher_selection(backend).map(|_| ());
+            return Ok(());
         };
         if changed {
             self.sync_system_ui(backend);
@@ -3369,6 +3280,25 @@ impl Jwm {
                     return Ok(());
                 }
                 self.sync_system_ui(backend);
+                return Ok(());
+            }
+            // Configured panel toggles have priority. A word edit repeats
+            // like BackSpace, but an empty field consumes the shortcut
+            // without typing a letter or rebuilding the results.
+            if clean_state == Mods::CONTROL
+                && matches!(keysym, keys::KEY_BackSpace | keys::KEY_w | keys::KEY_u)
+                && let Some(query) = self.features.system_ui.search_query()
+            {
+                if !query.is_empty() {
+                    if self.system_ui_query_replace || keysym == keys::KEY_u {
+                        self.clear_system_ui_query();
+                    } else {
+                        self.features
+                            .system_ui
+                            .delete_search_word(&self.features.clipboard);
+                    }
+                    self.sync_system_ui(backend);
+                }
                 return Ok(());
             }
             // Common list navigation works the same in the launcher, Shell
@@ -5198,10 +5128,7 @@ impl Jwm {
 #[cfg(test)]
 mod tests {
     use super::eva_doctor_argv;
-    use super::{
-        LockEscape, choose_system_ui_viewport, direct_command_from_launcher, lock_escape,
-        parse_direct_launcher_command,
-    };
+    use super::{LockEscape, choose_system_ui_viewport, lock_escape};
     use crate::Jwm;
     use crate::backend::api::{
         Backend, BackendDiagnostics, Capabilities, CloseResult, ColorAllocator,
@@ -6600,6 +6527,88 @@ mod tests {
     }
 
     #[test]
+    fn search_shortcuts_repeat_by_word_and_respect_query_selection() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = repeat_test_launcher();
+        for ch in "first\u{3000}第二  third  ".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        for (key, repeat, expected) in [
+            (keys::KEY_BackSpace, false, "first\u{3000}第二  "),
+            (keys::KEY_BackSpace, true, "first\u{3000}"),
+            (keys::KEY_w, false, ""),
+            (keys::KEY_w, true, ""),
+            (keys::KEY_u, false, ""),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::CONTROL, repeat);
+            assert_eq!(jwm.features.system_ui.search_query(), Some(expected));
+        }
+        for (key, select) in [(keys::KEY_u, false), (keys::KEY_w, true)] {
+            for ch in "clear both".chars() {
+                jwm.features.system_ui.push_char(ch);
+            }
+            if select {
+                jwm.arm_system_ui_query_replace();
+            }
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::CONTROL, false);
+            assert_eq!(jwm.features.system_ui.search_query(), Some(""));
+            assert!(!jwm.system_ui_query_replace);
+        }
+    }
+
+    #[test]
+    fn configured_panel_toggle_precedes_word_deletion_even_on_repeat() {
+        use crate::jwm::types::WMKey;
+
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = repeat_test_launcher();
+        jwm.features.system_ui.push_char('a');
+        jwm.key_bindings = vec![
+            WMKey::new(
+                Mods::CONTROL,
+                keys::KEY_w,
+                Some(Jwm::app_launcher),
+                WMArgEnum::Int(0),
+            )
+            .with_repeatable(false),
+        ];
+        input.select(keys::KEY_w);
+        jwm.on_key_press_internal_with_repeat(&mut backend, 1, Mods::CONTROL.bits(), true)
+            .unwrap();
+        assert_eq!(jwm.features.system_ui.search_query(), Some("a"));
+        jwm.on_key_press_internal(&mut backend, 1, Mods::CONTROL.bits())
+            .unwrap();
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn clipboard_word_edit_rebuilds_results_and_preserves_clear_confirmation() {
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        for ch in "cd nothing".chars() {
+            jwm.features
+                .system_ui
+                .push_clipboard_query(ch, &jwm.features.clipboard);
+        }
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), None);
+        input.select(keys::KEY_w);
+        jwm.on_key_press_internal(&mut backend, 1, Mods::CONTROL.bits())
+            .unwrap();
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("cd "));
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(1));
+        assert!(jwm.features.system_ui.request_clipboard_clear(3));
+        input.select(keys::KEY_u);
+        jwm.on_key_press_internal(&mut backend, 1, Mods::CONTROL.bits())
+            .unwrap();
+        assert!(jwm.features.system_ui.clipboard_clear_pending());
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("cd "));
+        jwm.features.system_ui.cancel_clipboard_clear();
+        jwm.on_key_press_internal(&mut backend, 1, Mods::CONTROL.bits())
+            .unwrap();
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some(""));
+        assert_eq!(jwm.features.clipboard.len(), 3);
+    }
+
+    #[test]
     fn clipboard_typing_letters_spaces_and_modified_letters_never_deletes_history() {
         let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
         for ch in "cd documents".chars() {
@@ -7368,10 +7377,31 @@ mod tests {
             matches: Vec::new(),
             selected: 0,
             usage: Default::default(),
-            computed: None,
+            inline: None,
             indexing: false,
             restore_targets: None,
         }
+    }
+
+    #[test]
+    fn launcher_rechecks_a_deleted_command_path_before_activation() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("temporary-tool");
+        std::fs::write(&program, b"").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        jwm.features.system_ui = repeat_test_launcher();
+        for ch in format!(r#"> "{}""#, program.display()).chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        assert!(jwm.features.system_ui.launcher_command().is_some());
+        std::fs::remove_file(program).unwrap();
+        assert!(jwm.activate_launcher_selection(&mut backend).unwrap());
+        let parts = jwm.features.system_ui.overlay_parts();
+        assert_eq!(parts.selected, None);
+        assert!(parts.items[0].contains("no longer available"));
+        assert!(jwm.features.system_ui.launcher_command().is_none());
     }
 
     #[test]
@@ -7381,7 +7411,7 @@ mod tests {
         for ch in "> sh -c true".chars() {
             state.push_char(ch);
         }
-        assert!(direct_command_from_launcher(&state).is_none());
+        assert!(state.launcher_command().is_none());
     }
 
     #[test]
@@ -9054,41 +9084,6 @@ mod tests {
         assert_eq!(
             (changes.x, changes.y, changes.height),
             (Some(work.x + 100), Some(filled_y), Some(filled_h as u32))
-        );
-    }
-
-    #[test]
-    fn launcher_composite_command_preserves_quoted_arguments() {
-        assert_eq!(
-            parse_direct_launcher_command("flameshot gui --path '/tmp/capture area'", |program| {
-                program == "flameshot"
-            },),
-            Some(vec![
-                "flameshot".into(),
-                "gui".into(),
-                "--path".into(),
-                "/tmp/capture area".into(),
-            ])
-        );
-    }
-
-    #[test]
-    fn launcher_unknown_command_remains_a_search() {
-        assert_eq!(
-            parse_direct_launcher_command("not-a-program gui", |_| false),
-            None
-        );
-    }
-
-    #[test]
-    fn explicit_command_prefix_allows_one_program() {
-        assert_eq!(
-            parse_direct_launcher_command("> flameshot", |program| program == "flameshot"),
-            Some(vec!["flameshot".into()])
-        );
-        assert_eq!(
-            parse_direct_launcher_command("flameshot", |program| program == "flameshot"),
-            None
         );
     }
 

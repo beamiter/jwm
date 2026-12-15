@@ -616,38 +616,36 @@ impl AgentEntry {
 
 /// Match a prebuilt, bounded index. No provider calls or filesystem access.
 pub fn session_rows(mode: &QueryMode, sessions: &[AgentEntry]) -> Vec<LauncherRow> {
+    if sessions.is_empty() {
+        return Vec::new();
+    }
     let needle = match mode {
         QueryMode::Sessions(needle) => needle,
         QueryMode::Search(needle) if !needle.is_empty() && !needle.starts_with('>') => needle,
         _ => return Vec::new(),
     };
+    let query = SearchQuery::new(needle);
     let mut matches: Vec<_> = sessions
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            let mut best = None;
-            for text in entry.search_fields() {
-                if let Some(score) = fuzzy_score(text.as_ref(), needle) {
-                    best = Some(best.map_or(score, |previous: usize| previous.max(score)));
-                    // A substring at byte zero is the maximum possible score;
-                    // remaining fields cannot change this entry's ranking.
-                    if score == usize::MAX {
-                        break;
-                    }
-                }
-            }
-            best.map(|score| (index, score))
+            let fields = entry.search_fields();
+            query
+                .score(fields.iter().map(|s| s.as_ref()), &[])
+                .map(|score| (index, score))
         })
         .collect();
-    matches.sort_by_key(|(index, score)| (Reverse(*score), &sessions[*index].session_id));
+    sort_best(&mut matches, |index| &sessions[index].session_id);
     matches
         .into_iter()
-        .take(128)
         .map(|(index, _)| LauncherRow::Session(index))
         .collect()
 }
 
 pub fn scene_rows(mode: &QueryMode, scenes: &[super::workscenes::Workscene]) -> Vec<LauncherRow> {
+    if scenes.is_empty() {
+        return Vec::new();
+    }
     let needle = match mode {
         QueryMode::Scenes(needle) => needle,
         QueryMode::Search(needle) if needle.chars().count() >= 2 && !needle.starts_with('>') => {
@@ -655,12 +653,16 @@ pub fn scene_rows(mode: &QueryMode, scenes: &[super::workscenes::Workscene]) -> 
         }
         _ => return Vec::new(),
     };
+    let query = SearchQuery::new(needle);
     let mut matches: Vec<_> = scenes
         .iter()
-        .take(128)
+        .take(MAX_RESULTS)
         .enumerate()
         .filter_map(|(index, scene)| {
-            fuzzy_score(&scene.name.to_lowercase(), needle).map(|score| (index, score))
+            let name = scene.name.to_lowercase();
+            query
+                .score(std::iter::once(name.as_str()), &[])
+                .map(|score| (index, score))
         })
         .collect();
     matches.sort_by_key(|(index, score)| (Reverse(*score), &scenes[*index].name));
@@ -669,6 +671,9 @@ pub fn scene_rows(mode: &QueryMode, scenes: &[super::workscenes::Workscene]) -> 
         .map(|(index, _)| LauncherRow::Scene(index))
         .collect()
 }
+
+/// Maximum number of rows returned by the launcher, across all providers.
+pub(super) const MAX_RESULTS: usize = 128;
 
 /// A row of the merged list: an index into the windows, or into the
 /// applications.
@@ -688,6 +693,8 @@ pub enum LauncherRow {
 pub enum QueryMode {
     /// Arithmetic: the answer replaces the list.
     Answer(f64),
+    /// Explicit application search, including names that resemble expressions.
+    Apps(String),
     /// A leading slash: open windows only, matched on the rest.
     Windows(String),
     /// Explicit provider filter; existing slash and command prefixes stay intact.
@@ -702,19 +709,14 @@ pub enum QueryMode {
 #[must_use]
 pub fn parse_query(query: &str) -> QueryMode {
     let trimmed = query.trim();
-    for prefix in ["scenes:", "scene:", "场景:", "场景："] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return QueryMode::Scenes(rest.trim().to_lowercase());
-        }
-    }
-    for prefix in ["sessions:", "session:", "agent:", "会话:", "会话："] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return QueryMode::Sessions(rest.trim().to_lowercase());
-        }
-    }
-    for prefix in ["settings:", "setting:", "设置:", "设置："] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return QueryMode::Settings(rest.trim().to_lowercase());
+    if let Some((prefix, rest)) = trimmed.split_once([':', '：']) {
+        let needle = || rest.trim().to_lowercase();
+        match prefix.to_ascii_lowercase().as_str() {
+            "apps" | "app" | "应用" => return QueryMode::Apps(needle()),
+            "scenes" | "scene" | "场景" => return QueryMode::Scenes(needle()),
+            "sessions" | "session" | "agent" | "会话" => return QueryMode::Sessions(needle()),
+            "settings" | "setting" | "设置" => return QueryMode::Settings(needle()),
+            _ => {}
         }
     }
     if let Some(value) = evaluate(query) {
@@ -726,43 +728,122 @@ pub fn parse_query(query: &str) -> QueryMode {
     }
 }
 
-/// How well a window matches, taking the best of its title, class and
-/// instance.
-///
-/// The three are scored separately and never concatenated: a haystack of
-/// `"github firefox"` would let `foxgithub` match something that is in
-/// neither field.
-fn window_score(entry: &WindowEntry, needle: &str) -> Option<usize> {
-    [&entry.title, &entry.class, &entry.instance]
-        .into_iter()
-        .filter_map(|field| fuzzy_score(&field.to_lowercase(), needle))
-        .max()
+/// Preserve the original phrase and subsequence ordering. Matching all
+/// words independently sits between these two cases, so an alias containing
+/// the entire query still outranks scattered words in a name.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum MatchScore {
+    Subsequence(usize),
+    Words(Reverse<usize>),
+    Alias(usize),
+    Literal(usize),
 }
 
-fn app_score(entry: &AppCandidate<'_>, needle: &str) -> Option<usize> {
-    let primary = fuzzy_score(entry.search, needle);
-    // A literal match in the established name or command keeps its original
-    // ranking. An alias may beat a subsequence, but never a literal name or
-    // window match. Score fields independently rather than matching across
-    // the boundary between two unrelated translations or keywords.
-    const ALIAS_BAND: usize = usize::MAX / 2;
-    if needle.is_empty() || primary.is_some_and(|score| score > ALIAS_BAND) {
-        return primary;
+struct SearchQuery<'a> {
+    phrase: &'a str,
+    words: Vec<&'a str>,
+}
+
+impl<'a> SearchQuery<'a> {
+    fn new(phrase: &'a str) -> Self {
+        // Tokenize once per provider, never per row. Single-token searches
+        // and command lines keep the original behavior without allocating.
+        let mut words = Vec::new();
+        if !phrase.starts_with('>') && phrase.contains(char::is_whitespace) {
+            words.extend(phrase.split_whitespace());
+            // Try the most selective terms first and skip repeated scans.
+            words.sort_unstable_by_key(|word| (Reverse(word.len()), *word));
+            words.dedup();
+        }
+        Self { phrase, words }
     }
-    let alias = entry
-        .aliases
-        .iter()
-        .filter_map(|field| {
-            fuzzy_score(field, needle).map(|score| {
-                if score > ALIAS_BAND {
-                    score.saturating_sub(ALIAS_BAND).min(ALIAS_BAND)
-                } else {
-                    score.saturating_sub(1)
+
+    /// All fields are lowercased. A term must be present in a single field,
+    /// even when another term matches elsewhere on the same row.
+    fn score<'s>(
+        &self,
+        fields: impl Iterator<Item = &'s str> + Clone,
+        aliases: &'s [String],
+    ) -> Option<MatchScore> {
+        if self.phrase.is_empty() {
+            return Some(MatchScore::Subsequence(0));
+        }
+        let mut best = None;
+        for field in fields.clone() {
+            if let Some(score) = fuzzy_score(field, self.phrase) {
+                if score == usize::MAX {
+                    return Some(MatchScore::Literal(score));
                 }
-            })
-        })
-        .max();
-    primary.max(alias)
+                best = best.max(Some(score));
+            }
+        }
+        // A substring score is usize::MAX minus a byte offset.
+        if let Some(score) = best.filter(|score| *score > usize::MAX / 2) {
+            return Some(MatchScore::Literal(score));
+        }
+        let mut best = best.map(MatchScore::Subsequence);
+        for alias in aliases {
+            if let Some(score) = fuzzy_score(alias, self.phrase) {
+                // Keep the alias tie at offsets zero and one. A scattered
+                // alias match loses one point to the same match in a name.
+                let rank = if score > usize::MAX / 2 {
+                    MatchScore::Alias(score.min(usize::MAX - 1))
+                } else {
+                    MatchScore::Subsequence(score.saturating_sub(1))
+                };
+                best = best.max(Some(rank));
+            }
+        }
+        if self.words.is_empty() || matches!(best, Some(MatchScore::Alias(_))) {
+            return best;
+        }
+        // Prefer earlier occurrences, independent of the order typed. Long
+        // client-controlled titles must never overflow the position sum.
+        let mut position = 0usize;
+        for word in &self.words {
+            let Some(offset) = fields
+                .clone()
+                .chain(aliases.iter().map(String::as_str))
+                .filter_map(|field| field.find(word))
+                .min()
+            else {
+                return best;
+            };
+            position = position.saturating_add(offset);
+        }
+        Some(MatchScore::Words(Reverse(position)))
+    }
+
+    fn window_score(&self, entry: &WindowEntry) -> Option<MatchScore> {
+        let fields = [&entry.title, &entry.class, &entry.instance].map(|s| s.to_lowercase());
+        self.score(fields.iter().map(String::as_str), &[])
+    }
+
+    fn app_score(&self, entry: &AppCandidate<'_>) -> Option<MatchScore> {
+        // An alias could supply a missing term. For the common single-field
+        // case, a missing byte rules out both word and subsequence matching
+        // before either has to scan the entire command.
+        let required = self.words.first().copied().unwrap_or(self.phrase);
+        if entry.aliases.is_empty()
+            && let Some(byte) = required.as_bytes().first()
+            && !entry.search.as_bytes().contains(byte)
+        {
+            return None;
+        }
+        self.score(std::iter::once(entry.search), entry.aliases)
+    }
+}
+
+/// Select only the rows that can survive the final merge. The input index
+/// breaks exact ties so partial selection preserves MRU and catalog order
+/// even when the result limit splits a group of equally ranked entries.
+fn sort_best<K: Ord>(rows: &mut Vec<(usize, MatchScore)>, tie_breaker: impl Fn(usize) -> K) {
+    let key = |&(index, score): &(usize, MatchScore)| (Reverse(score), tie_breaker(index), index);
+    if rows.len() > MAX_RESULTS {
+        rows.select_nth_unstable_by_key(MAX_RESULTS, key);
+        rows.truncate(MAX_RESULTS);
+    }
+    rows.sort_unstable_by_key(key);
 }
 
 /// Rank open windows and applications into one list.
@@ -789,45 +870,46 @@ pub fn rank_rows(
     windows: &[WindowEntry],
 ) -> Vec<LauncherRow> {
     let (needle, want_apps, want_windows) = match mode {
-        QueryMode::Answer(_) => return Vec::new(),
-        QueryMode::Windows(needle) => (needle.as_str(), false, true),
-        QueryMode::Settings(needle) | QueryMode::Sessions(needle) | QueryMode::Scenes(needle) => {
-            (needle.as_str(), false, false)
+        QueryMode::Answer(_) | QueryMode::Scenes(_) | QueryMode::Sessions(_) => return Vec::new(),
+        QueryMode::Apps(needle) => (needle.as_str(), true, false),
+        // A bare slash asks for the caller's exact MRU order.
+        QueryMode::Windows(needle) if needle.is_empty() => {
+            return (0..windows.len().min(MAX_RESULTS))
+                .map(LauncherRow::Window)
+                .collect();
         }
+        QueryMode::Windows(needle) => (needle.as_str(), false, true),
+        QueryMode::Settings(needle) => (needle.as_str(), false, false),
         QueryMode::Search(needle) => (needle.as_str(), true, !needle.is_empty()),
     };
 
-    let mut ranked_windows: Vec<(usize, usize)> = if want_windows {
+    let query = SearchQuery::new(needle);
+    let mut ranked_windows: Vec<_> = if want_windows {
         windows
             .iter()
             .enumerate()
-            .filter_map(|(index, entry)| window_score(entry, needle).map(|score| (index, score)))
+            .filter_map(|(index, entry)| query.window_score(entry).map(|score| (index, score)))
             .collect()
     } else {
         Vec::new()
     };
-    // A stable sort, so equal scores keep the caller's order.
-    ranked_windows.sort_by_key(|&(_, score)| Reverse(score));
+    sort_best(&mut ranked_windows, |_| ());
 
-    let mut ranked_apps: Vec<(usize, usize)> = if want_apps {
+    let mut ranked_apps: Vec<_> = if want_apps {
         apps.iter()
             .enumerate()
-            .filter_map(|(index, app)| app_score(app, needle).map(|score| (index, score)))
+            .filter_map(|(index, app)| query.app_score(app).map(|score| (index, score)))
             .collect()
     } else {
         Vec::new()
     };
-    ranked_apps.sort_by_key(|&(index, score)| {
-        (
-            Reverse(score),
-            Reverse(apps[index].usage),
-            apps[index].sort_key,
-        )
+    sort_best(&mut ranked_apps, |index| {
+        (Reverse(apps[index].usage), apps[index].sort_key)
     });
 
-    let mut rows = Vec::with_capacity(ranked_windows.len() + ranked_apps.len());
+    let mut rows = Vec::with_capacity((ranked_windows.len() + ranked_apps.len()).min(MAX_RESULTS));
     let (mut window_at, mut app_at) = (0, 0);
-    while window_at < ranked_windows.len() || app_at < ranked_apps.len() {
+    while rows.len() < MAX_RESULTS {
         let window = ranked_windows.get(window_at);
         let app = ranked_apps.get(app_at);
         let take_window = match (window, app) {
@@ -844,6 +926,9 @@ pub fn rank_rows(
             rows.push(LauncherRow::App(ranked_apps[app_at].0));
             app_at += 1;
         }
+    }
+    if rows.len() == MAX_RESULTS {
+        return rows;
     }
     if matches!(mode, QueryMode::Settings(_))
         || matches!(mode, QueryMode::Search(needle) if needle.chars().count() >= 2 && !needle.starts_with('>'))
@@ -870,10 +955,8 @@ pub fn rank_rows(
                     }
                     super::shell_hub::ShellHubRoute::Applications => unreachable!(),
                 };
-                keywords
-                    .split_whitespace()
-                    .filter_map(|word| fuzzy_score(word, needle))
-                    .max()
+                query
+                    .score(keywords.split_whitespace(), &[])
                     .map(|score| (route, score))
             })
             .collect();
@@ -881,11 +964,10 @@ pub fn rank_rows(
         rows.extend(
             settings
                 .into_iter()
+                .take(MAX_RESULTS - rows.len())
                 .map(|(route, _)| LauncherRow::Setting(route)),
         );
     }
-    // Bound the result payload independently of provider index size.
-    rows.truncate(128);
     rows
 }
 
@@ -1412,6 +1494,69 @@ mod tests {
         assert!(matches!(parse_query("2+2"), QueryMode::Answer(4.0)));
     }
 
+    fn scene(name: &str) -> super::super::workscenes::Workscene {
+        super::super::workscenes::Workscene {
+            name: name.into(),
+            outputs: Vec::new(),
+            sessions: Vec::new(),
+            applications: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn apps_prefix_limits_the_list_and_keeps_the_rest_literal() {
+        let apps = [app("theme", "theme", 0)];
+        let windows = [window(1, "Theme", "settings")];
+        let sessions = AgentEntry::from_snapshot(&serde_json::json!({"sessions":[{
+            "session_id":"theme", "revision":1
+        }]}));
+        let scenes = [scene("Theme")];
+        for prefix in ["apps:", "App:", "APPS：", "应用:", "应用："] {
+            let mode = parse_query(&format!("  {prefix} Theme "));
+            assert_eq!(mode, QueryMode::Apps("theme".into()));
+            assert_eq!(rank_rows(&mode, &apps, &windows), [LauncherRow::App(0)]);
+            assert!(session_rows(&mode, &sessions).is_empty());
+            assert!(scene_rows(&mode, &scenes).is_empty());
+        }
+        for rest in ["", "1+1", "/editor", "settings: theme", "> foo"] {
+            assert_eq!(
+                parse_query(&format!("apps:{rest}")),
+                QueryMode::Apps(rest.into())
+            );
+        }
+        assert_eq!(
+            parse_query("myapp:Theme"),
+            QueryMode::Search("myapp:theme".into())
+        );
+    }
+
+    #[test]
+    fn each_provider_accepts_unordered_terms_and_case_insensitive_prefixes() {
+        use super::super::shell_hub::ShellHubRoute;
+        for query in [
+            "SETTINGS: desktop Remote",
+            "设置： 远程 桌面",
+            "remote desktop",
+        ] {
+            assert_eq!(
+                rank_rows(&parse_query(query), &[], &[]),
+                [LauncherRow::Setting(ShellHubRoute::RemoteControl)]
+            );
+        }
+        let sessions = AgentEntry::from_snapshot(&serde_json::json!({"sessions":[{
+            "session_id":"alpha", "provider":"forge", "project_id":"jwm", "revision":1
+        }]}));
+        assert_eq!(
+            session_rows(&parse_query("Agent: JWM forge"), &sessions),
+            [LauncherRow::Session(0)]
+        );
+        let scenes = [scene("JWM 开发")];
+        assert_eq!(
+            scene_rows(&parse_query("Scenes: 开发 JWM"), &scenes),
+            [LauncherRow::Scene(0)]
+        );
+    }
+
     #[test]
     fn agent_search_cache_never_hides_edits_to_public_metadata() {
         let mut sessions = AgentEntry::from_snapshot(&serde_json::json!({"sessions":[{
@@ -1794,16 +1939,19 @@ mod tests {
             aliases: &aliases,
             ..app("gallery", "gallery", 0)
         };
-        assert!(app_score(&entry, "相册").is_some());
-        assert!(app_score(&entry, "册alias").is_none());
+        assert!(SearchQuery::new("相册").app_score(&entry).is_some());
+        assert!(SearchQuery::new("册alias").app_score(&entry).is_none());
         assert!(
-            app_score(&entry, "alias two")
-                < app_score(&app("real alias two", "real", 0), "alias two")
+            SearchQuery::new("alias two").app_score(&entry)
+                < SearchQuery::new("alias two").app_score(&app("real alias two", "real", 0))
         );
-        assert_eq!(app_score(&entry, ""), Some(0));
         assert_eq!(
-            app_score(&entry, "gallery"),
-            fuzzy_score("gallery", "gallery")
+            SearchQuery::new("").app_score(&entry),
+            Some(MatchScore::Subsequence(0))
+        );
+        assert_eq!(
+            SearchQuery::new("gallery").app_score(&entry),
+            fuzzy_score("gallery", "gallery").map(MatchScore::Literal)
         );
     }
 
@@ -1814,6 +1962,96 @@ mod tests {
             sort_key,
             usage,
         }
+    }
+
+    #[test]
+    fn all_terms_match_within_one_result_in_any_order() {
+        let mut entry = window(1, "GitHub", "FireFox");
+        entry.instance = "工作".into();
+        let windows = [entry, window(2, "GitHub", "Chromium")];
+        for text in [
+            "/GitHub Firefox",
+            "/fireFOX  github",
+            "工作　GitHub  Firefox",
+        ] {
+            assert_eq!(
+                rank_rows(&parse_query(text), &[], &windows),
+                [LauncherRow::Window(0)]
+            );
+        }
+        assert!(rank_rows(&parse_query("/firefox chromium"), &[], &windows).is_empty());
+        let aliases = ["图片".into(), "编辑器".into()];
+        let apps = [AppCandidate {
+            aliases: &aliases,
+            ..app("gallery", "gallery", 0)
+        }];
+        assert_eq!(
+            rank_rows(&parse_query("编辑器 图片 Gallery"), &apps, &[]),
+            [LauncherRow::App(0)]
+        );
+        assert!(rank_rows(&parse_query("片编 gallery"), &apps, &[]).is_empty());
+    }
+
+    #[test]
+    fn whole_phrases_outrank_separate_terms_then_subsequences_across_row_kinds() {
+        let aliases = ["studio visual".into()];
+        let apps = [
+            app("visual studio code", "visual studio code", 999),
+            AppCandidate {
+                aliases: &aliases,
+                ..app("editor", "editor", 0)
+            },
+            app("studio visual", "studio visual", 0),
+        ];
+        let windows = [
+            window(1, "st-udio vi-sual", ""),
+            window(2, "Visual", "Studio"),
+        ];
+        assert_eq!(
+            rank_rows(&parse_query("studio visual"), &apps, &windows),
+            [
+                LauncherRow::App(2),
+                LauncherRow::App(1),
+                LauncherRow::Window(1),
+                LauncherRow::App(0),
+                LauncherRow::Window(0)
+            ]
+        );
+    }
+
+    #[test]
+    fn bounded_ranking_matches_a_full_stable_sort_at_the_cutoff() {
+        let apps: Vec<_> = (0..MAX_RESULTS * 4)
+            .map(|i| {
+                let name = ["zeta", "alpha", "beta"][i % 3];
+                app("editor", name, (i % 5) as u32)
+            })
+            .collect();
+        let mut sorted: Vec<_> = (0..apps.len()).collect();
+        sorted.sort_by_key(|&i| (Reverse(apps[i].usage), apps[i].sort_key));
+        let mut windows = vec![window(1, "editor", ""); MAX_RESULTS * 2];
+        // The strongest match arrives last. All other matching windows
+        // tie and must keep the caller's order across the cutoff.
+        windows.push(window(2, "ditor", ""));
+        assert_eq!(
+            rank_rows(&parse_query("/"), &apps, &windows),
+            (0..MAX_RESULTS)
+                .map(LauncherRow::Window)
+                .collect::<Vec<_>>()
+        );
+        let mut expected = vec![LauncherRow::Window(windows.len() - 1)];
+        expected.extend((0..MAX_RESULTS - 1).map(LauncherRow::Window));
+        assert_eq!(rank_rows(&parse_query("ditor"), &apps, &windows), expected);
+
+        let windows = &windows[..12];
+        let mut expected: Vec<_> = (0..windows.len()).map(LauncherRow::Window).collect();
+        expected.extend(
+            sorted
+                .into_iter()
+                .take(MAX_RESULTS - windows.len())
+                .map(LauncherRow::App),
+        );
+        assert_eq!(rank_rows(&parse_query("editor"), &apps, windows), expected);
     }
 
     #[test]
@@ -1868,10 +2106,16 @@ mod tests {
     #[test]
     fn a_window_matches_by_class_and_never_across_two_fields() {
         let entry = window(1, "GitHub", "firefox");
-        assert!(window_score(&entry, "firefox").is_some(), "class");
-        assert!(window_score(&entry, "github").is_some(), "title");
+        assert!(
+            SearchQuery::new("firefox").window_score(&entry).is_some(),
+            "class"
+        );
+        assert!(
+            SearchQuery::new("github").window_score(&entry).is_some(),
+            "title"
+        );
         // Concatenating the fields into one haystack would invent this match.
-        assert!(window_score(&entry, "foxgithub").is_none());
+        assert!(SearchQuery::new("foxgithub").window_score(&entry).is_none());
     }
 
     #[test]

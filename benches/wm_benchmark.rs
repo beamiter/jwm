@@ -758,6 +758,51 @@ fn benchmark_wallpaper_selection(c: &mut Criterion) {
     group.finish();
 }
 
+// Exercise the ranker in isolation, without desktop discovery, session
+// snapshots or icon lookup. Use a permutation to avoid measuring a sort
+// implementation's already-sorted fast path.
+fn benchmark_launcher(c: &mut Criterion) {
+    use jwm::jwm::features::launcher::{AppCandidate, parse_query, rank_rows};
+    use std::hint::black_box;
+
+    let mut group = c.benchmark_group("Launcher ranking");
+    let names: Vec<_> = (0..4096)
+        .map(|i| format!("jwm app {:04}", i * 3583 % 4096))
+        .collect();
+    let aliases = ["editor".to_owned(), "文本编辑器".to_owned()];
+    for localized in [false, true] {
+        let apps: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| AppCandidate {
+                search: name,
+                aliases: if localized && i % 4 == 0 {
+                    &aliases
+                } else {
+                    &[]
+                },
+                sort_key: name,
+                usage: if i % 10 == 0 { (i % 50 + 1) as u32 } else { 0 },
+            })
+            .collect();
+        let catalog = if localized { "mixed" } else { "plain" };
+        for (case, query) in [
+            ("empty", ""),
+            ("prefix", "jwm"),
+            ("sparse", "11"),
+            ("reversed", "app jwm"),
+            ("localized", "编辑 jwm"),
+            ("miss", "no such app"),
+        ] {
+            let mode = parse_query(query);
+            group.bench_function(BenchmarkId::new(case, catalog), |b| {
+                b.iter(|| rank_rows(black_box(&mode), black_box(&apps), &[]));
+            });
+        }
+    }
+    group.finish();
+}
+
 // 注册所有基准测试
 criterion_group!(
     benches,
@@ -768,6 +813,7 @@ criterion_group!(
     benchmark_update_clients,
     benchmark_swap_clients,
     benchmark_scrolling_state_steady_sync,
-    benchmark_wallpaper_selection
+    benchmark_wallpaper_selection,
+    benchmark_launcher
 );
 criterion_main!(benches);

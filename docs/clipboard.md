@@ -7,7 +7,9 @@ puts the entry you choose back on the clipboard.
 | --- | --- |
 | `Up` / `Down` | move the selection |
 | type (including `c`, `d`, and spaces) | filter the list — case-insensitive substring on text, or tokens like `png` / dimensions for images |
-| `BackSpace` | edit the filter |
+| `BackSpace` | delete one character from the filter |
+| `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
+| `Ctrl+U` | clear the filter and show the full history |
 | `Enter` / keypad `Enter` / left click | copy the entry back |
 | `Delete` / middle click | forget the selected (or pointed) entry |
 | `Ctrl+Delete`, then `Enter` | confirm clearing the whole history, including filtered-out entries |
