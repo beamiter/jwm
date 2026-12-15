@@ -670,6 +670,8 @@ build_and_install_files() {
     install_system_binary "$PROJECT_ROOT/crates/jwm_files/scripts/jwm-files-default" /usr/local/bin
     sudo install -Dm644 "$PROJECT_ROOT/crates/jwm_files/data/org.jwm.Files.desktop" \
         /usr/local/share/applications/org.jwm.Files.desktop
+    sudo install -Dm644 "$PROJECT_ROOT/crates/jwm_files/data/org.jwm.Files.Knowledge.desktop" \
+        /usr/local/share/applications/org.jwm.Files.Knowledge.desktop
     if command -v update-desktop-database >/dev/null 2>&1; then
         sudo update-desktop-database /usr/local/share/applications || \
             warn "Files 已安装，桌面应用缓存更新失败；可稍后运行 update-desktop-database"

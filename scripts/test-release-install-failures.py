@@ -55,7 +55,7 @@ exec '{shutil.which(stage)}' "$@"
 # Fail after the upgrade backed up a newly managed helper and changed current:
 # restoring only the core executable is insufficient; retry must see the old
 # stable-path and backup journals exactly, without an orphan helper destination.
-for failed_leaf in ['jwm-remote','jwm-player','jwm-player.desktop','jwm-video.desktop','jwm-notes','jwm-image-viewer','org.jwm.Notes.desktop','org.jwm.ImageViewer.desktop','jwm-files','jwm-files-default','org.jwm.Files.desktop']:
+for failed_leaf in ['jwm-remote','jwm-player','jwm-player.desktop','jwm-video.desktop','jwm-notes','jwm-image-viewer','org.jwm.Notes.desktop','org.jwm.ImageViewer.desktop','jwm-files','jwm-files-default','org.jwm.Files.desktop','org.jwm.Files.Knowledge.desktop']:
  case=p/('extension-'+failed_leaf);root=case/'root';(root/'usr/local/bin').mkdir(parents=True)
  (root/'usr/local/bin/jwm-player').write_text('legacy-player\n')
  (root/'usr/local/bin/jwm-remote').write_text('legacy-remote\n')

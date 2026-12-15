@@ -148,6 +148,7 @@ valid_stable_path() {
         usr/local/share/applications/org.jwm.Notes.desktop|\
         usr/local/share/applications/org.jwm.ImageViewer.desktop|\
         usr/local/share/applications/org.jwm.Files.desktop|\
+        usr/local/share/applications/org.jwm.Files.Knowledge.desktop|\
         usr/local/share/doc/jwm)
             return 0
             ;;

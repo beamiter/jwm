@@ -34,6 +34,7 @@ cp "$ROOT/bridge/dist/jwm-player.desktop" "$ROOT/bridge/dist/jwm-video.desktop" 
 cp "$ROOT/crates/jwm_apps/dist/"*.desktop "$REPO/crates/jwm_apps/dist/"
 touch "$REPO/crates/jwm_apps/Cargo.toml" "$REPO/crates/jwm_files/Cargo.toml" "$REPO/crates/jwm_video/Cargo.toml"
 cp "$ROOT/crates/jwm_files/data/org.jwm.Files.desktop" "$REPO/crates/jwm_files/data/"
+cp "$ROOT/crates/jwm_files/data/org.jwm.Files.Knowledge.desktop" "$REPO/crates/jwm_files/data/"
 cp "$ROOT/crates/jwm_files/scripts/jwm-files-default" "$REPO/crates/jwm_files/scripts/"
 cat > "$TEST_ROOT/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
@@ -256,6 +257,7 @@ run_case() {
         grep -Fq "install -m755 $resolved/content-media/$mode/jwm-video /usr/local/bin/" "$CASE_DIR/system.log" || fail 'native Video binary missing'
         grep -Fq "install -m755 $REPO/crates/jwm_files/scripts/jwm-files-default /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Files default helper missing'
         grep -Fq "install -Dm644 $REPO/crates/jwm_files/data/org.jwm.Files.desktop /usr/local/share/applications/org.jwm.Files.desktop" "$CASE_DIR/system.log" || fail 'Files desktop entry missing'
+        grep -Fq "install -Dm644 $REPO/crates/jwm_files/data/org.jwm.Files.Knowledge.desktop /usr/local/share/applications/org.jwm.Files.Knowledge.desktop" "$CASE_DIR/system.log" || fail 'Knowledge desktop entry missing'
         grep -Fq '69-jwm-touchpad-gestures.rules /usr/lib/udev/rules.d/69-jwm-touchpad-gestures.rules' "$CASE_DIR/system.log" || fail 'touchpad access rule not installed'
         for desktop in jwm-player.desktop jwm-video.desktop; do
             grep -Fq "install -Dm644 $REPO/bridge/dist/$desktop /usr/local/share/applications/$desktop" "$CASE_DIR/system.log" || fail "player desktop entry missing: $desktop"

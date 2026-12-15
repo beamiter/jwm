@@ -249,8 +249,9 @@ results even if the old provider call ignores cancellation. See the document act
 
 The full source installer `bash scripts/install-jwm.sh` builds the independent
 Files crate and installs `jwm-files`, `jwm-files-default`, and
-`org.jwm.Files.desktop`. The release bundle also includes all three files and
-manages their upgrade, rollback and removal with its other payloads. Building
+two desktop entries (`org.jwm.Files.desktop` and `org.jwm.Files.Knowledge.desktop`).
+The release bundle also includes these files and manages their upgrade,
+rollback and removal with its other payloads. Building
 Files needs GTK4 and libjpeg development libraries. The default-handler helper
 uses Python 3 and GIO's `gio` command. See [packaging](../packaging/README.md)
 for the supported installation entry points and release lifecycle.
@@ -261,7 +262,7 @@ PATH uses its existing system directory handler. The application menu launcher
 uses `jwm-files -- %f` for one local directory.
 
 For an independent per-user installation from this checkout, build and install
-all three components. The following assumes `$HOME/.local/bin` is on the
+the executables and both launchers. The following assumes `$HOME/.local/bin` is on the
 desktop session's PATH:
 
 ```sh
@@ -271,9 +272,11 @@ install -Dm755 crates/jwm_files/target/release/jwm-files "$HOME/.local/bin/jwm-f
 install -Dm755 crates/jwm_files/scripts/jwm-files-default "$HOME/.local/bin/jwm-files-default"
 install -Dm644 crates/jwm_files/data/org.jwm.Files.desktop \
   "${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.jwm.Files.desktop"
+install -Dm644 crates/jwm_files/data/org.jwm.Files.Knowledge.desktop \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.jwm.Files.Knowledge.desktop"
 ```
 
-The desktop entry declares `inode/directory` support. Use the uninstall
+Only the normal Files desktop entry declares `inode/directory` support. Use the uninstall
 procedure below before removing a per-user launcher, executable or helper.
 
 ### Automatic default in a JWM session
@@ -499,7 +502,8 @@ Before uninstalling a per-user launcher or executable, run:
 
 ```sh
 jwm-files-default uninstall && \
-  rm -- "${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.jwm.Files.desktop"
+  rm -- "${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.jwm.Files.desktop" \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.jwm.Files.Knowledge.desktop"
 ```
 
 The conditional removal above is for the explicitly installed per-user
@@ -1268,9 +1272,22 @@ both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot
 
 Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
 returns to the tab's directory view and selection.
-The **知识库** action in the desktop launcher opens the workspace directly.
+In desktop menus that support application actions, open the JWM Files
+**知识库** action to enter the workspace directly. From JWM's application
+search (**Alt+R** by default), open **JWM 知识库** (**JWM Knowledge**) directly.
+The ordinary **JWM 文件** (**JWM Files**) entry still opens the file browser,
+where **视图 → 知识库** switches the current tab into the workspace.
+If only the ordinary entry is installed, use that in-window route.
+
 From a terminal, use `jwm-files --knowledge [directory]`. Without a directory,
-it uses your home folder as the starting location.
+it uses your home folder as the starting location. If these entry points
+disagree after an upgrade, run `jwm-files-default launch-status` in a terminal
+in the affected graphical session. It lists the file-manager executable on
+that terminal's PATH and the current session-bus owners of the Files GTK
+application and FileManager1 (used by applications for actions such as
+**Show in Folder**). Those are separate observations; they do not identify
+the executable of a particular window or guarantee what a menu would launch.
+The command does not start Files or change the default file manager.
 In a narrow window, the toolbar switches between reading and the source list.
 The selected source, text selection, and scroll positions stay available when
 you return. Widen the window to see all three panes.
