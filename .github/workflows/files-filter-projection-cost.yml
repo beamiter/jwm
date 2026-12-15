@@ -1,0 +1,116 @@
+name: Files filter projection cost dissection
+on:
+  push:
+    branches: ['diag/files-filter-projection-cost']
+    paths: ['.github/workflows/files-filter-projection-cost.yml']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install only Files build dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - name: Measure matching versus result copies with exact native identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = refs/heads/diag/files-filter-projection-cost
+          test "$(git rev-parse HEAD^)" = 38b9e880fc7e3e2094727eecb4242c49752d7b4b
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/files-filter-projection-cost.yml
+          proof="$RUNNER_TEMP/files-filter-projection"
+          mkdir "$proof"
+          lscpu > "$proof/host.txt"
+          rustc -Vv > "$proof/toolchain.txt"
+          git worktree add --detach "$RUNNER_TEMP/core" 38b9e880fc7e3e2094727eecb4242c49752d7b4b
+          cd "$RUNNER_TEMP/core/crates/jwm_files"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("src/find_in_folder/filters.rs")
+          s=p.read_text()
+          fixes=[
+              ("        let mut rows = Vec::new();\n        let mut check",
+               "        let probe_start = std::time::Instant::now();\n        let mut rows = Vec::new();\n        let mut check"),
+              ("        let entries = if rows.len() == source.len() {",
+               "        let matched_ns = probe_start.elapsed().as_nanos();\n        let copy_start = std::time::Instant::now();\n        let entries = if rows.len() == source.len() {"),
+              ("        Ok(Projection { entries, rows })",
+               '        let copied_ns = copy_start.elapsed().as_nanos();\n        println!("projection_probe,{},{},{matched_ns},{copied_ns}",source.len(),rows.len());\n        Ok(Projection { entries, rows })')
+          ]
+          for a,b in fixes:
+              assert s.count(a)==1
+              s=s.replace(a,b)
+          test=r'''
+              #[test]
+              fn diagnostic_projection_cost() {
+                  use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+                  for total in [10_000usize, 100_000] {
+                      for stride in [0usize, 1, 2, 10] {
+                          let source=Arc::new((0..total).map(|i| {
+                              let mut row=file(Some(if stride!=0 && i%stride==0 {0} else {129}));
+                              let mut bytes=format!("record-{i:06}-").into_bytes();
+                              bytes.push(0xff);
+                              row.name=OsString::from_vec(bytes);
+                              row.location=Location::Local(std::path::Path::new("/fixture").join(&row.name));
+                              row
+                          }).collect::<Vec<_>>());
+                          let selected=Filter{size:Size::Empty,..Filter::default()}.snapshot();
+                          let expected=(0..total).filter(|&i| stride!=0 && i%stride==0).collect::<Vec<_>>();
+                          let cancel=Cancellation::default();
+                          for _ in 0..33 {
+                              let projected=selected.project(std::hint::black_box(&source),None,&cancel).unwrap();
+                              assert_eq!(projected.rows,expected);
+                              assert_eq!(projected.entries.len(),expected.len());
+                              assert_eq!(Arc::ptr_eq(&projected.entries,&source),stride==1);
+                              for (row,&origin) in projected.entries.iter().zip(&expected) {
+                                  assert_eq!(row.name,source[origin].name);
+                                  assert_eq!(row.location,source[origin].location);
+                              }
+                          }
+                      }
+                  }
+              }
+          '''
+          assert s.rstrip().endswith("}")
+          p.write_text(s.rstrip()[:-1]+test+"}\n")
+          PY
+          git diff --check
+          git diff -- src/find_in_folder/filters.rs > "$proof/instrumentation.diff"
+          cargo test --locked --release diagnostic_projection_cost -- --nocapture 2>&1 | tee "$proof/raw.log"
+          python3 - "$proof" <<'REPORT'
+          import collections,json,statistics,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]); buckets=collections.defaultdict(list)
+          for line in (root/"raw.log").read_text().splitlines():
+              if line.startswith("projection_probe,"):
+                  _,n,k,a,b=line.split(",")
+                  buckets[(int(n),int(k))].append((int(a),int(b)))
+          assert set(buckets)=={(n,k) for n in (10000,100000) for k in (0,n,n//2,n//10)}
+          assert all(len(v)==33 for v in buckets.values())
+          def stats(xs):
+              ys=sorted(xs)
+              return [statistics.median(ys),ys[(95*len(ys)+99)//100-1]]
+          result={f"{n}/{k}":{"match_ns_p50_p95":stats([a for a,b in v[1:]]),
+                             "copy_ns_p50_p95":stats([b for a,b in v[1:]])}
+                  for (n,k),v in sorted(buckets.items())}
+          result["scope"]="Instrumented release pure projection only; excludes GTK, filesystem, scheduler wait and destruction."
+          (root/"summary.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result))
+          REPORT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-filter-projection
+          path: ${{ runner.temp }}/files-filter-projection
+          if-no-files-found: warn
+          retention-days: 5
