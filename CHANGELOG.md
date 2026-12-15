@@ -5,6 +5,22 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Window navigation and workspaces
+
+- Scroll over Alt+Tab to select a window even on a short list. A window
+  that leaves the active workspace during the gesture cannot be closed
+  or focused from its old row.
+- Expose uses the displayed grid for keyboard navigation and closing
+  windows. Page keys follow the row width across outputs.
+- The tags overview follows focus until you choose a workspace. It hides
+  locked outputs, keeps one live preview per display and cancels stale drags.
+- Reordering window tabs keeps minimized and off-tag windows in place.
+  Clicking a tab updates bar subscribers. Zero-step moves leave tiles alone.
+- Saved scenes recheck named displays before changing any workspace.
+  When undocked, you can still choose individual sessions and applications.
+- Opening a new or pinned application no longer consumes another window's
+  remembered placement on the next external launch.
+
 ### Display changes and session restore
 
 - Keep monitor IDs stable when a display disconnects. Reposition floating
