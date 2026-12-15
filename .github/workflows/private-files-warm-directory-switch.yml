@@ -1,0 +1,112 @@
+name: Diagnostic Files warm directory switching
+on:
+  push:
+    branches: [diag/files-warm-directory-switch]
+    paths: [.github/workflows/private-files-warm-directory-switch.yml]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [x11, wayland]
+    env:
+      CARGO_INCREMENTAL: 0
+      BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+      - name: Install isolated GTK dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus-x11 weston
+      - name: Extend existing test fixture without changing product code
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("crates/jwm_files/src/bench_ui.rs")
+          text = path.read_text()
+          pre, body = text.split("fn directory_switch_benchmark() {", 1)
+          body, post = body.split("// The directory tree has its own ListView.", 1)
+          for old, new, count in [
+              ("const SWITCHES: usize = 1_000;", "const SWITCHES: usize = 40;", 1),
+              ("const ENTRIES: u32 = 128;", """let entries: u32 = std::env::var("TEST_DIRECTORY_ENTRIES").unwrap().parse().unwrap();
+              assert!([128, 10_000].contains(&entries));
+              let backend = gtk_backend_name();
+              assert_eq!(backend, std::env::var("BACKEND").unwrap());""", 1),
+              ("gtk::init().unwrap();", "", 1),
+              ("1..ENTRIES", "1..entries", 1),
+              ("== ENTRIES", "== entries", 1),
+              ("{index:03}", "{index:08}", 2),
+              ("&& (1..event.n_items()).all(|index| {",
+               "&& [1, event.n_items()/2, event.n_items().saturating_sub(1)].into_iter().filter(|index| *index > 0 && *index < event.n_items()).all(|index| {", 1),
+          ]:
+              assert body.count(old) == count, (old, body.count(old))
+              body = body.replace(old,new)
+          helper = """
+          fn gtk_backend_name() -> &'static str {
+              gtk::init().unwrap();
+              let display = gtk::gdk::Display::default().expect("private display");
+              let name = display.type_().name().to_string();
+              match name.as_str() {
+                  "GdkX11Display" => "x11",
+                  "GdkWaylandDisplay" => "wayland",
+                  other => panic!("unexpected display object: {other}"),
+              }
+          }
+          """
+          path.write_text(pre + helper + "fn directory_switch_benchmark() {" + body + "// The directory tree has its own ListView." + post)
+          # Keep the existing test attributes bound to the benchmark, not the helper.
+          text = path.read_text()
+          marker = '#[test]\n#[ignore = "opt-in directory switching benchmark requiring a private graphic display"]\n'
+          assert text.count(marker) == 1
+          path.write_text(text.replace(marker, '').replace('fn directory_switch_benchmark() {', marker+'fn directory_switch_benchmark() {'))
+          PY
+          git diff --stat
+      - name: Measure warm native GTK navigation
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/files-warm-switch"
+          mkdir -p "$out"
+          export GDK_BACKEND="$BACKEND" GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/files-switch-config" XDG_CACHE_HOME="$RUNNER_TEMP/files-switch-cache" XDG_DATA_HOME="$RUNNER_TEMP/files-switch-data" XDG_STATE_HOME="$RUNNER_TEMP/files-switch-state"
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+          cmd=(cargo test --release --locked --manifest-path crates/jwm_files/Cargo.toml bench_ui::directory_switch_benchmark -- --exact --ignored --nocapture)
+          if [[ "$BACKEND" = wayland ]]; then
+            export XDG_RUNTIME_DIR="$(mktemp -d)" WAYLAND_DISPLAY=files-switch
+            weston --backend=headless-backend.so --no-config --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 > "$out/weston.log" 2>&1 &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rmdir "$XDG_RUNTIME_DIR" 2>/dev/null || true' EXIT
+            for i in {1..100}; do [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] && break; kill -0 "$pid"; sleep .1; done
+            test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+            launch=(dbus-run-session --)
+          else
+            launch=(dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24')
+          fi
+          lscpu > "$out/cpu.txt"
+          pkg-config --modversion gtk4 > "$out/gtk-version.txt"
+          for n in 128 10000; do
+            TEST_DIRECTORY_ENTRIES="$n" "${launch[@]}" "${cmd[@]}" | tee "$out/$n.log"
+          done
+          python3 - "$out" <<'PY'
+          import math, re, sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          for n in (128, 10000):
+              log = (out / f"{n}.log").read_text()
+              rows = sorted(float(m) for m in re.findall(r'files-switch-sample switch=\d+ latency_ms=([\d.]+)', log))
+              assert len(rows) == 40, log
+              assert 'sequential=40 burst_requests=40 burst_commits=4 stale_events=0' in log, log
+              print(f"entries={n} samples={len(rows)} p50_ms={rows[19]:.3f} p95_ms={rows[math.ceil(len(rows)*.95)-1]:.3f} max_ms={rows[-1]:.3f}")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-warm-switch-${{ matrix.backend }}
+          path: ${{ runner.temp }}/files-warm-switch
+          if-no-files-found: warn
