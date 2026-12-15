@@ -135,20 +135,21 @@ pub(super) fn run_invite(args: InviteArgs) -> RemoteResult<()> {
     let (desktop_key_file, desktop_key, reused) = host_key_for_invite(&dir, &args.id)?;
     let invite = Invite::new(target.clone(), &relay_key, &desktop_key)?;
 
-    if config.is_none() {
-        save_config(
-            &dir,
-            &RelayConfig::new(&address, None).map_err(invalid_input)?,
-        )?;
-        eprintln!("Saved default relay {address}.");
-    } else if config
-        .as_ref()
-        .is_some_and(|config| config.address != address)
-    {
-        eprintln!(
-            "Note: the default relay stays {}; this invite uses {address}.",
-            config.unwrap().address
-        );
+    match config {
+        None => {
+            save_config(
+                &dir,
+                &RelayConfig::new(&address, None).map_err(invalid_input)?,
+            )?;
+            eprintln!("Saved default relay {address}.");
+        }
+        Some(config) if config.address != address => {
+            eprintln!(
+                "Note: the default relay stays {}; this invite uses {address}.",
+                config.address
+            );
+        }
+        Some(_) => {}
     }
     if reused {
         eprintln!(
