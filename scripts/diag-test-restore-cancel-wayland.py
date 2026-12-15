@@ -298,17 +298,27 @@ def main():
             active_tags = msg('get_monitors')[0]['active_tags']
 
             def open_restore():
-                frame = msg('get_metrics')['frame_count']
+                from PIL import ImageChops
+                box = (180, 60, 1100, 610)
+                before = capture.grab().convert('RGB').crop(box)
                 msg('restore_preview', {})
                 wait(lambda: msg('get_system_ui')['active'], 'shared restore chooser')
-                wait(lambda: msg('get_metrics')['frame_count'] > frame, 'restore chooser frame')
+                def visible_frame():
+                    img = capture.grab().convert('RGB')
+                    difference = ImageChops.difference(img.crop(box), before)
+                    bounds = difference.getbbox()
+                    # Ignore small cursor/decoration-only changes in the owned host.
+                    if bounds and bounds[2]-bounds[0] >= 130 and bounds[3]-bounds[1] >= 50:
+                        return img
+                    return None
+                img = wait(visible_frame, 'visible restore chooser frame')
                 assert states() == baseline
+                return img
 
             def key(*names):
                 run('xdotool', 'key', '--clearmodifiers', *names)
 
-            open_restore()
-            pending['two-minimized-restore-chooser'] = capture.grab()
+            pending['two-minimized-restore-chooser'] = open_restore()
             key('Escape')
             wait(lambda: not msg('get_system_ui')['active'], 'Escape dismisses chooser')
             assert states() == baseline and focused(neighbor), 'cancel changed minimized states or focus'
