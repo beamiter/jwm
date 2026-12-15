@@ -122,6 +122,22 @@ jobs:
             /usr/bin/python3 scripts/test-native-apps-wayland.py --mermaid-only --scale "$scale" \
               --evidence-dir "artifacts/native-apps/mermaid-wayland-$scale"
           done
+      - name: Verify all visible pixels after native Picture 1:1 zoom
+        id: picture-first-clear
+        timeout-minutes: 3
+        run: |
+          /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
+            --binary target/native-apps/debug/jwm-image-viewer \
+            --evidence artifacts/native-apps/regions-first-clear --two-windows --sample-x11-zoom
+      - name: Upload Picture first-clear evidence
+        if: ${{ !cancelled() && (steps.picture-first-clear.outcome == 'success' || steps.picture-first-clear.outcome == 'failure') }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: picture-first-clear-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/native-apps/regions-first-clear
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload native application failure evidence
         if: failure()
         timeout-minutes: 2

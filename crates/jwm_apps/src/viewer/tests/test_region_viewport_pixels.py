@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from PIL import Image
-from region_viewport_pixels import HEADER, STATUS, archive_pan, color, inspect_frame, patches
+from region_viewport_pixels import HEADER, STATUS, archive_pan, color, full_pixel_oracle, inspect_frame, patches
 
 
 class ViewportPixels(unittest.TestCase):
@@ -26,6 +26,23 @@ class ViewportPixels(unittest.TestCase):
         image = Image.frombytes("RGB", (width, height - HEADER - STATUS), values)
         frame.paste(image, (0, HEADER))
         return frame
+
+    def test_full_oracle_rejects_wrong_image_and_checks_viewport_edges(self):
+        matches = full_pixel_oracle(self.size, self.center, 17)
+        frame = self.painted()
+        self.assertTrue(matches(frame))
+        frame.putpixel((0, HEADER - 1), (255, 255, 255))
+        self.assertTrue(matches(frame), "chrome must not affect the image check")
+        self.assertFalse(full_pixel_oracle(self.size, self.center, 18)(frame))
+        for coordinate in ((0, HEADER), (959, 679 - STATUS)):
+            mutated = frame.copy()
+            r, g, b = mutated.getpixel(coordinate)
+            mutated.putpixel(coordinate, (r ^ 255, g, b))
+            self.assertFalse(matches(mutated), coordinate)
+        with self.assertRaises(ValueError):
+            matches(frame.convert("RGBA"))
+        with self.assertRaises(ValueError):
+            matches(frame.resize((958, 680)))
 
     def test_known_six_cells_from_one_frame_and_wrong_source(self):
         frame = self.painted()

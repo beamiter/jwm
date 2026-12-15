@@ -64,3 +64,24 @@ def archive_pan(frame, center, phase, path):
         "phase": phase,
         "png_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
     }
+
+
+def full_pixel_oracle(window, center, phase=0):
+    """Precompute exact visible pixels before the timed native 1:1 capture."""
+    # Reuse geometry and source-bound checks, not the sparse sampling contract.
+    list(patches(window, center))
+    width, height = window
+    left = center[0] - width // 2
+    top = center[1] + HEADER - (HEADER + height - STATUS) // 2
+    right = left + width
+    bottom = top + height - HEADER - STATUS
+    expected = bytes(c for y in range(top, bottom)
+                     for x in range(left, right) for c in color(x, y, phase))
+    crop = (0, HEADER, width, height - STATUS)
+
+    def matches(frame):
+        if frame.size != window or frame.mode != "RGB":
+            raise ValueError("unexpected frame geometry or mode")
+        return frame.crop(crop).tobytes() == expected
+
+    return matches

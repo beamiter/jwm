@@ -14,7 +14,7 @@ import threading
 import hashlib
 from pathlib import Path
 from PIL import Image
-from region_viewport_pixels import archive_pan, color, inspect_frame
+from region_viewport_pixels import archive_pan, color, full_pixel_oracle, inspect_frame
 
 p = argparse.ArgumentParser()
 p.add_argument("--binary", type=Path, required=True)
@@ -23,9 +23,13 @@ p.add_argument("--under-bus", action="store_true")
 p.add_argument("--two-windows", action="store_true", help="verify independent Views in one Viewer process")
 p.add_argument("--sample-x11-pan", action="store_true",
                help="sample the direct X server pixels for the two-window pan")
+p.add_argument("--sample-x11-zoom", action="store_true",
+               help="time a separate full-pixel candidate 1:1 entry before untimed pan")
 a = p.parse_args()
 if a.sample_x11_pan and not a.two_windows:
     p.error("--sample-x11-pan requires --two-windows")
+if a.sample_x11_zoom and (not a.two_windows or a.sample_x11_pan):
+    p.error("--sample-x11-zoom requires --two-windows without --sample-x11-pan")
 if not a.under_bus:
     with tempfile.TemporaryDirectory(
         prefix="jwm-region-bus-", dir="/dev/shm"
@@ -258,7 +262,49 @@ with tempfile.TemporaryDirectory(
         assert left[0] + left[2] <= right[0] and right[0] + right[2] <= 2400, (left, right)
         wait(lambda: overview(candidate), "candidate overview")
         focus(candidate)
-        keys("1")
+        zoom_timing = None
+        if a.sample_x11_zoom:
+            from region_x11_capture import X11Capture
+
+            assert right[2:] == (960, 680), right
+            center = (8000, 6000)
+            matches = full_pixel_oracle(right[2:], center, phase)
+            with X11Capture(display) as probe:
+                frame, _, _ = probe.frame(right)
+                assert not exact_in_frame(frame, *center, phase=phase), "already at 1:1"
+                started = time.monotonic_ns()
+                cmd("xdotool", "key", "--clearmodifiers", "1")
+                key_returned = time.monotonic_ns()
+                first_center = None
+                polls = 0
+                while time.monotonic_ns() - key_returned < 15_000_000_000:
+                    frame, capture_start, reply = probe.frame(right)
+                    polls += 1
+                    if exact_in_frame(frame, *center, phase=phase):
+                        if first_center is None:
+                            first_center = reply
+                        if matches(frame):
+                            zoom_timing = {
+                                "scope": "xdotool launch to XGetImage reply; not scanout",
+                                "source_center": center,
+                                "visible_pixels": 960 * (680 - 108 - 32),
+                                "polls": polls,
+                                "key_command_ns": key_returned - started,
+                                "first_matching_center_ns": first_center - started,
+                                "first_all_pixels_ns": reply - started,
+                                "accepted_capture_roundtrip_ns": reply - capture_start,
+                            }
+                            break
+                    time.sleep(0.004)
+                if zoom_timing is None:
+                    frame.save(a.evidence / "candidate-zoom-timeout.png")
+                    raise AssertionError("candidate 1:1 view did not reach exact pixels in 15s")
+                path = a.evidence / "candidate-zoom-exact.png"
+                frame.save(path)
+                zoom_timing["png_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            assert rectangle(candidate) == right, "candidate moved during 1:1 capture"
+        else:
+            keys("1")
         wait(lambda: exact(candidate, 8000, 6000, phase=phase), "candidate exact distinct 1:1 patch")
         assert exact(reference, 8000, 6000) and not exact(candidate, 8000, 6000)
         shot(reference, "reference-before")
@@ -333,6 +379,7 @@ with tempfile.TemporaryDirectory(
             "exact_pixels_per_patch": 48 * 48,
             "candidate_pan_proof": cells,
             "candidate_pan_timing": timing,
+            **({"candidate_zoom_timing": zoom_timing} if a.sample_x11_zoom else {}),
             "candidate_only_pan_and_close": True,
             "reference_still_responds": True,
             "scope": "native X11, independent PPM/BMP windows; not linked zoom, TIFF or budget saturation",
