@@ -5,8 +5,9 @@ the top of that area, one cell per tiled window, in the monitor's tiling
 order. It answers "what else is here" without cycling focus, and it doubles
 as a mouse control surface: focus, close, and reorder.
 
-The strip is drawn only when there is something to choose between — two or
-more visible tiled windows. Floating windows get no cell, a fullscreen
+The strip appears for two or more visible tiled application windows.
+It skips floating windows, docks, desktop surfaces and stale entries for
+windows that have moved to another monitor. A fullscreen
 window (or the fullscreen layout) takes the strip down with the status bar
 while it owns the output (`WindowInfo.owns_output` / monitor
 `bar_visible` / `has_visible_fullscreen` on IPC; subscribe `bar` for
@@ -48,11 +49,18 @@ of question marks.
 | left-drag past `behavior.drag_threshold_px` (default 12 px), then release | moves the window to the dropped slot in that monitor's tiling order; emits `monitor/bar` |
 
 `focus_tab` (IPC / keybinding twin of a left-click) also emits `monitor/bar`.
+After a click changes focus, subscribers receive the newly selected window's
+`selected_id`. Clicking the already focused cell leaves the selection alone.
 
-The drag is a reorder, not a move: there is no live preview while it is
-active, and releasing over another monitor's strip cancels rather than
-carrying the window across screens. Below the threshold the gesture stays
-a plain click. Opening a system-UI panel abandons an in-flight drag.
+Dragging changes only the visible tabs. Minimized windows and windows on
+other tags keep their slots in the tiling order when they reappear. Release
+anywhere on the original monitor to choose the slot at that horizontal
+position. Releasing over another output or a gap between displays cancels
+the drag, as does locking or disconnecting the original output. The strip
+updates on release. Below the threshold the gesture stays a plain click.
+Only releasing the left button finishes the drag. Scrolling or pressing a
+second button while dragging leaves the tabs alone. Opening a system-UI
+panel abandons an in-flight drag.
 
 A left press focuses its window immediately, so a reorder drag always
 starts from the window you just made current — matching what the layout
@@ -95,3 +103,12 @@ clamped.
   pointer motion never triggers a title-texture rebuild.
 
 `jwm-tool health` prints compact `tabs` for window tabs operators.
+
+## Testing navigation on X11
+
+Build the default JWM binary, then run
+`python3 scripts/test-window-navigation-x11.py`. It uses Xvfb with GLX,
+`dbus-run-session`, `xmessage` and `xdotool` to open four windows on each
+X11 backend. It checks focus cycling, bar events, reordering across a hidden
+tab, multi-tag views, the Alt+Tab wheel and Expose. The test creates a fresh
+display and home directory for each session.

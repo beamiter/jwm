@@ -32,8 +32,8 @@ use slotmap::Key;
 pub(crate) struct TabDragCtl {
     /// The window the pressed cell stands for.
     pub client: ClientKey,
-    /// The monitor whose bar the press started on. Diagnostic only — the
-    /// release re-resolves its target monitor from the drop coordinates.
+    /// A reorder stays on the monitor where the press started, even if the
+    /// window is moved to another output before the release.
     pub mon: MonitorKey,
     pub start_root: (f64, f64),
     /// Set once the pointer travelled `behavior.drag_threshold_px` from the
@@ -71,7 +71,11 @@ impl Jwm {
             let Some(client) = self.state.clients.get(client_key) else {
                 continue;
             };
-            if !self.is_client_visible_on_monitor(client_key, mon_key) {
+            if client.mon != Some(mon_key)
+                || client.state.is_dock
+                || client.state.is_desktop
+                || !self.is_client_visible_on_monitor(client_key, mon_key)
+            {
                 continue;
             }
             // A fullscreen window owns the whole output. Painting a strip over
@@ -165,6 +169,9 @@ impl Jwm {
     /// The monitor and window whose cell covers `(x, y)`, if a tab bar does.
     pub(crate) fn window_tab_hit(&self, x: f64, y: f64) -> Option<(MonitorKey, ClientKey)> {
         for &mon_key in &self.state.monitor_order {
+            if self.monitor_key_is_locked(mon_key) {
+                continue;
+            }
             let group = self.tab_group_clients(mon_key);
             if group.is_empty() {
                 continue;
@@ -208,6 +215,13 @@ impl Jwm {
             self.last_stacking.remove(mon_key);
         }
         let _ = self.restack(backend, self.state.sel_mon);
+        // focus() publishes window events. Bar subscribers also need the
+        // new selected_id, just as they get it from focus_tab.
+        if self.has_ipc_subscribers("monitor/bar")
+            && let Some(mon_key) = self.state.sel_mon
+        {
+            self.broadcast_monitor_bar_ipc(backend, mon_key);
+        }
         Ok(true)
     }
 
@@ -260,73 +274,57 @@ impl Jwm {
         x: f64,
         y: f64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let Some((mon_key, slot)) = self.tab_reorder_target(backend, x, y) else {
+        let mon_key = drag.mon;
+        let Some((group, slot)) = self.tab_reorder_target(mon_key, x, y) else {
             return Ok(());
         };
-        let group = self.tab_group_clients(mon_key);
         let Some(new_order) = plan_tab_reorder(&group, drag.client, slot) else {
             return Ok(());
         };
-        let successor = new_order
-            .iter()
-            .position(|&k| k == drag.client)
-            .and_then(|pos| new_order.get(pos + 1))
-            .copied();
-        let clients = &self.state.clients;
-        if let Some(list) = self.state.monitor_clients.get_mut(mon_key) {
-            // Same re-insertion as `attach_dragged_client`: out of the list,
-            // then back in right before the window the new order puts after
-            // ours, or at the tiled/floating boundary when ours is now last.
-            list.retain(|&k| k != drag.client);
-            let insert_pos = tab_reinsert_index(list, successor, |key| {
-                clients
-                    .get(key)
-                    .is_some_and(|client| client.state.is_floating)
-            });
-            list.insert(insert_pos, drag.client);
+        let Some(list) = self.state.monitor_clients.get_mut(mon_key) else {
+            return Ok(());
+        };
+        // The strip is an ordered subsequence of the monitor list. Only
+        // rewrite its slots so hidden and off-tag windows keep their places
+        // when they reappear, and floating windows stay at the tail.
+        let mut next = 0;
+        for key in list {
+            if group.get(next) == Some(key) {
+                *key = new_order[next];
+                next += 1;
+            }
         }
         info!(
-            "[commit_window_tab_reorder] moved {:?} to slot {} on monitor {:?} (drag from {:?})",
-            drag.client, slot, mon_key, drag.mon
+            "[commit_window_tab_reorder] moved {:?} to slot {} on monitor {:?}",
+            drag.client, slot, mon_key
         );
         self.arrange(backend, Some(mon_key));
         self.broadcast_monitor_bar_ipc(backend, mon_key);
         Ok(())
     }
 
-    /// The monitor and cell a tab-drag release at `(x, y)` commits to. A
-    /// point on a bar picks that bar's cell; anywhere else the monitor under
-    /// the point lends its bar, clamping x into the first/last cell. A
-    /// monitor without a tab group cancels the drop.
+    /// Allow releases below the strip, including over a side dock, but only
+    /// on the original monitor. recttomon falls back to the selected output
+    /// in gaps between displays, which could otherwise commit a stray drop.
     fn tab_reorder_target(
-        &mut self,
-        backend: &mut dyn Backend,
+        &self,
+        mon_key: MonitorKey,
         x: f64,
         y: f64,
-    ) -> Option<(MonitorKey, usize)> {
-        if !x.is_finite() || !y.is_finite() {
+    ) -> Option<(Vec<ClientKey>, usize)> {
+        let geometry = &self.state.monitors.get(mon_key)?.geometry;
+        let left = f64::from(geometry.m_x);
+        let top = f64::from(geometry.m_y);
+        if !(left..left + f64::from(geometry.m_w)).contains(&x)
+            || !(top..top + f64::from(geometry.m_h)).contains(&y)
+            || self.monitor_key_is_locked(mon_key)
+        {
             return None;
         }
-        for &mon_key in &self.state.monitor_order {
-            let group = self.tab_group_clients(mon_key);
-            if group.is_empty() {
-                continue;
-            }
-            let Some(bar) = self.monitor_tab_bar(mon_key, group.len()) else {
-                continue;
-            };
-            if let Some(index) = tabs::tab_at(bar, group.len(), x as f32, y as f32) {
-                return Some((mon_key, index));
-            }
-        }
-        let mon_key = self.recttomon(backend, x as i32, y as i32)?;
         let group = self.tab_group_clients(mon_key);
-        if group.is_empty() {
-            return None;
-        }
         let bar = self.monitor_tab_bar(mon_key, group.len())?;
         let index = tabs::tab_at_clamped_x(bar, group.len(), x as f32)?;
-        Some((mon_key, index))
+        Some((group, index))
     }
 }
 
@@ -338,23 +336,6 @@ pub(crate) fn without_tab_bar(area: Rect, reserved: i32) -> Rect {
     }
     let reserved = reserved.min(area.h);
     Rect::new(area.x, area.y + reserved, area.w, area.h - reserved)
-}
-
-/// Where a dropped tab goes back into its monitor's client list (`list`,
-/// without the dragged window): right before `successor`, the window the new
-/// tab order puts after it, or — when it is now last — at the end of the
-/// tiled group. The list keeps tiled windows first and floating ones last,
-/// and appending after the floating group broke that for every caller that
-/// treats the first floating window as the end of the tiles.
-fn tab_reinsert_index(
-    list: &[ClientKey],
-    successor: Option<ClientKey>,
-    is_floating: impl Fn(ClientKey) -> bool,
-) -> usize {
-    successor
-        .and_then(|successor| list.iter().position(|&key| key == successor))
-        .or_else(|| list.iter().position(|&key| is_floating(key)))
-        .unwrap_or(list.len())
 }
 
 /// The tab order after dragging `dragged` to `target_slot`. Cells share the
@@ -380,13 +361,14 @@ pub(crate) fn plan_tab_reorder(
 
 #[cfg(test)]
 mod tests {
-    use super::{Jwm, plan_tab_reorder, tab_reinsert_index, without_tab_bar};
+    use super::{Jwm, plan_tab_reorder, without_tab_bar};
     use crate::backend::common_define::WindowId;
     use crate::core::animation::AnimationManager;
     use crate::core::models::{ClientKey, MonitorKey, WMClient};
     use crate::core::state::WMState;
     use crate::core::types::Rect;
     use crate::jwm::features::FeatureStates;
+    use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
     use slotmap::{Key, SecondaryMap, SlotMap};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::AtomicBool;
@@ -575,18 +557,111 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_dropped_last_stays_ahead_of_the_floating_windows() {
-        // The monitor list with the dragged tab taken out.
-        let all = keys(3);
-        let (b, c, floating) = (all[0], all[1], all[2]);
-        let list = [b, c, floating];
-        let is_floating = |key| key == floating;
-        // Last in the new tab order: end of the tiles, not after `floating`.
-        assert_eq!(tab_reinsert_index(&list, None, is_floating), 2);
-        // A successor still decides when there is one.
-        assert_eq!(tab_reinsert_index(&list, Some(c), is_floating), 1);
-        // No floating window: the end of the list.
-        assert_eq!(tab_reinsert_index(&list[..2], None, |_| false), 2);
+    fn dragging_to_the_end_only_reorders_visible_tiled_slots() {
+        let (mut jwm, mon, first, second) = jwm_with_tab_group();
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let [hidden, other_tag, floating] = [0x303, 0x304, 0x305].map(|raw| {
+            let mut client = WMClient::new(WindowId::from_raw(raw));
+            client.mon = Some(mon);
+            client.state.tags = if raw == 0x304 { 2 } else { 1 };
+            client.state.is_hidden = raw == 0x303;
+            client.state.is_floating = raw == 0x305;
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, mon);
+            key
+        });
+        jwm.state.monitor_clients[mon] = vec![first, hidden, second, other_tag, floating];
+        let [x, y, w, h] = jwm.monitor_tab_bar(mon, 2).unwrap();
+        jwm.arm_window_tab_drag(f64::from(x + w * 0.25), f64::from(y + h * 0.5));
+        let mut drag = jwm.tab_drag.take().unwrap();
+        drag.activated = true;
+        jwm.commit_window_tab_reorder(&mut backend, drag, 1800.0, 500.0)
+            .unwrap();
+        assert_eq!(jwm.tab_group_clients(mon), [second, first]);
+        assert_eq!(
+            jwm.get_monitor_clients(mon),
+            [second, hidden, first, other_tag, floating]
+        );
+        jwm.state.clients[hidden].state.is_hidden = false;
+        assert_eq!(jwm.tab_group_clients(mon), [second, hidden, first]);
+    }
+
+    #[test]
+    fn a_release_must_still_be_inside_the_original_unlocked_output() {
+        let (mut jwm, mon, first, second) = jwm_with_tab_group();
+        let geometry = &mut jwm.state.monitors[mon].geometry;
+        geometry.m_x = -1920;
+        geometry.w_x = -1920;
+        assert_eq!(
+            jwm.tab_reorder_target(mon, -0.25, 600.0),
+            Some((vec![first, second], 1))
+        );
+        for (x, y) in [
+            (0.0, 600.0),
+            (-1920.25, 600.0),
+            (-1.0, 1080.0),
+            (f64::NAN, 1.0),
+        ] {
+            assert_eq!(jwm.tab_reorder_target(mon, x, y), None);
+        }
+        let num = jwm.state.monitors[mon].num;
+        jwm.features.monitor_lock.lock(num, (-1920, 0, 1920, 1080));
+        assert_eq!(jwm.tab_reorder_target(mon, -0.25, 600.0), None);
+        let [x, y, ..] = jwm.monitor_tab_bar(mon, 2).unwrap();
+        assert_eq!(jwm.window_tab_at(f64::from(x), f64::from(y)), None);
+    }
+
+    #[test]
+    fn stale_monitor_entries_and_shell_surfaces_cannot_supply_a_second_tab() {
+        let (mut jwm, mon, _, second) = jwm_with_tab_group();
+        jwm.state.clients[second].mon = None;
+        assert!(jwm.tab_group_clients(mon).is_empty());
+        jwm.state.clients[second].mon = Some(mon);
+        jwm.state.clients[second].state.is_dock = true;
+        assert_eq!(jwm.tab_bar_reserved(mon), 0);
+        jwm.state.clients[second].state.is_dock = false;
+        jwm.state.clients[second].state.is_desktop = true;
+        assert!(jwm.build_window_groups().is_empty());
+    }
+
+    #[test]
+    fn clicking_an_inactive_tab_publishes_the_new_selection_to_bar_subscribers() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tabs.sock");
+        let (mut jwm, mon, first, second) = jwm_with_tab_group();
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        jwm.state.monitors[mon].sel = Some(first);
+        jwm.ipc_server =
+            Some(crate::ipc_server::IpcServer::new_at_test_path(path.clone()).unwrap());
+        let mut stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        writeln!(stream, r#"{{"subscribe":["bar"]}}"#).unwrap();
+        jwm.process_ipc(&mut backend);
+        let mut lines = BufReader::new(stream).lines();
+        let ack: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(ack["success"], true);
+        let [x, y, w, h] = jwm.monitor_tab_bar(mon, 2).unwrap();
+        assert!(
+            jwm.click_window_tab(
+                &mut backend,
+                f64::from(x + w * 0.75),
+                f64::from(y + h * 0.5)
+            )
+            .unwrap()
+        );
+        let event: serde_json::Value =
+            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(event["event"], "monitor/bar");
+        assert_eq!(
+            event["payload"]["selected_id"],
+            jwm.state.clients[second].win.raw()
+        );
     }
 
     #[test]

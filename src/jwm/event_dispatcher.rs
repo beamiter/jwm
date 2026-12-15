@@ -623,13 +623,10 @@ impl WMController for Jwm {
             self.release_wallpaper_drag(backend, detail);
             return;
         }
-        // A tab reorder drag ends with this release whatever consumes it.
-        // The drag holds no grab, so a modal — a capture, expose, a panel —
-        // can be entered mid-drag and swallow the release below; a drag left
-        // armed past that would commit on the next release anywhere, with
-        // that release's pointer as the drop. Taken first, ahead of every
-        // early return, it is committed only on the ordinary path and
-        // dropped on every other.
+        if self.consume_extra_tab_button(detail) {
+            return;
+        }
+        // Retire the left drag before a modal can swallow its release.
         let tab_drag = self.tab_drag.take();
         // A modal can consume this release before the ordinary grab path.
         // Cancel only the layout-owned resize first; never leave its snapshot
@@ -831,17 +828,18 @@ impl WMController for Jwm {
             return;
         }
 
-        // Window-tab reorder drag: its press armed neither a backend
-        // interaction nor `drag_ctl`, so the commit paths below have nothing
-        // to do for it. Commit an activated drag — unless expose took the
-        // screen mid-drag, whose overlay is no place to drop a cell — and
-        // discard a dormant one (a plain click); the state was cleared above.
+        // A fast flick may have no intervening motion event. Use the
+        // release position as a final sample without losing an earlier
+        // threshold crossing when the pointer has moved back.
         if let Some(drag) = tab_drag {
-            if drag.activated && !self.features.expose_active {
-                let (rx, ry) = self.last_mouse_root;
-                if let Err(e) = self.commit_window_tab_reorder(backend, drag, rx, ry) {
-                    error!("Error committing window tab reorder: {:?}", e);
-                }
+            let (rx, ry) = self.last_mouse_root;
+            let dx = rx - drag.start_root.0;
+            let dy = ry - drag.start_root.1;
+            let threshold = f64::from(CONFIG.load().drag_threshold_px());
+            if (drag.activated || dx * dx + dy * dy >= threshold * threshold)
+                && let Err(e) = self.commit_window_tab_reorder(backend, drag, rx, ry)
+            {
+                error!("Error committing window tab reorder: {:?}", e);
             }
             return;
         }
@@ -1680,6 +1678,20 @@ impl WMController for Jwm {
 // _NET_WM_MOVERESIZE 请求处理
 // =================================================================================
 impl Jwm {
+    /// A tab drag belongs to button 1. Wheel and secondary clicks must
+    /// neither close a tab nor complete the drag. A modal taking the screen
+    /// cancels the old drag and receives the event itself.
+    fn consume_extra_tab_button(&mut self, detail: u8) -> bool {
+        if self.tab_drag.is_none() {
+            return false;
+        }
+        if self.grab_holding_mode_on_screen().is_some() {
+            self.tab_drag = None;
+            return false;
+        }
+        detail != 1
+    }
+
     fn dispatch_pointer_press(
         &mut self,
         backend: &mut dyn Backend,
@@ -1690,7 +1702,7 @@ impl Jwm {
     ) -> PointerPressDisposition {
         // The existing left-button grab owns this gesture until its own
         // release. Extra presses cannot start a tab/window/modal action.
-        if self.wallpaper_drag.is_some() {
+        if self.wallpaper_drag.is_some() || self.consume_extra_tab_button(detail) {
             return PointerPressDisposition::Consumed;
         }
         // The switcher holds the pointer like every other clickable panel, so
@@ -13019,6 +13031,68 @@ mod tests {
             backend.window_groups_pushes[1][0].tabs[1].title,
             "renamed with no new buffer"
         );
+    }
+
+    #[test]
+    fn a_tab_drag_ignores_wheel_and_secondary_buttons_until_left_release() {
+        let (mut jwm, mon, first, second) = jwm_with_tab_group();
+        let mut backend = RenderSpyBackend::new();
+        let [x, y, w, h] = jwm.monitor_tab_bar(mon, 2).unwrap();
+        let y = f64::from(y + h * 0.5);
+        let destination = f64::from(x + w * 0.75);
+        capture_press(&mut jwm, &mut backend, f64::from(x + w * 0.25), y);
+        jwm.on_motion_notify_internal(&mut backend, None, destination as i32, y as i32, 1001)
+            .unwrap();
+        assert!(jwm.tab_drag.unwrap().activated);
+        let target = HitTarget::Background { output: None };
+        for detail in [4, 5, 6, 7, 2, 3] {
+            jwm.handle_event(
+                &mut backend,
+                BackendEvent::ButtonPress {
+                    target,
+                    state: 0,
+                    detail,
+                    time: 1010,
+                    root_x: destination,
+                    root_y: y,
+                },
+            )
+            .unwrap();
+            jwm.handle_event(
+                &mut backend,
+                BackendEvent::ButtonRelease {
+                    target,
+                    detail,
+                    time: 1020,
+                    root_x: destination,
+                    root_y: y,
+                },
+            )
+            .unwrap();
+            assert!(jwm.tab_drag.is_some());
+            assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+            assert_eq!(jwm.tab_group_clients(mon), [first, second]);
+        }
+        capture_release(&mut jwm, &mut backend, destination, y);
+        assert!(jwm.tab_drag.is_none());
+        assert_eq!(jwm.tab_group_clients(mon), [second, first]);
+    }
+
+    #[test]
+    fn tab_release_checks_the_drag_threshold_even_without_a_motion_event() {
+        let (mut jwm, mon, first, second) = jwm_with_tab_group();
+        let mut backend = RenderSpyBackend::new();
+        let [x, y, w, h] = jwm.monitor_tab_bar(mon, 2).unwrap();
+        let seam = f64::from(x + w * 0.5);
+        let y = f64::from(y + h * 0.5);
+        // A click that crosses the cell boundary by one pixel stays a click.
+        capture_press(&mut jwm, &mut backend, seam - 1.0, y);
+        capture_release(&mut jwm, &mut backend, seam, y);
+        assert_eq!(jwm.tab_group_clients(mon), [first, second]);
+        capture_press(&mut jwm, &mut backend, seam - 100.0, y);
+        capture_release(&mut jwm, &mut backend, seam + 100.0, y);
+        assert_eq!(jwm.tab_group_clients(mon), [second, first]);
+        assert!(jwm.tab_drag.is_none());
     }
 
     #[test]
