@@ -5,6 +5,12 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Files
+
+- Run `jwm-files-default launch-status` to compare the running Files and
+  FileManager1 executables with the copy on PATH. The check follows symlinks
+  and can reveal a process still using a replaced executable after an upgrade.
+
 ### Window navigation and workspaces
 
 - Scroll over Alt+Tab to select a window even on a short list. A window

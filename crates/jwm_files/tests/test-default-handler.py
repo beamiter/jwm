@@ -1441,7 +1441,7 @@ class LaunchStatusTests(unittest.TestCase):
         self.helper = importlib.util.module_from_spec(spec)
         loader.exec_module(self.helper)
 
-    def probe(self, mode):
+    def probe(self, mode, launcher=None):
         calls = []
         owners = {"org.jwm.Files": ":1.5", "org.freedesktop.FileManager1": ":1.6"}
 
@@ -1461,10 +1461,13 @@ class LaunchStatusTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, f"('{owner}',)\n".encode(), b"")
             self.assertEqual(method, "GetConnectionUnixProcessID")
             self.assertIn(name, owners.values())
+            if mode == "replace" and len(calls) == 2:
+                launcher.unlink()
+                launcher.touch(mode=0o755)
             return subprocess.CompletedProcess(args, 0, f"(uint32 {os.getpid()},)\n".encode(), b"")
 
         with (patch.object(self.helper.shutil, "which", side_effect=lambda cmd:
-                           "/usr/bin/gdbus" if cmd == "gdbus" else None),
+                           "/usr/bin/gdbus" if cmd == "gdbus" else launcher),
               patch.object(self.helper.subprocess, "run", side_effect=call),
               patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/invalid"})):
             return self.helper.launch_status(), calls
@@ -1473,10 +1476,49 @@ class LaunchStatusTests(unittest.TestCase):
         result, calls = self.probe("present")
         self.assertIsNone(result["path_candidate"])
         expected = {"state": "running", "pid": os.getpid(),
-                    "executable": os.readlink("/proc/self/exe")}
+                    "executable": os.readlink("/proc/self/exe"), "matches_path_candidate": None}
         self.assertEqual(result["gtk_application"], expected)
         self.assertEqual(result["file_manager_service"], expected)
         self.assertEqual(len(calls), 6)
+
+    def test_candidate_compares_files_across_symlinks_and_different_installs(self):
+        with tempfile.TemporaryDirectory() as root:
+            launcher = Path(root) / "jwm-files"
+            launcher.symlink_to(os.readlink("/proc/self/exe"))
+            linked, _ = self.probe("present", launcher)
+            self.assertEqual(linked["path_candidate"], str(launcher))
+            launcher.unlink()
+            launcher.touch(mode=0o755)
+            other, _ = self.probe("present", launcher)
+        for name in ("gtk_application", "file_manager_service"):
+            self.assertIs(linked[name]["matches_path_candidate"], True)
+            self.assertIs(other[name]["matches_path_candidate"], False)
+
+    def test_candidate_replaced_during_query_is_not_compared(self):
+        with tempfile.TemporaryDirectory() as root:
+            launcher = Path(root) / "jwm-files"
+            launcher.symlink_to(os.readlink("/proc/self/exe"))
+            result, _ = self.probe("replace", launcher)
+        for name in ("gtk_application", "file_manager_service"):
+            self.assertEqual(result[name]["state"], "running")
+            self.assertIsNone(result[name]["matches_path_candidate"])
+
+    def test_same_pid_exec_with_same_path_but_new_inode_is_unverified(self):
+        real_stat = os.stat
+        serial = 0
+
+        def replaced(path, *args, **kwargs):
+            nonlocal serial
+            info = real_stat(path, *args, **kwargs)
+            if path == Path(f"/proc/{os.getpid()}/exe"):
+                serial += 1
+                return os.stat_result((info.st_mode, serial, *info[2:]))
+            return info
+
+        with patch.object(self.helper.os, "stat", side_effect=replaced):
+            result, _ = self.probe("present")
+        for name in ("gtk_application", "file_manager_service"):
+            self.assertEqual(result[name], {"state": "unverified"})
 
     def test_absent_owner_does_not_trigger_a_pid_lookup(self):
         result, calls = self.probe("absent")

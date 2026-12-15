@@ -379,8 +379,28 @@ It names the selected absolute `jwm-files` executable and starts it with
 FileManager1 owner. The helper asks the current bus to reload its service
 configuration after writing or releasing the file. This activation file applies to the account's sessions,
 while the explicit MIME default has the desktop scope described below.
-An already-running file manager keeps its bus name. Observe its owner
-separately when checking browser reveal or portal behavior.
+An already-running file manager keeps its bus name. After an upgrade or
+when a browser opens an unexpected file manager, run the following in
+the affected desktop session.
+
+```sh
+jwm-files-default launch-status
+jwm-files-default launch-status --json
+```
+
+This read-only command reports the shell's `jwm-files` candidate and the
+current owners of `org.jwm.Files` and `org.freedesktop.FileManager1`. It
+uses `gdbus` and Linux procfs without starting either application or
+accessing the default-handler journal. A running owner's
+`matches_path_candidate` compares the executable's device and inode with
+the file found on PATH. Symlinks to the same file match. A difference
+can indicate an older process after an upgrade, a wrapper, another install,
+or a different file manager. It does not establish which window will open.
+
+A missing or unstable candidate gives a null comparison. An absent owner
+reports `not_running`, a missing session bus address or `gdbus` reports
+`unavailable`, and a failed identity check reports `unverified` without
+attributing a PID or executable.
 
 The operation affects the current account. When `XDG_CURRENT_DESKTOP` is
 set, the default is written to the user configuration file for its first

@@ -1225,10 +1225,22 @@ def launch_status():
             raise ValueError("unexpected owner receipt")
         return match[1].decode("ascii")
 
+    def file_id(path):
+        info = os.stat(path)
+        return info.st_dev, info.st_ino
+
+    def candidate_id():
+        try:
+            return file_id(executable) if executable else None
+        except OSError:
+            return None
+
     def identity(process):
         # Linux comm can contain spaces or parentheses. Fields after its
         # closing parenthesis start at field 3; starttime is field 22.
-        return (process / "stat").read_bytes().rpartition(b")")[2].split()[19]
+        start = (process / "stat").read_bytes().rpartition(b")")[2].split()[19]
+        binary = process / "exe"
+        return start, os.readlink(binary), file_id(binary)
 
     def live_owner(name):
         if not gdbus or not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
@@ -1245,16 +1257,22 @@ def launch_status():
             process = Path("/proc") / str(pid)
             if process.stat().st_uid != os.geteuid():
                 return {"state": "unverified"}
-            start = identity(process)
-            path = os.readlink(process / "exe")
+            observed = identity(process)
+            _, path, binary_id = observed
             if (not path.startswith("/") or owner_of(name) != owner
-                    or identity(process) != start
-                    or os.readlink(process / "exe") != path):
+                    or identity(process) != observed):
                 return {"state": "unverified"}
-            return {"state": "running", "pid": pid, "executable": path}
+            # Compare the live file, including an unlinked executable, with
+            # the PATH candidate. A symlink may point to the very same file.
+            matches = None
+            if candidate is not None and candidate_id() == candidate:
+                matches = binary_id == candidate
+            return {"state": "running", "pid": pid, "executable": path,
+                    "matches_path_candidate": matches}
         except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
             return {"state": "unverified"}
 
+    candidate = candidate_id()
     return {"path_candidate": executable,
             **{label: live_owner(name) for label, name in targets.items()},
             "scope": "current shell and session bus, not a launched window"}
@@ -1277,13 +1295,19 @@ def main(argv=None):
         if args.action == "launch-status":
             result = launch_status()
             if args.json:
-                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                print(json.dumps(result, sort_keys=True))
             else:
                 print("Shell PATH candidate:", result["path_candidate"] or "(none)")
                 for key, title in (("gtk_application", "Files application"),
                                    ("file_manager_service", "FileManager1 service")):
                     info = result[key]
-                    detail = f'{info["executable"]} (PID {info["pid"]})' if info["state"] == "running" else info["state"]
+                    detail = info["state"]
+                    if detail == "running":
+                        comparison = {True: "same file as PATH candidate",
+                                      False: "different file from PATH candidate",
+                                      None: "PATH comparison unavailable"}
+                        detail = (f'{info["executable"]} (PID {info["pid"]}, '
+                                  f'{comparison[info["matches_path_candidate"]]})')
                     print(f"{title}: {detail}")
                 print("Does not launch Files or change the default handler.")
             return 0
