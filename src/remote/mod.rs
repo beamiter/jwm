@@ -68,6 +68,7 @@ pub mod profiles;
 pub mod protocol;
 pub mod quality;
 pub mod relay;
+pub mod relay_setup;
 pub mod replay_benchmark;
 pub mod scaling;
 mod sender;

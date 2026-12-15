@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const KEY_BYTES: usize = 32;
+pub(super) const KEY_BYTES: usize = 32;
 const PRINTABLE_KEY_BYTES: usize = KEY_BYTES * 2;
 
 /// Where a session's pre-shared key comes from.
@@ -51,7 +51,7 @@ pub fn generate_session_key() -> (Vec<u8>, String) {
     (key.to_vec(), printable_key(&key))
 }
 
-fn printable_key(key: &[u8]) -> String {
+pub(super) fn printable_key(key: &[u8]) -> String {
     let mut printable = String::with_capacity(PRINTABLE_KEY_BYTES);
     for byte in key {
         use std::fmt::Write as _;

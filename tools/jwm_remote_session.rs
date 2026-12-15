@@ -1,7 +1,5 @@
 //! Local, versioned control for terminal adapters. The viewer owns all pixels.
-use super::{
-    DEFAULT_CLIPBOARD_FILE_LIMIT, RelayArgs, normalize_address, parse_scaling, resolve_key_path,
-};
+use super::{DEFAULT_CLIPBOARD_FILE_LIMIT, RelayArgs, normalize_address, parse_scaling};
 use clap::Args;
 use jwm::remote::{
     RemoteResult,
@@ -416,6 +414,9 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         )
         .into());
     }
+    let key = args
+        .relay
+        .desktop_key(args.key_file, jwm::remote::relay_setup::Role::Viewer)?;
     let address = args.relay.endpoint(args.address)?;
     let options = ClientOptions {
         stats_json: args.stats_json,
@@ -424,7 +425,7 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         viewer_wayland_display: args.viewer_wayland_display,
         peer_label: address.label(),
         address,
-        key: KeySource::File(resolve_key_path(args.key_file)?),
+        key: KeySource::File(key),
         display: args.display,
         window_size: args.window_size,
         window_position: None,

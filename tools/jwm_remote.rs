@@ -15,7 +15,10 @@ use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
 use jwm::remote::quality::StreamQuality;
-use jwm::remote::relay::{Endpoint, RelayTarget, run_relay};
+use jwm::remote::relay::{Endpoint, run_relay};
+use jwm::remote::relay_setup::{
+    RelayRoute, Role, current_remote_dir, default_desktop_key, relay_key_path,
+};
 use jwm::remote::resumable_control::ControlDuration;
 use jwm::remote::session_env;
 use jwm::remote::ssh::{SshOptions, run_ssh_with_gui_prompt, run_ssh_with_jpeg_override};
@@ -39,6 +42,8 @@ mod managed_session;
 mod picker;
 #[path = "jwm_remote_picker_ui.rs"]
 mod picker_ui;
+#[path = "jwm_remote_relay_setup.rs"]
+mod relay_cli;
 
 const DEFAULT_JPEG_QUALITY_FLOOR: u8 = 40;
 /// Default `--clipboard-file-limit`; matches `clipboard_sync::DEFAULT_FILE_LIMIT`.
@@ -46,23 +51,46 @@ const DEFAULT_CLIPBOARD_FILE_LIMIT: &str = "2G";
 
 #[derive(Debug, Args)]
 struct RelayArgs {
-    /// Connect out to a private relay. Use the same ID@HOST[:PORT] on both desktops.
-    #[arg(long, value_name = "ID@HOST[:PORT]", requires = "relay_key_file")]
-    relay: Option<RelayTarget>,
+    /// Connect out to a private relay. Use the same ID on both desktops.
+    ///
+    /// A bare ID uses the default relay in $XDG_CONFIG_HOME/jwm/remote/relay.toml
+    /// (written by enroll or invite --relay).
+    #[arg(long, value_name = "ID[@HOST[:PORT]]")]
+    relay: Option<RelayRoute>,
     /// Relay access key shared with the server, distinct from the private desktop key.
+    /// Default: $XDG_CONFIG_HOME/jwm/remote/relay.key.
     #[arg(long, value_name = "PATH", requires = "relay")]
     relay_key_file: Option<PathBuf>,
 }
 
 impl RelayArgs {
-    fn endpoint(self, direct: Option<String>) -> RemoteResult<Endpoint> {
-        match (self.relay, self.relay_key_file) {
-            (Some(target), Some(key_file)) => Ok(Endpoint::Relay { target, key_file }),
-            (None, None) => direct
-                .map(Endpoint::Direct)
-                .ok_or_else(|| profile_error("provide a host address or --relay").into()),
-            _ => Err(profile_error("--relay and --relay-key-file must be used together").into()),
+    /// The desktop key: explicit, else the conventional relay key for this
+    /// role and ID when it exists, else the classic default key path.
+    fn desktop_key(&self, explicit: Option<PathBuf>, role: Role) -> std::io::Result<PathBuf> {
+        if explicit.is_some() {
+            return resolve_key_path(explicit);
         }
+        if let Some(route) = &self.relay
+            && let Ok(dir) = current_remote_dir()
+            && let Some(path) = default_desktop_key(&dir, role, route.id())
+        {
+            return Ok(path);
+        }
+        resolve_key_path(None)
+    }
+
+    fn endpoint(self, direct: Option<String>) -> RemoteResult<Endpoint> {
+        let Some(route) = self.relay else {
+            return direct
+                .map(Endpoint::Direct)
+                .ok_or_else(|| profile_error("provide a host address or --relay").into());
+        };
+        let target = route.resolve(current_remote_dir)?;
+        let key_file = match self.relay_key_file {
+            Some(path) => path,
+            None => relay_key_path(&current_remote_dir()?),
+        };
+        Ok(Endpoint::Relay { target, key_file })
     }
 }
 
@@ -164,6 +192,13 @@ Keep desktop.key on the two desktops only. Start the server, host and viewer in 
   jwm-remote host --relay home@relay.example.org --relay-key-file relay.key --key-file desktop.key
   jwm-remote connect --relay home@relay.example.org --relay-key-file relay.key --key-file desktop.key --view-only
 
+To add a machine to an existing relay, invite it from the controller and enroll it.
+Keys and the default relay then live in $XDG_CONFIG_HOME/jwm/remote, so a bare ID is enough.
+  jwm-remote invite office-pc            (controller; prints one secret jwmr1- line)
+  jwm-remote enroll                      (new machine; paste the line)
+  jwm-remote autostart install --allow-input
+  jwm-remote connect --relay office-pc --grab-input
+
 For direct LAN access, check 'jwm-remote doctor' and create a private key with
 'jwm-remote keygen'. Copy it securely to the other desktop.
   jwm-remote host --listen 0.0.0.0 --allow-lan
@@ -263,8 +298,26 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
+    /// Prepare a new relayed host: create its desktop key and print a one-line invite.
+    #[command(after_help = relay_cli::INVITE_HELP)]
+    Invite(relay_cli::InviteArgs),
+    /// Join a relay with an invite from 'jwm-remote invite', read from standard input.
+    #[command(after_help = relay_cli::ENROLL_HELP)]
+    Enroll(relay_cli::EnrollArgs),
+    /// Share this desktop through the relay automatically in the graphical session.
+    Autostart {
+        #[command(subcommand)]
+        action: relay_cli::AutostartAction,
+    },
     /// Report local build and setup, with optional hardware codec tests.
     Doctor {
+        /// Check the relay setup instead: keys, default relay, TCP, authentication and
+        /// whether a host holds the ID (default: this machine's ID from relay.toml).
+        #[arg(long = "relay", value_name = "ID[@HOST[:PORT]]", num_args = 0..=1)]
+        relay_check: Option<Option<RelayRoute>>,
+        /// Relay access key for doctor --relay (default: jwm/remote/relay.key).
+        #[arg(long, value_name = "PATH", requires = "relay_check")]
+        relay_key_file: Option<PathBuf>,
         /// Private key; defaults to the JWM key path shown in top-level help.
         #[arg(long, value_name = "PATH")]
         key_file: Option<PathBuf>,
@@ -857,6 +910,9 @@ fn diagnostic_command(command: &Command) -> &'static str {
         Command::Pick(_) => "pick",
         Command::Ssh { .. } => "ssh",
         Command::Keygen { .. } => "keygen",
+        Command::Invite(_) => "invite",
+        Command::Enroll(_) => "enroll",
+        Command::Autostart { .. } => "autostart",
         Command::Doctor { .. } => "doctor",
         Command::ReplayBenchmark { .. } => "replay_benchmark",
         Command::ReplayFixture { .. } => "replay_fixture",
@@ -1594,12 +1650,22 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             println!("Generated private remote key: {:?}", output);
             Ok(())
         }
+        Command::Invite(args) => relay_cli::run_invite(args),
+        Command::Enroll(args) => relay_cli::run_enroll(args),
+        Command::Autostart { action } => relay_cli::run_autostart(action),
+        Command::Doctor {
+            relay_check: Some(route),
+            relay_key_file,
+            key_file,
+            ..
+        } => relay_cli::run_relay_doctor(route, relay_key_file, key_file),
         Command::Doctor {
             key_file,
             display,
             viewer_backend,
             viewer_wayland_display,
             probes,
+            ..
         } => run_doctor(
             resolve_key_path(key_file)?,
             display,
@@ -1662,7 +1728,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             let key = if key_stdin {
                 KeySource::Stdin
             } else {
-                KeySource::File(resolve_key_path(key_file)?)
+                KeySource::File(relay.desktop_key(key_file, Role::Host)?)
             };
             let display = if wayland_select {
                 None
@@ -2073,7 +2139,7 @@ fn parse_window_id(value: &str) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn relay_access_is_explicit_and_never_opens_a_desktop_listener() {
+    fn relay_routes_accept_default_keys_and_never_open_a_desktop_listener() {
         let route = [
             "--relay",
             "home@relay.example.org",
@@ -2085,7 +2151,12 @@ mod tests {
                 Cli::try_parse_from(["jwm-remote", verb].into_iter().chain(args.iter().copied()))
             };
             assert!(parse(&route).is_ok(), "{verb}");
-            assert!(parse(&route[..2]).is_err());
+            assert!(parse(&route[..2]).is_ok(), "{verb} with default relay key");
+            assert!(
+                parse(&["--relay", "home"]).is_ok(),
+                "{verb} with default server"
+            );
+            assert!(parse(&["--relay", "bad/id"]).is_err());
             assert!(parse(&route[2..]).is_err());
             if verb == "host" {
                 for extra in [
@@ -2096,15 +2167,23 @@ mod tests {
                     assert!(parse(&[route.as_slice(), extra].concat()).is_err());
                 }
                 let Command::Host {
+                    listen,
+                    relay,
                     allow_lan,
                     allow_input,
                     allow_clipboard,
                     ..
-                } = parse(&route).unwrap().command
+                } = parse(&route[..2]).unwrap().command
                 else {
                     unreachable!();
                 };
                 assert!(!allow_lan && !allow_input && !allow_clipboard);
+                let Endpoint::Relay { target, key_file } = relay.endpoint(Some(listen)).unwrap()
+                else {
+                    panic!("an omitted access key must not select the direct listener");
+                };
+                assert_eq!(target.as_str(), "home@relay.example.org:48221");
+                assert_eq!(key_file, current_remote_dir().unwrap().join("relay.key"));
             } else {
                 assert!(parse(&[]).is_err());
                 assert!(parse(&[route.as_slice(), &["desktop"]].concat()).is_err());
@@ -5417,6 +5496,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
         viewer_backend,
         viewer_wayland_display.as_deref(),
     )?;
+    let key = relay.desktop_key(key_file, Role::Viewer)?;
     let address = relay.endpoint(address)?;
     Ok((
         ClientOptions {
@@ -5427,7 +5507,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
             viewer_wayland_display,
             peer_label: address.label(),
             address,
-            key: KeySource::File(resolve_key_path(key_file)?),
+            key: KeySource::File(key),
             display,
             window_size,
             resize_source,

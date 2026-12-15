@@ -331,6 +331,43 @@ impl Access<'_> {
     }
 }
 
+/// What a relay reports for one routing ID after an authenticated check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeStatus {
+    /// Credentials work and no host currently holds the ID.
+    Free,
+    /// Credentials work and a host holds the ID (waiting or in a session).
+    HostOnline,
+}
+
+/// Authenticate to the relay and check whether a host holds `target`'s ID.
+///
+/// The check briefly registers as a host and closes the socket at once, so
+/// the relay vacates the ID immediately. It never pairs with a viewer and
+/// never opens a desktop session.
+pub fn probe(target: &RelayTarget, key_file: &Path) -> RemoteResult<ProbeStatus> {
+    let access = Access {
+        target,
+        key: load_relay_key(key_file)?,
+        host_registered: false,
+    };
+    let stream =
+        super::client::connect_with_timeout(target.address(), super::client::CONNECT_TIMEOUT)?;
+    let mut control = access.register(stream, HOST)?;
+    let status = match control.expect_status(WAITING) {
+        Ok(()) => ProbeStatus::Free,
+        Err(error)
+            if error.downcast_ref::<io::Error>().map(io::Error::kind)
+                == Some(io::ErrorKind::AddrInUse) =>
+        {
+            ProbeStatus::HostOnline
+        }
+        Err(error) => return Err(error),
+    };
+    let _ = control.socket().shutdown(std::net::Shutdown::Both);
+    Ok(status)
+}
+
 fn readable(socket: &TcpStream, timeout: u16) -> io::Result<bool> {
     let mut fds = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
     match poll(&mut fds, timeout) {
