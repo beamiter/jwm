@@ -20,9 +20,10 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
+          test "$(git rev-parse HEAD^)" = df762b726866329fc5a7312a50b64f1ac0664027
+          test "$(git rev-parse HEAD^^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-remote-x11-terminal-follow.yml'
-          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-3-dev libvte-2.91-dev libx11-dev libxcb1-dev libxext-dev libcairo2-dev libpango1.0-dev libglib2.0-dev libxrandr-dev libxfixes-dev xvfb xauth xcompmgr dbus-x11 imagemagick python3-pil fonts-dejavu-core
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-3-dev libvte-2.91-dev libudev-dev libinput-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxxf86vm-dev libxcursor-dev libxi-dev libxrender-dev libgl1-mesa-dev libegl1-mesa-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb1-dev libxext-dev libcairo2-dev libpango1.0-dev libglib2.0-dev libxrandr-dev libxfixes-dev xvfb xauth xcompmgr dbus-x11 imagemagick python3-pil fonts-dejavu-core
           cargo build --locked --no-default-features --features remote-x11,backend-x11rb --bin jwm --bin jwm-remote
           out="$RUNNER_TEMP/follow-terminal"
           mkdir -p "$out"
