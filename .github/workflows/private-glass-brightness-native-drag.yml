@@ -20,8 +20,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-glass-brightness-native-drag.yml'
+          test "$(git rev-parse HEAD^)" = 8fbe5786a3c8ab303aad1268d1d8e8db34f2c8ea
+          git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
+          test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-glass-brightness-native-drag.yml'
             bash scripts/ci-install-deps.sh \
               build-essential \
               pkg-config \
@@ -225,10 +226,12 @@ jobs:
                   xdo("key","--clearmodifiers","alt+F10")
                   until(ui(on),f"Control Center active={on}")
               xdo("mousemove","1170","740")
-              toggle(True);time.sleep(1.25); low=capture("brightness-raw03")
+              toggle(True);time.sleep(.8); xdo("key","--clearmodifiers","End")
+              time.sleep(1.0); low=capture("brightness-raw03")
               assert raw_state()=={"raw":3,"writes":[]}
               toggle(False);set_external(12);time.sleep(2.3)
-              toggle(True);time.sleep(1.25); high=capture("brightness-raw12")
+              toggle(True);time.sleep(.8); xdo("key","--clearmodifiers","End")
+              time.sleep(1.0); high=capture("brightness-raw12")
               assert raw_state()=={"raw":12,"writes":[]}
               assert low.size==high.size
               lo,hi=low.load(),high.load()
@@ -281,7 +284,7 @@ jobs:
               children.close()
               work.cleanup()
           PY
-          printf 'base=%s\n' "$(git rev-parse HEAD^)" > "$proof/identity.txt"
+          printf 'base=%s\n' "$(git rev-parse d86bfae51270b1005e856fb7079f086cd96ee18d)" > "$proof/identity.txt"
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features --features backend-x11rb --bin jwm 2>&1 | tee "$proof/build.log"
           sha256sum target/debug/jwm "$proof/private-brightnessctl.py" >> "$proof/identity.txt"
           env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY             /usr/bin/python3 "$proof/drive.py" target/debug/jwm "$proof" 2>&1 | tee "$proof/launch.log"
