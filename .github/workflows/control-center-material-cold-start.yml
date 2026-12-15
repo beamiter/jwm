@@ -1,0 +1,185 @@
+name: Verify both Control Center materials across native X11 cold starts
+on:
+  push:
+    branches: ['diag/control-center-material-cold-start']
+    paths: ['.github/workflows/control-center-material-cold-start.yml']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  EGL_PLATFORM: surfaceless
+jobs:
+  product:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify runner and exact policy scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = "refs/heads/diag/control-center-material-cold-start"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 38b9e880fc7e3e2094727eecb4242c49752d7b4b
+          test "$(git diff --name-only 38b9e880fc7e3e2094727eecb4242c49752d7b4b HEAD)" = '.github/workflows/control-center-material-cold-start.yml'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 38b9e880fc7e3e2094727eecb4242c49752d7b4b
+          path: product
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Check exact source and install the native build prerequisites
+        working-directory: product
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/cold-start-proof"
+          mkdir "$proof"
+          test "$(git rev-parse HEAD)" = 38b9e880fc7e3e2094727eecb4242c49752d7b4b
+          test "$(git rev-parse HEAD^)" = c97d21ac9df885fa2ab5340e5078581210fb39b2
+          test "$(git rev-parse 'HEAD^{tree}')" = a05cd348ac14b36e263bb593e19c998680371788
+          git diff --check HEAD^ HEAD
+          git diff --name-only HEAD^ HEAD | tee "$proof/paths.txt"
+          test "$(wc -l < "$proof/paths.txt")" -eq 9
+          ! grep -E '(^\.github/|^bridge/|^crates/jwm_apps/|^crates/jwm_(music|notes|video)/)' "$proof/paths.txt"
+          test -z "$(git status --porcelain)"
+          { git rev-parse HEAD; git rev-parse 'HEAD^{tree}'; rustc -Vv; } | tee "$proof/identity.txt"
+          bash scripts/ci-install-deps.sh \
+            build-essential \
+            pkg-config \
+            libglib2.0-dev \
+            libcairo2-dev \
+            libpango1.0-dev \
+            libasound2-dev \
+            libdbus-1-dev \
+            libudev-dev \
+            libinput-dev \
+            libseat-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxext-dev \
+            libxxf86vm-dev \
+            libxcb1-dev \
+            libxcb-composite0-dev \
+            libxcb-damage0-dev \
+            libxcb-present-dev \
+            libxcb-randr0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcursor-dev \
+            libxfixes-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxrender-dev \
+            xauth \
+            xwayland \
+            xserver-xephyr \
+            xdotool \
+            x11-xserver-utils \
+            x11-apps \
+            x11-utils \
+            python3-pil imagemagick \
+            dbus-daemon \
+            xvfb dbus-x11 fonts-dejavu-core x11-utils libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - name: Run the actual keyboard Appearance flow in Xephyr
+        working-directory: product
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/cold-start-proof"
+          cargo fmt --package jwm -- --check | tee "$proof/rustfmt.log"
+          cargo build --locked --bin jwm 2>&1 | tee "$proof/build.log"
+          sha256sum target/debug/jwm | tee "$proof/binary.sha256"
+          /usr/bin/python3 - <<'PATCH'
+          from pathlib import Path
+          p=Path("scripts/test-appearance-settings.py")
+          s=p.read_text()
+          start='env["DISPLAY"]=children.display("Xvfb",env,out);env["DISPLAY"]=children.display("Xephyr",env,out)'
+          assert s.count(start)==1
+          s=s.replace(start,'outer=children.display("Xvfb",env,out);env["DISPLAY"]=outer;env["DISPLAY"]=children.display("Xephyr",env,out)')
+          needle='        report["status"]="passed";report["saved_config"]='
+          assert s.count(needle)==1
+          code=r'''        def fresh_native_session(old, label, expected, saved_bytes):
+                      nonlocal path
+                      old.terminate()
+                      old.wait(timeout=12)
+                      env["DISPLAY"]=outer
+                      # Nested display and IPC liveness are separate from the saved profile.
+                      display_logs=out/("display-"+label);display_logs.mkdir()
+                      env["DISPLAY"]=children.display("Xephyr",env,display_logs)
+                      path=private/"runtime"/("jwm-"+label+".sock")
+                      assert not path.exists()
+                      env["JWM_SOCKET"]=str(path)
+                      current=children.spawn([str(binary),"--backend","x11rb"],env,out/("jwm-"+label+".log"))
+                      assert current.pid!=old.pid
+                      wait(lambda:query("get_execution_context").get("monitors"),label+" monitors")
+                      assert current.poll() is None
+                      children.spawn(["xmessage","-title","Appearance fixture","-buttons","OK:0","Private restart fixture"],env,out/("client-"+label+".log"))
+                      window=wait(ready_window,label+" client")
+                      subprocess.run(["xdotool","windowactivate","--sync",window],env=env,check=True,timeout=5)
+                      wait(lambda:query("get_execution_context")["focus_token"],label+" focus")
+                      assert query("get_config_status")["path"]==str(config)
+                      observed=query("get_ui_theme")
+                      assert observed["control_center_solid"] is expected, observed
+                      assert observed["scope"]!="preview", observed
+                      assert config.read_bytes()==saved_bytes
+                      assert inactive.read_bytes()==inactive_baseline
+                      fixture.command(path,"control_center",{})
+                      wait(lambda:query("get_system_ui")["kind"]=="control_center",label+" Control Center")
+                      capture(label+"-control-center")
+                      report.setdefault("cold_start_receipts",[]).append({
+                          "label":label,"old_pid":old.pid,"new_pid":current.pid,
+                          "material":observed["control_center_solid"],
+                          "config_sha256":hashlib.sha256(saved_bytes).hexdigest(),
+                          "inactive_config_unchanged":True,
+                      })
+                      return current
+                  second=fresh_native_session(wm,"saved-solid",True,written.encode())
+                  key("t");wait(lambda:query("get_system_ui")["kind"]=="theme_picker","restarted Appearance")
+                  choose("@control-center:theme");choose("@save")
+                  wait(lambda:not query("get_system_ui")["active"],"explicit Theme default Save")
+                  restored=config.read_bytes()
+                  assert tomllib.loads(restored.decode())["appearance"]["control_center_solid"] is False
+                  assert query("get_ui_theme")["control_center_solid"] is False
+                  fresh_native_session(second,"saved-theme-default",False,restored)
+                  report["steps"].append("both saved materials survive independent native X11 cold starts")
+          '''
+          patched=s.replace(needle,code+needle)
+          compile(patched,str(p),"exec")
+          p.write_text(patched)
+          PATCH
+          /usr/bin/python3 -B scripts/test-appearance-settings.py \
+            --jwm target/debug/jwm --evidence-dir "$proof/x11" 2>&1 | tee "$proof/run.log"
+          /usr/bin/python3 - "$proof/x11/result.json" <<'PY'
+          import json,sys
+          from pathlib import Path
+          report=json.loads(Path(sys.argv[1]).read_text())
+          assert report["status"]=="passed",report
+          assert report["save_file_receipt"]["control_center_solid"] is True
+          assert any("theme-background preview cancels" in step for step in report["steps"])
+          assert [r["material"] for r in report["cold_start_receipts"]]==[True,False],report
+          print(json.dumps(report))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: control-center-material-x11-cold-starts
+          path: ${{ runner.temp }}/cold-start-proof
+          if-no-files-found: warn
+          retention-days: 5
