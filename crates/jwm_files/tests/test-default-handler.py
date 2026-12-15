@@ -10,6 +10,8 @@ Run with --gtk-dialog to drive the Rust settings dialog under a private Xvfb.
 import base64
 import configparser
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1429,6 +1432,72 @@ class DefaultHandlerTests(unittest.TestCase):
             self.assertTrue(path.read_text(encoding="utf-8").startswith("# created after"))
         self.assertNotIn(JWM, values(self.generic, "Added Associations"))
         self.assert_default(PREVIOUS)
+
+
+class LaunchStatusTests(unittest.TestCase):
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader("launch_status_under_test", str(HELPER))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.helper = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.helper)
+
+    def probe(self, mode):
+        calls = []
+        owners = {"org.jwm.Files": ":1.5", "org.freedesktop.FileManager1": ":1.6"}
+
+        def call(args, **kwargs):
+            self.assertEqual(args[1:8], ["call", "--session", "--dest", "org.freedesktop.DBus",
+                                        "--object-path", "/org/freedesktop/DBus", "--method"])
+            self.assertFalse(kwargs["check"])
+            method, name = args[8].rsplit(".", 1)[-1], args[-1]
+            calls.append((method, name))
+            if method == "GetNameOwner":
+                owner = owners[name]
+                if mode == "absent":
+                    return subprocess.CompletedProcess(
+                        args, 1, b"", b"GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: none")
+                if mode == "changed" and calls.count((method, name)) > 1:
+                    owner = ":1.99"
+                return subprocess.CompletedProcess(args, 0, f"('{owner}',)\n".encode(), b"")
+            self.assertEqual(method, "GetConnectionUnixProcessID")
+            self.assertIn(name, owners.values())
+            return subprocess.CompletedProcess(args, 0, f"(uint32 {os.getpid()},)\n".encode(), b"")
+
+        with (patch.object(self.helper.shutil, "which", side_effect=lambda cmd:
+                           "/usr/bin/gdbus" if cmd == "gdbus" else None),
+              patch.object(self.helper.subprocess, "run", side_effect=call),
+              patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/invalid"})):
+            return self.helper.launch_status(), calls
+
+    def test_stable_owner_executable_is_separate_from_shell_candidate(self):
+        result, calls = self.probe("present")
+        self.assertIsNone(result["path_candidate"])
+        expected = {"state": "running", "pid": os.getpid(),
+                    "executable": os.readlink("/proc/self/exe")}
+        self.assertEqual(result["gtk_application"], expected)
+        self.assertEqual(result["file_manager_service"], expected)
+        self.assertEqual(len(calls), 6)
+
+    def test_absent_owner_does_not_trigger_a_pid_lookup(self):
+        result, calls = self.probe("absent")
+        self.assertEqual(result["gtk_application"], {"state": "not_running"})
+        self.assertEqual(result["file_manager_service"], {"state": "not_running"})
+        self.assertEqual([method for method, _ in calls], ["GetNameOwner", "GetNameOwner"])
+
+    def test_changed_owner_is_not_reported_as_a_verified_executable(self):
+        result, _ = self.probe("changed")
+        self.assertEqual(result["gtk_application"], {"state": "unverified"})
+        self.assertEqual(result["file_manager_service"], {"state": "unverified"})
+
+    def test_missing_bus_tool_does_not_go_through_the_settings_path(self):
+        with (patch.object(self.helper.shutil, "which", return_value=None),
+              patch.object(self.helper.subprocess, "run", side_effect=AssertionError),
+              patch.object(self.helper, "profile", side_effect=AssertionError),
+              patch("builtins.print") as output):
+            self.assertEqual(self.helper.main(["launch-status", "--json"]), 0)
+            result = json.loads(output.call_args.args[0])
+        self.assertEqual(result["gtk_application"], {"state": "unavailable"})
+        self.assertEqual(result["file_manager_service"], {"state": "unavailable"})
 
 
 if __name__ == "__main__":
