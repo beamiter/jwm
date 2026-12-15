@@ -65,7 +65,9 @@ def run_case(binary, backend, work, children):
         return [w["id"] for w in query("get_tab_bar")["windows"]]
 
     def selected():
-        return query("get_tab_bar")["selected_id"]
+        focused = [w["id"] for w in query("get_windows") if w["is_focused"]]
+        require(len(focused) <= 1, "more than one focused window")
+        return focused[0] if focused else None
 
     def panel():
         return query("get_system_ui")["kind"]
