@@ -1,4 +1,4 @@
-name: Files native keyboard and accessibility filename tooltip comparison
+name: Files nested Wayland hover and watched replacement for filename tooltips
 on:
   push:
     branches: ['diag/files-lazy-name-tooltip-timing']
@@ -10,7 +10,7 @@ env:
 jobs:
   observe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -19,7 +19,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: '1.92.0'
-      - name: Compare the same instrumented GTK release binary on a private X server
+      - name: Compare stock and lazy tooltip modes on native nested Wayland
         shell: bash
         run: |
           set -euo pipefail
@@ -31,7 +31,14 @@ jobs:
           mkdir "$proof"
           git worktree add --detach "$RUNNER_TEMP/core" f9d21f5de6739c55ea0ba20378be29a2cc02fe7d
           cd "$RUNNER_TEMP/core"
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth xdotool dbus-x11 fonts-dejavu-core at-spi2-core gir1.2-atspi-2.0 python3-gi
+          bash scripts/ci-install-deps.sh build-essential pkg-config libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcb1-dev libxcb-composite0-dev \
+            libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
+            qt6-base-dev qt6-wayland qt6-xdgdesktopportal-platformtheme xvfb xwayland xauth xdotool x11-utils dbus-daemon python3-pil libgtk-4-dev libopengl0 libglx0 libxkbcommon0 libxcb-cursor0 foot fonts-dejavu-core xdg-terminal-exec xdg-desktop-portal xdg-desktop-portal-gtk python3-gi python3-pyatspi python3-websocket at-spi2-core fonts-noto-cjk imagemagick dbus-x11
+          bash scripts/ci-install-deps.sh libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
           { git rev-parse HEAD; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$proof/source.txt"
           cd crates/jwm_files
           python3 - <<'PY'
@@ -94,55 +101,6 @@ jobs:
           PY
           git diff --check
           git diff -- src/primary_list.rs src/find_selection_acceptance/live_filter_bench.rs > "$proof/instrumentation.diff"
-          cat > "$proof/read-accessible.py" <<'AT'
-          import gi,json,sys,time
-          from collections import deque
-          gi.require_version("Atspi","2.0")
-          from gi.repository import Atspi,GLib
-          if Atspi.init()!=0:
-              raise SystemExit("AT-SPI transport could not initialize")
-          Atspi.set_timeout(750,1000)
-          pid=int(sys.argv[1]); target=sys.argv[2]
-          def children(node):
-              return [node.get_child_at_index(i) for i in range(min(node.get_child_count(),200))]
-          deadline=time.monotonic()+8
-          final=[]; focused=[]; app_seen=False; scanned=0; errors=[]
-          while time.monotonic()<deadline:
-              try:
-                  app=next((x for x in children(Atspi.get_desktop(0)) if x and x.get_process_id()==pid),None)
-                  if not app:
-                      time.sleep(.10)
-                      continue
-                  app_seen=True
-                  pending=deque([app]);remaining=320;matches=[];focus=[]
-                  while pending and remaining:
-                      n=pending.popleft()
-                      if not n: continue
-                      remaining-=1
-                      name=n.get_name() or ""
-                      role=n.get_role_name()
-                      if n.get_state_set().contains(Atspi.StateType.FOCUSED):
-                          focus.append({"role":role,"name":name})
-                      if target in name:
-                          t=n.get_text_iface()
-                          # Accessible.get_text shadows the GI text interface; call it explicitly.
-                          count=Atspi.Text.get_character_count(t) if t else 0
-                          text=Atspi.Text.get_text(t,0,min(count,512)) if count else None
-                          matches.append({"role":role,"name":name,"description":n.get_description() or "",
-                                          "text":text,
-                                          "showing":bool(n.get_state_set().contains(Atspi.StateType.SHOWING))})
-                      pending.extend(children(n))
-                  final=matches;focused=focus;scanned=320-remaining
-                  if matches and focus: break
-              except (GLib.Error,TypeError,AttributeError) as err:
-                  if len(errors)<4: errors.append(repr(err))
-              time.sleep(.08)
-          print(json.dumps({"pid":pid,"app_seen":app_seen,"scanned":scanned,
-                            "focused":focused,"matches":final,"errors":errors},sort_keys=True,ensure_ascii=False))
-          if not app_seen or not focused or not any(m["name"]==target and m["showing"] for m in final):
-              raise SystemExit("missing live AT-SPI positive control for exact displayed filename")
-          AT
-          export NAME_TOOLTIP_ATSPI="$proof/read-accessible.py"
           python3 - <<'ACCEPT'
           from pathlib import Path
           p=Path("src/grid_tooltip_acceptance.rs")
@@ -177,36 +135,18 @@ jobs:
                   let label=w.downcast::<gtk::Label>().ok()?;
                   (label.is_mapped() && label.width()>8 && label.text()==text).then_some(label)
               });
-              let pid=std::process::id().to_string();
-              let id=xdo(&["search","--sync","--onlyvisible","--pid",&pid])
-                  .lines().next().unwrap().to_owned();
-              until(||model.n_items()==2&&name_label(old).is_some(),"initial named rows");
-              xdo(&["windowfocus","--sync",&id]);
-              xdo(&["mousemove","--window",&id,"3","3"]);
-              assert!(list.grab_focus());
-              xdo(&["key","Home"]);
-              until(||gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|w|w==*list.upcast_ref::<gtk::Widget>()||w.is_ancestor(&list)),"list receives keyboard focus");
-              let reader=std::env::var_os("NAME_TOOLTIP_ATSPI").unwrap();
-              let mut probe=Command::new("/usr/bin/python3").arg(reader).arg(&pid).arg(old)
-                  .stdout(std::process::Stdio::piped()).spawn().unwrap();
-              until(||probe.try_wait().unwrap().is_some(),"external AT-SPI reader finishes");
-              let output=probe.wait_with_output().unwrap();
-              println!("tooltip_a11y {}",String::from_utf8_lossy(&output.stdout).trim());
-              assert!(output.status.success(),"{output:?}");
-              xdo(&["key","ctrl+F1"]);
-              let then=Instant::now();
-              while then.elapsed()<Duration::from_millis(800) {
-                  if !glib::MainContext::default().iteration(false) {
-                      std::thread::sleep(Duration::from_millis(4));
-                  }
-              }
-              let keyboard_tip=tooltip_in(&window,old);
-              println!("tooltip_keyboard ctrl_f1_visible={keyboard_tip}");
-              if keyboard_tip {
-                  xdo(&["key","ctrl+F1"]);
-                  until(||!tooltip_in(&window,old),"dismiss keyboard tooltip");
-              }
-              hover(&window,&id,&name_label(old).unwrap());
+              use crate::bench_ui::wheel_probe::{native_target, xdotool};
+              assert_eq!(gtk::gdk::Display::default().unwrap().type_().name(),"GdkWaylandDisplay");
+              assert!(std::env::var_os("DISPLAY").is_none());
+              let display=std::env::var("JWM_FILES_GRID_WHEEL_PRIVATE_DISPLAY").unwrap();
+              until(||model.n_items()==2&&name_label(old).is_some()&&window.is_active(),"exact Wayland named rows");
+              let (id,left,top)=native_target(window.upcast_ref(),&display,true);
+              let point_to=|label:&gtk::Label|{
+                  let point=label.compute_point(&window,&gtk::graphene::Point::new(label.width() as f32/2.,label.height() as f32/2.)).unwrap();
+                  xdotool(&display,&["mousemove","--window",&id,
+                      &(left+point.x().round() as i32).to_string(),&(top+point.y().round() as i32).to_string()]);
+              };
+              point_to(&name_label(old).unwrap());
               until(||tooltip_in(&window,old),"mapped name tooltip");
               println!("tooltip_behaviour visible_initial=1");
               fs::rename(source.join(old),source.join(new)).unwrap();
@@ -219,9 +159,9 @@ jobs:
               }
               let stale=tooltip_in(&window,old);
               println!("tooltip_behaviour stale_after_watch={stale}");
-              xdo(&["mousemove","--window",&id,"3","3"]);
+              xdotool(&display,&["mousemove","--window",&id,"3","3"]);
               until(||!tooltip_in(&window,old)&&!tooltip_in(&window,new),"outside row dismisses tooltip");
-              hover(&window,&id,&name_label(new).unwrap());
+              point_to(&name_label(new).unwrap());
               until(||tooltip_in(&window,new),"exact replacement tooltip after renewed hover");
               println!("tooltip_behaviour visible_replacement=1");
               assert!(!stale,"old tooltip stayed visible after its row was replaced");
@@ -231,14 +171,30 @@ jobs:
           p.write_text(p.read_text()+test)
           ACCEPT
           git diff --check
-          cargo test --locked --release --no-run 2>&1 | tee "$proof/build.log"
+          cd "$RUNNER_TEMP/core"
+          python3 - <<'DRIVER'
+          from pathlib import Path
+          p=Path("scripts/test-files-terminal-wayland.py");s=p.read_text()
+          a='"grid_activation_acceptance::native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll"'
+          assert s.count(a)==1
+          b='            test = spawn([args.grid_wheel_test, "--exact",'
+          assert s.count(b)==1
+          s=s.replace(a,'"grid_tooltip_acceptance::native_name_tooltip_switch_and_watched_replacement"').replace(b,'            native["JWM_FILES_DIAG_TOOLTIP"] = os.environ["JWM_FILES_DIAG_TOOLTIP"]\n'+b)
+          compile(s,str(p),"exec")
+          p.write_text(s)
+          DRIVER
+          cargo build --locked --release --no-default-features --features backend-wayland-nested --bin jwm --bin jwm-tool 2>&1 | tee "$proof/jwm-build.log"
+          cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json-render-diagnostics > "$proof/build.json"
+          bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$proof/build.json")
+          sha256sum target/release/jwm target/release/jwm-tool "$bin" > "$proof/executables.sha256"
           failed=0
           for mode in stock lazy; do
-            profile=$(mktemp -d "$RUNNER_TEMP/private-profile.XXXXXX")
-            XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" XDG_CACHE_HOME="$profile/cache" \
-              JWM_FILES_DIAG_TOOLTIP="$mode" GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=atspi GIO_USE_VFS=local \
-              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-              cargo test --locked --release native_name_tooltip_switch_and_watched_replacement -- --ignored --nocapture 2>&1 | tee "$proof/$mode.log" || failed=1
+            mkdir "$proof/$mode"
+            JWM_FILES_DIAG_TOOLTIP="$mode" /usr/bin/python3 scripts/test-files-terminal-wayland.py \
+              --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
+              --grid-wheel-test "$bin" --evidence "$proof/$mode" || failed=1
+            grep -E '^tooltip_behaviour|^test .*native_name_tooltip_' "$proof/$mode/jwm-session.log" \
+              | sed "s/^/$mode /" || true
           done
           exit "$failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
