@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = 0d4b209f145b351b005f767b89d672ad6165e5d0
+          test "$(git rev-parse HEAD^)" = b80f106c15ac951add32d8c15493fa2ec33550ff
           git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
           test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-glass-brightness-native-drag.yml'
             bash scripts/ci-install-deps.sh \
@@ -237,7 +237,9 @@ jobs:
               def ui(on):
                   return lambda:f.query(socket,"get_system_ui").get("active")==on
               def toggle(on):
-                  xdo("key","--clearmodifiers","alt+F10")
+                  assert xdo("getwindowfocus").decode().strip()==outer
+                  response=f.command(socket,"control_center",{})
+                  assert response.get("success"),response
                   until(ui(on),f"Control Center active={on}")
               xdo("mousemove","--window",outer,"1170","740")
               toggle(True);time.sleep(.8); xdo("key","--clearmodifiers","End")
@@ -295,7 +297,7 @@ jobs:
               assert 10<=second["raw"]<=12 and second["raw"]-first["raw"]>=2,(first,second)
               assert 4<=third["raw"]<=6 and second["raw"]-third["raw"]>=4,(second,third)
               assert settled==third,("duplicate write on release",settled,third)
-              print(json.dumps({"native_glass_wayland_nested":True,"synthetic_device":True,"mode":mode,"rail_band":[left,right,y],
+              print(json.dumps({"native_glass_wayland_nested":True,"opened_by_ipc":True,"synthetic_device":True,"mode":mode,"rail_band":[left,right,y],
                                 "press":[px,y],"drag":[dx,y],"raw_after_press":first["raw"],
                                 "raw_after_drag":second["raw"],"raw_after_reverse":third["raw"],"release_duplicate_writes":0},sort_keys=True))
           finally:
