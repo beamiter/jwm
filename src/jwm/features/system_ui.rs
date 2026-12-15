@@ -2236,10 +2236,24 @@ impl SystemUiState {
             return;
         }
         let viewport = self.list_viewport_anchor();
-        let selected = self.selected_notification_cursor();
         let mut next = Self::notification_center(center, now_unix_ms);
-        if let Some((id, cursor)) = selected {
-            next.restore_notification_cursor(id, cursor);
+        if let Some(ListRow {
+            data:
+                RowData::Notification {
+                    id,
+                    actions,
+                    cursor,
+                },
+            ..
+        }) = self.selected_row(ListKind::Notifications)
+            && let Some(record) = center.get(*id)
+        {
+            let index = crate::jwm::features::notifications::refreshed_action_index(
+                actions,
+                *cursor,
+                &record.actions,
+            );
+            next.restore_notification_cursor(*id, index);
         }
         next.restore_list_viewport_anchor(viewport);
         *self = next;
@@ -9547,6 +9561,43 @@ mod tests {
             rebuilt.selected_notification().expect("row").1.as_deref(),
             Some("notes")
         );
+    }
+
+    #[test]
+    fn notification_replacement_follows_the_selected_key_then_the_new_default() {
+        use crate::jwm::features::notifications::{NotificationRequest, parse_action_args};
+
+        let mut center = center_with_actions();
+        let mut panel = SystemUiState::notification_center(&center, 3_000);
+        panel.move_notification_action(-1); // Later
+        let (id, _) = panel.selected_notification_cursor().unwrap();
+        center.push(&NotificationRequest::default(), 4_000, false);
+
+        // Keep the user's choice even when another row arrives and the
+        // sender moves Restart now into the slot previously used by Later.
+        let mut replace = |buttons: &[&str], expected: Option<&str>| {
+            center.push(
+                &NotificationRequest {
+                    replaces_id: id,
+                    actions: parse_action_args(&serde_json::json!({"actions": buttons})),
+                    ..Default::default()
+                },
+                5_000,
+                false,
+            );
+            panel.refresh_notification_center(&center, 5_000);
+            assert_eq!(
+                panel.selected_notification(),
+                Some((id, expected.map(str::to_owned)))
+            );
+        };
+        replace(
+            &["default", "Restart now", "later", "Remind tomorrow"],
+            Some("later"),
+        );
+        replace(&["default", "Details", "delete", "Delete"], Some("default"));
+        replace(&[], None);
+        replace(&["delete", "Delete", "default", "Details"], Some("default"));
     }
 
     #[test]

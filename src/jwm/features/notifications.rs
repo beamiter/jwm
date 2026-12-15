@@ -286,16 +286,18 @@ fn sanitize_label(text: &str) -> String {
 /// normal.
 #[must_use]
 pub fn parse_action_args(args: &serde_json::Value) -> Vec<NotificationAction> {
-    if let Some(items) = args
-        .get("actions")
-        .and_then(serde_json::Value::as_array)
-        .filter(|items| !items.is_empty())
-    {
-        return parse_flat_actions(items);
+    if let Some(actions) = args.get("actions") {
+        // An explicit empty list withdraws the previous buttons. A stale
+        // legacy key must not become invokable on the replacement.
+        return actions
+            .as_array()
+            .filter(|items| !items.is_empty())
+            .map(|items| parse_flat_actions(items))
+            .unwrap_or_default();
     }
     args.get("default_action")
         .and_then(serde_json::Value::as_str)
-        .filter(|key| !key.trim().is_empty())
+        .filter(|key| action_key_is_usable(key))
         .map(|key| {
             vec![NotificationAction {
                 key: key.to_string(),
@@ -351,6 +353,25 @@ pub fn default_action_index(actions: &[NotificationAction]) -> usize {
         .iter()
         .position(|action| action.key == DEFAULT_KEY)
         .unwrap_or(0)
+}
+
+/// A replacement can reorder or relabel buttons while the center is open.
+/// Follow the sender's exact key. For duplicate keys, prefer the same label
+/// and then the nearest slot, so an unrelated post leaves the cursor still.
+pub(crate) fn refreshed_action_index(
+    previous: &[NotificationAction],
+    cursor: usize,
+    actions: &[NotificationAction],
+) -> usize {
+    let Some(selected) = previous.get(cursor) else {
+        return default_action_index(actions);
+    };
+    actions
+        .iter()
+        .enumerate()
+        .filter(|(_, action)| action.key == selected.key)
+        .min_by_key(|(index, action)| (action.label != selected.label, index.abs_diff(cursor)))
+        .map_or_else(|| default_action_index(actions), |(index, _)| index)
 }
 
 /// The pieces an action strip is drawn from. Pointer hit-testing measures
@@ -1570,6 +1591,45 @@ mod tests {
         });
         assert_eq!(parse_action_args(&both), [action("reply", "Reply")]);
         assert_eq!(parse_action_args(&serde_json::json!({})), []);
+    }
+
+    #[test]
+    fn an_explicit_action_list_never_revives_a_legacy_button() {
+        for actions in [
+            serde_json::json!([]),
+            serde_json::Value::Null,
+            serde_json::json!("bad"),
+        ] {
+            let request = serde_json::json!({
+                "actions": actions,
+                "default_action": "cancel"
+            });
+            assert!(parse_action_args(&request).is_empty());
+        }
+        let oversized = serde_json::json!({
+            "default_action": "x".repeat(MAX_ACTION_KEY_CHARS + 1)
+        });
+        assert!(parse_action_args(&oversized).is_empty());
+    }
+
+    #[test]
+    fn an_action_refresh_preserves_opaque_keys_and_duplicate_labels() {
+        let original = [
+            action(" open ", "Open folder"),
+            action("open", "Open file"),
+            action("open", "Open tab"),
+            action("open", "Open tab"),
+        ];
+        for cursor in 0..original.len() {
+            assert_eq!(refreshed_action_index(&original, cursor, &original), cursor);
+        }
+        let reordered = [
+            action("open", "Open tab"),
+            action(" open ", "Renamed"),
+            action("open", "Open file"),
+        ];
+        assert_eq!(refreshed_action_index(&original, 0, &reordered), 1);
+        assert_eq!(refreshed_action_index(&original, 2, &reordered), 0);
     }
 
     #[test]
