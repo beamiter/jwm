@@ -22,7 +22,8 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           master=d86bfae51270b1005e856fb7079f086cd96ee18d
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = "$master"
+          test "$(git show -s --format=%P HEAD)" = "4a4cba2722a0301eb89a776615a3f61e704651f1"
+          git merge-base --is-ancestor "$master" HEAD
           test "$(git diff --name-only "$master" HEAD)" = '.github/workflows/private-files-filter-key-open.yml'
           bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb xdotool dbus-x11 fonts-noto-cjk
           root="$RUNNER_TEMP/files-filter-key"
@@ -84,15 +85,16 @@ jobs:
               xdo(&["type","--delay","0","needle"]);
               let row_bounds=|| descendants(list.upcast_ref()).iter().find_map(|widget| {
                   let label=widget.downcast_ref::<gtk::Label>()?;
-                  if !label.is_mapped() || label.text().as_str()!="10-needle" { return None; }
+                  if !label.is_mapped() || label.text().as_str()!="▸ 10-needle" { return None; }
                   let b=label.compute_bounds(&window)?;
                   (b.width()>0.0 && b.height()>0.0).then_some(b)
               });
               until(|| status.text().as_str()=="已筛选 2 / 4 项" &&
                   model.n_items()==2 &&
                   model.native_name_at(0).as_deref()==Some(OsStr::new("10-needle")) &&
-                  model.native_name_at(1).as_deref()==Some(OsStr::new("20-needle")) &&
-                  row_bounds().is_some(),"filtered projection and visible click anchor");
+                  model.native_name_at(1).as_deref()==Some(OsStr::new("20-needle")),"exact committed filtered projection");
+              eprintln!("filter-key-stage query={:?} status={:?} count={}",entry.text(),status.text(),model.n_items());
+              until(|| row_bounds().is_some(),"mapped GTK folder label with its display prefix");
               let b=row_bounds().unwrap();
               let x=(b.x()+b.width().min(16.0)/2.0).round() as i32;
               let y=(b.y()+b.height()/2.0).round() as i32;
