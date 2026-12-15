@@ -1,4 +1,4 @@
-name: Files nested Wayland hover and watched replacement for filename tooltips
+name: Files exact candidate Wayland filename tooltip lifecycle
 on:
   push:
     branches: ['diag/files-lazy-name-tooltip-timing']
@@ -29,7 +29,13 @@ jobs:
           test "$(git diff --name-only f9d21f5de6739c55ea0ba20378be29a2cc02fe7d HEAD)" = .github/workflows/files-lazy-name-tooltip-timing.yml
           proof="$RUNNER_TEMP/files-lazy-name-tooltip-proof"
           mkdir "$proof"
-          git worktree add --detach "$RUNNER_TEMP/core" f9d21f5de6739c55ea0ba20378be29a2cc02fe7d
+          git fetch --no-tags origin refs/pull/742/merge
+          test "$(git rev-parse FETCH_HEAD)" = 19dde5bb0d218d4042940128a9f9692727ac9428
+          git worktree add --detach "$RUNNER_TEMP/core" FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/core" rev-parse HEAD^1)" = ab2f8450eed20f43ddc4975dde442469d686331c
+          test "$(git -C "$RUNNER_TEMP/core" rev-parse HEAD^2)" = ded434bcdd6c56db195cef0b5ffdc37d29bd2002
+          test "$(git -C "$RUNNER_TEMP/core" diff --name-only HEAD^1 HEAD)" = crates/jwm_files/src/primary_list.rs
+          git -C "$RUNNER_TEMP/core" rev-parse HEAD 'HEAD^{tree}' > "$proof/exact-checkout.txt"
           cd "$RUNNER_TEMP/core"
           bash scripts/ci-install-deps.sh build-essential pkg-config libglib2.0-dev libcairo2-dev libpango1.0-dev \
             libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev \
@@ -41,66 +47,6 @@ jobs:
           bash scripts/ci-install-deps.sh libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
           { git rev-parse HEAD; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$proof/source.txt"
           cd crates/jwm_files
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path("src/primary_list.rs")
-          s=p.read_text()
-          needle='            name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);'
-          assert s.count(needle)==1
-          hook=r'''
-                      #[cfg(test)]
-                      if diagnostic_lazy_name_tooltip() {
-                          let model = model.clone();
-                          let item = item.downgrade();
-                          name.set_has_tooltip(true);
-                          name.connect_query_tooltip(move |label, _, _, _, tooltip| {
-                              let current = || -> Option<String> {
-                                  let item = item.upgrade()?;
-                                  let model = model.upgrade()?;
-                                  let child = item.child()?;
-                                  let bound = item.item()?;
-                                  if !label.is_mapped() || !child.is_mapped()
-                                      || !label.is_ancestor(&child)
-                                      || model.item(item.position()).as_ref() != Some(&bound)
-                                  {
-                                      return None;
-                                  }
-                                  let row = bound.downcast_ref::<glib::BoxedAnyObject>()?;
-                                  let row = row.try_borrow::<RowPresentation>().ok()?;
-                                  Some(row.name.clone())
-                              };
-                              let Some(name) = current() else { return false };
-                              tooltip.set_text(Some(&name));
-                              true
-                          });
-                      }'''
-          # The YAML block removes its leading ten spaces, leaving the Rust code at factory indentation.
-          s=s.replace(needle,needle+hook)
-          target='    name.set_tooltip_text(Some(&row.name));'
-          assert s.count(target)==1
-          s=s.replace(target,'''    #[cfg(test)]
-              if !diagnostic_lazy_name_tooltip() {
-                  name.set_tooltip_text(Some(&row.name));
-              }
-              #[cfg(not(test))]
-              name.set_tooltip_text(Some(&row.name));''')
-          fn="fn bind_row(child: &gtk::Widget, row: &RowPresentation) {"
-          assert s.count(fn)==1
-          s=s.replace(fn,'''#[cfg(test)]
-          fn diagnostic_lazy_name_tooltip() -> bool {
-              static LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-              *LAZY.get_or_init(|| std::env::var_os("JWM_FILES_DIAG_TOOLTIP").as_deref() == Some(std::ffi::OsStr::new("lazy")))
-          }
-
-          '''+fn)
-          p.write_text(s)
-          p=Path("src/find_selection_acceptance/live_filter_bench.rs")
-          s=p.read_text();needle="    const TOTAL: u32 = 10_000;"
-          assert s.count(needle)==1
-          p.write_text(s.replace(needle,"    const TOTAL: u32 = 100_000;"))
-          PY
-          git diff --check
-          git diff -- src/primary_list.rs src/find_selection_acceptance/live_filter_bench.rs > "$proof/instrumentation.diff"
           python3 - <<'ACCEPT'
           from pathlib import Path
           p=Path("src/grid_tooltip_acceptance.rs")
@@ -119,7 +65,8 @@ jobs:
               let old="a-很长的文件名-αβ-name-for-a-native-tooltip-one.txt";
               let new="b-更新的文件名-漢字-exact-tooltip-two.txt";
               fs::write(source.join(old),b"one").unwrap();
-              fs::write(source.join("z-other.txt"),b"other").unwrap();
+              let code="z-筛选后的文件名-δ-unique-native-tooltip.rs";
+              fs::write(source.join(code),b"code").unwrap();
               view_preferences::initialize_for_test(Some(fixture.0.clone()),Some(state));
               until(view_preferences::is_idle,"private profile");
               let app=gtk::Application::builder().application_id("org.jwm.Files.ListTooltipAcceptance")
@@ -183,6 +130,22 @@ jobs:
               until(||tooltip_in(&window,new),"exact replacement tooltip after renewed hover");
               println!("tooltip_behaviour visible_replacement=1");
               assert!(!stale,"old tooltip stayed visible after its row was replaced");
+              gtk::prelude::WidgetExt::activate_action(&window,"win.find-in-folder",None).unwrap();
+              let pane=descendants(window.upcast_ref());
+              let chip=pane.into_iter().find(|w|w.widget_name()=="jwm-files-filter-kind-code")
+                  .and_downcast::<gtk::ToggleButton>().unwrap();
+              until(||chip.is_mapped(),"live code filter available");
+              assert!(!chip.is_active());
+              chip.set_active(true);
+              until(||model.n_items()==1&&name_label(code).is_some()&&name_label(new).is_none(),
+                  "real filter committed exact new filename");
+              assert_eq!(model.native_name_at(0).unwrap(),std::ffi::OsString::from(code));
+              xdotool(&display,&["mousemove","--window",&id,"1","1"]);
+              until(||!tooltip_in(&window,new),"previous tooltip gone in filtered result");
+              point_to(&name_label(code).unwrap());
+              until(||tooltip_in(&window,code),"exact code tooltip after filtering");
+              assert!(!tooltip_in(&window,old)&&!tooltip_in(&window,new));
+              println!("tooltip_behaviour exact_filtered_name=1");
               window.close();
           }
           '''
@@ -195,9 +158,7 @@ jobs:
           p=Path("scripts/test-files-terminal-wayland.py");s=p.read_text()
           a='"grid_activation_acceptance::native_grid_ctrl_wheel_changes_icons_without_hijacking_normal_scroll"'
           assert s.count(a)==1
-          b='            test = spawn([args.grid_wheel_test, "--exact",'
-          assert s.count(b)==1
-          s=s.replace(a,'"grid_tooltip_acceptance::native_name_tooltip_switch_and_watched_replacement"').replace(b,'            native["JWM_FILES_DIAG_TOOLTIP"] = os.environ["JWM_FILES_DIAG_TOOLTIP"]\n'+b)
+          s=s.replace(a,'"grid_tooltip_acceptance::native_name_tooltip_switch_and_watched_replacement"')
           compile(s,str(p),"exec")
           p.write_text(s)
           DRIVER
@@ -205,16 +166,12 @@ jobs:
           cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json-render-diagnostics > "$proof/build.json"
           bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$proof/build.json")
           sha256sum target/release/jwm target/release/jwm-tool "$bin" > "$proof/executables.sha256"
-          failed=0
-          for mode in stock lazy; do
-            mkdir "$proof/$mode"
-            JWM_FILES_DIAG_TOOLTIP="$mode" /usr/bin/python3 scripts/test-files-terminal-wayland.py \
-              --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
-              --grid-wheel-test "$bin" --evidence "$proof/$mode" || failed=1
-            grep -E '^tooltip_behaviour|^test .*native_name_tooltip_' "$proof/$mode/jwm-session.log" \
-              | sed "s/^/$mode /" || true
-          done
-          exit "$failed"
+          git diff --exit-code -- crates/jwm_files/src/primary_list.rs
+          mkdir "$proof/native"
+          /usr/bin/python3 scripts/test-files-terminal-wayland.py \
+            --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
+            --grid-wheel-test "$bin" --evidence "$proof/native"
+          grep -E '^tooltip_behaviour|^test .*native_name_tooltip_' "$proof/native/jwm-session.log"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
