@@ -162,7 +162,14 @@ server maps the window) reaches nothing JWM knows. In that case the window
 is blamed on the newest JWM spawn that has not produced a window yet,
 provided that spawn is at most ten seconds old, and each spawn can be
 blamed once. Outside that window such a window counts as external and gets
-the memory. On Wayland, native xdg clients expose their socket-peer PID and
+the memory. A first launch with no saved placement and an application with
+a spawn pin both count as having produced a window. For example, opening a
+new editor from the launcher and immediately reopening a document viewer
+externally still restores the viewer to its saved output and tags. When a
+process lookup reveals a different start time, JWM discards that spawn
+record before trying the fallback.
+
+On Wayland, native xdg clients expose their socket-peer PID and
 XWayland windows expose `_NET_WM_PID`, so ancestry walks the same way as on
 X11 when those values are present.
 

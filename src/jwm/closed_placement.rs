@@ -728,29 +728,28 @@ impl JwmLaunchRegistry {
         });
     }
 
-    /// Whether `pid` is a JWM spawn. A recycled PID is rejected when both the
-    /// record and the observation carry a start time and they differ.
-    fn matches(&self, pid: u32, observed_start_time: Option<u64>) -> bool {
-        let Some(record) = self.by_pid.get(&pid) else {
+    fn claim_matching_pid(&mut self, pid: u32, probe: &ProcessProbe<'_>) -> bool {
+        let Some(record) = self.by_pid.get_mut(&pid) else {
             return false;
         };
-        match (record.process_start_time, observed_start_time) {
-            (Some(expected), Some(observed)) => expected == observed,
-            _ => true,
+        // Only read /proc for a recorded PID with a start time to compare.
+        // Discard a recycled PID here so the recent-launch fallback cannot
+        // immediately match the same record that failed this check.
+        if let Some(expected) = record.process_start_time
+            && let Some(observed) = (probe.start_time)(pid)
+            && expected != observed
+        {
+            self.by_pid.remove(&pid);
+            return false;
         }
+        record.claimed = true;
+        true
     }
 
-    fn claim(&mut self, pid: u32) {
-        if let Some(record) = self.by_pid.get_mut(&pid) {
-            record.claimed = true;
-        }
-    }
-
-    /// Consume the newest spawn that has not produced a window yet, if it is
+    /// Find the newest spawn that has not produced a window yet, if it is
     /// recent enough to plausibly explain one that just appeared.
-    fn claim_recent_unresolved(&mut self, now: Instant) -> Option<u32> {
-        let pid = self
-            .by_pid
+    fn recent_unresolved(&self, now: Instant) -> Option<u32> {
+        self.by_pid
             .iter()
             .filter(|(_, record)| {
                 !record.claimed
@@ -758,8 +757,12 @@ impl JwmLaunchRegistry {
                         <= UNRESOLVED_LAUNCH_ATTRIBUTION_WINDOW
             })
             .max_by_key(|(_, record)| record.spawned_at)
-            .map(|(pid, _)| *pid)?;
-        self.claim(pid);
+            .map(|(pid, _)| *pid)
+    }
+
+    fn claim_recent_unresolved(&mut self, now: Instant) -> Option<u32> {
+        let pid = self.recent_unresolved(now)?;
+        self.by_pid.get_mut(&pid)?.claimed = true;
         Some(pid)
     }
 
@@ -782,15 +785,16 @@ impl JwmLaunchRegistry {
                 LaunchOrigin::Unknown
             };
         };
-        let mut chain = Vec::with_capacity(MAX_ANCESTRY_DEPTH + 1);
-        chain.push(pid);
-        chain.extend((probe.ancestors)(pid).into_iter().take(MAX_ANCESTRY_DEPTH));
-        for candidate in chain {
+        // Direct spawns and second windows of a managed process need no
+        // ancestry walk. Only ask for the parents if the PID is unresolved.
+        let ancestors = std::iter::once_with(|| (probe.ancestors)(pid))
+            .flatten()
+            .take(MAX_ANCESTRY_DEPTH);
+        for candidate in std::iter::once(pid).chain(ancestors) {
             if managed_pids.contains(&candidate) {
                 return LaunchOrigin::ManagedWindow;
             }
-            if self.matches(candidate, (probe.start_time)(candidate)) {
-                self.claim(candidate);
+            if self.claim_matching_pid(candidate, probe) {
                 return LaunchOrigin::Jwm;
             }
         }
@@ -969,21 +973,29 @@ impl Jwm {
 
         // An explicit keyboard pin applies to every launch origin and wins
         // over both configured placement rules and automatic close history.
-        if let Some(moved) = self.adopt_pinned_spawn_placement(backend, client_key) {
-            return moved;
-        }
-
+        let pinned = self.adopt_pinned_spawn_placement(backend, client_key);
         let cfg = CONFIG.load();
         if !self
             .closed_placements
             .is_enabled(cfg.behavior().remember_closed_placement)
         {
-            return false;
+            return pinned.unwrap_or(false);
         }
-        let Some(remembered) = self.closed_placements.lookup(&identity) else {
-            return false;
+        let now = Instant::now();
+        let remembered = match pinned {
+            Some(_) => None,
+            None => self.closed_placements.lookup(&identity),
         };
-        let origin = self.launch_origin_of(client_key, Instant::now());
+        let Some(remembered) = remembered else {
+            // A first launch or a pinned window can still consume a pending
+            // spawn. Otherwise the next unrelated window may lose its saved
+            // placement to the ten-second attribution fallback.
+            if self.jwm_launches.recent_unresolved(now).is_some() {
+                self.launch_origin_of(client_key, now);
+            }
+            return pinned.unwrap_or(false);
+        };
+        let origin = self.launch_origin_of(client_key, now);
         if !origin.uses_memory() {
             info!(
                 "[closed-placement] {win:?} ({identity}) was launched by JWM; keeping the default placement"
@@ -1596,6 +1608,89 @@ mod tests {
     }
 
     #[test]
+    fn first_launch_and_pinned_window_do_not_claim_the_next_apps_placement() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+        use crate::jwm::types::WMArgEnum;
+
+        for pinned in [false, true] {
+            for pid in [Some(std::process::id()), None] {
+                let mut backend = DisplaySpyBackend::new(vec![
+                    output(1, 0, 0, 1920, 1080),
+                    output(2, -1280, 100, 1280, 720),
+                ]);
+                let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+                jwm.closed_placements.set_enabled_for_test(true);
+                let home = jwm.state.monitor_order[0];
+                let saved = jwm.state.monitor_order[1];
+                jwm.state.sel_mon = Some(home);
+                jwm.closed_placements
+                    .remember(identity("Reader"), 0, Some("Spy-2".into()), 0b100);
+
+                let mut first = WMClient::new(WindowId::from_raw(42));
+                first.class = "Editor".into();
+                first.pid = pid;
+                first.mon = Some(home);
+                first.state.tags = 1;
+                let first = jwm.insert_client(first);
+                if pinned {
+                    jwm.state.monitors[home].sel = Some(first);
+                    jwm.toggle_spawn_placement(&mut backend, &WMArgEnum::Int(0))
+                        .unwrap();
+                    assert_eq!(jwm.client_spawn_placement_pinned(first), Some(true));
+                    jwm.state.clients[first].state.tags = 2;
+                }
+                jwm.note_jwm_launch(std::process::id(), Instant::now());
+                assert_eq!(jwm.adopt_remembered_placement(&mut backend, first), pinned);
+                assert_eq!(jwm.state.clients[first].state.tags, 1);
+
+                // No process chain to distinguish this window from a
+                // D-Bus launch. The editor has already used the only spawn.
+                let mut reader = WMClient::new(WindowId::from_raw(43));
+                reader.class = "Reader".into();
+                reader.instance = "Reader".into();
+                reader.mon = Some(home);
+                reader.state.tags = 1;
+                let reader = jwm.insert_client(reader);
+                assert!(jwm.adopt_remembered_placement(&mut backend, reader));
+                assert_eq!(jwm.state.clients[reader].mon, Some(saved));
+                assert_eq!(jwm.state.clients[reader].state.tags, 0b100);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_matches_skip_parent_walks_and_only_registered_pids_need_start_times() {
+        let now = Instant::now();
+        let mut registry = JwmLaunchRegistry::default();
+        registry.record(500, Some(123), now);
+        let probe = ProcessProbe {
+            ancestors: &|pid| {
+                assert_eq!(pid, 700);
+                vec![600, 500]
+            },
+            start_time: &|pid| {
+                assert_eq!(pid, 500);
+                Some(123)
+            },
+        };
+        let managed = HashSet::from([800]);
+        assert_eq!(
+            registry.classify(Some(800), &managed, &probe, now),
+            LaunchOrigin::ManagedWindow
+        );
+        assert_eq!(
+            registry.classify(Some(500), &managed, &probe, now),
+            LaunchOrigin::Jwm
+        );
+        assert_eq!(
+            registry.classify(Some(700), &managed, &probe, now),
+            LaunchOrigin::Jwm
+        );
+    }
+
+    #[test]
     fn a_wrapper_shell_between_jwm_and_the_window_is_still_a_jwm_launch() {
         let now = Instant::now();
         let mut registry = JwmLaunchRegistry::default();
@@ -1659,6 +1754,15 @@ mod tests {
             ancestors: &ancestors,
             start_time: &start_time,
         };
+        assert_eq!(
+            registry.classify(Some(500), &HashSet::new(), &probe, now),
+            LaunchOrigin::External,
+            "a start-time mismatch cannot match through the fallback"
+        );
+        assert_eq!(
+            registry.classify(None, &HashSet::new(), &probe, now),
+            LaunchOrigin::Unknown
+        );
         assert_eq!(
             registry.classify(
                 Some(500),
