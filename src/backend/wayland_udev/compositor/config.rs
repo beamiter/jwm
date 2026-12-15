@@ -436,9 +436,10 @@ impl WaylandCompositor {
         // it decodes — is deleted on the next rendered frame once it no
         // longer matches.
         let preview_path = overlay.as_ref().and_then(|ui| ui.side_preview.as_deref());
-        match crate::backend::compositor_common::wallpaper::preview_request(
+        match crate::backend::compositor_common::wallpaper::timed_preview_request(
             &self.system_ui_preview_path,
-            preview_path,
+            self.system_ui.as_deref(),
+            overlay.as_ref(),
         ) {
             crate::backend::compositor_common::wallpaper::PreviewRequest::Keep => {}
             crate::backend::compositor_common::wallpaper::PreviewRequest::Clear => {
@@ -448,9 +449,12 @@ impl WaylandCompositor {
             crate::backend::compositor_common::wallpaper::PreviewRequest::Reload => {
                 self.system_ui_preview_path = preview_path.unwrap_or_default().to_string();
                 self.pending_system_ui_preview = None;
-                self.pending_system_ui_preview = Some(Self::load_system_ui_preview_async(
-                    &self.system_ui_preview_path,
-                ));
+                self.pending_system_ui_preview = Some(
+                    crate::backend::compositor_common::wallpaper_decode::load_preview(
+                        &self.system_ui_preview_path,
+                        overlay.as_ref().and_then(|ui| ui.side_preview_second),
+                    ),
+                );
             }
         }
         // A lock card clears the backdrop and paints the whole screen opaque,

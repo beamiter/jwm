@@ -651,6 +651,9 @@ impl Jwm {
                     );
                 }
             }
+            if let Some(hint) = self.features.dynamic_wallpaper.preview_hint() {
+                parts.hint = hint;
+            }
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
             }
@@ -750,6 +753,7 @@ impl Jwm {
                     .system_ui
                     .selected_wallpaper()
                     .map(str::to_string),
+                side_preview_second: self.features.dynamic_wallpaper.preview_second(),
                 window_preview,
                 touchpad_swipe_id: self.touchpad_switcher_id(),
                 query_selected: self.system_ui_query_replace,
@@ -3459,10 +3463,17 @@ impl Jwm {
                     }
                 } else if keysym == keys::KEY_F5 {
                     if !repeat {
+                        self.features
+                            .dynamic_wallpaper
+                            .set_preview(None, std::time::Instant::now());
                         self.refresh_wallpaper_library(backend);
                     }
                 } else {
-                    if keysym == keys::KEY_BackSpace {
+                    if keysym == keys::KEY_Left || keysym == keys::KEY_Right {
+                        self.features
+                            .dynamic_wallpaper
+                            .step_preview(if keysym == keys::KEY_Left { -1 } else { 1 });
+                    } else if keysym == keys::KEY_BackSpace {
                         self.consume_system_ui_query_replace();
                         self.features.system_ui.backspace();
                     } else if keysym == keys::KEY_Up {
@@ -7303,6 +7314,42 @@ mod tests {
         assert_eq!(
             jwm.features.system_ui.wallpaper_image_paths(),
             ["/walls/new.png"]
+        );
+    }
+
+    #[test]
+    fn wallpaper_preview_keys_scrub_without_changing_the_selected_file_or_desktop() {
+        use crate::backend::common_define::keys;
+        use crate::jwm::features::SystemUiState;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let file = "/walls/day.heic";
+        jwm.features.system_ui = SystemUiState::wallpaper_picker(
+            &[file.into(), "/walls/flat.png".into()],
+            file,
+            "/walls",
+        );
+        jwm.sync_system_ui(&mut backend);
+        let hour = jwm.features.dynamic_wallpaper.preview_second().unwrap() / 3600;
+        let original = crate::config::CONFIG.load_full();
+        for (key, expected) in [(keys::KEY_Right, (hour + 1) % 24), (keys::KEY_Left, hour)] {
+            input.select(key);
+            jwm.on_key_press_internal(&mut backend, 1, 0).unwrap();
+            assert_eq!(
+                jwm.features.dynamic_wallpaper.preview_second(),
+                Some(expected * 3600)
+            );
+            assert_eq!(jwm.features.system_ui.selected_wallpaper(), Some(file));
+            assert!(std::sync::Arc::ptr_eq(
+                &original,
+                &crate::config::CONFIG.load_full()
+            ));
+        }
+        input.select(keys::KEY_Down);
+        jwm.on_key_press_internal(&mut backend, 1, 0).unwrap();
+        assert!(jwm.features.dynamic_wallpaper.preview_second().is_none());
+        assert_eq!(
+            jwm.features.system_ui.selected_wallpaper(),
+            Some("/walls/flat.png")
         );
     }
 

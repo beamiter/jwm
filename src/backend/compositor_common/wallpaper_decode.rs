@@ -205,7 +205,7 @@ const CACHE_MAX_ENTRIES: usize = 24;
 struct WallpaperCacheKey {
     path: PathBuf,
     format: Option<image::ImageFormat>,
-    heif_frame: Option<usize>,
+    heif_frame: Option<super::dynamic_wallpaper::Sample>,
     device: u64,
     inode: u64,
     bytes: u64,
@@ -487,6 +487,37 @@ fn decode_wallpaper_cached_attempt(
         }
     }
     Ok(Some(image))
+}
+
+/// The time cursor never changes the real wallpaper or the live resize cache.
+/// HEIC previews still share cached full-resolution keyframes with the desktop.
+pub(crate) fn load_preview(path: &str, second: Option<u32>) -> DeferredWallpaperLoad {
+    use super::wallpaper::PREVIEW_THUMB_EDGE as EDGE;
+    let Some(second) = second else {
+        return load_wallpaper(path, EDGE, EDGE, WallpaperMode::Fit);
+    };
+    let path = path.to_owned();
+    DeferredWallpaperLoad::new(move |cancelled| {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let resolved = super::wallpaper::expand_home(&path, &home);
+        let image = super::image_source::open_preview_at(&resolved, second).ok()?;
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let image = opaque_wallpaper(image);
+        let rgba = if image.width().max(image.height()) > EDGE {
+            image.thumbnail(EDGE, EDGE)
+        } else {
+            image
+        }
+        .into_rgba8();
+        Some(WallpaperImageData {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw().into(),
+            mode: WallpaperMode::Fit,
+        })
+    })
 }
 
 pub(crate) fn load_wallpaper(

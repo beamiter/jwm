@@ -164,6 +164,23 @@ pub(crate) fn preview_request(current_path: &str, payload: Option<&str>) -> Prev
     }
 }
 
+/// A change of preview time supersedes a pending decode even for the same file.
+pub(crate) fn timed_preview_request(
+    current_path: &str,
+    previous: Option<&crate::backend::api::SystemUiOverlay>,
+    next: Option<&crate::backend::api::SystemUiOverlay>,
+) -> PreviewRequest {
+    let path = next.and_then(|ui| ui.side_preview.as_deref());
+    if path.is_some()
+        && previous.and_then(|ui| ui.side_preview_second)
+            != next.and_then(|ui| ui.side_preview_second)
+    {
+        PreviewRequest::Reload
+    } else {
+        preview_request(current_path, path)
+    }
+}
+
 pub(crate) fn parse_wallpaper_mode(s: &str) -> WallpaperMode {
     match s.to_ascii_lowercase().as_str() {
         "fit" => WallpaperMode::Fit,

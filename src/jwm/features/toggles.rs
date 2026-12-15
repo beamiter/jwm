@@ -3390,6 +3390,9 @@ impl Jwm {
         self.features.wallpaper_listing = None;
         self.features.wallpaper_scan_cancellation = None;
         self.features.wallpaper_refresh_pending = false;
+        self.features
+            .dynamic_wallpaper
+            .set_preview(None, std::time::Instant::now());
         self.features.system_ui.cancel();
         backend.compositor_set_system_ui(None);
         let _ = backend.key_ops().ungrab_keyboard();
@@ -3464,6 +3467,9 @@ impl Jwm {
         self.features.wallpaper_listing = None;
         self.features.wallpaper_scan_cancellation = None;
         self.features.wallpaper_refresh_pending = false;
+        self.features
+            .dynamic_wallpaper
+            .set_preview(None, std::time::Instant::now());
         self.features.system_ui.cancel();
         // Work started for the outgoing panel has nowhere to land, and a job
         // that finished a frame later would otherwise be adopted by whatever

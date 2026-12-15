@@ -206,12 +206,13 @@ then replaces only the top bar. See the [configuration and rollback guide](docs/
 and [implementation acceptance record](docs/shared-shell-delivery.md). Native
 Wayland physical-output acceptance is tracked separately from nested tests.
 
-The source installer also installs all 14 bundled static PNG wallpapers into
+The source installer copies a static PNG and a 24-hour alpine lake HEIC into
 `~/.config/jwm/wallpapers/` (or `$XDG_CONFIG_HOME/jwm/wallpapers/`). Open the
-wallpaper picker with **Alt+Ctrl+W** to choose them alongside your own images.
+wallpaper picker with **Alt+Ctrl+W**. Highlight the HEIC and use **←** and **→**
+to preview different hours. **Enter** applies the scene at the current local time.
 Choose **Import 24-hour wallpaper folder…** to pack 24 images into a
 [time-based Dynamic Desktop HEIC](docs/wallpaper.md#24-hour-dynamic-desktop).
-To install or refresh only those pictures without compiling:
+To install or refresh the bundled wallpapers without compiling, run
 
 ```bash
 bash scripts/install-wallpapers.sh
@@ -220,7 +221,7 @@ bash scripts/test-wallpaper-install.sh  # offline regression test
 
 Reinstalls update JWM-managed images only while their content is unchanged;
 custom or edited images are never replaced, and existing wallpaper settings are
-preserved. See [static wallpaper installation](docs/wallpaper.md#bundled-static-wallpapers).
+preserved. See [wallpaper installation](docs/wallpaper.md#bundled-wallpapers).
 
 The installer uses `CARGO_TARGET_DIR` when set (relative paths are resolved from
 the project root), otherwise `target/`. Native bar installation uses a separate

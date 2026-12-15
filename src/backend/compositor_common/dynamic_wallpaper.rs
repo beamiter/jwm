@@ -1,5 +1,6 @@
 //! Apple time-based Dynamic Desktop wallpapers. File access and metadata parsing
 //! run on image workers. The maintenance tick only compares in-memory schedules.
+mod daylight;
 mod heif;
 mod pack;
 pub use pack::pack_hourly_folder;
@@ -33,8 +34,27 @@ pub(crate) fn is_still_image(path: &Path) -> bool {
         })
 }
 
-pub(crate) fn local_second() -> u32 {
-    chrono::Local::now().num_seconds_from_midnight()
+#[derive(Clone, Copy, Debug)]
+struct Playback {
+    second: u32,
+    blend: bool,
+}
+
+impl Playback {
+    fn now() -> Self {
+        Self {
+            second: chrono::Local::now().num_seconds_from_midnight(),
+            blend: crate::config::CONFIG.load().behavior().wallpaper_crossfade,
+        }
+    }
+}
+
+/// The full sampling identity matters for both the tick and the resized image cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Sample {
+    current: usize,
+    next: usize,
+    minute: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,6 +68,33 @@ impl Schedule {
             .last()
             .or(self.0.last())
             .map(|&(_, index)| index)
+    }
+
+    fn sample(&self, time: Playback) -> Option<Sample> {
+        let current = self.frame(time.second)?;
+        let mut sample = Sample {
+            current,
+            next: current,
+            minute: 0,
+        };
+        // A full set of hourly keyframes describes the day. Preserve the exact
+        // switch times of sparse or irregular h24 schedules from other tools.
+        let minute = (time.second / 60 % 60) as u8;
+        if time.blend
+            && minute != 0
+            && self.0.len() == 24
+            && self
+                .0
+                .iter()
+                .enumerate()
+                .all(|(h, &(t, _))| t == h as u32 * 3600)
+        {
+            sample.next = self.0[(time.second as usize / 3600 + 1) % 24].1;
+            if sample.next != current {
+                sample.minute = minute;
+            }
+        }
+        Some(sample)
     }
 
     fn from_xmp(bytes: &[u8], image_count: usize) -> io::Result<Option<Self>> {
@@ -95,7 +142,9 @@ impl Schedule {
 
 // Active outputs and the highlighted preview hold their schedules across LRU
 // eviction. Workers may finish before the clock first observes a source.
-type SharedSchedule = Arc<Mutex<Schedule>>;
+// None means the worker has not read metadata yet. An empty schedule is
+// a successfully inspected still image and has no time controls.
+type SharedSchedule = Arc<Mutex<Option<Arc<Schedule>>>>;
 fn schedule_for(path: &Path) -> SharedSchedule {
     type Entries = VecDeque<(PathBuf, SharedSchedule)>;
     static CACHE: OnceLock<Mutex<Entries>> = OnceLock::new();
@@ -117,11 +166,12 @@ fn schedule_for(path: &Path) -> SharedSchedule {
     table
 }
 
-pub(crate) fn current_frame(path: &Path) -> Option<usize> {
+pub(super) fn current_frame(path: &Path) -> Option<Sample> {
     schedule_for(path)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .frame(local_second())
+        .as_deref()
+        .and_then(|s| s.sample(Playback::now()))
 }
 
 fn watch(path: &str) -> Option<SharedSchedule> {
@@ -136,30 +186,113 @@ fn watch(path: &str) -> Option<SharedSchedule> {
     Some(schedule_for(&expanded))
 }
 
+#[derive(Debug)]
+struct Preview {
+    schedule: SharedSchedule,
+    time: Playback,
+    pinned: bool,
+    timed: bool,
+}
+
+fn is_timed(schedule: &SharedSchedule) -> bool {
+    schedule
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.0.len() > 1)
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Clock {
     wallpapers: Vec<SharedSchedule>,
-    preview: Option<SharedSchedule>,
-    check: Option<(Instant, u32)>,
+    preview: Option<Preview>,
+    check: Option<(Instant, Playback)>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Refresh {
+    pub wallpapers: bool,
+    pub preview: bool,
 }
 
 impl Clock {
     pub(crate) fn set_sources<'a>(&mut self, paths: impl Iterator<Item = &'a str>, now: Instant) {
         self.wallpapers.clear();
-        self.wallpapers.extend(paths.filter_map(watch));
+        for table in paths.filter_map(watch) {
+            if !self.wallpapers.iter().any(|seen| Arc::ptr_eq(seen, &table)) {
+                self.wallpapers.push(table);
+            }
+        }
         self.arm(now);
     }
 
     pub(crate) fn set_preview(&mut self, path: Option<&str>, now: Instant) {
-        self.preview = path.and_then(watch);
+        match path.and_then(watch) {
+            Some(schedule)
+                if !self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&p.schedule, &schedule)) =>
+            {
+                self.preview = Some(Preview {
+                    timed: is_timed(&schedule),
+                    schedule,
+                    time: Playback::now(),
+                    pinned: false,
+                });
+            }
+            None => self.preview = None,
+            _ => {}
+        }
         self.arm(now);
     }
 
+    /// Scrubbing belongs only to the highlighted thumbnail. Enter still applies
+    /// the original path using the machine's local time.
+    pub(crate) fn step_preview(&mut self, hours: i32) {
+        if let Some(preview) = &mut self.preview {
+            if preview
+                .schedule
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|s| s.0.len() <= 1)
+            {
+                return;
+            }
+            let hour = (preview.time.second / 3600) as i32;
+            preview.time.second = (hour + hours).rem_euclid(24) as u32 * 3600;
+            preview.pinned = true;
+        }
+    }
+
+    pub(crate) fn preview_second(&self) -> Option<u32> {
+        self.preview.as_ref().map(|p| p.time.second)
+    }
+
+    pub(crate) fn preview_hint(&self) -> Option<String> {
+        let preview = self.preview.as_ref()?;
+        if !preview.timed && !preview.pinned {
+            return None;
+        }
+        let status = if preview.pinned { "Preview" } else { "Local" };
+        let t = if preview.pinned {
+            preview.time.second
+        } else {
+            Playback::now().second
+        };
+        Some(format!(
+            "{status} {:02}:{:02}    ← →  hour    F5  now    Enter  apply live",
+            t / 3600,
+            t / 60 % 60
+        ))
+    }
+
     fn arm(&mut self, now: Instant) {
-        if self.wallpapers.is_empty() && self.preview.is_none() {
+        if self.wallpapers.is_empty() && self.preview.as_ref().is_none_or(|p| p.pinned) {
             self.check = None;
         } else if self.check.is_none() {
-            self.check = Some((now + Duration::from_secs(1), local_second()));
+            self.check = Some((now + Duration::from_secs(1), Playback::now()));
         }
     }
 
@@ -168,35 +301,152 @@ impl Clock {
             .map(|(deadline, _)| deadline.saturating_duration_since(now))
     }
 
-    pub(crate) fn poll(&mut self, now: Instant) -> bool {
+    pub(crate) fn poll(&mut self, now: Instant) -> Refresh {
         let Some((deadline, previous)) = self.check else {
-            return false;
+            return Refresh::default();
         };
         if now < deadline {
-            return false;
+            return Refresh::default();
         }
-        let second = local_second();
-        self.check = Some((now + Duration::from_secs(1), second));
-        self.wallpapers.iter().chain(&self.preview).any(|table| {
+        let time = Playback::now();
+        self.check = Some((now + Duration::from_secs(1), time));
+        self.advance(previous, time)
+    }
+
+    fn advance(&mut self, previous: Playback, time: Playback) -> Refresh {
+        // Sample civil time afresh, never replay missed ticks after sleep,
+        // time-zone changes, DST folds or a backwards clock correction.
+        let changed = |table: &SharedSchedule, from: Playback| {
             let schedule = table.lock().unwrap_or_else(|e| e.into_inner());
-            schedule.frame(previous) != schedule.frame(second)
-        })
+            schedule
+                .as_deref()
+                .is_some_and(|s| s.sample(from) != s.sample(time))
+        };
+        let wallpapers = self.wallpapers.iter().any(|table| changed(table, previous));
+        let mut preview = false;
+        if let Some(p) = &mut self.preview
+            && !p.pinned
+        {
+            let timed = is_timed(&p.schedule);
+            // The worker can discover a time table after the picker opens.
+            // Updating the label alone must not restart the thumbnail decoder.
+            preview = p.timed != timed || (timed && previous.second / 60 != time.second / 60);
+            p.timed = timed;
+            if changed(&p.schedule, p.time) {
+                p.time = time;
+                preview = true;
+            }
+        }
+        Refresh {
+            wallpapers,
+            preview,
+        }
     }
 }
 
-pub(crate) fn decode(
-    path: &Path,
-    bytes: &[u8],
-    max_width: u32,
-    max_height: u32,
-    max_output: u64,
-) -> image::ImageResult<image::DynamicImage> {
-    heif::decode(bytes, max_width, max_height, max_output, |schedule| {
-        let table = schedule_for(path);
-        let mut shared = table.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = schedule.frame(local_second());
-        *shared = schedule;
-        frame
-    })
-    .map_err(Into::into)
+pub(super) use daylight::decode;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hourly() -> Schedule {
+        Schedule((0..24).map(|h| (h * 3600, h as usize)).collect())
+    }
+
+    fn at(second: u32) -> Playback {
+        Playback {
+            second,
+            blend: true,
+        }
+    }
+
+    #[test]
+    fn local_minutes_follow_the_schedule_across_midnight_and_clock_changes() {
+        let mut table = hourly();
+        for hour in 0..24 {
+            let t = hour * 3600;
+            assert_eq!(table.sample(at(t)).unwrap().current, hour as usize);
+            assert_eq!(table.sample(at(t)), table.sample(at(t + 59)));
+            assert_eq!(
+                table.sample(at(t + 3599)),
+                Some(Sample {
+                    current: hour as usize,
+                    next: (hour as usize + 1) % 24,
+                    minute: 59
+                })
+            );
+            assert_eq!(
+                table.sample(Playback {
+                    second: t + 1800,
+                    blend: false
+                }),
+                table.sample(at(t))
+            );
+        }
+        table.0[1].0 = 3900;
+        assert_eq!(table.sample(at(3899)), table.sample(at(0)));
+        assert_eq!(table.sample(at(3900)).unwrap().current, 1);
+        assert_eq!(Schedule::default().sample(at(0)), None);
+    }
+
+    #[test]
+    fn still_heic_does_not_offer_the_time_cursor() {
+        let path = "/test/still-clock.heic";
+        *schedule_for(Path::new(path)).lock().unwrap() = Some(Arc::new(Schedule::default()));
+        let mut clock = Clock::default();
+        clock.set_preview(Some(path), Instant::now());
+        let before = clock.preview_second();
+        clock.step_preview(1);
+        assert_eq!(clock.preview_second(), before);
+        assert_eq!(clock.preview_hint(), None);
+        assert_eq!(clock.advance(at(3599), at(3600)), Refresh::default());
+    }
+
+    #[test]
+    fn preview_can_scrub_independently_and_never_wakes_a_static_desktop() {
+        let now = Instant::now();
+        let path = "/test/preview-clock.heic";
+        let mut clock = Clock::default();
+        clock.set_sources(["plain.jpg"].into_iter(), now);
+        assert!(clock.next_wakeup(now).is_none());
+        clock.set_preview(Some(path), now);
+        *schedule_for(Path::new(path)).lock().unwrap() = Some(Arc::new(hourly()));
+        clock.preview.as_mut().unwrap().time = at(86399);
+        assert_eq!(
+            clock.advance(at(86399), at(0)),
+            Refresh {
+                preview: true,
+                wallpapers: false
+            }
+        );
+        clock.step_preview(-1);
+        clock.set_preview(Some(path), now);
+        assert_eq!(clock.preview_second(), Some(23 * 3600));
+        assert!(clock.next_wakeup(now).is_none());
+        clock.set_sources([path, path].into_iter(), now);
+        assert_eq!(clock.wallpapers.len(), 1);
+        for (from, to, reload) in [
+            (0, 59, false),
+            (59, 60, true),
+            (60, 61000, true),
+            (61000, 3600, true),
+            (86399, 0, true),
+        ] {
+            assert_eq!(
+                clock.advance(at(from), at(to)),
+                Refresh {
+                    wallpapers: reload,
+                    preview: false
+                }
+            );
+            assert_eq!(clock.preview_second(), Some(23 * 3600));
+        }
+        clock.step_preview(1);
+        assert_eq!(clock.preview_second(), Some(0));
+        clock.set_preview(None, now);
+        assert!(clock.preview_second().is_none());
+        clock.set_sources(std::iter::empty(), now);
+        assert!(clock.next_wakeup(now).is_none());
+    }
 }

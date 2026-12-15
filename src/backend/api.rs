@@ -1299,6 +1299,8 @@ pub struct SystemUiOverlay {
     /// stay strings across this boundary — pixels never cross it. A payload
     /// without the field (any other panel, or none) retires the preview.
     pub side_preview: Option<String>,
+    /// Local seconds since midnight for a time-based wallpaper thumbnail.
+    pub side_preview_second: Option<u32>,
     /// The restore picker or window switcher's highlighted window. Live or
     /// retained pixels are drawn without restoring, moving or focusing it.
     pub window_preview: Option<WindowId>,
@@ -3397,6 +3399,11 @@ pub trait CompositorControl: Send {
     /// Requeue current wallpaper and preview images after an explicit refresh.
     /// Preserve visible textures while asynchronous replacement loads run.
     fn compositor_refresh_wallpapers(&mut self) {}
+
+    /// A local-time change leaves ordinary wallpapers and pinned previews alone.
+    fn compositor_refresh_dynamic_wallpapers(&mut self) {
+        self.compositor_refresh_wallpapers();
+    }
 
     /// Begin a gesture on a rendered, powered Earth/Moon or its sky panorama.
     /// The compositor captures the displayed target; the WM owns the grab and

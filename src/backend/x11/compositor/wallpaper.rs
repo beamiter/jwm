@@ -2,7 +2,7 @@
 use super::*;
 use glow::HasContext;
 
-use crate::backend::x11::compositor_common::wallpaper::{PREVIEW_THUMB_EDGE, parse_wallpaper_mode};
+use crate::backend::x11::compositor_common::wallpaper::parse_wallpaper_mode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WallpaperUploadFormat {
@@ -30,19 +30,38 @@ impl<C: CompositorConnection> Compositor<C> {
     /// Workers do all file access; superseded receivers are dropped here so a
     /// late result cannot replace the refreshed request.
     pub(crate) fn refresh_wallpaper_images(&mut self) {
-        self.wallpaper_load_failed = false;
-        self.pending_wallpaper = if self.wallpaper_path.is_empty() {
-            None
-        } else {
-            Some(Self::load_wallpaper_async(
-                &self.wallpaper_path,
-                self.screen_w,
-                self.screen_h,
-                self.wallpaper_requested_mode,
-            ))
+        self.reload_wallpapers(false);
+    }
+
+    pub(crate) fn reload_wallpapers(&mut self, dynamic_only: bool) {
+        let reload = |path: &str| {
+            !dynamic_only
+                || crate::backend::compositor_common::dynamic_wallpaper::is_heif(
+                    std::path::Path::new(path),
+                )
         };
-        self.pending_monitor_wallpapers.clear();
+        if reload(&self.wallpaper_path) {
+            self.wallpaper_load_failed = false;
+            self.pending_wallpaper = if self.wallpaper_path.is_empty() {
+                None
+            } else {
+                Some(Self::load_wallpaper_async(
+                    &self.wallpaper_path,
+                    self.screen_w,
+                    self.screen_h,
+                    self.wallpaper_requested_mode,
+                ))
+            };
+        }
+        self.pending_monitor_wallpapers.retain(|(slot, _)| {
+            self.monitor_wallpapers
+                .get(*slot)
+                .is_some_and(|w| !reload(&w.current_path))
+        });
         for (slot, wallpaper) in self.monitor_wallpapers.iter_mut().enumerate() {
+            if !reload(&wallpaper.current_path) {
+                continue;
+            }
             wallpaper.load_failed = false;
             if !wallpaper.current_path.is_empty() {
                 self.pending_monitor_wallpapers.push((
@@ -56,13 +75,21 @@ impl<C: CompositorConnection> Compositor<C> {
                 ));
             }
         }
-        self.pending_system_ui_preview = if self.system_ui_preview_path.is_empty() {
-            None
-        } else {
-            Some(Self::load_system_ui_preview_async(
-                &self.system_ui_preview_path,
-            ))
-        };
+        // The clock publishes a separate thumbnail time via the picker.
+        if !dynamic_only {
+            self.pending_system_ui_preview = if self.system_ui_preview_path.is_empty() {
+                None
+            } else {
+                Some(
+                    crate::backend::compositor_common::wallpaper_decode::load_preview(
+                        &self.system_ui_preview_path,
+                        self.system_ui
+                            .as_deref()
+                            .and_then(|ui| ui.side_preview_second),
+                    ),
+                )
+            };
+        }
         self.needs_render = true;
     }
 
@@ -184,20 +211,6 @@ impl<C: CompositorConnection> Compositor<C> {
             );
             Some((tex, data.width, data.height))
         }
-    }
-
-    /// Decode a wallpaper picker's side-preview thumbnail on a background
-    /// thread. Same worker pattern as [`Self::load_wallpaper_async`] — decode
-    /// gate, Lanczos3 downscale, channel back — but bounded to a thumbnail,
-    /// latest-wins, and quiet about it: an unreadable candidate is a
-    /// no-preview, not a warning the user cannot act on.
-    pub(crate) fn load_system_ui_preview_async(path: &str) -> DeferredWallpaperLoad {
-        Self::load_wallpaper_async(
-            path,
-            PREVIEW_THUMB_EDGE,
-            PREVIEW_THUMB_EDGE,
-            WallpaperMode::Fit,
-        )
     }
 
     /// Poll the side preview's decode: on arrival, upload and ask for the

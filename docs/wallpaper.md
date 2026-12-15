@@ -50,17 +50,29 @@ twin of `Enter` — and closes the picker the same way a list-row click does.
 
 ## 24-hour Dynamic Desktop
 
-Open **Alt+Ctrl+W → Import 24-hour wallpaper folder…** and choose your image
-folder. When packing finishes, open the picker again and select the new
+Open **Alt+Ctrl+W** and highlight `gemini_alpine_lake_24h.heic` to try the
+bundled lake scene. **←** and **→** step the preview by one hour and wrap at
+midnight. **F5** returns to local time and refreshes the library. **Enter**
+or a click applies the live wallpaper, even while previewing another hour.
+Moving to a different file or closing the picker clears the preview time.
+
+The lake follows the computer’s local clock. At each hour it shows the original
+frame. Between hours JWM blends the light once a minute, including the interval
+from 23:00 to midnight. Turn **Global image transitions** off for hourly changes
+only. This applies to 24-frame hourly schedules. Other schedules keep their
+specified transition times.
+
+To create your own HEIC, open **Alt+Ctrl+W → Import 24-hour wallpaper folder…**
+and choose your image folder. When packing finishes, reopen the picker and select the new
 `.heic` file. The importer writes to the same JWM wallpaper library the picker
 already lists. The graphical folder dialog uses Zenity. From a terminal, the
-equivalent command for the alpine lake example is
+equivalent command for a folder named `my_day` is
 
 ```sh
-jwm-tool wallpaper-pack ~/Pictures/gemini_alpine_lake_24h
+jwm-tool wallpaper-pack ~/Pictures/my_day
 ```
 
-The default output is `~/.config/jwm/wallpapers/gemini_alpine_lake_24h.heic`
+The default output is `~/.config/jwm/wallpapers/my_day.heic`
 (or the corresponding absolute `XDG_CONFIG_HOME`). Use `-o /path/name.heic` to
 choose a destination. The importer reads a token such as `00-00` or `23-00`
 in the filename, with spaces or underscores around it. It requires one image
@@ -155,17 +167,14 @@ newest one fills the rows. Only an image whose type the directory entry
 cannot settle (a symlink, a filesystem without entry types) costs a `stat`;
 a symlink to an image is listed, one to a folder or a dangling one is not.
 
-## Bundled static wallpapers
+## Bundled wallpapers
 
-The source tree contains 14 ordinary images directly under
-`assets/wallpapers/`, without a nested collection folder. A successful full
-`scripts/install-jwm.sh` install copies them to:
+A full `scripts/install-jwm.sh` installation copies the static mountain scene
+and dynamic lake from `assets/wallpapers/` to these paths.
 
 ```text
-~/.config/jwm/wallpapers/01-alpine-dawn.png
-~/.config/jwm/wallpapers/02-ocean-aerial.png
-...
-~/.config/jwm/wallpapers/14-luminous-tide.png
+~/.config/jwm/wallpapers/08-cloud-sea.png
+~/.config/jwm/wallpapers/gemini_alpine_lake_24h.heic
 ```
 
 With an absolute `XDG_CONFIG_HOME`, replace `~/.config` with that directory.
@@ -182,16 +191,12 @@ custom file, a symlink, or an edited installed image. It does not delete unknown
 files or modify `config_x11.toml` / `config_wayland.toml`. Older user collections
 under `~/.local/share/jwm/wallpapers/jwm-14/` are deliberately left untouched;
 existing explicit paths pointing there continue working while the files remain.
-To switch an old persistent `wallpaper` or `wallpaper_rotation_paths` entry
-to the new collection, change the paths in your own config.
 
-Bundled static images are **not** enabled as daily rotation automatically.
-The picker can apply a picture immediately, or start session-only rotation with
-**Rotate this image library daily · all screens**. To persist a single image,
-set `behavior.wallpaper` with `wallpaper_rotation = "off"`. To persist rotation
-of the bundled collection, set `wallpaper_rotation = "daily"` and supply its
-14 installed paths in `wallpaper_rotation_paths`. The same ordered collection
-is used on both X11 and Wayland; connected displays receive consecutive offsets.
+To keep one image selected, set `behavior.wallpaper` to its path and leave
+`wallpaper_rotation = "off"`. The HEIC follows local time independently of
+daily rotation. To switch between different files each day, use
+**Rotate this image library daily · all screens** or set
+`wallpaper_rotation = "daily"` and supply `wallpaper_rotation_paths`.
 
 ## How it applies
 
@@ -293,7 +298,7 @@ source identity, resource lifetime and reproducible rendering checks.
 
 Choose **Rotate this image library daily · all screens** after the library scan
 finishes to start rotation immediately. It uses the full retained library,
-including bundled images and the retained current image, up to 200 entries;
+including both bundled wallpapers and the retained current image, up to 200 entries;
 the search query does not narrow the collection. Starting it disables a
 celestial effect and clears today's manual daily choice. Refreshing the library
 later does not change the rotation collection until you choose the action
@@ -305,16 +310,15 @@ Both actions are session-only. For a persistent schedule, edit TOML:
 [behavior]
 wallpaper_rotation = "daily" # "off" restores static wallpaper selection
 wallpaper_rotation_paths = [
-  "/home/me/.config/jwm/wallpapers/01-alpine-dawn.png",
-  "/home/me/.config/jwm/wallpapers/02-ocean-aerial.png",
-  "/home/me/.config/jwm/wallpapers/03-aurora-fjord.png",
+  "/home/me/.config/jwm/wallpapers/08-cloud-sea.png",
+  "/home/me/.config/jwm/wallpapers/gemini_alpine_lake_24h.heic",
 ]
 ```
 
 The ordered collection advances by one image on each local calendar date.
 Screens use consecutive offsets, so up to the collection's image count are
-different at the same time. With 14 images the cycle repeats every 14 days;
-more than 14 screens necessarily reuse images. The assignment uses current
+different at the same time. The two files in this example alternate daily.
+The assignment uses current
 output order, so connecting or removing a screen may shift its image.
 
 Selection is applied on startup, configuration changes, and output changes.

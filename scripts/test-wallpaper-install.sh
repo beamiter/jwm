@@ -34,6 +34,17 @@ rm -- "$TARGET/02.JPG"
 bash "$INSTALLER" >/dev/null
 [[ $(<"$TARGET/02.JPG") == 'beach v3' ]] || fail 'removed image was not restored'
 
+printf 'day\n' > "$REPO/assets/wallpapers/day.HEIC"
+printf 'lake\n' > "$REPO/assets/wallpapers/lake.heif"
+cp "$REPO/assets/wallpapers/lake.heif" "$TARGET/lake.heif"
+bash "$INSTALLER" >/dev/null
+[[ $(<"$TARGET/day.HEIC") == day ]] || fail 'dynamic wallpaper was not installed'
+printf 'new day\n' > "$REPO/assets/wallpapers/day.HEIC"
+printf 'new lake\n' > "$REPO/assets/wallpapers/lake.heif"
+bash "$INSTALLER" >/dev/null
+[[ $(<"$TARGET/day.HEIC") == 'new day' ]] || fail 'managed HEIC did not update'
+[[ $(<"$TARGET/lake.heif") == lake ]] || fail 'matching private HEIF was claimed'
+
 printf 'protected\n' > "$TEST_ROOT/outside.png"
 rm -- "$TARGET/02.JPG"
 ln -s -- "$TEST_ROOT/outside.png" "$TARGET/02.JPG"

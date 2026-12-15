@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install bundled static wallpapers without replacing the user's own pictures.
+# Install bundled wallpapers without replacing the user's own pictures.
 set -euo pipefail
 
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)/assets/wallpapers"
@@ -61,7 +61,7 @@ for src in "$SOURCE_DIR"/*; do
     [[ -f $src && ! -L $src ]] || continue
     name=${src##*/}
     ext=${name##*.}
-    case ${ext,,} in png|jpg|jpeg|webp|bmp|gif) ;; *) continue ;; esac
+    case ${ext,,} in png|jpg|jpeg|webp|bmp|gif|heic|heif) ;; *) continue ;; esac
     ((images += 1))
     new_hash=$(sha256sum -- "$src")
     new_hash=${new_hash%% *}
@@ -74,14 +74,16 @@ for src in "$SOURCE_DIR"/*; do
     if [[ -f $dest ]]; then
         old_hash=$(sha256sum -- "$dest")
         old_hash=${old_hash%% *}
+        # A user may have packed the same HEIC before it was bundled. Do not
+        # claim it for future upgrades just because its bytes match today.
+        if [[ ${previous[$name]:-} != "$old_hash" ]]; then
+            printf 'install-wallpapers: preserve user wallpaper: %s\n' "$dest" >&2
+            ((preserved += 1))
+            continue
+        fi
         if [[ $old_hash == "$new_hash" ]]; then
             ((unchanged += 1))
             printf '%s %s\n' "$new_hash" "$name" >> "$TEMP_MANIFEST"
-            continue
-        fi
-        if [[ ${previous[$name]:-} != "$old_hash" ]]; then
-            printf 'install-wallpapers: preserve user-modified wallpaper: %s\n' "$dest" >&2
-            ((preserved += 1))
             continue
         fi
         ((updated += 1))
@@ -94,7 +96,7 @@ for src in "$SOURCE_DIR"/*; do
     TEMP_IMAGE=''
     printf '%s %s\n' "$new_hash" "$name" >> "$TEMP_MANIFEST"
 done
-((images > 0)) || fail "no static wallpaper images found in $SOURCE_DIR"
+((images > 0)) || fail "no wallpaper images found in $SOURCE_DIR"
 chmod 0644 -- "$TEMP_MANIFEST"
 mv -f -- "$TEMP_MANIFEST" "$MANIFEST"
 TEMP_MANIFEST=''

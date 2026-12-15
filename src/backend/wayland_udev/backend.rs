@@ -5159,6 +5159,12 @@ impl CompositorControl for UdevBackend {
         }
     }
 
+    fn compositor_refresh_dynamic_wallpapers(&mut self) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.reload_wallpapers(true);
+        }
+    }
+
     fn compositor_apply_config(&mut self) {
         crate::backend::wayland_scroll::cancel(&mut self.state);
         cancel_native_swipe(&mut self.state);

@@ -524,6 +524,12 @@ macro_rules! delegate_compositor_capabilities {
                 }
             }
 
+            fn compositor_refresh_dynamic_wallpapers(&mut self) {
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.reload_wallpapers(true);
+                }
+            }
+
             fn compositor_apply_config(&mut self) {
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.apply_config();

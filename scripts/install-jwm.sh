@@ -162,7 +162,7 @@ usage() {
   - 通过用户配置目录中的 jwm-mimeapps.list 设置 JWM 会话的默认音视频、文本、图片应用；Ubuntu/GNOME 的默认设置不变。
   - jwm 通过 ~/.config/jwm/config_x11.toml 和 config_wayland.toml 的 status_bar.name
     在运行时选择 bar，切换 bar 不需要重编 jwm。
-  - 完整安装还将内置静态壁纸复制到 ~/.config/jwm/wallpapers/（支持 XDG_CONFIG_HOME）；
+  - 完整安装还将内置静态和动态壁纸复制到 ~/.config/jwm/wallpapers/（支持 XDG_CONFIG_HOME）；
     重装只更新原样保留的受管文件，不覆盖用户修改或同名自定义文件。
   - 显式指定 -b/--bar 后同步两份配置的 bar；默认安装仅同步新建或字段变化后重建的配置，保留原配置的 bar。
     每次完整安装比较已记录和新版默认模板的字段；仅默认值变化保留现有配置。
@@ -393,7 +393,7 @@ install_jwm_media_defaults() {
 install_bundled_wallpapers() {
     local destination
     destination="$(jwm_config_dir)/wallpapers"
-    info "安装内置静态壁纸到 $destination ..."
+    info "安装内置静态和动态壁纸到 $destination ..."
 
     # sudo builds must not produce root-owned files in the login user's home.
     # Pass a resolved path instead of relying on sudo's HOME/XDG inheritance.

@@ -96,8 +96,20 @@ impl Jwm {
     }
 
     pub(crate) fn poll_wallpaper_rotation(&mut self, backend: &mut dyn Backend, now: Instant) {
-        if self.features.dynamic_wallpaper.poll(now) {
-            self.refresh_wallpaper_images(backend);
+        let refresh = self.features.dynamic_wallpaper.poll(now);
+        if refresh.preview {
+            self.mark_system_ui_dirty();
+        }
+        if refresh.wallpapers {
+            backend.compositor_refresh_dynamic_wallpapers();
+            self.features.native_root_key.clear();
+            self.ensure_native_root_wallpaper(backend);
+            if crate::backend::compositor_common::dynamic_wallpaper::is_heif(std::path::Path::new(
+                &self.features.themed_wallpaper,
+            )) {
+                self.force_refresh_wallpaper_theme();
+            }
+            backend.request_render();
         }
         if !self.features.wallpaper_rotation.due(now) {
             return;

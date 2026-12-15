@@ -51,7 +51,7 @@ pub(crate) fn open_regular_image_detected(
         wallpaper_byte_limit(path.as_ref()),
         WALLPAPER_MAX_OUTPUT,
         WALLPAPER_MAX_ALLOC,
-        true,
+        SourcePolicy::Detect,
     )
     .map(|(image, _)| image)
 }
@@ -132,8 +132,33 @@ fn open_image_source_with_limits(
     max_alloc: u64,
 ) -> image::ImageResult<(image::DynamicImage, std::fs::Metadata)> {
     open_image_source_with_format_policy(
-        path, max_width, max_height, max_bytes, max_output, max_alloc, false,
+        path,
+        max_width,
+        max_height,
+        max_bytes,
+        max_output,
+        max_alloc,
+        SourcePolicy::Extension,
     )
+}
+
+enum SourcePolicy {
+    Extension,
+    Detect,
+    Preview(u32),
+}
+
+pub(super) fn open_preview_at(path: &Path, second: u32) -> image::ImageResult<image::DynamicImage> {
+    open_image_source_with_format_policy(
+        path,
+        WALLPAPER_MAX_DIMENSION,
+        WALLPAPER_MAX_DIMENSION,
+        wallpaper_byte_limit(path),
+        WALLPAPER_MAX_OUTPUT,
+        WALLPAPER_MAX_ALLOC,
+        SourcePolicy::Preview(second),
+    )
+    .map(|(image, _)| image)
 }
 
 fn open_image_source_with_format_policy(
@@ -143,7 +168,7 @@ fn open_image_source_with_format_policy(
     max_bytes: u64,
     max_output: u64,
     max_alloc: u64,
-    detect_format: bool,
+    policy: SourcePolicy,
 ) -> image::ImageResult<(image::DynamicImage, std::fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
@@ -154,16 +179,19 @@ fn open_image_source_with_format_policy(
         return Err(invalid_source("image source is not a bounded regular file"));
     }
     if super::dynamic_wallpaper::is_heif(path) {
-        let bytes = read_bounded(file, max_bytes)?;
         let image = super::dynamic_wallpaper::decode(
             path,
-            &bytes,
-            max_width,
-            max_height,
-            max_output.min(max_alloc / 2),
+            &metadata,
+            (max_width, max_height, max_output.min(max_alloc / 2)),
+            match policy {
+                SourcePolicy::Preview(second) => Some(second),
+                _ => None,
+            },
+            || read_bounded(file, max_bytes),
         )?;
         return Ok((image, metadata));
     }
+    let detect_format = matches!(policy, SourcePolicy::Detect);
     let format = if detect_format {
         image::ImageFormat::from_path(path).ok()
     } else {

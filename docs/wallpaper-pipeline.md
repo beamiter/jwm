@@ -25,8 +25,19 @@ a codec job panic releases its permit without killing the pool worker.
 
 Regular files and symlinks to regular files are accepted. FIFO and directory
 inputs are rejected without waiting for a FIFO writer. Extension-based format
-selection is retained. HEIC bundles allow 256 MiB of compressed input and cache the selected
-frame separately at each requested size. Ordinary source files are capped at 64 MiB, each dimension
+selection is retained. HEIC bundles allow 256 MiB of compressed input.
+For a full hourly schedule with crossfades enabled, the local minute and
+both frame indices identify a rendered sample. Workers interpolate in linear
+light. When both skies contain an isolated bright disc, the renderer aligns
+its position and radius through the transition so the moon moves as one disc.
+A separate 64 MiB cache holds at most eight original keyframes, keyed by
+file identity, timestamps, size, decoding limits and frame index. A warm pair
+needs no new file read or HEVC decode. Frames over 32 MiB each, mismatched
+dimensions or a failed next frame fall back to the current keyframe.
+Moving the time cursor in the picker uses the same keyframes and a separate
+thumbnail request. It leaves the live desktop and its accent colours alone.
+
+Ordinary source files are capped at 64 MiB, each dimension
 at 16,384 pixels, and decoded/RGBA output at 256 MiB. Embedded orientation is
 applied before layout; copying quarter-turns reserve additional allocation.
 Sky textures retain their stricter caller-provided source/dimension limits and
