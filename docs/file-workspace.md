@@ -1268,9 +1268,19 @@ both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot
 
 Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
 returns to the tab's directory view and selection.
-The **知识库** action in the desktop launcher opens the workspace directly.
+In desktop menus that support application actions, open the JWM Files
+**知识库** action to enter the workspace directly. JWM's built-in application search (**Alt+R** by default) launches the normal Files window; open **视图 → 知识库**
+there. The built-in search does not list that secondary desktop action.
+
 From a terminal, use `jwm-files --knowledge [directory]`. Without a directory,
-it uses your home folder as the starting location.
+it uses your home folder as the starting location. If these entry points
+disagree after an upgrade, run `jwm-files-default launch-status` in a terminal
+in the affected graphical session. It lists the file-manager executable on
+that terminal's PATH and the current session-bus owners of the Files GTK
+application and FileManager1 (used by applications for actions such as
+**Show in Folder**). Those are separate observations; they do not identify
+the executable of a particular window or guarantee what a menu would launch.
+The command does not start Files or change the default file manager.
 In a narrow window, the toolbar switches between reading and the source list.
 The selected source, text selection, and scroll positions stay available when
 you return. Widen the window to see all three panes.
