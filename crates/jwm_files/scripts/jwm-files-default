@@ -1196,9 +1196,73 @@ def run_manual(args, settings, state, session, policy):
     return status(settings, load_state(settings), message)
 
 
+
+def launch_status():
+    """Report candidates and current owners without starting any Files service."""
+    launcher = shutil.which("jwm-files")
+    executable = os.path.abspath(launcher) if launcher else None
+    gdbus = shutil.which("gdbus")
+    bus = "org.freedesktop.DBus"
+    targets = {"gtk_application": "org.jwm.Files",
+               "file_manager_service": "org.freedesktop.FileManager1"}
+
+    def query(method, name):
+        reply = subprocess.run(
+            [gdbus, "call", "--session", "--dest", bus, "--object-path",
+             "/org/freedesktop/DBus", "--method", f"{bus}.{method}",
+             "--timeout", "1", name],
+            capture_output=True, timeout=2, check=False)
+        return reply
+
+    def owner_of(name):
+        reply = query("GetNameOwner", name)
+        if reply.returncode:
+            if b"GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner:" in reply.stderr:
+                return None
+            raise ValueError("name owner unavailable")
+        match = re.fullmatch(rb"\('(:[0-9]+\.[0-9]+)',\)", reply.stdout.strip())
+        if not match:
+            raise ValueError("unexpected owner receipt")
+        return match[1].decode("ascii")
+
+    def identity(process):
+        # Linux comm can contain spaces or parentheses. Fields after its
+        # closing parenthesis start at field 3; starttime is field 22.
+        return (process / "stat").read_bytes().rpartition(b")")[2].split()[19]
+
+    def live_owner(name):
+        if not gdbus or not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            return {"state": "unavailable"}
+        try:
+            owner = owner_of(name)
+            if owner is None:
+                return {"state": "not_running"}
+            reply = query("GetConnectionUnixProcessID", owner)
+            match = re.fullmatch(rb"\(uint32 ([1-9][0-9]{0,9}),\)", reply.stdout.strip())
+            if reply.returncode or not match:
+                return {"state": "unverified"}
+            pid = int(match[1])
+            process = Path("/proc") / str(pid)
+            if process.stat().st_uid != os.geteuid():
+                return {"state": "unverified"}
+            start = identity(process)
+            path = os.readlink(process / "exe")
+            if (not path.startswith("/") or owner_of(name) != owner
+                    or identity(process) != start
+                    or os.readlink(process / "exe") != path):
+                return {"state": "unverified"}
+            return {"state": "running", "pid": pid, "executable": path}
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            return {"state": "unverified"}
+
+    return {"path_candidate": executable,
+            **{label: live_owner(name) for label, name in targets.items()},
+            "scope": "current shell and session bus, not a launched window"}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("status", "enable", "enable-jwm-session", "disable", "recover", "uninstall"))
+    parser.add_argument("action", choices=("status", "launch-status", "enable", "enable-jwm-session", "disable", "recover", "uninstall"))
     parser.add_argument("--json", action="store_true", help="emit machine-readable status")
     parser.add_argument("--expect-default", metavar="DESKTOP_ID",
                         help="enable only if the effective default still matches (empty means none)")
@@ -1210,6 +1274,19 @@ def main(argv=None):
             raise SettingsError("--expect-default applies only to enable")
         if args.expect_transaction is not None and args.action not in ("disable", "recover"):
             raise SettingsError("--expect-transaction applies only to disable and recover")
+        if args.action == "launch-status":
+            result = launch_status()
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            else:
+                print("Shell PATH candidate:", result["path_candidate"] or "(none)")
+                for key, title in (("gtk_application", "Files application"),
+                                   ("file_manager_service", "FileManager1 service")):
+                    info = result[key]
+                    detail = f'{info["executable"]} (PID {info["pid"]})' if info["state"] == "running" else info["state"]
+                    print(f"{title}: {detail}")
+                print("Does not launch Files or change the default handler.")
+            return 0
         settings = profile()
         if args.action == "status":
             result = status(settings, load_state(settings))
