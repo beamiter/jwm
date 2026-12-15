@@ -1,4 +1,4 @@
-name: Observe active Wayland notification layout across live scaling
+name: Verify native notification action after live Wayland scaling
 on:
   push:
     branches: ['diag/glass-notification-live-scale']
@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = 113b2db37e859fe04d508fcdcd55a8344e865f22
+          test "$(git rev-parse HEAD^)" = ea68a60ab615e579a803ec5301fbb53f834894f6
           git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
           test "$(git rev-parse 'd86bfae51270b1005e856fb7079f086cd96ee18d^{tree}')" = 683ae1bdd00df3a2c8dc95a2fe2bac0465b2238e
           test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-glass-notification-live-scale.yml'
@@ -220,6 +220,197 @@ jobs:
               sampled[label]=measurements
               return measurements[-1]
           
+          def click_live_notification(head, box, notice_id):
+              pointer_file = out / "pointer-witness.json"
+              midpoint = (box["left"] + box["width"]/2, box["top"] + box["height"]/2)
+              log = out / "pointer-witness.log"
+              with log.open("w") as stream:
+                  witness = subprocess.Popen([sys.executable, __file__, "--pointer-witness", head, str(pointer_file)],
+                                             env={**os.environ, "GDK_BACKEND":"wayland", "GTK_A11Y":"none"},
+                                             stdout=stream, stderr=stream)
+                  try:
+                      def sample(newer=0):
+                          assert witness.poll() is None, log.read_text()
+                          if not pointer_file.exists():
+                              return None
+                          name, x, y, width, height, epoch = json.loads(pointer_file.read_text())
+                          assert name == head and 650 <= width <= 1030 and 490 <= height <= 775, (name, width, height)
+                          assert 0 <= x < width and 0 <= y < height, (x, y, width, height)
+                          return (x, y, width, height, epoch) if epoch > newer else None
+          
+                      for _ in range(30):
+                          if sample():
+                              break
+                          private_move(12, 12)
+                          time.sleep(.15)
+                      position = wait_value(sample, "monitor-local GTK pointer coordinates")
+          
+                      def shot(label):
+                          path = out / f"{head}-{label}.png"
+                          command("grim", "-s", "1.5", "-o", head, str(path))
+                          with Image.open(path) as source:
+                              assert source.size == (1024, 768), source.size
+                              return path, source.convert("RGB")
+          
+                      def rough(receipt):
+                          x,y,w,h,_ = receipt
+                          return (round(x*1024/w), round(y*768/h))
+          
+                      # Isolate the real cursor stencil at two positions on a static GTK witness.
+                      _, first = shot("cursor-template-a")
+                      old = position
+                      private_move(105 if old[0]<old[2]/2 else -105,
+                                   96 if old[1]<old[3]/2 else -96)
+                      position = wait_value(lambda: sample(old[-1]), "second native cursor event")
+                      time.sleep(.35)
+                      _, second = shot("cursor-template-b")
+                      seeds = [rough(old), rough(position)]
+                      assert max(abs(x-y) for x,y in zip(*seeds,strict=True)) > 70, seeds
+          
+                      def signature(src, reference, seed):
+                          sx,sy = seed
+                          hits = []
+                          for y in range(max(0,sy-34),min(768,sy+35)):
+                              for x in range(max(0,sx-34),min(1024,sx+35)):
+                                  px, other = src.getpixel((x,y)), reference.getpixel((x,y))
+                                  if max(abs(a-b) for a,b in zip(px,other,strict=True)) < 36:
+                                      continue
+                                  if min(px) >= 240:
+                                      hits.append((x,y,1))
+                                  elif max(px) <= 12:
+                                      hits.append((x,y,0))
+                          assert 30 <= len(hits) <= 1200, (seed,len(hits))
+                          x0,y0 = min(x for x,_,_ in hits),min(y for _,y,_ in hits)
+                          assert 5 <= max(x for x,_,_ in hits)-x0 <= 41
+                          assert 7 <= max(y for _,y,_ in hits)-y0 <= 47
+                          return [x0,y0], {(x-x0,y-y0,v) for x,y,v in hits}
+          
+                      tip1, sig1 = signature(first,second,seeds[0])
+                      tip2, sig2 = signature(second,first,seeds[1])
+                      stencil = sorted(sig1 & sig2)
+                      counts = [sum(v == k for _, _, v in stencil) for k in (0, 1)]
+                      # A real fractional-scale cursor may have a dark fill and very
+                      # few pure-white pixels after filtering. Retain independent
+                      # position sampling, shape extent, and distinct-match rejection.
+                      balanced = min(counts) >= 8
+                      dark_dominant = counts[0] >= 48 and 4 <= counts[1] < 8
+                      assert len(stencil) >= 24 and (balanced or dark_dominant), (tip1, tip2, counts)
+                      (out / "cursor-stencil.json").write_text(json.dumps(
+                          {"dark": counts[0], "light": counts[1], "tips": [tip1, tip2],
+                           "mode": "balanced" if balanced else "dark-dominant"}))
+          
+                      bias1 = [tip1[i]-seeds[0][i] for i in range(2)]
+                      bias2 = [tip2[i]-seeds[1][i] for i in range(2)]
+                      assert all(abs(a-b)<=10 for a,b in zip(bias1,bias2,strict=True)), (bias1,bias2)
+                      bias = [(a+b)/2 for a,b in zip(bias1,bias2,strict=True)]
+          
+                      # GTK coordinates are a rough positioning aid only. The final target
+                      # is measured from actual images and verified by the resulting IPC state.
+                      for _ in range(50):
+                          guess = rough(position)
+                          ex,ey = [midpoint[i]-bias[i]-guess[i] for i in range(2)]
+                          if max(abs(ex),abs(ey)) <= 4:
+                              break
+                          step = lambda e: max(-60,min(60,round(e*.45))) if abs(e)>3 else 0
+                          epoch = position[-1]
+                          private_move(step(ex),step(ey))
+                          position = wait_value(lambda: sample(epoch), "fresh GTK pointer event")
+                      else:
+                          raise RuntimeError(f"Pointer did not reach screenshot target: {position}, {midpoint}")
+          
+                      def locate_witness(frame, seed):
+                          sx,sy = seed
+                          scores=[]
+                          for y in range(max(0,sy-28),min(768-48,sy+29)):
+                              for x in range(max(0,sx-28),min(1024-42,sx+29)):
+                                  score=0
+                                  for dx,dy,white in stencil:
+                                      px=frame.getpixel((x+dx,y+dy))
+                                      score += (min(px)>=235 if white else max(px)<=18)
+                                  scores.append((score,x,y))
+                          score,x,y=max(scores)
+                          far=max(v for v,tx,ty in scores if max(abs(x-tx),abs(y-ty))>3)
+                          assert score >= len(stencil)*.83 and score-far >= max(4,len(stencil)*.1), (score,far,len(stencil))
+                          return [x,y],score
+          
+                      time.sleep(.28)
+                      _, frame = shot("cursor-target-witness")
+                      witness_tip, witness_score = locate_witness(frame,[round(x+b) for x,b in zip(rough(position),bias,strict=True)])
+                      assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
+                      command(str(tool),a,b,"old")
+                      time.sleep(.6)
+                      verify_geometry(1.25,"before-click-125")
+                      ipc("command","notification_center")
+                      presented(1.25,"click-arm-open-125")
+                      command(str(tool),a,b)
+                      time.sleep(.8)
+                      verify_geometry(1.5,"before-click-live-150")
+                      live_box=presented(1.5,"click-arm-live-150")["Later"]
+                      assert all(abs(box[k]-live_box[k])<=2 for k in box),(box,live_box)
+                      # Client and compositor cursors can have different size and hotspot.
+                      # Verify the compositor's own silhouette at two positions instead.
+                      offset = 105 if witness_tip[0] < 512 else -105
+                      private_move(offset, 0)
+                      time.sleep(.40)
+                      _, cursor_away = shot("cursor-away-on-live-panel")
+                      assert ipc("query", "get_system_ui")["kind"] == "notification_center"
+                      assert ipc("query", "get_execution_context")["selected_monitor_token"] == tokens[head]
+                      private_move(-offset, 0)
+                      time.sleep(.40)
+                      before, frame = shot("before-native-click")
+          
+                      def movement_component(seed):
+                          sx,sy = seed
+                          pts = {(x,y) for y in range(max(0,sy-40),min(768,sy+72))
+                                 for x in range(max(0,sx-40),min(1024,sx+58))
+                                 if max(abs(a-b) for a,b in zip(frame.getpixel((x,y)),
+                                                               cursor_away.getpixel((x,y)),strict=True))>=36}
+                          assert 120 <= len(pts) <= 1600, (seed,len(pts))
+                          x0,y0 = min(x for x,_ in pts),min(y for _,y in pts)
+                          assert 8 <= max(x for x,_ in pts)-x0 <= 40
+                          assert 12 <= max(y for _,y in pts)-y0 <= 57
+                          return [x0,y0],{(x-x0,y-y0) for x,y in pts}
+          
+                      pixels, product_stencil = movement_component(witness_tip)
+                      displaced, moved_stencil = movement_component([witness_tip[0]+offset,witness_tip[1]])
+                      displacement = [b-a for a,b in zip(pixels,displaced,strict=True)]
+                      assert abs(displacement[0]-offset) <= 2 and abs(displacement[1]) <= 2, displacement
+                      overlap = len(product_stencil & moved_stencil)/len(product_stencil | moved_stencil)
+                      assert overlap >= .85, (pixels,displaced,overlap)
+                      fresh = live_box
+                      for tip in (witness_tip,pixels):
+                          assert fresh["left"] <= tip[0] < fresh["left"]+fresh["width"], (tip,fresh)
+                          assert fresh["top"] <= tip[1] < fresh["top"]+fresh["height"], (tip,fresh)
+                      assert ipc("query","get_system_ui") == {"active":True,"kind":"notification_center"}
+                      (out / "pointer-calibration.json").write_text(json.dumps(
+                          {"widget_sample":position,"template_points":len(stencil),"template_tips":[tip1,tip2],
+                           "witness_tip":witness_tip,"product_tip":pixels,"witness_score":witness_score,
+                           "live_displaced_tip":displaced,"live_displacement":displacement,"live_mask_overlap":overlap,
+                           "live_mask_size":len(product_stencil),
+                           "source":"two translated compositor cursor silhouettes"},indent=2))
+                      with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as events:
+                          events.settimeout(6)
+                          events.connect(str(sock))
+                          events.sendall(b'{"subscribe":["notification/action"]}\n')
+                          with events.makefile("rb") as stream:
+                              ack = json.loads(stream.readline(8192))
+                              assert ack["success"],ack
+                              private_input("click")
+                              observed=json.loads(stream.readline(8192))
+                      (out/"native-action-receipt.json").write_text(json.dumps(
+                          {"pointer_physical_in_output":pixels,"label_box":fresh,"expected_id":notice_id,"observed":observed},indent=2)+"\n")
+                      assert observed["event"]=="notification/action",observed
+                      assert observed["payload"]=={"id":notice_id,"action":"later"},observed
+                      wait_value(lambda: all(n["id"]!=notice_id for n in ipc("query","get_notifications")["notifications"]),
+                                 "exact synthetic notification dismissal")
+                      if ipc("query","get_system_ui")["kind"]=="notification_center":
+                          ipc("command","notification_center")
+                      assert not ipc("query","get_system_ui")["active"]
+                      return observed
+                  finally:
+                      witness.terminate()
+                      witness.wait(timeout=5)
+
           (out/"old-protocol.txt").write_text(command(str(tool),a,b,"old"))
           time.sleep(.6)
           verify_geometry(1.25,"initial-125")
@@ -249,6 +440,14 @@ jobs:
           report={"status":"observed","scope":"native Wayland under isolated mixed scale VKMS","tested_presentation_not_click":True,
               "notification_id":notice_id,"old125":old,"live150":live,"reopened150":reopened,
               "live_minus_reopen":delta,"same_geometry":same,"samples":sampled,"repeat_reopened150":repeat_open}
+          # Preserve the completed presentation evidence even if aiming fails.
+          (out/"dual-glass.json").write_text(json.dumps(report,indent=2)+"\n")
+          assert same and reopened==repeat_open,(delta,reopened,repeat_open)
+          observed=click_live_notification(b,reopened["Later"],notice_id)
+          assert json.loads((Path(os.environ["JWM_VOLUME_FIXTURE_ROOT"])/"state.json").read_text())["writes"]==[]
+          assert json.loads((Path(os.environ["JWM_BRIGHTNESS_FIXTURE_ROOT"])/"state.json").read_text())["writes"]==[]
+          report["tested_presentation_not_click"]=False
+          report["native_action_verified"]=observed
           (out/"dual-glass.json").write_text(json.dumps(report,indent=2)+"\n")
           print(json.dumps(report))
           PY
@@ -515,7 +714,7 @@ jobs:
             JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
             unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
             "/dev/dri/$card" "$(id -un)" "$binary" "$root/session" candidate
-          grep -F 'tested_presentation_not_click' "$root/session/glass/dual-glass.json"
+          grep -F 'native_action_verified' "$root/session/glass/dual-glass.json"
           cat "$root/session/glass/dual-glass.json"
           cleanup
           trap - EXIT
