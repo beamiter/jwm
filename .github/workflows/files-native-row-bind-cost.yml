@@ -25,8 +25,8 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$GITHUB_REF" = refs/heads/diag/files-native-row-bind-cost
-          test "$(git rev-parse HEAD^)" = 38b9e880fc7e3e2094727eecb4242c49752d7b4b
-          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/files-native-row-bind-cost.yml
+          git merge-base --is-ancestor 38b9e880fc7e3e2094727eecb4242c49752d7b4b HEAD
+          test "$(git diff --name-only 38b9e880fc7e3e2094727eecb4242c49752d7b4b HEAD)" = .github/workflows/files-native-row-bind-cost.yml
           proof="$RUNNER_TEMP/files-bind-proof"
           mkdir "$proof"
           git worktree add --detach "$RUNNER_TEMP/core" 38b9e880fc7e3e2094727eecb4242c49752d7b4b
@@ -104,6 +104,30 @@ jobs:
                       }"""),
           ])
           PY
+          python3 - <<'SPLIT'
+          from pathlib import Path
+          p=Path("src/primary_list.rs")
+          s=p.read_text()
+          s=s.replace("Cell<[u64; 5]>","Cell<[u64; 8]>").replace("Cell::new([0; 5])","Cell::new([0; 8])").replace("c.set([0; 5])","c.set([0; 8])").replace("bind_stage_counts() -> [u64; 5]","bind_stage_counts() -> [u64; 8]")
+          start=s.index("fn bind_row(")
+          end=s.index("pub(super) fn bind_details(",start)
+          a=s[start:end]
+          import re
+          pat=r"    crate::row_model::bind_cut_visual\(child, &row\.path\);\n +row\.icon\.apply\(&icon\);\n +name\.set_text\(&row\.list_label\(\)\);\n +name\.set_tooltip_text\(Some\(&row\.name\)\);\n +#\[cfg\(test\)\]\n +bind_stage_record\(0, stage\);\n +#\[cfg\(test\)\]\n +let stage = std::time::Instant::now\(\);"
+          hits=list(re.finditer(pat,a))
+          assert len(hits)==1,a
+          old=hits[0][0]
+          new='    crate::row_model::bind_cut_visual(child, &row.path);\n'
+          for index,action in [(0,None),(5,"row.icon.apply(&icon);"),(6,"name.set_text(&row.list_label());"),(7,"name.set_tooltip_text(Some(&row.name));")]:
+              if action: new+=f"    {action}\n"
+              new+=f"    #[cfg(test)]\n    bind_stage_record({index}, stage);\n    #[cfg(test)]\n    let stage = std::time::Instant::now();\n"
+          a=a.replace(old,new.rstrip("\n"))
+          p.write_text(s[:start]+a+s[end:])
+          t=Path("src/find_selection_acceptance/live_filter_bench.rs")
+          x=t.read_text()
+          assert x.count("[a,b,c,d,n]")==1 and x.count("{a},{b},{c},{d},{n}")==1
+          t.write_text(x.replace("[a,b,c,d,n]","[a,b,c,d,n,icon,name,tip]").replace("{a},{b},{c},{d},{n}","{a},{b},{c},{d},{icon},{name},{tip},{n}"))
+          SPLIT
           git diff --check
           git diff -- src/primary_list.rs src/find_selection_acceptance/live_filter_bench.rs > "$proof/measurement.diff"
           export HOME="$RUNNER_TEMP/private-home"
@@ -125,7 +149,7 @@ jobs:
           def s(values):
               v=sorted(values)
               return [statistics.median(v),v[(95*len(v)+99)//100-1]]
-          keys=("icon_name_ns","details_ns","kind_ns","tags_ns","bind_count","native_ready_ns")
+          keys=("class_cut_ns","details_ns","kind_ns","tags_ns","icon_ns","name_ns","tooltip_ns","bind_count","native_ready_ns")
           assert set(groups)=={"code","documents"}
           assert all(len(v)==8 and all(r[-2]>0 for r in v) for v in groups.values()),groups
           result={k:{a:s(col) for a,col in zip(keys,zip(*v))} for k,v in groups.items()}
