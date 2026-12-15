@@ -201,7 +201,14 @@ Its window follows JWM's normal placement rules, not the scene's output list.
 Already-open applications are shown without moving or relaunching them.
 For registered terminal sessions, JWM focuses the terminal and requests a
 reveal; the provider still needs to confirm the pane switch.
-A configuration publication or disconnected output invalidates the preview.
+A configuration change invalidates the preview. Each connector or stable key
+must resolve to one JWM monitor when you preview the scene and to the same
+monitor when you apply the layout. If a display disconnects, changes assignment
+or becomes ambiguous, JWM leaves all workspaces untouched. Reopen the preview
+after reconnecting.
+When undocked, a scene that also lists sessions or applications still opens
+with the unavailable layout highlighted. Select a session or application to
+use it independently.
 Scenes do not recover arbitrary application content or unsupported cloud sessions.
 
 On native Wayland sidebars, the explicit `⌨` end-cap enters keyboard mode;

@@ -2,7 +2,7 @@
 //! restoration are separate explicit actions. No scene stores or matches a PID.
 use super::launcher::AgentEntry;
 use super::system_ui::{LaunchEntry, ListKind, ListRow, RowData, SystemUiState};
-use crate::backend::api::Backend;
+use crate::backend::api::{Backend, OutputInfo};
 use crate::config::{CONFIG, Config};
 use crate::core::layout::LayoutEnum;
 use crate::core::models::MonitorKey;
@@ -52,8 +52,10 @@ pub fn defaults() -> Vec<Workscene> {
         .collect()
 }
 
-fn actionable_row(row: &ListRow) -> bool {
-    row.key == "layout"
+fn initial_selection_candidate(row: &ListRow) -> bool {
+    // Keep a disabled layout selected even after catalog updates. Enter
+    // should never turn into an unintended app launch when undocked.
+    matches!(row.key.as_str(), "layout" | "unavailable-layout")
         || row.key.starts_with("session:")
         || row.key.starts_with("session-review:")
         || row.key.starts_with("application:")
@@ -182,9 +184,17 @@ impl SceneSession {
     }
 }
 
+#[derive(Debug)]
+struct PlannedOutput {
+    monitor: MonitorKey,
+    selector: String,
+    mask: u32,
+    layout: Option<LayoutEnum>,
+}
+
 pub(crate) struct WorkscenePlan {
     config: Arc<Config>,
-    outputs: Vec<(MonitorKey, u32, Option<LayoutEnum>)>,
+    outputs: Vec<PlannedOutput>,
     sessions: Vec<SceneSession>,
     applications: Vec<LaunchEntry>,
     pending_applications: Vec<(usize, String)>,
@@ -198,6 +208,23 @@ impl std::fmt::Debug for WorkscenePlan {
 }
 
 impl Jwm {
+    // Use a single snapshot for the whole layout, including both connector
+    // and EDID matches. A connector and EDID on the same head count once.
+    fn named_scene_monitor(&self, live: &[OutputInfo], name: &str) -> Option<MonitorKey> {
+        let mut matching = live.iter().filter(|output| {
+            output.identity.connector == name || output.identity.stable_key == name
+        });
+        let id = matching.next()?.id;
+        if matching.next().is_some() {
+            return None;
+        }
+        let mut monitors = self.state.monitor_order.iter().copied().filter(|&key| {
+            self.state.output_map.get(key) == Some(&id) && self.state.monitors.contains_key(key)
+        });
+        let monitor = monitors.next()?;
+        monitors.next().is_none().then_some(monitor)
+    }
+
     pub(crate) fn open_workscene_preview(
         &mut self,
         backend: &mut dyn Backend,
@@ -215,26 +242,28 @@ impl Jwm {
         let mut outputs = Vec::new();
         let mut details = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for target in &scene.outputs {
+        let mut live = None;
+        let mut rows = Vec::new();
+        for target in scene.outputs {
             let monitor = if target.output.is_empty() {
                 self.state.sel_mon.ok_or("No selected output")?
             } else {
-                let candidates: Vec<_> = self
-                    .state
-                    .monitor_order
-                    .iter()
-                    .copied()
-                    .filter(|key| {
-                        self.output_key_for_monitor(backend, *key).as_deref()
-                            == Some(&target.output)
-                            || self.output_connector_for_monitor(backend, *key).as_deref()
-                                == Some(&target.output)
-                    })
-                    .collect();
-                if candidates.len() != 1 {
-                    return Err(format!("Output {} is absent or ambiguous", target.output));
-                }
-                candidates[0]
+                let snapshot = live.get_or_insert_with(|| backend.output_ops().enumerate_outputs());
+                let Some(key) = self.named_scene_monitor(snapshot, &target.output) else {
+                    let reason = format!("Output {} is absent or ambiguous", target.output);
+                    if scene.sessions.is_empty() && scene.applications.is_empty() {
+                        return Err(reason);
+                    }
+                    // Undocked: retain independent actions, never a partial layout.
+                    outputs.clear();
+                    rows.push(ListRow {
+                        key: "unavailable-layout".into(),
+                        text: format!("Layout unavailable · {reason}"),
+                        data: RowData::Workscene,
+                    });
+                    break;
+                };
+                key
             };
             if !seen.insert(monitor) {
                 return Err("A scene cannot assign two workspaces to one output".into());
@@ -265,7 +294,12 @@ impl Jwm {
                     .map(|layout| format!(" / {}", layout.label()))
                     .unwrap_or_default()
             ));
-            outputs.push((monitor, mask, layout));
+            outputs.push(PlannedOutput {
+                monitor,
+                selector: target.output,
+                mask,
+                layout,
+            });
         }
         let snapshot = self.agent_sessions_snapshot();
         let registered = AgentEntry::from_snapshot(&snapshot);
@@ -274,7 +308,6 @@ impl Jwm {
         let mut pending_applications = Vec::new();
         let indexing = self.features.launcher_catalog_refreshed_at.is_none()
             && super::connectivity::job_in_flight(self.features.launcher_catalog_job.as_ref());
-        let mut rows = Vec::new();
         if !outputs.is_empty() {
             rows.push(ListRow {
                 key: "layout".into(),
@@ -320,7 +353,10 @@ impl Jwm {
                 rows.push(self.workscene_application_row(name, &mut applications));
             }
         }
-        let selected = rows.iter().position(actionable_row).unwrap_or(0);
+        let selected = rows
+            .iter()
+            .position(initial_selection_candidate)
+            .unwrap_or(0);
         self.features.workscene_preview = Some(WorkscenePlan {
             config,
             outputs,
@@ -450,7 +486,7 @@ impl Jwm {
         };
         // Row zero is the placeholder only when no action existed at all.
         // Do not override a working layout/session or a move to another row.
-        let default_placeholder = *selected == 0 && !rows.iter().any(actionable_row);
+        let default_placeholder = *selected == 0 && !rows.iter().any(initial_selection_candidate);
         let mut changed = false;
         for (index, row) in replacements {
             if let Some(pending) = rows.get_mut(index)
@@ -461,7 +497,10 @@ impl Jwm {
             }
         }
         if changed && default_placeholder {
-            *selected = rows.iter().position(actionable_row).unwrap_or(*selected);
+            *selected = rows
+                .iter()
+                .position(initial_selection_candidate)
+                .unwrap_or(*selected);
         }
         changed
     }
@@ -480,6 +519,45 @@ impl Jwm {
         });
     }
 
+    fn apply_workscene_layout(
+        &mut self,
+        backend: &mut dyn Backend,
+        outputs: &[PlannedOutput],
+    ) -> Result<WorksceneOutcome, String> {
+        if outputs.is_empty() {
+            return Err("No workspace layout in this scene".into());
+        }
+        // Validate all targets up front. An output remap can leave the old
+        // monitor key alive.
+        let mut live = None;
+        for output in outputs {
+            if !self.state.monitors.contains_key(output.monitor) {
+                return Err("A scene output disconnected; reopen to apply the layout".into());
+            }
+            if !output.selector.is_empty() {
+                let snapshot = live.get_or_insert_with(|| backend.output_ops().enumerate_outputs());
+                if self.named_scene_monitor(snapshot, &output.selector) != Some(output.monitor) {
+                    return Err(format!(
+                        "Output {} changed; reopen to apply the layout",
+                        output.selector
+                    ));
+                }
+            }
+            if self.monitor_key_is_locked(output.monitor) {
+                return Err("Unlock scene outputs first".into());
+            }
+        }
+        for output in outputs {
+            self.view_on_monitor(backend, output.monitor, output.mask)
+                .map_err(|e| e.to_string())?;
+            if let Some(layout) = &output.layout {
+                self.set_layout_on_monitor(backend, output.monitor, Rc::new(layout.clone()))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(WorksceneOutcome::LayoutApplied)
+    }
+
     pub(crate) fn activate_workscene_action(
         &mut self,
         backend: &mut dyn Backend,
@@ -495,109 +573,84 @@ impl Jwm {
             .workscene_preview
             .take()
             .ok_or("Scene preview expired")?;
-        let result = (|| {
-            if !Arc::ptr_eq(&plan.config, &CONFIG.load_full()) {
-                return Err("Scene changed; open a new preview".into());
-            }
-            if action == "layout" {
-                if plan.outputs.is_empty() {
-                    return Err("No workspace layout in this scene".into());
+        let result =
+            (|| {
+                if !Arc::ptr_eq(&plan.config, &CONFIG.load_full()) {
+                    return Err("Scene changed; open a new preview".into());
                 }
-                // Only layout depends on these outputs. Session and application
-                // actions use their own live identities and normal placement.
-                if plan
-                    .outputs
-                    .iter()
-                    .any(|(key, _, _)| !self.state.monitors.contains_key(*key))
+                if action == "layout" {
+                    // Only layout depends on these outputs. Session and application
+                    // actions use their own live identities and normal placement.
+                    self.apply_workscene_layout(backend, &plan.outputs)
+                } else if let Some(index) = action
+                    .strip_prefix("session-review:")
+                    .and_then(|index| index.parse::<usize>().ok())
                 {
-                    return Err("A scene output disconnected; reopen to apply the layout".into());
-                }
-                if plan
-                    .outputs
-                    .iter()
-                    .any(|(key, _, _)| self.monitor_key_is_locked(*key))
-                {
-                    return Err("Unlock scene outputs first".into());
-                }
-                for (key, mask, layout) in &plan.outputs {
-                    self.view_on_monitor(backend, *key, *mask)
-                        .map_err(|e| e.to_string())?;
-                    if let Some(layout) = layout {
-                        self.set_layout_on_monitor(backend, *key, Rc::new(layout.clone()))
-                            .map_err(|e| e.to_string())?;
+                    let slot = plan
+                        .sessions
+                        .get_mut(index)
+                        .ok_or("Session preview expired")?;
+                    if !slot.review || slot.ready().is_none() {
+                        return Err("Session cannot be revealed from this preview".into());
                     }
-                }
-                Ok(WorksceneOutcome::LayoutApplied)
-            } else if let Some(index) = action
-                .strip_prefix("session-review:")
-                .and_then(|index| index.parse::<usize>().ok())
-            {
-                let slot = plan
-                    .sessions
-                    .get_mut(index)
-                    .ok_or("Session preview expired")?;
-                if !slot.review || slot.ready().is_none() {
-                    return Err("Session cannot be revealed from this preview".into());
-                }
-                let SystemUiState::ListPanel { rows, .. } = &mut self.features.system_ui else {
-                    return Err("Scene preview expired".into());
-                };
-                let row = rows.get_mut(slot.row).ok_or("Session preview expired")?;
-                slot.review = false;
-                *row = slot.row(index);
-                Ok(WorksceneOutcome::SessionReviewReady)
-            } else if let Some(index) = action
-                .strip_prefix("session:")
-                .and_then(|index| index.parse::<usize>().ok())
-            {
-                let entry = plan
-                    .sessions
-                    .get(index)
-                    .filter(|slot| !slot.review)
-                    .and_then(SceneSession::ready)
-                    .ok_or("Session preview expired")?;
-                self.activate_scene_agent_session(backend, entry)?;
-                Ok(WorksceneOutcome::SessionRevealRequested)
-            } else if let Some(index) = action
-                .strip_prefix("application:")
-                .and_then(|index| index.parse::<usize>().ok())
-            {
-                let entry = plan
-                    .applications
-                    .get_mut(index)
-                    .ok_or("Application preview expired")?;
-                if entry.command.is_empty() {
-                    return Err("Application already requested; awaiting its window".into());
-                }
-                if self
-                    .state
-                    .clients
-                    .values()
-                    .any(|client| catalog_identity_matches(&client.class, &client.instance, entry))
+                    let SystemUiState::ListPanel { rows, .. } = &mut self.features.system_ui else {
+                        return Err("Scene preview expired".into());
+                    };
+                    let row = rows.get_mut(slot.row).ok_or("Session preview expired")?;
+                    slot.review = false;
+                    *row = slot.row(index);
+                    Ok(WorksceneOutcome::SessionReviewReady)
+                } else if let Some(index) = action
+                    .strip_prefix("session:")
+                    .and_then(|index| index.parse::<usize>().ok())
                 {
-                    return Err(
-                        "Application opened since preview; use window search to return to it"
-                            .into(),
+                    let entry = plan
+                        .sessions
+                        .get(index)
+                        .filter(|slot| !slot.review)
+                        .and_then(SceneSession::ready)
+                        .ok_or("Session preview expired")?;
+                    self.activate_scene_agent_session(backend, entry)?;
+                    Ok(WorksceneOutcome::SessionRevealRequested)
+                } else if let Some(index) = action
+                    .strip_prefix("application:")
+                    .and_then(|index| index.parse::<usize>().ok())
+                {
+                    let entry = plan
+                        .applications
+                        .get_mut(index)
+                        .ok_or("Application preview expired")?;
+                    if entry.command.is_empty() {
+                        return Err("Application already requested; awaiting its window".into());
+                    }
+                    if self.state.clients.values().any(|client| {
+                        catalog_identity_matches(&client.class, &client.instance, entry)
+                    }) {
+                        return Err(
+                            "Application opened since preview; use window search to return to it"
+                                .into(),
+                        );
+                    }
+                    let command = super::launcher::launch_command(
+                        &Config::get_terminal_exec_prefix(),
+                        &entry.command,
+                        entry.terminal,
                     );
+                    self.spawn(backend, &WMArgEnum::StringVec(command))
+                        .map_err(|e| e.to_string())?;
+                    // An accepted spawn is single-use even before the new window appears.
+                    entry.command.clear();
+                    Ok(WorksceneOutcome::ApplicationLaunchRequested)
+                } else if action == "unavailable-layout" {
+                    Err("Check scene outputs and reopen to apply the layout".into())
+                } else if action == "unavailable-session" {
+                    Err("Session cannot be revealed from this preview".into())
+                } else if action == "indexing" {
+                    Err("Still indexing applications; wait for the catalog to load".into())
+                } else {
+                    Err("This object is unavailable; no action was dispatched".into())
                 }
-                let command = super::launcher::launch_command(
-                    &Config::get_terminal_exec_prefix(),
-                    &entry.command,
-                    entry.terminal,
-                );
-                self.spawn(backend, &WMArgEnum::StringVec(command))
-                    .map_err(|e| e.to_string())?;
-                // An accepted spawn is single-use even before the new window appears.
-                entry.command.clear();
-                Ok(WorksceneOutcome::ApplicationLaunchRequested)
-            } else if action == "unavailable-session" {
-                Err("Session cannot be revealed from this preview".into())
-            } else if action == "indexing" {
-                Err("Still indexing applications; wait for the catalog to load".into())
-            } else {
-                Err("This object is unavailable; no action was dispatched".into())
-            }
-        })();
+            })();
         self.features.workscene_preview = Some(plan);
         result
     }
@@ -636,6 +689,151 @@ mod tests {
             jwm.activate_workscene_action(&mut backend)
                 .unwrap_err()
                 .contains("disconnected")
+        );
+    }
+
+    #[test]
+    fn named_scene_rechecks_one_snapshot_before_changing_any_monitor() {
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+        use std::sync::atomic::Ordering;
+
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, 0, 0, 1920, 1080),
+            output(2, 1920, 0, 1280, 800),
+            output(3, 3200, 0, 1280, 800),
+        ]);
+        backend.output_ops.outputs[1].identity.stable_key = "edid:desk".into();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let scene = Workscene {
+            name: "Two outputs".into(),
+            outputs: vec![
+                SceneOutput {
+                    output: "Spy-1".into(),
+                    tag: 2,
+                    layout: String::new(),
+                },
+                SceneOutput {
+                    output: "edid:desk".into(),
+                    tag: 3,
+                    layout: String::new(),
+                },
+            ],
+            sessions: Vec::new(),
+            applications: Vec::new(),
+        };
+        let scans = |backend: &DisplaySpyBackend| {
+            backend
+                .output_ops
+                .enumeration_count
+                .swap(0, Ordering::Relaxed)
+        };
+        scans(&backend);
+        jwm.open_workscene_preview(&mut backend, scene.clone())
+            .unwrap();
+        assert_eq!(scans(&backend), 1);
+
+        // A new ambiguous EDID, then the original EDID on a different
+        // monitor. All three monitor keys survive both transitions.
+        backend.output_ops.outputs[2].identity.stable_key = "edid:desk".into();
+        for second in ["edid:desk", "edid:other"] {
+            backend.output_ops.outputs[1].identity.stable_key = second.into();
+            assert!(
+                jwm.activate_workscene_action(&mut backend)
+                    .unwrap_err()
+                    .contains("edid:desk changed")
+            );
+            assert_eq!(scans(&backend), 1);
+            assert!(
+                jwm.state
+                    .monitors
+                    .values()
+                    .all(|m| m.get_active_tags() == 1)
+            );
+        }
+
+        // A fresh preview follows the unique, newly mapped EDID.
+        jwm.open_workscene_preview(&mut backend, scene).unwrap();
+        jwm.activate_workscene_action(&mut backend).unwrap();
+        for (key, id) in &jwm.state.output_map {
+            assert_eq!(
+                jwm.state.monitors[key].get_active_tags(),
+                match id.0 {
+                    1 => 2,
+                    2 => 1,
+                    3 => 4,
+                    _ => unreachable!(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn undocked_scene_keeps_independent_actions_without_a_partial_layout() {
+        use crate::jwm::features::connectivity::BackgroundJob;
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mut scene = Workscene {
+            name: "Office".into(),
+            outputs: vec![
+                SceneOutput {
+                    output: String::new(),
+                    tag: 2,
+                    layout: String::new(),
+                },
+                SceneOutput {
+                    output: "DP-1".into(),
+                    tag: 3,
+                    layout: String::new(),
+                },
+            ],
+            sessions: Vec::new(),
+            applications: Vec::new(),
+        };
+        assert!(
+            jwm.open_workscene_preview(&mut backend, scene.clone())
+                .unwrap_err()
+                .contains("DP-1")
+        );
+
+        let (job, publish) = BackgroundJob::controlled_for_test();
+        jwm.features.launcher_catalog_job = Some(job);
+        scene.applications.push("Notes".into());
+        jwm.open_workscene_preview(&mut backend, scene).unwrap();
+        publish(Arc::from([LaunchEntry::new(
+            "Notes".into(),
+            vec!["notes".into()],
+            false,
+            None,
+            "notes".into(),
+        )]));
+        jwm.poll_launcher_catalog_job();
+        assert_eq!(
+            jwm.features.system_ui.selected_workscene_action(),
+            Some("unavailable-layout")
+        );
+        assert!(
+            jwm.features
+                .workscene_preview
+                .as_ref()
+                .unwrap()
+                .outputs
+                .is_empty()
+        );
+        assert!(
+            jwm.activate_workscene_action(&mut backend)
+                .unwrap_err()
+                .contains("reopen")
+        );
+        assert_eq!(
+            jwm.state.monitors[jwm.state.sel_mon.unwrap()].get_active_tags(),
+            1
+        );
+        jwm.features.system_ui.move_selection(1);
+        assert_eq!(
+            jwm.features.system_ui.selected_workscene_action(),
+            Some("application:0")
         );
     }
 
