@@ -14,7 +14,7 @@ import threading
 import hashlib
 from pathlib import Path
 from PIL import Image
-from region_viewport_pixels import archive_pan, color, full_pixel_oracle, inspect_frame
+from region_viewport_pixels import archive_pan, blue, color, full_pixel_oracle, inspect_frame
 
 p = argparse.ArgumentParser()
 p.add_argument("--binary", type=Path, required=True)
@@ -85,16 +85,16 @@ def write_fixture(path, fmt, w, h, phase=0):
                 )
             )
         red = bytes(x % 251 for x in range(w))
-        blue = {
-            block: bytes((x // 251 + block + phase) % 251 for x in range(w))
+        blue_rows = {
+            block: bytes(blue(x, block, phase) for x in range(w))
             for block in range((h - 1) // 251 + 1)
         }
         for row in range(h):
             y = row if fmt == "ppm" else h - 1 - row
             rgb = bytearray(w * 3)
-            rgb[0::3] = red if fmt == "ppm" else blue[y // 251]
+            rgb[0::3] = red if fmt == "ppm" else blue_rows[y // 251]
             rgb[1::3] = bytes([y % 251]) * w
-            rgb[2::3] = blue[y // 251] if fmt == "ppm" else red
+            rgb[2::3] = blue_rows[y // 251] if fmt == "ppm" else red
             stream.write(rgb)
 
 

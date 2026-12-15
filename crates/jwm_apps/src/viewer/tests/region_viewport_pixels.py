@@ -8,8 +8,14 @@ HEADER = 108
 STATUS = 32
 
 
+def blue(x, y_block, phase=0):
+    # Encode column block, row block and fixture identity independently.
+    # Adding the block indices aliases diagonal translations of 251 pixels.
+    return (x // 251, y_block, phase)[(x % 251) % 3] % 251
+
+
 def color(x, y, phase=0):
-    return (x % 251, y % 251, (x // 251 + y // 251 + phase) % 251)
+    return (x % 251, y % 251, blue(x, y // 251, phase))
 
 
 def patches(window, center, source=(16000, 12000)):

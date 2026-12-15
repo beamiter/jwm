@@ -34,6 +34,10 @@ class ViewportPixels(unittest.TestCase):
         frame.putpixel((0, HEADER - 1), (255, 255, 255))
         self.assertTrue(matches(frame), "chrome must not affect the image check")
         self.assertFalse(full_pixel_oracle(self.size, self.center, 18)(frame))
+        for dx, dy in ((251, -251), (-251, 251)):
+            wrong_center = (self.center[0] + dx, self.center[1] + dy)
+            self.assertFalse(full_pixel_oracle(self.size, wrong_center, 17)(frame))
+            self.assertTrue(inspect_frame(frame, wrong_center, 17)[1])
         for coordinate in ((0, HEADER), (959, 679 - STATUS)):
             mutated = frame.copy()
             r, g, b = mutated.getpixel(coordinate)
