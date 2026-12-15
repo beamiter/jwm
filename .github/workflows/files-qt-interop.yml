@@ -38,7 +38,10 @@ jobs:
         with:
           toolchain: '1.92.0'
       - name: Install Qt client and isolated X11 GTK dependencies
-        run: bash scripts/ci-install-deps.sh qt6-base-dev libgtk-4-dev libjpeg-dev xvfb xauth xdotool xclip dbus-x11 desktop-file-utils
+        run: |
+          bash scripts/ci-install-deps.sh qt6-base-dev libgtk-4-dev libjpeg-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            xvfb xauth xdotool xclip dbus-x11 desktop-file-utils
       - name: Build the separate Qt client and Files
         working-directory: crates/jwm_files
         run: |
