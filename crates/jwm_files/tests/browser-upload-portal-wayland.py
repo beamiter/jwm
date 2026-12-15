@@ -125,33 +125,11 @@ def main(root, out, broker, chrome, *, seat_context=fixture.display_session):
                     flags = seat.message(f'[con_id={view["id"]}] focus')
                     assert flags and all(flag.get("success") for flag in flags)
                 desk.wait(lambda:(n:=dialog()) and n["id"]==view["id"] and n["focused"],"exact chooser focused")
-                def atspi_app():
-                    return desk.one(n for n in pyatspi.Registry.getDesktop(0) if n.get_process_id()==gtk_pid)
-                def control(name, role):
-                    app = atspi_app()
-                    roles = (pyatspi.ROLE_FRAME,pyatspi.ROLE_DIALOG,pyatspi.ROLE_WINDOW,
-                             getattr(pyatspi,"ROLE_FILE_CHOOSER",-1))
-                    window = desk.one(n for n in desk.accessible(app)
-                                      if n.name==view["name"] and n.getRole() in roles)
-                    return desk.one(n for n in desk.accessible(window) if n.name==name and n.getRole()==role
-                                    and n.getState().contains(pyatspi.STATE_SHOWING))
                 def table_and_rows():
-                    node = control("Files",pyatspi.ROLE_TABLE)
-                    if node is None:
-                        return None
-                    table = node.queryTable()
-                    if not 0 < table.nRows <= 12 or not 0 < table.nColumns <= 16:
-                        return None
-                    found = {}
-                    for i in range(table.nRows):
-                        for j in range(table.nColumns):
-                            for cell in desk.accessible(table.getAccessibleAt(i,j)):
-                                if cell.name in (*payloads,decoy) and cell.getState().contains(pyatspi.STATE_SHOWING):
-                                    assert cell.name not in found or found[cell.name]==i
-                                    found[cell.name]=i
-                    return (table,found) if len(found)==3 else None
+                    return desk.chooser_rows(gtk_pid, view["name"], (*payloads, decoy))
                 try:
-                    table, rows = desk.wait(table_and_rows,"exact two targets and decoy visible in Chrome-selected folder")
+                    table, rows = desk.wait(table_and_rows, "exact targets and decoy in Chrome-selected folder",
+                                            atspi=True)
                     assert len(set(rows.values()))==3
                     assert min(rows[name] for name in payloads)<rows[decoy]<max(rows[name] for name in payloads)
                     for name in payloads:
@@ -164,8 +142,10 @@ def main(root, out, broker, chrome, *, seat_context=fixture.display_session):
                     # reflects it. The screenshot is diagnostic, not the oracle.
                     time.sleep(0.2)
                     capture(out/f"{field}-selected.png")
-                    button = desk.wait(lambda:control("Open" if field=="multi" else "Cancel",pyatspi.ROLE_PUSH_BUTTON),
-                                       "exact GTK action")
+                    verb = "Open" if field == "multi" else "Cancel"
+                    button = desk.wait(lambda: desk.chooser_control(gtk_pid, view["name"], verb,
+                                                                   (pyatspi.ROLE_PUSH_BUTTON,)),
+                                       "exact GTK action", atspi=True)
                     assert button.getState().contains(pyatspi.STATE_SENSITIVE) and dialog()["focused"]
                     action = button.queryAction()
                     index, = [i for i in range(action.nActions) if action.getName(i) in ("click","press")]

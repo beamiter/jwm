@@ -24,17 +24,28 @@ GTK = "org.freedesktop.impl.portal.desktop.gtk"
 DBUS = "org.freedesktop.DBus"
 
 
-def wait(probe, label, seconds=12):
+def wait(probe, label, seconds=12, *, atspi=False):
+    stale = None
     context = GLib.MainContext.default()
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         while context.pending():
             context.iteration(False)
-        value = probe()
+        try:
+            value = probe()
+        except GLib.Error as error:
+            # GTK replaces accessible objects while changing folders. Retry
+            # the entire read, never a partial tree or an input action.
+            if not (atspi and error.domain == "atspi_error"
+                    and "object /org/a11y/atspi/accessible/" in error.message
+                    and "does not exist" in error.message):
+                raise
+            stale = error
+            value = None
         if value is not None and value is not False:
             return value
         time.sleep(0.05)
-    raise AssertionError(label)
+    raise AssertionError(label) from stale
 
 
 def one(items):
@@ -59,6 +70,35 @@ def accessible(node):
             yield item
             pending.extend(item)
     raise RuntimeError("isolated accessibility tree exceeded its bound")
+
+
+def chooser_control(pid, title, name, roles):
+    app = one(n for n in pyatspi.Registry.getDesktop(0) if n.get_process_id() == pid)
+    windows = (pyatspi.ROLE_FRAME, pyatspi.ROLE_DIALOG, pyatspi.ROLE_WINDOW,
+               getattr(pyatspi, "ROLE_FILE_CHOOSER", -1))
+    window = one(n for n in accessible(app) if n.name == title and n.getRole() in windows)
+    return one(n for n in accessible(window) if n.name == name and n.getRole() in roles
+               and n.getState().contains(pyatspi.STATE_SHOWING))
+
+
+def chooser_rows(pid, title, names):
+    """Resolve every target and the decoy in one pass over the current table."""
+    node = chooser_control(pid, title, "Files", (pyatspi.ROLE_TABLE,))
+    if node is None:
+        return None
+    table = node.queryTable()
+    rows, columns = table.nRows, table.nColumns
+    if not 0 < rows <= 12 or not 0 < columns <= 16:
+        return None
+    found = {}
+    for row in range(rows):
+        for col in range(columns):
+            for cell in accessible(table.getAccessibleAt(row, col)):
+                name = cell.name
+                if name in names and cell.getState().contains(pyatspi.STATE_SHOWING):
+                    assert name not in found or found[name] == row, "ambiguous chooser row"
+                    found[name] = row
+    return (table, found) if len(found) == len(names) else None
 
 
 def main(root, out, broker):
@@ -129,52 +169,35 @@ def main(root, out, broker):
                     def atspi_backend():
                         return one(n for n in pyatspi.Registry.getDesktop(0) if n.get_process_id()==pid)
                     def find_by_name(name, roles):
-                        control=atspi_backend()
-                        chooser_roles=(pyatspi.ROLE_FRAME, pyatspi.ROLE_DIALOG,
-                                       pyatspi.ROLE_WINDOW, getattr(pyatspi,"ROLE_FILE_CHOOSER",-1))
-                        window=one(n for n in accessible(control) if n.name==title and n.getRole() in chooser_roles)
-                        return one(n for n in accessible(window) if n.name==name and n.getRole() in roles
-                                   and n.getState().contains(pyatspi.STATE_SHOWING))
+                        return chooser_control(pid, title, name, roles)
                     def cell(name):
-                        return wait(lambda:find_by_name(name,(pyatspi.ROLE_TABLE_CELL,pyatspi.ROLE_LIST_ITEM)),
-                                    "exact visible chooser cell "+name)
+                        return find_by_name(name, (pyatspi.ROLE_TABLE_CELL, pyatspi.ROLE_LIST_ITEM))
+                    def selected(name):
+                        node = cell(name)
+                        return node is not None and (node.getState().contains(pyatspi.STATE_SELECTED)
+                                                     or node.parent.getState().contains(pyatspi.STATE_SELECTED))
                     choices=list(expected)
                     try:
-                        # GTK can expose a filename inside a composite cell.
-                        # Identify rows in the actual Files table by name.
-                        table_node=wait(lambda:find_by_name("Files",(pyatspi.ROLE_TABLE,)),
-                                        "exact GTK Files table")
-                        table=table_node.queryTable()
-                        assert 0 < table.nRows <= 12 and 0 < table.nColumns <= 16
-                        def named_row(name):
-                            for i in range(table.nRows):
-                                for j in range(table.nColumns):
-                                    content=table.getAccessibleAt(i,j)
-                                    if any(node.name==name and node.getState().contains(pyatspi.STATE_SHOWING)
-                                           for node in accessible(content)):
-                                        yield i
-                                        break
-                        rows={name:one(named_row(name)) for name in [*choices,decoy.name]}
-                        assert None not in rows.values() and len(set(rows.values()))==len(rows), rows
+                        table, rows = wait(lambda: chooser_rows(pid, title, (*choices, decoy.name)),
+                                           "exact two targets and decoy visible in chooser", atspi=True)
+                        assert len(set(rows.values())) == len(rows), rows
                         assert min(rows[name] for name in choices) < rows[decoy.name] < max(
                             rows[name] for name in choices), rows
                         for name in choices:
-                            cell(name)
+                            wait(lambda: cell(name), "exact visible chooser cell "+name, atspi=True)
                             row=rows[name]
                             receipt({"selected_via":"named-table-row","name":name,"row":row})
                             if not table.isRowSelected(row):
                                 assert table.addRowSelection(row), (name,row)
                         assert not table.isRowSelected(rows[decoy.name])
                         for name in choices:
-                            wait(lambda: cell(name).getState().contains(pyatspi.STATE_SELECTED) or
-                                 cell(name).parent.getState().contains(pyatspi.STATE_SELECTED),
-                                 "exact file is selected: "+name)
-                        other=cell(decoy.name)
+                            wait(lambda: selected(name), "exact file is selected: "+name, atspi=True)
+                        other = wait(lambda: cell(decoy.name), "exact visible decoy", atspi=True)
                         assert not other.getState().contains(pyatspi.STATE_SELECTED)
                         fixture.run("grim",str(out/f"{mode}-selected.png"))
                         verb="JWM approve selected files" if mode=="open" else "Cancel"
                         button=wait(lambda:find_by_name(verb,(pyatspi.ROLE_PUSH_BUTTON,)),
-                                    "exact chooser action "+verb)
+                                    "exact chooser action "+verb, atspi=True)
                         assert button.getState().contains(pyatspi.STATE_SENSITIVE) and dialog()["focused"]
                         action=button.queryAction()
                         indexes=[i for i in range(action.nActions) if action.getName(i) in ("click","press")]

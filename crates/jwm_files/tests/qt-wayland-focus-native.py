@@ -17,7 +17,7 @@ here = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("chooser_support", here / "portal-chooser-native-wayland.py")
 support = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(support)
-fixture, wait, one, nodes, accessible = support.fixture, support.wait, support.one, support.nodes, support.accessible
+fixture, wait, one, nodes = support.fixture, support.wait, support.one, support.nodes
 
 
 def next_receipt(process, phase):
@@ -102,17 +102,12 @@ def main(root, out, broker):
                             dialog = wait(lambda: native_window(pid, chooser_title), "native GTK portal surface")
 
                             def button():
-                                root_node = one(n for n in pyatspi.Registry.getDesktop(0) if n.get_process_id()==pid)
-                                window = one(n for n in accessible(root_node) if n.name==chooser_title and n.getRole() in
-                                             (pyatspi.ROLE_DIALOG, pyatspi.ROLE_FRAME, pyatspi.ROLE_WINDOW,
-                                              getattr(pyatspi, "ROLE_FILE_CHOOSER", -1)))
                                 label = "JWM verify chosen file" if action == "save" else "Cancel"
-                                return one(n for n in accessible(window) if n.name == label
-                                           and n.getRole() == pyatspi.ROLE_PUSH_BUTTON
-                                           and n.getState().contains(pyatspi.STATE_SHOWING)
-                                           and n.getState().contains(pyatspi.STATE_SENSITIVE))
+                                target = support.chooser_control(pid, chooser_title, label, (pyatspi.ROLE_PUSH_BUTTON,))
+                                if target is not None and target.getState().contains(pyatspi.STATE_SENSITIVE):
+                                    return target
 
-                            control = wait(button, "exact visible GTK confirm or cancel control")
+                            control = wait(button, "exact visible GTK confirm or cancel control", atspi=True)
                             focused = bool(wait(lambda: (n:=native_window(pid, chooser_title)) and n["focused"],
                                                 "native modal chooser focused"))
                             fixture.run("grim", str(out / f"{action}-dialog.png"))
