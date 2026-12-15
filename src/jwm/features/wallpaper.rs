@@ -1036,14 +1036,19 @@ fn select_wallpapers_counted(
 /// Search both the filename/path and the human-readable effect name. Tokens
 /// are normalized once per query; a multiword search can match in any order.
 pub(crate) fn matches_query(key: &str, label: &str, words: &[&str]) -> bool {
-    if words.is_empty() {
+    // Lowercase and non-cased paths often match directly. Only normalize
+    // the display label when the path cannot satisfy a token on its own.
+    if words.iter().all(|word| key.contains(word)) {
         return true;
     }
     let key = key.to_lowercase();
-    let label = label.to_lowercase();
-    words
-        .iter()
-        .all(|word| key.contains(word) || label.contains(word))
+    let mut folded_label = None;
+    words.iter().all(|word| {
+        key.contains(word)
+            || folded_label
+                .get_or_insert_with(|| label.to_lowercase())
+                .contains(word)
+    })
 }
 
 /// Case-insensitive name a wallpaper is ordered by.

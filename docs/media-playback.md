@@ -15,13 +15,27 @@ the user Music/Videos folders and the corresponding configured recording
 output directory. Scanning happens in the background, with bounded traversal
 and no following of directory symlinks.
 
+Search accepts multiple words in any order and matches the full path and
+display label without regard to case. Try `live artist` to combine a folder
+name with a track title. If two artists both have an `Album/01.flac`, the
+picker shows their different folders and numbers the matching rows. Those
+numbers also distinguish names shortened for display. Playback always uses
+the original path.
+
 | Picker action | Key |
 | --- | --- |
 | Play selected file | Enter |
 | Play filtered results, starting at the selection | Ctrl+Enter |
 | Add selected file to the current queue | Shift+Enter |
+| Add filtered results, starting at the selection | Ctrl+Shift+Enter |
 | Refresh the library | F5 |
 | Return / close | Escape |
+
+Both filtered actions start at the selected row and wrap once to include
+earlier matches. The player accepts up to 512 files and 128 KiB of combined
+UTF-8 path data. An oversized selection keeps the picker open and shows the
+limit. Narrow the search or press Enter to play one file. For append actions
+the player also checks the files already queued.
 
 The bindable functions `music_player` and `video_player` open these pickers:
 
@@ -226,8 +240,11 @@ mpv is a runtime executable, so it is not needed to compile JWM or the helper.
 Missing mpv produces a playback diagnostic and an installer hint. JWM's window
 management, screenshot, and recording features continue to operate.
 
-Common MP3, FLAC, WAV, Ogg/Opus, M4A, MP4, MKV, and WebM files are discoverable;
-actual codec support depends on the installed mpv/FFmpeg build. The helper
+The Music picker recognizes MP3, MP2, FLAC, WAV, Ogg/Opus, M4A, AAC, AIFF,
+APE, WavPack, ALAC, Speex, M4B, AIFC, WMA, TTA, Musepack, Matroska audio,
+AU, CAF, AMR, AC-3, E-AC-3, DTS and DSD files. The Video picker includes
+MP4, MKV and WebM. Discovery uses the filename extension, while actual codec
+support depends on the installed mpv/FFmpeg build. The helper
 keeps media decoding and playback outside the compositor process. This first
 version focuses on local files; it does not add streaming-service accounts,
 network playlists, DRM playback, or library metadata editing.
@@ -260,6 +277,13 @@ statistics (`I`) to inspect the active decoder and frame statistics. Decode and
 all player UI rendering remain in the mpv child, outside JWM's compositor.
 
 ## Regression checks and desktop acceptance
+
+Build `jwm` with both X11 backends and run
+`python3 scripts/test-picker-actions-x11.py` to check the pickers under
+Xvfb with GLX, dbus-run-session, xdotool and xclip. The test checks original
+clipboard bytes, reordered notification buttons, queue overflow and filtered
+playback order. It records player arguments in a temporary home directory.
+The separate player tests below cover decoding and playback.
 
 ```bash
 RUN_JWM_MPV_TESTS=1 cargo test --manifest-path bridge/Cargo.toml --bin jwm-player
