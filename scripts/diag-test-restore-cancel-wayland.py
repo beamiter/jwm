@@ -301,7 +301,9 @@ def main():
                 from PIL import ImageChops
                 box = (180, 60, 1100, 610)
                 before = capture.grab().convert('RGB').crop(box)
-                msg('restore_preview', {})
+                ipc_path = work / 'runtime/jwm-ipc.sock'
+                reply = X11.FIXTURE.command(ipc_path, 'restore_preview', {}, expect=False)
+                assert reply.get('success'), f'restore_preview direct IPC reply: {reply}'
                 wait(lambda: msg('get_system_ui')['active'], 'shared restore chooser')
                 def visible_frame():
                     img = capture.grab().convert('RGB')
