@@ -1,4 +1,4 @@
-name: Diagnostic Files warm directory switching
+name: Diagnostic Files warm large-directory switching
 on:
   push:
     branches: [diag/files-warm-directory-switch]
@@ -8,7 +8,7 @@ permissions:
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 32
+    timeout-minutes: 42
     strategy:
       fail-fast: false
       matrix:
@@ -36,7 +36,7 @@ jobs:
           for old, new, count in [
               ("const SWITCHES: usize = 1_000;", "const SWITCHES: usize = 40;", 1),
               ("const ENTRIES: u32 = 128;", """let entries: u32 = std::env::var("TEST_DIRECTORY_ENTRIES").unwrap().parse().unwrap();
-              assert!([128, 10_000].contains(&entries));
+              assert!([10_000, 100_000].contains(&entries));
               let backend = gtk_backend_name();
               assert_eq!(backend, std::env::var("BACKEND").unwrap());""", 1),
               ("gtk::init().unwrap();", "", 1),
@@ -73,6 +73,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/files-warm-switch"
           mkdir -p "$out"
+          df -h "$RUNNER_TEMP" > "$out/storage.txt"
           export GDK_BACKEND="$BACKEND" GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix
           export XDG_CONFIG_HOME="$RUNNER_TEMP/files-switch-config" XDG_CACHE_HOME="$RUNNER_TEMP/files-switch-cache" XDG_DATA_HOME="$RUNNER_TEMP/files-switch-data" XDG_STATE_HOME="$RUNNER_TEMP/files-switch-state"
           mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
@@ -90,14 +91,14 @@ jobs:
           fi
           lscpu > "$out/cpu.txt"
           pkg-config --modversion gtk4 > "$out/gtk-version.txt"
-          for n in 128 10000; do
+          for n in 10000 100000; do
             TEST_DIRECTORY_ENTRIES="$n" "${launch[@]}" "${cmd[@]}" | tee "$out/$n.log"
           done
           python3 - "$out" <<'PY'
           import math, re, sys
           from pathlib import Path
           out = Path(sys.argv[1])
-          for n in (128, 10000):
+          for n in (10000, 100000):
               log = (out / f"{n}.log").read_text()
               rows = sorted(float(m) for m in re.findall(r'files-switch-sample switch=\d+ latency_ms=([\d.]+)', log))
               assert len(rows) == 40, log
