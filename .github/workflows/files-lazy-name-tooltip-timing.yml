@@ -106,7 +106,7 @@ jobs:
           p=Path("src/grid_tooltip_acceptance.rs")
           test=r'''
           #[test]
-          #[ignore = "requires a private X11 display and real pointer hover"]
+          #[ignore = "requires a private nested Wayland compositor and real pointer hover"]
           fn native_name_tooltip_switch_and_watched_replacement() {
               gtk::init().unwrap();
               let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -141,10 +141,28 @@ jobs:
               let display=std::env::var("JWM_FILES_GRID_WHEEL_PRIVATE_DISPLAY").unwrap();
               until(||model.n_items()==2&&name_label(old).is_some()&&window.is_active(),"exact Wayland named rows");
               let (id,left,top)=native_target(window.upcast_ref(),&display,true);
+              xdotool(&display,&["windowfocus","--sync",&id]);
+              until(||window.is_active(),"exact Files window active after outer focus");
               let point_to=|label:&gtk::Label|{
+                  let ingress=gtk::EventControllerMotion::new();
+                  label.add_controller(ingress.clone());
+                  xdotool(&display,&["mousemove","--window",&id,"1","1"]);
+                  let moved=Instant::now();
+                  while moved.elapsed()<Duration::from_millis(120) {
+                      for _ in 0..24 {
+                          if !glib::MainContext::default().iteration(false) {break}
+                      }
+                      std::thread::sleep(Duration::from_millis(2));
+                  }
+                  assert!(!ingress.contains_pointer(),"pointer reset must be outside exact name label");
                   let point=label.compute_point(&window,&gtk::graphene::Point::new(label.width() as f32/2.,label.height() as f32/2.)).unwrap();
+                  let (x,y)=(point.x().round() as i32,point.y().round() as i32);
+                  assert!((0..window.width()).contains(&x)&&(0..window.height()).contains(&y));
+                  println!("tooltip_target title={:?} container_origin=({left},{top}) gtk_point=({x},{y})", window.title());
                   xdotool(&display,&["mousemove","--window",&id,
-                      &(left+point.x().round() as i32).to_string(),&(top+point.y().round() as i32).to_string()]);
+                      &(left+x).to_string(),&(top+y).to_string()]);
+                  until(||ingress.contains_pointer(),"native Wayland motion delivered to exact filename label");
+                  println!("tooltip_behaviour exact_label_pointer_ingress=1");
               };
               point_to(&name_label(old).unwrap());
               until(||tooltip_in(&window,old),"mapped name tooltip");
