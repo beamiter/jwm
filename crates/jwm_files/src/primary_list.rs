@@ -519,6 +519,36 @@ pub(crate) fn factory(
             name.set_margin_top(5);
             name.set_margin_bottom(5);
             name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            // Resolve the exact filename when GTK requests a tooltip,
+            // not each time the list factory rebinds a recycled row.
+            name.set_has_tooltip(true);
+            name.connect_query_tooltip({
+                let model = model.clone();
+                let item = item.downgrade();
+                move |label, _, _, _, tooltip| {
+                    let current = || -> Option<String> {
+                        let item = item.upgrade()?;
+                        let model = model.upgrade()?;
+                        let child = item.child()?;
+                        let bound = item.item()?;
+                        if !label.is_mapped()
+                            || !child.is_mapped()
+                            || !label.is_ancestor(&child)
+                            || model.item(item.position()).as_ref() != Some(&bound)
+                        {
+                            return None;
+                        }
+                        let row = bound.downcast_ref::<glib::BoxedAnyObject>()?;
+                        let row = row.try_borrow::<RowPresentation>().ok()?;
+                        Some(row.name.clone())
+                    };
+                    let Some(name) = current() else {
+                        return false;
+                    };
+                    tooltip.set_text(Some(&name));
+                    true
+                }
+            });
             let tags = gtk::Box::new(gtk::Orientation::Horizontal, 3);
             tags.add_css_class("jwm-tag-dots");
             tags.set_valign(gtk::Align::Center);
@@ -619,7 +649,6 @@ fn bind_row(child: &gtk::Widget, row: &RowPresentation) {
     crate::row_model::bind_cut_visual(child, &row.path);
     row.icon.apply(&icon);
     name.set_text(&row.list_label());
-    name.set_tooltip_text(Some(&row.name));
     bind_details(
         &name,
         row.bytes.filter(|_| row.kind == FileKind::Regular),
