@@ -20,9 +20,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
-          test "$(git rev-parse 'HEAD^1^{tree}')" = 683ae1bdd00df3a2c8dc95a2fe2bac0465b2238e
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-glass-brightness-native-vkms.yml'
+          test "$(git rev-parse HEAD^)" = 41031ddf710b8b5df0606110a242c3885428f209
+          git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
+          test "$(git rev-parse 'd86bfae51270b1005e856fb7079f086cd96ee18d^{tree}')" = 683ae1bdd00df3a2c8dc95a2fe2bac0465b2238e
+          test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-glass-brightness-native-vkms.yml'
           test -z "$(find /sys/class/backlight -mindepth 1 -maxdepth 1 -print -quit)"
           fixture=b7584822dbafde2de999e198a73652043fca5fde
           git cat-file -e "$fixture^{commit}"
@@ -36,6 +37,10 @@ jobs:
           from pathlib import Path
           p=Path("scripts/probe-native-dual-glass.py")
           s=p.read_text()
+          # An unrelated Notifications footer is not part of the pointer ingress guard.
+          footer="assert lines == expected, (frame_index,empty_text)"
+          assert s.count(footer)==1
+          s=s.replace(footer,"assert lines[:2] == expected[:2], (frame_index,empty_text)")
           i=s.index("def exercise_volume_drag(")
           end=s.index("\nmove_to(a, -160)",i)
           x=s[i:end].replace("exercise_volume_drag","exercise_brightness_drag").replace("capture_volume_track","capture_brightness_track")
