@@ -2421,6 +2421,9 @@ part of the capture call:
   its synchronous reply. It covers both X server wait and data transfer.
 - `shm_readback_ms` covers the direct MIT-SHM `GetImage` request through
   its reply. The image data is already in the mapped segment at that point.
+- On the XRender path, the core or SHM timer measures the scaled pixmap
+  readback. It can include time waiting for the preceding XRender work.
+  Older builds omitted readback and conversion samples for this path.
 - `pixel_conversion_ms` covers layout validation and conversion of the
   direct core or SHM readback to RGB. Older telemetry may omit
   `shm_readback_ms` and samples for SHM conversion.
@@ -2459,8 +2462,17 @@ NVIDIA's proprietary driver, `CopyArea` can capture the compositor after it has
 drawn the wallpaper and before it draws the windows. Direct core `GetImage`
 can instead pick up black tiles near the top edge.
 
-`jwm-remote host --scaling auto` compares two reads of the granted rectangle
-on servers with `NV-GLX` or `NV-CONTROL`. One reads a private pixmap after
+`NV-GLX` and `NV-CONTROL` are server-wide. On a hybrid laptop, an NVIDIA
+offload GPU can register them even when the internal panel uses Intel graphics.
+In `--scaling auto`, the host and viewer check the single X11 screen's DRI3
+device on Linux when either extension is present. If its kernel driver is
+`i915`, `xe` or `amdgpu`, they use the standard XRender path when available.
+This avoids two native-size reads and a CPU resize on every scaled frame.
+The startup log identifies the detected driver. Multiple X screens, a
+missing device or an unknown driver retain the NVIDIA precautions.
+
+With those precautions active, `jwm-remote host --scaling auto` compares
+two reads of the granted rectangle. One reads a private pixmap after
 `CopyArea`, and the other uses core `GetImage` on the source drawable. The host
 uses the frame when their RGB pixels agree. If they differ, the viewer keeps
 its last frame and the host retries on the next capture tick. The check also
@@ -2473,7 +2485,7 @@ including when the selected area exceeds the 64 MiB pixmap budget, the host
 falls back to direct core `GetImage`. `--scaling cpu` selects that direct path
 explicitly. Both paths scale on the CPU when needed.
 
-On the viewer, `--scaling auto` uses CPU upscaling on NVIDIA systems. Viewer
+On the viewer, `--scaling auto` uses CPU upscaling on NVIDIA screens. Viewer
 SHM uploads and the cursor renderer are still available. `--scaling gpu`
 selects XRender scaling explicitly.
 

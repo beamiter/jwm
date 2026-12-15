@@ -1360,7 +1360,7 @@ impl X11Capture {
         // MIT-SHM requires QueryVersion to complete before any other request
         // from the extension. Segment allocation remains lazy until the first
         // frame establishes the exact native image size.
-        let nvidia = driver_probe(&conn);
+        let nvidia = scaling == ScalingPolicy::Auto && driver_probe(&conn);
         let gpu_scaling = scaling.allows_gpu(nvidia);
         let shm_readback = if scaling.requires_core_readback() {
             eprintln!(
@@ -2019,6 +2019,7 @@ impl X11Capture {
                     source_height,
                     output_width,
                     output_height,
+                    self.capture_metrics.as_mut(),
                 );
             let render_result = render_result.map_err(|error| match error {
                 RenderCaptureError::Request(error) => CaptureFailure::render(error),
@@ -4130,6 +4131,7 @@ impl RenderScaler {
         source_height: u16,
         output_width: u16,
         output_height: u16,
+        metrics: Option<&mut X11CaptureMetrics>,
     ) -> Result<RgbImage, RenderCaptureError> {
         self.ensure_target(conn, output_width, output_height)?;
         self.ensure_source(conn, capture_source, source_width, source_height)?;
@@ -4223,7 +4225,7 @@ impl RenderScaler {
                 standard_bgrx_visual: self.root_standard_bgrx_visual,
             },
             buffers,
-            None,
+            metrics,
         );
         // The small ShmGetImage/core GetImage reply is an ordering barrier for
         // both queued requests. Consume both VoidCookies afterwards: precise
@@ -5629,6 +5631,24 @@ mod tests {
             assert!(
                 counts.1 > 0 && counts.2 > 0,
                 "positive SHM request control: {counts:?}"
+            );
+
+            // A smaller viewer on a hybrid desktop must still issue just
+            // one SHM read of the XRender target, with no CPU resize.
+            assert!(capture.set_encoded_bounds(60, 41));
+            let CaptureOutcome::Frame(frame) = capture.frame().unwrap() else {
+                panic!("expected a scaled frame after the viewport change");
+            };
+            assert_eq!(frame.image.dimensions(), (54, 41));
+            assert!(frame.image.pixels().all(|p| p.0 == [0x37, 0x68, 0xac]));
+            let metrics = capture.take_capture_metrics().unwrap();
+            assert!(metrics.core_readback.is_none());
+            assert!(metrics.shm_readback.is_some());
+            assert!(metrics.pixel_conversion.is_some());
+            assert!(metrics.cpu_resize.is_none());
+            assert_eq!(
+                READBACK_REQUESTS.with(Cell::get),
+                (0, counts.1 + 1, counts.2)
             );
         }
     }

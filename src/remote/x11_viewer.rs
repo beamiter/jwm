@@ -3986,7 +3986,7 @@ impl RenderUpscale {
         root_visual: u32,
         scaling: ScalingPolicy,
     ) -> RemoteResult<Self> {
-        let is_nvidia = nvidia_driver(conn);
+        let is_nvidia = scaling == ScalingPolicy::Auto && nvidia_driver(conn);
         if !scaling.allows_gpu(is_nvidia) {
             if is_nvidia && scaling == ScalingPolicy::Auto {
                 eprintln!(
