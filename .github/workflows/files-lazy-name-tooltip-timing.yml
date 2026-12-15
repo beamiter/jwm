@@ -1,4 +1,4 @@
-name: Files exact candidate Wayland filename tooltip lifecycle
+name: Files stationary pointer tooltip during filtered row replacement
 on:
   push:
     branches: ['diag/files-lazy-name-tooltip-timing']
@@ -19,7 +19,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: '1.92.0'
-      - name: Compare stock and lazy tooltip modes on native nested Wayland
+      - name: Compare visible popups with stationary native Wayland pointer
         shell: bash
         run: |
           set -euo pipefail
@@ -110,7 +110,14 @@ jobs:
                       &(left+x).to_string(),&(top+y).to_string()]);
                   until(||ingress.contains_pointer(),"native Wayland motion delivered to exact filename label");
                   println!("tooltip_behaviour exact_label_pointer_ingress=1");
+                  (x,y)
               };
+              gtk::prelude::WidgetExt::activate_action(&window,"win.find-in-folder",None).unwrap();
+              let pane=descendants(window.upcast_ref());
+              let chip=pane.into_iter().find(|w|w.widget_name()=="jwm-files-filter-kind-code")
+                  .and_downcast::<gtk::ToggleButton>().unwrap();
+              until(||chip.is_mapped(),"live code filter available");
+              assert!(!chip.is_active());
               point_to(&name_label(old).unwrap());
               until(||tooltip_in(&window,old),"mapped name tooltip");
               println!("tooltip_behaviour visible_initial=1");
@@ -126,20 +133,38 @@ jobs:
               println!("tooltip_behaviour stale_after_watch={stale}");
               xdotool(&display,&["mousemove","--window",&id,"3","3"]);
               until(||!tooltip_in(&window,old)&&!tooltip_in(&window,new),"outside row dismisses tooltip");
-              point_to(&name_label(new).unwrap());
+              let (x,y)=point_to(&name_label(new).unwrap());
               until(||tooltip_in(&window,new),"exact replacement tooltip after renewed hover");
               println!("tooltip_behaviour visible_replacement=1");
               assert!(!stale,"old tooltip stayed visible after its row was replaced");
-              gtk::prelude::WidgetExt::activate_action(&window,"win.find-in-folder",None).unwrap();
-              let pane=descendants(window.upcast_ref());
-              let chip=pane.into_iter().find(|w|w.widget_name()=="jwm-files-filter-kind-code")
-                  .and_downcast::<gtk::ToggleButton>().unwrap();
-              until(||chip.is_mapped(),"live code filter available");
-              assert!(!chip.is_active());
+              assert_eq!(model.native_name_at(0).unwrap(),std::ffi::OsString::from(new));
+              let first=model.item(0).unwrap();
+              let before=xdotool(&display,&["getmouselocation","--shell"]);
               chip.set_active(true);
               until(||model.n_items()==1&&name_label(code).is_some()&&name_label(new).is_none(),
                   "real filter committed exact new filename");
               assert_eq!(model.native_name_at(0).unwrap(),std::ffi::OsString::from(code));
+              assert_ne!(first,model.item(0).unwrap());
+              let bounds=name_label(code).unwrap().compute_bounds(&window).unwrap();
+              let (xf,yf)=(x as f32,y as f32);
+              assert!(bounds.x()<=xf&&xf<bounds.x()+bounds.width()&&bounds.y()<=yf&&yf<bounds.y()+bounds.height(),
+                  "filtered row must occupy the same physical pointer position: ({x},{y}) bounds={bounds:?}");
+              let wait=Instant::now();
+              let mut next=0;
+              let marks=[0,100,250,500,750];
+              while next<marks.len() {
+                  if wait.elapsed().as_millis()>=marks[next] {
+                      assert_eq!(xdotool(&display,&["getmouselocation","--shell"]),before,"external pointer moved");
+                      let stale=tooltip_in(&window,new)||tooltip_in(&window,old);
+                      let current=tooltip_in(&window,code);
+                      println!("tooltip_stationary elapsed_ms={} stale={stale} current={current} replacement_exact=1",marks[next]);
+                      next+=1;
+                  }
+                  for _ in 0..24 {
+                      if !glib::MainContext::default().iteration(false) {break}
+                  }
+                  std::thread::sleep(Duration::from_millis(2));
+              }
               xdotool(&display,&["mousemove","--window",&id,"1","1"]);
               until(||!tooltip_in(&window,new),"previous tooltip gone in filtered result");
               point_to(&name_label(code).unwrap());
@@ -163,15 +188,31 @@ jobs:
           p.write_text(s)
           DRIVER
           cargo build --locked --release --no-default-features --features backend-wayland-nested --bin jwm --bin jwm-tool 2>&1 | tee "$proof/jwm-build.log"
-          cargo test --locked --release --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json-render-diagnostics > "$proof/build.json"
-          bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$proof/build.json")
-          sha256sum target/release/jwm target/release/jwm-tool "$bin" > "$proof/executables.sha256"
-          git diff --exit-code -- crates/jwm_files/src/primary_list.rs
-          mkdir "$proof/native"
-          /usr/bin/python3 scripts/test-files-terminal-wayland.py \
-            --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
-            --grid-wheel-test "$bin" --evidence "$proof/native"
-          grep -E '^tooltip_behaviour|^test .*native_name_tooltip_' "$proof/native/jwm-session.log"
+          git worktree add --detach "$RUNNER_TEMP/stock" ab2f8450eed20f43ddc4975dde442469d686331c
+          cp crates/jwm_files/src/grid_tooltip_acceptance.rs "$RUNNER_TEMP/stock/crates/jwm_files/src/grid_tooltip_acceptance.rs"
+          sha256sum target/release/jwm target/release/jwm-tool > "$proof/executables.sha256"
+          failed=0
+          for mode in stock candidate; do
+            case "$mode" in
+              stock) work="$RUNNER_TEMP/stock" ;;
+              candidate) work="$RUNNER_TEMP/core" ;;
+            esac
+            git -C "$work" diff --exit-code -- crates/jwm_files/src/primary_list.rs
+            cargo test --locked --release --manifest-path "$work/crates/jwm_files/Cargo.toml" --bin jwm-files --no-run --message-format=json-render-diagnostics > "$proof/build-$mode.json"
+            bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$proof/build-$mode.json")
+            sha256sum "$bin" >> "$proof/executables.sha256"
+            mkdir "$proof/$mode"
+            /usr/bin/python3 scripts/test-files-terminal-wayland.py \
+              --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
+              --grid-wheel-test "$bin" --evidence "$proof/$mode" || failed=1
+            grep -E '^tooltip_(behaviour|stationary)|^test .*native_name_tooltip_' "$proof/$mode/jwm-session.log" | sed "s/^/$mode /" || true
+          done
+          test "$failed" -eq 0
+          for mode in stock candidate; do
+            grep -F 'tooltip_stationary elapsed_ms=750' "$proof/$mode/jwm-session.log"
+            grep -F 'tooltip_behaviour exact_filtered_name=1' "$proof/$mode/jwm-session.log"
+          done
+          grep -F 'tooltip_stationary elapsed_ms=750 stale=false' "$proof/candidate/jwm-session.log"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
