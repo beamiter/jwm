@@ -264,6 +264,19 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                                     assert cell.name not in found or found[cell.name]==i
                                     found[cell.name]=i
                     return (table,found) if len(found)==3 else None
+                def settled_table_and_rows():
+                    try:
+                        return table_and_rows()
+                    except GLib.Error as err:
+                        # GTK can replace a child while the read-only AT-SPI
+                        # snapshot is traversed. Retry the entire observation
+                        # within desk.wait's deadline, never a chooser action.
+                        if err.domain != "atspi_error" or not re.search(
+                                r"\bobject /org/a11y/atspi/accessible/[0-9]+ does not exist\s*$",
+                                err.message):
+                            raise
+                        print("Retrying chooser snapshot after AT-SPI child disappeared", flush=True)
+                        return None
                 try:
                     if table_and_rows() is None:
                         # Enter a folder only. Never pass any actual chosen file path to Gecko.
@@ -277,7 +290,7 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                         entry = desk.wait(location_entry, "GTK chooser folder location entry")
                         assert entry.queryEditableText().setTextContents(str(corpus) + "/")
                         seat.key_after_browser_focus("Return")
-                    table, rows = desk.wait(table_and_rows, "exact two targets and decoy visible in chooser")
+                    table, rows = desk.wait(settled_table_and_rows, "exact two targets and decoy visible in chooser")
                     assert len(set(rows.values()))==3
                     assert min(rows[name] for name in payloads)<rows[decoy]<max(rows[name] for name in payloads)
                     for name in payloads:
