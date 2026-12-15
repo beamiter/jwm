@@ -1,4 +1,4 @@
-name: Verify native keyboard open after live Files filter
+name: Verify Wayland keyboard open after live Files filter
 on:
   push:
     branches: ['diag/files-filter-key-open']
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  x11:
+  wayland:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -15,17 +15,17 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
-      - name: Use real X11 typing, click, Down and Return on a filtered view
+      - name: Use real Wayland typing, Home, Down and Return on a filtered view
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           master=d86bfae51270b1005e856fb7079f086cd96ee18d
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = "4a4cba2722a0301eb89a776615a3f61e704651f1"
+          test "$(git show -s --format=%P HEAD)" = "283e1ba010075782e23258b804a0cc45550a6099"
           git merge-base --is-ancestor "$master" HEAD
           test "$(git diff --name-only "$master" HEAD)" = '.github/workflows/private-files-filter-key-open.yml'
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb xdotool dbus-x11 fonts-noto-cjk
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libglib2.0-bin libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xauth xvfb sway wtype dbus-x11 fonts-noto-cjk
           root="$RUNNER_TEMP/files-filter-key"
           ws="$root/source"
           proof="$root/proof"
@@ -38,10 +38,10 @@ jobs:
           printf '\n' >> "$ws/$rel"
           cat >> "$ws/$rel" <<'RUST'
           #[test]
-          #[ignore = "isolated Xvfb only; sends real X11 input"]
+          #[ignore = "isolated Sway only; sends real Wayland keyboard input"]
           fn native_filter_key_opens_only_selected_directory() {
-              assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("x11"));
-              assert_eq!(std::env::var("JWM_FILES_FILTER_KEY_PROBE").as_deref(), Ok("owned-xvfb"));
+              assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("wayland"));
+              assert_eq!(std::env::var("JWM_FILES_FILTER_KEY_PROBE").as_deref(), Ok("owned-sway"));
               gtk::init().unwrap();
               let fixture=Fixture::new();
               let source=fixture.0.join("source");
@@ -64,25 +64,48 @@ jobs:
               let window=app.active_window().unwrap();
               let (list,selection,model)=primary(&window);
               until(|| model.n_items()==4 && window.is_mapped(),"unfiltered fixture ready");
-              let xdo=|args: &[&str]|{
-                  let result=std::process::Command::new("timeout")
-                      .args(["5s","xdotool"]).args(args).output().unwrap();
-                  assert!(result.status.success(),"{result:?}");
-                  String::from_utf8(result.stdout).unwrap()
+              use std::os::unix::fs::FileTypeExt;
+              let runtime=PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+              assert!(runtime.file_name().unwrap().to_string_lossy().starts_with("jwm-wayland."));
+              assert!(std::env::var_os("DISPLAY").is_none());
+              let sockets=fs::read_dir(&runtime).unwrap().filter_map(|item| {
+                  let item=item.unwrap();
+                  let name=item.file_name();
+                  let name=name.to_string_lossy();
+                  (name.starts_with("sway-ipc.") && name.ends_with(".sock")
+                      && item.file_type().unwrap().is_socket()).then(||item.path())
+              }).collect::<Vec<_>>();
+              assert_eq!(sockets.len(),1);
+              fn focus_node(v:&serde_json::Value)->Option<&serde_json::Value> {
+                  if v["focused"].as_bool()==Some(true) {
+                      if v["shell"].as_str()==Some("xdg_shell") { return Some(v); }
+                  }
+                  ["nodes","floating_nodes"].iter().filter_map(|key|v[*key].as_array())
+                      .flatten().find_map(focus_node)
+              }
+              let own_focus=||{
+                  let r=std::process::Command::new("timeout").args(["5s","swaymsg","-r","-s"])
+                      .arg(&sockets[0]).args(["-t","get_tree"]).output().unwrap();
+                  assert!(r.status.success(),"{r:?}");
+                  let tree:serde_json::Value=serde_json::from_slice(&r.stdout).unwrap();
+                  focus_node(&tree).is_some_and(|node| node["pid"].as_u64()==Some(u64::from(std::process::id()))
+                      && node["name"].as_str()==window.title().as_deref())
               };
-              let xid=xdo(&["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","^JWM Files"]);
-              assert_eq!(xid.lines().count(),1,"isolated window: {xid}");
-              let xid=xid.trim();
-              xdo(&["windowfocus","--sync",xid]);
-              assert_eq!(xdo(&["getwindowfocus"]).trim(),xid);
-              xdo(&["key","--clearmodifiers","ctrl+f"]);
+              let key=|args:&[&str]|{
+                  assert!(own_focus(),"the private Files window must own compositor focus");
+                  let r=std::process::Command::new("timeout").args(["5s","wtype"])
+                      .args(args).output().unwrap();
+                  assert!(r.status.success(),"{r:?}");
+              };
+              until(|| own_focus(),"Sway focused matching title and PID on its private socket");
+              key(&["-M","ctrl","-k","f","-m","ctrl"]);
               let entry:gtk::SearchEntry=named(&window,"jwm-files-folder-find-input");
               let live:gtk::ToggleButton=named(&window,"jwm-files-folder-find-filter-mode");
               let status:gtk::Label=named(&window,"jwm-files-folder-find-status");
               until(|| entry.is_mapped(),"real Ctrl+F opened finder");
               live.set_active(true);
               assert!(entry.grab_focus());
-              xdo(&["type","--delay","0","needle"]);
+              key(&["needle"]);
               let row_bounds=|| descendants(list.upcast_ref()).iter().find_map(|widget| {
                   let label=widget.downcast_ref::<gtk::Label>()?;
                   if !label.is_mapped() || label.text().as_str()!="▸ 10-needle" { return None; }
@@ -95,20 +118,16 @@ jobs:
                   model.native_name_at(1).as_deref()==Some(OsStr::new("20-needle")),"exact committed filtered projection");
               eprintln!("filter-key-stage query={:?} status={:?} count={}",entry.text(),status.text(),model.n_items());
               until(|| row_bounds().is_some(),"mapped GTK folder label with its display prefix");
-              let b=row_bounds().unwrap();
-              let x=(b.x()+b.width().min(16.0)/2.0).round() as i32;
-              let y=(b.y()+b.height()/2.0).round() as i32;
-              assert!(x>0 && y>0 && x<window.width() && y<window.height());
-              xdo(&["mousemove","--window",xid,&x.to_string(),&y.to_string(),"click","1"]);
-              until(|| selected(&selection,&model)==[OsString::from("10-needle")],"native click selected first projected row");
+              assert!(list.grab_focus(),"test fixture hands focus to the filtered list");
               assert!(gtk::prelude::GtkWindowExt::focus(&window)
                   .is_some_and(|w|w==*list.upcast_ref::<gtk::Widget>() || w.is_ancestor(&list)));
-              assert_eq!(model.n_items(),2,"click did not clear live projection");
-              xdo(&["key","--clearmodifiers","Down"]);
+              key(&["-k","Home"]);
+              until(|| selected(&selection,&model)==[OsString::from("10-needle")],"native Home selected first projected row");
+              assert_eq!(model.n_items(),2,"focus handoff did not clear live projection");
+              key(&["-k","Down"]);
               until(|| selected(&selection,&model)==[OsString::from("20-needle")],"native Down selected only next projected row");
               assert!(crate::reveal_windows::find(&app,&source).is_some(),"Down did not navigate early");
-              assert_eq!(xdo(&["getwindowfocus"]).trim(),xid);
-              xdo(&["key","--clearmodifiers","Return"]);
+              key(&["-k","Return"]);
               let target=source.join("20-needle");
               until(|| crate::reveal_windows::find(&app,&target).is_some()
                   && model.n_items()==1 && model.native_name_at(0).as_deref()==Some(OsStr::new("expected-needle-child.txt"))
@@ -118,7 +137,7 @@ jobs:
               assert_eq!(app.windows().len(),1);
               assert!(crate::reveal_windows::find(&app,&source.join("00-decoy")).is_none());
               assert!(crate::reveal_windows::find(&app,&source.join("10-needle")).is_none());
-              println!("filter-key-open x11=1 native_down=1 native_return=1 exact_target=1 expected_child=1 decoy_excluded=1");
+              println!("filter-key-open wayland=1 fixture_focus=1 native_home=1 native_down=1 native_return=1 exact_target=1 expected_child=1 decoy_excluded=1");
               window.close();
           }
           RUST
@@ -140,16 +159,16 @@ jobs:
           mkdir -p "$config"
           env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
             XDG_CONFIG_HOME="$config" XDG_DATA_HOME="$config/data" XDG_STATE_HOME="$config/state" \
-            GDK_BACKEND=x11 JWM_FILES_FILTER_KEY_PROBE=owned-xvfb \
+            GDK_BACKEND=x11 JWM_FILES_FILTER_KEY_PROBE=owned-sway \
             dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-            "$bin" --exact find_selection_acceptance::native_filter_key_opens_only_selected_directory \
+            bash "$ws/benchmarks/run-files-bench-wayland.sh" "$bin" --exact find_selection_acceptance::native_filter_key_opens_only_selected_directory \
             --ignored --nocapture 2>&1 | tee "$proof/input.log"
-          grep -Fq 'filter-key-open x11=1 native_down=1 native_return=1 exact_target=1 expected_child=1 decoy_excluded=1' "$proof/input.log"
+          grep -Fq 'filter-key-open wayland=1 fixture_focus=1 native_home=1 native_down=1 native_return=1 exact_target=1 expected_child=1 decoy_excluded=1' "$proof/input.log"
           grep -Eq 'test result: ok. 1 passed' "$proof/input.log"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: files-filter-key-open-x11
+          name: files-filter-key-open-wayland
           path: ${{ runner.temp }}/files-filter-key/proof
           if-no-files-found: error
           retention-days: 5
