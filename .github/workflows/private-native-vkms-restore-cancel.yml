@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
+          test "$(git rev-parse HEAD^)" = 72d112e3accf249f2ac93c133cff29bc97feb67c
           git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
           test "$(git rev-parse 'd86bfae51270b1005e856fb7079f086cd96ee18d^{tree}')" = 683ae1bdd00df3a2c8dc95a2fe2bac0465b2238e
           test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-native-vkms-restore-cancel.yml'
@@ -41,7 +41,7 @@ jobs:
           p=Path("scripts/fixtures/private-glass-evdev.py")
           s=p.read_text()
           s=exact(s,'bustype=E.BUS_USB) as device:', '''bustype=E.BUS_USB) as device, \\
-                  UInput({E.EV_KEY: [getattr(E,"KEY_"+letter) for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"] + [E.KEY_ESC,E.KEY_ENTER,E.KEY_SPACE]},
+                  UInput({E.EV_KEY: list(range(E.KEY_ESC, E.KEY_F12 + 1))},
                          name=f"JWM-private-proof-keyboard-{os.getpid()}", bustype=E.BUS_USB) as keyboard:''')
           s=exact(s,'        Path(ready).write_text(node + "\\n")','        assert keyboard.device and re.fullmatch(r"/dev/input/event\\d+", keyboard.device.path)\n        Path(ready).write_text(node + "\\n" + keyboard.device.path + "\\n")')
           s=exact(s,'                elif request == ["click"]:', '''                elif len(request)==2 and request[0]=="key" and request[1] in {*"ABCDEFGHIJKLMNOPQRSTUVWXYZ","ESC","ENTER"}:
