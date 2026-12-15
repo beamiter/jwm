@@ -1,0 +1,144 @@
+name: Verify isolation when switching knowledge libraries during indexing
+on:
+  push:
+    branches: ['diag/files-knowledge-index-switch']
+    paths: ['.github/workflows/private-files-knowledge-index-switch.yml']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: '1.92.0'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth dbus-x11
+      - name: Exercise actual GTK Knowledge controls against a held writer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-files-knowledge-index-switch.yml'
+          profile=$(mktemp -d /tmp/jwm-knowledge-switch.XXXXXX)
+          trap 'rm -rf -- "$profile"' EXIT
+          mkdir -m 700 "$profile"/{home,config,data,cache,state,runtime}
+          cat >"$profile/probe" <<'RUST'
+              #[test]
+              #[ignore = "requires an isolated native display and XDG directories"]
+              fn native_knowledge_switch_during_blocked_refresh_keeps_space_receipts_isolated() {
+                  use std::os::unix::fs::OpenOptionsExt;
+                  let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+                  let state = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+                  assert!(data.starts_with(std::env::temp_dir()) && state.starts_with(std::env::temp_dir()));
+                  assert_ne!(data, state);
+                  gtk::init().unwrap();
+                  gtk::Settings::default().unwrap().set_property("gtk-enable-animations", false);
+                  let mut store = Store::from_environment().unwrap();
+                  let index = TextIndex::from_environment().unwrap();
+                  let left = data.join("left-root");
+                  let right = data.join("right-root");
+                  let a = store.create_space("A Amber evidence").unwrap();
+                  let b = store.create_space("B Birch evidence").unwrap();
+                  for (space, dir, name, before, after) in [
+                      (a, &left, "amber.md", "amberprevious", "amberafterrefresh"),
+                      (b, &right, "birch.md", "birchprevious", "birchafterrefresh"),
+                  ] {
+                      fs::create_dir_all(dir).unwrap();
+                      let path = dir.join(name);
+                      fs::write(&path, format!("# Source\n{before}\n")).unwrap();
+                      text_workspace::attach_root(&mut store, space, dir).unwrap();
+                      let root = store.roots(space).unwrap().remove(0);
+                      assert_eq!(index.rebuild(&store, space, &root, &Cancellation::default()).unwrap().indexed, 1);
+                      fs::write(&path, format!("# Source\n{after}\n")).unwrap();
+                      store.request_index_refresh(space, &root).unwrap();
+                  }
+                  drop(store);
+          
+                  let writer = fs::OpenOptions::new()
+                      .read(true).write(true).create_new(true).mode(0o600)
+                      .open(state.join("jwm/knowledge-content-index/refresh-writer.lock")).unwrap();
+                  writer.try_lock().unwrap();
+                  let app = gtk::Application::builder()
+                      .application_id("org.jwm.Files.KnowledgeBlockedRefreshAcceptance")
+                      .flags(gio::ApplicationFlags::NON_UNIQUE)
+                      .build();
+                  app.register(gio::Cancellable::NONE).unwrap();
+                  crate::open_window(&app, &left, &left, &[], &crate::copy_ui::CopyBuffer::default());
+                  let window = app.active_window().unwrap();
+                  let find = |name| named(window.upcast_ref::<gtk::Widget>(), name).unwrap();
+                  let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
+                  let status: gtk::Label = find("jwm-knowledge-index-status").downcast().unwrap();
+                  let summary: gtk::Label = find("jwm-knowledge-search-summary").downcast().unwrap();
+                  let rows: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
+                  let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
+                  let query = |q: &str| { entry.set_text(q); entry.emit_activate(); };
+                  let only = |name: &str| {
+                      rows.row_at_index(0).and_then(|row| row.tooltip_text())
+                          .is_some_and(|text| text.ends_with(name)) && rows.row_at_index(1).is_none()
+                  };
+                  gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+                  until(|| spaces.active_text().as_deref() == Some("A Amber evidence")
+                        && status.text().contains("继续未完成"), "A refresh is blocked after starting");
+                  query("amberprevious");
+                  until(|| only("left-root/amber.md"), "A exact prior result while writer is locked");
+          
+                  spaces.set_active(Some(1));
+                  until(|| spaces.active_text().as_deref() == Some("B Birch evidence")
+                        && status.text().contains("继续未完成"), "B now owns the refresh UI");
+                  query("birchprevious");
+                  until(|| only("right-root/birch.md"), "B prior result while A cannot publish");
+                  drop(writer);
+          
+                  let pending = |space| Store::from_environment().unwrap()
+                      .pending_index_refreshes(space).unwrap().len();
+                  until(|| status.text().contains("已索引 1 项") && pending(b)==0
+                        && summary.text().contains("没有命中"), "B refresh publishes over the prior B query");
+                  assert_eq!(pending(a), 1, "A remains durably queued after switching away");
+                  assert!(rows.row_at_index(0).is_none());
+                  query("birchafterrefresh");
+                  until(|| only("right-root/birch.md"), "B new exact result");
+                  query("amberprevious");
+                  until(|| summary.text().contains("没有命中") && rows.row_at_index(0).is_none(),
+                        "A document not visible in B after releasing the blocked writer");
+          
+                  spaces.set_active(Some(0));
+                  until(|| spaces.active_text().as_deref()==Some("A Amber evidence")
+                        && status.text().contains("已索引 1 项") && pending(a)==0,
+                        "returning to A resumes its pending work");
+                  query("amberafterrefresh");
+                  until(|| only("left-root/amber.md"), "A new result belongs only to A");
+                  println!("ISOLATED_KNOWLEDGE_REFRESH exact A/B result paths, stale receipt exclusion, durable A resume");
+                  window.destroy();
+              }
+          RUST
+          python3 - "$profile/probe" <<'PY'
+          import sys
+          from pathlib import Path
+          p=Path("crates/jwm_files/src/knowledge_ui/search.rs")
+          s=p.read_text()
+          marker='    fn native_knowledge_restarts_a_queued_index_refresh() {'
+          before=s.index('    #[test]',s.index('    fn native_knowledge_restarts_a_queued_index_refresh() {'))
+          assert s.count(marker)==1
+          p.write_text(s[:before]+Path(sys.argv[1]).read_text()+'\n'+s[before:])
+          PY
+          cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json-render-diagnostics >"$profile/build.json"
+          bin=$(python3 -c 'import json,sys; v=[r["executable"] for s in open(sys.argv[1]) if (r:=json.loads(s)).get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="jwm-files" and r["profile"]["test"]]; assert len(v)==1,v; print(v[0])' "$profile/build.json")
+          env -i PATH=/usr/bin:/bin HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/runtime" GTK_A11Y=none GDK_BACKEND=x11 LANG=C.UTF-8 \
+            timeout 80s xvfb-run -a dbus-run-session -- "$bin" native_knowledge_switch_during_blocked_refresh_keeps_space_receipts_isolated --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/knowledge-switch.log"
+          grep -F 'ISOLATED_KNOWLEDGE_REFRESH' "$RUNNER_TEMP/knowledge-switch.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: isolated-knowledge-switch
+          path: ${{ runner.temp }}/knowledge-switch.log
+          if-no-files-found: warn
