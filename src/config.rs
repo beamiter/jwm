@@ -6608,6 +6608,63 @@ fn parse_config_snapshot(bytes: &[u8]) -> Result<toml::Value, ConfigError> {
     Ok(toml::from_str(text)?)
 }
 
+/// Carry user-added shortcuts through a template replacement. Reserve both the
+/// old defaults (so retired bindings stay retired) and the new runtime keys,
+/// including generated tag shortcuts. The installed baseline must stay pristine.
+fn template_with_added_shortcuts(
+    template: &str,
+    previous: &toml::Value,
+    current: &toml::Value,
+) -> Result<String, ConfigError> {
+    fn keys(config: &toml::Value) -> Option<&[toml::Value]> {
+        Some(config.get("keybindings")?.get("keys")?.as_array()?)
+    }
+    let (Some(previous), Some(current)) = (keys(previous), keys(current)) else {
+        return Ok(template.to_owned());
+    };
+    if previous == current {
+        return Ok(template.to_owned());
+    }
+    let mut next = Config {
+        inner: toml::from_str(template)?,
+        ..Config::default()
+    };
+    let identity = |mask: Mods, sym| ((mask & !(Mods::CAPS | Mods::NUMLOCK)).bits(), sym);
+    let mut occupied: std::collections::HashSet<_> = next
+        .get_keys()
+        .into_iter()
+        .map(|key| identity(key.mask, key.key_sym))
+        .collect();
+    if let Some(chord) = next.compile_chord() {
+        occupied.insert(identity(chord.leader.0, chord.leader.1));
+    }
+    for entry in previous {
+        if let Ok(key) = entry.clone().try_into::<KeyConfig>()
+            && let Some(sym) = next.parse_keysym(&key.key)
+        {
+            occupied.insert(identity(next.parse_modifiers(&key.modifier), sym));
+        }
+    }
+    let before = next.key_configs().len();
+    for entry in current {
+        let mut diagnostics = ConfigDiagnostics::default();
+        if let Ok(key) = entry.clone().try_into::<KeyConfig>()
+            && validation::validate_binding(&next, &mut diagnostics, "keybindings.keys", &key)
+            && !diagnostics.has_errors()
+            && let Some(binding) = next.convert_key_config(&key)
+            && occupied.insert(identity(binding.mask, binding.key_sym))
+        {
+            next.inner.keybindings.keys.push(key);
+        }
+    }
+    if next.key_configs().len() == before {
+        return Ok(template.to_owned());
+    }
+    Ok(Config::add_option_comments(&toml::to_string_pretty(
+        &next.inner,
+    )?))
+}
+
 fn update_config_template(
     path: &Path,
     template: &str,
@@ -6635,7 +6692,11 @@ fn update_config_template(
         let value = parse_config_snapshot(bytes)?;
         // The first install adopts existing preferences. Later comparisons use
         // the installed template, never user-added optional tables or map keys.
-        if fields_changed && config_fields_changed(&defaults, &value) {
+        if let Some(previous) = &previous_defaults
+            && fields_changed
+            && config_fields_changed(&defaults, &value)
+        {
+            let upgraded = template_with_added_shortcuts(template, previous, &value)?;
             let backup = Config::backup_config(path)?;
             if read_config_bytes(&backup)?.0 != *bytes {
                 return Err(std::io::Error::other(
@@ -6645,7 +6706,7 @@ fn update_config_template(
             }
             atomic_write_with_sequence_and_guard(
                 path,
-                template.as_bytes(),
+                upgraded.as_bytes(),
                 || CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed),
                 verify,
                 false,
@@ -10250,6 +10311,73 @@ border_px = 3
         assert!(!external.exists());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&installed_path).unwrap();
+    }
+
+    #[test]
+    fn installer_schema_upgrade_keeps_added_shortcuts_without_copying_old_defaults() {
+        let path = temporary_config_path("installer-custom-shortcuts");
+        let installed = super::installed_config_template_path(&path);
+        Config::update_template(&path).unwrap();
+        let defaults = std::fs::read_to_string(&path).unwrap();
+        let mut previous: toml::Value = toml::from_str(&defaults).unwrap();
+        previous["appearance"]
+            .as_table_mut()
+            .unwrap()
+            .remove("control_center_solid");
+        let keys = previous["keybindings"]["keys"].as_array_mut().unwrap();
+        // One retired default and a new default that now occupies a user shortcut.
+        keys.retain(|key| key["function"].as_str() != Some("app_launcher"));
+        let retired = "[[keybindings.keys]]\nmodifier = ['Mod4']\nkey = 'F11'\nfunction = 'spawn'\nargument = ['old']\n";
+        let previous = format!("{}\n{retired}", toml::to_string(&previous).unwrap());
+        std::fs::write(&installed, &previous).unwrap();
+        let custom = format!(
+            r#"{previous}
+[[keybindings.keys]]
+modifier = ["Alt"]
+key = "r"
+function = "spawn"
+argument = ["conflict"]
+
+[[keybindings.keys]]
+modifier = ["Mod4"]
+key = "r"
+function = "spawn"
+argument = ["jwm-remote", "connect", "--toggle"]
+
+[[keybindings.keys]]
+modifier = ["Mod4", "Shift"]
+key = "r"
+function = "spawn"
+argument = ["jwm-remote", "connect", "--toggle", "--next-source"]
+
+[[keybindings.keys]]
+modifier = ["Shift", "Super"]
+key = "r"
+function = "spawn"
+argument = ["duplicate"]
+"#
+        );
+        std::fs::write(&path, &custom).unwrap();
+        let backup = Config::update_template(&path).unwrap().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), custom);
+        assert_eq!(std::fs::read_to_string(&installed).unwrap(), defaults);
+        let updated = Config::load_from_file(&path).unwrap();
+        let keys = updated.key_configs();
+        let default_count = Config::default().key_configs().len();
+        assert_eq!(keys.len(), default_count + 2);
+        assert!(
+            matches!(&keys[default_count].argument, ArgumentConfig::StringVec(argv)
+            if argv == &["jwm-remote", "connect", "--toggle"])
+        );
+        assert!(
+            matches!(&keys.last().unwrap().argument, ArgumentConfig::StringVec(argv)
+            if argv == &["jwm-remote", "connect", "--toggle", "--next-source"])
+        );
+        assert!(updated.diagnostics().is_empty());
+        assert_eq!(Config::update_template(&path).unwrap(), None);
+        for file in [path, installed, backup] {
+            std::fs::remove_file(file).unwrap();
+        }
     }
 
     #[test]

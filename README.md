@@ -141,8 +141,10 @@ each config as `.config_x11.toml.installed-defaults` and
 `.config_wayland.toml.installed-defaults`. Existing configs without a record are
 adopted unchanged. Values, comments, ordering, and user-added optional settings
 keep the existing configuration. Added, removed, or renamed template fields
-trigger a backup and replacement unless the config already has the new fields;
-missing configs are created. The installer's `--gen-config` option uses this
+trigger a backup and replacement unless the config already has the new fields.
+The replacement keeps user-added shortcuts such as Super+R when their key
+combinations are free in both the old and new defaults. Missing configs are
+created. The installer's `--gen-config` option uses this
 same policy. To explicitly reset both files, run `jwm --gen-config`.
 An ordinary reinstall keeps a customized `status_bar.name`; an explicit
 `--bar NAME` also updates that setting in both files.
