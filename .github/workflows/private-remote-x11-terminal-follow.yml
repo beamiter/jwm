@@ -20,11 +20,19 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 37c8b0274490aeb6c02d8d9e652c40b0613d526f
+          test "$(git rev-parse HEAD^)" = 699be0200a122bce07d447826727b42e09ea97db
           git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
           test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-remote-x11-terminal-follow.yml'
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-remote-x11-terminal-follow.yml'
           bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-3-dev libvte-2.91-dev libudev-dev libinput-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxxf86vm-dev libxcursor-dev libxi-dev libxrender-dev libgl1-mesa-dev libegl1-mesa-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb1-dev libxext-dev libcairo2-dev libpango1.0-dev libglib2.0-dev libxrandr-dev libxfixes-dev xvfb xauth xcompmgr dbus-x11 imagemagick python3-pil fonts-dejavu-core
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("eva/tests/desktop-ipc.py")
+          s=p.read_text()
+          needle="'1280x800x24'"
+          assert s.count(needle)==1
+          p.write_text(s.replace(needle,"'3840x1440x24'"))
+          PY
           cargo build --locked --no-default-features --features remote-x11,backend-x11rb --bin jwm --bin jwm-remote
           out="$RUNNER_TEMP/follow-terminal"
           mkdir -p "$out"
@@ -68,7 +76,7 @@ jobs:
               GtkWidget *window=gtk_window_new(GTK_WINDOW_TOPLEVEL);
               gtk_window_set_title(GTK_WINDOW(window),"Private PTY reflow");
               gtk_window_set_type_hint(GTK_WINDOW(window),GDK_WINDOW_TYPE_HINT_DIALOG);
-              gtk_window_set_default_size(GTK_WINDOW(window),800,320);
+              gtk_window_set_default_size(GTK_WINDOW(window),2580,1080);
               gtk_window_move(GTK_WINDOW(window),24,24);
               GtkWidget *view=vte_terminal_new();
               terminal=VTE_TERMINAL(view);
@@ -93,12 +101,12 @@ jobs:
           def cols():
               return struct.unpack("HHHH",fcntl.ioctl(1,termios.TIOCGWINSZ,bytes(8)))[1]
           deadline=time.monotonic()+10
-          while cols() < 64:
+          while cols() < 281:
               assert time.monotonic()<deadline
               time.sleep(.05)
           head=b"\x1b[48;2;231;32;50m    \x1b[0m"
           tail=b"\x1b[48;2;38;212;76m    \x1b[0m"
-          packet=b"\x1b[2J\x1b[6;1H\x1b[?25l"+head+b"."*52+tail+b"Z"
+          packet=b"\x1b[2J\x1b[6;1H\x1b[?25l"+head+b"."*271+tail+b"Z"
           assert os.write(1,packet)==len(packet), "exactly one source write"
           time.sleep(80)
           PY
@@ -259,7 +267,7 @@ jobs:
                   view_env['DISPLAY'] = children.display('Xvfb', view_env, view_dir)
                   hx, vx = Native(env['DISPLAY']), Native(view_env['DISPLAY'])
                   connections.extend([hx, vx])
-                  other = hx.create('Unrelated client', 900)
+                  other = hx.create('Unrelated client', 2800)
                   wm = children.spawn(['dbus-run-session', '--', args.jwm, '--backend', 'x11rb'], env, work / 'jwm.log')
                   ipc = work / 'runtime/jwm-ipc.sock'
                   wait(lambda: ipc.is_socket() and wm.poll() is None, 'private WM IPC')
@@ -308,13 +316,13 @@ jobs:
                   # Place the test server's own pointer outside every tested window before
                   # observing input, so geometry crossing a stationary pointer cannot be
                   # confused with remote pointer motion. Never touches a user display.
-                  hx.lib.XWarpPointer(hx.conn, 0, hx.root, 0, 0, 0, 0, 1200, 700)
+                  hx.lib.XWarpPointer(hx.conn, 0, hx.root, 0, 0, 0, 0, 3600, 1350)
                   hx.lib.XSync(hx.conn, 0)
                   time.sleep(0.1)
                   baseline, focus = hx.geometry(other), hx.focus()
                   hx.watch_input(target); hx.watch_input(other); hx.input_events()
                   log = work / 'allowed-viewer.log'
-                  viewer = children.spawn([args.remote, 'connect', address, '--key-file', str(key), '--view-only', '--follow-source-size', '--window-size', '780x320'], view_env, log)
+                  viewer = children.spawn([args.remote, 'connect', address, '--key-file', str(key), '--view-only', '--follow-source-size', '--window-size', '2560x1080'], view_env, log)
                   def viewer_window():
                       windows = [window for window in vx.children() if vx.viewable(window)]
                       require(viewer.poll() is None, log.read_text(errors='replace'))
@@ -344,8 +352,8 @@ jobs:
                           centers=[[sum(x[axis] for x in pts)//len(pts) for axis in (0,1)] for pts in found]
                           return centers
                   checks=[]
-                  for tag,width in [("wide",780),("narrow",400),("restored",780)]:
-                      height=320
+                  for tag,width in [("wide",2560),("narrow",1960),("restored",2560)]:
+                      height=1080
                       offset=len(log.read_text(errors="replace")) if tag!="wide" else 0
                       if tag!="wide":
                           vx.resize(window,width,height)
@@ -355,10 +363,10 @@ jobs:
                       def layout():
                           values=pty_state()
                           _,xid,cols,rows,pcols,prows,x,y=values
-                          if xid!=target or cols!=pcols or rows!=prows or (cols<61)!=(tag=="narrow"):
+                          if xid!=target or cols!=pcols or rows!=prows or (cols<280)!=(tag=="narrow"):
                               return None
                           (work/(tag+"-pty.json")).write_text(json.dumps(values)+"\n")
-                          if x != (61-cols if tag=="narrow" else 61):
+                          if x != (280-cols if tag=="narrow" else 280):
                               return None
                           return values
                       terminal=wait(layout,f"{tag} actual PTY columns and cursor row")
