@@ -151,17 +151,7 @@ impl Jwm {
             return self.scrolling_focus_window(backend, arg);
         }
 
-        if !self.can_focus_switch()? {
-            return Ok(());
-        }
-
-        let target_client = if direction > 0 {
-            self.find_next_visible_client()?
-        } else {
-            self.find_previous_visible_client()?
-        };
-
-        if let Some(client_key) = target_client {
+        if let Some(client_key) = self.adjacent_visible_client(direction)? {
             self.focus(backend, Some(client_key))?;
             self.restack(backend, self.state.sel_mon)?;
 

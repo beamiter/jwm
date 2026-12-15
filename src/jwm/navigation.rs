@@ -102,6 +102,31 @@ fn transition_capture_rect(
     ))
 }
 
+/// Cycle through tiles, then floats, in monitor order (reversed for Back).
+/// Remember only the two possible wrap targets. This also works when a
+/// previously tiled window floats in place, interleaving the two groups.
+fn focus_neighbor(
+    current: ClientKey,
+    current_floating: bool,
+    candidates: impl Iterator<Item = (ClientKey, bool)>,
+) -> Option<ClientKey> {
+    let mut after_current = false;
+    let mut same_group = None;
+    let mut other_group = None;
+    for (key, floating) in candidates {
+        if key == current {
+            after_current = true;
+        } else if floating != current_floating {
+            other_group.get_or_insert(key);
+        } else if after_current {
+            return Some(key);
+        } else {
+            same_group.get_or_insert(key);
+        }
+    }
+    other_group.or(same_group)
+}
+
 impl Jwm {
     fn transition_capture_rect_for_monitor(
         &self,
@@ -116,141 +141,34 @@ impl Jwm {
         )
     }
 
-    pub(crate) fn can_focus_switch(&self) -> Result<bool, Box<dyn std::error::Error>> {
-        let sel_client_key = self.get_selected_client_key().ok_or("No selected client")?;
-
-        if let Some(client) = self.state.clients.get(sel_client_key) {
-            let is_locked_fullscreen =
-                client.state.is_fullscreen && CONFIG.load().behavior().lock_fullscreen;
-            Ok(!is_locked_fullscreen)
-        } else {
-            Err("Selected client not found".into())
-        }
-    }
-
-    pub(crate) fn find_next_visible_client(
+    pub(crate) fn adjacent_visible_client(
         &self,
+        direction: i32,
     ) -> Result<Option<ClientKey>, Box<dyn std::error::Error>> {
-        let sel_mon_key = self.state.sel_mon.ok_or("No selected monitor")?;
-        let current_sel = self.get_selected_client_key().ok_or("No selected client")?;
-        let (tile_clients, floating_clients) = self.grouped_visible_clients(sel_mon_key);
-        let current_is_floating = self
+        let monitor = self.state.sel_mon.ok_or("No selected monitor")?;
+        let current = self.get_selected_client_key().ok_or("No selected client")?;
+        let selected = self
             .state
             .clients
-            .get(current_sel)
-            .map(|client| client.state.is_floating)
-            .unwrap_or(false);
+            .get(current)
+            .ok_or("Selected client not found")?;
+        if selected.state.is_fullscreen && CONFIG.load().behavior().lock_fullscreen {
+            return Ok(None);
+        }
 
-        let (current_group, other_group) = if current_is_floating {
-            (&floating_clients, &tile_clients)
+        let visible = self.get_monitor_clients(monitor).iter().filter_map(|&key| {
+            let client = self.state.clients.get(key)?;
+            (client.mon == Some(monitor)
+                && self.is_application_focus_eligible(key)
+                && self.is_client_visible_on_monitor(key, monitor))
+            .then_some((key, client.state.is_floating))
+        });
+        let floating = selected.state.is_floating;
+        Ok(if direction > 0 {
+            focus_neighbor(current, floating, visible)
         } else {
-            (&tile_clients, &floating_clients)
-        };
-
-        if let Some(next) = Self::next_in_group(current_group, current_sel) {
-            return Ok(Some(next));
-        }
-
-        if let Some(next) = other_group.first().copied() {
-            return Ok(Some(next));
-        }
-
-        // Wrap around to the first of current group
-        if let Some(next) = current_group.first().copied() {
-            if next != current_sel {
-                return Ok(Some(next));
-            }
-        }
-
-        Ok(None)
-    }
-
-    pub(crate) fn find_previous_visible_client(
-        &self,
-    ) -> Result<Option<ClientKey>, Box<dyn std::error::Error>> {
-        let sel_mon_key = self.state.sel_mon.ok_or("No selected monitor")?;
-        let current_sel = self.get_selected_client_key().ok_or("No selected client")?;
-        let (tile_clients, floating_clients) = self.grouped_visible_clients(sel_mon_key);
-        let current_is_floating = self
-            .state
-            .clients
-            .get(current_sel)
-            .map(|client| client.state.is_floating)
-            .unwrap_or(false);
-
-        let (current_group, other_group) = if current_is_floating {
-            (&floating_clients, &tile_clients)
-        } else {
-            (&tile_clients, &floating_clients)
-        };
-
-        if let Some(prev) = Self::prev_in_group(current_group, current_sel) {
-            return Ok(Some(prev));
-        }
-
-        if let Some(prev) = other_group.last().copied() {
-            return Ok(Some(prev));
-        }
-
-        // Wrap around to the last of current group
-        if let Some(prev) = current_group.last().copied() {
-            if prev != current_sel {
-                return Ok(Some(prev));
-            }
-        }
-
-        Ok(None)
-    }
-
-    pub(crate) fn grouped_visible_clients(
-        &self,
-        mon_key: MonitorKey,
-    ) -> (Vec<ClientKey>, Vec<ClientKey>) {
-        let total = self
-            .state
-            .monitor_clients
-            .get(mon_key)
-            .map(|v| v.len())
-            .unwrap_or(0);
-        let mut tile_clients = Vec::with_capacity(total);
-        let mut floating_clients = Vec::with_capacity(total / 4 + 1);
-
-        if let Some(client_list) = self.state.monitor_clients.get(mon_key) {
-            for &client_key in client_list {
-                if !self.is_application_focus_eligible(client_key)
-                    || !self.is_client_visible_on_monitor(client_key, mon_key)
-                {
-                    continue;
-                }
-
-                if let Some(client) = self.state.clients.get(client_key) {
-                    if client.state.is_floating {
-                        floating_clients.push(client_key);
-                    } else {
-                        tile_clients.push(client_key);
-                    }
-                }
-            }
-        }
-
-        (tile_clients, floating_clients)
-    }
-
-    pub(crate) fn next_in_group(group: &[ClientKey], current_sel: ClientKey) -> Option<ClientKey> {
-        group
-            .iter()
-            .position(|&k| k == current_sel)
-            .and_then(|idx| group.get(idx + 1).copied())
-    }
-
-    pub(crate) fn prev_in_group(group: &[ClientKey], current_sel: ClientKey) -> Option<ClientKey> {
-        group
-            .iter()
-            .position(|&k| k == current_sel)
-            .and_then(|idx| {
-                idx.checked_sub(1)
-                    .and_then(|prev_idx| group.get(prev_idx).copied())
-            })
+            focus_neighbor(current, floating, visible.rev())
+        })
     }
 
     pub fn togglebar(
@@ -371,15 +289,13 @@ impl Jwm {
         backend: &mut dyn Backend,
         arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // In scrolling layout, Alt+Shift+j/k moves within column, Alt+Shift+h/l moves columns
+        let direction = match *arg {
+            WMArgEnum::Int(i) if i != 0 => i,
+            _ => return Ok(()),
+        };
         if self.is_scrolling_layout() {
             return self.scrolling_move_column(backend, arg);
         }
-
-        let direction = match arg {
-            WMArgEnum::Int(i) => *i,
-            _ => return Ok(()),
-        };
 
         let selected_client_key = self.get_selected_client_key().ok_or("No client selected")?;
         // A floating window has no tile slot to move. Swapping it with the
@@ -387,12 +303,7 @@ impl Jwm {
         // the master dropped to the bottom from a key pressed on a float —
         // and broke the tiled-first ordering new windows are inserted by.
         // `zoom` declines floating windows the same way.
-        if self
-            .state
-            .clients
-            .get(selected_client_key)
-            .is_none_or(|client| client.state.is_floating)
-        {
+        if !self.is_tiled_and_visible(selected_client_key) {
             return Ok(());
         }
 
@@ -422,7 +333,10 @@ impl Jwm {
 
     pub(crate) fn is_tiled_and_visible(&self, client_key: ClientKey) -> bool {
         if let Some(client) = self.state.clients.get(client_key) {
-            self.is_client_visible_by_key(client_key) && !client.state.is_floating
+            !client.state.is_floating
+                && client.mon == self.state.sel_mon
+                && self.is_application_focus_eligible(client_key)
+                && self.is_client_visible_by_key(client_key)
         } else {
             false
         }
@@ -727,24 +641,13 @@ impl Jwm {
             .selected_switcher_target()
             .and_then(|(window, key)| self.live_switcher_client(window, key));
         let disposition = switcher::commit_disposition(selected, |client_key| {
-            if !self.is_application_focus_eligible(client_key) {
-                return None;
-            }
-            if self.is_client_visible_by_key(client_key) {
-                return Some(switcher::CommitWindowState::Visible);
-            }
-            // Minimized reads as invisible; re-check the rest of the
-            // visibility rule so a mid-gesture tag change still degrades
-            // to a cancel instead of restoring onto a hidden tag.
-            let client = self.state.clients.get(client_key)?;
-            let on_showing_tag = client
-                .mon
-                .and_then(|mon_key| self.state.monitors.get(mon_key))
-                .is_some_and(|monitor| {
-                    client.state.is_sticky || client.state.tags & monitor.get_active_tags() != 0
-                });
-            (client.state.is_hidden && !client.state.is_swallowed && on_showing_tag)
-                .then_some(switcher::CommitWindowState::Minimized)
+            // live_switcher_client checked identity, tags and output visibility.
+            // Only minimized rows need an extra transition before focus.
+            Some(if self.state.clients.get(client_key)?.state.is_hidden {
+                switcher::CommitWindowState::Minimized
+            } else {
+                switcher::CommitWindowState::Visible
+            })
         });
         self.close_system_ui(backend);
         let target = match disposition {
@@ -1204,6 +1107,7 @@ impl Jwm {
 
 #[cfg(test)]
 mod tests {
+    use super::focus_neighbor;
     use super::{
         ClientKey, TagSwitchMotion, adjusted_client_factor, tag_switch_motion,
         transition_capture_rect,
@@ -1211,7 +1115,6 @@ mod tests {
     use crate::Jwm;
     use crate::config::CONFIG;
     use crate::core::types::Rect;
-    use slotmap::SlotMap;
 
     #[test]
     fn tag_transition_excludes_each_bar_edge_from_both_snapshots() {
@@ -1431,12 +1334,6 @@ mod tests {
         }
     }
 
-    fn keys(n: usize) -> (SlotMap<ClientKey, ()>, Vec<ClientKey>) {
-        let mut sm: SlotMap<ClientKey, ()> = SlotMap::new();
-        let ks = (0..n).map(|_| sm.insert(())).collect();
-        (sm, ks)
-    }
-
     #[test]
     fn client_factor_adjustment_rejects_non_finite_state_and_input() {
         assert_eq!(adjusted_client_factor(1.0, 0.25), Some(1.25));
@@ -1492,34 +1389,50 @@ mod tests {
     }
 
     #[test]
-    fn next_in_group_walks_forward_then_stops() {
-        let (_sm, k) = keys(3);
-        assert_eq!(Jwm::next_in_group(&k, k[0]), Some(k[1]));
-        assert_eq!(Jwm::next_in_group(&k, k[1]), Some(k[2]));
-        // Last element has no successor.
-        assert_eq!(Jwm::next_in_group(&k, k[2]), None);
+    fn focus_cycle_matches_tiled_then_floating_order_for_every_small_stack() {
+        use slotmap::SlotMap;
+        let mut clients = SlotMap::<ClientKey, ()>::with_key();
+        let keys: [_; 5] = std::array::from_fn(|_| clients.insert(()));
+        // Each position is absent, tiled or floating. Compare both directions
+        // with the explicit cycle, including interleaved and singleton groups.
+        for mut mask in 0..3_u32.pow(keys.len() as u32) {
+            let visible: Vec<_> = keys
+                .into_iter()
+                .filter_map(|key| {
+                    let state = mask % 3;
+                    mask /= 3;
+                    (state != 0).then_some((key, state == 2))
+                })
+                .collect();
+            let mut cycle = visible.clone();
+            cycle.sort_by_key(|&(_, floating)| floating);
+            let len = cycle.len();
+            for (i, &(key, floating)) in cycle.iter().enumerate() {
+                let neighbor = |j: usize| (len > 1).then(|| cycle[j % len].0);
+                assert_eq!(
+                    focus_neighbor(key, floating, visible.iter().copied()),
+                    neighbor(i + 1)
+                );
+                assert_eq!(
+                    focus_neighbor(key, floating, visible.iter().rev().copied()),
+                    neighbor(i + len - 1)
+                );
+            }
+        }
     }
 
     #[test]
-    fn prev_in_group_walks_backward_then_stops() {
-        let (_sm, k) = keys(3);
-        assert_eq!(Jwm::prev_in_group(&k, k[2]), Some(k[1]));
-        assert_eq!(Jwm::prev_in_group(&k, k[1]), Some(k[0]));
-        // First element has no predecessor.
-        assert_eq!(Jwm::prev_in_group(&k, k[0]), None);
-    }
-
-    #[test]
-    fn in_group_missing_key_returns_none() {
-        // Mint 3 keys from one map; the group is only the first 2, so k[2] is
-        // a valid-but-absent key. (Keys from two separate SlotMaps would alias.)
-        let (_sm, k) = keys(3);
-        let group = &k[..2];
-        assert_eq!(Jwm::next_in_group(group, k[2]), None);
-        assert_eq!(Jwm::prev_in_group(group, k[2]), None);
-        // Empty group.
-        assert_eq!(Jwm::next_in_group(&[], k[0]), None);
-        assert_eq!(Jwm::prev_in_group(&[], k[0]), None);
+    fn missing_selection_prefers_the_other_group_then_wraps() {
+        let mut clients = slotmap::SlotMap::<ClientKey, ()>::with_key();
+        let [gone, tile, float] = std::array::from_fn(|_| clients.insert(()));
+        let both = [(tile, false), (float, true)];
+        assert_eq!(focus_neighbor(gone, false, both.into_iter()), Some(float));
+        assert_eq!(focus_neighbor(gone, true, both.into_iter()), Some(tile));
+        assert_eq!(
+            focus_neighbor(gone, false, [(tile, false)].into_iter()),
+            Some(tile)
+        );
+        assert_eq!(focus_neighbor(gone, true, std::iter::empty()), None);
     }
 }
 
@@ -1551,6 +1464,40 @@ mod tile_order_tests {
         let jwm = Jwm::new_with_runtime_backend(&mut backend, "test").expect("test jwm");
         let monitor = jwm.state.monitor_order[0];
         (backend, jwm, monitor)
+    }
+
+    #[test]
+    fn zero_step_and_hidden_selection_cannot_reorder_tiles() {
+        let (mut backend, mut jwm, monitor) = setup();
+        let selected = add(&mut jwm, monitor, 0x101, false);
+        add(&mut jwm, monitor, 0x102, false);
+        jwm.state.monitors[monitor].sel = Some(selected);
+        let before = jwm.state.monitor_clients[monitor].clone();
+        jwm.movestack(&mut backend, &WMArgEnum::Int(0)).unwrap();
+        assert_eq!(jwm.state.monitor_clients[monitor], before);
+        jwm.state.clients[selected].state.is_hidden = true;
+        jwm.movestack(&mut backend, &WMArgEnum::Int(-1)).unwrap();
+        assert_eq!(jwm.state.monitor_clients[monitor], before);
+    }
+
+    #[test]
+    fn focus_and_move_skip_inactive_minimized_and_detached_windows() {
+        let (mut backend, mut jwm, monitor) = setup();
+        let [a, inactive, hidden, detached, b] =
+            [1, 2, 3, 4, 5].map(|id| add(&mut jwm, monitor, id, false));
+        jwm.state.monitors[monitor].sel = Some(a);
+        jwm.state.monitor_clients[monitor] = vec![a, inactive, hidden, detached, b];
+        jwm.state.clients[inactive].state.tags = 0;
+        jwm.state.clients[hidden].state.is_hidden = true;
+        jwm.state.clients[detached].mon = None;
+        for step in [1, -1] {
+            assert_eq!(jwm.adjacent_visible_client(step).unwrap(), Some(b));
+        }
+        jwm.movestack(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        assert_eq!(
+            jwm.state.monitor_clients[monitor],
+            [b, inactive, hidden, detached, a]
+        );
     }
 
     #[test]
