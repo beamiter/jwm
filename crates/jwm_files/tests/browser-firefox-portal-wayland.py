@@ -264,9 +264,10 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                                     assert cell.name not in found or found[cell.name]==i
                                     found[cell.name]=i
                     return (table,found) if len(found)==3 else None
-                def settled_table_and_rows():
+                def table_snapshot():
                     try:
-                        return table_and_rows()
+                        # A completed empty observation is not a failed read.
+                        return (table_and_rows(),)
                     except GLib.Error as err:
                         # GTK can replace a child while the read-only AT-SPI
                         # snapshot is traversed. Retry the entire observation
@@ -277,8 +278,12 @@ def main(root, out, broker, firefox, *, seat_context=fixture.display_session):
                             raise
                         print("Retrying chooser snapshot after AT-SPI child disappeared", flush=True)
                         return None
+                def settled_table_and_rows():
+                    snapshot = table_snapshot()
+                    return snapshot[0] if snapshot is not None else None
                 try:
-                    if table_and_rows() is None:
+                    initial, = desk.wait(table_snapshot, "initial readable GTK chooser table snapshot")
+                    if initial is None:
                         # Enter a folder only. Never pass any actual chosen file path to Gecko.
                         seat.key_after_browser_focus("ctrl+l")
                         def location_entry():
