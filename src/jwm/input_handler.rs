@@ -581,7 +581,7 @@ impl Jwm {
             std::time::Instant::now(),
         );
         let viewport = self.system_ui_viewport();
-        let content_scale = if self.features.system_ui.shell_hub_uses_output_scale() {
+        let content_scale = if self.features.system_ui.uses_output_scale() {
             backend.compositor_control_center_scale(viewport)
         } else {
             None
@@ -654,11 +654,11 @@ impl Jwm {
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
             }
+            let config = CONFIG.load();
+            let font = config.system_ui_font();
+            let pixels = crate::backend::compositor_font::ui_font_pixel_size(font);
             let [brightness_rail, volume_rail] = if self.features.system_ui.is_control_center() {
                 use crate::jwm::features::ControlKind;
-                let config = CONFIG.load();
-                let font = config.system_ui_font();
-                let pixels = crate::backend::compositor_font::ui_font_pixel_size(font);
                 [ControlKind::Brightness, ControlKind::Volume].map(|kind| {
                     self.features.system_ui.control_rail(
                         kind,
@@ -672,33 +672,30 @@ impl Jwm {
             } else {
                 [None; 2]
             };
-            let dnd_switch = if crate::backend::compositor_common::ui_theme::palette()
-                .glass
-                .is_some()
-            {
-                use crate::jwm::features::ControlKind;
-                (0..parts.items.len())
-                    .find(|&row| {
-                        self.features.system_ui.control_at_visible_row(row)
-                            == Some(ControlKind::DoNotDisturb)
-                    })
-                    .and_then(|row| {
-                        let config = CONFIG.load();
-                        let font = config.system_ui_font();
-                        let size = crate::backend::compositor_font::ui_font_pixel_size(font);
-                        let width =
-                            crate::jwm::features::system_ui::SystemUiState::dnd_label_width(
-                                &parts.items[row],
-                                |label| {
-                                    crate::backend::compositor_font::measure_ui_text_width(
-                                        label, font, size,
-                                    )
-                                },
-                            )?;
-                        Some((row, self.do_not_disturb, width))
-                    })
+            let switches = if self.features.system_ui.is_control_center() {
+                self.features
+                    .system_ui
+                    .toggle_switches(&parts.items, font, pixels)
             } else {
-                None
+                Vec::new()
+            };
+            let theme_swatches = if self.features.system_ui.is_theme_picker() {
+                self.features.system_ui.theme_swatches(
+                    &parts.items,
+                    config.ui_theme(),
+                    [0.08, 0.43, 0.94, 1.0],
+                    font,
+                    pixels,
+                )
+            } else {
+                Vec::new()
+            };
+            let section_rules = if self.features.system_ui.is_control_center() {
+                self.features
+                    .system_ui
+                    .section_rules(&parts.items, font, pixels)
+            } else {
+                Vec::new()
             };
             SystemUiOverlay {
                 title: parts.title,
@@ -757,9 +754,11 @@ impl Jwm {
                 touchpad_swipe_id: self.touchpad_switcher_id(),
                 query_selected: self.system_ui_query_replace,
                 scroll_drag_t: self.system_ui_scroll_drag_t,
-                dnd_switch,
+                switches,
                 brightness_rail,
                 volume_rail,
+                theme_swatches,
+                section_rules,
                 list_viewport: parts
                     .scroll
                     .and_then(|_| self.features.system_ui.list_viewport()),

@@ -9,7 +9,7 @@
 //! pruning frame ask for compositor frames.
 
 use crate::backend::api::OsdKind;
-use crate::backend::compositor_common::dynamic_island::IslandMotion;
+use crate::backend::compositor_common::dynamic_island::{IslandMotion, LevelSpring};
 use crate::backend::compositor_common::ui_theme;
 use std::time::{Duration, Instant};
 
@@ -306,6 +306,16 @@ fn sanitize_label(label: &str) -> String {
     out
 }
 
+fn same_slider_domain(a: &OsdKind, b: &OsdKind) -> bool {
+    matches!(
+        (a, b),
+        (
+            OsdKind::Volume | OsdKind::VolumeMuted,
+            OsdKind::Volume | OsdKind::VolumeMuted
+        ) | (OsdKind::Brightness, OsdKind::Brightness)
+    )
+}
+
 /// Single-slot OSD holder used by both compositors.
 #[derive(Debug, Default)]
 pub(crate) struct OsdSlot {
@@ -314,6 +324,9 @@ pub(crate) struct OsdSlot {
     /// compositor is what keeps a card that changes kind mid-flight — volume
     /// replaced by a wider media card — morphing rather than restarting.
     motion: IslandMotion,
+    /// Smooth spring for the slider bar fill between discrete volume/brightness
+    /// steps. Resets when the card expires or changes slider domain.
+    fill_spring: LevelSpring,
 }
 
 impl OsdSlot {
@@ -332,6 +345,9 @@ impl OsdSlot {
     fn show_labeled(&mut self, kind: OsdKind, percent: u8, label: Option<String>, now: Instant) {
         match &mut self.active {
             Some(osd) if !osd.expired(now) => {
+                if !same_slider_domain(&osd.kind, &kind) {
+                    self.fill_spring.reset();
+                }
                 osd.kind = kind;
                 osd.percent = percent;
                 osd.label = label;
@@ -341,6 +357,7 @@ impl OsdSlot {
                 // A card that fully expired earlier springs open again rather
                 // than resuming the geometry it died at.
                 self.motion.close();
+                self.fill_spring.reset();
                 self.active = Some(ActiveOsd {
                     kind,
                     percent,
@@ -358,6 +375,7 @@ impl OsdSlot {
         if self.active.as_ref().is_some_and(|osd| osd.expired(now)) {
             self.active = None;
             self.motion.close();
+            self.fill_spring.reset();
             true
         } else {
             false
@@ -369,16 +387,26 @@ impl OsdSlot {
         &mut self.motion
     }
 
-    /// Whether the open/morph spring is still travelling toward the current
-    /// card's size. The target is derived from the card itself — both
-    /// renderers advance the spring toward exactly
-    /// `(card_width(), OSD_CARD_HEIGHT)` — so a replacement that changed the
-    /// card's width (a volume slider swapping to a wider media card) reports
-    /// animating until the morph arrives, with no queued state of its own.
+    /// Advance and return the smoothed slider fill for the active OSD, or
+    /// `None` when the current kind carries no progress bar.
+    pub(crate) fn advance_fill(
+        &mut self,
+        now: Instant,
+        motion_enabled: bool,
+    ) -> Option<(f32, bool)> {
+        let target = self.active.as_ref()?.fill()?;
+        Some(self.fill_spring.sample(now, target, motion_enabled))
+    }
+
+    /// Whether the open/morph spring or slider fill spring is still travelling
+    /// toward the current card's target.
     pub(crate) fn spring_animating(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|osd| self.motion.animating(osd.card_width(), OSD_CARD_HEIGHT))
+        self.active.as_ref().is_some_and(|osd| {
+            self.motion.animating(osd.card_width(), OSD_CARD_HEIGHT)
+                || osd
+                    .fill()
+                    .is_some_and(|fill| self.fill_spring.animating(fill))
+        })
     }
 
     /// Whether the compositor owes the card frames right now: the envelope
@@ -815,5 +843,44 @@ mod tests {
         assert!(track[3] >= 2.0);
         let full = slider_bar([0.0, 0.0, SLIDER_CARD_WIDTH, OSD_CARD_HEIGHT], 0.5).unwrap();
         assert_eq!(full.0[3], OSD_BAR_H);
+    }
+
+    #[test]
+    fn osd_fill_spring_glides_within_domain_and_snaps_across_domains_or_reduced_motion() {
+        let t0 = Instant::now();
+        let mut slot = OsdSlot::default();
+        slot.show(OsdKind::Volume, 40, t0);
+        // First paint snaps cleanly to 40%.
+        let (first, moving) = slot.advance_fill(t0, true).unwrap();
+        assert!((first - 0.40).abs() < 1e-4);
+        assert!(!moving);
+
+        // Raising volume glides smoothly rather than jumping in one frame.
+        slot.show(OsdKind::Volume, 80, t0 + Duration::from_millis(16));
+        let (mid, moving) = slot
+            .advance_fill(t0 + Duration::from_millis(48), true)
+            .unwrap();
+        assert!(
+            mid > 0.40 && mid < 0.80,
+            "expected mid-flight fill, got {mid}"
+        );
+        assert!(moving);
+        assert!(slot.spring_animating());
+
+        // Switching to Brightness snaps cleanly instead of sliding from Volume's level.
+        slot.show(OsdKind::Brightness, 20, t0 + Duration::from_millis(64));
+        let (bright, moving) = slot
+            .advance_fill(t0 + Duration::from_millis(64), true)
+            .unwrap();
+        assert!((bright - 0.20).abs() < 1e-4);
+        assert!(!moving);
+
+        // Reduced motion always snaps immediately.
+        slot.show(OsdKind::Brightness, 90, t0 + Duration::from_millis(80));
+        let (snapped, moving) = slot
+            .advance_fill(t0 + Duration::from_millis(80), false)
+            .unwrap();
+        assert!((snapped - 0.90).abs() < 1e-4);
+        assert!(!moving);
     }
 }

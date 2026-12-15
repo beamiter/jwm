@@ -1285,7 +1285,7 @@ pub struct SystemUiOverlay {
     /// virtual screen. Locked overlays always ignore this field and use the
     /// full screen, preserving the lock's security boundary.
     pub viewport: SystemUiViewport,
-    /// Effective output scale for unlocked Shell Hub contents, or legacy 1×.
+    /// Effective output scale for unlocked system-UI card panels, or legacy 1×.
     pub content_scale: Option<f32>,
     /// Set by the layout picker, which is drawn as a film strip of layout
     /// thumbnails instead of the list card.
@@ -1310,15 +1310,48 @@ pub struct SystemUiOverlay {
     /// While the pointer is dragging the list scroll track, the thumb sits
     /// at this `0..=1` fraction instead of at the windowed-list position.
     pub scroll_drag_t: Option<f32>,
-    /// Visual row, authoritative state and measured label width for DND.
-    pub dnd_switch: Option<(usize, bool, u32)>,
+    /// Native pill toggle switches (Night Light, Do Not Disturb, Caffeine).
+    pub switches: Vec<SystemUiSwitch>,
     /// Visual-only brightness rail; pointer mapping stays with the original row.
     pub brightness_rail: Option<SystemUiControlRail>,
     /// Visual-only volume rail, sharing the original row's hit span.
     pub volume_rail: Option<SystemUiControlRail>,
+    /// Mini palette swatches rendered on Theme picker rows.
+    pub theme_swatches: Vec<SystemUiThemeSwatch>,
+    /// Subtle horizontal hairlines extending to the right of section headings.
+    pub section_rules: Vec<SystemUiSectionRule>,
     /// A fractional first row plus one guard row for continuous list scrolling.
     /// Appended status/prompt rows stay below this scrolling region.
     pub list_viewport: Option<SystemUiListViewport>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemUiSwitch {
+    /// Stable compositor spring slot (`0` = Night Light, `1` = Do Not Disturb, `2` = Caffeine).
+    pub slot: u8,
+    /// Visible row in `items`.
+    pub row: usize,
+    /// Authoritative on/off state.
+    pub on: bool,
+    /// Horizontal `[start, width]` pixel span of the `[ on ]`/`[ off ]` text badge.
+    pub span: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemUiThemeSwatch {
+    pub row: usize,
+    pub label_width: u32,
+    pub surface: [f32; 4],
+    pub accent: [f32; 4],
+    pub ink: [f32; 4],
+    pub is_glass: bool,
+    pub is_current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemUiSectionRule {
+    pub row: usize,
+    pub label_width: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

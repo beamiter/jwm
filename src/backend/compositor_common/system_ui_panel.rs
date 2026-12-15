@@ -302,6 +302,13 @@ pub(crate) struct ControlGlass {
     pub(crate) ink_cutout: Rect,
 }
 
+/// Pill switch track and the `[ on ]`/`[ off ]` text cutout it replaces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ToggleSwitchGlass {
+    pub(crate) track: Rect,
+    pub(crate) ink_cutout: Rect,
+}
+
 /// Keep the surrounding text and any inherited clip; only this row's rail
 /// becomes native geometry. For all other rows this remains a single draw.
 fn exclude_rail_ink(outer: Rect, mask: Rect) -> [Option<Rect>; 4] {
@@ -318,37 +325,33 @@ fn exclude_rail_ink(outer: Rect, mask: Rect) -> [Option<Rect>; 4] {
     .map(|rect| (rect[2] > 0.0 && rect[3] > 0.0).then_some(rect))
 }
 
-/// At most two rails. No rail in this texture pass means one unchanged draw.
+/// Subtract any active slider/switch text cutouts from the items pass.
+/// No cutout intersecting this pass keeps a single unchanged draw.
 pub(crate) fn control_text_clips(
     texture: Rect,
     clip: Option<Rect>,
-    cutouts: [Option<Rect>; 2],
+    cutouts: impl IntoIterator<Item = Option<Rect>>,
 ) -> impl Iterator<Item = Option<Rect>> {
     let outer = clip.unwrap_or(texture);
-    let mut visible = [None; 16];
-    let mut count = 1;
-    if cutouts
+    let active: Vec<Rect> = cutouts
         .into_iter()
         .flatten()
-        .any(|mask| clip_rect(mask, outer).is_some())
-    {
-        visible[0] = Some(Some(outer));
-        for mask in cutouts.into_iter().flatten() {
-            let mut next = [None; 16];
-            let mut used = 0;
-            for region in visible.into_iter().take(count).flatten().flatten() {
-                for rect in exclude_rail_ink(region, mask).into_iter().flatten() {
-                    next[used] = Some(Some(rect));
-                    used += 1;
-                }
-            }
-            visible = next;
-            count = used;
-        }
-    } else {
-        visible[0] = Some(clip);
+        .filter(|mask| clip_rect(*mask, outer).is_some())
+        .collect();
+    if active.is_empty() {
+        return vec![clip].into_iter();
     }
-    visible.into_iter().take(count).flatten()
+    let mut visible = vec![Some(outer)];
+    for mask in active {
+        let mut next = Vec::with_capacity(visible.len() + 3);
+        for region in visible.into_iter().flatten() {
+            for rect in exclude_rail_ink(region, mask).into_iter().flatten() {
+                next.push(Some(rect));
+            }
+        }
+        visible = next;
+    }
+    visible.into_iter()
 }
 
 impl PanelContents {
@@ -368,6 +371,7 @@ impl PanelContents {
     }
 
     /// Add a decorative switch only within a complete visible label row.
+    #[cfg(test)]
     pub(crate) fn dnd_track(&self, card: Rect, row: usize, text_width: u32) -> Option<Rect> {
         let (origin, clip) = self.row_origin(row)?;
         let row_y = origin[1] + TEXT_PAD + row as f32 * self.row_height;
@@ -391,12 +395,173 @@ impl PanelContents {
         Some(track)
     }
 
+    /// Replace a binary toggle's `[ on ]`/`[ off ]` text badge with a crisp
+    /// right-aligned native pill switch. Clipped or narrow rows fall back to
+    /// the original text intact.
+    pub(crate) fn toggle_switch_glass(
+        &self,
+        card: Rect,
+        switch: crate::backend::api::SystemUiSwitch,
+    ) -> Option<ToggleSwitchGlass> {
+        let (origin, clip) = self.row_origin(switch.row)?;
+        let [start, width] = switch.span;
+        if !(start.is_finite() && width.is_finite() && start > 0.0 && width >= 12.0) {
+            return None;
+        }
+        const WIDTH: f32 = 34.0;
+        const HEIGHT: f32 = 17.0;
+        if self.row_height < HEIGHT {
+            return None;
+        }
+        let row_y = origin[1] + TEXT_PAD + switch.row as f32 * self.row_height;
+        let badge_x = origin[0] + start;
+        let left = (badge_x - 1.0).floor();
+        let right = (badge_x + width + 1.0).ceil();
+        let top = row_y.round() - 1.0;
+        let bottom = (row_y + self.row_height).round();
+        let admitted_ink = [left, top, right - left, bottom - top];
+        if !admitted_ink.into_iter().all(f32::is_finite)
+            || clip_rect(admitted_ink, card) != Some(admitted_ink)
+            || clip.is_some_and(|bounds| clip_rect(admitted_ink, bounds) != Some(admitted_ink))
+        {
+            return None;
+        }
+        // Align all Quick Settings switches to one crisp right column inside
+        // the card, leaving extra breathing room when a scrollbar is present.
+        let right_inset = card_pad(card[2]).max(18.0)
+            + if self.scroll_track.is_some() {
+                8.0
+            } else {
+                0.0
+            };
+        let ideal_x = card[0] + card[2] - right_inset - WIDTH;
+        let track_x = if ideal_x >= badge_x {
+            ideal_x
+        } else if width >= WIDTH {
+            badge_x + (width - WIDTH) * 0.5
+        } else {
+            return None;
+        };
+        let track = [
+            track_x.round(),
+            (row_y + (self.row_height - HEIGHT) * 0.5).round(),
+            WIDTH,
+            HEIGHT,
+        ];
+        if !track.into_iter().all(f32::is_finite)
+            || clip_rect(track, card) != Some(track)
+            || clip.is_some_and(|bounds| {
+                let full_row = [track[0], row_y, WIDTH, self.row_height];
+                clip_rect(full_row, bounds) != Some(full_row)
+            })
+        {
+            return None;
+        }
+        let compact_bleed = if self.row_height < 18.0 { 2.0 } else { 0.0 };
+        let extended = [left, top, right - left, bottom - top + compact_bleed];
+        let ink_cutout = clip_rect(extended, card)
+            .and_then(|mask| clip.map_or(Some(mask), |bounds| clip_rect(mask, bounds)))?;
+        Some(ToggleSwitchGlass { track, ink_cutout })
+    }
+
+    /// Right-aligned mini palette swatch pill for a Theme picker row.
+    pub(crate) fn theme_swatch_rect(
+        &self,
+        card: Rect,
+        row: usize,
+        text_width: u32,
+    ) -> Option<Rect> {
+        let (origin, clip) = self.row_origin(row)?;
+        const WIDTH: f32 = 38.0;
+        const HEIGHT: f32 = 14.0;
+        if self.row_height < HEIGHT + 2.0 {
+            return None;
+        }
+        let row_y = origin[1] + TEXT_PAD + row as f32 * self.row_height;
+        let right_inset = card_pad(card[2]).max(18.0)
+            + if self.scroll_track.is_some() {
+                8.0
+            } else {
+                0.0
+            };
+        let x = (card[0] + card[2] - right_inset - WIDTH).round();
+        let label_end = origin[0] + text_width as f32 + 12.0;
+        if x < label_end {
+            return None;
+        }
+        let rect = [
+            x,
+            (row_y + (self.row_height - HEIGHT) * 0.5).round(),
+            WIDTH,
+            HEIGHT,
+        ];
+        if !rect.into_iter().all(f32::is_finite)
+            || clip_rect(rect, card) != Some(rect)
+            || clip.is_some_and(|bounds| {
+                let full_row = [rect[0], row_y, WIDTH, self.row_height];
+                clip_rect(full_row, bounds) != Some(full_row)
+            })
+        {
+            return None;
+        }
+        Some(rect)
+    }
+
+    /// Subtle horizontal hairline extending to the right of a section heading.
+    pub(crate) fn section_rule_rect(
+        &self,
+        card: Rect,
+        row: usize,
+        label_width: u32,
+    ) -> Option<Rect> {
+        let (origin, clip) = self.row_origin(row)?;
+        let row_y = origin[1] + TEXT_PAD + row as f32 * self.row_height;
+        let right_inset = card_pad(card[2]).max(18.0)
+            + if self.scroll_track.is_some() {
+                8.0
+            } else {
+                0.0
+            };
+        let x = (origin[0] + label_width as f32 + 12.0).round();
+        let right = (card[0] + card[2] - right_inset).round();
+        let width = right - x;
+        if !(width.is_finite() && width >= 24.0) || self.row_height < 10.0 {
+            return None;
+        }
+        let y = (row_y + self.row_height * 0.5).round();
+        let rect = [x, y, width, 1.0];
+        if !rect.into_iter().all(f32::is_finite)
+            || clip_rect(rect, card) != Some(rect)
+            || clip.is_some_and(|bounds| {
+                let full_row = [x, row_y, width, self.row_height];
+                clip_rect(full_row, bounds) != Some(full_row)
+            })
+        {
+            return None;
+        }
+        Some(rect)
+    }
+
     /// A guard or partially clipped row keeps its text rail. Do not replace
     /// any ink until a complete visual control can fit inside the panel.
+    #[cfg(test)]
     pub(crate) fn control_glass(
         &self,
         card: Rect,
         rail: crate::backend::api::SystemUiControlRail,
+        motion_enabled: bool,
+    ) -> Option<ControlGlass> {
+        let level = f32::from(rail.percent.min(100)) / 100.0;
+        self.control_glass_at_level(card, rail, level, motion_enabled)
+    }
+
+    /// Same geometry as [`Self::control_glass`] driven by a smoothed `0..=1`
+    /// spring level instead of jumping directly to `rail.percent`.
+    pub(crate) fn control_glass_at_level(
+        &self,
+        card: Rect,
+        rail: crate::backend::api::SystemUiControlRail,
+        level: f32,
         motion_enabled: bool,
     ) -> Option<ControlGlass> {
         let (origin, clip) = self.row_origin(rail.row)?;
@@ -425,7 +590,11 @@ impl PanelContents {
         let extended = [left, top, right - left, bottom - top + compact_bleed];
         let ink_cutout = clip_rect(extended, card)
             .and_then(|mask| clip.map_or(Some(mask), |bounds| clip_rect(mask, bounds)))?;
-        let level = f32::from(rail.percent.min(100)) / 100.0;
+        let level = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let center_y = (row_y + self.row_height * 0.5).round();
         let fill = width * level;
         let size = if rail.pressed && motion_enabled {
@@ -596,6 +765,99 @@ fn two_control_rail_masks_respect_neighbors_and_remain_bounded() {
         control_text_clips(clip, None, [None, None]).collect::<Vec<_>>(),
         [None]
     );
+}
+
+#[test]
+fn toggle_switches_align_to_one_column_and_mask_five_controls_cleanly() {
+    use crate::backend::api::SystemUiSwitch;
+
+    let layout = PanelContents {
+        items: Some([20.0, 20.0]),
+        row_height: 20.0,
+        ..PanelContents::default()
+    };
+    let card = [10.0, 10.0, 320.0, 180.0];
+    let s0 = layout
+        .toggle_switch_glass(
+            card,
+            SystemUiSwitch {
+                slot: 0,
+                row: 0,
+                on: true,
+                span: [180.0, 42.0],
+            },
+        )
+        .unwrap();
+    let s1 = layout
+        .toggle_switch_glass(
+            card,
+            SystemUiSwitch {
+                slot: 1,
+                row: 1,
+                on: false,
+                span: [200.0, 46.0],
+            },
+        )
+        .unwrap();
+    let s2 = layout
+        .toggle_switch_glass(
+            card,
+            SystemUiSwitch {
+                slot: 2,
+                row: 2,
+                on: true,
+                span: [170.0, 42.0],
+            },
+        )
+        .unwrap();
+    // All three switches share the exact same right-aligned track column.
+    assert_eq!(s0.track[0], s1.track[0]);
+    assert_eq!(s1.track[0], s2.track[0]);
+    assert_eq!(s0.track[2..], [34.0, 17.0]);
+
+    // Five simultaneous cutouts (2 rails + 3 switches) partition cleanly with exact area.
+    let clip = [0.0, 0.0, 320.0, 160.0];
+    let masks = [
+        Some([80.0, 10.0, 120.0, 18.0]),
+        Some([80.0, 34.0, 120.0, 18.0]),
+        Some(s0.ink_cutout),
+        Some(s1.ink_cutout),
+        Some(s2.ink_cutout),
+    ];
+    let passes: Vec<Rect> = control_text_clips(clip, Some(clip), masks)
+        .flatten()
+        .collect();
+    assert!(!passes.is_empty());
+    for rect in &passes {
+        assert_eq!(clip_rect(*rect, clip), Some(*rect));
+        assert!(
+            masks
+                .into_iter()
+                .flatten()
+                .all(|mask| clip_rect(*rect, mask).is_none())
+        );
+    }
+}
+
+#[test]
+fn theme_swatch_and_section_rule_stay_clear_of_labels_and_card_edges() {
+    let layout = PanelContents {
+        items: Some([20.0, 20.0]),
+        row_height: 20.0,
+        ..PanelContents::default()
+    };
+    let card = [10.0, 10.0, 320.0, 120.0];
+    let swatch = layout.theme_swatch_rect(card, 0, 120).unwrap();
+    assert_eq!(swatch[2..], [38.0, 14.0]);
+    assert!(swatch[0] >= 20.0 + 120.0 + 12.0);
+    assert!(swatch[0] + swatch[2] <= card[0] + card[2] - 18.0 + 0.5);
+    assert!(layout.theme_swatch_rect(card, 0, 260).is_none());
+
+    let rule = layout.section_rule_rect(card, 1, 90).unwrap();
+    assert_eq!(rule[3], 1.0);
+    assert!(rule[0] >= 20.0 + 90.0 + 12.0);
+    assert!(rule[2] >= 24.0);
+    assert!(layout.section_rule_rect(card, 1, 280).is_none());
 }
 
 #[must_use]

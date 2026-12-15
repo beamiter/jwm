@@ -3759,6 +3759,7 @@ impl SystemUiState {
     }
 
     /// State changes must not reposition the accessory in a proportional font.
+    #[cfg(test)]
     pub(crate) fn dnd_label_width(row: &str, mut measure: impl FnMut(&str) -> u32) -> Option<u32> {
         let (label, state) = row.rsplit_once('[')?;
         if state != " on ]" && state != " off ]" {
@@ -3768,6 +3769,147 @@ impl SystemUiState {
         let measure_on = measure(&Self::dnd_text(label, true));
         let measure_off = measure(&Self::dnd_text(label, false));
         Some(measure_on.max(measure_off))
+    }
+
+    /// Measure the exact `[start, width]` pixel span of a trailing `[ on ]` or
+    /// `[ off ]` badge inside a binary Quick Settings row texture.
+    pub(crate) fn toggle_badge_span(
+        row: &str,
+        mut measure: impl FnMut(&str) -> u32,
+    ) -> Option<[f32; 2]> {
+        let (prefix, state) = row.rsplit_once('[')?;
+        if state != " on ]" && state != " off ]" {
+            return None;
+        }
+        let prefix_w = measure(prefix) as f32;
+        let total_w = measure(row) as f32;
+        let start = (prefix_w - TEXT_PAD).max(0.0);
+        let width = (total_w - prefix_w).max(0.0);
+        (start > 0.0 && width >= 12.0).then_some([start, width])
+    }
+
+    /// Collect all visible binary toggle switches (`NightLight`, `DoNotDisturb`,
+    /// `Caffeine`) for native pill rendering.
+    pub(crate) fn toggle_switches(
+        &self,
+        items: &[String],
+        font_description: &str,
+        pixel_size: f32,
+    ) -> Vec<crate::backend::api::SystemUiSwitch> {
+        let Self::ControlCenter { entries, .. } = self else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(3);
+        for (row, text) in items.iter().enumerate() {
+            let Some(target) = self.visible_row_target(row) else {
+                continue;
+            };
+            let Some(entry) = entries.get(target) else {
+                continue;
+            };
+            let slot = match entry.kind {
+                ControlKind::NightLight => 0,
+                ControlKind::DoNotDisturb => 1,
+                ControlKind::Caffeine => 2,
+                _ => continue,
+            };
+            let Some(span) = Self::toggle_badge_span(text, |s| {
+                crate::backend::compositor_font::measure_ui_text_width(
+                    s,
+                    font_description,
+                    pixel_size,
+                )
+            }) else {
+                continue;
+            };
+            out.push(crate::backend::api::SystemUiSwitch {
+                slot,
+                row,
+                on: entry.enabled,
+                span,
+            });
+        }
+        out
+    }
+
+    /// Collect mini palette preview swatches for visible Theme picker rows.
+    pub(crate) fn theme_swatches(
+        &self,
+        items: &[String],
+        current_theme: &str,
+        default_accent: [f32; 4],
+        font_description: &str,
+        pixel_size: f32,
+    ) -> Vec<crate::backend::api::SystemUiThemeSwatch> {
+        let Self::ListPanel {
+            kind: ListKind::Theme,
+            rows,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(crate::config::KNOWN_UI_THEMES.len());
+        for (visual_row, text) in items.iter().enumerate() {
+            let Some(target) = self.visible_row_target(visual_row) else {
+                continue;
+            };
+            let Some(row) = rows.get(target) else {
+                continue;
+            };
+            if !crate::config::KNOWN_UI_THEMES.contains(&row.key.as_str()) {
+                continue;
+            }
+            let theme_id =
+                crate::backend::compositor_common::ui_theme::UiTheme::from_config(&row.key);
+            let palette = theme_id.palette();
+            let label_width = crate::backend::compositor_font::measure_ui_text_width(
+                text,
+                font_description,
+                pixel_size,
+            );
+            out.push(crate::backend::api::SystemUiThemeSwatch {
+                row: visual_row,
+                label_width,
+                surface: palette.swatch_surface(),
+                accent: palette.swatch_accent(theme_id, default_accent),
+                ink: crate::backend::compositor_common::ui_theme::UiPalette::ink(
+                    palette.item_ink,
+                    0.85,
+                ),
+                is_glass: palette.glass.is_some(),
+                is_current: row.key == current_theme,
+            });
+        }
+        out
+    }
+
+    /// Collect horizontal section-header rules for visible Shell Hub headings.
+    pub(crate) fn section_rules(
+        &self,
+        items: &[String],
+        font_description: &str,
+        pixel_size: f32,
+    ) -> Vec<crate::backend::api::SystemUiSectionRule> {
+        let Self::ControlCenter {
+            shell_hub: true, ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (row, text) in items.iter().enumerate() {
+            if self.visible_row_target(row).is_some() || !text.starts_with("  \u{2500}\u{2500} ") {
+                continue;
+            }
+            let label_width = crate::backend::compositor_font::measure_ui_text_width(
+                text,
+                font_description,
+                pixel_size,
+            );
+            out.push(crate::backend::api::SystemUiSectionRule { row, label_width });
+        }
+        out
     }
 
     fn dnd_text(label: &str, enabled: bool) -> String {
@@ -4022,6 +4164,17 @@ impl SystemUiState {
                 entry.enabled = enabled;
             }
         }
+    }
+
+    /// Whether any unlocked card-based system UI panel is active and eligible
+    /// for per-output HiDPI presentation scaling. Lock screens, the layout
+    /// filmstrip, and the tags overview keep their own physical geometry.
+    #[must_use]
+    pub(crate) fn uses_output_scale(&self) -> bool {
+        self.is_active()
+            && !self.is_locked()
+            && self.layout_picker().is_none()
+            && self.tags_overview().is_none()
     }
 
     /// Whether the control center is the panel on screen.
@@ -12706,5 +12859,53 @@ Keywords=action-only;
         );
         assert_eq!(parts.items[1], format!("{}  mpv", '\u{f192}'));
         assert_eq!(panel.selected_media_player(), Some("mpv"));
+    }
+
+    #[test]
+    fn quick_settings_switches_section_rules_and_theme_swatches_populate_cleanly() {
+        let hub = SystemUiState::control_center(&ControlCenterInputs {
+            shell_hub: true,
+            night_light: true,
+            do_not_disturb: false,
+            idle_inhibited: true,
+            ..Default::default()
+        });
+        assert!(hub.uses_output_scale());
+        let parts = hub.overlay_parts();
+        let switches = hub.toggle_switches(&parts.items, "DejaVu Sans 11", 15.0);
+        let slots: Vec<(u8, bool)> = switches.iter().map(|s| (s.slot, s.on)).collect();
+        assert!(
+            slots.contains(&(0, true)),
+            "Night Light switch missing: {slots:?}"
+        );
+        assert!(slots.contains(&(1, false)), "DND switch missing: {slots:?}");
+        assert!(
+            slots.contains(&(2, true)),
+            "Caffeine switch missing: {slots:?}"
+        );
+        assert!(
+            switches
+                .iter()
+                .all(|s| s.span[0] > 0.0 && s.span[1] >= 12.0)
+        );
+
+        let rules = hub.section_rules(&parts.items, "DejaVu Sans 11", 15.0);
+        assert!(!rules.is_empty(), "Shell Hub should expose section rules");
+
+        let picker = SystemUiState::theme_picker("aurora");
+        assert!(picker.uses_output_scale());
+        let theme_parts = picker.overlay_parts();
+        let swatches = picker.theme_swatches(
+            &theme_parts.items,
+            "aurora",
+            [0.08, 0.43, 0.94, 1.0],
+            "DejaVu Sans 11",
+            15.0,
+        );
+        assert_eq!(swatches.len(), crate::config::KNOWN_UI_THEMES.len());
+        assert_eq!(swatches.iter().filter(|s| s.is_current).count(), 1);
+
+        let locked = SystemUiState::lock();
+        assert!(!locked.uses_output_scale());
     }
 }

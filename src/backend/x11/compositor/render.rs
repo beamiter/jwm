@@ -3255,12 +3255,13 @@ impl<C: CompositorConnection> Compositor<C> {
             );
 
             if let Some([fx, fy, fw, fh]) = layout.query_field {
+                let q_radius = panel::query_radius(fh);
                 self.sysui_fill_rounded(
                     fx,
                     fy,
                     fw,
                     fh,
-                    panel::query_radius(fh),
+                    q_radius,
                     UiPalette::faded(
                         panel::query_field_fill(
                             ui.field,
@@ -3271,6 +3272,12 @@ impl<C: CompositorConnection> Compositor<C> {
                         content_a,
                     ),
                 );
+                let field_border = if overlay.query_selected {
+                    [accent[0], accent[1], accent[2], 0.55 * content_a]
+                } else {
+                    UiPalette::ink(ui.hint_ink, 0.25 * content_a)
+                };
+                self.sysui_stroke_rounded(fx, fy, fw, fh, q_radius, 1.0, field_border);
             }
             // A spring may cross the viewport edge between two clipped row
             // targets. Clip the actual highlight draw as well as its target.
@@ -3327,17 +3334,32 @@ impl<C: CompositorConnection> Compositor<C> {
                 if self.system_ui_highlight.animating(target) {
                     self.needs_render = true;
                 }
+                let pill_radius = panel::selection_radius(pill[3]);
                 self.sysui_fill_rounded(
                     pill[0],
                     pill[1],
                     pill[2],
                     pill[3],
-                    panel::selection_radius(pill[3]),
+                    pill_radius,
                     [
                         accent[0],
                         accent[1],
                         accent[2],
                         ui.selection_alpha * content_a,
+                    ],
+                );
+                self.sysui_stroke_rounded(
+                    pill[0],
+                    pill[1],
+                    pill[2],
+                    pill[3],
+                    pill_radius,
+                    1.0,
+                    [
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        (ui.selection_alpha * 1.45).min(0.62) * content_a,
                     ],
                 );
             }
@@ -3377,78 +3399,170 @@ impl<C: CompositorConnection> Compositor<C> {
                     UiPalette::ink(ui.item_ink, 0.55 * content_a),
                 );
             }
-            let dnd_state = overlay.dnd_switch.filter(|_| {
-                !overlay.locked && ui.glass.is_some() && (solid || self.glass_backdrop.is_some())
-            });
-            let dnd_track = dnd_state.and_then(|(row, _, text_width)| {
-                layout.dnd_track([x, y, panel_w, panel_h], row, text_width)
-            });
-            // Scrolling may clip the track for one frame. Advance state
-            // independently so a newly focused row does not restart or snap.
-            let dnd_frame = dnd_state.map(|(_, on, _)| {
-                let (progress, moving) =
-                    self.system_ui_dnd_slide
-                        .sample(std::time::Instant::now(), on, motion_enabled);
-                (on, progress, moving)
-            });
-            if let (Some([sx, sy, sw, sh]), Some((on, progress, moving))) = (dnd_track, dnd_frame) {
-                self.needs_render |= moving;
-                self.sysui_fill_rounded(
-                    sx,
-                    sy,
-                    sw,
-                    sh,
-                    sh * 0.5,
-                    UiPalette::faded(
-                        if on {
-                            [accent[0], accent[1], accent[2], 0.72]
-                        } else {
-                            ui.track
-                        },
-                        content_a,
-                    ),
-                );
-                let size = sh - 4.0;
-                let knob_x = sx + 2.0 + progress * (sw - size - 4.0);
-                if let Some(mut lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 }) {
-                    if solid {
-                        lens.glass = None;
+            // Subtle horizontal hairlines beside Shell Hub section headings.
+            if !overlay.locked {
+                for rule in &overlay.section_rules {
+                    if let Some([rx, ry, rw, rh]) = layout.section_rule_rect(
+                        [x, y, panel_w, panel_h],
+                        rule.row,
+                        rule.label_width,
+                    ) {
+                        self.sysui_fill_rounded(
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            0.0,
+                            UiPalette::ink(ui.hint_ink, 0.26 * content_a),
+                        );
                     }
-                    self.ui_fill_surface(
+                }
+                // Mini live palette swatches on Theme picker rows.
+                for swatch in &overlay.theme_swatches {
+                    if let Some([sx, sy, sw, sh]) = layout.theme_swatch_rect(
+                        [x, y, panel_w, panel_h],
+                        swatch.row,
+                        swatch.label_width,
+                    ) {
+                        self.sysui_fill_rounded(
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            sh * 0.5,
+                            UiPalette::faded(swatch.surface, content_a),
+                        );
+                        if swatch.is_glass {
+                            self.sysui_fill_rounded(
+                                sx + 5.0,
+                                sy + 2.0,
+                                (sw - 10.0).max(0.0),
+                                1.5,
+                                0.75,
+                                [1.0, 1.0, 1.0, 0.30 * content_a],
+                            );
+                        }
+                        self.sysui_fill_rounded(
+                            sx + 4.5,
+                            sy + (sh - 6.0) * 0.5,
+                            6.0,
+                            6.0,
+                            3.0,
+                            UiPalette::faded(swatch.accent, content_a),
+                        );
+                        self.sysui_fill_rounded(
+                            sx + 14.0,
+                            sy + (sh - 2.5) * 0.5,
+                            (sw - 19.5).max(0.0),
+                            2.5,
+                            1.25,
+                            UiPalette::faded(swatch.ink, content_a),
+                        );
+                        let (ring_w, ring_color) = if swatch.is_current {
+                            (1.5, UiPalette::faded(swatch.accent, content_a))
+                        } else {
+                            (1.0, UiPalette::ink(ui.hint_ink, 0.42 * content_a))
+                        };
+                        self.sysui_stroke_rounded(sx, sy, sw, sh, sh * 0.5, ring_w, ring_color);
+                    }
+                }
+            }
+            // Unified native toggle switches for Night Light, Do Not Disturb,
+            // and Caffeine across all themes (glass lens on Glass themes, crisp
+            // elevated pill thumb on flat themes and solid mode).
+            let mut switch_cutouts = [None; 3];
+            let mut switch_seen = [false; 3];
+            if !overlay.locked {
+                let now = std::time::Instant::now();
+                let use_glass_thumb = !solid && ui.glass.is_some() && self.glass_backdrop.is_some();
+                for switch in &overlay.switches {
+                    let slot = usize::from(switch.slot);
+                    if slot >= self.system_ui_switches.len() {
+                        continue;
+                    }
+                    switch_seen[slot] = true;
+                    let (progress, moving) =
+                        self.system_ui_switches[slot].sample(now, switch.on, motion_enabled);
+                    let Some(geom) = layout.toggle_switch_glass([x, y, panel_w, panel_h], *switch)
+                    else {
+                        continue;
+                    };
+                    self.needs_render |= moving;
+                    switch_cutouts[slot] = Some(geom.ink_cutout);
+                    let [sx, sy, sw, sh] = geom.track;
+                    self.gl.use_program(Some(self.border_program));
+                    self.gl.uniform_matrix_4_f32_slice(
+                        self.border_uniforms.projection.as_ref(),
+                        false,
                         proj,
-                        &lens,
-                        knob_x,
-                        sy + 2.0,
+                    );
+                    self.sysui_fill_rounded(
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        sh * 0.5,
+                        UiPalette::faded(ui.switch_track_fill(accent, progress), content_a),
+                    );
+                    let size = sh - 4.0;
+                    let knob_x = sx + 2.0 + progress * (sw - size - 4.0);
+                    let (edge_x, edge_y) = if moving {
+                        (knob_x, sy + 2.0)
+                    } else {
+                        (knob_x.round(), (sy + 2.0).round())
+                    };
+                    if use_glass_thumb
+                        && let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 })
+                    {
+                        self.ui_fill_surface(
+                            proj,
+                            &lens,
+                            knob_x,
+                            sy + 2.0,
+                            size,
+                            size,
+                            size * 0.5,
+                            ui.panel,
+                            content_a * 0.58,
+                        );
+                        self.gl.use_program(Some(self.border_program));
+                        self.gl.uniform_matrix_4_f32_slice(
+                            self.border_uniforms.projection.as_ref(),
+                            false,
+                            proj,
+                        );
+                    } else {
+                        self.sysui_fill_rounded(
+                            edge_x,
+                            edge_y,
+                            size,
+                            size,
+                            size * 0.5,
+                            UiPalette::faded(ui.control_thumb_fill(), content_a),
+                        );
+                    }
+                    self.sysui_stroke_rounded(
+                        edge_x,
+                        edge_y,
                         size,
                         size,
                         size * 0.5,
-                        ui.panel,
-                        content_a * 0.58,
+                        if use_glass_thumb { 1.6 } else { 1.1 },
+                        UiPalette::faded(ui.dnd_thumb_edge(switch.on), content_a),
                     );
+                    if switch.slot == 1 {
+                        log::debug!(
+                            target: "ui_frame_trace",
+                            "dnd_switch on={} x={sx} y={sy} w={sw} h={sh} progress={progress}",
+                            switch.on,
+                        );
+                    }
                 }
-                // Do not let subpixel settling make a static high contrast
-                // perimeter shimmer. Keep continuous motion during the spring.
-                let (edge_x, edge_y) = if moving {
-                    (knob_x, sy + 2.0)
-                } else {
-                    (knob_x.round(), (sy + 2.0).round())
-                };
-                self.sysui_stroke_rounded(
-                    edge_x,
-                    edge_y,
-                    size,
-                    size,
-                    size * 0.5,
-                    1.6,
-                    UiPalette::faded(ui.dnd_thumb_edge(on), content_a),
-                );
-
-                log::debug!(
-                    target: "ui_frame_trace",
-                    "dnd_switch on={on} x={sx} y={sy} w={sw} h={sh} progress={progress}",
-                );
-            } else if dnd_state.is_none() {
-                self.system_ui_dnd_slide = Default::default();
+            }
+            for (slot, seen) in switch_seen.into_iter().enumerate() {
+                if !seen {
+                    self.system_ui_switches[slot].reset();
+                }
             }
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
@@ -3511,21 +3625,46 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
 
-            // These rails borrow the panel's scene sample. No control
-            // adds a capture, changes its pointer span, or paints clipped rows.
-            let controls = [overlay.brightness_rail, overlay.volume_rail].map(|rail| {
-                if overlay.locked || (!solid && self.glass_backdrop.is_none()) {
-                    return None;
+            // Native slider rails across all themes. Glass themes use the
+            // captured scene lens; flat themes and solid mode use a crisp
+            // elevated circular thumb. Keyboard/wheel steps spring smoothly,
+            // while pointer dragging tracks without lag.
+            let now = std::time::Instant::now();
+            let use_glass_controls = !solid && ui.glass.is_some() && self.glass_backdrop.is_some();
+            let mut controls = [None, None];
+            for (index, rail) in [overlay.brightness_rail, overlay.volume_rail]
+                .into_iter()
+                .enumerate()
+            {
+                if overlay.locked {
+                    self.system_ui_rail_springs[index].reset();
+                    continue;
                 }
-                let rail = rail?;
-                let geom = layout.control_glass([x, y, panel_w, panel_h], rail, motion_enabled)?;
+                let Some(rail) = rail else {
+                    self.system_ui_rail_springs[index].reset();
+                    continue;
+                };
+                let target_level = f32::from(rail.percent.min(100)) / 100.0;
+                let (level, moving) = self.system_ui_rail_springs[index].sample(
+                    now,
+                    target_level,
+                    motion_enabled && !rail.pressed,
+                );
+                let Some(geom) = layout.control_glass_at_level(
+                    [x, y, panel_w, panel_h],
+                    rail,
+                    level,
+                    motion_enabled,
+                ) else {
+                    continue;
+                };
+                self.needs_render |= moving;
                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
-                let mut lens = ui.control_lens(geom.thumb[2], pressure)?;
-                if solid {
-                    lens.glass = None;
-                }
-                Some((geom, lens))
-            });
+                let lens = use_glass_controls
+                    .then(|| ui.control_lens(geom.thumb[2], pressure))
+                    .flatten();
+                controls[index] = Some((geom, lens));
+            }
             for (geom, lens) in controls.iter().flatten() {
                 self.gl.use_program(Some(self.border_program));
                 self.gl.uniform_matrix_4_f32_slice(
@@ -3549,19 +3688,28 @@ impl<C: CompositorConnection> Compositor<C> {
                         fw,
                         fh,
                         (fw * 0.5).min(fh * 0.5),
-                        UiPalette::faded([accent[0], accent[1], accent[2], 0.72], content_a),
+                        UiPalette::faded([accent[0], accent[1], accent[2], 0.80], content_a),
                     );
                 }
                 let [gx, gy, gw, gh] = geom.thumb;
-                self.ui_fill_surface(proj, lens, gx, gy, gw, gh, gh * 0.5, ui.chip, content_a);
-                if solid {
+                if let Some(lens) = lens {
+                    self.ui_fill_surface(proj, lens, gx, gy, gw, gh, gh * 0.5, ui.chip, content_a);
+                } else {
+                    self.sysui_fill_rounded(
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        gh * 0.5,
+                        UiPalette::faded(ui.control_thumb_fill(), content_a),
+                    );
                     self.sysui_stroke_rounded(
                         gx,
                         gy,
                         gw,
                         gh,
                         gh * 0.5,
-                        1.4,
+                        1.2,
                         UiPalette::faded(ui.dnd_thumb_edge(false), content_a),
                     );
                 }
@@ -3616,8 +3764,13 @@ impl<C: CompositorConnection> Compositor<C> {
                         self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                     };
                     if slot == 2 {
-                        let cutouts = [&controls[0], &controls[1]]
-                            .map(|rail| rail.as_ref().map(|(geom, _)| geom.ink_cutout));
+                        let cutouts = [
+                            controls[0].as_ref().map(|(geom, _)| geom.ink_cutout),
+                            controls[1].as_ref().map(|(geom, _)| geom.ink_cutout),
+                            switch_cutouts[0],
+                            switch_cutouts[1],
+                            switch_cutouts[2],
+                        ];
                         for region in
                             panel::control_text_clips([px, py, w as f32, h as f32], clip, cutouts)
                         {
@@ -4385,7 +4538,6 @@ impl<C: CompositorConnection> Compositor<C> {
         };
         let a = osd.alpha(now);
         let (icon, label) = osd.icon_and_label();
-        let fill = osd.fill();
         let fill_over = osd.fill_over_limit();
         let target_w = osd.card_width();
         let text = format!("{icon}  {label}");
@@ -4405,6 +4557,13 @@ impl<C: CompositorConnection> Compositor<C> {
 
         let dock = self.island_dock();
         let motion_enabled = crate::config::CONFIG.load().motion_enabled();
+        let fill = self
+            .osd_slot
+            .advance_fill(now, motion_enabled)
+            .map(|(level, moving)| {
+                self.needs_render |= moving;
+                level
+            });
         let (card_w, card_h) =
             self.osd_slot
                 .motion_mut()

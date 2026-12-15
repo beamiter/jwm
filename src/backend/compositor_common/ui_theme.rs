@@ -338,6 +338,75 @@ impl UiPalette {
         }
     }
 
+    /// Solid elevated thumb fill for flat themes and solid Control Center mode.
+    /// Light themes lift pure white over the track; dark themes use bright cool
+    /// white so toggles and slider grips pop cleanly without a backdrop lens.
+    pub(crate) fn control_thumb_fill(&self) -> [f32; 4] {
+        if self.panel[0] < 0.5 {
+            [0.95, 0.97, 1.0, 0.98]
+        } else {
+            [1.0, 1.0, 1.0, 0.99]
+        }
+    }
+
+    /// Smoothly blend an inactive control track into the active accent tint
+    /// according to a `0.0..=1.0` switch progress value.
+    pub(crate) fn switch_track_fill(&self, accent: [f32; 4], progress: f32) -> [f32; 4] {
+        let t = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let off = self.track;
+        let on = [accent[0], accent[1], accent[2], 0.78];
+        let inv = 1.0 - t;
+        [
+            off[0] * inv + on[0] * t,
+            off[1] * inv + on[1] * t,
+            off[2] * inv + on[2] * t,
+            off[3] * inv + on[3] * t,
+        ]
+    }
+
+    /// Signature accent color for a Theme picker swatch pill so each of the
+    /// seven themes reads distinctly at a glance.
+    pub(crate) fn swatch_accent(&self, theme: UiTheme, fallback: [f32; 4]) -> [f32; 4] {
+        match theme {
+            UiTheme::Aurora => {
+                let rim = self.glass.map_or([0.36, 0.88, 0.84], |g| g.rim_tint);
+                [rim[0], rim[1], rim[2], 1.0]
+            }
+            UiTheme::Nord => [0.53, 0.75, 0.82, 1.0],
+            UiTheme::TokyoNight => [0.48, 0.64, 0.97, 1.0],
+            UiTheme::Material => [0.32, 0.66, 0.98, 1.0],
+            UiTheme::Paper => [0.16, 0.45, 0.86, 1.0],
+            UiTheme::Glass | UiTheme::GlassDark => self.panel_accent(fallback),
+        }
+    }
+
+    /// Representative opaque surface color for a mini Theme picker swatch pill.
+    /// Translucent glass palettes are composited over a soft sky-slate backdrop
+    /// so light frosted Glass reads unmistakably light while GlassDark and
+    /// Aurora keep their dark graphite and indigo-teal character.
+    pub(crate) fn swatch_surface(&self) -> [f32; 4] {
+        let backdrop = if self.glass.is_some() {
+            if self.panel[0] >= 0.5 {
+                [0.74, 0.84, 0.96, 1.0]
+            } else {
+                [0.24, 0.34, 0.48, 1.0]
+            }
+        } else {
+            [0.08, 0.09, 0.12, 1.0]
+        };
+        let a = self.panel[3].clamp(0.0, 1.0);
+        [
+            self.panel[0] * a + backdrop[0] * (1.0 - a),
+            self.panel[1] * a + backdrop[1] * (1.0 - a),
+            self.panel[2] * a + backdrop[2] * (1.0 - a),
+            1.0,
+        ]
+    }
+
     /// Reuse the card's captured backdrop for an inset control, with a
     /// shallow bevel sized to the shorter side. Movement adds bounded lens
     /// depth but does not ask the compositor to capture or animate anything.
@@ -1658,5 +1727,31 @@ mod surface_opacity_tests {
         assert_eq!(lighter.muted, full.muted);
         assert_eq!(lighter.focus, full.focus);
         assert_eq!(&lighter.surface[..3], &full.surface[..3]);
+    }
+
+    #[test]
+    fn switch_track_blend_and_theme_swatches_cover_all_palettes() {
+        let accent = [0.08, 0.43, 0.94, 1.0];
+        let glass = UiTheme::Glass.palette();
+        assert_eq!(glass.switch_track_fill(accent, 0.0), glass.track);
+        assert_eq!(
+            glass.switch_track_fill(accent, 1.0),
+            [accent[0], accent[1], accent[2], 0.78]
+        );
+        let mid = glass.switch_track_fill(accent, 0.5);
+        assert!(mid[2] > glass.track[2] && mid[2] < accent[2]);
+
+        for name in crate::config::KNOWN_UI_THEMES {
+            let swatch = UiTheme::from_config(name).palette().swatch_surface();
+            assert_eq!(swatch[3], 1.0);
+            assert!(
+                swatch
+                    .iter()
+                    .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+            );
+        }
+        assert!(UiTheme::Glass.palette().swatch_surface()[0] > 0.6);
+        assert!(UiTheme::GlassDark.palette().swatch_surface()[0] < 0.4);
+        assert!(UiTheme::Paper.palette().swatch_surface()[0] > 0.8);
     }
 }

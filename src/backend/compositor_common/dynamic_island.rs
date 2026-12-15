@@ -540,6 +540,43 @@ impl SwitchSlide {
             self.axis.animating(target),
         )
     }
+
+    pub(crate) fn reset(&mut self) {
+        self.axis.reset();
+    }
+}
+
+/// Smoothly interpolates a normalized `0.0..=1.0` scalar level (slider rail or
+/// OSD meter fill) with the same critically-damped spring as `RowHighlight`.
+/// Snaps on first paint, on reset, or when motion is disabled (including during
+/// direct pointer drag so scrubbing never lags behind the cursor).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LevelSpring {
+    axis: RowHighlight,
+}
+
+impl LevelSpring {
+    const SCALE: f32 = 100.0;
+
+    pub(crate) fn sample(&mut self, now: Instant, level: f32, motion: bool) -> (f32, bool) {
+        let clamped = finite_clamp(level, 0.0, 1.0, 0.0);
+        let target = [0.0, clamped * Self::SCALE, 1.0, 1.0];
+        let frame = self.axis.advance_with_motion(now, target, motion);
+        (
+            (frame[1] / Self::SCALE).clamp(0.0, 1.0),
+            self.axis.animating(target),
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn animating(&self, level: f32) -> bool {
+        let clamped = finite_clamp(level, 0.0, 1.0, 0.0);
+        self.axis.animating([0.0, clamped * Self::SCALE, 1.0, 1.0])
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.axis.reset();
+    }
 }
 
 /// Ease-out curve for the hover envelope: the cue reads immediately and then

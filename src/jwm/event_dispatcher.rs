@@ -396,9 +396,9 @@ impl WMController for Jwm {
         }
         // Wayland output scale can change without moving or resizing the
         // physical monitor rectangle, so updategeom() can report no change.
-        // Re-publish the active Shell Hub before the next pointer event
-        // uses its old layout: this also covers restoring the output to 1×.
-        if self.features.system_ui.shell_hub_uses_output_scale() {
+        // Re-publish any active unlocked card panel before the next pointer
+        // event uses its old layout: this also covers restoring the output to 1×.
+        if self.features.system_ui.uses_output_scale() {
             self.sync_system_ui(backend);
         }
     }
