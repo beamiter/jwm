@@ -20,8 +20,9 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = df762b726866329fc5a7312a50b64f1ac0664027
-          test "$(git rev-parse HEAD^^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
+          test "$(git rev-parse HEAD^)" = 3e877daac41bd3baa9110436714ae45db84fce73
+          git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
+          test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-remote-x11-terminal-follow.yml'
           test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-remote-x11-terminal-follow.yml'
           bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-3-dev libvte-2.91-dev libudev-dev libinput-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxxf86vm-dev libxcursor-dev libxi-dev libxrender-dev libgl1-mesa-dev libegl1-mesa-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb1-dev libxext-dev libcairo2-dev libpango1.0-dev libglib2.0-dev libxrandr-dev libxfixes-dev xvfb xauth xcompmgr dbus-x11 imagemagick python3-pil fonts-dejavu-core
           cargo build --locked --no-default-features --features remote-x11,backend-x11rb --bin jwm --bin jwm-remote
@@ -71,7 +72,7 @@ jobs:
               gtk_window_move(GTK_WINDOW(window),24,24);
               GtkWidget *view=vte_terminal_new();
               terminal=VTE_TERMINAL(view);
-              PangoFontDescription *font=pango_font_description_from_string("DejaVu Sans Mono 14");
+              PangoFontDescription *font=pango_font_description_from_string("DejaVu Sans Mono 13px");
               vte_terminal_set_font(terminal,font);
               pango_font_description_free(font);
               vte_terminal_set_rewrap_on_resize(terminal,TRUE);
@@ -356,7 +357,8 @@ jobs:
                           _,xid,cols,rows,pcols,prows,x,y=values
                           if xid!=target or cols!=pcols or rows!=prows or (cols<61)!=(tag=="narrow"):
                               return None
-                          if (y != 0) != (tag=="narrow"):
+                          (work/(tag+"-pty.json")).write_text(json.dumps(values)+"\n")
+                          if x != (61-cols if tag=="narrow" else 61):
                               return None
                           return values
                       terminal=wait(layout,f"{tag} actual PTY columns and cursor row")
@@ -443,3 +445,4 @@ jobs:
             /tmp/jwm-follow-size-e2e-*/*.log
             /tmp/jwm-follow-size-e2e-*/*-source.png
             /tmp/jwm-follow-size-e2e-*/*-viewer.png
+            /tmp/jwm-follow-size-e2e-*/*-pty.json
