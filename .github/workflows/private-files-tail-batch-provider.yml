@@ -1,0 +1,73 @@
+name: Diagnostic Files tail batch provider comparison
+on:
+  push:
+    branches: [diag/files-tail-batch-provider]
+    paths: [.github/workflows/private-files-tail-batch-provider.yml]
+permissions:
+  contents: read
+jobs:
+  provider:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+      - name: Install native JPEG build metadata
+        run: bash scripts/ci-install-deps.sh pkg-config libjpeg-dev
+      - name: Measure A/A noise and paired 4096 versus 8192 keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/tail-batch"
+          mkdir -p "$out"
+          lscpu > "$out/cpu.txt"
+          test "$(nproc)" -ge 4
+          rustc -Vv > "$out/rust.txt"
+          git rev-parse HEAD > "$out/revision.txt"
+          src=crates/jwm_file_core/src/local/progressive.rs
+          build=(cargo build --locked --release --manifest-path crates/jwm_file_core/Cargo.toml --example directory_latency --target-dir "$RUNNER_TEMP/tail-target")
+          "${build[@]}"
+          install -m755 "$RUNNER_TEMP/tail-target/release/examples/directory_latency" "$out/base"
+          python3 - "$src" <<'PY'
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          old = "} else if helper.is_some() {\n                4096"
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, old.replace("4096", "8192")))
+          PY
+          git diff --check
+          git diff -- "$src" > "$out/candidate.patch"
+          "${build[@]}"
+          install -m755 "$RUNNER_TEMP/tail-target/release/examples/directory_latency" "$out/batch8192"
+          sha256sum "$out/base" "$out/batch8192"
+          test "$(sha256sum "$out/base" | cut -d' ' -f1)" != "$(sha256sum "$out/batch8192" | cut -d' ' -f1)"
+          stock=$(git rev-parse HEAD^)
+          python3 benchmarks/jwm-files-scan-ab --baseline "$out/base" --candidate "$out/base" \
+            --baseline-revision "$stock" --candidate-revision "$stock" --entries 10000,100000 --samples 24 --output "$out/aa"
+          python3 benchmarks/jwm-files-scan-ab --baseline "$out/base" --candidate "$out/batch8192" \
+            --baseline-revision "$stock" --candidate-revision "$stock+batch8192" --entries 10000,100000 --samples 40 --output "$out/ab"
+          python3 - "$out" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for label in ("aa", "ab"):
+              data = json.loads((root / label / "report.json").read_text())
+              assert data["status"] == "passed"
+              for row in data["measurements"]:
+                  print(f'TAIL_BATCH {label} {row["entries"]} '+json.dumps(row["metrics"], sort_keys=True))
+          PY
+          rm -f "$out/base" "$out/batch8192"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-tail-provider-pairs
+          path: ${{ runner.temp }}/tail-batch
+          if-no-files-found: warn
