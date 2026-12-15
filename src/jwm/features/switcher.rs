@@ -10,7 +10,7 @@
 //! `navigation.rs`, `input_handler.rs` and `event_dispatcher.rs`.
 
 use crate::backend::common_define::{Mods, keys};
-use crate::core::models::{ClientKey, MonitorKey};
+use crate::core::models::{ClientKey, ClientState, MonitorKey};
 use crate::jwm::Jwm;
 use crate::jwm::features::system_ui::{ListKind, RowData, SystemUiState};
 
@@ -61,19 +61,15 @@ pub(crate) fn modifier_of_keysym(keysym: u32) -> Option<Mods> {
 /// A managed `_NET_WM_WINDOW_TYPE_DOCK` client (polybar, tint2, ...) is
 /// shell chrome, not workspace content — the tags overview and the
 /// minimized Dock leave it out for the same reason. It carries every tag
-/// bit, so without the `dock` check it would get a row on every tag, and
+/// bit, so without the dock check it would get a row on every tag, and
 /// committing that row would make the panel the selected client: the next
 /// kill/zoom/float binding would act on the bar. A `_NET_WM_WINDOW_TYPE_DESKTOP`
-/// client (a desktop icon layer) is floated onto every tag the same way, so
-/// callers pass it as `dock` too.
-pub(crate) fn switcher_eligible(
-    dock: bool,
-    swallowed: bool,
-    sticky: bool,
-    tags: u32,
-    active_tags: u32,
-) -> bool {
-    !dock && !swallowed && (sticky || tags & active_tags != 0)
+/// client (a desktop icon layer) is floated onto every tag the same way.
+fn switcher_eligible(state: &ClientState, active_tags: u32) -> bool {
+    !state.is_dock
+        && !state.is_desktop
+        && !state.is_swallowed
+        && (state.is_sticky || state.tags & active_tags != 0)
 }
 
 /// Where the highlight starts. Forward opens on the *previous* window — one
@@ -286,13 +282,19 @@ impl SystemUiState {
 }
 
 impl Jwm {
-    /// Validate a frozen switcher row without retargeting a reused native ID.
+    /// Focus, close and touchpad preview all act on a frozen row. The same
+    /// client can move off-tag or onto a locked head while the gesture is
+    /// open, so validate its current eligibility as well as its identity.
     pub(crate) fn live_switcher_client(&self, window: u64, key: ClientKey) -> Option<ClientKey> {
         let window = crate::backend::common_define::WindowId::from_raw(window);
-        if self.wintoclient(window) != Some(key) {
+        let client = self.state.clients.get(key)?;
+        if client.win != window || self.wintoclient(window) != Some(key) {
             return None;
         }
-        self.state.clients.contains_key(key).then_some(key)
+        let monitor = self.state.monitors.get(client.mon?)?;
+        (!self.monitor_is_locked(monitor.num)
+            && switcher_eligible(&client.state, monitor.get_active_tags()))
+        .then_some(key)
     }
 
     /// The most-recently-used windows, selected monitor first — the same
@@ -332,13 +334,8 @@ impl Jwm {
                 let Some(client) = self.state.clients.get(client_key) else {
                     continue;
                 };
-                if !switcher_eligible(
-                    client.state.is_dock || client.state.is_desktop,
-                    client.state.is_swallowed,
-                    client.state.is_sticky,
-                    client.state.tags,
-                    active_tags,
-                ) {
+                if client.mon != Some(monitor_key) || !switcher_eligible(&client.state, active_tags)
+                {
                     continue;
                 }
                 entries.push(SwitcherEntry {
@@ -360,6 +357,8 @@ impl Jwm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::api::{HitTarget, SystemUiHitTarget};
+    use crate::backend::scroll::{PointerScroll, ScrollPhase, ScrollSource};
     use crate::jwm::features::system_ui::{ListRow, RowData, SystemUiState};
 
     fn entry(window: u64, title: &str, class: &str) -> SwitcherEntry {
@@ -395,21 +394,26 @@ mod tests {
 
     #[test]
     fn eligibility_excludes_swallowed_and_off_tag_windows() {
-        // Visible on an active tag.
-        assert!(switcher_eligible(false, false, false, 0b001, 0b001));
-        // Sticky shows regardless of the tag mask.
-        assert!(switcher_eligible(false, false, true, 0, 0b001));
-        // On another tag only.
-        assert!(!switcher_eligible(false, false, false, 0b010, 0b001));
-        // Swallowed by its terminal.
-        assert!(!switcher_eligible(false, true, false, 0b001, 0b001));
-        // Scratchpad parked on no tag.
-        assert!(!switcher_eligible(false, false, false, 0, 0b001));
-        // A managed dock carries every tag bit and is still no target.
-        assert!(!switcher_eligible(true, false, false, u32::MAX, 0b001));
-        assert!(!switcher_eligible(true, false, true, u32::MAX, 0b001));
-        // Minimized state is deliberately not an input: a minimized client
-        // keeps its tags, so it passes the same rule and commit restores it.
+        let mut state = ClientState {
+            tags: 1,
+            ..Default::default()
+        };
+        assert!(switcher_eligible(&state, 1));
+        state.is_hidden = true;
+        assert!(switcher_eligible(&state, 1), "minimized but restorable");
+        assert!(!switcher_eligible(&state, 2));
+        state.tags = 0;
+        assert!(!switcher_eligible(&state, 1), "parked scratchpad");
+        state.is_sticky = true;
+        assert!(switcher_eligible(&state, 1));
+        state.is_swallowed = true;
+        assert!(!switcher_eligible(&state, 1));
+        state.is_swallowed = false;
+        state.is_dock = true;
+        state.tags = u32::MAX;
+        assert!(!switcher_eligible(&state, 1));
+        state.is_sticky = false;
+        assert!(!switcher_eligible(&state, 1));
     }
 
     #[test]
@@ -517,6 +521,53 @@ mod tests {
         // Past the head goes to the tail.
         panel.move_selection(-1);
         assert_eq!(selected_window(&panel), Some(2));
+    }
+
+    #[test]
+    fn native_scroll_moves_the_switcher_target_instead_of_scrolling_past_it() {
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let target = HitTarget::Background { output: None };
+        for count in [3, 40] {
+            jwm.features.system_ui = switcher_panel(count, 0);
+            let left = PointerScroll {
+                device: "wheel".into(),
+                source: ScrollSource::Wheel,
+                v120: Some((-120.0, 0.0)),
+                ..Default::default()
+            };
+            backend.hit = SystemUiHitTarget::Outside;
+            jwm.on_pointer_scroll(&mut backend, target, 0, 0.0, 0.0, left.clone());
+            assert_eq!(selected_window(&jwm.features.system_ui), Some(0));
+            backend.hit = SystemUiHitTarget::Item(0, 0.0);
+            jwm.on_pointer_scroll(&mut backend, target, 0, 0.0, 0.0, left);
+            assert_eq!(selected_window(&jwm.features.system_ui), Some(count - 1));
+
+            // The stationary pointer retains the captured control while a
+            // repaint invalidates the hit map. The tail cannot step again.
+            let item = SystemUiHitTarget::Item(0, 0.0);
+            let repaint = SystemUiHitTarget::Unavailable;
+            for (phase, dy, hit, x, expected) in [
+                (ScrollPhase::Started, 5.0, item, 0.0, count - 1),
+                (ScrollPhase::Moved, 35.0, repaint, 0.0, 0),
+                (ScrollPhase::Ended, 50.0, item, 0.0, 0),
+                // Moving during a repaint requires a new valid hit. Even
+                // returning to the original row cannot rearm the gesture.
+                (ScrollPhase::Started, 5.0, item, 0.0, 0),
+                (ScrollPhase::Moved, 35.0, repaint, 12.0, 0),
+                (ScrollPhase::Ended, 50.0, item, 0.0, 0),
+            ] {
+                backend.hit = hit;
+                let packet = PointerScroll {
+                    device: "pad".into(),
+                    delta: (0.0, dy),
+                    phase,
+                    ..Default::default()
+                };
+                jwm.on_pointer_scroll(&mut backend, target, 0, x, 0.0, packet);
+                assert_eq!(selected_window(&jwm.features.system_ui), Some(expected));
+            }
+        }
     }
 
     #[test]
@@ -695,9 +746,9 @@ mod tests {
         assert!(!release_commit_mods().contains(Mods::SHIFT));
     }
 
-    /// A backend built from the shared dummy ops: the snapshot reads only
-    /// policy state, so nothing here needs to record anything.
+    /// Snapshot policy tests only need dummy ops and a configurable panel hit.
     struct SnapshotBackend {
+        hit: SystemUiHitTarget,
         window_ops: crate::backend::wayland_dummy_ops::DummyWindowOps,
         input_ops: crate::backend::wayland_dummy_ops::DummyInputOps,
         property_ops: crate::backend::wayland_dummy_ops::DummyPropertyOps,
@@ -710,6 +761,7 @@ mod tests {
     impl SnapshotBackend {
         fn new() -> Self {
             Self {
+                hit: SystemUiHitTarget::Unavailable,
                 window_ops: crate::backend::wayland_dummy_ops::DummyWindowOps,
                 input_ops: crate::backend::wayland_dummy_ops::DummyInputOps,
                 property_ops: crate::backend::wayland_dummy_ops::DummyPropertyOps,
@@ -725,7 +777,11 @@ mod tests {
     impl crate::backend::api::BackendDiagnostics for SnapshotBackend {}
     impl crate::backend::api::CompositorControl for SnapshotBackend {}
     impl crate::backend::api::CompositorMedia for SnapshotBackend {}
-    impl crate::backend::api::CompositorWorkspaceEffects for SnapshotBackend {}
+    impl crate::backend::api::CompositorWorkspaceEffects for SnapshotBackend {
+        fn compositor_system_ui_hit_test(&self, _x: f64, _y: f64) -> SystemUiHitTarget {
+            self.hit
+        }
+    }
     impl crate::backend::api::CompositorWindowEffects for SnapshotBackend {}
     impl crate::backend::api::CompositorAnnotation for SnapshotBackend {}
     impl crate::backend::api::DisplayControl for SnapshotBackend {}
@@ -786,6 +842,51 @@ mod tests {
         ) -> Result<(), crate::backend::error::BackendError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn frozen_rows_recheck_current_eligibility_before_close_preview_and_focus() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let mut other = jwm.createmon(true);
+        other.num = 7;
+        let other = jwm.insert_monitor(other);
+        jwm.features.monitor_lock.lock(7, (1920, 0, 1920, 1080));
+
+        let mut client = WMClient::new(WindowId::from_raw(0x5d05));
+        client.mon = Some(monitor);
+        client.state.tags = jwm.state.monitors[monitor].get_active_tags();
+        let key = jwm.insert_client(client);
+        jwm.attach_to_monitor(key, monitor);
+        let row = jwm.window_switcher_snapshot().pop().unwrap();
+        let resolve = |jwm: &Jwm| jwm.live_switcher_client(row.window, row.client_key);
+
+        jwm.state.clients[key].state.is_hidden = true;
+        assert_eq!(resolve(&jwm), Some(key), "minimized windows stay eligible");
+        jwm.state.clients[key].state.tags = 0;
+        assert_eq!(resolve(&jwm), None);
+        jwm.state.clients[key].state.is_sticky = true;
+        assert_eq!(resolve(&jwm), Some(key));
+        jwm.state.clients[key].state.is_swallowed = true;
+        assert_eq!(resolve(&jwm), None);
+        jwm.state.clients[key].state.is_swallowed = false;
+        jwm.state.clients[key].state.is_desktop = true;
+        assert_eq!(resolve(&jwm), None);
+        jwm.state.clients[key].state.is_desktop = false;
+        jwm.state.clients[key].mon = Some(other);
+        assert_eq!(resolve(&jwm), None, "now behind the other output's shade");
+        assert!(
+            jwm.window_switcher_snapshot().is_empty(),
+            "stale stack entry"
+        );
+        jwm.features.monitor_lock.unlock(7);
+        assert_eq!(resolve(&jwm), Some(key), "eligible again after unlock");
+        jwm.state.clients[key].mon = None;
+        assert_eq!(resolve(&jwm), None);
     }
 
     /// A managed external bar (polybar, tint2) carries every tag bit and sits

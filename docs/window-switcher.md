@@ -43,7 +43,8 @@ glyph. There is never an empty hole. Then
 the title, the class when it adds information, and a `screen N`
 marker on the other heads.
 
-A window earns a row only when the gesture could actually land on it:
+A window earns a row only on an unlocked monitor and when it meets the
+following conditions.
 
 - not [swallowed](../README.md) by its terminal;
 - not shell chrome: a managed dock or panel (`_NET_WM_WINDOW_TYPE_DOCK`,
@@ -61,12 +62,14 @@ through the same transition the launcher and the Dock use — before it is
 focused. When the window behind the current one in MRU order is minimized,
 a single tap of `Alt+Tab` therefore restores it; that is intended.
 
-The list is a snapshot taken when the switcher opens: a window created
-mid-gesture gets no row, and one that dies or loses its tag while you hold
-the modifier fails the commit-time re-check and degrades the gesture to a
-cancel rather than focusing nothing. A restore that fails mid-gesture
-degrades the same way. The one mid-gesture edit is yours: `Delete` removes
-a row as its window closes, and the survivors keep their MRU order.
+The list is a snapshot taken when the switcher opens. New windows wait
+until the next gesture. Before focusing, closing or previewing a window,
+JWM checks that the row still points to the same window and that it still
+qualifies for the list. For example, if a window moves to an inactive tag
+or a locked monitor, releasing the modifier cancels the switch. `Delete`,
+`BackSpace` or middle-click on that stale row removes only the row and
+leaves the window running. The remaining rows keep their MRU order.
+A failed restore also cancels the switch.
 
 ## Keys while the panel is up
 
@@ -106,12 +109,11 @@ point-who-closes shape expose uses — while a middle click on blank is
 inert so it cannot throw the Alt+Tab away. A right click, and any other
 non-wheel button, still cancels.
 
-The wheel is the exception, and it browses rather than cancels: a scroll
-over the panel steps the highlight the way it does on every other panel,
-because a touchpad flick while the modifier is still held is asking for the
-next row, not for the switch in flight to be thrown away. Vertical and
-horizontal wheels both step (Left/Right keyboard twins). A scroll on the
-dimmed area outside the panel does nothing.
+Vertical and horizontal wheel steps over the panel move the highlight,
+wrapping around the ends even when the whole list fits on screen. A
+precision touchpad scroll advances one row once it crosses the navigation
+threshold. Its remaining motion leaves that choice in place for modifier
+release. A scroll on the dimmed area outside the panel does nothing.
 
 If another client already holds the pointer — a drag in flight, a menu's own
 grab — the gesture is not spent on it: `Alt+Tab` is a keyboard gesture first,

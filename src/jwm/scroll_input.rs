@@ -241,6 +241,11 @@ impl Jwm {
         ) {
             return None;
         }
+        // Alt+Tab commits on modifier release. Keep its highlight in view
+        // and step it like wheel buttons 4–7, even for a one-page list.
+        if self.features.system_ui.is_window_switcher() {
+            return Some(Control::Navigation);
+        }
         if let SystemUiHitTarget::Item(row, _) = hit
             && let Some((kind, _)) = self.features.system_ui.wheel_slider_step(row, 1)
         {
@@ -425,6 +430,13 @@ impl Jwm {
                             backend.compositor_set_system_ui_hover(None);
                             self.sync_system_ui(backend);
                         }
+                    } else if control == Control::Navigation
+                        && self.features.system_ui.is_window_switcher()
+                    {
+                        // The packet already hit the switcher. A synthetic
+                        // press would query a later pointer position or a
+                        // repainting hit map and lose the gesture's only step.
+                        self.scroll_system_ui_from_pointer(backend, direction, None, false);
                     } else {
                         let detail = match (stream.horizontal.unwrap_or(false), direction < 0) {
                             (false, true) => 4,
