@@ -1,0 +1,444 @@
+name: Verify real terminal PTY reflow across remote X11 follow-resize
+on:
+  push:
+    branches: ['diag/remote-x11-terminal-follow-pty']
+    paths: ['.github/workflows/private-remote-x11-terminal-follow.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Build and exercise the existing supported read-only viewer
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-remote-x11-terminal-follow.yml'
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-3-dev libvte-2.91-dev libx11-dev libxcb1-dev libxext-dev libcairo2-dev libpango1.0-dev libglib2.0-dev libxrandr-dev libxfixes-dev xvfb xauth xcompmgr dbus-x11 imagemagick python3-pil fonts-dejavu-core
+          cargo build --locked --no-default-features --features remote-x11,backend-x11rb --bin jwm --bin jwm-remote
+          out="$RUNNER_TEMP/follow-terminal"
+          mkdir -p "$out"
+          cat > "$out/probe.c" <<'C'
+          #include <gtk/gtk.h>
+          #include <gdk/gdkx.h>
+          #include <vte/vte.h>
+          #include <sys/ioctl.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <unistd.h>
+          static const char *receipt;
+          static VteTerminal *terminal;
+          static gboolean snapshot(gpointer data) {
+              (void)data;
+              VtePty *p = vte_terminal_get_pty(terminal);
+              if (!p) return G_SOURCE_CONTINUE;
+              struct winsize s = {0};
+              if (ioctl(vte_pty_get_fd(p), TIOCGWINSZ, &s)) return G_SOURCE_CONTINUE;
+              glong col = 0, row = 0;
+              vte_terminal_get_cursor_position(terminal, &col, &row);
+              gchar *line = g_strdup_printf("%lu %lu %ld %ld %u %u %ld %ld\n",
+                  (unsigned long)GDK_WINDOW_XID(gtk_widget_get_window(GTK_WIDGET(terminal))),
+                  (unsigned long)GDK_WINDOW_XID(gtk_widget_get_window(gtk_widget_get_toplevel(GTK_WIDGET(terminal)))),
+                  vte_terminal_get_column_count(terminal), vte_terminal_get_row_count(terminal),
+                  (unsigned int)s.ws_col, (unsigned int)s.ws_row, col, row);
+              gchar *pending = g_strdup_printf("%s.tmp", receipt);
+              if (!g_file_set_contents(pending,line,-1,NULL) || rename(pending,receipt)) abort();
+              g_free(pending);
+              g_free(line);
+              return G_SOURCE_CONTINUE;
+          }
+          static void started(VteTerminal *term, GPid pid, GError *error, gpointer data) {
+              (void)term; (void)pid; (void)data;
+              if (error) { g_printerr("Fixture child: %s\n",error->message); exit(2); }
+          }
+          int main(int argc, char **argv) {
+              gtk_init(&argc,&argv);
+              if (argc!=3) return 2;
+              receipt=argv[1];
+              GtkWidget *window=gtk_window_new(GTK_WINDOW_TOPLEVEL);
+              gtk_window_set_title(GTK_WINDOW(window),"Private PTY reflow");
+              gtk_window_set_type_hint(GTK_WINDOW(window),GDK_WINDOW_TYPE_HINT_DIALOG);
+              gtk_window_set_default_size(GTK_WINDOW(window),800,320);
+              gtk_window_move(GTK_WINDOW(window),24,24);
+              GtkWidget *view=vte_terminal_new();
+              terminal=VTE_TERMINAL(view);
+              PangoFontDescription *font=pango_font_description_from_string("DejaVu Sans Mono 14");
+              vte_terminal_set_font(terminal,font);
+              pango_font_description_free(font);
+              vte_terminal_set_rewrap_on_resize(terminal,TRUE);
+              vte_terminal_set_scrollback_lines(terminal,256);
+              gtk_container_add(GTK_CONTAINER(window),view);
+              gtk_widget_show_all(window);
+              char *child[]={"/usr/bin/python3",argv[2],NULL};
+              vte_terminal_spawn_async(terminal,VTE_PTY_DEFAULT,NULL,child,NULL,0,NULL,NULL,NULL,5000,NULL,started,NULL);
+              g_signal_connect(window,"destroy",G_CALLBACK(gtk_main_quit),NULL);
+              g_timeout_add(65,snapshot,NULL);
+              gtk_main();
+              return 0;
+          }
+          C
+          cat > "$out/child.py" <<'PY'
+          import fcntl,os,struct,termios,time
+          assert os.isatty(1)
+          def cols():
+              return struct.unpack("HHHH",fcntl.ioctl(1,termios.TIOCGWINSZ,bytes(8)))[1]
+          deadline=time.monotonic()+10
+          while cols() < 64:
+              assert time.monotonic()<deadline
+              time.sleep(.05)
+          head=b"\x1b[48;2;231;32;50m    \x1b[0m"
+          tail=b"\x1b[48;2;38;212;76m    \x1b[0m"
+          packet=b"\x1b[2J\x1b[H\x1b[?25l"+head+b"."*52+tail+b"Z"
+          assert os.write(1,packet)==len(packet), "exactly one source write"
+          time.sleep(80)
+          PY
+          probe=scripts/.private-follow-terminal.py
+          test ! -e "$probe"
+          cat >"$probe" <<'PY'
+          #!/usr/bin/env python3
+          """Owned double-Xvfb follow-size integration. Real sockets only in permitted CI.
+          
+          Reuses the resize fixture, not a user display. Tests native source geometry and
+          actual decoded viewer pixels; does not manufacture presentation/ACK events.
+          --self-test performs only pure parsing/math and starts no processes or sockets.
+          """
+          import argparse
+          import ctypes as C
+          import importlib.util
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import secrets
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          
+          SPEC = importlib.util.spec_from_file_location('resize_fixture', Path(__file__).with_name('test-remote-window-resize-e2e.py'))
+          BASE = importlib.util.module_from_spec(SPEC)
+          SPEC.loader.exec_module(BASE)
+          require, wait = BASE.require, BASE.wait
+          
+          
+          class Hints(C.Structure):
+              _fields_ = [('flags', C.c_long)] + [(name, C.c_int) for name in (
+                  'x y width height min_width min_height max_width max_height width_inc height_inc '
+                  'min_aspect_x min_aspect_y max_aspect_x max_aspect_y base_width base_height win_gravity').split()]
+          
+          
+          class Native(BASE.XWindows):
+              def __init__(self, display):
+                  super().__init__(display)
+                  p, u, i = C.c_void_p, C.c_ulong, C.c_int
+                  signatures = {
+                      'XResizeWindow': ([p, u, C.c_uint, C.c_uint], i),
+                      'XWarpPointer': ([p, u, u, i, i, C.c_uint, C.c_uint, i, i], i),
+                      'XSetWindowBackground': ([p, u, u], i), 'XClearWindow': ([p, u], i),
+                      'XSelectInput': ([p, u, C.c_long], i), 'XPending': ([p], i), 'XNextEvent': ([p, p], i),
+                      'XQueryTree': ([p, u, C.POINTER(u), C.POINTER(u), C.POINTER(C.POINTER(u)), C.POINTER(C.c_uint)], i),
+                      'XGetImage': ([p, u, i, i, C.c_uint, C.c_uint, u, i], p),
+                      'XGetPixel': ([p, i, i], u), 'XDestroyImage': ([p], i),
+                      'XSetWMNormalHints': ([p, u, C.POINTER(Hints)], i),
+                  }
+                  for name, (arguments, result) in signatures.items():
+                      fn = getattr(self.lib, name)
+                      fn.argtypes, fn.restype = arguments, result
+          
+              def resize(self, window, width, height):
+                  self.lib.XResizeWindow(self.conn, window, width, height)
+                  self.lib.XSync(self.conn, 0)
+          
+              def paint(self, window, rgb):
+                  self.lib.XSetWindowBackground(self.conn, window, rgb)
+                  self.lib.XClearWindow(self.conn, window)
+                  self.lib.XSync(self.conn, 0)
+          
+              def children(self):
+                  root, parent, pointer, count = C.c_ulong(), C.c_ulong(), C.POINTER(C.c_ulong)(), C.c_uint()
+                  require(self.lib.XQueryTree(self.conn, self.root, C.byref(root), C.byref(parent), C.byref(pointer), C.byref(count)), 'query owned viewer tree')
+                  try:
+                      return [pointer[index] for index in range(count.value)]
+                  finally:
+                      if pointer:
+                          self.lib.XFree(pointer)
+          
+              def pixel(self, window):
+                  geometry = self.geometry(window)
+                  image = self.lib.XGetImage(self.conn, window, geometry['width'] // 2, geometry['height'] // 2, 1, 1, C.c_ulong(-1).value, 2)
+                  require(image, 'read actual viewer pixels')
+                  try:
+                      return self.lib.XGetPixel(image, 0, 0) & 0xffffff
+                  finally:
+                      self.lib.XDestroyImage(image)
+          
+              def watch_input(self, window):
+                  self.lib.XSelectInput(self.conn, window, 1 | 2 | 4 | 8 | 64)
+                  self.lib.XSync(self.conn, 0)
+          
+              def input_events(self):
+                  result = []
+                  self.lib.XSync(self.conn, 0)
+                  while self.lib.XPending(self.conn):
+                      event = (C.c_long * 24)()
+                      self.lib.XNextEvent(self.conn, C.byref(event))
+                      kind = C.cast(C.byref(event), C.POINTER(C.c_int))[0]
+                      if kind in (2, 3, 4, 5, 6):
+                          result.append(kind)
+                  return result
+          
+              def maximum_size(self, window, width, height):
+                  hints = Hints()
+                  hints.flags = (1 << 4) | (1 << 5)
+                  # Deliberately not fixed-size: native resize rejects fixed clients
+                  # before applying hints. A larger request should clamp to current size.
+                  hints.min_width = hints.min_height = 100
+                  hints.max_width = width
+                  hints.max_height = height
+                  self.lib.XSetWMNormalHints(self.conn, window, C.byref(hints))
+                  self.lib.XSync(self.conn, 0)
+          
+          
+          def similar_pixel(actual, expected):
+              return all(abs(((actual >> shift) & 255) - ((expected >> shift) & 255)) <= 12 for shift in (0, 8, 16))
+          
+          
+          def request_count(text):
+              return len(re.findall(r'follow request [1-9][0-9]* ', text))
+          
+          
+          def logical_window_for_native(context, xid):
+              matches = [window for window in context.get('windows', [])
+                         if type(window.get('native_window_id')) is int and window['native_window_id'] == xid]
+              require(len(matches) == 1, 'owned native XID must map to exactly one JWM window')
+              logical = int(matches[0]['id'])
+              require(logical > 0, 'invalid JWM logical window identity')
+              return logical
+          
+          
+          def run(args):
+              work = Path(tempfile.mkdtemp(prefix='jwm-follow-size-e2e-'))
+              work.chmod(0o700)
+              children, connections = BASE.FIXTURE.Children(), []
+              report = dict(status='failed', directory=str(work), checks=[],
+                            limitations=['owned Xvfb, x11rb, borderless floating clients, animations off',
+                                         'real decoded pixels; not physical display or deterministic event interleaving'])
+              try:
+                  env = BASE.private_environment(work)
+                  (work / 'config/jwm').mkdir(mode=0o700)
+                  def command(*argv):
+                      return subprocess.check_output(list(map(str, argv)), env=env, stderr=subprocess.STDOUT, text=True, timeout=30)
+                  command(args.jwm, '--backend', 'x11rb', '--gen-config')
+                  configs = list((work / 'config/jwm').glob('config_*.toml'))
+                  require(configs, 'generated private configuration missing')
+                  for config in configs:
+                      text = config.read_text()
+                      for section, key, value, required in (
+                          ('appearance', 'border_px', '0', True), ('animation', 'enabled', 'false', True),
+                          ('behavior', 'window_animation', 'false', True), ('status_bar', 'show_bar', 'false', True),
+                          ('status_bar', 'name', '"/bin/true"', True), ('desktop_shell', 'enabled', 'false', False),
+                          ('behavior', 'compositor', 'false', True), ('behavior', 'wallpaper_effect', '"off"', False)):
+                          text = BASE.FIXTURE.edit_setting(text, section, key, value, required)
+                      config.write_text(text)
+                  command(args.jwm, '--backend', 'x11rb', '--check-config')
+                  host_dir, view_dir = work / 'host', work / 'viewer'
+                  host_dir.mkdir(); view_dir.mkdir()
+                  env['DISPLAY'] = children.display('Xvfb', env, host_dir)
+                  view_env = BASE.private_environment(view_dir)
+                  view_env['DISPLAY'] = children.display('Xvfb', view_env, view_dir)
+                  hx, vx = Native(env['DISPLAY']), Native(view_env['DISPLAY'])
+                  connections.extend([hx, vx])
+                  other = hx.create('Unrelated client', 900)
+                  wm = children.spawn(['dbus-run-session', '--', args.jwm, '--backend', 'x11rb'], env, work / 'jwm.log')
+                  ipc = work / 'runtime/jwm-ipc.sock'
+                  wait(lambda: ipc.is_socket() and wm.poll() is None, 'private WM IPC')
+                  compositor = children.spawn(['xcompmgr', '-a'], env, work / 'compositor.log')
+                  wait(lambda: compositor.poll() is None and hx.compositor_owner(), 'owned compositor')
+                  hx.map(other)
+                  receipt=work/"pty-state"
+                  probe=children.spawn([args.probe,str(receipt),args.child],env,work/"terminal-probe.log")
+                  def pty_state():
+                      require(probe.poll() is None,"private terminal process exited")
+                      if receipt.is_file():
+                          values=list(map(int,receipt.read_text().split()))
+                          require(len(values)==8,"unexpected PTY receipt")
+                          return values
+                  source=wait(pty_state,"native terminal and actual PTY receipt")
+                  target=source[1]
+                  require(target!=other,"private target identity")
+                  nonce = secrets.token_bytes(32); hx.nonce(target, nonce)
+                  settled = [None, None]
+                  def managed():
+                      with BASE.IPC(ipc) as owner:
+                          grant = owner.command('remote_resize_grant', dict(window=target, challenge=list(nonce)))
+                          owner.command('remote_resize_revoke', dict(grant=grant['grant']))
+                      current = hx.geometry(target), hx.geometry(other)
+                      require(BASE.size(current[0]) == (grant['width'], grant['height']), 'native/model readiness mismatch')
+                      now = time.monotonic()
+                      if current != settled[0]:
+                          settled[:] = [current, now]
+                      return now - settled[1] >= 0.3
+                  wait(managed, 'stable managed source')
+                  hx.clear_nonce(target, nonce)
+                  key = work / 'remote.key'; command(args.remote, 'keygen', '--output', key)
+                  def start_host(label, allow):
+                      log = work / f'{label}-host.log'
+                      argv = [args.remote, 'host', '--listen', '127.0.0.1:0', '--key-file', str(key), '--window', str(target), '--once', '--fps', '10']
+                      if allow:
+                          argv.append('--allow-window-resize')
+                      child = children.spawn(argv, env, log)
+                      def ready():
+                          text = log.read_text(errors='replace')
+                          require(child.poll() is None, f'host failed: {text}')
+                          match = re.search(r'listening on (127\.0\.0\.1:\d+)', text)
+                          return match.group(1) if match else None
+                      return child, wait(ready, 'host readiness')
+                  host, address = start_host('allowed', True)
+                  # Place the test server's own pointer outside every tested window before
+                  # observing input, so geometry crossing a stationary pointer cannot be
+                  # confused with remote pointer motion. Never touches a user display.
+                  hx.lib.XWarpPointer(hx.conn, 0, hx.root, 0, 0, 0, 0, 1200, 700)
+                  hx.lib.XSync(hx.conn, 0)
+                  time.sleep(0.1)
+                  baseline, focus = hx.geometry(other), hx.focus()
+                  hx.watch_input(target); hx.watch_input(other); hx.input_events()
+                  log = work / 'allowed-viewer.log'
+                  viewer = children.spawn([args.remote, 'connect', address, '--key-file', str(key), '--view-only', '--follow-source-size', '--window-size', '780x320'], view_env, log)
+                  def viewer_window():
+                      windows = [window for window in vx.children() if vx.viewable(window)]
+                      require(viewer.poll() is None, log.read_text(errors='replace'))
+                      return windows[0] if len(windows) == 1 else None
+                  window = wait(viewer_window, 'actual viewer client window')
+                  def unchanged_other():
+                      require(hx.geometry(other) == baseline and hx.focus() == focus, 'follow changed unrelated geometry/focus')
+                      require(not hx.input_events(), 'view-only follow injected native input')
+                  from PIL import Image
+                  def shape(window, env, label):
+                      path=work/(label+".png")
+                      shot=subprocess.run(["/usr/bin/import","-window",str(window),str(path)],env=env,
+                                          capture_output=True,timeout=4)
+                      if shot.returncode:
+                          return None
+                      with Image.open(path) as png:
+                          rgb=png.convert("RGB")
+                          found=[[],[]]
+                          for y in range(min(rgb.height,95)):
+                              for x in range(rgb.width):
+                                  red,green,blue=rgb.getpixel((x,y))
+                                  if red>185 and green<90 and 20<blue<100:
+                                      found[0].append((x,y))
+                                  if red<105 and green>150 and 25<blue<145:
+                                      found[1].append((x,y))
+                          if min(map(len,found))<150: return None
+                          centers=[[sum(x[axis] for x in pts)//len(pts) for axis in (0,1)] for pts in found]
+                          return centers
+                  checks=[]
+                  for tag,width in [("wide",780),("narrow",400),("restored",780)]:
+                      height=320
+                      offset=len(log.read_text(errors="replace")) if tag!="wide" else 0
+                      if tag!="wide":
+                          vx.resize(window,width,height)
+                      wait(lambda: BASE.size(hx.geometry(target))==(width,height),f"{tag} exact source geometry")
+                      wait(lambda: f"follow confirmed Applied {width}x{height} geometry " in log.read_text(errors="replace")[offset:],
+                           f"{tag} actual viewer geometry confirmation")
+                      def layout():
+                          values=pty_state()
+                          _,xid,cols,rows,pcols,prows,x,y=values
+                          if xid!=target or cols!=pcols or rows!=prows or (cols<61)!=(tag=="narrow"):
+                              return None
+                          if (y != 0) != (tag=="narrow"):
+                              return None
+                          return values
+                      terminal=wait(layout,f"{tag} actual PTY columns and cursor row")
+                      def frame_pair():
+                          s=shape(target,env,tag+"-source")
+                          v=shape(window,view_env,tag+"-viewer")
+                          if not s or not v:
+                              return None
+                          for red,green in (s,v):
+                              if (green[1]-red[1]>8)!=(tag=="narrow"):
+                                  return None
+                          if any(abs(a-b)>5 for a,b in zip(s[0]+s[1],v[0]+v[1])):
+                              return None
+                          return s,v
+                      frames=wait(frame_pair,f"{tag} exact colored cell markers at source and viewer")
+                      unchanged_other()
+                      checks.append(dict(phase=tag,source=BASE.size(hx.geometry(target)),pty=terminal[2:6],
+                                         cursor=terminal[6:], source_marker_centers=frames[0],viewer_marker_centers=frames[1]))
+                  require(checks[0]["pty"]==checks[-1]["pty"],"restore did not return same PTY size")
+                  require(viewer.poll() is None and host.poll() is None,"session did not persist through return")
+                  report["checks"]=checks
+                  report['status'] = 'passed'
+              except Exception as error:
+                  report['error'] = str(error)
+              finally:
+                  for connection in reversed(connections):
+                      connection.close()
+                  children.close()
+                  if args.report:
+                      args.report.write_text(json.dumps(report, indent=2) + '\n')
+                  print(json.dumps(report, indent=2))
+                  if report['status'] == 'passed' and not args.keep:
+                      shutil.rmtree(work)
+              return 0 if report['status'] == 'passed' else 1
+          
+          
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('--jwm', type=lambda p: str(Path(p).resolve()))
+              parser.add_argument('--remote', type=lambda p: str(Path(p).resolve()))
+              parser.add_argument('--report', type=Path)
+              parser.add_argument('--keep', action='store_true')
+              parser.add_argument('--self-test', action='store_true')
+              parser.add_argument('--probe',required=True)
+              parser.add_argument('--child',required=True)
+              args = parser.parse_args()
+              if args.self_test:
+                  require(similar_pixel(0x123456, 0x123456), 'pixel equality')
+                  require(not similar_pixel(0xff0000, 0x0000ff), 'pixel distinction')
+                  require(request_count('follow request 1 400x300 geometry 1\nfollow stopped: resize Unchanged\n') == 1, 'request record count')
+                  require(C.sizeof(Hints) == C.sizeof(C.c_long) + 18 * C.sizeof(C.c_int), 'XSizeHints ABI')
+                  context = {'windows': [{'id': '7', 'native_window_id': 0x200001}, {'id': '8', 'native_window_id': 0x200002}]}
+                  require(logical_window_for_native(context, 0x200001) == 7, 'native XID is not logical ID')
+                  for invalid in ({'windows': []}, {'windows': [context['windows'][0], context['windows'][0]]}):
+                      try:
+                          logical_window_for_native(invalid, 0x200001)
+                      except RuntimeError:
+                          pass
+                      else:
+                          raise AssertionError('missing/ambiguous native identity was accepted')
+                  print('self-test passed (no sockets/processes/files)')
+                  return 0
+              require(args.jwm and args.remote, 'prebuilt --jwm and --remote required')
+              for binary in (args.jwm, args.remote):
+                  require(Path(binary).is_file() and os.access(binary, os.X_OK), f'missing executable {binary}')
+              for program in ('Xvfb', 'xcompmgr', 'dbus-run-session'):
+                  require(shutil.which(program), f'missing CI dependency {program}')
+              return run(args)
+          
+          
+          if __name__ == '__main__':
+              sys.exit(main())
+          PY
+          /usr/bin/python3 -m py_compile "$probe" "$out/child.py"
+          cc -O2 "$out/probe.c" -o "$out/probe" $(pkg-config --cflags --libs gtk+-3.0 vte-2.91)
+          /usr/bin/python3 "$probe" --probe "$out/probe" --child "$out/child.py" --jwm target/debug/jwm --remote target/debug/jwm-remote --report "$out/result.json" --keep | tee "$out/run.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: private-follow-terminal
+          path: |
+            ${{ runner.temp }}/follow-terminal/result.json
+            ${{ runner.temp }}/follow-terminal/run.log
+            /tmp/jwm-follow-size-e2e-*/*.log
+            /tmp/jwm-follow-size-e2e-*/*-source.png
+            /tmp/jwm-follow-size-e2e-*/*-viewer.png
