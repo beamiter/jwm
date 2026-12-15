@@ -1,4 +1,4 @@
-name: Diagnostic Files Wayland directory switch timeout attribution
+name: Diagnostic Files Wayland warm switch phase attribution
 on:
   push:
     branches: [diag/files-warm-directory-switch]
@@ -54,6 +54,10 @@ jobs:
                "let painted = Rc::new(Cell::new(None));\n        let after_paints = Rc::new(Cell::new(0usize));"),
               ("            move |_| {\n                if painted.get().is_none()",
                "            let after_paints = after_paints.clone();\n            move |_| {\n                after_paints.set(after_paints.get() + 1);\n                if painted.get().is_none()"),
+              ("        let start = Instant::now();\n        navigate(path);",
+               "        if std::env::var(\"JWM_FILE_LIST_TRACE\").as_deref() == Ok(\"1\") { eprintln!(\"SWITCH_TRACE_BEGIN {switch}\"); }\n        let start = Instant::now();\n        navigate(path);"),
+              ("        samples.push(committed_paint(path, marker).duration_since(start));",
+               "        samples.push(committed_paint(path, marker).duration_since(start));\n        if std::env::var(\"JWM_FILE_LIST_TRACE\").as_deref() == Ok(\"1\") { eprintln!(\"SWITCH_TRACE_END {switch}\"); }"),
               ("        until(|| painted.get().is_some());",
                """        let deadline = Instant::now() + Duration::from_millis(7950);
                   until(|| {
@@ -119,19 +123,33 @@ jobs:
           fi
           lscpu > "$out/cpu.txt"
           pkg-config --modversion gtk4 > "$out/gtk-version.txt"
-          for n in 10000 100000; do
-            TEST_DIRECTORY_ENTRIES="$n" "${launch[@]}" "${cmd[@]}" | tee "$out/$n.log"
+          for trace in 0 1; do
+            JWM_FILE_LIST_TRACE="$trace" TEST_DIRECTORY_ENTRIES=100000 "${launch[@]}" "${cmd[@]}" 2>&1 | tee "$out/trace-$trace.log"
           done
           python3 - "$out" <<'PY'
-          import math, re, sys
           from pathlib import Path
+          import re, statistics, sys
           out = Path(sys.argv[1])
-          for n in (10000, 100000):
-              log = (out / f"{n}.log").read_text()
-              rows = sorted(float(m) for m in re.findall(r'files-switch-sample switch=\d+ latency_ms=([\d.]+)', log))
-              assert len(rows) == 40, log
-              assert 'sequential=40 burst_requests=40 burst_commits=4 stale_events=0' in log, log
-              print(f"entries={n} samples={len(rows)} p50_ms={rows[19]:.3f} p95_ms={rows[math.ceil(len(rows)*.95)-1]:.3f} max_ms={rows[-1]:.3f}")
+          for trace in (0, 1):
+              log = (out / f"trace-{trace}.log").read_text()
+              rows = sorted(float(x) for x in re.findall(r'files-switch-sample switch=\d+ latency_ms=([\d.]+)', log))
+              assert len(rows) == 40 and "burst_commits=4 stale_events=0" in log
+              print(f"SWITCH_AB trace={trace} samples=40 p50_ms={statistics.median(rows):.3f} p95_ms={rows[37]:.3f}")
+          log = (out / "trace-1.log").read_text()
+          fields = ["enumerate_ms","sort_ms","merge_ms","prefix_metadata_ms","tail_metadata_ms"]
+          phases = {key: [] for key in fields}
+          helpers = 0
+          for trial in re.findall(r'SWITCH_TRACE_BEGIN \d+\n(.*?)SWITCH_TRACE_END \d+',log,re.S):
+              scans = [l for l in trial.splitlines() if l.startswith("files-list-scan enumerated=100000 ") and "complete_rows=100000" in l]
+              if len(scans) != 1: continue
+              nums = dict(re.findall(r'(\w+)=([\d.]+)',scans[0]))
+              for key in fields: phases[key].append(float(nums[key]))
+              if "files-list-tail-two-worker active=true" in trial: helpers += 1
+          count = len(phases[fields[0]])
+          assert count >= 35, count
+          for key, values in phases.items():
+              print(f"SWITCH_PHASE {key} count={count} p50_ms={statistics.median(values):.3f}")
+          print(f"SWITCH_HELPER_ACTIVE {helpers}/{count}")
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
