@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
+          test "$(git rev-parse HEAD^)" = 113b2db37e859fe04d508fcdcd55a8344e865f22
           git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
           test "$(git rev-parse 'd86bfae51270b1005e856fb7079f086cd96ee18d^{tree}')" = 683ae1bdd00df3a2c8dc95a2fe2bac0465b2238e
           test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-glass-notification-live-scale.yml'
@@ -195,14 +195,16 @@ jobs:
               assert {m["connector"]:m["geometry"] for m in ctx["monitors"]} == {a:[0,0,1024,768],b:[1024,0,1024,768]}
               return obs
           
+          sampled = {}
           def presented(scale, label):
+              sample = 0
               def read():
-                  path = out / f"{label}.png"
+                  path = out / f"{label}-{sample}.png"
                   command("grim","-s",str(scale),"-o",b,str(path))
                   with Image.open(path) as png:
                       assert all(abs(n-e)<=2 for n,e in zip(png.size,(1024,768),strict=True)), png.size
                   tsv = command("tesseract",str(path),"stdout","--psm","11","tsv")
-                  (out / f"{label}.tsv").write_text(tsv)
+                  (out / f"{label}-{sample}.tsv").write_text(tsv)
                   try:
                       boxes = {key:named_box(tsv,key) for key in ("Open","Later")}
                   except AssertionError:
@@ -211,7 +213,12 @@ jobs:
                   assert abs(boxes["Open"]["top"]-boxes["Later"]["top"])<=4, boxes
                   assert ipc("query","get_system_ui")=={"active":True,"kind":"notification_center"}
                   return boxes
-              return wait_value(read,f"actual notification action labels: {label}")
+              measurements=[]
+              for sample in range(3):
+                  if sample: time.sleep(.35)
+                  measurements.append(wait_value(read,f"actual notification action labels: {label}/{sample}"))
+              sampled[label]=measurements
+              return measurements[-1]
           
           (out/"old-protocol.txt").write_text(command(str(tool),a,b,"old"))
           time.sleep(.6)
@@ -231,13 +238,17 @@ jobs:
           reopened=presented(1.5,"reopened-150")
           ipc("command","notification_center")
           assert not ipc("query","get_system_ui")["active"]
+          ipc("command","notification_center")
+          repeat_open=presented(1.5,"repeat-reopened-150")
+          ipc("command","notification_center")
+          assert not ipc("query","get_system_ui")["active"]
           retained=[n for n in ipc("query","get_notifications")["notifications"] if n["id"]==notice_id]
           assert len(retained)==1 and len(retained[0]["actions"])==2
           delta={key:{field:live[key][field]-reopened[key][field] for field in live[key]} for key in live}
           same=all(abs(val)<=2 for diff in delta.values() for val in diff.values())
           report={"status":"observed","scope":"native Wayland under isolated mixed scale VKMS","tested_presentation_not_click":True,
               "notification_id":notice_id,"old125":old,"live150":live,"reopened150":reopened,
-              "live_minus_reopen":delta,"same_geometry":same}
+              "live_minus_reopen":delta,"same_geometry":same,"samples":sampled,"repeat_reopened150":repeat_open}
           (out/"dual-glass.json").write_text(json.dumps(report,indent=2)+"\n")
           print(json.dumps(report))
           PY
