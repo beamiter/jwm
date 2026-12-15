@@ -1,0 +1,295 @@
+name: Verify native Glass brightness drag and release
+on:
+  push:
+    branches: ['diag/glass-brightness-native-drag']
+    paths: ['.github/workflows/private-glass-brightness-native-drag.yml']
+permissions:
+  contents: read
+jobs:
+  owned-x11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Calibrate the rendered rail and verify isolated raw backlight writes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD^)" = d86bfae51270b1005e856fb7079f086cd96ee18d
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-glass-brightness-native-drag.yml'
+            bash scripts/ci-install-deps.sh \
+              build-essential \
+              pkg-config \
+              libglib2.0-dev \
+              libcairo2-dev \
+              libpango1.0-dev \
+              libasound2-dev \
+              libdbus-1-dev \
+              libudev-dev \
+              libinput-dev \
+              libseat-dev \
+              libdrm-dev \
+              libgbm-dev \
+              libegl1-mesa-dev \
+              libgl1-mesa-dev \
+              libwayland-dev \
+              libxkbcommon-dev libxkbcommon-x11-dev \
+              libx11-dev \
+              libx11-xcb-dev \
+              libxext-dev \
+              libxxf86vm-dev \
+              libxcb1-dev \
+              libxcb-composite0-dev \
+              libxcb-damage0-dev \
+              libxcb-present-dev \
+              libxcb-randr0-dev \
+              libxcb-shape0-dev \
+              libxcb-xfixes0-dev \
+              libxcursor-dev \
+              libxfixes-dev \
+              libxi-dev \
+              libxrandr-dev \
+              libxrender-dev \
+              xauth \
+              xwayland \
+              xserver-xephyr \
+              xdotool \
+              x11-xserver-utils \
+              x11-apps \
+              x11-utils \
+              python3-pil imagemagick \
+              dbus-daemon \
+              xvfb python3-gi python3-pil libgl1-mesa-dri dbus-x11 fonts-dejavu-core fonts-noto-cjk
+          proof="$RUNNER_TEMP/glass-brightness-native"
+          mkdir "$proof"
+          cat > "$proof/private-brightnessctl.py" <<'FIXTURE'
+          #!/usr/bin/python3
+          """Caller-owned synthetic backlight. This fixture never opens real devices."""
+          import fcntl
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+
+          DEVICE = "jwm_fixture_panel"
+          MAX_RAW = 15
+
+
+          def main():
+              root = Path(os.environ["JWM_BRIGHTNESS_FIXTURE_ROOT"]).resolve(strict=True)
+              if (root.name != "brightness-fixture" or
+                      not root.parent.name.startswith("jwm-appearance-") or
+                      root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077):
+                  raise SystemExit("refusing non-fixture brightness destination")
+              args = sys.argv[1:]
+              if args[:2] != ["-c", "backlight"] or Path(sys.argv[0]).name != "brightnessctl":
+                  raise SystemExit("unexpected device class or executable")
+              args = args[2:]
+              with (root / "lock").open("a") as lock:
+                  fcntl.flock(lock, fcntl.LOCK_EX)
+                  path = root / "state.json"
+                  state = json.loads(path.read_text())
+                  raw = state["raw"]
+                  if not isinstance(raw, int) or not 1 <= raw <= MAX_RAW:
+                      raise SystemExit("invalid synthetic backlight state")
+                  if args in (["-m"], ["-d", DEVICE, "-m"]):
+                      percent = (100 * raw + MAX_RAW // 2) // MAX_RAW
+                      print(f"{DEVICE},backlight,{raw},{percent}%,{MAX_RAW}")
+                      return
+                  if (len(args) != 5 or args[:4] != ["-d", DEVICE, "-n1", "set"]
+                          or not re.fullmatch(r"(?:[1-9]|1[0-5])", args[4])):
+                      raise SystemExit("unexpected fixture brightness command")
+                  state["raw"] = raw = int(args[4])
+                  state["writes"].append({"device": DEVICE, "raw": raw})
+                  pending = path.with_suffix(".tmp")
+                  pending.write_text(json.dumps(state))
+                  pending.replace(path)
+
+
+          def self_test():
+              with tempfile.TemporaryDirectory(prefix="jwm-appearance-") as parent:
+                  root = Path(parent) / "brightness-fixture"
+                  root.mkdir(mode=0o700)
+                  tool = root / "brightnessctl"
+                  shutil.copyfile(__file__, tool)
+                  tool.chmod(0o700)
+                  path = root / "state.json"
+                  path.write_text(json.dumps({"raw": 3, "writes": []}))
+                  env = {"JWM_BRIGHTNESS_FIXTURE_ROOT": str(root), "PATH": os.defpath}
+
+                  def call(*args):
+                      return subprocess.run([str(tool), *args], env=env, capture_output=True,
+                                            text=True, timeout=2)
+
+                  assert call("-c", "backlight", "-m").stdout.strip() == f"{DEVICE},backlight,3,20%,15"
+                  assert call("-c", "backlight", "-d", DEVICE, "-n1", "set", "8").returncode == 0
+                  assert call("-c", "backlight", "-d", DEVICE, "-m").stdout.strip() == f"{DEVICE},backlight,8,53%,15"
+                  for bad in (("-c", "leds", "-m"), ("-m",),
+                              ("-c", "backlight", "-d", "other", "-n1", "set", "8"),
+                              ("-c", "backlight", "-d", DEVICE, "-n1", "set", "0"),
+                              ("-c", "backlight", "-d", DEVICE, "-n1", "set", "80%")):
+                      assert call(*bad).returncode != 0, bad
+                  assert json.loads(path.read_text()) == {
+                      "raw": 8, "writes": [{"device": DEVICE, "raw": 8}],
+                  }
+                  print("synthetic backlight: pinned raw 8/15 reads back 53%, five unsafe/ambiguous requests refused")
+
+
+          if __name__ == "__main__":
+              if sys.argv[1:] == ["--self-test"] and Path(sys.argv[0]).name == "private-brightnessctl.py":
+                  self_test()
+              else:
+                  main()
+          FIXTURE
+          /usr/bin/python3 "$proof/private-brightnessctl.py" --self-test
+          cat > "$proof/drive.py" <<'PY'
+          import importlib.util,json,os,shutil,subprocess,sys,tempfile,time
+          from pathlib import Path
+          from PIL import Image
+          root_repo=Path.cwd()
+          spec=importlib.util.spec_from_file_location("owned_desktop",root_repo/"eva/tests/desktop-ipc.py")
+          f=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(f)
+          proof=Path(sys.argv[2])
+          wm=Path(sys.argv[1]).resolve(strict=True)
+          work=tempfile.TemporaryDirectory(prefix="jwm-appearance-")
+          root=Path(work.name)
+          env={k:os.environ[k] for k in ("PATH","LANG","LC_ALL","TZ") if k in os.environ}
+          for key,leaf in [("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_DATA_HOME","data"),
+                           ("XDG_CACHE_HOME","cache"),("XDG_STATE_HOME","state"),("XDG_RUNTIME_DIR","runtime"),
+                           ("XDG_DATA_DIRS","system-data"),("XDG_CONFIG_DIRS","system-config")]:
+              p=root/leaf;p.mkdir(mode=0o700);env[key]=str(p)
+          assert not any(Path("/sys/class/backlight").glob("*")),"physical backlight must not exist on the owned runner"
+          fake=root/"brightness-fixture";fake.mkdir(mode=0o700)
+          tool=fake/"brightnessctl";shutil.copyfile(proof/"private-brightnessctl.py",tool);tool.chmod(0o700)
+          env["PATH"]=str(fake)+":"+env["PATH"]
+          assert shutil.which("brightnessctl",path=env["PATH"])==str(tool)
+          state=fake/"state.json"
+          def raw_state():return json.loads(state.read_text())
+          def set_external(raw):
+              pending=state.with_suffix(".external")
+              pending.write_text(json.dumps({"raw":raw,"writes":[]}))
+              pending.replace(state)
+          set_external(3)
+          env.update(LIBGL_ALWAYS_SOFTWARE="1",JWM_COMPOSITOR_API="glx",WINIT_UNIX_BACKEND="x11",GTK_USE_PORTAL="0",
+                     JWM_SOCKET=str(root/"runtime/jwm-ipc.sock"),NO_AT_BRIDGE="1",LC_ALL="C.UTF-8",
+                     JWM_BRIGHTNESS_FIXTURE_ROOT=str(fake),DBUS_SYSTEM_BUS_ADDRESS="unix:path="+str(root/"no-system-bus"))
+          config=root/"config/jwm";config.mkdir(mode=0o700)
+          subprocess.run([str(wm),"--backend","x11rb","--gen-config"],env=env,check=True,capture_output=True,timeout=30)
+          configs=list(config.glob("config_*.toml"));assert configs
+          for conf in configs:
+              s=f.disable_desktop_shell(conf.read_text())
+              s=f.edit_setting(s,"status_bar","show_bar","false")
+              s=f.edit_setting(s,"behavior","compositor","true")
+              if "[appearance]" not in s:
+                  s+='\n[appearance]\nui_theme = "glass"\n'
+              else:
+                  updated=f.edit_setting(s,"appearance","ui_theme",'"glass"',required=False)
+                  if updated==s and 'ui_theme =' not in s:
+                      updated=s.replace("[appearance]","[appearance]\nui_theme = \"glass\"",1)
+                  s=updated
+              conf.write_text(s)
+          def until(fn,what,seconds=12):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  try:
+                      if v:=fn():return v
+                  except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):pass
+                  time.sleep(.04)
+              raise AssertionError(what)
+          children=f.Children()
+          try:
+              env["DISPLAY"]=children.display("Xvfb",env,proof)
+              env["DISPLAY"]=children.display("Xephyr",env,proof)
+              p=children.spawn(["dbus-run-session","--",str(wm),"--backend","x11rb"],env,proof/"wm.log")
+              socket=Path(env["JWM_SOCKET"])
+              ctx=until(lambda:f.query(socket,"get_execution_context"),"private compositor",30)
+              assert p.poll() is None and os.readlink(f"/proc/{int(ctx['wm_pid'])}/exe")==str(wm)
+              def xdo(*args):return subprocess.check_output(["xdotool",*args],env=env,timeout=6)
+              def capture(tag):
+                  p=proof/(tag+".png")
+                  subprocess.run(["import","-window","root",str(p)],env=env,check=True,timeout=8)
+                  with Image.open(p) as image:return image.convert("RGB")
+              def ui(on):
+                  return lambda:f.query(socket,"get_system_ui").get("active")==on
+              def toggle(on):
+                  xdo("key","--clearmodifiers","alt+F10")
+                  until(ui(on),f"Control Center active={on}")
+              xdo("mousemove","1170","740")
+              toggle(True);time.sleep(1.25); low=capture("brightness-raw03")
+              assert raw_state()=={"raw":3,"writes":[]}
+              toggle(False);set_external(12);time.sleep(2.3)
+              toggle(True);time.sleep(1.25); high=capture("brightness-raw12")
+              assert raw_state()=={"raw":12,"writes":[]}
+              assert low.size==high.size
+              lo,hi=low.load(),high.load()
+              w,h=low.size
+              bands=[]
+              for y in range(15,h-40):
+                  start=-1
+                  for x in range(5,w-8):
+                      changed=max(abs(a-b) for a,b in zip(lo[x,y],hi[x,y]))>=24
+                      if changed and start<0:start=x
+                      if not changed and start>=0:
+                          if 42<=x-start<=225: bands.append((x-start,start,x,y))
+                          start=-1
+              assert bands,"no isolated brightness fill band in the rendered controls"
+              n,left,right,y0=max(bands)
+              peers=[row[3] for row in bands if abs(row[3]-y0)<=7 and abs(row[1]-left)<=10 and abs(row[2]-right)<=10]
+              assert len(set(peers))>=2,(n,left,right,y0,peers)
+              y=sorted(peers)[len(peers)//2]
+              low_raw,high_raw=3,12
+              def x_at(raw):
+                  return round(left+(raw-low_raw)*(right-left)/(high_raw-low_raw))
+              px=x_at(8); dx=x_at(11)
+              assert left<px<dx<right
+              xdo("mousemove",str(px),str(y))
+              def wrote(n):
+                  x=raw_state()
+                  assert len(x["writes"])<=n, x
+                  if len(x["writes"])==n:
+                      assert x["writes"][-1]=={"device":"jwm_fixture_panel","raw":x["raw"]},x
+                      return x
+              xdo("mousedown","1")
+              try:
+                  first=until(lambda:wrote(1),"absolute raw write after press")
+                  xdo("mousemove",str(dx),str(y))
+                  second=until(lambda:wrote(2),"absolute raw write while held")
+                  capture("brightness-held")
+              finally:
+                  xdo("mouseup","1")
+              time.sleep(.6)
+              settled=raw_state()
+              capture("brightness-release")
+              toggle(False)
+              assert 7<=first["raw"]<=9,first
+              assert 10<=second["raw"]<=12 and second["raw"]-first["raw"]>=2,(first,second)
+              assert settled==second,("duplicate write on release",settled,second)
+              print(json.dumps({"native_glass_x11":True,"synthetic_device":True,"rail_band":[left,right,y],
+                                "press":[px,y],"drag":[dx,y],"raw_after_press":first["raw"],
+                                "raw_after_drag":second["raw"],"release_duplicate_writes":0},sort_keys=True))
+          finally:
+              children.close()
+              work.cleanup()
+          PY
+          printf 'base=%s\n' "$(git rev-parse HEAD^)" > "$proof/identity.txt"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features --features backend-x11rb --bin jwm 2>&1 | tee "$proof/build.log"
+          sha256sum target/debug/jwm "$proof/private-brightnessctl.py" >> "$proof/identity.txt"
+          env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY             /usr/bin/python3 "$proof/drive.py" target/debug/jwm "$proof" 2>&1 | tee "$proof/launch.log"
+          grep -F '"release_duplicate_writes": 0' "$proof/launch.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: glass-brightness-native
+          path: ${{ runner.temp }}/glass-brightness-native/
+          if-no-files-found: ignore
+          retention-days: 5
