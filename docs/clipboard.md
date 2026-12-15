@@ -29,6 +29,15 @@ shows gaps; with nothing matching, the panel says so instead of going blank.
 The filter accepts up to 256 Unicode characters; remove characters to enter
 more after reaching the limit. Clipboard payload limits are separate.
 
+Search covers the full text, including the part beyond the preview. A space
+matches a run of whitespace or control characters, so `project notes` finds
+those words on consecutive lines or separated by tabs. Leading and trailing
+spaces still count. The preview uses the same separators, and copying the
+entry back preserves every original character.
+
+For screenshots, try `png 1920x1080`, `image 1920×1080` or the displayed
+size, such as `1.2M`. Both `x` and `×` work in dimensions.
+
 Printable characters always belong to the filter: typing `cd documents` cannot
 delete entries or close the picker. The former bare `c` / `d` actions now use
 `Ctrl+Delete` / `Delete`, and Space is search text. Holding Delete removes only

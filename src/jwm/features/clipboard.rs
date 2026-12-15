@@ -99,7 +99,7 @@ impl ClipboardHistory {
     /// rather than adding a duplicate — the list is "what I might paste
     /// next", so recency is the useful order and repeats are noise.
     pub fn record(&mut self, text: &str, now_unix_ms: u64) -> bool {
-        if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
+        if text.len() > MAX_TEXT_BYTES || text.trim().is_empty() {
             return false;
         }
         if let Some(index) = self.entries.iter().position(|entry| match entry {
@@ -211,6 +211,12 @@ impl ClipboardHistory {
     }
 }
 
+/// The text renderer needs one line without embedded NULs or control codes.
+/// Keep the original payload untouched for re-offer and deduplication.
+fn preview_separator(ch: char) -> bool {
+    ch.is_whitespace() || ch.is_control()
+}
+
 /// One line, whitespace collapsed, ellipsized — clipboard text is routinely
 /// multi-line and the panel does not wrap.
 #[must_use]
@@ -224,7 +230,7 @@ fn preview_chars(chars: impl IntoIterator<Item = char>) -> String {
     let mut pending_space = false;
 
     for ch in chars {
-        if ch.is_whitespace() {
+        if preview_separator(ch) {
             pending_space = !out.is_empty();
             continue;
         }
@@ -349,7 +355,60 @@ pub fn matches_query(entry: &ClipboardEntry, query: &str) -> bool {
 /// lowercasing inside each call repeated the same Unicode allocation up to
 /// [`MAX_ENTRIES`] times.
 pub(crate) fn normalize_query(query: &str) -> String {
-    query.to_lowercase()
+    collapse_filter_spaces(&query.to_lowercase())
+}
+
+/// Search the same phrase the preview shows, including beyond the preview
+/// limit. Keep leading and trailing separators so typing a space still
+/// narrows the list and "word " does not match "wording".
+fn collapse_filter_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if preview_separator(ch) {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn text_matches(text: &str, needle: &str) -> bool {
+    // A history full of text can hold 12.5 MiB. Check only a preview-sized
+    // prefix for a cheap hit before lowercasing. On a miss (or a byte limit
+    // inside a UTF-8 scalar) the full search still runs exactly once.
+    if !needle.is_ascii() && text.is_ascii() {
+        return false;
+    }
+    let prefix_len = text.len().min(4 * MAX_PREVIEW_CHARS);
+    if text.get(..prefix_len).is_some_and(|s| s.contains(needle)) {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    if lower.contains(needle) {
+        return true;
+    }
+    // Only a phrase with a separator can gain a match after collapsing.
+    let Some((first, rest)) = needle.split_once(' ') else {
+        return false;
+    };
+    // Rule out missing fragments before checking the separators.
+    if !lower.contains(first) || !lower.contains(rest.rsplit(' ').next().unwrap_or_default()) {
+        return false;
+    }
+    // One boundary is common. Only the rightmost of overlapping occurrences
+    // can be followed by a separator ("aa b" in "aaa\nb"), so scan in
+    // reverse and avoid building a second full copy.
+    if !first.is_empty() && !rest.contains(' ') {
+        return lower.rmatch_indices(first).any(|(at, _)| {
+            let tail = &lower[at + first.len()..];
+            let next = tail.trim_start_matches(preview_separator);
+            next.len() < tail.len() && next.starts_with(rest)
+        });
+    }
+    collapse_filter_spaces(&lower).contains(needle)
 }
 
 #[must_use]
@@ -358,20 +417,27 @@ pub(crate) fn matches_normalized_query(entry: &ClipboardEntry, needle: &str) -> 
         return true;
     }
     match entry {
-        ClipboardEntry::Text { text, .. } => text.to_lowercase().contains(needle),
-        ClipboardEntry::Png { width, height, .. } => {
-            let mut haystack = String::from("png image");
-            if let (Some(w), Some(h)) = (*width, *height) {
-                haystack.push(' ');
-                haystack.push_str(&w.to_string());
-                haystack.push(' ');
-                haystack.push_str(&h.to_string());
-                haystack.push(' ');
-                haystack.push_str(&format!("{w}x{h}"));
-                haystack.push(' ');
-                haystack.push_str(&format!("{w}\u{00d7}{h}"));
+        ClipboardEntry::Text { text, .. } => text_matches(text, needle),
+        ClipboardEntry::Png {
+            bytes,
+            width,
+            height,
+            ..
+        } => {
+            if "png image".contains(needle) {
+                return true;
             }
-            haystack.to_lowercase().contains(needle)
+            // Keep the existing dimension tokens and accept the visible
+            // label, including the size and either spelling of the cross.
+            if let (Some(w), Some(h)) = (*width, *height)
+                && format!("png image {w} {h} {w}x{h} {w}×{h}").contains(needle)
+            {
+                return true;
+            }
+            let label = normalize_query(&png_preview_label(bytes.len(), *width, *height));
+            let needle = needle.strip_prefix("image ").unwrap_or(needle);
+            label.contains(needle)
+                || (needle.contains('x') && label.contains(&needle.replace('x', "×")))
         }
     }
 }
@@ -906,6 +972,52 @@ mod tests {
         // A match can live past what the one-line preview shows.
         assert!(matches_query(&text_entry("start\nmiddle\nend"), "middle"));
         assert!(!matches_query(&text_entry("Hello, World"), "goodbye"));
+    }
+
+    #[test]
+    fn filter_finds_the_displayed_phrase_without_changing_the_payload() {
+        let original = "Été\r\n \t à\u{2003}Paris\0\u{1b}2026";
+        let mut history = ClipboardHistory::new();
+        assert!(history.record(original, 1));
+        let entry = history.get(0).unwrap();
+        let displayed = preview(original);
+        assert_eq!(displayed, "Été à Paris 2026");
+        assert!(picker_row(entry, 0).ends_with(&displayed));
+        assert!(matches_query(entry, &displayed));
+        assert!(matches_query(entry, "ÉTÉ   À PARIS"));
+        assert!(matches_query(entry, "à\tParis"));
+        assert!(!matches_query(entry, "paris été"));
+        assert!(!matches_query(entry, "été paris"));
+        assert!(matches!(entry, ClipboardEntry::Text { text, .. } if text == original));
+    }
+
+    #[test]
+    fn filter_preserves_word_boundaries_and_searches_past_the_preview() {
+        let entry = text_entry(&format!("{}文档\n\t搜索", "a".repeat(MAX_PREVIEW_CHARS)));
+        assert!(matches_query(&entry, "文档 搜索"));
+        assert!(matches_query(&text_entry("aaa\nb"), "aa b"));
+        assert!(matches_query(&entry, "文档 "));
+        assert!(matches_query(&entry, " 搜索"));
+        assert!(matches_query(&entry, " "));
+        assert!(!matches_query(&entry, "文 档"));
+        assert!(!matches_query(&text_entry("wording"), "word "));
+        assert!(!matches_query(&text_entry("one"), " "));
+        assert!(!matches_query(&text_entry("ascii"), "非"));
+    }
+
+    #[test]
+    fn png_filter_finds_its_displayed_label_and_size() {
+        let mut history = ClipboardHistory::new();
+        assert!(history.record_png(&sample_png(800, 600, 2048 - 33), 0));
+        let entry = history.get(0).unwrap();
+        for query in ["PNG 800×600  2.0K", "png 800X600", "image 800x600", "2.0k"] {
+            assert!(matches_query(entry, query), "{query}");
+        }
+        assert!(!matches_query(entry, "png 600×800"));
+        assert!(history.record_png(&[1, 2, 3, 4], 1));
+        let unknown = history.get(0).unwrap();
+        assert!(matches_query(unknown, "PNG · 4B"));
+        assert!(!matches_query(unknown, "png 800x600"));
     }
 
     #[test]
