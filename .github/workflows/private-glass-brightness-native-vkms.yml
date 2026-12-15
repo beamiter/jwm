@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = 2bf99ef259cd8e905f82ce6bb466e50ebe8259d5
+          test "$(git rev-parse HEAD^)" = d628817a84435d5471ccfcb71ae289de33ee538c
           git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
           test "$(git rev-parse 'd86bfae51270b1005e856fb7079f086cd96ee18d^{tree}')" = 683ae1bdd00df3a2c8dc95a2fe2bac0465b2238e
           test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-glass-brightness-native-vkms.yml'
@@ -58,6 +58,8 @@ jobs:
           x=x.replace('75% and Volume','80% and Brightness')
           x=x.replace('"volume_label":','"brightness_label":').replace('"volume_percent":','"brightness_percent":')
           x=x.replace('volume write #','brightness write #')
+          assert x.count("    for index in range(8):")==1
+          x=x.replace("    for index in range(8):","    for index in range(12):")
           # Do not stop three physical pixels short of an eight-pixel native rail.
           old_step="        step = lambda diff: int(round(diff*.62)) if abs(diff)>3 else 0\n        move_relative(step(target-x),step(rail_y-y))"
           assert x.count(old_step)==1
