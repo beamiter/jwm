@@ -38,6 +38,11 @@ They appear in the keybinding viewer as “exchange all monitor workspaces”.
 
 ## IPC and custom bindings
 
+Monitor ids can have gaps after an unplug. If monitors 1 and 2 survive the
+removal of monitor 0, they retain those ids through position and mode changes.
+The next new monitor can reuse 0. Refresh `get_monitors` after a hotplug before
+targeting a specific output.
+
 ```bash
 # Exchange with the next unlocked monitor (default direction).
 jwm-tool msg swapmon

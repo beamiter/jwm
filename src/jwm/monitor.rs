@@ -251,6 +251,15 @@ fn translate_floating_restore(client: &mut WMClient, source_work: Option<Rect>, 
     }
 }
 
+/// An individual drop may already have put the window on its target.
+/// A topology change moves the coordinate space beneath the window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MigrationPolicy {
+    PreservePlaced,
+    RebaseFloating,
+    RebaseAll,
+}
+
 /// Move a non-minimized client's geometry to a new output. A fullscreen
 /// window fills the target output; a maximized window fills the target work
 /// area on its maximized axes; a floating or PiP window keeps its offset
@@ -262,16 +271,7 @@ fn migrate_visible_geometry(
     source_work: Option<Rect>,
     target_monitor: Rect,
     target_work: Rect,
-) -> VisibleMigration {
-    migrate_visible_geometry_with_policy(client, source_work, target_monitor, target_work, false)
-}
-
-fn migrate_visible_geometry_with_policy(
-    client: &mut WMClient,
-    source_work: Option<Rect>,
-    target_monitor: Rect,
-    target_work: Rect,
-    workspace_swap: bool,
+    policy: MigrationPolicy,
 ) -> VisibleMigration {
     if client.state.is_hidden || client.state.is_dock {
         return VisibleMigration::Unchanged;
@@ -299,21 +299,21 @@ fn migrate_visible_geometry_with_policy(
     };
     client.geometry.maximize_restore_rect = maximize_restore;
 
-    // A window already on the target stays where it is. A fullscreen window
-    // is not "somewhere on" its output but the whole of it, so it stays only
-    // when it already fills the target exactly: after a same-output mode or
-    // scale change the old rectangle's centre is still inside, and the window
-    // must be refit rather than left at the old size.
-    let already_placed = if client.state.is_fullscreen {
-        live == target_monitor
-    } else {
-        rect_center_inside(live, target_monitor)
-    };
     if client.state.is_pip {
         translate_floating_restore(client, source_work, target_work);
     }
-    if !workspace_swap && !parked && already_placed {
-        return VisibleMigration::Unchanged;
+    // Honour a drop on the target. When reattaching without a source
+    // output, clients may also be mapped at their chosen position already.
+    // Fullscreen windows must fill the entire output in either case.
+    if !parked && (policy == MigrationPolicy::PreservePlaced || source_work.is_none()) {
+        let already_placed = if client.state.is_fullscreen {
+            live == target_monitor
+        } else {
+            rect_center_inside(live, target_monitor)
+        };
+        if already_placed {
+            return VisibleMigration::Unchanged;
+        }
     }
 
     if !client.state.is_pip {
@@ -358,7 +358,10 @@ fn migrate_visible_geometry_with_policy(
             client.geometry.floating_h = restore.h;
         }
         maximize_target(restore, target_work, axes, border_width)
-    } else if client.state.is_floating || client.state.is_pip || workspace_swap {
+    } else if client.state.is_floating
+        || client.state.is_pip
+        || policy == MigrationPolicy::RebaseAll
+    {
         let Some(current) = current else {
             return VisibleMigration::Unchanged;
         };
@@ -521,7 +524,7 @@ fn migrate_hidden_restore_geometry(
     true
 }
 
-fn lowest_unused_monitor_num<'a>(monitor_nums: impl Iterator<Item = &'a i32>) -> i32 {
+pub(super) fn lowest_unused_monitor_num<'a>(monitor_nums: impl Iterator<Item = &'a i32>) -> i32 {
     let mut used: Vec<i32> = monitor_nums.copied().filter(|num| *num >= 0).collect();
     used.sort_unstable();
     used.dedup();
@@ -1017,8 +1020,48 @@ impl Jwm {
             source_work,
             target_monitor,
             target_work,
-            false,
+            MigrationPolicy::PreservePlaced,
         )
+    }
+
+    /// Moving or shrinking an output may leave the old window centre
+    /// inside the new bounds. The window still needs its offset rebased.
+    /// Active tiles get their final rectangles from arrange, but parked
+    /// windows and FLOAT layouts have no such placement pass.
+    fn migrate_output_client(
+        &mut self,
+        backend: &mut dyn Backend,
+        client_key: ClientKey,
+        source_work: Option<Rect>,
+        target_monitor: Rect,
+        target_work: Rect,
+    ) {
+        let Some(client) = self.state.clients.get(client_key) else {
+            return;
+        };
+        let policy = if client.state.is_desktop || source_work == Some(target_work) {
+            // Keep a desktop surface's own placement while it remains on the
+            // output, but bring it back if that output disappears. A scale
+            // notification can also leave the logical geometry intact.
+            MigrationPolicy::PreservePlaced
+        } else if client.geometry.hidden_x.is_some()
+            || client
+                .mon
+                .and_then(|key| self.state.monitors.get(key))
+                .is_some_and(|m| *m.lt == crate::core::layout::LayoutEnum::FLOAT)
+        {
+            MigrationPolicy::RebaseAll
+        } else {
+            MigrationPolicy::RebaseFloating
+        };
+        self.apply_visible_client_migration(
+            backend,
+            client_key,
+            source_work,
+            target_monitor,
+            target_work,
+            policy,
+        );
     }
 
     /// Workspace exchanges translate every ordinary client, including the
@@ -1037,7 +1080,7 @@ impl Jwm {
             source_work,
             target_monitor,
             target_work,
-            true,
+            MigrationPolicy::RebaseAll,
         )
     }
 
@@ -1048,20 +1091,10 @@ impl Jwm {
         source_work: Option<Rect>,
         target_monitor: Rect,
         target_work: Rect,
-        workspace_swap: bool,
+        policy: MigrationPolicy,
     ) -> bool {
         let outcome = self.state.clients.get_mut(client_key).map(|client| {
-            if workspace_swap {
-                migrate_visible_geometry_with_policy(
-                    client,
-                    source_work,
-                    target_monitor,
-                    target_work,
-                    true,
-                )
-            } else {
-                migrate_visible_geometry(client, source_work, target_monitor, target_work)
-            }
+            migrate_visible_geometry(client, source_work, target_monitor, target_work, policy)
         });
         match outcome {
             Some(VisibleMigration::Live) => {}
@@ -1221,14 +1254,8 @@ impl Jwm {
 
     pub(crate) fn add_monitor(&mut self, info: crate::backend::api::OutputInfo) {
         info!("[add_monitor] Adding output: {:?}", info);
-        // Monitor numbers are protocol identities (bar command source, Dock command
-        // source, saved per-tag layouts), not the current slotmap length.
-        // Reusing `len()` after a non-tail hot-unplug can collide with a
-        // surviving monitor.
-        let num =
-            lowest_unused_monitor_num(self.state.monitors.values().map(|monitor| &monitor.num));
         let connector = output_identity_seed_key(&info.identity);
-        let mut m = self.createmon_numbered(CONFIG.load().show_bar(), num, connector);
+        let mut m = self.createmon_seeded(CONFIG.load().show_bar(), connector);
 
         // 设置 Monitor 几何属性
         m.geometry.m_x = info.x;
@@ -1335,7 +1362,7 @@ impl Jwm {
                     target_work,
                 )
             {
-                self.migrate_visible_client(backend, client_key, None, target_monitor, target_work);
+                self.migrate_output_client(backend, client_key, None, target_monitor, target_work);
             }
             self.reorder_client_in_monitor_groups(client_key);
         }
@@ -1491,7 +1518,7 @@ impl Jwm {
             ) {
                 migrated.push(client_key);
             } else {
-                self.migrate_visible_client(
+                self.migrate_output_client(
                     backend,
                     client_key,
                     Some(old_work),
@@ -1814,7 +1841,6 @@ impl Jwm {
                     self.clear_minimized_dock_for_monitor(backend, monitor_num);
                 }
                 if let Some(monitor) = self.state.monitors.get_mut(mon_key) {
-                    monitor.num = 0;
                     monitor.geometry.m_x = target.x;
                     monitor.geometry.w_x = target.x;
                     monitor.geometry.m_y = target.y;
@@ -1897,7 +1923,6 @@ impl Jwm {
                         self.clear_minimized_dock_for_monitor(backend, monitor_num);
                     }
                     if let Some(monitor) = self.state.monitors.get_mut(mon_key) {
-                        monitor.num = i as i32;
                         monitor.geometry.m_x = x;
                         monitor.geometry.w_x = x;
                         monitor.geometry.m_y = y;
@@ -2037,7 +2062,7 @@ impl Jwm {
                         target_monitor,
                         target_work,
                     ) {
-                        self.migrate_visible_client(
+                        self.migrate_output_client(
                             backend,
                             client_key,
                             source_work,
@@ -2307,10 +2332,11 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{DisplaySpyBackend, output};
     use super::{
-        VisibleMigration, attach_clients_to_monitor, attachable_unassigned_clients,
-        lowest_unused_monitor_num, migrate_hidden_restore_geometry, migrate_visible_geometry,
-        monitor_rect, plan_monitor_rects_by_output, plan_output_map, rebase_work_area,
-        remove_monitor_state, transfer_or_orphan_monitor_clients, translate_and_clamp_restore_rect,
+        MigrationPolicy, VisibleMigration, attach_clients_to_monitor,
+        attachable_unassigned_clients, lowest_unused_monitor_num, migrate_hidden_restore_geometry,
+        migrate_visible_geometry, monitor_rect, plan_monitor_rects_by_output, plan_output_map,
+        rebase_work_area, remove_monitor_state, transfer_or_orphan_monitor_clients,
+        translate_and_clamp_restore_rect,
     };
     use crate::backend::api::MaximizeAxes;
     use crate::backend::common_define::{OutputId, WindowId};
@@ -2697,6 +2723,7 @@ mod tests {
             Some(MAXIMIZE_SOURCE_WORK),
             MAXIMIZE_TARGET_MONITOR,
             MAXIMIZE_TARGET_WORK,
+            MigrationPolicy::PreservePlaced,
         );
 
         assert_eq!(outcome, VisibleMigration::Live);
@@ -2732,6 +2759,7 @@ mod tests {
             Some(MAXIMIZE_SOURCE_WORK),
             MAXIMIZE_TARGET_MONITOR,
             MAXIMIZE_TARGET_WORK,
+            MigrationPolicy::PreservePlaced,
         );
 
         assert_eq!(outcome, VisibleMigration::Live);
@@ -2767,6 +2795,7 @@ mod tests {
             Some(MAXIMIZE_SOURCE_WORK),
             grown_monitor,
             grown_work,
+            MigrationPolicy::PreservePlaced,
         );
 
         assert_eq!(
@@ -2867,6 +2896,7 @@ mod tests {
             Some(MAXIMIZE_SOURCE_WORK),
             MAXIMIZE_TARGET_MONITOR,
             MAXIMIZE_TARGET_WORK,
+            MigrationPolicy::PreservePlaced,
         );
 
         assert_eq!(outcome, VisibleMigration::Live);
@@ -2959,6 +2989,7 @@ mod tests {
             Some(MAXIMIZE_SOURCE_WORK),
             MAXIMIZE_TARGET_MONITOR,
             MAXIMIZE_TARGET_WORK,
+            MigrationPolicy::PreservePlaced,
         );
 
         assert_eq!(outcome, VisibleMigration::Live);
@@ -3035,15 +3066,26 @@ mod tests {
         client.state.is_floating = true;
         set_live(&mut client, old_output);
 
-        let outcome =
-            migrate_visible_geometry(&mut client, Some(old_output), new_output, new_output);
+        let outcome = migrate_visible_geometry(
+            &mut client,
+            Some(old_output),
+            new_output,
+            new_output,
+            MigrationPolicy::PreservePlaced,
+        );
 
         assert_eq!(outcome, VisibleMigration::Live);
         assert_eq!(live_of(&client), new_output);
 
         // One that already fills the target has nothing to carry.
         assert_eq!(
-            migrate_visible_geometry(&mut client, Some(new_output), new_output, new_output),
+            migrate_visible_geometry(
+                &mut client,
+                Some(new_output),
+                new_output,
+                new_output,
+                MigrationPolicy::PreservePlaced
+            ),
             VisibleMigration::Unchanged
         );
     }
@@ -3116,6 +3158,141 @@ mod tests {
         let player = &jwm.state.clients[player];
         assert_eq!(player.mon, Some(panel));
         assert_eq!(live_of(player), Rect::new(0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn output_move_rebases_floats_even_when_the_old_centre_is_still_inside() {
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = jwm_on(&mut backend);
+        let monitor = jwm.state.monitor_order[0];
+        let old_work = work_of(&jwm, monitor);
+        let original = Rect::new(old_work.x + 600, old_work.y + 200, 480, 320);
+        let key = floating_client_on(&mut jwm, 0x3b2, monitor, original);
+        let moved = output(1, -240, -120, 1920, 1080);
+        backend.output_ops.outputs[0] = moved.clone();
+        jwm.handle_output_changed(&mut backend, moved).unwrap();
+        let expected = Rect::new(original.x - 240, original.y - 120, 480, 320);
+        assert_eq!(live_of(&jwm.state.clients[key]), expected);
+        assert_eq!(floating_of(&jwm.state.clients[key]), expected);
+
+        // A subsequent layout refresh describes the same coordinate space.
+        jwm.updategeom(&mut backend);
+        assert_eq!(live_of(&jwm.state.clients[key]), expected);
+    }
+
+    #[test]
+    fn output_shrink_clamps_a_float_whose_centre_remains_visible() {
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = jwm_on(&mut backend);
+        let monitor = jwm.state.monitor_order[0];
+        let original = Rect::new(800, 160, 800, 320);
+        let key = floating_client_on(&mut jwm, 0x3b3, monitor, original);
+        jwm.state.clients[key].geometry.border_w = 3;
+        // A scale-only event must preserve a deliberate edge placement.
+        let overhang = Rect::new(-50, 100, 400, 320);
+        let other = floating_client_on(&mut jwm, 0x3b5, monitor, overhang);
+        let mut scaled = backend.output_ops.outputs[0].clone();
+        scaled.scale = 1.25;
+        backend.output_ops.outputs[0] = scaled.clone();
+        jwm.handle_output_changed(&mut backend, scaled).unwrap();
+        assert_eq!(live_of(&jwm.state.clients[other]), overhang);
+
+        backend.output_ops.outputs[0] = output(1, 0, 0, 1280, 720);
+        assert!(jwm.updategeom(&mut backend));
+        let work = work_of(&jwm, monitor);
+        let expected = Rect::new(work.x + work.w - 806, 160, 800, 320);
+        assert_eq!(live_of(&jwm.state.clients[key]), expected);
+        assert_eq!(floating_of(&jwm.state.clients[key]), expected);
+        assert_eq!(live_of(&jwm.state.clients[other]).x, work.x);
+    }
+
+    #[test]
+    fn output_reattach_recovers_a_float_layout_orphan_without_snapping_a_placed_window() {
+        let mut backend = DisplaySpyBackend::new(vec![output(1, -1920, 0, 1920, 1080)]);
+        let mut jwm = jwm_on(&mut backend);
+        let removed = jwm.state.monitor_order[0];
+        let orphan = floating_client_on(&mut jwm, 0x3b7, removed, Rect::new(-900, 100, 400, 320));
+        jwm.state.clients[orphan].state.is_floating = false;
+        backend.output_ops.outputs.clear();
+        jwm.handle_output_removed(&mut backend, OutputId(1))
+            .unwrap();
+        assert_eq!(jwm.state.clients[orphan].mon, None);
+
+        // Split OutputAdded at the point when the connector's saved layout
+        // has been seeded, without depending on the test user's config.
+        let next = output(2, 0, 0, 1920, 1080);
+        backend.output_ops.outputs.push(next.clone());
+        jwm.add_monitor(next);
+        let new = jwm.state.monitor_order[0];
+        jwm.state.monitors[new].lt = std::rc::Rc::new(crate::core::layout::LayoutEnum::FLOAT);
+        let overhang = Rect::new(-50, 120, 400, 320);
+        let mut mapped = WMClient::new(WindowId::from_raw(0x3b8));
+        mapped.state.is_floating = true;
+        set_live(&mut mapped, overhang);
+        let placed = jwm.insert_client(mapped);
+
+        jwm.attach_unassigned_clients_to_selected_monitor(&mut backend);
+        let target = work_of(&jwm, new);
+        assert_eq!(jwm.state.clients[orphan].mon, Some(new));
+        assert_eq!(
+            live_of(&jwm.state.clients[orphan]),
+            Rect::new(target.x, 100, 400, 320)
+        );
+        assert_eq!(jwm.state.clients[placed].mon, Some(new));
+        assert_eq!(live_of(&jwm.state.clients[placed]), overhang);
+    }
+
+    #[test]
+    fn output_unplug_recovers_a_desktop_surface_but_respects_its_own_placement() {
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, 0, 0, 1920, 1080),
+            output(2, -1920, 0, 1920, 1080),
+        ]);
+        let mut jwm = jwm_on(&mut backend);
+        let survivor = jwm.state.monitor_order[0];
+        let removed = jwm.state.monitor_order[1];
+        let source = work_of(&jwm, removed);
+        let target = work_of(&jwm, survivor);
+        let key = floating_client_on(&mut jwm, 0x3b6, removed, source);
+        jwm.state.clients[key].state.is_desktop = true;
+        backend.output_ops.outputs.pop();
+        jwm.handle_output_removed(&mut backend, OutputId(2))
+            .unwrap();
+        assert_eq!(jwm.state.clients[key].mon, Some(survivor));
+        assert_eq!(live_of(&jwm.state.clients[key]), target);
+
+        // A desktop may span outputs. Leave its chosen size and position
+        // alone while the centre remains on the destination output.
+        jwm.handle_output_changed(&mut backend, output(1, 80, 0, 1920, 1080))
+            .unwrap();
+        assert_eq!(live_of(&jwm.state.clients[key]), target);
+    }
+
+    #[test]
+    fn output_unplug_rehomes_unflagged_clients_on_a_float_layout() {
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, 0, 0, 1920, 1080),
+            output(2, 1920, 0, 1920, 1080),
+        ]);
+        let mut jwm = jwm_on(&mut backend);
+        let survivor = jwm.state.monitor_order[0];
+        let removed = jwm.state.monitor_order[1];
+        jwm.state.monitors[survivor].lt = std::rc::Rc::new(crate::core::layout::LayoutEnum::FLOAT);
+        let source = work_of(&jwm, removed);
+        let target = work_of(&jwm, survivor);
+        let original = Rect::new(source.x + 120, source.y + 160, 500, 320);
+        let key = floating_client_on(&mut jwm, 0x3b4, removed, original);
+        jwm.state.clients[key].state.is_floating = false;
+        backend.output_ops.outputs.pop();
+        jwm.handle_output_removed(&mut backend, OutputId(2))
+            .unwrap();
+
+        let client = &jwm.state.clients[key];
+        assert_eq!(client.mon, Some(survivor));
+        assert!(!client.state.is_floating);
+        let expected = Rect::new(target.x + 120, target.y + 160, 500, 320);
+        assert_eq!(live_of(client), expected);
+        assert_eq!(floating_of(client), expected);
     }
 
     #[test]
@@ -3443,6 +3620,39 @@ mod tests {
         let jwm = jwm_on(backend);
         assert_eq!(jwm.state.monitor_order.len(), 3);
         jwm
+    }
+
+    #[test]
+    fn output_unplug_preserves_sparse_monitor_numbers_across_geometry_fallbacks() {
+        let mut backend = DisplaySpyBackend::new(Vec::new());
+        let mut jwm = jwm_on_three_outputs(&mut backend);
+        let first = jwm.state.monitor_order[1];
+        let second = jwm.state.monitor_order[2];
+        backend.output_ops.outputs.remove(0);
+        jwm.handle_output_removed(&mut backend, OutputId(1))
+            .unwrap();
+
+        // A positional refresh of just the last output used to assign it
+        // index 1, colliding with the survivor that still owns number 1.
+        backend.output_ops.authoritative = false;
+        backend.output_ops.outputs[1].y = 120;
+        assert!(jwm.updategeom(&mut backend));
+        assert_eq!(jwm.get_monitor_by_id(1), Some(first));
+        assert_eq!(jwm.get_monitor_by_id(2), Some(second));
+
+        // A fallback addition must reuse the free number, even though the
+        // length of the monitor list is itself an occupied number.
+        backend.output_ops.outputs.push(output(4, 0, 0, 1920, 1080));
+        assert!(jwm.updategeom(&mut backend));
+        assert_eq!(jwm.get_monitor_by_id(0), Some(jwm.state.monitor_order[2]));
+        assert_eq!(jwm.get_monitor_by_id(1), Some(first));
+        assert_eq!(jwm.get_monitor_by_id(2), Some(second));
+
+        backend.output_ops.outputs.truncate(1);
+        backend.output_ops.outputs[0].x = 0;
+        assert!(jwm.updategeom(&mut backend));
+        assert_eq!(jwm.state.monitor_order, vec![first]);
+        assert_eq!(jwm.get_monitor_by_id(1), Some(first));
     }
 
     #[test]
