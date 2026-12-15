@@ -650,16 +650,15 @@ fn parse_xwininfo_observation(output: &str) -> Result<(WindowGeometry, bool), St
             .parse::<i32>()
             .map_err(|error| format!("xwininfo returned invalid {name}: {error}"))
     };
-    let border = integer("Border width")?;
+    if integer("Border width")? < 0 {
+        return Err("xwininfo returned a negative border width".into());
+    }
+    // xwininfo -stats already reports the outer corner in root coordinates.
+    // Subtracting the border again moves every decorated window up and left
+    // and prevents the smoke test from identifying its native XID.
     let geometry = WindowGeometry {
-        // xwininfo reports the translated inner origin. Convert it back to
-        // the outer server geometry used by JWM's configure requests.
-        x: integer("Absolute upper-left X")?
-            .checked_sub(border)
-            .ok_or("xwininfo X coordinate underflowed")?,
-        y: integer("Absolute upper-left Y")?
-            .checked_sub(border)
-            .ok_or("xwininfo Y coordinate underflowed")?,
+        x: integer("Absolute upper-left X")?,
+        y: integer("Absolute upper-left Y")?,
         w: integer("Width")?,
         h: integer("Height")?,
     };
@@ -4091,29 +4090,42 @@ mod tests {
     }
 
     #[test]
-    fn physical_x11_observation_parses_geometry_and_map_state() {
+    fn physical_x11_observation_preserves_the_outer_corner_and_inner_extent() {
+        // xmessage -bw 3 -geometry 400x220+25+75 on an isolated Xvfb.
         let info = r#"
-xwininfo: Window id: 0x20000c "fixture"
+xwininfo: Window id: 0x200020 "xmessage"
 
-  Absolute upper-left X:  102
-  Absolute upper-left Y:  52
-  Width: 900
-  Height: 700
-  Border width: 2
+  Absolute upper-left X:  25
+  Absolute upper-left Y:  75
+  Relative upper-left X:  25
+  Relative upper-left Y:  75
+  Width: 400
+  Height: 220
+  Border width: 3
   Map State: IsViewable
 "#;
+        let expected = WindowGeometry {
+            x: 25,
+            y: 75,
+            w: 400,
+            h: 220,
+        };
+        assert_eq!(parse_xwininfo_observation(info).unwrap(), (expected, true));
+        let offscreen = info
+            .replace("Absolute upper-left X:  25", "Absolute upper-left X:  -640")
+            .replace("Border width: 3", "Border width: 0")
+            .replace("IsViewable", "IsUnmapped");
         assert_eq!(
-            parse_xwininfo_observation(info).unwrap(),
+            parse_xwininfo_observation(&offscreen).unwrap(),
             (
                 WindowGeometry {
-                    x: 100,
-                    y: 50,
-                    w: 900,
-                    h: 700,
+                    x: -640,
+                    ..expected
                 },
-                true,
+                false
             )
         );
+        assert!(parse_xwininfo_observation(&info.replace("width: 3", "width: -1")).is_err());
     }
 
     fn truecolor_xwd(byte_order: u32, row: [u8; 12]) -> Vec<u8> {
