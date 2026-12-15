@@ -431,6 +431,10 @@ def run_case(binary, backend, compositor, triggers, windows, keep, case_timeout,
                     return None
                 probe["stage"] = "checking X connection after wallpaper restore"
                 run("xdpyinfo")
+                # XIDs and PIDs survive exec. JWM assigns fresh IPC ids during
+                # adoption, so the next trigger must focus the verified new row.
+                for application in tracked_apps:
+                    application["window"] = rows[application["name"]]["id"]
                 return {"trigger": trigger, "status": "passed", "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
                         "old_instance": previous["wm_instance_id"], "new_instance": current["wm_instance_id"],
                         "wallpaper": geometry, "outputs": prior_outputs, "native_focus": prior_focused_xid}
