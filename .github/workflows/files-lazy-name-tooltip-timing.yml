@@ -1,4 +1,4 @@
-name: Files native comparison of query-based name tooltips
+name: Files native hover and live replacement for filename tooltips
 on:
   push:
     branches: ['diag/files-lazy-name-tooltip-timing']
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
@@ -25,13 +25,13 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$GITHUB_REF" = refs/heads/diag/files-lazy-name-tooltip-timing
-          test "$(git rev-parse HEAD^)" = f9d21f5de6739c55ea0ba20378be29a2cc02fe7d
-          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/files-lazy-name-tooltip-timing.yml
+          git merge-base --is-ancestor f9d21f5de6739c55ea0ba20378be29a2cc02fe7d HEAD
+          test "$(git diff --name-only f9d21f5de6739c55ea0ba20378be29a2cc02fe7d HEAD)" = .github/workflows/files-lazy-name-tooltip-timing.yml
           proof="$RUNNER_TEMP/files-lazy-name-tooltip-proof"
           mkdir "$proof"
           git worktree add --detach "$RUNNER_TEMP/core" f9d21f5de6739c55ea0ba20378be29a2cc02fe7d
           cd "$RUNNER_TEMP/core"
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus-x11 fonts-dejavu-core
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth xdotool dbus-x11 fonts-dejavu-core
           { git rev-parse HEAD; rustc -Vv; pkg-config --modversion gtk4; lscpu; } > "$proof/source.txt"
           cd crates/jwm_files
           python3 - <<'PY'
@@ -94,43 +94,79 @@ jobs:
           PY
           git diff --check
           git diff -- src/primary_list.rs src/find_selection_acceptance/live_filter_bench.rs > "$proof/instrumentation.diff"
+          python3 - <<'ACCEPT'
+          from pathlib import Path
+          p=Path("src/grid_tooltip_acceptance.rs")
+          test=r'''
+          #[test]
+          #[ignore = "requires a private X11 display and real pointer hover"]
+          fn native_name_tooltip_switch_and_watched_replacement() {
+              gtk::init().unwrap();
+              let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+              let fixture=Fixture(std::env::temp_dir().join(format!("jwm-row-tooltip-{}-{nonce}",std::process::id())));
+              fs::DirBuilder::new().mode(0o700).create(&fixture.0).unwrap();
+              let source=fixture.0.join("source");
+              let state=fixture.0.join("state");
+              fs::create_dir(&source).unwrap();
+              fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+              let old="a-很长的文件名-αβ-name-for-a-native-tooltip-one.txt";
+              let new="b-更新的文件名-漢字-exact-tooltip-two.txt";
+              fs::write(source.join(old),b"one").unwrap();
+              fs::write(source.join("z-other.txt"),b"other").unwrap();
+              view_preferences::initialize_for_test(Some(fixture.0.clone()),Some(state));
+              until(view_preferences::is_idle,"private profile");
+              let app=gtk::Application::builder().application_id("org.jwm.Files.ListTooltipAcceptance")
+                  .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+              app.register(gio::Cancellable::NONE).unwrap();
+              crate::open_window(&app,&source,&fixture.0,&[],&copy_ui::CopyBuffer::default());
+              let window=app.active_window().unwrap().downcast::<gtk::ApplicationWindow>().unwrap();
+              let list=descendants(window.upcast_ref()).into_iter()
+                  .find(|w|w.widget_name()=="jwm-files-list").unwrap().downcast::<gtk::ListView>().unwrap();
+              let model=list.model().and_downcast::<gtk::MultiSelection>().unwrap()
+                  .model().and_downcast::<FileRowModel>().unwrap();
+              let name_label=|text:&str| descendants(list.upcast_ref()).into_iter().find_map(|w|{
+                  let label=w.downcast::<gtk::Label>().ok()?;
+                  (label.is_mapped() && label.width()>8 && label.text()==text).then_some(label)
+              });
+              let pid=std::process::id().to_string();
+              let id=xdo(&["search","--sync","--onlyvisible","--pid",&pid])
+                  .lines().next().unwrap().to_owned();
+              until(||model.n_items()==2&&name_label(old).is_some(),"initial named rows");
+              hover(&window,&id,&name_label(old).unwrap());
+              until(||tooltip_in(&window,old),"mapped name tooltip");
+              println!("tooltip_behaviour visible_initial=1");
+              fs::rename(source.join(old),source.join(new)).unwrap();
+              until(||name_label(new).is_some()&&name_label(old).is_none(),"watched row replacement");
+              let mark=Instant::now();
+              while mark.elapsed()<Duration::from_millis(750) {
+                  if !glib::MainContext::default().iteration(false) {
+                      std::thread::sleep(Duration::from_millis(4));
+                  }
+              }
+              let stale=tooltip_in(&window,old);
+              println!("tooltip_behaviour stale_after_watch={stale}");
+              xdo(&["mousemove","--window",&id,"3","3"]);
+              until(||!tooltip_in(&window,old)&&!tooltip_in(&window,new),"outside row dismisses tooltip");
+              hover(&window,&id,&name_label(new).unwrap());
+              until(||tooltip_in(&window,new),"exact replacement tooltip after renewed hover");
+              println!("tooltip_behaviour visible_replacement=1");
+              assert!(!stale,"old tooltip stayed visible after its row was replaced");
+              window.close();
+          }
+          '''
+          p.write_text(p.read_text()+test)
+          ACCEPT
+          git diff --check
           cargo test --locked --release --no-run 2>&1 | tee "$proof/build.log"
-          for index in 0 1 2 3 4 5 6 7; do
-            case "$index" in 1|2|4|7) mode=lazy;; *) mode=stock;; esac
+          failed=0
+          for mode in stock lazy; do
             profile=$(mktemp -d "$RUNNER_TEMP/private-profile.XXXXXX")
             XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" XDG_CACHE_HOME="$profile/cache" \
               JWM_FILES_DIAG_TOOLTIP="$mode" GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local \
               dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-              cargo test --locked --release native_live_filter_timing -- --ignored --nocapture 2>&1 | tee "$proof/$index-$mode.log"
+              cargo test --locked --release native_name_tooltip_switch_and_watched_replacement -- --ignored --nocapture 2>&1 | tee "$proof/$mode.log" || failed=1
           done
-          python3 - "$proof" <<'REPORT'
-          import collections,json,re,statistics,sys
-          from pathlib import Path
-          p=Path(sys.argv[1]); buckets=collections.defaultdict(list); primaries={}
-          for f in sorted(p.glob("[0-7]-*.log")):
-              index,mode=f.stem.split("-")
-              observations=collections.defaultdict(list)
-              for row in f.read_text().splitlines():
-                  m=re.fullmatch(r"live-filter kind=(code|documents) sample=(\d+) entries=100000 matches=(40000|60000) blocked_us=(\d+) usable_us=(\d+) exact=1",row)
-                  if m:
-                      kind=m[1]
-                      assert int(m[3])=={"code":40000,"documents":60000}[kind]
-                      observations[kind].append(int(m[5]))
-              assert set(observations)=={"code","documents"} and all(len(x)==8 for x in observations.values()),f
-              for kind,values in observations.items():
-                  buckets[(mode,kind)].extend(values)
-                  primaries[(int(index),kind)]=statistics.median(values)
-          assert len(primaries)==16
-          def stats(x):
-              x=sorted(x)
-              assert len(x)==32
-              return [statistics.median(x),x[(95*len(x)+99)//100-1]]
-          result={kind:{mode:stats(buckets[(mode,kind)]) for mode in ("stock","lazy")} for kind in ("code","documents")}
-          result["run_p50_us"]={f"{i}-{kind}":p50 for (i,kind),p50 in primaries.items()}
-          result["scope"]="Model-ready microseconds, exact names, same-host counterbalanced processes. Not native tooltip-behavior/accessibility acceptance."
-          (p/"summary.json").write_text(json.dumps(result,indent=2)+"\n")
-          print(json.dumps(result))
-          REPORT
+          exit "$failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
