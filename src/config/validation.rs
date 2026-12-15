@@ -509,7 +509,7 @@ fn validate_binding_argument(
     false
 }
 
-fn validate_binding(
+pub(super) fn validate_binding(
     config: &Config,
     diagnostics: &mut ConfigDiagnostics,
     path: &str,

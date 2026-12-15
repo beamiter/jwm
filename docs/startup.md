@@ -56,7 +56,11 @@ old and new template fields, keeping the config bytes when only values,
 comments, ordering, or array lengths differ. User-added optional settings and
 output names are preserved. Changed template fields, including nested fields,
 cause a backup and replacement with defaults unless the config already has the
-new fields. Missing configs are created; invalid TOML and symbolic links are
+new fields. The replacement carries over valid additions to
+`[[keybindings.keys]]` when neither the previous template nor the new defaults
+use the shortcut. The new defaults take precedence on conflicts, including
+generated tag shortcuts. The backup retains the complete original file.
+Missing configs are created; invalid TOML and symbolic links are
 kept. Records are advanced after successful updates. A concurrent edit detected
 before publication stops the update.
 
