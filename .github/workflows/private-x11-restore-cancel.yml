@@ -2,7 +2,7 @@ name: Diagnostic native X11 two-window restore cancellation
 on:
   push:
     branches: [diag/x11-restore-cancel-two-windows]
-    paths: [.github/workflows/private-x11-restore-cancel.yml]
+    paths: [.github/workflows/private-x11-restore-cancel.yml, scripts/diag-test-restore-cancel-x11.py]
 permissions:
   contents: read
 jobs:
