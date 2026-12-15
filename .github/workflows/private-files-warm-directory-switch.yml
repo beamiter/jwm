@@ -1,4 +1,4 @@
-name: Diagnostic Files warm large-directory switching
+name: Diagnostic Files Wayland directory switch timeout attribution
 on:
   push:
     branches: [diag/files-warm-directory-switch]
@@ -12,9 +12,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [x11, wayland]
+        backend: [wayland]
     env:
       CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
       BACKEND: ${{ matrix.backend }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -48,6 +49,33 @@ jobs:
           ]:
               assert body.count(old) == count, (old, body.count(old))
               body = body.replace(old,new)
+          for old, new in [
+              ("let painted = Rc::new(Cell::new(None));",
+               "let painted = Rc::new(Cell::new(None));\n        let after_paints = Rc::new(Cell::new(0usize));"),
+              ("            move |_| {\n                if painted.get().is_none()",
+               "            let after_paints = after_paints.clone();\n            move |_| {\n                after_paints.set(after_paints.get() + 1);\n                if painted.get().is_none()"),
+              ("        until(|| painted.get().is_some());",
+               """        let deadline = Instant::now() + Duration::from_millis(7950);
+                  until(|| {
+                      if painted.get().is_some() { return true; }
+                      if Instant::now() >= deadline {
+                          let committed = committed_rows(&list);
+                          let visible = visit(list.upcast_ref(), &mut |widget| {
+                              widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
+                                  label.text().as_str() == marker && visible_in_file_view(widget, &list)
+                              })
+                          });
+                          panic!("FILES_SWITCH_TIMEOUT entries={} expected_marker={} title={:?} address={:?} mapped={} list_mapped={} model_rows={:?} committed_rows={:?} first_committed={:?} visible={} after_paints={}",
+                              entries, marker, window.title(), address.text(), window.is_mapped(), list.is_mapped(),
+                              list.model().map(|m| m.n_items()), committed.as_ref().map(|rows| rows.n_items()),
+                              committed.as_ref().and_then(|rows| rows.native_name_at(0)).map(|name| name.to_string_lossy().into_owned()),
+                              visible, after_paints.get());
+                      }
+                      false
+                  });"""),
+          ]:
+              assert body.count(old) == 1, (old, body.count(old))
+              body = body.replace(old, new)
           helper = """
           fn gtk_backend_name() -> &'static str {
               gtk::init().unwrap();
