@@ -57,11 +57,6 @@ pub(crate) mod wallpaper_controls;
 pub mod wallpaper_rotation;
 pub mod workscenes;
 
-use std::collections::HashMap;
-
-use crate::backend::common_define::WindowId;
-use crate::core::models::ClientKey;
-
 pub use audio_recording::AudioRecordingState;
 pub use calendar::CalendarView;
 pub use capture::{CaptureInteractionState, CaptureTarget};
@@ -285,8 +280,8 @@ pub struct FeatureStates {
     pub peek_active: bool,
     /// Expose / Mission Control 模式
     pub expose_active: bool,
-    /// Identities of the windows actually published in the current expose grid.
-    pub(crate) expose_client_keys: HashMap<WindowId, ClientKey>,
+    /// Ordered identities of the cells published to the compositor.
+    pub(crate) expose_client_keys: expose_plan::ExposeGrid,
     /// Annotation (屏幕标注) 模式
     pub annotation_active: bool,
     /// Annotation 正在绘制中（鼠标按住）

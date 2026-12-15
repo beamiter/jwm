@@ -1739,42 +1739,45 @@ impl Jwm {
         Ok(())
     }
 
-    /// Home / End with expose up: jump the highlight to the first / last
-    /// thumbnail without committing. The grid order is
-    /// [`Self::expose_candidates`] filtered the same way Delete / middle-click
-    /// close use — so the edge matches what arrows walk. An empty grid is a
-    /// no-op.
+    /// Walk the published cells from either end, skipping stale targets.
     fn jump_expose_selection_edge(&mut self, backend: &mut dyn Backend, to_end: bool) {
-        let candidates = self.expose_candidates();
-        let Some(window) = expose_plan::edge_window(&candidates, to_end) else {
-            return;
-        };
-        backend.compositor_expose_select(Some(window));
+        let windows = self
+            .features
+            .expose_client_keys
+            .order
+            .iter()
+            .copied()
+            .filter(|&window| self.live_expose_client(window).is_some());
+        if let Some(window) = expose_plan::grid_edge(windows, to_end) {
+            backend.compositor_expose_select(Some(window));
+        }
     }
 
-    /// Page Up / Page Down with expose up: jump by one grid row without
-    /// committing. Column count matches the compositor's expose grid.
+    /// Both compositors lay out the grid across the entire desktop. Keep
+    /// stale slots in the stride until a close actually rebuilds the grid.
     fn page_expose_selection(&mut self, backend: &mut dyn Backend, direction: isize) {
-        let candidates = self.expose_candidates();
         let selected = backend.compositor_expose_selected();
-        let (sw, sh) = self
-            .state
-            .sel_mon
-            .and_then(|mk| self.state.monitors.get(mk))
-            .map(|m| (m.geometry.m_w as f32, m.geometry.m_h as f32))
-            .unwrap_or((1920.0, 1080.0));
-        let n = candidates.iter().filter(|c| c.3 > 0 && c.4 > 0).count();
-        let cols = crate::backend::compositor_common::expose::expose_grid_cols(n, sw, sh);
-        let Some(window) = expose_plan::page_window(&candidates, selected, cols, direction) else {
+        if selected.is_none() && direction != 0 {
+            self.jump_expose_selection_edge(backend, false);
             return;
-        };
-        backend.compositor_expose_select(Some(window));
+        }
+        // A resize does not relayout existing thumbnail rectangles.
+        let grid = &self.features.expose_client_keys;
+        if let Some(window) = expose_plan::grid_page(&grid.order, selected, grid.cols, direction)
+            && self.live_expose_client(window).is_some()
+        {
+            backend.compositor_expose_select(Some(window));
+        }
     }
 
     fn expose_close_candidates(&self) -> Vec<expose_plan::ExposeCandidate> {
-        let mut candidates = self.expose_candidates();
-        candidates.retain(|&(win, ..)| self.live_expose_client(win).is_some());
-        candidates
+        self.features
+            .expose_client_keys
+            .order
+            .iter()
+            .filter_map(|&window| self.live_expose_client(window))
+            .map(|key| self.expose_candidate(key))
+            .collect()
     }
 
     /// Delete or BackSpace with expose up: close the highlighted thumbnail's
@@ -1796,10 +1799,8 @@ impl Jwm {
     /// browser-tab semantics: the clicked cell, not the highlighted one
     /// (the two may differ). A middle click never commits the gesture, so a
     /// click on empty space is a plain no-op and expose stays up; so is a
-    /// click whose cell names a window that already died mid-expose — the
-    /// compositor owns the grid, so the WM's only knowledge of it is the
-    /// live candidate list, the same asymmetry `ExposeCloseAction::Keep`
-    /// records for a Delete naming a dead window.
+    /// click whose cell lost its target. As with Delete, only live clients
+    /// from the published grid can receive the request.
     fn close_expose_clicked(
         &mut self,
         backend: &mut dyn Backend,
@@ -1809,8 +1810,8 @@ impl Jwm {
             return Ok(());
         };
         let candidates = self.expose_close_candidates();
-        // The compositor's grid is the eligible candidates in entry order,
-        // so the clicked window resolves to its cell's index there.
+        // Resolve the clicked identity in survivor order, since stale cells
+        // will be dropped when the grid is rebuilt.
         let Some(index) = expose_plan::grid_index(&candidates, hit) else {
             return Ok(());
         };
@@ -1862,7 +1863,7 @@ impl Jwm {
                 // anyway, while X11's hover only ever moves through this
                 // select call.
                 let select_id = survivors.get(select).map(|&(win, ..)| win);
-                self.remember_expose_grid(survivors.iter().map(|&(win, ..)| win));
+                self.remember_expose_grid(backend, survivors.iter().map(|&(win, ..)| win));
                 backend.compositor_set_expose_mode(true, survivors);
                 backend.compositor_expose_select(select_id);
             }
@@ -5989,6 +5990,7 @@ mod tests {
         /// The expose grid the session last published, entry ids in order
         /// (empty while expose is off), and the highlighted entry.
         expose_windows: Vec<WindowId>,
+        expose_size: Option<(u32, u32)>,
         expose_selected: Option<WindowId>,
         /// What the next expose click hit-test answers.
         expose_click_hit: Option<WindowId>,
@@ -6013,6 +6015,7 @@ mod tests {
                 osd_log: std::sync::Arc::new(Mutex::new(Vec::new())),
                 toast_log: std::sync::Arc::new(Mutex::new(Vec::new())),
                 expose_windows: Vec::new(),
+                expose_size: None,
                 expose_selected: None,
                 expose_click_hit: None,
                 annotation_points: Vec::new(),
@@ -6068,6 +6071,10 @@ mod tests {
             if !active {
                 self.expose_selected = None;
             }
+        }
+
+        fn compositor_expose_size(&self) -> Option<(u32, u32)> {
+            self.expose_size
         }
 
         fn compositor_expose_click(&mut self, _x: f32, _y: f32) -> Option<WindowId> {
@@ -9480,9 +9487,117 @@ mod tests {
             .iter()
             .map(|&win| (win, 0, 0, 640, 480, format!("{win:?}")))
             .collect();
-        jwm.remember_expose_grid(windows.iter().map(|&(win, ..)| win));
+        jwm.remember_expose_grid(backend, windows.iter().map(|&(win, ..)| win));
         backend.compositor_set_expose_mode(true, windows);
         backend.compositor_expose_select(Some(selected));
+    }
+
+    #[test]
+    fn expose_pages_by_the_published_desktop_grid_without_compacting_stale_slots() {
+        let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        // Nine entries on the full 32:9 desktop form six columns, while
+        // computing the stride on the selected 16:9 output would give four.
+        jwm.s_w = 3840;
+        jwm.s_h = 1080;
+        let windows = [
+            0x1121, 0x1122, 0x1123, 0x1124, 0x1125, 0x1126, 0x1127, 0x1128, 0x1129,
+        ]
+        .map(WindowId::from_raw);
+        let clients =
+            windows.map(|win| add_floating_configure_client(&mut jwm, win, monitor, 0, false));
+        open_expose(&mut jwm, &mut backend, &windows, windows[0]);
+        jwm.state.clients[clients[2]].state.is_hidden = true;
+        // A root resize alone does not change the existing six-column grid.
+        jwm.s_w = 1920;
+        jwm.page_expose_selection(&mut backend, 1);
+        assert_eq!(backend.expose_selected, Some(windows[6]));
+        jwm.page_expose_selection(&mut backend, -1);
+        assert_eq!(backend.expose_selected, Some(windows[0]));
+
+        jwm.state.clients[clients[6]].state.tags = 0;
+        jwm.page_expose_selection(&mut backend, 1);
+        assert_eq!(
+            backend.expose_selected,
+            Some(windows[0]),
+            "the target is stale"
+        );
+        jwm.state.clients[clients[0]].state.is_dock = true;
+        backend.compositor_expose_select(None);
+        jwm.page_expose_selection(&mut backend, -1);
+        assert_eq!(backend.expose_selected, Some(windows[1]));
+    }
+
+    #[test]
+    fn expose_page_stride_uses_the_framebuffer_at_each_grid_build() {
+        let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        let windows = [0x1151, 0x1152, 0x1153, 0x1154, 0x1155, 0x1156].map(WindowId::from_raw);
+        for window in windows {
+            add_floating_configure_client(&mut jwm, window, monitor, 0, false);
+        }
+        jwm.s_w = 1920;
+        jwm.s_h = 1080;
+        // Six cells on a square framebuffer form three columns, even with
+        // the old 16:9 startup geometry still recorded by policy.
+        backend.expose_size = Some((1080, 1080));
+        open_expose(&mut jwm, &mut backend, &windows, windows[0]);
+        backend.expose_size = Some((720, 1440));
+        jwm.page_expose_selection(&mut backend, 1);
+        assert_eq!(backend.expose_selected, Some(windows[3]));
+
+        // A close publishes five cells on the new portrait framebuffer.
+        jwm.close_expose_highlighted(&mut backend).unwrap();
+        jwm.jump_expose_selection_edge(&mut backend, false);
+        jwm.page_expose_selection(&mut backend, 1);
+        assert_eq!(backend.expose_selected, Some(windows[2]));
+    }
+
+    #[test]
+    fn expose_edges_and_close_keep_published_order_through_restack_and_delayed_close() {
+        let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        let [first, middle, last, late] = [0x1131, 0x1132, 0x1133, 0x1134].map(WindowId::from_raw);
+        let windows = [first, middle, last];
+        for window in windows {
+            add_floating_configure_client(&mut jwm, window, monitor, 0, false);
+        }
+        open_expose(&mut jwm, &mut backend, &windows, middle);
+        add_floating_configure_client(&mut jwm, late, monitor, 0, false);
+        jwm.state.monitor_clients[monitor].reverse();
+        jwm.jump_expose_selection_edge(&mut backend, true);
+        assert_eq!(backend.expose_selected, Some(last));
+        jwm.close_expose_highlighted(&mut backend).unwrap();
+        assert_eq!(backend.expose_windows, [first, middle]);
+        assert_eq!(backend.expose_selected, Some(middle));
+        assert!(
+            jwm.wintoclient(last).is_some(),
+            "the close is still pending"
+        );
+        jwm.jump_expose_selection_edge(&mut backend, false);
+        assert_eq!(backend.expose_selected, Some(first));
+        jwm.jump_expose_selection_edge(&mut backend, true);
+        assert_eq!(backend.expose_selected, Some(middle));
+    }
+
+    #[test]
+    fn expose_confirmation_and_close_ignore_windows_retagged_during_the_gesture() {
+        use crate::jwm::features::expose_plan;
+        let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        let windows = [0x1141, 0x1142].map(WindowId::from_raw);
+        let [focused, stale] =
+            windows.map(|win| add_floating_configure_client(&mut jwm, win, monitor, 0, false));
+        jwm.focus(&mut backend, Some(focused)).unwrap();
+        open_expose(&mut jwm, &mut backend, &windows, windows[1]);
+        jwm.state.clients[stale].state.tags = 0;
+        assert_eq!(jwm.live_expose_client(windows[1]), None);
+        jwm.close_expose_highlighted(&mut backend).unwrap();
+        assert!(backend.window_ops.closed.lock().unwrap().is_empty());
+        jwm.apply_expose_action(&mut backend, expose_plan::plan_click(Some(windows[1])))
+            .unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(focused));
+        assert!(!jwm.features.expose_active);
     }
 
     #[test]
@@ -9513,7 +9628,8 @@ mod tests {
         jwm.apply_expose_action(&mut backend, expose_plan::plan_click(Some(target)))
             .unwrap();
         assert!(!jwm.features.expose_active);
-        assert!(jwm.features.expose_client_keys.is_empty());
+        assert!(jwm.features.expose_client_keys.clients.is_empty());
+        assert!(jwm.features.expose_client_keys.order.is_empty());
         assert_eq!(jwm.get_selected_client_key(), previous_focus);
 
         open_expose(&mut jwm, &mut backend, &[target, survivor], target);
@@ -10004,7 +10120,7 @@ mod tests {
         );
     }
 
-    /// Expose Home/End must jump via `jump_expose_selection_edge` / `edge_window`.
+    /// Expose Home/End must jump via `jump_expose_selection_edge` / `grid_edge`.
     #[test]
     fn expose_home_end_route_through_edge_jump() {
         const SOURCE: &str = include_str!("input_handler.rs");

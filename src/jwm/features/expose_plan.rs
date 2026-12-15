@@ -8,6 +8,26 @@
 
 use crate::backend::api::ExposeNavDirection;
 use crate::backend::common_define::WindowId;
+use crate::core::models::ClientKey;
+use std::collections::HashMap;
+
+/// The order is the compositor's, independent of later stacking, monitor
+/// changes and delayed window closes. Keep the generation-checked identity
+/// for each cell so a reused backend ID can never change its target.
+#[derive(Debug, Default)]
+pub(crate) struct ExposeGrid {
+    pub(crate) order: Vec<WindowId>,
+    pub(crate) cols: u32,
+    pub(crate) clients: HashMap<WindowId, ClientKey>,
+}
+
+impl ExposeGrid {
+    pub(crate) fn clear(&mut self) {
+        self.order.clear();
+        self.cols = 0;
+        self.clients.clear();
+    }
+}
 
 /// What a pointer press means while expose is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,11 +130,23 @@ pub fn grid_index(candidates: &[ExposeCandidate], window: WindowId) -> Option<us
 /// yield `None`.
 #[must_use]
 pub fn edge_window(candidates: &[ExposeCandidate], to_end: bool) -> Option<WindowId> {
-    let mut iter = candidates.iter().filter(|candidate| eligible(candidate));
+    grid_edge(
+        candidates
+            .iter()
+            .filter(|candidate| eligible(candidate))
+            .map(|c| c.0),
+        to_end,
+    )
+}
+
+pub(crate) fn grid_edge(
+    mut windows: impl DoubleEndedIterator<Item = WindowId>,
+    to_end: bool,
+) -> Option<WindowId> {
     if to_end {
-        iter.next_back().map(|&(win, ..)| win)
+        windows.next_back()
     } else {
-        iter.next().map(|&(win, ..)| win)
+        windows.next()
     }
 }
 
@@ -129,21 +161,30 @@ pub fn page_window(
     cols: u32,
     direction: isize,
 ) -> Option<WindowId> {
-    if direction == 0 {
-        return None;
-    }
     let windows: Vec<WindowId> = candidates
         .iter()
         .filter(|candidate| eligible(candidate))
         .map(|&(win, ..)| win)
         .collect();
-    if windows.is_empty() {
+    grid_page(&windows, selected, cols, direction)
+}
+
+/// Page by the cells on screen. A cleared hover takes the first cell,
+/// matching the arrow keys. A stale selection cannot alias the first row.
+pub(crate) fn grid_page(
+    windows: &[WindowId],
+    selected: Option<WindowId>,
+    cols: u32,
+    direction: isize,
+) -> Option<WindowId> {
+    if direction == 0 {
         return None;
     }
+    let Some(selected) = selected else {
+        return windows.first().copied();
+    };
+    let current = windows.iter().position(|&w| w == selected)?;
     let cols = cols.max(1) as usize;
-    let current = selected
-        .and_then(|win| windows.iter().position(|&w| w == win))
-        .unwrap_or(0);
     let next = if direction < 0 {
         current.saturating_sub(cols)
     } else {
@@ -621,6 +662,11 @@ mod tests {
         assert_eq!(page_window(&grid, Some(win(3)), 3, -1), Some(win(1)));
         assert_eq!(page_window(&grid, Some(win(1)), 3, -1), None);
         assert_eq!(page_window(&[], None, 3, 1), None);
+        for direction in [-1, 1] {
+            assert_eq!(page_window(&grid, None, 3, direction), Some(win(1)));
+            assert_eq!(page_window(&grid, Some(win(8)), 3, direction), None);
+        }
+        assert_eq!(page_window(&grid, None, 3, 0), None);
     }
 
     #[test]

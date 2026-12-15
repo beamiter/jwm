@@ -4138,6 +4138,18 @@ impl Jwm {
         Ok(())
     }
 
+    /// Both the prism and Expose show visible application windows only.
+    /// Reapply this at commit time, even when the same client still exists.
+    fn overview_window_visible(&self, key: ClientKey) -> bool {
+        self.is_application_focus_eligible(key)
+            && self.is_client_visible_by_key(key)
+            && !self.client_is_on_locked_monitor(key)
+    }
+
+    fn prism_client_visible(&self, key: ClientKey) -> bool {
+        self.overview_window_visible(key) && self.state.clients[key].mon == self.state.sel_mon
+    }
+
     /// 切换 Overview 模式（3D 窗口切换器）
     pub fn toggle_overview(
         &mut self,
@@ -4163,14 +4175,14 @@ impl Jwm {
             // front of its group (a tile becomes master; a floating window
             // only moves ahead of the other floating windows, see
             // `Jwm::move_to_front`).
-            // A selection whose window closed since has nothing to confirm:
+            // A closed, moved or hidden selection has nothing to confirm:
             // the overview just closes, and focus stays where the unmanage
             // put it rather than on a fallback the user never saw.
             if let Some(client_key) = self
                 .features
                 .overview
                 .get_selected_client()
-                .filter(|&client_key| self.state.clients.contains_key(client_key))
+                .filter(|&client_key| self.prism_client_visible(client_key))
             {
                 if let Some(mon_key) = self.state.sel_mon {
                     self.move_to_front(client_key);
@@ -4197,7 +4209,7 @@ impl Jwm {
                     Some(clients) => clients
                         .iter()
                         .copied()
-                        .filter(|&ck| self.is_client_visible_by_key(ck))
+                        .filter(|&ck| self.prism_client_visible(ck))
                         .collect(),
                     None => Vec::new(),
                 }
@@ -4414,7 +4426,7 @@ impl Jwm {
         Ok(())
     }
 
-    /// Drop the overview entries whose window has been unmanaged since the
+    /// Drop entries that closed, moved away or became hidden since the
     /// prism opened. The selection stays on its window when that survived
     /// and otherwise moves to the one that took its place; the overview
     /// closes when nothing is left. Returns whether anything was dropped.
@@ -4430,17 +4442,17 @@ impl Jwm {
             .overview
             .clients
             .iter()
-            .map(|&client_key| self.state.clients.contains_key(client_key))
+            .map(|&client_key| self.prism_client_visible(client_key))
             .collect();
         if alive.iter().all(|&alive| alive) {
             return false;
         }
         let index = overview_index_after_prune(&alive, self.features.overview.index);
-        let clients = &self.state.clients;
+        let mut keep = alive.into_iter();
         self.features
             .overview
             .clients
-            .retain(|&client_key| clients.contains_key(client_key));
+            .retain(|_| keep.next().unwrap_or(false));
         let Some(index) = index else {
             self.features.overview.deactivate();
             backend.compositor_set_overview_mode(false, &[]);
@@ -5821,61 +5833,63 @@ impl Jwm {
         self.apply_expose_action(backend, action)
     }
 
-    /// The windows expose lays out as thumbnails, in entry order: every
-    /// managed window visible on an unlocked monitor, minus the shell chrome.
-    /// The title rides along so the compositor can label each thumbnail; the
-    /// plan sanitizes it (control characters collapse to spaces, like the
-    /// launcher and notification surfaces do).
-    ///
-    /// The close paths (Delete, middle-click) recompute the grid from this
-    /// same collection. It has to be the one `toggle_expose` entered with: a
-    /// close only ever removes entries, so the rebuilt grid keeps every
-    /// survivor exactly where the list had it — a second copy that forgot a
-    /// filter would slip a bar or a locked monitor's window into the grid.
+    /// Expose spans every unlocked monitor in desktop order. Subsequent
+    /// navigation and closes use the exact order sent to the compositor.
     pub(crate) fn expose_candidates(&self) -> Vec<expose_plan::ExposeCandidate> {
-        let mut candidates = Vec::new();
-        for &mon_key in &self.state.monitor_order {
-            // A locked monitor's windows are behind a shade. Expose spreads
-            // its thumbnails across the whole desktop, so one of them would
-            // put those windows back on a screen that is not locked — and
-            // clicking it could not focus them anyway.
-            if self.monitor_key_is_locked(mon_key) {
-                continue;
-            }
-            let Some(clients) = self.state.monitor_clients.get(mon_key) else {
-                continue;
-            };
-            for &ck in clients {
-                if !self.is_client_visible_on_monitor(ck, mon_key) {
-                    continue;
-                }
-                let Some(client) = self.state.clients.get(ck) else {
-                    continue;
-                };
-                // A managed bar (polybar, tint2) or desktop window is shell
-                // chrome, not workspace content — the tags overview and the
-                // switcher leave it out too — and clicking its thumbnail
-                // would focus the bar.
-                if client.state.is_dock || client.state.is_desktop {
-                    continue;
-                }
-                let g = &client.geometry;
-                candidates.push((client.win, g.x, g.y, g.w, g.h, client.name.clone()));
-            }
-        }
-        candidates
+        self.state
+            .monitor_order
+            .iter()
+            .flat_map(|&monitor| {
+                self.get_monitor_clients(monitor)
+                    .iter()
+                    .copied()
+                    .filter(move |&key| {
+                        self.overview_window_visible(key)
+                            && self.state.clients[key].mon == Some(monitor)
+                    })
+            })
+            .map(|key| self.expose_candidate(key))
+            .collect()
     }
 
-    pub(crate) fn remember_expose_grid(&mut self, windows: impl Iterator<Item = WindowId>) {
-        self.features.expose_client_keys = windows
-            .filter_map(|win| self.wintoclient(win).map(|key| (win, key)))
+    pub(crate) fn expose_candidate(&self, key: ClientKey) -> expose_plan::ExposeCandidate {
+        let client = &self.state.clients[key];
+        let g = &client.geometry;
+        (client.win, g.x, g.y, g.w, g.h, client.name.clone())
+    }
+
+    pub(crate) fn remember_expose_grid(
+        &mut self,
+        backend: &dyn Backend,
+        windows: impl Iterator<Item = WindowId>,
+    ) {
+        let order: Vec<_> = windows.collect();
+        // X11 tracks the root through ConfigureNotify. On Wayland the
+        // framebuffer can resize independently of the startup screen size.
+        let (width, height) = backend
+            .compositor_expose_size()
+            .map(|(w, h)| (w as f32, h as f32))
+            .unwrap_or((self.s_w as f32, self.s_h as f32));
+        let cols =
+            crate::backend::compositor_common::expose::expose_grid_cols(order.len(), width, height);
+        let clients = order
+            .iter()
+            .filter_map(|&win| self.wintoclient(win).map(|key| (win, key)))
             .collect();
+        self.features.expose_client_keys = expose_plan::ExposeGrid {
+            order,
+            cols,
+            clients,
+        };
     }
 
     pub(crate) fn live_expose_client(&self, window: WindowId) -> Option<ClientKey> {
-        let key = *self.features.expose_client_keys.get(&window)?;
-        (self.wintoclient(window) == Some(key) && self.state.clients.contains_key(key))
-            .then_some(key)
+        let key = *self.features.expose_client_keys.clients.get(&window)?;
+        if self.wintoclient(window) != Some(key) || !self.overview_window_visible(key) {
+            return None;
+        }
+        let client = &self.state.clients[key];
+        (client.win == window && client.geometry.w > 0 && client.geometry.h > 0).then_some(key)
     }
 
     /// 执行 expose 计划：进入时排布窗口并抓取输入，退出时统一走同一段
@@ -5917,7 +5931,7 @@ impl Jwm {
                 }
                 self.features.deferred_grab = None;
                 self.features.expose_active = true;
-                self.remember_expose_grid(windows.iter().map(|&(win, ..)| win));
+                self.remember_expose_grid(backend, windows.iter().map(|&(win, ..)| win));
                 backend.compositor_set_expose_mode(true, windows);
                 // 高亮落在当前聚焦窗口上：进入后直接回车等于回到原窗口。
                 let focused = self
@@ -7478,6 +7492,33 @@ mod modal_grab_tests {
             .expect("Enter confirms");
         assert!(!jwm.features.overview.active);
         assert_eq!(jwm.get_selected_client_key(), Some(d));
+    }
+
+    #[test]
+    fn overview_skips_chrome_and_drops_hidden_or_retagged_faces() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let [first, bar, hidden, desktop, last] =
+            [0x941, 0x942, 0x943, 0x944, 0x945].map(|raw| window(&mut jwm, raw));
+        jwm.state.clients[bar].state.is_dock = true;
+        jwm.state.clients[desktop].state.is_desktop = true;
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        assert_eq!(jwm.features.overview.clients, [first, hidden, last]);
+
+        jwm.state.clients[hidden].state.is_hidden = true;
+        jwm.cycle_overview(&mut backend, &WMArgEnum::Int(1))
+            .unwrap();
+        assert_eq!(jwm.features.overview.clients, [first, last]);
+        assert_eq!(jwm.features.overview.get_selected_client(), Some(last));
+
+        let monitor = jwm.state.monitor_order[0];
+        let order = jwm.state.monitor_clients[monitor].clone();
+        let focus = jwm.get_selected_client_key();
+        jwm.state.clients[last].state.tags = 0;
+        jwm.toggle_overview(&mut backend, &NO_ARG).unwrap();
+        assert!(!jwm.features.overview.active);
+        assert_eq!(jwm.get_selected_client_key(), focus);
+        assert_eq!(jwm.state.monitor_clients[monitor], order);
     }
 
     /// Regression: the overview confirm moved the chosen window to the front

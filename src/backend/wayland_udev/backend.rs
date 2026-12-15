@@ -5811,6 +5811,10 @@ impl CompositorWorkspaceEffects for UdevBackend {
         }
     }
 
+    fn compositor_expose_size(&self) -> Option<(u32, u32)> {
+        Some(self.compositor.as_ref()?.screen_size())
+    }
+
     fn compositor_expose_click(&mut self, x: f32, y: f32) -> Option<WindowId> {
         self.compositor
             .as_ref()?

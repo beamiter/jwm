@@ -53,17 +53,24 @@ Movement clamps at the grid's edges instead of wrapping, and `Down` from a
 full row into an incomplete bottom row stays put — the highlight only ever
 sits on a real thumbnail, so `Return` never surprises you.
 
+`Home`, `End` and the page keys use the grid on screen even if a window
+opens, moves in the stacking order or takes time to close. A page spans
+one row of the full desktop across outputs and clamps at the first or
+last cell. If there is no highlight, either page key starts at the first
+eligible cell. A window hidden or moved to an inactive tag keeps its slot
+until the grid rebuilds. Paging onto that slot stays put, while `Home`
+and `End` skip it.
+
 The close goes through the same `close_window` call `killclient` sends —
 the graceful request with its forced fallback — and the grid rebuilds in
 place from the survivors: their order is unchanged, the entry after the
 closed one slides under the highlight, and closing the tail clamps the
 highlight to the new tail. Closing the last cell ends the gesture through
 the same exit `Esc` uses, focusing nothing. A highlight naming a window
-that already died mid-expose is a no-op: the compositor owns the grid, so
-the WM's only knowledge of it is the live candidate list — an honest
-asymmetry with the switcher, which owns its snapshot and can prune dead
-rows. Middle-click is the pointer half of the same close (below); every
-other button keeps its old meaning.
+that already died mid-expose cannot close another window. JWM remembers
+the order and identity of the published cells and rechecks visibility
+before every close or focus action. Confirming a stale cell exits without
+changing focus. Middle-click closes a cell the same way.
 
 ## Pointer interaction
 
@@ -98,6 +105,8 @@ subscribers see the new `selected_id` without polling.
   hold-the-modifier MRU list — faster when you know the window is recent.
 - The overview (`Alt+Ctrl+Tab`, `toggle_overview`) is the Compiz-style lit
   prism with labeled faces, documented in [cube effects](cube-effects.md).
+  It skips panels and desktop windows, drops hidden faces on navigation,
+  and leaves focus alone when the chosen window was hidden or moved away.
   The exposé grid labels its thumbnails the same way — titles above, one
   line each — so the two overview surfaces read alike.
 

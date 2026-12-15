@@ -4065,6 +4065,12 @@ pub trait CompositorWorkspaceEffects: Send {
     ) {
     }
 
+    /// Framebuffer dimensions used to lay out a new Expose grid. Backends
+    /// whose grid matches the root window can use the default.
+    fn compositor_expose_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     fn compositor_expose_click(&mut self, _x: f32, _y: f32) -> Option<WindowId> {
         None
     }
