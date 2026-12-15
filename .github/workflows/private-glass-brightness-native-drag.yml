@@ -1,4 +1,4 @@
-name: Verify native Glass brightness drag and release
+name: Compare normal and reduced-motion brightness drag in native Glass
 on:
   push:
     branches: ['diag/glass-brightness-native-drag']
@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = 8fbe5786a3c8ab303aad1268d1d8e8db34f2c8ea
+          test "$(git rev-parse HEAD^)" = a3e5082ea4eb8165e55f5c748d3d53ed211cf50e
           git merge-base --is-ancestor d86bfae51270b1005e856fb7079f086cd96ee18d HEAD
           test "$(git diff --name-only d86bfae51270b1005e856fb7079f086cd96ee18d HEAD)" = '.github/workflows/private-glass-brightness-native-drag.yml'
             bash scripts/ci-install-deps.sh \
@@ -161,6 +161,8 @@ jobs:
           f=importlib.util.module_from_spec(spec)
           spec.loader.exec_module(f)
           proof=Path(sys.argv[2])
+          mode=sys.argv[3]
+          assert mode in ('normal','reduced')
           wm=Path(sys.argv[1]).resolve(strict=True)
           work=tempfile.TemporaryDirectory(prefix="jwm-appearance-")
           root=Path(work.name)
@@ -198,6 +200,9 @@ jobs:
                   if updated==s and 'ui_theme =' not in s:
                       updated=s.replace("[appearance]","[appearance]\nui_theme = \"glass\"",1)
                   s=updated
+              if mode=='reduced':
+                  s=(s+'\n[animation]\nenabled = false\n' if '[animation]' not in s
+                     else f.edit_setting(s,'animation','enabled','false'))
               conf.write_text(s)
           def until(fn,what,seconds=12):
               deadline=time.monotonic()+seconds
@@ -253,8 +258,8 @@ jobs:
               low_raw,high_raw=3,12
               def x_at(raw):
                   return round(left+(raw-low_raw)*(right-left)/(high_raw-low_raw))
-              px=x_at(8); dx=x_at(11)
-              assert left<px<dx<right
+              rx=x_at(5); px=x_at(8); dx=x_at(11)
+              assert left<rx<px<dx<right
               xdo("mousemove",str(px),str(y))
               def wrote(n):
                   x=raw_state()
@@ -268,6 +273,9 @@ jobs:
                   xdo("mousemove",str(dx),str(y))
                   second=until(lambda:wrote(2),"absolute raw write while held")
                   capture("brightness-held")
+                  xdo("mousemove",str(rx),str(y))
+                  third=until(lambda:wrote(3),"absolute raw write while dragging back")
+                  capture("brightness-held-back")
               finally:
                   xdo("mouseup","1")
               time.sleep(.6)
@@ -276,10 +284,11 @@ jobs:
               toggle(False)
               assert 7<=first["raw"]<=9,first
               assert 10<=second["raw"]<=12 and second["raw"]-first["raw"]>=2,(first,second)
-              assert settled==second,("duplicate write on release",settled,second)
-              print(json.dumps({"native_glass_x11":True,"synthetic_device":True,"rail_band":[left,right,y],
+              assert 4<=third["raw"]<=6 and second["raw"]-third["raw"]>=4,(second,third)
+              assert settled==third,("duplicate write on release",settled,third)
+              print(json.dumps({"native_glass_x11":True,"synthetic_device":True,"mode":mode,"rail_band":[left,right,y],
                                 "press":[px,y],"drag":[dx,y],"raw_after_press":first["raw"],
-                                "raw_after_drag":second["raw"],"release_duplicate_writes":0},sort_keys=True))
+                                "raw_after_drag":second["raw"],"raw_after_reverse":third["raw"],"release_duplicate_writes":0},sort_keys=True))
           finally:
               children.close()
               work.cleanup()
@@ -287,8 +296,23 @@ jobs:
           printf 'base=%s\n' "$(git rev-parse d86bfae51270b1005e856fb7079f086cd96ee18d)" > "$proof/identity.txt"
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features --features backend-x11rb --bin jwm 2>&1 | tee "$proof/build.log"
           sha256sum target/debug/jwm "$proof/private-brightnessctl.py" >> "$proof/identity.txt"
-          env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY             /usr/bin/python3 "$proof/drive.py" target/debug/jwm "$proof" 2>&1 | tee "$proof/launch.log"
-          grep -F '"release_duplicate_writes": 0' "$proof/launch.log"
+          for mode in normal reduced; do
+            case_dir="$proof/$mode"
+            mkdir "$case_dir"
+            cp "$proof/private-brightnessctl.py" "$case_dir/private-brightnessctl.py"
+            env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY \
+              /usr/bin/python3 "$proof/drive.py" target/debug/jwm "$case_dir" "$mode" 2>&1 | tee "$case_dir/launch.log"
+            grep -F '"release_duplicate_writes": 0' "$case_dir/launch.log"
+          done
+          /usr/bin/python3 - "$proof" <<'PY'
+          import sys,json
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          cases=[json.loads(next(l for l in (p/m/"launch.log").read_text().splitlines() if l.startswith('{"drag"'))) for m in ("normal","reduced")]
+          for key in ("raw_after_press","raw_after_drag","raw_after_reverse"):
+              assert cases[0][key]==cases[1][key],(key,cases)
+          print("Glass motion settings matched all three raw values and release side effects")
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
