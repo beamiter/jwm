@@ -9,6 +9,33 @@ search with the characters it produces.
 Search and command input accept up to 256 Unicode characters. Further typing
 is ignored until characters are removed; multibyte characters count as one.
 
+Use `Ctrl+Backspace` or `Ctrl+W` to delete the last word and trailing
+whitespace. `Ctrl+U` clears the field. These edits also work in keybinding
+help, clipboard history, wallpaper, music and video searches. Configured
+panel shortcuts retain priority. A word ends at Unicode whitespace.
+
+## Search scopes
+
+| Query | Results |
+| --- | --- |
+| `apps: studio visual` or `应用：studio visual` | Applications only, even if the first word names an executable |
+| `/github firefox` | Windows with both terms, for example a GitHub title and Firefox class |
+| `settings: remote desktop` or `设置：远控` | Shell Hub controls |
+| `sessions: project` or `会话：project` | Registered agent sessions |
+| `scenes: work` or `场景：work` | Saved work scenes |
+| `> xterm` | Run a program directly |
+
+English prefixes ignore case. Both `:` and `：` work after any named
+prefix. A prefix on its own lists that provider. Searches return up to
+128 rows. For text with several words, the full phrase ranks highest within
+a provider, followed by matching all words in any order, then fuzzy letter
+matches. Each word can come from a different field on the same result.
+For example, a translated keyword and the original application name can
+both contribute. A single word cannot span two window fields or join
+unrelated keyword aliases.
+
+## Pointer
+
 With a pointer, hover previews the row that a click will use, left-click or
 middle-click opens it (the same Enter path), the vertical or horizontal wheel
 browses the result list, and clicking outside the card closes the launcher. Keyboard selection
@@ -17,10 +44,20 @@ windowed result list does not make the list jump. Middle-click does not
 close a window row the way the window switcher or expose do — use those
 surfaces (or the tab strip) to close.
 
+## Application catalog
+
 Applications come from the desktop entries in `$XDG_DATA_HOME/applications` and
 `$XDG_DATA_DIRS`, plus every executable on `PATH` that no desktop entry already
 named. Entries marked `Hidden=true` or `NoDisplay=true` are left out, because
 their author asked for that.
+
+The launcher chooses a translated desktop name using the first nonempty
+`LC_ALL`, `LC_MESSAGES` or `LANG`. For example, `zh_CN.UTF-8` tries
+`Name[zh_CN]`, then `Name[zh]`, then `Name`. The displayed name also supplies
+`%c` and the alphabetical sort key. The original name remains searchable
+and continues to identify launch history. Localized names, generic names
+and keywords share a limit of 64 search aliases per entry, with priority
+for the current locale.
 
 Data directories must be absolute. An unset, empty or relative `XDG_DATA_HOME`
 falls back to an absolute home directory's `.local/share`; without one, only
@@ -65,6 +102,11 @@ event loop. The first opening appears immediately with an indexing row; later
 openings reuse an immutable catalog. A five-minute stale catalog stays usable
 while its replacement is built, so installing an application never turns the
 next launcher key press into a filesystem pause.
+
+When the catalog or agent sessions refresh, the highlighted row follows
+its identity. If it disappears, Enter stays inactive until you navigate,
+click a result or edit the query. Installing a program during a search
+cannot turn an already highlighted window into a command.
 
 ## The list is ordered by what you actually run
 
@@ -142,6 +184,10 @@ row — spawns it as argv, never through a shell:
 > xterm -e htop
 ```
 
+An incomplete or unknown `>` command displays a hint. Enter and clicks
+have no effect until the command is valid. A valid command replaces all
+search results, including matching windows and sessions.
+
 The query is split the way a shell would read it — quotes group, backslash
 escapes — and the program must resolve: a desktop-entry or `PATH` name from
 the catalog, or an executable file path. The launch is recorded in the
@@ -210,8 +256,8 @@ different workspace, `[minimised]` for a window that needs restoring, and
 `[screen 1]` for a different monitor. These combine when needed, for example
 `[tag 3, screen 1]` or `[minimised, screen 1]`.
 
-A window matches on its title, its class **or** its instance, but never across
-two of them: `foxgithub` finds nothing, because a match spanning `GitHub` and
+Each search word matches the window title, class or instance independently.
+`foxgithub` finds nothing, because a match spanning `GitHub` and
 `firefox` is a match in neither.
 
 Two kinds of window are deliberately absent: one hidden by the scratchpad
@@ -258,3 +304,10 @@ about whether it needs a terminal, so it is launched as-is rather than guessed
 at.
 
 `jwm-tool health` prints compact `system_ui` for launcher operators.
+
+## Ranking benchmark
+
+Run `cargo bench --locked --bench wm_benchmark -- 'Launcher ranking'` to
+measure the ranker with 4,096 synthetic applications, both with and without
+localized aliases. The benchmark excludes directory discovery, painting,
+window snapshots and input delivery.

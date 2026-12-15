@@ -1,0 +1,293 @@
+//! Single-row responses replace the ranked list. Resolve them on a query
+//! change so painting, pointer hit-testing and Enter all see the same action.
+
+use super::{LaunchEntry, LauncherRow, OverlayParts, SystemUiState};
+use crate::jwm::features::launcher::AgentEntry;
+use crate::jwm::features::launcher::{QueryMode, format_result};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub enum LauncherInline {
+    Answer(String),
+    Command(Vec<String>),
+    CommandHint(&'static str),
+}
+
+fn executable_file(program: &str) -> bool {
+    Path::new(program)
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+impl LauncherInline {
+    fn resolve(
+        mode: &QueryMode,
+        query: &str,
+        entries: &[LaunchEntry],
+        indexing: bool,
+    ) -> Option<Self> {
+        match mode {
+            QueryMode::Answer(value) => Some(Self::Answer(format_result(*value))),
+            QueryMode::Search(_) => command(query, indexing, |program| {
+                if program.contains('/') {
+                    return executable_file(program);
+                }
+                entries.iter().any(|entry| {
+                    entry.command.first().is_some_and(|candidate| {
+                        candidate == program
+                            || Path::new(candidate).file_name() == Some(program.as_ref())
+                    })
+                })
+            }),
+            // Explicit providers and the restore picker always search, even
+            // when their query contains a program name or shell punctuation.
+            _ => None,
+        }
+    }
+
+    pub(super) fn parts(&self, query: &str) -> OverlayParts {
+        let (title, item, hint) = match self {
+            Self::Answer(result) => (
+                "\u{f1ec}  CALCULATOR",
+                format!("=  {result}"),
+                "Click/Enter  copy    Esc  close",
+            ),
+            Self::Command(_) => (
+                "\u{f120}  COMMAND",
+                format!("\u{f120}  Run command  {}", query.trim()),
+                "Click/Enter  run command    apps:  search apps    Esc  close",
+            ),
+            Self::CommandHint(reason) => (
+                "\u{f120}  COMMAND",
+                format!("  {reason}"),
+                "Ctrl+U  clear    Esc  close",
+            ),
+        };
+        OverlayParts {
+            title: title.into(),
+            query: Some(query.into()),
+            selected: (!matches!(self, Self::CommandHint(_))).then_some(0),
+            items: vec![item],
+            hint: hint.into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Implicit commands need a known program and an argument. With an explicit
+/// '>' a typo must never fall through to an unrelated search result.
+fn command(
+    query: &str,
+    indexing: bool,
+    available: impl FnOnce(&str) -> bool,
+) -> Option<LauncherInline> {
+    use crate::command_line::{CommandLineParseError, split_command_line};
+    let trimmed = query.trim();
+    let explicit = trimmed.strip_prefix('>');
+    if explicit.is_none() && (trimmed.starts_with('/') || !trimmed.contains(char::is_whitespace)) {
+        return None;
+    }
+    let hint = |message| explicit.map(|_| LauncherInline::CommandHint(message));
+    let argv = match split_command_line(explicit.unwrap_or(trimmed)) {
+        Ok(argv) => argv,
+        Err(CommandLineParseError::UnterminatedQuote(_)) => {
+            return hint("Close the quoted argument");
+        }
+        Err(CommandLineParseError::TrailingEscape) => return hint("Complete the trailing escape"),
+        Err(CommandLineParseError::NulCharacter) => return hint("Invalid command"),
+    };
+    if explicit.is_none() && argv.len() < 2 {
+        return None;
+    }
+    if !crate::command_line::valid_command_argv(&argv) {
+        return hint("Type a program name and optional arguments");
+    }
+    if !available(&argv[0]) {
+        return hint(if indexing && !argv[0].contains('/') {
+            "Indexing applications…"
+        } else {
+            "Program not found or not executable"
+        });
+    }
+    Some(LauncherInline::Command(argv))
+}
+
+/// The old provider remains alive during the refresh so the selected
+/// identity can be compared without formatting a command for every row.
+pub(super) enum RefreshSource<'a> {
+    Edit,
+    Catalog(&'a [LaunchEntry]),
+    Sessions(&'a [AgentEntry]),
+}
+
+impl SystemUiState {
+    /// An explicit path may have disappeared since the preview was drawn.
+    /// Invalidate it in place without falling through to a different row.
+    pub(crate) fn invalidate_missing_launcher_path(&mut self) -> bool {
+        let Some([program, ..]) = self.launcher_command() else {
+            return false;
+        };
+        if !program.contains('/') || executable_file(program) {
+            return false;
+        }
+        if let Self::Launcher { inline, .. } = self {
+            *inline = Some(LauncherInline::CommandHint("Program no longer available"));
+        }
+        true
+    }
+
+    pub(super) fn refresh_launcher_matches(&mut self, source: RefreshSource) {
+        let Self::Launcher {
+            query,
+            entries,
+            windows,
+            sessions,
+            scenes,
+            matches,
+            selected,
+            usage,
+            inline,
+            indexing,
+            restore_targets,
+            ..
+        } = self
+        else {
+            return;
+        };
+        use crate::jwm::features::launcher;
+
+        let previous = matches.get(*selected).copied();
+        let inactive = *selected == usize::MAX;
+        let editing = matches!(source, RefreshSource::Edit);
+        *selected = 0;
+        let mode = if restore_targets.is_some() {
+            launcher::QueryMode::Windows(query.trim().to_lowercase())
+        } else {
+            launcher::parse_query(query)
+        };
+        // A background refresh must not turn a highlighted search result
+        // into an implicit command just because a program appeared.
+        if editing || (previous.is_none() && !inactive) {
+            let was_command = inline.is_some();
+            *inline = LauncherInline::resolve(&mode, query, entries, *indexing);
+            if was_command && !editing && inline.is_none() {
+                *inline = Some(LauncherInline::CommandHint("Program no longer available"));
+            }
+        }
+        if inline.is_some() {
+            matches.clear();
+            return;
+        }
+        // Only app searches need catalog-wide frecency lookups.
+        let candidates = if matches!(mode, QueryMode::Apps(_) | QueryMode::Search(_)) {
+            let now = launcher::now_seconds();
+            entries
+                .iter()
+                .map(|entry| launcher::AppCandidate {
+                    search: &entry.search,
+                    aliases: &entry.aliases,
+                    sort_key: &entry.sort_key,
+                    usage: usage.score(&entry.name, now),
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        // Every ordering rule — what was typed first, then windows
+        // before applications on a tie, then history — lives in the
+        // ranker, where it is a unit test rather than a live session.
+        *matches = launcher::rank_rows(&mode, &candidates, windows);
+        if restore_targets.is_none() {
+            let mut session_rows = launcher::session_rows(&mode, sessions);
+            session_rows.extend(launcher::scene_rows(&mode, scenes));
+            if !session_rows.is_empty() {
+                session_rows.extend(
+                    matches
+                        .iter()
+                        .take(launcher::MAX_RESULTS.saturating_sub(session_rows.len())),
+                );
+                session_rows.truncate(launcher::MAX_RESULTS);
+                *matches = session_rows;
+            }
+        }
+
+        // A removed selection stays inactive through further refreshes,
+        // even when a temporarily empty provider repopulates.
+        if !editing && (previous.is_some() || inactive) {
+            *selected = matches
+                .iter()
+                .position(|row| match (&source, previous, *row) {
+                    (
+                        RefreshSource::Catalog(old),
+                        Some(LauncherRow::App(before)),
+                        LauncherRow::App(after),
+                    ) => {
+                        let old = &old[before];
+                        let new = &entries[after];
+                        old.desktop_id == new.desktop_id
+                            && old.name == new.name
+                            && old.command == new.command
+                            && old.terminal == new.terminal
+                    }
+                    (
+                        RefreshSource::Sessions(old),
+                        Some(LauncherRow::Session(before)),
+                        LauncherRow::Session(after),
+                    ) => old[before].session_id == sessions[after].session_id,
+                    _ => previous == Some(*row),
+                })
+                .unwrap_or(usize::MAX);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_direct_launcher_command(
+        query: &str,
+        available: impl FnOnce(&str) -> bool,
+    ) -> Option<Vec<String>> {
+        match command(query, false, available)? {
+            LauncherInline::Command(argv) => Some(argv),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn launcher_composite_command_preserves_quoted_arguments() {
+        assert_eq!(
+            parse_direct_launcher_command("flameshot gui --path '/tmp/capture area'", |program| {
+                program == "flameshot"
+            },),
+            Some(vec![
+                "flameshot".into(),
+                "gui".into(),
+                "--path".into(),
+                "/tmp/capture area".into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn launcher_unknown_command_remains_a_search() {
+        assert_eq!(
+            parse_direct_launcher_command("not-a-program gui", |_| false),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_command_prefix_allows_one_program() {
+        assert_eq!(
+            parse_direct_launcher_command("> flameshot", |program| program == "flameshot"),
+            Some(vec!["flameshot".into()])
+        );
+        assert_eq!(
+            parse_direct_launcher_command("flameshot", |program| program == "flameshot"),
+            None
+        );
+    }
+}
