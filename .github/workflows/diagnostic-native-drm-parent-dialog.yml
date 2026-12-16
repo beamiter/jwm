@@ -39,7 +39,7 @@ jobs:
           for testname in ergonomic_parent_dialog_anchor_follows_visible_parent_instead_of_corner \
                 explicit_modeless_dialog_keeps_parent_middle_clear_when_it_fits \
                 selected_parent_retains_only_its_owned_tools_under_unrelated_upper_layers; do
-            cargo test --locked --no-default-features --features backend-wayland-udev --bin jwm "$testname" \
+            cargo test --locked --no-default-features --features backend-wayland-udev --lib "$testname" \
               | tee "$RUNNER_TEMP/$testname.txt"
             grep -E 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/$testname.txt"
           done
