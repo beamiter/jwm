@@ -2146,10 +2146,15 @@ impl IsAlive for X11Surface {
     }
 }
 
-impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
-    fn enter(&self, seat: &Seat<D>, data: &mut D, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
+impl X11Surface {
+    /// Apply the ICCCM keyboard focus handshake without changing Wayland focus.
+    ///
+    /// Compositors whose seat uses raw Wayland surfaces can call this only
+    /// after accepting this managed X11 window as the real keyboard target.
+    #[must_use]
+    pub fn focus_x11_client(&self) -> bool {
         let (set_input_focus, send_take_focus) = match self.input_model() {
-            WmInputModel::None => return,
+            WmInputModel::None => return false,
             WmInputModel::Passive => (true, false),
             WmInputModel::LocallyActive => (true, true),
             WmInputModel::GloballyActive => (false, true),
@@ -2183,6 +2188,16 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
             }
 
             let _ = conn.flush();
+        }
+
+        true
+    }
+}
+
+impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
+    fn enter(&self, seat: &Seat<D>, data: &mut D, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
+        if !self.focus_x11_client() {
+            return;
         }
 
         let mut state = self.state.lock().unwrap();
