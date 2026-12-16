@@ -37,14 +37,23 @@ snapshot — so a later re-enable starts from what the user does next rather
 than from stale history. While the feature is disabled the snapshot file is
 deleted (or ignored); it is only loaded at startup when the feature is on.
 
-## New dialogs on X11
+## New dialogs on X11 and native Wayland
 
 A new dialog with a managed, visible parent opens near the upper center of
 that parent's visible area on the same monitor. It keeps the requested size;
 if it is wider than the parent it may extend beside it. A dialog that fits the
 usable output is kept entirely on it. This is initial placement only: restored geometry, ordinary
 windows, menus, tooltips and notifications are not repositioned by this rule.
-The rule does not yet change native Wayland or XWayland placement.
+On native Wayland the compositor waits for the first client buffer before positioning the dialog. XWayland placement is not changed by this rule.
+
+The native DRM backend can distinguish explicitly non-modal tools using the
+client's `xdg-dialog-v1` hint. If the tool fits, JWM places it beside its
+visible parent or in a side strip, leaving the central 30% of the parent
+width clear. It falls back to the ordinary dialog position when there is
+not enough space or the client does not advertise that hint. Focusing the
+parent keeps its side tool above that parent, not above other foreground
+windows. These rules do not move an existing window or change its input
+modality.
 
 ## Pin an application's spawn location
 
