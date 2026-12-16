@@ -6,7 +6,7 @@ use crate::backend::compositor_common::attention::{
     attention_border_style, attention_signal_active,
 };
 use crate::backend::compositor_common::border_style::{
-    WindowBorderInputs, counts_for_smart_borders, window_border_style,
+    CLOCK_GLASS, WindowBorderInputs, counts_for_smart_borders, window_border_style,
 };
 use crate::backend::compositor_common::client_edges::{CLIENT_RING, QUAD, ShadowCaster};
 use crate::backend::compositor_common::debug_hud as hud;
@@ -7857,48 +7857,59 @@ impl<C: CompositorConnection> Compositor<C> {
                             if let Some(blur_tex) = blur_tex {
                                 let ui_palette =
                                     crate::backend::compositor_common::ui_theme::palette();
-                                if is_statusbar && let Some(params) = ui_palette.glass {
-                                    // Point the chrome glass sampler at this
-                                    // window's frost, draw the solid sheet, then
-                                    // put the window program back for the pixmap.
-                                    // The bar pixmap that follows carries its
-                                    // own veil by design — that is what holds
-                                    // the bar's text at contrast over an
-                                    // arbitrary wallpaper — so the sheet only
-                                    // contributes a hue, at
-                                    // `STATUS_BAR_GLASS_TINT_ALPHA`.
+                                let clock_glass = wt.has_rgba && wt.class_name == CLOCK_GLASS;
+                                let optics = if clock_glass {
+                                    ui_palette.glass.or(ui_theme::GLASS.glass)
+                                } else if is_statusbar {
+                                    ui_palette.glass
+                                } else {
+                                    None
+                                };
+                                if let Some(params) = optics {
                                     let previous_backdrop = self.glass_backdrop;
                                     self.glass_backdrop = Some(blur_tex);
-                                    // Bar optics, not panel optics: a shallower
-                                    // bevel and a brighter rim, so a strip this
-                                    // thin reads as a sheet with edges rather
-                                    // than as one long lens.
-                                    let params = params.for_status_bar();
-                                    let tint = [
-                                        ui_palette.toast[0],
-                                        ui_palette.toast[1],
-                                        ui_palette.toast[2],
-                                        ui_theme::STATUS_BAR_GLASS_TINT_ALPHA,
-                                    ];
-                                    // Not the window radius: on a strip this
-                                    // thin that is a stadium, and the squircle
-                                    // needs a flat edge to ease its corners
-                                    // out into.
-                                    let sheet_radius =
-                                        ui_palette.status_bar_sheet_radius(radius, bw.min(bh));
-                                    self.glass_fill_rounded(
-                                        &proj,
-                                        bx,
-                                        by,
-                                        bw,
-                                        bh,
-                                        sheet_radius,
-                                        sheet_radius,
-                                        tint,
-                                        fade,
-                                        &params,
-                                        true,
-                                    );
+                                    if clock_glass {
+                                        // The clock paints the theme tint on its ARGB surface.
+                                        // Refract the actual backdrop once, with Hub optics and
+                                        // the same radius in 460x261 design units as face.c.
+                                        let corner = ui_palette.panel_radius.clamp(18.0, 36.0)
+                                            * (bw / 460.0).min(bh / 261.0);
+                                        self.glass_fill_rounded(
+                                            &proj, bx, by, bw, bh, corner, corner, [0.0; 4], fade,
+                                            &params, false,
+                                        );
+                                    } else {
+                                        // Bar optics, not panel optics: a shallower
+                                        // bevel and a brighter rim, so a strip this
+                                        // thin reads as a sheet with edges rather
+                                        // than as one long lens.
+                                        let params = params.for_status_bar();
+                                        let tint = [
+                                            ui_palette.toast[0],
+                                            ui_palette.toast[1],
+                                            ui_palette.toast[2],
+                                            ui_theme::STATUS_BAR_GLASS_TINT_ALPHA,
+                                        ];
+                                        // Not the window radius: on a strip this
+                                        // thin that is a stadium, and the squircle
+                                        // needs a flat edge to ease its corners
+                                        // out into.
+                                        let sheet_radius =
+                                            ui_palette.status_bar_sheet_radius(radius, bw.min(bh));
+                                        self.glass_fill_rounded(
+                                            &proj,
+                                            bx,
+                                            by,
+                                            bw,
+                                            bh,
+                                            sheet_radius,
+                                            sheet_radius,
+                                            tint,
+                                            fade,
+                                            &params,
+                                            true,
+                                        );
+                                    }
                                     self.glass_backdrop = previous_backdrop;
                                     // `glass_fill_rounded` binds the glass program
                                     // behind the tracker's back. Forget what the

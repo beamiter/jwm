@@ -48,13 +48,20 @@ cat > "$TEST_ROOT/bin/apt-get" <<'STUB'
 #!/bin/sh
 printf '%s\n' "$@" >> "$BOOTSTRAP_TEST_APT_LOG"
 STUB
-chmod +x "$TEST_ROOT/bin/id" "$TEST_ROOT/bin/apt-get"
+cat > "$TEST_ROOT/bin/apt-cache" <<'STUB'
+#!/bin/sh
+test "$*" = 'show libgtk4-layer-shell-dev'
+STUB
+chmod +x "$TEST_ROOT/bin/id" "$TEST_ROOT/bin/apt-get" "$TEST_ROOT/bin/apt-cache"
 HOME="$TEST_ROOT/home" CARGO_HOME="$TEST_ROOT/home/.cargo" JWM_CN_MIRROR=0 \
     BOOTSTRAP_TEST_APT_LOG="$TEST_ROOT/apt.log" PATH="$TEST_ROOT/bin:$PATH" \
     bash "$ROOT/scripts/bootstrap_deps.sh" --no-rust > "$TEST_ROOT/apt-output.log" 2>&1
 grep -Fxq mpv "$TEST_ROOT/apt.log" || fail 'player runtime omitted from bootstrap'
 grep -Fxq ffmpeg "$TEST_ROOT/apt.log" || fail 'recording runtime omitted from bootstrap'
 grep -Fxq libgtk-4-dev "$TEST_ROOT/apt.log" || fail 'native application build dependency omitted from bootstrap'
+grep -Fxq libicu-dev "$TEST_ROOT/apt.log" || fail 'clock ICU dependency omitted from bootstrap'
+grep -Fxq libjson-glib-dev "$TEST_ROOT/apt.log" || fail "clock theme dependency omitted from bootstrap"
+grep -Fxq libgtk4-layer-shell-dev "$TEST_ROOT/apt.log" || fail 'available clock layer shell dependency omitted from bootstrap'
 grep -Fxq libjpeg-dev "$TEST_ROOT/apt.log" || fail 'JPEG preview build dependency omitted from bootstrap'
 for package in libgtk-4-media-gstreamer libwebkitgtk-6.0-4 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl poppler-utils qpdf; do

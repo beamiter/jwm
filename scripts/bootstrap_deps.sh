@@ -109,6 +109,8 @@ APT_MISC=(
     libssl-dev
     # File Workspace can decode large JPEG previews at reduced resolution.
     libjpeg-dev
+    # Desktop Clock uses ICU for dates and JSON-GLib for Shell Hub themes.
+    libicu-dev libjson-glib-dev
 )
 
 # Eva is included in the full source installation. Its native PulseAudio and
@@ -213,10 +215,11 @@ if [[ "$DO_APT" == true ]]; then
         ALL_PKGS+=("${APT_TAURI[@]}")
     fi
 
-    # Recent distributions split HEVC support out of libheif1.
-    for codec in libheif-plugin-libde265 libheif-plugin-x265; do
-        if apt-cache show "$codec" >/dev/null 2>&1; then
-            ALL_PKGS+=("$codec")
+    # Some releases split HEVC codecs or package the GTK4 Wayland layer
+    # shell library used by Desktop Clock separately.
+    for package in libheif-plugin-libde265 libheif-plugin-x265 libgtk4-layer-shell-dev; do
+        if apt-cache show "$package" >/dev/null 2>&1; then
+            ALL_PKGS+=("$package")
         fi
     done
     install_apt "${ALL_PKGS[@]}"

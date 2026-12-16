@@ -619,6 +619,7 @@ impl Jwm {
             if special.contains(&key)
                 || client.is_status_bar(cfg.status_bar_name())
                 || client.state.is_dock
+                || client.state.is_desktop
             {
                 continue;
             }

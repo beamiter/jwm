@@ -1,0 +1,37 @@
+name: Desktop clock X11
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'crates/jwm_desktop_clock/**'
+      - '.github/workflows/desktop-clock-x11.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'crates/jwm_desktop_clock/**'
+      - '.github/workflows/desktop-clock-x11.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  standalone-x11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install GTK and isolated X11 prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libicu-dev libx11-dev libxrandr-dev libjson-glib-dev \
+            dbus-daemon xvfb xauth x11-utils xdotool imagemagick python3-pil fonts-dejavu-core
+      - name: Build and check the desktop clock
+        run: make -C crates/jwm_desktop_clock check
+      - name: Observe the actual GTK desktop-role window on private X11
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+            env JWM_CLOCK_PRIVATE_DISPLAY=1 /usr/bin/python3 \
+            crates/jwm_desktop_clock/test-x11-widget.py crates/jwm_desktop_clock/jwm-desktop-clock
