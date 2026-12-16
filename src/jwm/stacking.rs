@@ -244,7 +244,9 @@ impl Jwm {
                             && !child.state.is_above
                             && !child.state.is_below
                             && backend.property_ops().transient_for(win) == Some(parent.win)
-                            && backend.property_ops().is_explicit_native_modeless_dialog(win)
+                            && backend
+                                .property_ops()
+                                .is_explicit_native_modeless_dialog(win)
                     })
             });
         }
