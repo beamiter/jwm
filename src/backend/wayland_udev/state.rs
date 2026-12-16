@@ -556,6 +556,9 @@ pub struct JwmWaylandState {
     surface_commit_epochs: HashMap<WindowId, u64>,
 
     pub pending_initial_configure: HashSet<WindowId>,
+    /// Reports the first real buffer size of native child dialogs even when
+    /// the WM previously marked their window IDs as mapped.
+    pub(crate) initial_dialog_buffer_reported: HashSet<WindowId>,
     pending_size_reconfigure: HashMap<WindowId, ((u32, u32), Instant)>,
 
     pub popups: HashMap<ObjectId, PopupSurface>,
@@ -854,6 +857,7 @@ impl JwmWaylandState {
         self.toplevels.remove(&win);
         self.layer_surfaces.remove(&win);
         self.pending_initial_configure.remove(&win);
+        self.initial_dialog_buffer_reported.remove(&win);
         self.pending_size_reconfigure.remove(&win);
         self.retire_window_geometry(win);
         self.window_stack.retain(|w| *w != win);
@@ -3840,6 +3844,7 @@ impl JwmWaylandState {
                 surface_commit_epochs: HashMap::new(),
 
                 pending_initial_configure: HashSet::new(),
+                initial_dialog_buffer_reported: HashSet::new(),
                 pending_size_reconfigure: HashMap::new(),
 
                 popups: HashMap::new(),
@@ -5073,8 +5078,18 @@ impl CompositorHandler for JwmWaylandState {
                                 .get(&win)
                                 .map(|geo| geo.w != new_w || geo.h != new_h)
                                 .unwrap_or(false);
+                            let first_native_child_buffer = self
+                                .toplevels
+                                .get(&win)
+                                .and_then(|toplevel| toplevel.parent())
+                                .is_some()
+                                && self.initial_dialog_buffer_reported.insert(win);
                             if should_update {
-                                crate::backend::wayland_udev::image_copy_capture::toplevel_capture_geometry_changing(self,win,new_w,new_h);
+                                crate::backend::wayland_udev::image_copy_capture::toplevel_capture_geometry_changing(
+                                    self, win, new_w, new_h,
+                                );
+                            }
+                            if should_update || first_native_child_buffer {
                                 if let Some(geo) = self.window_geometry.get_mut(&win) {
                                     geo.w = new_w;
                                     geo.h = new_h;
