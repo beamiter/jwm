@@ -2,8 +2,9 @@
 
 An optional native GTK4/Cairo desktop application. It uses the JWM Shell's dark
 palette and circular controls, with an iPhone-inspired, three-tier clock face.
-It is not the lock screen, does not reserve an edge panel, and does not start
-automatically or change compositor settings. No network or location service.
+It is not the lock screen, does not reserve an edge panel, and does not change
+compositor settings. No network or location service. JWM starts the installed
+widget by default in supported sessions unless it is disabled.
 
 ## Build and run
 
@@ -72,5 +73,8 @@ must be resolved before this option is suitable as a civil calendar.
 
 An X11 development build also needs `libx11-dev`. Native Wayland support is
 compiled only when `pkg-config --exists gtk4-layer-shell-0` succeeds, and still
-requires a compositor with wlr-layer-shell support. If the desktop role is not
+requires a compositor with wlr-layer-shell support. Run
+`jwm-desktop-clock --desktop-capabilities` to check which backends the binary
+was built for. That is not a visibility check; `--desktop-status` also reports
+only the configured preference. If the desktop role is not
 available it does not fall back to a normal focusable window.

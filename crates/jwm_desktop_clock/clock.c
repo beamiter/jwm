@@ -326,6 +326,14 @@ int main(int argc,char **argv) {
     gboolean status_only=FALSE;
     for(int i=1;i<argc;i++) {
         const char *a=argv[i];
+        if(!strcmp(a,"--desktop-capabilities") && argc==2) {
+#ifdef HAVE_LAYER_SHELL
+            puts("x11-desktop=yes\nwayland-layer-shell=yes");
+#else
+            puts("x11-desktop=yes\nwayland-layer-shell=no");
+#endif
+            return 0;
+        }
         if(!strcmp(a,"--self-test")) self=TRUE;
         else if(!strcmp(a,"--fullscreen")) s.fullscreen=TRUE;
         else if(!strcmp(a,"--lunar")) s.show_lunar=TRUE;
@@ -338,7 +346,7 @@ int main(int argc,char **argv) {
         else if(!strcmp(a,"--latitude")&&i+1<argc&&parse_number(argv[++i],-89.9,89.9,&s.lat)) lat=TRUE;
         else if(!strcmp(a,"--longitude")&&i+1<argc&&parse_number(argv[++i],-180.,180.,&s.lon)) lon=TRUE;
         else {
-            fprintf(stderr,"Usage: %s [--desktop | --desktop-enable | --desktop-disable | --desktop-status | --fullscreen] [--lunar] [--alarm HH:MM] [--latitude N --longitude E] [--preview PNG | --self-test]\n",argv[0]);
+            fprintf(stderr,"Usage: %s [--desktop | --desktop-enable | --desktop-disable | --desktop-status | --fullscreen] [--lunar] [--alarm HH:MM] [--latitude N --longitude E] [--preview PNG | --self-test | --desktop-capabilities]\n",argv[0]);
             return !strcmp(a,"--help")?0:2;
         }
     }
