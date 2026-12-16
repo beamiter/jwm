@@ -1,0 +1,134 @@
+name: Verify native Wayland parent dialog anchoring
+on:
+  push:
+    branches: ['diagnostic/parent-dialog-wayland-first-buffer-dec16']
+permissions:
+  contents: read
+jobs:
+  nested:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Install native compositor and GTK probe dependencies
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev \
+            libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxrandr-dev libxrender-dev xvfb xwayland xauth xdotool x11-utils dbus-daemon libgtk-4-dev gir1.2-gtk-4.0 python3-gi fonts-dejavu-core
+      - name: Verify exact native first-map geometry and keep the chosen anchor after resize
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '764c3383495346a50cd1330122e15d2b15478299'
+          test -z "$(git diff --name-only HEAD^ HEAD -- src)"
+          cargo build --locked --no-default-features --features backend-wayland-nested --bin jwm --bin jwm-tool
+          out="$RUNNER_TEMP/wayland-parent-dialog"
+          mkdir -p "$out"
+          cat > "$out/fixture.py" <<'PY'
+          import gi
+          gi.require_version("Gtk","4.0")
+          from gi.repository import Gtk, GLib
+          app=Gtk.Application(application_id="org.jwm.OwnedPlacementWayland",flags=0)
+          def active(application):
+              roots=[]
+              for title in ("Owned Wayland Parent A","Owned Wayland Parent B"):
+                  window=Gtk.ApplicationWindow(application=application,title=title)
+                  window.set_default_size(560,360)
+                  window.set_child(Gtk.Label(label=title))
+                  window.present()
+                  roots.append(window)
+              def show(index,title,w,h):
+                  child=Gtk.Window(application=application, title=title, transient_for=roots[index], modal=True)
+                  child.set_default_size(w,h)
+                  label=Gtk.Label(label=title)
+                  child.set_child(label)
+                  child.present()
+                  if index==0:
+                      def enlarge():
+                          label.set_size_request(420,260)
+                          child.set_default_size(450,290)
+                          return False
+                      GLib.timeout_add(1350,enlarge)
+                  GLib.timeout_add(3300,lambda:(child.close(),False)[1])
+                  return False
+              GLib.timeout_add(1400,show,0,"Owned Wayland Dialog A",320,200)
+              GLib.timeout_add(5250,show,1,"Owned Wayland Dialog B",680,420)
+              GLib.timeout_add(9400,lambda:(application.quit(),False)[1])
+          app.connect("activate",active)
+          raise SystemExit(app.run([]))
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          harness=Path("scripts/test-files-terminal-wayland.py")
+          body=harness.read_text()
+          mark='        del native["DISPLAY"]\n'
+          assert body.count(mark)==1
+          injection="""        test=spawn(["/usr/bin/python3",args.grid_wheel_test],native)
+
+                  def owned_dialog(pid, title):
+                      rows=[row for row in jwm_query("get_windows") if row.get("pid")==pid and row.get("name")==title]
+                      assert len(rows)<=1,rows
+                      return rows[0] if rows else None
+                  p=bounded(lambda:owned_dialog(test.pid,"Owned Wayland Parent A"),"parent A")
+                  q=bounded(lambda:owned_dialog(test.pid,"Owned Wayland Parent B"),"parent B")
+                  def rect(row): return [row[k] for k in ("x","y","w","h")]
+                  def report(parent_title,child_title):
+                      def eligible():
+                          child=owned_dialog(test.pid,child_title)
+                          parent=owned_dialog(test.pid,parent_title)
+                          if not (child and parent and child.get("is_floating")):
+                              return None
+                          px,py,pw,ph=rect(parent)
+                          x,y,w,h=rect(child)
+                          if 200<=w<800 and 140<=h<600 and abs(x-(px+(pw-w)//2))<=16 and abs(y-(py+int((ph-h)*2/5)))<=16:
+                              return parent,child
+                          return None
+                      early=bounded(lambda:owned_dialog(test.pid,child_title),"JWM sees owned child")
+                      print("WAYLAND_PRE_MAP_OR_READY "+json.dumps(dict(title=child_title,rect=rect(early))),flush=True)
+                      parent,child=bounded(eligible,"native buffer committed with parent anchor")
+                      assert child["tags"]==parent["tags"],(parent,child)
+                      before=rect(child)
+                      for _ in range(4):
+                          time.sleep(.10)
+                          current=owned_dialog(test.pid,child_title)
+                          assert current and rect(current)==before,(child,current)
+                          assert rect(owned_dialog(test.pid,parent_title))==rect(parent)
+                      print("WAYLAND_DIALOG "+json.dumps(dict(title=child_title,parent=rect(parent),child=before,
+                          focused=child.get("is_focused"),native_pid=test.pid,observed_stable_ms=400)),flush=True)
+                      return before
+                  first=report("Owned Wayland Parent A","Owned Wayland Dialog A")
+                  def resized():
+                      row=owned_dialog(test.pid,"Owned Wayland Dialog A")
+                      return row if row and row["w"]>=first[2]+35 else None
+                  resized_child=bounded(resized,"native dialog requested larger size after map")
+                  assert rect(resized_child)[:2]==first[:2],(first,resized_child)
+                  print("WAYLAND_RESIZE "+json.dumps(dict(before=first,after=rect(resized_child))),flush=True)
+                  report("Owned Wayland Parent B","Owned Wayland Dialog B")
+                  assert test.wait(timeout=10)==0
+                  return
+          """
+          old="        cfg.write_text(text)\n"
+          assert body.count(old)==1
+          tabs='        text = replace_setting(text, "behavior", "window_tabs", "false", required=False)\n'
+          harness.write_text(body.replace(old,tabs+old).replace(mark,mark+injection))
+          PY
+          python3 scripts/test-files-terminal-wayland.py --jwm target/debug/jwm --jwm-tool target/debug/jwm-tool \
+            --grid-wheel-test "$out/fixture.py" --evidence "$out" | tee "$out/receipts.log"
+          test "$(grep -c '^WAYLAND_DIALOG ' "$out/receipts.log")" -eq 2
+          test "$(grep -c '^WAYLAND_RESIZE ' "$out/receipts.log")" -eq 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: stock-native-wayland-parent-dialog
+          path: ${{ runner.temp }}/wayland-parent-dialog/*.log
+          if-no-files-found: warn
