@@ -141,7 +141,14 @@ jobs:
                                        stdout=subprocess.PIPE,stderr=log,text=True)
                   a,b=map(int,getline(app.stdout).split())
                   assert wait(lambda:client(a) and client(b),"two owned synthetic parents not managed")
-                  parents={a:geom(a),b:geom(b)}
+                  def stable_native_box(xid,size):
+                  def check():
+                      first=geom(xid)
+                      if first[2:4]!=size: return None
+                      time.sleep(.16)
+                      return first if geom(xid)==first else None
+                  return wait(check,"parent never reached its final fixed client geometry")
+              parents={a:stable_native_box(a,[630,480]),b:stable_native_box(b,[290,360])}
                   for kind,owner,expected in [(1,a,[220,160]),(2,b,[760,460]),(3,None,[240,150]),
                                               (4,a,[220,160]),(5,a,[240,150])]:
                       app.stdin.write(f"{kind}\n")
