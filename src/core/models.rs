@@ -423,6 +423,8 @@ pub struct ClientState {
     pub(crate) initial_native_dialog_pending: bool,
     /// Native xdg children own their committed size, not their root coordinates.
     pub(crate) native_dialog_anchor_applied: bool,
+    /// This explicitly modeless native tool was placed beside its parent.
+    pub(crate) native_modeless_side_placed: bool,
     pub dock_layer_info: Option<LayerSurfaceInfo>,
 }
 

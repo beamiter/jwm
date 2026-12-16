@@ -1444,6 +1444,10 @@ impl WaylandPropertyOps {
 }
 
 impl PropertyOps for WaylandPropertyOps {
+    fn is_explicit_native_modeless_dialog(&self, win: WindowId) -> bool {
+        unsafe { self.with_state_mut(|state| state.is_explicit_native_modeless_dialog(win)) }
+    }
+
     fn get_title(&self, win: WindowId) -> String {
         unsafe { self.with_state_mut(|state| state.window_title.get(&win).cloned()) }
             .unwrap_or_else(|| "Wayland Window".to_string())
