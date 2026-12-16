@@ -1,0 +1,532 @@
+name: Native DRM modeless overlap and focus attribution
+on:
+  push:
+    branches: ['diagnostic/native-drm-parent-dialog-dec16']
+    paths: ['.github/workflows/diagnostic-native-drm-parent-dialog.yml']
+permissions:
+  contents: read
+jobs:
+  notification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 36
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Verify parent dialogs on two private VKMS outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          git merge-base --is-ancestor d0e01d3103036bf079ac84061a9d61530efc6840 HEAD
+          test "$(git rev-parse 'd0e01d3103036bf079ac84061a9d61530efc6840^{tree}')" = 0db5fd402194f692b50c7a0e8235fab61a41ae75
+          test "$(git diff --name-only d0e01d3103036bf079ac84061a9d61530efc6840 HEAD)" = '.github/workflows/diagnostic-native-drm-parent-dialog.yml'
+          test -z "$(find /sys/class/backlight -mindepth 1 -maxdepth 1 -print -quit)"
+          fixture=b7584822dbafde2de999e198a73652043fca5fde
+          git cat-file -e "$fixture^{commit}"
+          for src in scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-glass-evdev.py \
+                     scripts/fixtures/private-wpctl-volume.py scripts/probe-jwm-dual-vkms-session.sh \
+                     scripts/probe-native-dual-glass.py scripts/probe-vkms-dual-layout.c; do
+            test ! -e "$src"
+            git show "$fixture:$src" > "$src"
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          def exact(s, a, b):
+              assert s.count(a) == 1, (a, s.count(a))
+              return s.replace(a, b)
+          p=Path("scripts/fixtures/private-glass-evdev.py")
+          s=p.read_text()
+          s=exact(s,'bustype=E.BUS_USB) as device:', '''bustype=E.BUS_USB) as device, \\
+                  UInput({E.EV_KEY: list(range(E.KEY_ESC, E.KEY_F12 + 1))},
+                         name=f"JWM-private-proof-keyboard-{os.getpid()}", bustype=E.BUS_USB) as keyboard:''')
+          s=exact(s,'        Path(ready).write_text(node + "\\n")','        assert keyboard.device and re.fullmatch(r"/dev/input/event\\d+", keyboard.device.path)\n        Path(ready).write_text(node + "\\n" + keyboard.device.path + "\\n")')
+          s=exact(s,'                elif request == ["click"]:', '''                elif len(request)==2 and request[0]=="key" and request[1] in {*"ABCDEFGHIJKLMNOPQRSTUVWXYZ","ESC","ENTER"}:
+                              code=getattr(E,"KEY_"+request[1])
+                              keyboard.write(E.EV_KEY,code,1)
+                              keyboard.syn()
+                              time.sleep(.028)
+                              keyboard.write(E.EV_KEY,code,0)
+                              keyboard.syn()
+                          elif request == ["click"]:''')
+          p.write_text(s)
+          p=Path("scripts/probe-jwm-dual-vkms-session.sh")
+          s=p.read_text()
+          s=exact(s,'read -r mouse_node < "$mouse_ready"','mapfile -t own_input < "$mouse_ready"\n[[ ${#own_input[@]} == 2 ]]\nmouse_node=${own_input[0]}\nkeyboard_node=${own_input[1]}\n[[ $keyboard_node =~ ^/dev/input/event[0-9]+$ && -c "$keyboard_node" && "$keyboard_node" != "$mouse_node" ]]')
+          s=exact(s,'grep -qx ID_INPUT_MOUSE=1 "$proof/input-device.txt"','grep -qx ID_INPUT_MOUSE=1 "$proof/input-device.txt"\nudevadm info --query=property --name="$keyboard_node" | tee "$proof/keyboard-device.txt"\ngrep -qx ID_INPUT_KEYBOARD=1 "$proof/keyboard-device.txt"')
+          s=exact(s,'mount --bind "$mouse_node" "$scratch/evdev-source"','mount --bind "$mouse_node" "$scratch/evdev-source"\ntouch "$scratch/keyboard-source"\nmount --bind "$keyboard_node" "$scratch/keyboard-source"')
+          s=exact(s,'mount --bind "$scratch/evdev-source" "$mouse_node"','mount --bind "$scratch/evdev-source" "$mouse_node"\ntouch "$keyboard_node"\nmount --bind "$scratch/keyboard-source" "$keyboard_node"')
+          s=exact(s,'(("${#input_nodes[@]}" == 1))\n[[ ${input_nodes[0]} == "$mouse_node" && -c "$mouse_node" ]]','(("${#input_nodes[@]}" == 2))\n[[ -c "$mouse_node" && -c "$keyboard_node" ]]')
+          p.write_text(s)
+          PY
+          cat > scripts/probe-native-dual-glass.py <<'PY'
+          import io,json,os,re,socket,subprocess,sys,time
+          from pathlib import Path
+          from PIL import Image
+          from collections import Counter
+
+          def run_gtk(folder):
+              import gi
+              gi.require_version("Gtk","4.0")
+              gi.require_foreign("cairo")
+              from gi.repository import Gtk,Gdk,GLib
+              app=Gtk.Application(application_id="org.jwm.PrivateDrmDialogProbe")
+              state=Path(folder)
+              active=[]
+              def activate(app):
+                  p=Gtk.ApplicationWindow(application=app,title="DRM dialog parent "+state.name)
+                  p.set_default_size(600,420)
+                  box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8)
+                  other=Gtk.Entry()
+                  other.set_text("unrelated")
+                  entry=Gtk.Entry()
+                  entry.set_text("original")
+                  box.append(other)
+                  box.append(entry)
+                  box.set_valign(Gtk.Align.START)
+                  overlay=Gtk.Overlay()
+                  overlay.set_child(box)
+                  witness=Gtk.DrawingArea()
+                  witness.set_size_request(30,22)
+                  witness.set_halign(Gtk.Align.CENTER)
+                  witness.set_valign(Gtk.Align.CENTER)
+                  def protected_paint(_widget,cr,_w,_h):
+                      cr.set_source_rgb(0.0,0.90,0.95)
+                      cr.paint()
+                  witness.set_draw_func(protected_paint)
+                  overlay.add_overlay(witness)
+                  p.set_child(overlay)
+                  def record():
+                      (state/"fields.json.tmp").write_text(json.dumps([other.get_text(),entry.get_text()]))
+                      (state/"fields.json.tmp").replace(state/"fields.json")
+                  other.connect("changed",lambda _widget:record())
+                  entry.connect("changed",lambda _widget:record())
+                  record()
+                  def create_when_requested(_entry):
+                      if active: return
+                      (state/"entry-activated").write_text("second field received keyboard Enter\n")
+                      child=Gtk.Window(application=app,title="DRM dialog child "+state.name,
+                                       transient_for=p,modal=(state.name.endswith("-modal")),decorated=False)
+                      child.set_default_size(320,200)
+                      area=Gtk.DrawingArea()
+                      def paint(_widget,cr,_w,_h):
+                          cr.set_source_rgb(0.96,0.03,0.68)
+                          cr.paint()
+                      area.set_draw_func(paint)
+                      child.set_child(area)
+                      sensor=Gtk.EventControllerKey.new()
+                      def key(_ctrl, sym, _code, _state):
+                          if sym==Gdk.KEY_w:
+                              (state/"tool-key").write_text("exact modeless child received W\n")
+                              return True
+                          if sym==Gdk.KEY_Escape:
+                              (state/"escape").write_text("exact dialog received Esc\n")
+                              child.close()
+                              return True
+                          return False
+                      sensor.connect("key-pressed",key)
+                      child.add_controller(sensor)
+                      active.append(child)
+                      child.present()
+                      return False
+                  def close_when_requested():
+                      if (state/"exit").exists():
+                          app.quit()
+                          return False
+                      return True
+                  entry.connect("activate",create_when_requested)
+                  p.present()
+                  entry.grab_focus()
+                  entry.set_position(-1)
+                  GLib.timeout_add(50,close_when_requested)
+              app.connect("activate",activate)
+              return app.run([sys.argv[0]])
+
+          if len(sys.argv)==3 and sys.argv[1]=="--dialog-gtk":
+              raise SystemExit(run_gtk(sys.argv[2]))
+
+          sock, out, info = map(Path, sys.argv[1:])
+          heads = os.environ["JWM_EXPECTED_VKMS_HEADS"].split()
+          assert len(set(heads)) == 2 and all(re.fullmatch(r"Virtual-\d+", h) for h in heads)
+          
+          def command(*argv):
+              return subprocess.check_output(argv, text=True, timeout=12)
+          
+          def ipc(kind, name, args=None):
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                  client.settimeout(3)
+                  client.connect(str(sock))
+                  client.sendall(json.dumps({kind: name, "args": args or {}}).encode() + b"\n")
+                  with client.makefile("rb") as stream:
+                      frame = json.loads(stream.readline(1048576))
+              assert frame["success"], frame
+              return frame.get("data")
+          
+          def snapshot(label, expected):
+              txt = command("wlr-randr")
+              (out / f"{label}-wlr-randr.txt").write_text(txt)
+              blocks = dict(re.findall(r"(?ms)^(Virtual-\d+)[^\n]*\n(.*?)(?=^Virtual-\d+|\Z)", txt))
+              assert set(blocks) == set(heads), txt
+              observed = {}
+              for head in heads:
+                  body = blocks[head]
+                  match = re.search(r"(?m)^\s*Scale:\s*([0-9.]+)\s*$", body)
+                  pos = re.search(r"(?m)^\s*Position:\s*(-?\d+),\s*(-?\d+)\s*$", body)
+                  assert match and pos, (head, body)
+                  observed[head] = [float(match[1]), int(pos[1]), int(pos[2])]
+              assert observed == expected, (observed, expected)
+              raw = command("wayland-info")
+              (out / f"{label}-wayland-info.txt").write_text(raw)
+              assert len(re.findall(r"interface: 'wl_output'", raw)) == 2
+              return observed
+          
+          before = info.read_text()
+          assert set(re.findall(r"(?m)^\s+name: (Virtual-\d+)$", before)) == set(heads)
+          a, b = heads
+          (out / "before-layout-wlr-randr.txt").write_text(command("wlr-randr"))
+          tool = Path(__file__).with_name(".probe-vkms-dual-layout")
+          (out / "position-and-scale-receipt.txt").write_text(command(str(tool), a, b))
+          time.sleep(.6)
+          layout = snapshot("mixed", {a: [1.0, 0, 0], b: [1.5, 1024, 0]})
+          
+          def private_input(request):
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                  client.settimeout(3)
+                  client.connect(os.environ["JWM_POINTER_FIXTURE_SOCKET"])
+                  client.sendall((request + "\n").encode())
+                  with client.makefile("rb") as stream:
+                      assert stream.readline() == b"ok\n"
+          
+          def private_move(x, y=0):
+              assert abs(x) <= 180 and abs(y) <= 180
+              private_input(f"move {x} {y}")
+          
+          context = ipc("query", "get_execution_context")
+          (out / "execution-context.json").write_text(json.dumps(context, indent=2))
+          by_connector = {m["connector"]: m for m in context["monitors"]}
+          assert set(by_connector) == set(heads), context
+          assert by_connector[a]["geometry"] == [0, 0, 1024, 768]
+          assert by_connector[b]["geometry"] == [1024, 0, 1024, 768]
+          tokens = {head: by_connector[head]["monitor_token"] for head in heads}
+          
+          def move_to(expected, x):
+              records = []
+              for _ in range(20):
+                  fresh = ipc("query", "get_execution_context")
+                  token = fresh["selected_monitor_token"]
+                  assert token in tokens.values(), token
+                  records.append(token)
+                  if token == tokens[expected]:
+                      (out / f"{expected}-focus-receipt.json").write_text(json.dumps(records, indent=2))
+                      return
+                  private_move(x)
+                  time.sleep(.12)
+              (out / f"{expected}-focus-receipt.json").write_text(json.dumps(records, indent=2))
+              raise RuntimeError(f"native pointer never switched focus to {expected}")
+          
+          def wait_value(callback, label):
+              end = time.monotonic() + 12
+              while time.monotonic() < end:
+                  if value := callback():
+                      return value
+                  time.sleep(.08)
+              raise RuntimeError(f"No verified {label}")
+          
+          def window(pid,title):
+              rows=[w for w in ipc("query","get_windows") if w.get("pid")==pid and w.get("name")==title]
+              assert len(rows)<=1,(pid,title,rows)
+              return rows[0] if rows else None
+
+          def marker(head):
+              data=subprocess.check_output(["grim","-o",head,"-"],timeout=4)
+              img=Image.open(io.BytesIO(data)).convert("RGB")
+              # Find the actual opaque synthetic magenta pixels, not compositor metadata.
+              r,g,b=img.split()
+              from PIL import ImageChops
+              test=ImageChops.multiply(ImageChops.multiply(r.point(lambda v:255 if v>205 else 0),
+                          g.point(lambda v:255 if v<45 else 0)),b.point(lambda v:255 if 129<v<214 else 0))
+              bbox=test.getbbox()
+              if bbox and bbox[2]-bbox[0]>=90 and bbox[3]-bbox[1]>=60:
+                  return (list(bbox),img.size,data)
+              return None
+
+          def protected_pixels(head,parent,focused=True):
+              data=subprocess.check_output(["grim","-o",head,"-"],timeout=4)
+              image=Image.open(io.BytesIO(data)).convert("RGB")
+              center_x=parent["x"]-by_connector[head]["geometry"][0]+parent["w"]//2
+              center_y=parent["y"]+parent["h"]//2
+              sample=image.crop((center_x-20,center_y-18,center_x+20,center_y+18))
+              # A parent that loses focus uses a slightly tinted palette.
+              # Before/after focused cyan is (0,230,243); visible inactive
+              # cyan is (45,214,224), verified from baseline and prototype PNGs.
+              return sum(1 for r,g,b in sample.getdata() if (r<18 if focused else 30<=r<=70)
+                         and g>199 and b>209 and b>=g)
+
+          records=[]
+          for name,head,direction,modal in [("A-tool",a,-160,False),("A-modal",a,-160,True),
+                                             ("B-tool",b,160,False),("B-modal",b,160,True)]:
+              move_to(head,direction)
+              folder=out/name
+              folder.mkdir()
+              trace_file=folder/"wayland-client.log"
+              with trace_file.open("wb") as trace_out:
+                  process=subprocess.Popen([sys.executable,__file__,"--dialog-gtk",str(folder)],
+                                           env=dict(os.environ,WAYLAND_DEBUG="client"),stderr=trace_out)
+              parent_title="DRM dialog parent "+name
+              child_title="DRM dialog child "+name
+              try:
+                  parent=wait_value(lambda:window(process.pid,parent_title),"exact GTK parent")
+                  assert parent["connector"]==head,parent
+                  wait_value(lambda: (p if (p:=window(process.pid,parent_title)) and p["is_focused"] else None),"initial parent focus")
+                  time.sleep(.25)
+                  assert marker(head) is None,"background looks like the synthetic child"
+                  before=wait_value(lambda: (n if (n:=protected_pixels(head,parent))>=400 else None),
+                                    "protected parent content before opening the palette")
+                  (folder/"before.png").write_bytes(subprocess.check_output(["grim","-o",head,"-"], timeout=4))
+                  launched=time.monotonic()
+                  private_input("key ENTER")
+                  wait_value(lambda:(folder/"entry-activated").exists(),"real Enter on the original control")
+                  visible=wait_value(lambda:marker(head),"first sampled synthetic dialog pixels")
+                  (folder/"first-sampled.png").write_bytes(visible[2])
+                  child=wait_value(lambda:window(process.pid,child_title),"exact GTK child")
+                  assert child["is_floating"] and child["connector"]==head and child["tags"]==parent["tags"],(parent,child)
+                  assert child.get("transient_for")==parent["id"],(parent,child)
+                  assert child["w"]==320 and child["h"]==200,child
+                  left=by_connector[head]["geometry"][0]
+                  assert left<=child["x"] and child["x"]+child["w"]<=left+1024,child
+                  assert 48<=child["y"] and child["y"]+child["h"]<=768,child
+                  time.sleep(.35)
+                  settled=wait_value(lambda:marker(head),"settled synthetic dialog pixels")
+                  alt=b if head==a else a
+                  assert marker(alt) is None,"child pixels crossed to the other output"
+                  assert abs(settled[0][0]-visible[0][0])<=4 and abs(settled[0][1]-visible[0][1])<=4,(visible[0],settled[0])
+                  (folder/"settled.png").write_bytes(settled[2])
+                  covered=protected_pixels(head,parent,focused=False)
+                  assert (covered == 0 if modal else covered >= int(before*.95)), (modal,before,covered)
+                  protocol=[line for line in trace_file.read_text(errors="replace").splitlines()
+                            if re.search(r'\.(get_xdg_dialog|set_modal|unset_modal|set_parent)\(',line)]
+                  assert any(re.search(r'\.set_parent\(xdg_toplevel@',line) for line in protocol), protocol
+                  assert any(".get_xdg_dialog(" in line for line in protocol), protocol
+                  assert any(".set_modal(" in line for line in protocol) == modal, protocol
+                  assert any(".unset_modal(" in line for line in protocol), protocol
+                  px,py,pw,ph=(parent[k] for k in ("x","y","w","h"))
+                  left_guard=px-left+pw*35//100
+                  right_guard=px-left+(pw*65+99)//100
+                  if not modal:
+                      for box in (visible[0],settled[0]):
+                          assert box[2]<=left_guard+2 or box[0]>=right_guard-2, (box,left_guard,right_guard)
+                      assert abs(2*child["y"]+child["h"]-(2*py+ph))<=8,(parent,child)
+                  else:
+                      assert abs(2*child["x"]+child["w"]-(2*px+pw))<=8,(parent,child)
+                      assert abs(child["y"]-(py+(ph-child["h"])*2//5))<=8,(parent,child)
+                  print("GTK_DIALOG_ROLE",json.dumps(dict(name=name,modal=modal,protocol=protocol)),flush=True)
+                  elapsed_ms=(time.monotonic()-launched)*1000
+                  wait_value(lambda:(w if (w:=window(process.pid,child_title)) and w["is_focused"] else None),"dialog native focus")
+                  if not modal:
+                      ipc("command","focus_window",{"id":parent["id"]})
+                      wait_value(lambda:(p if (p:=window(process.pid,parent_title)) and p["is_focused"] else None),
+                                 "manager focus to the original parent with a modeless child open")
+                      assert window(process.pid,child_title), "focusing parent closed its tool"
+                      private_input("key X")
+                      wait_value(lambda:json.loads((folder/"fields.json").read_text())==["unrelated","originalx"],
+                                 "real X typed into parent while the tool remains open")
+                      time.sleep(.60)
+                      data=subprocess.check_output(["grim","-o",head,"-"],timeout=4)
+                      (folder/"parent-focused.png").write_bytes(data)
+                      im=Image.open(io.BytesIO(data)).convert("RGB")
+                      x0,y0,x1,y1=settled[0]
+                      xmid,ymid=(x0+x1)//2,(y0+y1)//2
+                      roi=(xmid-10,ymid-10,xmid+10,ymid+10)
+                      colors=Counter(im.crop(roi).getdata()).most_common(5)
+                      live_child=window(process.pid,child_title)
+                      assert live_child and [live_child[k] for k in ("x","y","w","h")]==[child[k] for k in ("x","y","w","h")], (live_child,child)
+                      other_roi=(xmid-10,ymid-10,xmid+10,ymid+10)
+                      background=Image.open(folder/"before.png").convert("RGB")
+                      before_tool_colors=Counter(background.crop(other_roi).getdata()).most_common(5)
+                      print("MODELLESS_PARENT_EDIT",json.dumps({"case":name,"output":head,
+                                "parent_focused":True,"child_alive_and_stationary":True,
+                                "tool_center_roi":roi,"during_parent_edit":colors,
+                                "before_opening_tool":before_tool_colors,"marker_visible":marker(head) is not None}),flush=True)
+                      ipc("command","focus_window",{"id":child["id"]})
+                      wait_value(lambda:(c if (c:=window(process.pid,child_title)) and c["is_focused"] else None),
+                                 "manager focus back to the original modeless tool")
+                      private_input("key W")
+                      wait_value(lambda:(folder/"tool-key").exists(),"real W in the same tool after parent edit")
+                      assert json.loads((folder/"fields.json").read_text())==["unrelated","originalx"]
+                      after_refocus=wait_value(lambda:marker(head),"tool visible after refocus")
+                      assert after_refocus[0]==settled[0],(after_refocus[0],settled[0])
+                  private_input("key ESC")
+                  wait_value(lambda:(folder/"escape").exists() and not window(process.pid,child_title),"owned dialog Esc and close")
+                  final=wait_value(lambda:(p if (p:=window(process.pid,parent_title)) and p["is_focused"] else None),"focus returns to own parent")
+                  assert final["connector"]==head and final["tags"]==parent["tags"],final
+                  expected_before="original" if modal else "originalx"
+                  assert json.loads((folder/"fields.json").read_text())==["unrelated",expected_before]
+                  private_input("key Z")
+                  fields=wait_value(lambda:(values if (values:=json.loads((folder/"fields.json").read_text()))
+                            ==["unrelated",expected_before+"z"] else None),"a real keystroke reached the original input after Esc")
+                  revealed=wait_value(lambda:(n if (n:=protected_pixels(head,parent))>=400 else None),
+                                      "protected parent content returned after closing")
+                  records.append(dict(name=name,connector=head,scale=layout[head][0],
+                                      protected_pixels_before=before,protected_pixels_palette_open=covered,
+                                      protected_pixels_after_close=revealed,gtk_modal=modal,role_protocol=protocol,
+                                      simultaneous_parent_edit=not modal,modeless_tool_key_received=not modal,
+                                      parent=[parent[k] for k in ("x","y","w","h")],
+                                      child=[child[k] for k in ("x","y","w","h")],
+                                      first_sampled_bbox=visible[0],settled_bbox=settled[0],
+                                      observed_until_settled_ms=round(elapsed_ms,2),escape_and_parent_focus=True,
+                                      enter_opened_from_exact_control=True,focus_fields_after_escape=fields))
+                  print("MODELESS_PALETTE "+json.dumps(records[-1]),flush=True)
+              finally:
+                  (folder/"exit").touch()
+                  try: process.wait(timeout=4)
+                  except subprocess.TimeoutExpired: process.terminate();process.wait(timeout=4)
+          (out/"dual-glass.json").write_text(json.dumps({"verified_drm_parent_dialog":records,"scope":"first sampled pixel, not every refresh or physical scanout"},indent=2))
+          PY
+          python3 -m py_compile scripts/probe-native-dual-glass.py scripts/fixtures/private-glass-evdev.py
+          root="$RUNNER_TEMP/dual-vkms-proof"
+          mkdir -p "$root"
+          bash scripts/ci-install-deps.sh acl build-essential pkg-config libgtk-4-dev libjpeg-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev \
+            libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
+            seatd xwayland grim python3-pil python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
+          command -v Xwayland
+          /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
+          protocol="$RUNNER_TEMP/wlr-output-protocol"
+          mkdir "$protocol"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+             https://archive.ubuntu.com/ubuntu/pool/universe/w/wlroots/wlroots_0.17.1.orig.tar.gz -o "$protocol/wlroots.tar.gz"
+          (cd "$protocol" && echo 'b4b1b08daf0728cd2648fb57660493e5b3eafe4fcc081c138de864895181cdfe  wlroots.tar.gz' | sha256sum --check)
+          tar -xzf "$protocol/wlroots.tar.gz" -C "$protocol" wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml
+          xml="$protocol/wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml"
+          wayland-scanner client-header "$xml" "$protocol/output-client.h"
+          wayland-scanner private-code "$xml" "$protocol/output-client.c"
+          cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-dual-layout.c \
+             "$protocol/output-client.c" -o scripts/.probe-vkms-dual-layout $(pkg-config --cflags --libs wayland-client)
+          product="$RUNNER_TEMP/dual-vkms-product"
+          git worktree add --detach "$product" d0e01d3103036bf079ac84061a9d61530efc6840
+          test "$(git -C "$product" rev-parse HEAD)" = d0e01d3103036bf079ac84061a9d61530efc6840
+          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = 0db5fd402194f692b50c7a0e8235fab61a41ae75
+          test -z "$(git -C "$product" status --porcelain)"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+          binary="$product/target/debug/jwm"
+          sha256sum "$binary" > "$root/binary.sha256"
+          exec > >(tee "$root/run.log") 2>&1
+          uname -a
+          modinfo vkms > "$root/module.txt"
+          if ! modinfo -p vkms | grep -E '^create_default_dev:'; then
+            echo "This runner lacks a selectable private VKMS instance."
+            exit 2
+          fi
+          if test -d /sys/module/vkms; then
+            echo "VKMS already exists; device and module left unchanged."
+            exit 2
+          fi
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-before.txt"
+          config="$(mktemp -d "$RUNNER_TEMP/vkms-config.XXXXXX")"
+          instance="$config/vkms/jwm-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mounted=0
+          loaded=0
+          created=0
+          input_loaded=0
+          cleanup() {
+            set +e
+            if ((created)); then
+              echo 0 | sudo -n tee "$instance/enabled" >/dev/null
+              for q in 1 0; do
+                sudo -n rm -f -- "$instance/connectors/out$q/possible_encoders/encoder$q"
+                sudo -n rm -f -- "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+                sudo -n rm -f -- "$instance/planes/plane$q/possible_crtcs/crtc$q"
+                sudo -n rmdir -- "$instance/connectors/out$q" "$instance/encoders/encoder$q" \
+                  "$instance/planes/plane$q" "$instance/crtcs/crtc$q"
+              done
+              sudo -n rmdir -- "$instance"
+            fi
+            if ((input_loaded)); then sudo -n modprobe -r uinput; fi
+            if ((loaded)); then sudo -n modprobe -r vkms; fi
+            if ((mounted)); then sudo -n umount -- "$config"; fi
+            rmdir -- "$config"
+          }
+          trap cleanup EXIT
+          sudo -n mount -t configfs none "$config"
+          mounted=1
+          sudo -n modprobe vkms create_default_dev=0
+          loaded=1
+          test -d "$config/vkms"
+          test "$(cat /sys/module/vkms/parameters/create_default_dev)" = N
+          sudo -n mkdir -- "$instance"
+          created=1
+          for q in 0 1; do
+            sudo -n mkdir -- "$instance/planes/plane$q" "$instance/crtcs/crtc$q" \
+              "$instance/encoders/encoder$q" "$instance/connectors/out$q"
+            echo 1 | sudo -n tee "$instance/planes/plane$q/type" >/dev/null
+            echo 1 | sudo -n tee "$instance/connectors/out$q/status" >/dev/null
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/planes/plane$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/encoders/encoder$q" "$instance/connectors/out$q/possible_encoders/encoder$q"
+          done
+          echo 1 | sudo -n tee "$instance/enabled" >/dev/null
+          udevadm settle --timeout=10
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-after.txt"
+          comm -13 "$root/drm-before.txt" "$root/drm-after.txt" | tee "$root/drm-new.txt"
+          mapfile -t cards < <(grep -E '^card[0-9]+$' "$root/drm-new.txt")
+          test "$(printf '%s\n' "${cards[@]}" | grep -Ec '^card[0-9]+$')" -eq 1
+          card="$(cat "$root/drm-new.txt" | grep -E '^card[0-9]+$')"
+          test -c "/dev/dri/$card"
+          readlink -f "/sys/class/drm/$card" | tee "$root/card-path.txt"
+          owned_name="$(basename -- "$instance")"
+          test "$(cat "$root/card-path.txt")" = "/sys/devices/faux/$owned_name/drm/$card"
+          # Only this newly created private VKMS node is made readable for
+          # startup inventory; the build remains unmodified.
+          sudo -n setfacl -m "u:$(id -un):rw" "/dev/dri/$card"
+          test -r "/dev/dri/$card"
+          test -w "/dev/dri/$card"
+          getfacl -p "/dev/dri/$card" > "$root/private-card-acl.txt"
+          count=0
+          while IFS= read -r conn; do
+            case "$conn" in
+              "$card"-Virtual-*)
+                state="$(cat "/sys/class/drm/$conn/status")"
+                printf '%s\t%s\n' "$conn" "$state" | tee -a "$root/connectors.tsv"
+                if test "$state" = connected; then
+                  cat "/sys/class/drm/$conn/modes" > "$root/$conn-modes.txt"
+                  test -s "$root/$conn-modes.txt"
+                  count=$((count + 1))
+                fi
+                ;;
+            esac
+          done < "$root/drm-new.txt"
+          test "$count" -eq 2
+          head_names="$(awk -v card="$card-" '$2=="connected" {sub("^" card, "", $1); print $1}' "$root/connectors.tsv" | paste -sd' ' -)"
+          test "$(wc -w <<< "$head_names")" -eq 2
+          if test ! -c /dev/uinput; then sudo -n modprobe uinput; input_loaded=1; fi
+          test -c /dev/uinput
+          mkdir "$root/session"
+          host_mnt="$(readlink /proc/self/ns/mnt)"
+          bash -n scripts/probe-jwm-dual-vkms-session.sh
+          python3 -m py_compile scripts/probe-native-dual-glass.py
+          sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+            JWM_EXPECTED_VKMS_HEADS="$head_names" JWM_DIAGNOSTIC_DRM_ACCESS=private-node-acl \
+            JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
+            unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
+            "/dev/dri/$card" "$(id -un)" "$binary" "$root/session" candidate
+          grep -F 'verified_drm_parent_dialog' "$root/session/glass/dual-glass.json"
+          cat "$root/session/glass/dual-glass.json"
+          cleanup
+          trap - EXIT
+          set -e
+          udevadm settle --timeout=10
+          test ! -e "/sys/class/drm/$card"
+          test ! -e /sys/module/vkms
+          test ! -e "$config"
+          printf 'private-dual-vkms card=%s connected=%d cleanup=verified\n' "$card" "$count" | tee "$root/verified.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: private-vkms-parent-dialog
+          path: ${{ runner.temp }}/dual-vkms-proof
+          if-no-files-found: warn
