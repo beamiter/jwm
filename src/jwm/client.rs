@@ -1870,7 +1870,7 @@ impl Jwm {
         width: i32,
         height: i32,
         require_dialog_type: bool,
-    ) -> Option<(i32, i32)> {
+    ) -> Option<(i32, i32, bool)> {
         let child = self.state.clients.get(key)?;
         let mon = child.mon?;
         let types = backend.property_ops().get_window_types(child.win);
@@ -1914,16 +1914,16 @@ impl Jwm {
             && let Some(position) =
                 modeless_parent_dialog_position(&parent_rect, &area, width, height)
         {
-            return Some(position);
+            return Some((position.0, position.1, true));
         }
-        parent_dialog_position(&parent_rect, &area, width, height)
+        parent_dialog_position(&parent_rect, &area, width, height).map(|(x, y)| (x, y, false))
     }
 
     fn place_new_x11_parent_dialog(&mut self, backend: &mut dyn Backend, key: ClientKey) {
         let Some(client) = self.state.clients.get(key) else {
             return;
         };
-        if let Some((x, y)) = self.new_parent_dialog_anchor(
+        if let Some((x, y, _)) = self.new_parent_dialog_anchor(
             backend,
             key,
             client.total_width(),
@@ -1966,7 +1966,7 @@ impl Jwm {
         let width = i32::try_from(width).unwrap_or(i32::MAX);
         let height = i32::try_from(height).unwrap_or(i32::MAX);
         let border = border.saturating_mul(2);
-        let Some((x, y)) = self.new_parent_dialog_anchor(
+        let Some((x, y, modeless_side)) = self.new_parent_dialog_anchor(
             backend,
             key,
             width.saturating_add(border),
@@ -1983,6 +1983,7 @@ impl Jwm {
         }
         if let Some(child) = self.state.clients.get_mut(key) {
             child.state.native_dialog_anchor_applied = true;
+            child.state.native_modeless_side_placed = modeless_side;
             child.geometry.x = x;
             child.geometry.y = y;
             child.geometry.w = width;
