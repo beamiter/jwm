@@ -1843,7 +1843,9 @@ impl Jwm {
         {
             return;
         }
-        let Some(parent_key) = self.parent_client_of(backend, key).filter(|parent| *parent != key)
+        let Some(parent_key) = self
+            .parent_client_of(backend, key)
+            .filter(|parent| *parent != key)
         else {
             return;
         };
@@ -1862,9 +1864,12 @@ impl Jwm {
             parent.total_width(),
             parent.total_height(),
         );
-        if let Some((x, y)) =
-            parent_dialog_position(&parent_rect, &area, child.total_width(), child.total_height())
-            && let Some(child) = self.state.clients.get_mut(key)
+        if let Some((x, y)) = parent_dialog_position(
+            &parent_rect,
+            &area,
+            child.total_width(),
+            child.total_height(),
+        ) && let Some(child) = self.state.clients.get_mut(key)
         {
             child.geometry.x = x;
             child.geometry.y = y;
@@ -6948,7 +6953,10 @@ mod unmanage_minimized_tests {
             super::parent_dialog_position(&Rect::new(0, 0, 300, 300), &work, 200, 150),
             None
         );
-        assert_eq!(super::parent_dialog_position(&parent, &work, 1280, 852), None);
+        assert_eq!(
+            super::parent_dialog_position(&parent, &work, 1280, 852),
+            None
+        );
     }
 
     #[test]

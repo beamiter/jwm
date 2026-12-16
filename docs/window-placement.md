@@ -41,8 +41,8 @@ deleted (or ignored); it is only loaded at startup when the feature is on.
 
 A new dialog with a managed, visible parent opens near the upper center of
 that parent's visible area on the same monitor. It keeps the requested size;
-if it is wider than the parent it may extend beside it within the usable
-output. This is initial placement only: restored geometry, ordinary
+if it is wider than the parent it may extend beside it. A dialog that fits the
+usable output is kept entirely on it. This is initial placement only: restored geometry, ordinary
 windows, menus, tooltips and notifications are not repositioned by this rule.
 The rule does not yet change native Wayland or XWayland placement.
 
