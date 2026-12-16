@@ -4,6 +4,7 @@
 
 use crate::backend::api::Backend;
 use crate::backend::common_define::WindowId;
+use crate::config::{BackendFamily, get_backend_family};
 use crate::core::models::{ClientKey, MonitorKey};
 use crate::jwm::Jwm;
 use log::debug;
@@ -118,6 +119,32 @@ fn plan_stacking(clients_bottom_to_top: impl IntoIterator<Item = StackingClient>
     output
 }
 
+/// Keep a selected parent's own tools above it, without reordering other
+/// windows relative to one another or making a tool globally always on top.
+fn keep_selected_parent_tools_visible(
+    order: &mut Vec<WindowId>,
+    parent: WindowId,
+    mut is_owned_side_tool: impl FnMut(WindowId) -> bool,
+) {
+    let Some(parent_index) = order.iter().position(|&win| win == parent) else {
+        return;
+    };
+    let mut tools = Vec::new();
+    let mut i = 0;
+    order.retain(|&win| {
+        let move_up = i < parent_index && is_owned_side_tool(win);
+        i += 1;
+        if move_up {
+            tools.push(win);
+        }
+        !move_up
+    });
+    if !tools.is_empty() {
+        let next = parent_index + 1 - tools.len();
+        drop(order.splice(next..next, tools));
+    }
+}
+
 impl Jwm {
     /// Visual-only closing windows use the same layer order as interactive
     /// clients, without putting them back into the native input stack.
@@ -198,7 +225,31 @@ impl Jwm {
             .ok_or("Monitor not found")?;
         let monitor_num = monitor.num;
 
-        let final_bottom_to_top = self.monitor_stacking_order(mon_key, |_| false);
+        let mut final_bottom_to_top = self.monitor_stacking_order(mon_key, |_| false);
+        if get_backend_family() == BackendFamily::Wayland
+            && let Some(parent) = monitor.sel.and_then(|key| self.state.clients.get(key))
+            && !parent.state.is_fullscreen
+            && !parent.state.is_pip
+            && !parent.state.is_above
+            && !parent.state.is_below
+        {
+            keep_selected_parent_tools_visible(&mut final_bottom_to_top, parent.win, |win| {
+                self.wintoclient(win)
+                    .and_then(|key| self.state.clients.get(key))
+                    .is_some_and(|child| {
+                        child.state.native_modeless_side_placed
+                            && child.state.is_floating
+                            && !child.state.is_fullscreen
+                            && !child.state.is_pip
+                            && !child.state.is_above
+                            && !child.state.is_below
+                            && backend.property_ops().transient_for(win) == Some(parent.win)
+                            && backend
+                                .property_ops()
+                                .is_explicit_native_modeless_dialog(win)
+                    })
+            });
+        }
 
         let need_restack_windows = match self.last_stacking.get(mon_key) {
             Some(prev) => prev.as_slice() != final_bottom_to_top.as_slice(),
@@ -238,6 +289,18 @@ mod tests {
 
     fn raw(windows: Vec<WindowId>) -> Vec<u64> {
         windows.into_iter().map(WindowId::raw).collect()
+    }
+
+    #[test]
+    fn selected_parent_retains_only_its_owned_tools_under_unrelated_upper_layers() {
+        let id = WindowId::from_raw;
+        let mut order = vec![id(1), id(2), id(3), id(4), id(5), id(6), id(7)];
+        super::keep_selected_parent_tools_visible(&mut order, id(5), |win| {
+            win == id(2) || win == id(4)
+        });
+        assert_eq!(raw(order.clone()), [1, 3, 5, 2, 4, 6, 7]);
+        super::keep_selected_parent_tools_visible(&mut order, id(7), |_| false);
+        assert_eq!(raw(order), [1, 3, 5, 2, 4, 6, 7]);
     }
 
     #[test]

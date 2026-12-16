@@ -256,6 +256,14 @@ fn sync_configured_client_geometry(
 
     let width_i = i32::try_from(width).unwrap_or(i32::MAX);
     let height_i = i32::try_from(height).unwrap_or(i32::MAX);
+    // A queued first native size commit can still carry the pre-anchor
+    // coordinates. After anchor placement only JWM moves this xdg child.
+    let (x, y) = wm
+        .state
+        .clients
+        .get(client_key)
+        .filter(|client| client.state.native_dialog_anchor_applied)
+        .map_or((x, y), |client| (client.geometry.x, client.geometry.y));
 
     let refused = {
         let Some(client) = wm.state.clients.get(client_key) else {
@@ -454,6 +462,7 @@ impl WMController for Jwm {
         height: u32,
     ) {
         if get_backend_family() == BackendFamily::Wayland {
+            self.place_native_dialog_at_first_commit(backend, win, width, height);
             sync_configured_client_geometry(self, backend, win, x, y, width, height);
         }
 
