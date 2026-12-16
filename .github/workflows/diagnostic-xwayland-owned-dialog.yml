@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
       - name: Install native compositor and GTK probe dependencies
         run: |
@@ -29,67 +29,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '017f6abce57deda60c1891e0c3ce94056a844f1b'
-          test "$(git rev-parse HEAD^^)" = '5146c8fe1ce9d0d3c0d854597c4fbf68d2734df6'
+          git merge-base --is-ancestor '017f6abce57deda60c1891e0c3ce94056a844f1b' HEAD
+          git merge-base --is-ancestor '5146c8fe1ce9d0d3c0d854597c4fbf68d2734df6' '017f6abce57deda60c1891e0c3ce94056a844f1b'
           out="$RUNNER_TEMP/xwayland-parent-dialog"
           mkdir -p "$out"/{stock,candidate}
-          opts=(--locked --no-default-features --features backend-wayland-nested)
-          cargo build "${opts[@]}" --bin jwm --bin jwm-tool
-          install -m755 target/debug/jwm "$out/jwm-candidate"
-          install -m755 target/debug/jwm-tool "$out/jwm-tool"
-          files=(src/backend/api.rs src/backend/wayland_udev/state.rs src/backend/wayland_udev/backend.rs src/backend/wayland_nested/window.rs src/jwm/client.rs)
-          for file in "${files[@]}"; do git show '5146c8fe1ce9d0d3c0d854597c4fbf68d2734df6':"$file" > "$file"; done
-          cargo build "${opts[@]}" --bin jwm
-          install -m755 target/debug/jwm "$out/jwm-stock"
-          cat >"$out/fixture.c" <<'C'
-          #include <X11/Xlib.h>
-          #include <X11/Xatom.h>
-          #include <X11/Xutil.h>
-          #include <stdio.h>
-          #include <unistd.h>
-          static Window native(Display *d, const char *name, Window parent, int role, int x, int y,int w,int h) {
-              Window win=XCreateSimpleWindow(d,DefaultRootWindow(d),x,y,w,h,0,0,WhitePixel(d,DefaultScreen(d)));
-              XStoreName(d,win,name);
-              XClassHint cls={.res_name="owned-fixture",.res_class="JwmXwaylandParentFixture"};
-              XSetClassHint(d,win,&cls);
-              unsigned long pid=getpid();
-              Atom pid_prop=XInternAtom(d,"_NET_WM_PID",False);
-              XChangeProperty(d,win,pid_prop,XA_CARDINAL,32,PropModeReplace,(unsigned char *)&pid,1);
-              if(parent) XSetTransientForHint(d,win,parent);
-              if(role) {
-                  Atom prop=XInternAtom(d,"_NET_WM_WINDOW_TYPE",False);
-                  Atom type=XInternAtom(d,role==1?"_NET_WM_WINDOW_TYPE_DIALOG":"_NET_WM_WINDOW_TYPE_UTILITY",False);
-                  XChangeProperty(d,win,prop,XA_ATOM,32,PropModeReplace,(unsigned char *)&type,1);
-              }
-              XMapWindow(d,win); XSync(d,False); return win;
-          }
-          int main(void) {
-              Display *d=XOpenDisplay(NULL); if(!d) return 2;
-              Window a=native(d,"XWL Parent A",0,0,110,140,560,440);
-              Window b=native(d,"XWL Parent B",0,0,860,180,480,360);
-              puts("READY"); fflush(stdout);
-              int menu;
-              Window child=0;
-              while(scanf("%d",&menu)==1) {
-                  if(child) {XDestroyWindow(d,child); XSync(d,False);}
-                  if(menu==0) break;
-                  if(menu==1) child=native(d,"XWL explicit dialog",a,1,1580,0,320,200);
-                  else if(menu==2) child=native(d,"XWL legacy dialog",b,0,1580,0,320,200);
-                  else if(menu==3) child=native(d,"XWL utility control",a,2,1400,50,260,150);
-                  else return 3;
-                  puts("MAPPED"); fflush(stdout);
-              }
-              XCloseDisplay(d); return 0;
-          }
-          C
-          cc -std=c17 -Wall -Wextra -Werror "$out/fixture.c" -lX11 -o "$out/fixture"
           python3 - <<'PY'
           from pathlib import Path
           h=Path("scripts/test-files-terminal-wayland.py")
           text=h.read_text()
           before='        del native["DISPLAY"]\n'
           assert text.count(before)==1
-          injection="""        import selectors
+          injection=r"""        import selectors
                   def ready_xwayland():
                       status=jwm_query("get_xwayland_status")
                       return status if status.get("available") and status.get("wm_ready") and status.get("display") else None
@@ -145,6 +95,57 @@ jobs:
           tabs='        text = replace_setting(text, "behavior", "window_tabs", "false", required=False)\n'
           h.write_text(text.replace(old,tabs+old).replace(before,before+injection))
           PY
+          python3 -m py_compile scripts/test-files-terminal-wayland.py
+          opts=(--locked --no-default-features --features backend-wayland-nested)
+          cargo build "${opts[@]}" --bin jwm --bin jwm-tool
+          install -m755 target/debug/jwm "$out/jwm-candidate"
+          install -m755 target/debug/jwm-tool "$out/jwm-tool"
+          files=(src/backend/api.rs src/backend/wayland_udev/state.rs src/backend/wayland_udev/backend.rs src/backend/wayland_nested/window.rs src/jwm/client.rs)
+          for file in "${files[@]}"; do git show '5146c8fe1ce9d0d3c0d854597c4fbf68d2734df6':"$file" > "$file"; done
+          cargo build "${opts[@]}" --bin jwm
+          install -m755 target/debug/jwm "$out/jwm-stock"
+          cat >"$out/fixture.c" <<'C'
+          #include <X11/Xlib.h>
+          #include <X11/Xatom.h>
+          #include <X11/Xutil.h>
+          #include <stdio.h>
+          #include <unistd.h>
+          static Window native(Display *d, const char *name, Window parent, int role, int x, int y,int w,int h) {
+              Window win=XCreateSimpleWindow(d,DefaultRootWindow(d),x,y,w,h,0,0,WhitePixel(d,DefaultScreen(d)));
+              XStoreName(d,win,name);
+              XClassHint cls={.res_name="owned-fixture",.res_class="JwmXwaylandParentFixture"};
+              XSetClassHint(d,win,&cls);
+              unsigned long pid=getpid();
+              Atom pid_prop=XInternAtom(d,"_NET_WM_PID",False);
+              XChangeProperty(d,win,pid_prop,XA_CARDINAL,32,PropModeReplace,(unsigned char *)&pid,1);
+              if(parent) XSetTransientForHint(d,win,parent);
+              if(role) {
+                  Atom prop=XInternAtom(d,"_NET_WM_WINDOW_TYPE",False);
+                  Atom type=XInternAtom(d,role==1?"_NET_WM_WINDOW_TYPE_DIALOG":"_NET_WM_WINDOW_TYPE_UTILITY",False);
+                  XChangeProperty(d,win,prop,XA_ATOM,32,PropModeReplace,(unsigned char *)&type,1);
+              }
+              XMapWindow(d,win); XSync(d,False); return win;
+          }
+          int main(void) {
+              Display *d=XOpenDisplay(NULL); if(!d) return 2;
+              Window a=native(d,"XWL Parent A",0,0,110,140,560,440);
+              Window b=native(d,"XWL Parent B",0,0,860,180,480,360);
+              puts("READY"); fflush(stdout);
+              int menu;
+              Window child=0;
+              while(scanf("%d",&menu)==1) {
+                  if(child) {XDestroyWindow(d,child); XSync(d,False);}
+                  if(menu==0) break;
+                  if(menu==1) child=native(d,"XWL explicit dialog",a,1,1580,0,320,200);
+                  else if(menu==2) child=native(d,"XWL legacy dialog",b,0,1580,0,320,200);
+                  else if(menu==3) child=native(d,"XWL utility control",a,2,1400,50,260,150);
+                  else return 3;
+                  puts("MAPPED"); fflush(stdout);
+              }
+              XCloseDisplay(d); return 0;
+          }
+          C
+          cc -std=c17 -Wall -Wextra -Werror "$out/fixture.c" -lX11 -o "$out/fixture"
           for arm in stock candidate; do
             JWM_XWL_PROBE_ARM="$arm" timeout 45s python3 scripts/test-files-terminal-wayland.py \
               --jwm "$out/jwm-$arm" --jwm-tool "$out/jwm-tool" --grid-wheel-test "$out/fixture" \
