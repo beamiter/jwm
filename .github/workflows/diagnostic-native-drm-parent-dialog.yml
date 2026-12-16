@@ -1,0 +1,871 @@
+name: Verify held first XWayland commit cannot take focus after a native switch
+on:
+  push:
+    branches: ['diagnostic/native-drm-parent-dialog-dec16']
+    paths: ['.github/workflows/diagnostic-native-drm-parent-dialog.yml']
+permissions:
+  contents: read
+jobs:
+  notification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 36
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Measure XWayland owner placement and focus on two native outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          git merge-base --is-ancestor 85034519f846eccd7904a38f62f0b7088b597d0e HEAD
+          test "$(git rev-parse '85034519f846eccd7904a38f62f0b7088b597d0e^{tree}')" = 2d3552d1967e102f6ea14d1b701e79fe1fd5371b
+          test "$(git diff --name-only 85034519f846eccd7904a38f62f0b7088b597d0e HEAD)" = '.github/workflows/diagnostic-native-drm-parent-dialog.yml'
+          test -z "$(find /sys/class/backlight -mindepth 1 -maxdepth 1 -print -quit)"
+          fixture=b7584822dbafde2de999e198a73652043fca5fde
+          git cat-file -e "$fixture^{commit}"
+          for src in scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-glass-evdev.py \
+                     scripts/fixtures/private-wpctl-volume.py scripts/probe-jwm-dual-vkms-session.sh \
+                     scripts/probe-native-dual-glass.py scripts/probe-vkms-dual-layout.c; do
+            test ! -e "$src"
+            git show "$fixture:$src" > "$src"
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          def exact(s, a, b):
+              assert s.count(a) == 1, (a, s.count(a))
+              return s.replace(a, b)
+          p=Path("scripts/fixtures/private-glass-evdev.py")
+          s=p.read_text()
+          s=exact(s,'bustype=E.BUS_USB) as device:', '''bustype=E.BUS_USB) as device, \\
+                  UInput({E.EV_KEY: list(range(E.KEY_ESC, E.KEY_F12 + 1))},
+                         name=f"JWM-private-proof-keyboard-{os.getpid()}", bustype=E.BUS_USB) as keyboard:''')
+          s=exact(s,'        Path(ready).write_text(node + "\\n")','        assert keyboard.device and re.fullmatch(r"/dev/input/event\\d+", keyboard.device.path)\n        Path(ready).write_text(node + "\\n" + keyboard.device.path + "\\n")')
+          s=exact(s,'                elif request == ["click"]:', '''                elif len(request)==2 and request[0]=="key" and request[1] in {*"ABCDEFGHIJKLMNOPQRSTUVWXYZ","ESC","ENTER"}:
+                              code=getattr(E,"KEY_"+request[1])
+                              keyboard.write(E.EV_KEY,code,1)
+                              keyboard.syn()
+                              time.sleep(.028)
+                              keyboard.write(E.EV_KEY,code,0)
+                              keyboard.syn()
+                          elif request == ["click"]:''')
+          p.write_text(s)
+          p=Path("scripts/probe-jwm-dual-vkms-session.sh")
+          s=p.read_text()
+          s=exact(s,'read -r mouse_node < "$mouse_ready"','mapfile -t own_input < "$mouse_ready"\n[[ ${#own_input[@]} == 2 ]]\nmouse_node=${own_input[0]}\nkeyboard_node=${own_input[1]}\n[[ $keyboard_node =~ ^/dev/input/event[0-9]+$ && -c "$keyboard_node" && "$keyboard_node" != "$mouse_node" ]]')
+          s=exact(s,'grep -qx ID_INPUT_MOUSE=1 "$proof/input-device.txt"','grep -qx ID_INPUT_MOUSE=1 "$proof/input-device.txt"\nudevadm info --query=property --name="$keyboard_node" | tee "$proof/keyboard-device.txt"\ngrep -qx ID_INPUT_KEYBOARD=1 "$proof/keyboard-device.txt"')
+          s=exact(s,'mount --bind "$mouse_node" "$scratch/evdev-source"','mount --bind "$mouse_node" "$scratch/evdev-source"\ntouch "$scratch/keyboard-source"\nmount --bind "$keyboard_node" "$scratch/keyboard-source"')
+          s=exact(s,'mount --bind "$scratch/evdev-source" "$mouse_node"','mount --bind "$scratch/evdev-source" "$mouse_node"\ntouch "$keyboard_node"\nmount --bind "$scratch/keyboard-source" "$keyboard_node"')
+          s=exact(s,'(("${#input_nodes[@]}" == 1))\n[[ ${input_nodes[0]} == "$mouse_node" && -c "$mouse_node" ]]','(("${#input_nodes[@]}" == 2))\n[[ -c "$mouse_node" && -c "$keyboard_node" ]]')
+          s=exact(s,'WAYLAND_DISPLAY="$display" /usr/bin/python3 \\','WAYLAND_DISPLAY="$display" JWM_XWL_PARENT_LOG="$proof/jwm.log" /usr/bin/python3 \\')
+          p.write_text(s)
+          PY
+          cat > scripts/probe-native-dual-glass.py <<'PY'
+          import io,json,os,re,socket,subprocess,sys,time
+          from pathlib import Path
+          from PIL import Image
+          from collections import Counter
+
+          def run_gtk(folder):
+              import gi
+              gi.require_version("Gtk","4.0")
+              gi.require_foreign("cairo")
+              from gi.repository import Gtk,Gdk,GLib
+              app=Gtk.Application(application_id="org.jwm.PrivateDrmDialogProbe")
+              state=Path(folder)
+              active=[]
+              def activate(app):
+                  p=Gtk.ApplicationWindow(application=app,title="DRM dialog parent "+state.name)
+                  p.set_default_size(600,420)
+                  box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8)
+                  other=Gtk.Entry()
+                  other.set_text("unrelated")
+                  entry=Gtk.Entry()
+                  entry.set_text("original")
+                  box.append(other)
+                  box.append(entry)
+                  box.set_valign(Gtk.Align.START)
+                  overlay=Gtk.Overlay()
+                  overlay.set_child(box)
+                  witness=Gtk.DrawingArea()
+                  witness.set_size_request(30,22)
+                  witness.set_halign(Gtk.Align.CENTER)
+                  witness.set_valign(Gtk.Align.CENTER)
+                  def protected_paint(_widget,cr,_w,_h):
+                      cr.set_source_rgb(0.0,0.90,0.95)
+                      cr.paint()
+                  witness.set_draw_func(protected_paint)
+                  overlay.add_overlay(witness)
+                  p.set_child(overlay)
+                  def record():
+                      (state/"fields.json.tmp").write_text(json.dumps([other.get_text(),entry.get_text()]))
+                      (state/"fields.json.tmp").replace(state/"fields.json")
+                  other.connect("changed",lambda _widget:record())
+                  entry.connect("changed",lambda _widget:record())
+                  record()
+                  def create_when_requested(_entry):
+                      if active: return
+                      (state/"entry-activated").write_text("second field received keyboard Enter\n")
+                      child=Gtk.Window(application=app,title="DRM dialog child "+state.name,
+                                       transient_for=p,modal=(state.name.endswith("-modal")),decorated=False)
+                      child.set_default_size(680, 200 if "shallow" in state.name else 420)
+                      area=Gtk.DrawingArea()
+                      def paint(_widget,cr,_w,_h):
+                          cr.set_source_rgb(0.96,0.03,0.68)
+                          cr.paint()
+                      area.set_draw_func(paint)
+                      child.set_child(area)
+                      sensor=Gtk.EventControllerKey.new()
+                      def key(_ctrl, sym, _code, _state):
+                          if sym==Gdk.KEY_w:
+                              (state/"tool-key").write_text("exact modeless child received W\n")
+                              return True
+                          if sym==Gdk.KEY_Escape:
+                              (state/"escape").write_text("exact dialog received Esc\n")
+                              child.close()
+                              return True
+                          return False
+                      sensor.connect("key-pressed",key)
+                      child.add_controller(sensor)
+                      active.append(child)
+                      child.present()
+                      return False
+                  def close_when_requested():
+                      if (state/"exit").exists():
+                          app.quit()
+                          return False
+                      return True
+                  motion=Gtk.EventControllerMotion.new()
+                  motion.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                  def moved(_controller,x,y):
+                      (state/"parent-pointer.tmp").write_text(json.dumps([x,y,time.monotonic_ns()]))
+                      (state/"parent-pointer.tmp").replace(state/"parent-pointer.json")
+                  motion.connect("motion",moved)
+                  p.add_controller(motion)
+                  gesture=Gtk.GestureClick.new()
+                  gesture.set_button(1)
+                  gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                  def clicked(_gesture,_presses,x,y):
+                      (state/"native-parent-click.json").write_text(json.dumps([x,y]))
+                  gesture.connect("pressed",clicked)
+                  p.add_controller(gesture)
+                  keys=Gtk.EventControllerKey.new()
+                  keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                  def observe_key(_keys,sym,_code,_mods):
+                      focus=p.get_focus()
+                      with (state/"parent-key-route.jsonl").open("a") as out:
+                          out.write(json.dumps({"sym":Gdk.keyval_name(sym),"active":p.is_active(),
+                                    "inside_original_entry":bool(focus and (focus==entry or focus.is_ancestor(entry)))})+"\n")
+                      return False
+                  keys.connect("key-pressed",observe_key)
+                  p.add_controller(keys)
+                  def record_bounds():
+                      valid,bounds=entry.compute_bounds(p)
+                      if valid and bounds.get_height()>18:
+                          (state/"original-entry-geometry.json").write_text(json.dumps(
+                              [bounds.get_x(),bounds.get_y(),bounds.get_width(),bounds.get_height()]))
+                          return False
+                      return True
+                  GLib.timeout_add(80,record_bounds)
+                  entry.connect("activate",create_when_requested)
+                  p.present()
+                  entry.grab_focus()
+                  entry.set_position(-1)
+                  GLib.timeout_add(50,close_when_requested)
+              app.connect("activate",activate)
+              return app.run([sys.argv[0]])
+
+          def run_independent(folder):
+              import gi
+              gi.require_version("Gtk","4.0")
+              gi.require_foreign("cairo")
+              from gi.repository import Gtk
+              app=Gtk.Application(application_id="org.jwm.PrivateIndependentDrmProbe")
+              state=Path(folder)
+              def activate(app):
+                  win=Gtk.ApplicationWindow(application=app,title="DRM unrelated foreground "+state.name)
+                  win.set_default_size(600,420)
+                  area=Gtk.DrawingArea()
+                  def paint(_widget,cr,_w,_h):
+                      cr.set_source_rgb(.09,.75,.27)
+                      cr.paint()
+                  area.set_draw_func(paint)
+                  entry=Gtk.Entry(text="foreground")
+                  entry.set_valign(Gtk.Align.START)
+                  def changed(widget):
+                      state.joinpath("independent-text.tmp").write_text(widget.get_text())
+                      state.joinpath("independent-text.tmp").replace(state/"independent-text")
+                  entry.connect("changed",changed)
+                  changed(entry)
+                  overlay=Gtk.Overlay()
+                  overlay.set_child(area)
+                  overlay.add_overlay(entry)
+                  win.set_child(overlay)
+                  win.present()
+                  entry.grab_focus()
+                  entry.set_position(-1)
+              app.connect("activate",activate)
+              return app.run([sys.argv[0]])
+
+          if len(sys.argv)==3 and sys.argv[1]=="--independent-gtk":
+              raise SystemExit(run_independent(sys.argv[2]))
+
+          if len(sys.argv)==3 and sys.argv[1]=="--dialog-gtk":
+              raise SystemExit(run_gtk(sys.argv[2]))
+
+          sock, out, info = map(Path, sys.argv[1:])
+          heads = os.environ["JWM_EXPECTED_VKMS_HEADS"].split()
+          assert len(set(heads)) == 2 and all(re.fullmatch(r"Virtual-\d+", h) for h in heads)
+          
+          def command(*argv):
+              return subprocess.check_output(argv, text=True, timeout=12)
+          
+          def ipc(kind, name, args=None):
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                  client.settimeout(3)
+                  client.connect(str(sock))
+                  client.sendall(json.dumps({kind: name, "args": args or {}}).encode() + b"\n")
+                  with client.makefile("rb") as stream:
+                      frame = json.loads(stream.readline(1048576))
+              assert frame["success"], frame
+              return frame.get("data")
+          
+          def snapshot(label, expected):
+              txt = command("wlr-randr")
+              (out / f"{label}-wlr-randr.txt").write_text(txt)
+              blocks = dict(re.findall(r"(?ms)^(Virtual-\d+)[^\n]*\n(.*?)(?=^Virtual-\d+|\Z)", txt))
+              assert set(blocks) == set(heads), txt
+              observed = {}
+              for head in heads:
+                  body = blocks[head]
+                  match = re.search(r"(?m)^\s*Scale:\s*([0-9.]+)\s*$", body)
+                  pos = re.search(r"(?m)^\s*Position:\s*(-?\d+),\s*(-?\d+)\s*$", body)
+                  assert match and pos, (head, body)
+                  observed[head] = [float(match[1]), int(pos[1]), int(pos[2])]
+              assert observed == expected, (observed, expected)
+              raw = command("wayland-info")
+              (out / f"{label}-wayland-info.txt").write_text(raw)
+              assert len(re.findall(r"interface: 'wl_output'", raw)) == 2
+              return observed
+          
+          before = info.read_text()
+          assert set(re.findall(r"(?m)^\s+name: (Virtual-\d+)$", before)) == set(heads)
+          a, b = heads
+          (out / "before-layout-wlr-randr.txt").write_text(command("wlr-randr"))
+          tool = Path(__file__).with_name(".probe-vkms-dual-layout")
+          (out / "position-and-scale-receipt.txt").write_text(command(str(tool), a, b))
+          time.sleep(.6)
+          layout = snapshot("mixed", {a: [1.0, 0, 0], b: [1.5, 1024, 0]})
+          
+          def private_input(request):
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                  client.settimeout(3)
+                  client.connect(os.environ["JWM_POINTER_FIXTURE_SOCKET"])
+                  client.sendall((request + "\n").encode())
+                  with client.makefile("rb") as stream:
+                      assert stream.readline() == b"ok\n"
+          
+          def private_move(x, y=0):
+              assert abs(x) <= 180 and abs(y) <= 180
+              private_input(f"move {x} {y}")
+          
+          context = ipc("query", "get_execution_context")
+          (out / "execution-context.json").write_text(json.dumps(context, indent=2))
+          by_connector = {m["connector"]: m for m in context["monitors"]}
+          assert set(by_connector) == set(heads), context
+          assert by_connector[a]["geometry"] == [0, 0, 1024, 768]
+          assert by_connector[b]["geometry"] == [1024, 0, 1024, 768]
+          tokens = {head: by_connector[head]["monitor_token"] for head in heads}
+          
+          def move_to(expected, x):
+              records = []
+              for _ in range(20):
+                  fresh = ipc("query", "get_execution_context")
+                  token = fresh["selected_monitor_token"]
+                  assert token in tokens.values(), token
+                  records.append(token)
+                  if token == tokens[expected]:
+                      (out / f"{expected}-focus-receipt.json").write_text(json.dumps(records, indent=2))
+                      return
+                  private_move(x)
+                  time.sleep(.12)
+              (out / f"{expected}-focus-receipt.json").write_text(json.dumps(records, indent=2))
+              raise RuntimeError(f"native pointer never switched focus to {expected}")
+          
+          def wait_value(callback, label):
+              end = time.monotonic() + 12
+              while time.monotonic() < end:
+                  if value := callback():
+                      return value
+                  time.sleep(.08)
+              raise RuntimeError(f"No verified {label}")
+          
+          def window(pid,title):
+              rows=[w for w in ipc("query","get_windows") if w.get("pid")==pid and w.get("name")==title]
+              assert len(rows)<=1,(pid,title,rows)
+              return rows[0] if rows else None
+
+          def marker(head):
+              data=subprocess.check_output(["grim","-o",head,"-"],timeout=4)
+              img=Image.open(io.BytesIO(data)).convert("RGB")
+              # Find the actual opaque synthetic magenta pixels, not compositor metadata.
+              r,g,b=img.split()
+              from PIL import ImageChops
+              test=ImageChops.multiply(ImageChops.multiply(r.point(lambda v:255 if v>205 else 0),
+                          g.point(lambda v:255 if v<45 else 0)),b.point(lambda v:255 if 129<v<214 else 0))
+              bbox=test.getbbox()
+              if bbox and bbox[2]-bbox[0]>=90 and bbox[3]-bbox[1]>=60:
+                  return (list(bbox),img.size,data)
+              return None
+
+          def protected_pixels(head,parent,focused=True):
+              data=subprocess.check_output(["grim","-o",head,"-"],timeout=4)
+              image=Image.open(io.BytesIO(data)).convert("RGB")
+              center_x=parent["x"]-by_connector[head]["geometry"][0]+parent["w"]//2
+              center_y=parent["y"]+parent["h"]//2
+              sample=image.crop((center_x-20,center_y-18,center_x+20,center_y+18))
+              # A parent that loses focus uses a slightly tinted palette.
+              # Before/after focused cyan is (0,230,243); visible inactive
+              # cyan is (45,214,224), verified from baseline and prototype PNGs.
+              return sum(1 for r,g,b in sample.getdata() if (r<18 if focused else 30<=r<=70)
+                         and g>199 and b>209 and b>=g)
+
+          import selectors
+          def ready_xwayland():
+              data=ipc("query","get_xwayland_status")
+              if data.get("available") and data.get("wm_ready") and re.fullmatch(r":\d+",data.get("display") or ""):
+                  return data
+          xwl=wait_value(ready_xwayland,"owned DRM XWayland startup")
+          assert "DISPLAY" not in os.environ,os.environ.get("DISPLAY")
+          xdisplay=xwl["display"]
+          assert Path("/tmp/.X11-unix/X"+xdisplay[1:]).is_socket(),xwl
+          (out/"xwayland-status.json").write_text(json.dumps(xwl,indent=2))
+          records=[]
+          for index,(name,head,direction) in enumerate([("A",a,-160),("B",b,160)],1):
+              move_to(head,direction)
+              ipc("command","set_layout",{"layout":"monocle"})
+              native_env=dict(os.environ,DISPLAY=xdisplay)
+              native_env.pop("WAYLAND_DISPLAY",None)
+              fixture=Path(__file__).with_name(".probe-native-xwayland-dialog")
+              with (out/f"{name}-Xlib-stderr.txt").open("wb") as err:
+                  process=subprocess.Popen([str(fixture),name,str(index)],env=native_env,stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,stderr=err,text=True)
+                  def recv():
+                      with selectors.DefaultSelector() as sel:
+                          sel.register(process.stdout,selectors.EVENT_READ)
+                          assert sel.select(6),"Xlib fixture timed out"
+                      return process.stdout.readline().strip()
+                  def send(value):
+                      process.stdin.write(value+"\n");process.stdin.flush()
+                  def focus(title):
+                      return wait_value(lambda: (r if (r:=window(process.pid,title)) and r.get("is_focused") else None),
+                          "focused "+title)
+                  pt,ct="XWL native parent "+name,"XWL native child "+name
+                  try:
+                      assert recv()=="PARENT"
+                      parent=focus(pt)
+                      assert parent["connector"]==head,parent
+                      gate=Path.home()/".jwm-hold-first-x11-focus"
+                      assert not gate.exists()
+                      gate.touch(exist_ok=False)
+                      send("open")
+                      assert recv()=="CHILD"
+                      child=wait_value(lambda:window(process.pid,ct),"managed XWayland child")
+                      parent=wait_value(lambda:window(process.pid,pt),"resident XWayland parent")
+                      assert child["connector"]==head and child.get("transient_for")==parent["id"],(child,parent)
+                      assert child["is_floating"] and child["tags"]==parent["tags"],(child,parent)
+                      assert (child["w"],child["h"])==(320,200),child
+                      assert abs(child["x"]-(parent["x"]+(parent["w"]-320)//2))<=14,(child,parent)
+                      assert abs(child["y"]-(parent["y"]+int((parent["h"]-200)*2/5)))<=14,(child,parent)
+                      pic=wait_value(lambda:marker(head),"X11 dialog color captured from native DRM output")
+                      bbox,w_h,pixels=pic
+                      (out/f"{name}-native-dialog.png").write_bytes(pixels)
+                      focused_child=focus(ct)
+                      send("state"); before_keys=recv()
+                      print(f"XWL_FOCUS_BEFORE {head} {before_keys} policy={focused_child['id']}",flush=True)
+                      jwm_log=Path(os.environ["JWM_XWL_PARENT_LOG"])
+                      assert jwm_log.name=="jwm.log" and jwm_log.is_file(),jwm_log
+                      def trace(line):
+                          return jwm_log.read_text(errors="replace").count(line)
+                      win=f"Win(0x{child['id']:x})"
+                      held=f"[xwl-focus-diag] held pending real X11 buffer {win}"
+                      canceled=f"[xwl-focus-diag] canceled pending X11 focus {win}"
+                      consumed=f"[xwl-focus-diag] consume one-shot X11 focus {win}"
+                      c0=trace(consumed)
+                      wait_value(lambda:trace(held)>0,"real child first-buffer pending intent held by private fixture")
+                      assert trace(canceled)==0 and c0==0,(canceled,consumed)
+                      independent_dir=out/f"{name}-other"
+                      independent_dir.mkdir()
+                      independent=subprocess.Popen([sys.executable,__file__,"--independent-gtk",str(independent_dir)],
+                            env=dict(os.environ,GDK_BACKEND="wayland"))
+                      try:
+                          other_title="DRM unrelated foreground "+independent_dir.name
+                          def independent_keyboard():
+                              row=window(independent.pid,other_title)
+                              return row if row and row.get("is_focused") else None
+                          other=wait_value(independent_keyboard,"native unrelated foreground focus")
+                          receipt=independent_dir/"independent-text"
+                          wait_value(lambda:receipt.is_file() and receipt.read_text()=="foreground","unrelated entry starts empty")
+                          private_input("key Z")
+                          wait_value(lambda:receipt.read_text()=="foregroundz","first key in unrelated GTK entry")
+                          wait_value(lambda:trace(canceled)==1,"pending child focus canceled by native takeover")
+                          gate.unlink()
+                          commit_line=f"[xwl-focus-diag] tested commit {win}"
+                          old_count=trace(commit_line)
+                          send("redraw")
+                          assert recv()=="REDRAWN"
+                          wait_value(lambda:jwm_log.read_text(errors="replace").count(commit_line)>old_count,
+                               "late real XWayland buffer commit")
+                          private_input("key Z")
+                          wait_value(lambda:receipt.read_text()=="foregroundzz","late buffer did not steal keyboard")
+                          assert independent_keyboard()["id"]==other["id"]
+                          assert trace(consumed)==c0,(consumed,trace(consumed))
+                          send("state"); cold_state=recv()
+                          assert "keysym=0" in cold_state,cold_state
+                          (independent_dir/"focus-receipt.json").write_text(json.dumps(dict(
+                              child=child["id"],native=other["id"],native_text=receipt.read_text(),
+                              delayed_x11_recipient=cold_state,held_commit_count=trace(held),
+                              cancellation_count=trace(canceled),consumed_count=trace(consumed))))
+                          print(f"XWL_HELD_FIRST_COMMIT_PRESERVED_NATIVE_FOCUS {head} child={child['id']} other={other['id']}",flush=True)
+                      finally:
+                          if independent.poll() is None: independent.terminate(); independent.wait(timeout=6)
+                      ipc("command","focus_window",{"id":child["id"]})
+                      focus(ct)
+                      send("state"); restored_child=recv()
+                      assert f"focus={restored_child.split(' child=',1)[1].split()[0]} " in restored_child,restored_child
+                      private_input("key Z")
+                      time.sleep(.15)
+                      send("state"); after_z=recv()
+                      print(f"XWL_FOCUS_AFTER_EXPLICIT_Z {head} {after_z}",flush=True)
+                      private_input("key ESC")
+                      for _ in range(15):
+                          time.sleep(.10); send("drain")
+                          answer=recv()
+                          if answer=="ESC_CHILD": break
+                          assert answer=="STILL_OPEN",answer
+                      delivered=answer=="ESC_CHILD"
+                      if not delivered:
+                          send("state"); print(f"XWL_FOCUS_NO_ESC {head} {recv()}",flush=True)
+                          send("close"); assert recv()=="CLOSED"
+                      parent=focus(pt)
+                      assert window(process.pid,ct) is None,(head,ct)
+                      private_input("key Z")
+                      time.sleep(.15)
+                      send("state")
+                      parent_key=recv()
+                      print(f"XWL_OWNER_KEY_AFTER_ESC {head} {parent_key}",flush=True)
+                      send("quit")
+                      assert process.wait(timeout=5)==0
+                      records.append(dict(head=head,scale=layout[head][0],kind=("explicit" if index==1 else "legacy"),
+                          child=[child[k] for k in ("x","y","w","h")],parent=[parent[k] for k in ("x","y","w","h")],
+                          native_escape=delivered,parent_focus_restored=True,pixel_bbox=bbox,
+                          x_focus_before=before_keys,x_focus_after_z=after_z,owner_key_after=parent_key))
+                  finally:
+                      if process.poll() is None: process.kill(); process.wait(timeout=5)
+          assert len(records)==2,records
+          (out/"dual-glass.json").write_text(json.dumps({"verified_drm_parent_dialog":records},indent=2))
+          assert all(r["native_escape"] and "keysym=122" in r["x_focus_after_z"] and "keysym=122" in r["owner_key_after"] for r in records),records
+          PY
+          python3 -m py_compile scripts/probe-native-dual-glass.py scripts/fixtures/private-glass-evdev.py
+          root="$RUNNER_TEMP/dual-vkms-proof"
+          mkdir -p "$root"
+          bash scripts/ci-install-deps.sh acl build-essential pkg-config libgtk-4-dev libjpeg-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev \
+            libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
+            seatd xwayland libx11-dev grim python3-pil python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
+          command -v Xwayland
+          cat > "$root/native-xwayland-dialog.c" <<'C'
+          #include <X11/Xlib.h>
+          #include <X11/Xatom.h>
+          #include <X11/Xutil.h>
+          #include <X11/keysym.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <unistd.h>
+          static Display *display;
+          static Window create(const char *title, Window owner, int role) {
+              const int s=DefaultScreen(display);
+              unsigned long color=WhitePixel(display,s);
+              if(owner) {
+                  XColor exact, actual;
+                  if(!XAllocNamedColor(display,DefaultColormap(display,s),"#ef159e",&actual,&exact)) return 0;
+                  color=actual.pixel;
+              }
+              Window w=XCreateSimpleWindow(display,RootWindow(display,s),owner?1580:100,owner?0:90,
+                      owner?320:600,owner?200:510,0,0,color);
+              XStoreName(display,w,title);
+              XClassHint cls={.res_name="native-xwayland-fixture",.res_class="JwmNativeXWaylandDialogFixture"};
+              XSetClassHint(display,w,&cls);
+              unsigned long pid=getpid();
+              Atom p=XInternAtom(display,"_NET_WM_PID",False);
+              XChangeProperty(display,w,p,XA_CARDINAL,32,PropModeReplace,(unsigned char *)&pid,1);
+              if(owner) XSetTransientForHint(display,w,owner);
+              if(role) {
+                  Atom t=XInternAtom(display,"_NET_WM_WINDOW_TYPE",False);
+                  Atom value=XInternAtom(display,"_NET_WM_WINDOW_TYPE_DIALOG",False);
+                  XChangeProperty(display,w,t,XA_ATOM,32,PropModeReplace,(unsigned char *)&value,1);
+              }
+              XSelectInput(display,w,KeyPressMask|StructureNotifyMask);
+              XMapRaised(display,w);
+              XSync(display,False);
+              return w;
+          }
+          int main(int argc,char **argv) {
+              if(argc!=3 || !(display=XOpenDisplay(NULL))) return 2;
+              char name[100], command[80];
+              snprintf(name,sizeof name,"XWL native parent %s",argv[1]);
+              Window parent=create(name,0,0), child=0;
+              if(!parent) return 3;
+              puts("PARENT"); fflush(stdout);
+              while(scanf("%79s",command)==1) {
+                  if(!strcmp(command,"quit")) break;
+                  if(!strcmp(command,"open") && !child) {
+                      snprintf(name,sizeof name,"XWL native child %s",argv[1]);
+                      child=create(name,parent,argv[2][0]=='1');
+                      if(!child) return 4;
+                      puts("CHILD");
+                  } else if(!strcmp(command,"state")) {
+                      Window focus; int revert, keys=0; Window target=0; KeySym sym=NoSymbol;
+                      XGetInputFocus(display,&focus,&revert);
+                      while(XPending(display)>0) {
+                          XEvent e; XNextEvent(display,&e);
+                          if(e.type==KeyPress) {keys++;target=e.xkey.window;sym=XLookupKeysym(&e.xkey,0);}
+                      }
+                      printf("focus=%lu child=%lu parent=%lu revert=%d keys=%d key-target=%lu keysym=%lu\n",
+                              focus,child,parent,revert,keys,target,sym);
+                  } else if(!strcmp(command,"redraw") && child) {
+                      GC gc=XCreateGC(display,child,0,NULL);
+                      XSetForeground(display,gc,BlackPixel(display,DefaultScreen(display)));
+                      XFillRectangle(display,child,gc,10,10,53,48);
+                      XFreeGC(display,gc);
+                      XSync(display,False);
+                      puts("REDRAWN");
+                  } else if(!strcmp(command,"close") && child) {
+                      XDestroyWindow(display,child);child=0;XSync(display,False);
+                      puts("CLOSED");
+                  } else if(!strcmp(command,"drain")) {
+                      int closed=0;
+                      while(XPending(display)>0) {
+                          XEvent e;
+                          XNextEvent(display,&e);
+                          if(e.type==KeyPress && e.xkey.window==child && XLookupKeysym(&e.xkey,0)==XK_Escape) {
+                              XDestroyWindow(display,child);child=0;XSync(display,False);closed=1;
+                          }
+                      }
+                      puts(closed?"ESC_CHILD":"STILL_OPEN");
+                  } else return 5;
+                  fflush(stdout);
+              }
+              XCloseDisplay(display);
+              return 0;
+          }
+          C
+          cc -std=c17 -Wall -Wextra -Werror "$root/native-xwayland-dialog.c" -lX11 -o scripts/.probe-native-xwayland-dialog
+          /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
+          protocol="$RUNNER_TEMP/wlr-output-protocol"
+          mkdir "$protocol"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+             https://archive.ubuntu.com/ubuntu/pool/universe/w/wlroots/wlroots_0.17.1.orig.tar.gz -o "$protocol/wlroots.tar.gz"
+          (cd "$protocol" && echo 'b4b1b08daf0728cd2648fb57660493e5b3eafe4fcc081c138de864895181cdfe  wlroots.tar.gz' | sha256sum --check)
+          tar -xzf "$protocol/wlroots.tar.gz" -C "$protocol" wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml
+          xml="$protocol/wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml"
+          wayland-scanner client-header "$xml" "$protocol/output-client.h"
+          wayland-scanner private-code "$xml" "$protocol/output-client.c"
+          cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-dual-layout.c \
+             "$protocol/output-client.c" -o scripts/.probe-vkms-dual-layout $(pkg-config --cflags --libs wayland-client)
+          product="$RUNNER_TEMP/dual-vkms-product"
+          git worktree add --detach "$product" 85034519f846eccd7904a38f62f0b7088b597d0e
+          test "$(git -C "$product" rev-parse HEAD)" = 85034519f846eccd7904a38f62f0b7088b597d0e
+          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = 2d3552d1967e102f6ea14d1b701e79fe1fd5371b
+          test -z "$(git -C "$product" status --porcelain)"
+          cat > "$root/xwayland.patch" <<'PATCH'
+          diff --git a/src/backend/api.rs b/src/backend/api.rs
+          --- a/src/backend/api.rs
+          +++ b/src/backend/api.rs
+          @@ -2825,6 +2825,12 @@
+           
+               fn transient_for(&self, win: WindowId) -> Option<WindowId>;
+           
+          +    /// An owned XWayland dialog with a managed X11 parent. Distinct from
+          +    /// native xdg children, whose initial size arrives with a buffer.
+          +    fn xwayland_dialog_parent(&self, _win: WindowId) -> Option<WindowId> {
+          +        None
+          +    }
+          +
+               // Hints
+               fn get_wm_hints(&self, win: WindowId) -> Option<crate::backend::api::WmHints>;
+               fn set_urgent_hint(&self, win: WindowId, urgent: bool) -> Result<(), BackendError>;
+          diff --git a/src/backend/wayland_nested/window.rs b/src/backend/wayland_nested/window.rs
+          --- a/src/backend/wayland_nested/window.rs
+          +++ b/src/backend/wayland_nested/window.rs
+          @@ -295,6 +295,9 @@
+           
+               fn get_window_types(&self, win: WindowId) -> Vec<WindowType> {
+                   let state = self.state.borrow();
+          +        if state.xwayland_dialog_parent(win).is_some() {
+          +            return vec![WindowType::Dialog];
+          +        }
+                   let title = state.window_title.get(&win).map_or("", String::as_str);
+                   let app_id = state.window_app_id.get(&win).map_or("", String::as_str);
+                   // Auto-hidden shell panels and their edge sensors remain docks even
+          @@ -356,8 +359,15 @@
+           
+               fn transient_for(&self, win: WindowId) -> Option<WindowId> {
+                   let state = self.state.borrow();
+          -        let parent = state.toplevels.get(&win)?.parent()?;
+          -        state.surface_to_window.get(&parent.id()).copied()
+          +        if let Some(parent) = state.toplevels.get(&win).and_then(|toplevel| toplevel.parent()) {
+          +            state.surface_to_window.get(&parent.id()).copied()
+          +        } else {
+          +            state.xwayland_dialog_parent(win)
+          +        }
+          +    }
+          +
+          +    fn xwayland_dialog_parent(&self, win: WindowId) -> Option<WindowId> {
+          +        self.state.borrow().xwayland_dialog_parent(win)
+               }
+           
+               fn get_wm_hints(&self, _win: WindowId) -> Option<WmHints> {
+          diff --git a/src/backend/wayland_udev/backend.rs b/src/backend/wayland_udev/backend.rs
+          --- a/src/backend/wayland_udev/backend.rs
+          +++ b/src/backend/wayland_udev/backend.rs
+          @@ -1468,7 +1468,7 @@
+                               state.window_title.get(&win).cloned().unwrap_or_default(),
+                               state.window_app_id.get(&win).cloned().unwrap_or_default(),
+                               state.window_layer_info.get(&win).copied(),
+          -                    state.is_dialog_like_toplevel(win),
+          +                    state.is_dialog_like_toplevel(win) || state.xwayland_dialog_parent(win).is_some(),
+                           )
+                       })
+                   };
+          @@ -1560,13 +1560,15 @@
+                                   return state.surface_to_window.get(&parent_surface.id()).copied();
+                               }
+                           }
+          -                // X11 transient_for – not directly exposed via Smithay X11Surface API,
+          -                // but X11 windows rarely need this in JWM's tiling model.
+          -                None
+          +                state.xwayland_dialog_parent(_win)
+                       })
+                   }
+               }
+           
+          +    fn xwayland_dialog_parent(&self, win: WindowId) -> Option<WindowId> {
+          +        unsafe { self.with_state_mut(|state| state.xwayland_dialog_parent(win)) }
+          +    }
+          +
+               fn get_wm_hints(&self, _win: WindowId) -> Option<crate::backend::api::WmHints> {
+                   None
+               }
+          diff --git a/src/backend/wayland_udev/state.rs b/src/backend/wayland_udev/state.rs
+          --- a/src/backend/wayland_udev/state.rs
+          +++ b/src/backend/wayland_udev/state.rs
+          @@ -1404,6 +1404,22 @@
+                   })
+               }
+           
+          +    pub(crate) fn xwayland_dialog_parent(&self, win: WindowId) -> Option<WindowId> {
+          +        use smithay::xwayland::xwm::WmWindowType;
+          +        let surface = self.x11_surfaces.get(&win)?;
+          +        if surface.is_override_redirect()
+          +            || !matches!(surface.window_type(), None | Some(WmWindowType::Dialog))
+          +        {
+          +            return None;
+          +        }
+          +        let parent_xid = surface.is_transient_for()?;
+          +        let parent = *self.x11_surface_to_window.get(&parent_xid)?;
+          +        if parent == win || self.x11_surfaces.get(&parent)?.is_override_redirect() {
+          +            return None;
+          +        }
+          +        Some(parent)
+          +    }
+          +
+               pub(crate) fn is_dialog_like_toplevel(&self, win: WindowId) -> bool {
+                   let has_parent = self
+                       .toplevels
+          diff --git a/src/jwm/client.rs b/src/jwm/client.rs
+          --- a/src/jwm/client.rs
+          +++ b/src/jwm/client.rs
+          @@ -766,7 +766,11 @@
+                       && !initially_minimized
+                       && !initial_maximize.any()
+                   {
+          -            if matches!(self.runtime_backend.as_str(), "x11rb" | "xcb") {
+          +            let x11_dialog = matches!(self.runtime_backend.as_str(), "x11rb" | "xcb")
+          +                || self.state.clients.get(client_key).is_some_and(|client| {
+          +                    backend.property_ops().xwayland_dialog_parent(client.win).is_some()
+          +                });
+          +            if x11_dialog {
+                           self.place_new_x11_parent_dialog(backend, client_key);
+                       } else if self.runtime_backend.starts_with("wayland")
+                           && let Some(client) = self.state.clients.get_mut(client_key)
+          @@ -1969,6 +1973,9 @@
+                   width: u32,
+                   height: u32,
+               ) {
+          +        if backend.property_ops().xwayland_dialog_parent(win).is_some() {
+          +            return;
+          +        }
+                   let Some(key) = self.wintoclient(win) else {
+                       return;
+                   };
+          PATCH
+          git -C "$product" apply --check "$root/xwayland.patch"
+          git -C "$product" apply "$root/xwayland.patch"
+          python3 - "$product" <<'PY'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1])
+          def inject(path,anchor,replacement):
+              p=root/path
+              s=p.read_text()
+              assert s.count(anchor)==1,(path,anchor)
+              p.write_text(s.replace(anchor,replacement))
+          inject("src/backend/wayland_udev/backend.rs",
+                 "                if let Some(surface) = state.surface_for_window(_win) {\n                    // Don't focus surfaces",
+                 "                log::info!(\"[xwl-focus-diag] set win={_win:?} x11={} available={}\", state.x11_surfaces.contains_key(&_win), state.surface_for_window(_win).is_some());\n                if let Some(surface) = state.surface_for_window(_win) {\n                    // Don't focus surfaces")
+          inject("src/backend/wayland_udev/state.rs",
+                 "        if let Some(win_id) = self.x11_surface_to_window.get(&x11_id).copied() {\n            self.surface_to_window.insert(wl_surface.id(), win_id);",
+                 "        log::info!(\"[xwl-focus-diag] associated x11={x11_id} window={:?} active={:?}\", self.x11_surface_to_window.get(&x11_id), self.active_toplevel);\n        if let Some(win_id) = self.x11_surface_to_window.get(&x11_id).copied() {\n            self.surface_to_window.insert(wl_surface.id(), win_id);")
+          target="impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {"
+          inject("vendor/smithay/src/xwayland/xwm/surface.rs",target,"impl X11Surface {\n    pub fn diagnostic_x11_keyboard_focus(&self) {\n        let (set_input_focus, send_take_focus) = match self.input_model() {\n            WmInputModel::None => return,\n            WmInputModel::Passive => (true, false),\n            WmInputModel::LocallyActive => (true, true),\n            WmInputModel::GloballyActive => (false, true),\n        };\n\n        if let Some(release) = &self.focus_release {\n            release.cancel();\n        }\n\n        if let Some(conn) = self.conn.upgrade() {\n            if set_input_focus {\n                if let Err(err) = conn.set_input_focus(InputFocus::NONE, self.window, x11rb::CURRENT_TIME) {\n                    warn!(\"Unable to set focus for X11Surface ({:?}): {}\", self.window, err);\n                }\n            }\n\n            if send_take_focus {\n                let event = ClientMessageEvent::new(\n                    32,\n                    self.window,\n                    self.atoms.WM_PROTOCOLS,\n                    [self.atoms.WM_TAKE_FOCUS, x11rb::CURRENT_TIME, 0, 0, 0],\n                );\n                if let Err(err) = conn.send_event(false, self.window, EventMask::NO_EVENT, event) {\n                    warn!(\n                        \"Unable to send take focus event for X11Surface ({:?}): {}\",\n                        self.window, err\n                    );\n                }\n                let _ = conn.flush();\n            }\n\n            let _ = conn.flush();\n        }\n\n    }\n}\n\n"+target)
+          inject("src/backend/wayland_udev/backend.rs",
+                 "                    state.set_keyboard_focus(Some(surface), serial);",
+                 "                    if let Some(x11) = state.x11_surfaces.get(&_win) { x11.diagnostic_x11_keyboard_focus(); }\n                    state.set_keyboard_focus(Some(surface), serial);")
+          inject("src/backend/wayland_udev/state.rs","    pub x11_wm: Option<X11Wm>,","    pub x11_wm: Option<X11Wm>,\n    pub(crate) diagnostic_pending_x11_focus: Option<(WindowId, Option<ObjectId>)>,")
+          inject("src/backend/wayland_udev/state.rs","                x11_wm: None,","                x11_wm: None,\n                diagnostic_pending_x11_focus: None,")
+          inject("src/backend/wayland_udev/state.rs","        self.session_locked = true;\n        crate::backend::wayland_udev::image_copy_capture","        self.session_locked = true;\n        self.diagnostic_pending_x11_focus = None;\n        crate::backend::wayland_udev::image_copy_capture")
+          inject("src/backend/wayland_udev/state.rs","    fn forget_surface_commit_epoch(&mut self, win: WindowId) {\n        self.surface_commit_epochs.remove(&win);","    fn forget_surface_commit_epoch(&mut self, win: WindowId) {\n        if self.diagnostic_pending_x11_focus.as_ref().is_some_and(|(pending, _)| *pending == win) { self.diagnostic_pending_x11_focus = None; }\n        self.surface_commit_epochs.remove(&win);")
+          inject("src/backend/wayland_udev/state.rs","    pub fn set_active_toplevel(&mut self, win: Option<WindowId>) {\n        if self.active_toplevel == win {","    pub fn set_active_toplevel(&mut self, win: Option<WindowId>) {\n        if self.diagnostic_pending_x11_focus.as_ref().is_some_and(|(pending, _)| Some(*pending) != win) {\n            let (pending, _) = self.diagnostic_pending_x11_focus.take().expect(\"checked pending focus\");\n            log::info!(\"[xwl-focus-diag] canceled pending X11 focus {pending:?}\");\n        }\n        if self.active_toplevel == win {")
+          inject("src/backend/wayland_udev/state.rs","                BufferState::NewBuffer => {\n                    if self.manager_allows_surface_map(win) && !self.mapped_windows.contains(&win) {","                BufferState::NewBuffer => {\n                    if self.x11_surfaces.contains_key(&win) && self.surface_for_window(win).as_ref() == Some(surface) {\n                        log::info!(\"[xwl-focus-diag] tested commit {win:?}\");\n                    }\n                    let pending_this_root = self.diagnostic_pending_x11_focus.as_ref().is_some_and(|(pending, _)| *pending == win)\n                        && self.surface_for_window(win).as_ref() == Some(surface);\n                    let diagnostic_hold = std::env::var_os(\"HOME\").is_some_and(|home| std::path::Path::new(&home).join(\".jwm-hold-first-x11-focus\").is_file());\n                    if pending_this_root && diagnostic_hold {\n                        log::info!(\"[xwl-focus-diag] held pending real X11 buffer {win:?}\");\n                    }\n                    if pending_this_root && !diagnostic_hold\n                    {\n                        let (_, predecessor) = self.diagnostic_pending_x11_focus.take().expect(\"checked focus intent\");\n                        let seat_allows = self.seat.get_keyboard().is_some_and(|keyboard| match keyboard.current_focus() {\n                            None => true,\n                            Some(current) => predecessor.as_ref() == Some(&current.id()),\n                        });\n                        if self.active_toplevel == Some(win)\n                            && !self.session_locked\n                            && self.manager_allows_surface_map(win)\n                            && self.mapped_windows.contains(&win)\n                            && seat_allows\n                            && let Some(x11) = self.x11_surfaces.get(&win)\n                            && !x11.is_override_redirect()\n                        {\n                            log::info!(\"[xwl-focus-diag] consume one-shot X11 focus {win:?}\");\n                            x11.diagnostic_x11_keyboard_focus();\n                            self.set_keyboard_focus(Some(surface.clone()), smithay::utils::SERIAL_COUNTER.next_serial());\n                        }\n                    }\n                    if self.manager_allows_surface_map(win) && !self.mapped_windows.contains(&win) {")
+          inject("src/backend/wayland_udev/backend.rs","                log::info!(\"[xwl-focus-diag] set win={_win:?} x11={} available={}\", state.x11_surfaces.contains_key(&_win), state.surface_for_window(_win).is_some());\n                if let Some(surface) = state.surface_for_window(_win) {","                if let Some((pending, _)) = state.diagnostic_pending_x11_focus.take() {\n                    log::info!(\"[xwl-focus-diag] canceled pending X11 focus {pending:?}\");\n                }\n                log::info!(\"[xwl-focus-diag] set win={_win:?} x11={} available={}\", state.x11_surfaces.contains_key(&_win), state.surface_for_window(_win).is_some());\n                if let Some(surface) = state.surface_for_window(_win) {")
+          inject("src/backend/wayland_udev/backend.rs","                    if let Some(x11) = state.x11_surfaces.get(&_win) { x11.diagnostic_x11_keyboard_focus(); }\n                    state.set_keyboard_focus(Some(surface), serial);\n                }\n            });\n        }\n        self.request_flush();\n        Ok(())\n    }\n    fn set_input_focus_root","                    if let Some(x11) = state.x11_surfaces.get(&_win) {\n                        if state.session_locked || x11.is_override_redirect() { return; }\n                        x11.diagnostic_x11_keyboard_focus();\n                    }\n                    state.set_keyboard_focus(Some(surface), serial);\n                } else if !state.session_locked && state.x11_surfaces.get(&_win).is_some_and(|x11| !x11.is_override_redirect()) {\n                    let predecessor = state.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()).map(|surface| surface.id());\n                    state.diagnostic_pending_x11_focus = Some((_win, predecessor));\n                }\n            });\n        }\n        self.request_flush();\n        Ok(())\n    }\n    fn set_input_focus_root")
+          inject("src/backend/wayland_udev/backend.rs","    fn set_input_focus_root(&self) -> Result<(), BackendError> {\n        unsafe {\n            self.with_state_mut(|state| {\n                let serial","    fn set_input_focus_root(&self) -> Result<(), BackendError> {\n        unsafe {\n            self.with_state_mut(|state| {\n                state.diagnostic_pending_x11_focus = None;\n                let serial")
+          PY
+          git -C "$product" diff --check
+          git -C "$product" diff >"$root/instrumentation.patch"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+          CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --manifest-path "$product/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --lib explicit_modeless_dialog_keeps_parent_middle_clear_when_it_fits
+          binary="$product/target/debug/jwm"
+          sha256sum "$binary" > "$root/binary.sha256"
+          exec > >(tee "$root/run.log") 2>&1
+          uname -a
+          modinfo vkms > "$root/module.txt"
+          if ! modinfo -p vkms | grep -E '^create_default_dev:'; then
+            echo "This runner lacks a selectable private VKMS instance."
+            exit 2
+          fi
+          if test -d /sys/module/vkms; then
+            echo "VKMS already exists; device and module left unchanged."
+            exit 2
+          fi
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-before.txt"
+          config="$(mktemp -d "$RUNNER_TEMP/vkms-config.XXXXXX")"
+          instance="$config/vkms/jwm-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mounted=0
+          loaded=0
+          created=0
+          input_loaded=0
+          cleanup() {
+            set +e
+            if ((created)); then
+              echo 0 | sudo -n tee "$instance/enabled" >/dev/null
+              for q in 1 0; do
+                sudo -n rm -f -- "$instance/connectors/out$q/possible_encoders/encoder$q"
+                sudo -n rm -f -- "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+                sudo -n rm -f -- "$instance/planes/plane$q/possible_crtcs/crtc$q"
+                sudo -n rmdir -- "$instance/connectors/out$q" "$instance/encoders/encoder$q" \
+                  "$instance/planes/plane$q" "$instance/crtcs/crtc$q"
+              done
+              sudo -n rmdir -- "$instance"
+            fi
+            if ((input_loaded)); then sudo -n modprobe -r uinput; fi
+            if ((loaded)); then sudo -n modprobe -r vkms; fi
+            if ((mounted)); then sudo -n umount -- "$config"; fi
+            rmdir -- "$config"
+          }
+          trap cleanup EXIT
+          sudo -n mount -t configfs none "$config"
+          mounted=1
+          sudo -n modprobe vkms create_default_dev=0
+          loaded=1
+          test -d "$config/vkms"
+          test "$(cat /sys/module/vkms/parameters/create_default_dev)" = N
+          sudo -n mkdir -- "$instance"
+          created=1
+          for q in 0 1; do
+            sudo -n mkdir -- "$instance/planes/plane$q" "$instance/crtcs/crtc$q" \
+              "$instance/encoders/encoder$q" "$instance/connectors/out$q"
+            echo 1 | sudo -n tee "$instance/planes/plane$q/type" >/dev/null
+            echo 1 | sudo -n tee "$instance/connectors/out$q/status" >/dev/null
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/planes/plane$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/encoders/encoder$q" "$instance/connectors/out$q/possible_encoders/encoder$q"
+          done
+          echo 1 | sudo -n tee "$instance/enabled" >/dev/null
+          udevadm settle --timeout=10
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-after.txt"
+          comm -13 "$root/drm-before.txt" "$root/drm-after.txt" | tee "$root/drm-new.txt"
+          mapfile -t cards < <(grep -E '^card[0-9]+$' "$root/drm-new.txt")
+          test "$(printf '%s\n' "${cards[@]}" | grep -Ec '^card[0-9]+$')" -eq 1
+          card="$(cat "$root/drm-new.txt" | grep -E '^card[0-9]+$')"
+          test -c "/dev/dri/$card"
+          readlink -f "/sys/class/drm/$card" | tee "$root/card-path.txt"
+          owned_name="$(basename -- "$instance")"
+          test "$(cat "$root/card-path.txt")" = "/sys/devices/faux/$owned_name/drm/$card"
+          # Only this newly created private VKMS node is made readable for
+          # startup inventory; the build remains unmodified.
+          sudo -n setfacl -m "u:$(id -un):rw" "/dev/dri/$card"
+          test -r "/dev/dri/$card"
+          test -w "/dev/dri/$card"
+          getfacl -p "/dev/dri/$card" > "$root/private-card-acl.txt"
+          count=0
+          while IFS= read -r conn; do
+            case "$conn" in
+              "$card"-Virtual-*)
+                state="$(cat "/sys/class/drm/$conn/status")"
+                printf '%s\t%s\n' "$conn" "$state" | tee -a "$root/connectors.tsv"
+                if test "$state" = connected; then
+                  cat "/sys/class/drm/$conn/modes" > "$root/$conn-modes.txt"
+                  test -s "$root/$conn-modes.txt"
+                  count=$((count + 1))
+                fi
+                ;;
+            esac
+          done < "$root/drm-new.txt"
+          test "$count" -eq 2
+          head_names="$(awk -v card="$card-" '$2=="connected" {sub("^" card, "", $1); print $1}' "$root/connectors.tsv" | paste -sd' ' -)"
+          test "$(wc -w <<< "$head_names")" -eq 2
+          if test ! -c /dev/uinput; then sudo -n modprobe uinput; input_loaded=1; fi
+          test -c /dev/uinput
+          mkdir "$root/session"
+          host_mnt="$(readlink /proc/self/ns/mnt)"
+          bash -n scripts/probe-jwm-dual-vkms-session.sh
+          python3 -m py_compile scripts/probe-native-dual-glass.py
+          sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+            JWM_EXPECTED_VKMS_HEADS="$head_names" JWM_DIAGNOSTIC_DRM_ACCESS=private-node-acl \
+            JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
+            unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
+            "/dev/dri/$card" "$(id -un)" "$binary" "$root/session" candidate
+          grep -F 'verified_drm_parent_dialog' "$root/session/glass/dual-glass.json"
+          cat "$root/session/glass/dual-glass.json"
+          cleanup
+          trap - EXIT
+          set -e
+          udevadm settle --timeout=10
+          test ! -e "/sys/class/drm/$card"
+          test ! -e /sys/module/vkms
+          test ! -e "$config"
+          printf 'private-dual-vkms card=%s connected=%d cleanup=verified\n' "$card" "$count" | tee "$root/verified.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: private-vkms-parent-dialog
+          path: ${{ runner.temp }}/dual-vkms-proof
+          if-no-files-found: warn
