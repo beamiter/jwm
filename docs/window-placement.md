@@ -46,6 +46,15 @@ usable output is kept entirely on it. This is initial placement only: restored g
 windows, menus, tooltips and notifications are not repositioned by this rule.
 On native Wayland the compositor waits for the first client buffer before positioning the dialog. XWayland placement is not changed by this rule.
 
+The native DRM backend can distinguish explicitly non-modal tools using the
+client's `xdg-dialog-v1` hint. If the tool fits, JWM places it beside its
+visible parent or in a side strip, leaving the central 30% of the parent
+width clear. It falls back to the ordinary dialog position when there is
+not enough space or the client does not advertise that hint. Focusing the
+parent keeps its side tool above that parent, not above other foreground
+windows. These rules do not move an existing window or change its input
+modality.
+
 ## Pin an application's spawn location
 
 Move a regular application window to the monitor and tag(s) where it should
