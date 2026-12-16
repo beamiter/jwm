@@ -2820,6 +2820,12 @@ pub trait PropertyOps: Send {
 
     fn transient_for(&self, win: WindowId) -> Option<WindowId>;
 
+    /// An owned XWayland dialog with a managed X11 parent. Distinct from
+    /// native xdg children, whose initial size arrives with a buffer.
+    fn xwayland_dialog_parent(&self, _win: WindowId) -> Option<WindowId> {
+        None
+    }
+
     // Hints
     fn get_wm_hints(&self, win: WindowId) -> Option<crate::backend::api::WmHints>;
     fn set_urgent_hint(&self, win: WindowId, urgent: bool) -> Result<(), BackendError>;

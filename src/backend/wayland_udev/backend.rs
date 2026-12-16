@@ -1464,7 +1464,7 @@ impl PropertyOps for WaylandPropertyOps {
                     state.window_title.get(&win).cloned().unwrap_or_default(),
                     state.window_app_id.get(&win).cloned().unwrap_or_default(),
                     state.window_layer_info.get(&win).copied(),
-                    state.is_dialog_like_toplevel(win),
+                    state.is_dialog_like_toplevel(win) || state.xwayland_dialog_parent(win).is_some(),
                 )
             })
         };
@@ -1556,11 +1556,13 @@ impl PropertyOps for WaylandPropertyOps {
                         return state.surface_to_window.get(&parent_surface.id()).copied();
                     }
                 }
-                // X11 transient_for – not directly exposed via Smithay X11Surface API,
-                // but X11 windows rarely need this in JWM's tiling model.
-                None
+                state.xwayland_dialog_parent(_win)
             })
         }
+    }
+
+    fn xwayland_dialog_parent(&self, win: WindowId) -> Option<WindowId> {
+        unsafe { self.with_state_mut(|state| state.xwayland_dialog_parent(win)) }
     }
 
     fn get_wm_hints(&self, _win: WindowId) -> Option<crate::backend::api::WmHints> {

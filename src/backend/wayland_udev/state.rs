@@ -1388,6 +1388,22 @@ impl JwmWaylandState {
         })
     }
 
+    pub(crate) fn xwayland_dialog_parent(&self, win: WindowId) -> Option<WindowId> {
+        use smithay::xwayland::xwm::WmWindowType;
+        let surface = self.x11_surfaces.get(&win)?;
+        if surface.is_override_redirect()
+            || !matches!(surface.window_type(), None | Some(WmWindowType::Dialog))
+        {
+            return None;
+        }
+        let parent_xid = surface.is_transient_for()?;
+        let parent = *self.x11_surface_to_window.get(&parent_xid)?;
+        if parent == win || self.x11_surfaces.get(&parent)?.is_override_redirect() {
+            return None;
+        }
+        Some(parent)
+    }
+
     pub(crate) fn is_dialog_like_toplevel(&self, win: WindowId) -> bool {
         let has_parent = self
             .toplevels

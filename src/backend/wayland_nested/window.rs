@@ -295,6 +295,9 @@ impl PropertyOps for PolicyOps {
 
     fn get_window_types(&self, win: WindowId) -> Vec<WindowType> {
         let state = self.state.borrow();
+        if state.xwayland_dialog_parent(win).is_some() {
+            return vec![WindowType::Dialog];
+        }
         let title = state.window_title.get(&win).map_or("", String::as_str);
         let app_id = state.window_app_id.get(&win).map_or("", String::as_str);
         // Auto-hidden shell panels and their edge sensors remain docks even
@@ -356,8 +359,15 @@ impl PropertyOps for PolicyOps {
 
     fn transient_for(&self, win: WindowId) -> Option<WindowId> {
         let state = self.state.borrow();
-        let parent = state.toplevels.get(&win)?.parent()?;
-        state.surface_to_window.get(&parent.id()).copied()
+        if let Some(parent) = state.toplevels.get(&win).and_then(|toplevel| toplevel.parent()) {
+            state.surface_to_window.get(&parent.id()).copied()
+        } else {
+            state.xwayland_dialog_parent(win)
+        }
+    }
+
+    fn xwayland_dialog_parent(&self, win: WindowId) -> Option<WindowId> {
+        self.state.borrow().xwayland_dialog_parent(win)
     }
 
     fn get_wm_hints(&self, _win: WindowId) -> Option<WmHints> {
