@@ -45,6 +45,47 @@ fn parent_dialog_position(
     Some((x, y))
 }
 
+/// Keep an explicitly modeless tool near the parent without covering its
+/// central 30% of its width. Prefer a side gap; use an inset rail on large parents.
+fn modeless_parent_dialog_position(
+    parent: &Rect,
+    work_area: &Rect,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32)> {
+    if width <= 0 || height <= 0 || width > work_area.w || height > work_area.h {
+        return None;
+    }
+    let anchor = GeometryConstraints::rect_intersection(work_area, parent)?;
+    let (left, top, w, h) = (anchor.x, anchor.y, anchor.w, anchor.h);
+    let (left, top, w, h) = (i64::from(left), i64::from(top), i64::from(w), i64::from(h));
+    let (width64, height64) = (i64::from(width), i64::from(height));
+    let work_left = i64::from(work_area.x);
+    let work_right = work_left + i64::from(work_area.w);
+    let right = left + w;
+    let mid_left = left + w * 35 / 100;
+    let mid_right = left + (w * 65 + 99) / 100;
+    let gap = 16;
+    let outside_right = right + gap;
+    let outside_left = left - gap - width64;
+    let inside_right = right - gap - width64;
+    let inside_left = left + gap;
+    let right_first = work_right - right >= left - work_left;
+    let candidates = if right_first {
+        [outside_right, outside_left, inside_right, inside_left]
+    } else {
+        [outside_left, outside_right, inside_left, inside_right]
+    };
+    let x = candidates.into_iter().find(|&x| {
+        let end = x + width64;
+        x >= work_left && end <= work_right && (end <= mid_left || x >= mid_right)
+    })?;
+    let work_top = i64::from(work_area.y);
+    let work_bottom = work_top + i64::from(work_area.h);
+    let y = (top + (h - height64) / 2).clamp(work_top, work_bottom - height64);
+    Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?))
+}
+
 /// One pre-map maximize atom, read best-effort: manage must never abort
 /// because this optional adoption could not be read.
 fn initial_maximize_axis(property_ops: &dyn PropertyOps, win: WindowId, state: NetWmState) -> bool {
@@ -1866,6 +1907,15 @@ impl Jwm {
             parent.total_width(),
             parent.total_height(),
         );
+        if !require_dialog_type
+            && backend
+                .property_ops()
+                .is_explicit_native_modeless_dialog(child.win)
+            && let Some(position) =
+                modeless_parent_dialog_position(&parent_rect, &area, width, height)
+        {
+            return Some(position);
+        }
         parent_dialog_position(&parent_rect, &area, width, height)
     }
 
@@ -7079,6 +7129,30 @@ mod unmanage_minimized_tests {
         );
         assert_eq!(
             super::parent_dialog_position(&parent, &work, 1280, 852),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_modeless_dialog_keeps_parent_middle_clear_when_it_fits() {
+        let work = Rect::new(-1024, 48, 1024, 720);
+        let small = Rect::new(-800, 80, 360, 400);
+        assert_eq!(
+            super::modeless_parent_dialog_position(&small, &work, 320, 200),
+            Some((-424, 180))
+        );
+        let large = Rect::new(-1019, 57, 1008, 700);
+        assert_eq!(
+            super::modeless_parent_dialog_position(&large, &work, 320, 200),
+            Some((-347, 307))
+        );
+        let enough_left = Rect::new(-420, 64, 416, 600);
+        assert_eq!(
+            super::modeless_parent_dialog_position(&enough_left, &work, 320, 200),
+            Some((-756, 264))
+        );
+        assert_eq!(
+            super::modeless_parent_dialog_position(&large, &work, 680, 420),
             None
         );
     }

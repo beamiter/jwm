@@ -1388,6 +1388,21 @@ impl JwmWaylandState {
         })
     }
 
+    pub(crate) fn is_explicit_native_modeless_dialog(&self, win: WindowId) -> bool {
+        let Some(toplevel) = self.toplevels.get(&win) else {
+            return false;
+        };
+        with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .is_some_and(|data| {
+                    let role = data.lock().unwrap();
+                    role.parent.is_some() && matches!(role.dialog_hint, ToplevelDialogHint::Dialog)
+                })
+        })
+    }
+
     pub(crate) fn is_dialog_like_toplevel(&self, win: WindowId) -> bool {
         let has_parent = self
             .toplevels

@@ -2815,6 +2815,11 @@ pub trait PropertyOps: Send {
     fn get_class(&self, win: WindowId) -> (String, String); // (instance, class)
     fn get_window_types(&self, win: WindowId) -> Vec<WindowType>;
 
+    /// True only when a native client advertises an owned, non-modal dialog.
+    fn is_explicit_native_modeless_dialog(&self, _win: WindowId) -> bool {
+        false
+    }
+
     fn is_fullscreen(&self, win: WindowId) -> bool;
     fn set_fullscreen_state(&self, win: WindowId, on: bool) -> Result<(), BackendError>;
 
