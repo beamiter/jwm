@@ -1,0 +1,87 @@
+name: Check isolated Xvfb displayfd startup before JWM application launch
+on:
+  push:
+    branches: ['diagnostic/native-drm-parent-dialog-dec16']
+    paths: ['.github/workflows/diagnostic-native-drm-parent-dialog.yml']
+permissions:
+  contents: read
+jobs:
+  readiness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Exercise the repository readiness contract against real Xvfb children
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          base=85034519f846eccd7904a38f62f0b7088b597d0e
+          candidate=fea77f31eed2371b204da5abfe8fc680e7bb5b92
+          test "$(git rev-parse "$base^{tree}")" = 2d3552d1967e102f6ea14d1b701e79fe1fd5371b
+          test "$(git rev-parse "$candidate^{tree}")" = ab4dbdea7d6a4c02148e7ed9d90f1b3df6b02a08
+          test "$(git diff --name-only "$base" HEAD)" = '.github/workflows/diagnostic-native-drm-parent-dialog.yml'
+          git diff --exit-code "$base" "$candidate" -- scripts/test-shared-sidebar-shell-x11.py scripts/test-shared-xvfb-startup.py
+          root="$RUNNER_TEMP/xvfb-readiness-proof"
+          mkdir "$root"
+          if ! command -v Xvfb >/dev/null || ! command -v xdpyinfo >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends xvfb x11-utils
+          fi
+          dpkg-query -W xvfb xserver-common > "$root/package.txt"
+          python3 scripts/test-shared-xvfb-startup.py > "$root/readiness-unit.log" 2>&1
+          python3 - "$root" <<'PY'
+          import importlib.util,json,os,subprocess,sys,time
+          from pathlib import Path
+          f=Path("scripts/test-shared-sidebar-shell-x11.py").resolve()
+          sys.path.insert(0,str(f.parent))
+          spec=importlib.util.spec_from_file_location("shared_shell_x11",f)
+          harness=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(harness)
+          root=Path(sys.argv[1])
+          receipts=[]
+          for iteration in range(24):
+              evidence=root/f"{iteration:02d}"
+              evidence.mkdir()
+              children=[]
+              def spawn(*a,**kw):
+                  p=subprocess.Popen(list(map(str,a)),stdin=subprocess.DEVNULL,start_new_session=True,**kw)
+                  children.append(p)
+                  return p
+              observed={}
+              try:
+                  display=harness.start_private_xvfb(spawn,1280,800,evidence,observed)
+                  env=dict(os.environ,DISPLAY=display,LC_ALL="C")
+                  run=subprocess.run(["xdpyinfo"],capture_output=True,env=env,text=True,timeout=5)
+                  (evidence/"xdpyinfo.txt").write_text(run.stdout+run.stderr)
+                  observed["x_client_connected"]=run.returncode==0 and "1280x800 pixels" in run.stdout
+              except (TimeoutError,RuntimeError,subprocess.TimeoutExpired) as err:
+                  observed["error"]=str(err)
+                  for p in children:
+                      wait=Path(f"/proc/{p.pid}/wchan")
+                      observed["wchan_at_boundary"]=wait.read_text().strip() if wait.is_file() else None
+              finally:
+                  for p in children:
+                      if p.poll() is None:p.terminate()
+                      try:p.wait(timeout=4)
+                      except subprocess.TimeoutExpired:p.kill();p.wait(timeout=4)
+                  observed["reaped"]=all(p.poll() is not None for p in children)
+                  receipts.append(observed)
+                  print("XVFB_READINESS_SAMPLE",iteration,json.dumps(observed),flush=True)
+          ok=[r for r in receipts if r["phase"]=="ready" and r.get("x_client_connected") and r["reaped"]]
+          latency=sorted(r["elapsed_ms"] for r in ok)
+          result=dict(total=len(receipts),passed=len(ok),p50_ms=latency[len(latency)//2] if latency else None,
+                      p95_ms=latency[(len(latency)*95+99)//100-1] if latency else None,application_started=False)
+          print("XVFB_READINESS_DISTRIBUTION",json.dumps(result),flush=True)
+          (root/"xvfb-readiness-receipt.json").write_text(json.dumps(dict(summary=result,observations=receipts),indent=2))
+          assert len(ok)==24,result
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: xvfb-readiness-proof
+          path: ${{ runner.temp }}/xvfb-readiness-proof
+          if-no-files-found: warn
