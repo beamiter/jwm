@@ -354,6 +354,7 @@ for required_path in \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/applications/org.jwm.Notes.desktop \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/applications/org.jwm.ImageViewer.desktop \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/applications/org.jwm.Files.desktop \
+    payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/applications/org.jwm.Files.Knowledge.desktop \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/doc/jwm/README.md \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/doc/jwm/CHANGELOG.md \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/doc/jwm/LICENSE \

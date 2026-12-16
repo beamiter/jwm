@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=JWM Knowledge
+Name[zh_CN]=JWM 知识库
+Comment=Open the knowledge workspace in JWM Files
+Comment[zh_CN]=打开 JWM Files 的知识库工作区
+Exec=jwm-files --knowledge
+TryExec=jwm-files
+Icon=system-file-manager
+Terminal=false
+Categories=Utility;
