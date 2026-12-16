@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
       - name: Install native compositor and GTK probe dependencies
         run: |
@@ -29,8 +29,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 'edcabff94661f9481ca95331a0ac4030ab1eaba9'
-          test -z "$(git diff --name-only HEAD^ HEAD -- src)"
+          git merge-base --is-ancestor 'edcabff94661f9481ca95331a0ac4030ab1eaba9' HEAD
+          test -z "$(git diff --name-only 'edcabff94661f9481ca95331a0ac4030ab1eaba9' HEAD -- src)"
           cargo build --locked --no-default-features --features backend-wayland-nested --bin jwm --bin jwm-tool
           out="$RUNNER_TEMP/wayland-parent-dialog"
           mkdir -p "$out"
@@ -67,20 +67,25 @@ jobs:
           mark='        del native["DISPLAY"]\n'
           assert body.count(mark)==1
           injection="""        test=spawn(["/usr/bin/python3",args.grid_wheel_test],native)
-                  p=bounded(lambda:exact_window(test.pid,"Owned Wayland Parent A"),"parent A")
-                  q=bounded(lambda:exact_window(test.pid,"Owned Wayland Parent B"),"parent B")
+
+                  def owned(pid, title):
+                      rows=[row for row in jwm_query("get_windows") if row.get("pid")==pid and row.get("name")==title]
+                      assert len(rows)<=1,rows
+                      return rows[0] if rows else None
+                  p=bounded(lambda:owned(test.pid,"Owned Wayland Parent A"),"parent A")
+                  q=bounded(lambda:owned(test.pid,"Owned Wayland Parent B"),"parent B")
                   def rect(row): return [row[k] for k in ("x","y","w","h")]
                   def report(parent_title,child_title):
-                      child=bounded(lambda:exact_window(test.pid,child_title),"owned Wayland child mapped")
-                      parent=exact_window(test.pid,parent_title)
+                      child=bounded(lambda:owned(test.pid,child_title),"owned Wayland child mapped")
+                      parent=owned(test.pid,parent_title)
                       assert parent and child.get("is_floating"),(parent,child)
                       assert child["tags"]==parent["tags"],(parent,child)
                       before=rect(child)
                       for _ in range(4):
                           time.sleep(.10)
-                          current=exact_window(test.pid,child_title)
+                          current=owned(test.pid,child_title)
                           assert current and rect(current)==before,(child,current)
-                          assert rect(exact_window(test.pid,parent_title))==rect(parent)
+                          assert rect(owned(test.pid,parent_title))==rect(parent)
                       print("WAYLAND_DIALOG "+json.dumps(dict(title=child_title,parent=rect(parent),child=before,
                           focused=child.get("is_focused"),native_pid=test.pid,observed_stable_ms=400)),flush=True)
                   report("Owned Wayland Parent A","Owned Wayland Dialog A")
@@ -88,7 +93,10 @@ jobs:
                   assert test.wait(timeout=10)==0
                   return
           """
-          harness.write_text(body.replace(mark,mark+injection))
+          old="        cfg.write_text(text)\n"
+          assert body.count(old)==1
+          tabs='        text = replace_setting(text, "behavior", "window_tabs", "false", required=False)\n'
+          harness.write_text(body.replace(old,tabs+old).replace(mark,mark+injection))
           PY
           python3 scripts/test-files-terminal-wayland.py --jwm target/debug/jwm --jwm-tool target/debug/jwm-tool \
             --grid-wheel-test "$out/fixture.py" --evidence "$out" | tee "$out/receipts.log"
