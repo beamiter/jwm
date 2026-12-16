@@ -25,6 +25,26 @@ use crate::jwm::window_state::{
 };
 use log::{debug, error, info, warn};
 
+/// Seat a newly opened dialog relative to the visible part of its parent.
+/// Center horizontally; bias slightly upward without hugging a corner.
+/// Keep the requested size, even if fitting it requires using space outside the parent.
+fn parent_dialog_position(
+    parent: &Rect,
+    work_area: &Rect,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32)> {
+    if width <= 0 || height <= 0 || (width >= work_area.w && height >= work_area.h) {
+        return None;
+    }
+    let anchor = GeometryConstraints::rect_intersection(work_area, parent)?;
+    let into_i32 = |n: i64| n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let mut x = into_i32(i64::from(anchor.x) + (i64::from(anchor.w) - i64::from(width)) / 2);
+    let mut y = into_i32(i64::from(anchor.y) + (i64::from(anchor.h) - i64::from(height)) * 2 / 5);
+    GeometryConstraints::clamp_rect_to_boundary(&mut x, &mut y, width, height, work_area);
+    Some((x, y))
+}
+
 /// One pre-map maximize atom, read best-effort: manage must never abort
 /// because this optional adoption could not be read.
 fn initial_maximize_axis(property_ops: &dyn PropertyOps, win: WindowId, state: NetWmState) -> bool {
@@ -295,13 +315,15 @@ impl Jwm {
                         client.geometry.w,
                         client.geometry.h,
                     );
-                    let skip_wayland_dialog_probe = get_backend_family() == BackendFamily::Wayland
-                        && target.w == 800
-                        && target.h == 600
-                        && backend
-                            .property_ops()
-                            .get_window_types(client.win)
-                            .contains(&WindowType::Dialog);
+                    let skip_wayland_dialog_probe = (client.state.initial_native_dialog_pending
+                        && self.parent_client_of(backend, client_key).is_some())
+                        || (get_backend_family() == BackendFamily::Wayland
+                            && target.w == 800
+                            && target.h == 600
+                            && backend
+                                .property_ops()
+                                .get_window_types(client.win)
+                                .contains(&WindowType::Dialog));
                     if skip_wayland_dialog_probe {
                         info!(
                             "[manage] skip appear animation for provisional Wayland dialog {:?}",
@@ -674,6 +696,19 @@ impl Jwm {
         // legacy minimized snapshot's enumeration-based monitor number.
         let placed_by_restart = self.restore_restart_client(backend, client_key)?;
         self.adjust_client_position(backend, client_key);
+        if !placed_by_restart
+            && minimized_restore.is_none()
+            && !initially_minimized
+            && !initial_maximize.any()
+        {
+            if matches!(self.runtime_backend.as_str(), "x11rb" | "xcb") {
+                self.place_new_x11_parent_dialog(backend, client_key);
+            } else if self.runtime_backend.starts_with("wayland")
+                && let Some(client) = self.state.clients.get_mut(client_key)
+            {
+                client.state.initial_native_dialog_pending = true;
+            }
+        }
         if initially_minimized
             || (placed_by_restart && self.restart_client_off_view(backend, client_key))
         {
@@ -1785,6 +1820,133 @@ impl Jwm {
             return false;
         };
         RuleMatcher::is_popup_like(backend, client.win)
+    }
+
+    fn new_parent_dialog_anchor(
+        &self,
+        backend: &mut dyn Backend,
+        key: ClientKey,
+        width: i32,
+        height: i32,
+        require_dialog_type: bool,
+    ) -> Option<(i32, i32)> {
+        let child = self.state.clients.get(key)?;
+        let mon = child.mon?;
+        let types = backend.property_ops().get_window_types(child.win);
+        if (require_dialog_type && !types.contains(&WindowType::Dialog))
+            || types.iter().any(|ty| {
+                matches!(
+                    ty,
+                    WindowType::Dock
+                        | WindowType::Notification
+                        | WindowType::Tooltip
+                        | WindowType::Menu
+                        | WindowType::DropdownMenu
+                        | WindowType::PopupMenu
+                        | WindowType::Combo
+                        | WindowType::Dnd
+                )
+            })
+            || backend.property_ops().is_fullscreen(child.win)
+        {
+            return None;
+        }
+        let parent_key = self.parent_client_of(backend, key).filter(|parent| *parent != key)?;
+        let parent = self.state.clients.get(parent_key)?;
+        if parent.mon != Some(mon) || parent.state.is_hidden {
+            return None;
+        }
+        let area = self.monitor_work_area(mon)?;
+        let parent_rect = Rect::new(
+            parent.geometry.x,
+            parent.geometry.y,
+            parent.total_width(),
+            parent.total_height(),
+        );
+        parent_dialog_position(&parent_rect, &area, width, height)
+    }
+
+    fn place_new_x11_parent_dialog(&mut self, backend: &mut dyn Backend, key: ClientKey) {
+        let Some(client) = self.state.clients.get(key) else {
+            return;
+        };
+        if let Some((x, y)) = self.new_parent_dialog_anchor(
+            backend,
+            key,
+            client.total_width(),
+            client.total_height(),
+            true,
+        ) && let Some(child) = self.state.clients.get_mut(key)
+        {
+            child.geometry.x = x;
+            child.geometry.y = y;
+        }
+    }
+
+    /// The backend reports the first real xdg buffer size even if manager
+    /// visibility already consumed the generic WindowMapped notification.
+    pub(crate) fn place_native_dialog_at_first_commit(
+        &mut self,
+        backend: &mut dyn Backend,
+        win: WindowId,
+        width: u32,
+        height: u32,
+    ) {
+        let Some(key) = self.wintoclient(win) else {
+            return;
+        };
+        let Some(child) = self.state.clients.get_mut(key) else {
+            return;
+        };
+        if !std::mem::take(&mut child.state.initial_native_dialog_pending)
+            || !child.state.is_floating
+            || child.state.is_hidden
+            || child.state.is_pip
+            || child.state.is_maximize_realized()
+        {
+            return;
+        }
+        let Ok(initial) = backend.window_ops().get_geometry(win) else {
+            return;
+        };
+        let border = i32::try_from(initial.border).unwrap_or(i32::MAX);
+        let width = i32::try_from(width).unwrap_or(i32::MAX);
+        let height = i32::try_from(height).unwrap_or(i32::MAX);
+        let border = border.saturating_mul(2);
+        let Some((x, y)) = self.new_parent_dialog_anchor(
+            backend,
+            key,
+            width.saturating_add(border),
+            height.saturating_add(border),
+            // Native xdg parent identity is authoritative; the nested host's
+            // generic WindowType can still be Normal.
+            false,
+        ) else {
+            return;
+        };
+        if let Err(error) = backend.window_ops().set_position(win, x, y) {
+            debug!("[dialog placement] unable to place {win:?}: {error}");
+            return;
+        }
+        if let Some(child) = self.state.clients.get_mut(key) {
+            child.state.native_dialog_anchor_applied = true;
+            child.geometry.x = x;
+            child.geometry.y = y;
+            child.geometry.w = width;
+            child.geometry.h = height;
+            child.geometry.floating_x = x;
+            child.geometry.floating_y = y;
+            child.geometry.floating_w = width;
+            child.geometry.floating_h = height;
+        }
+        if self
+            .animations
+            .active
+            .get(&key)
+            .is_some_and(|anim| anim.kind == AnimationKind::Appear)
+        {
+            self.animations.remove(key);
+        }
     }
 
     pub(crate) fn adjust_client_position(
@@ -6843,6 +7005,28 @@ mod unmanage_minimized_tests {
         assert!(!jwm.closed_placements.is_empty());
         jwm.reconcile_closed_placement_config(false);
         assert!(jwm.closed_placements.is_empty());
+    }
+
+    #[test]
+    fn ergonomic_parent_dialog_anchor_follows_visible_parent_instead_of_corner() {
+        let work = Rect::new(-1280, 48, 1280, 852);
+        let parent = Rect::new(-1360, 0, 900, 700);
+        // Only the parent's visible area anchors the child; the top bar is excluded.
+        assert_eq!(
+            super::parent_dialog_position(&parent, &work, 320, 180),
+            Some((-1030, 236))
+        );
+        // A larger dialog may extend beyond the parent but still fit its output.
+        let narrow = Rect::new(-420, 64, 260, 270);
+        assert_eq!(
+            super::parent_dialog_position(&narrow, &work, 600, 420),
+            Some((-600, 48))
+        );
+        assert_eq!(
+            super::parent_dialog_position(&Rect::new(0, 0, 300, 300), &work, 200, 150),
+            None
+        );
+        assert_eq!(super::parent_dialog_position(&parent, &work, 1280, 852), None);
     }
 
     #[test]

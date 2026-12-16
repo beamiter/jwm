@@ -37,6 +37,15 @@ snapshot — so a later re-enable starts from what the user does next rather
 than from stale history. While the feature is disabled the snapshot file is
 deleted (or ignored); it is only loaded at startup when the feature is on.
 
+## New dialogs on X11 and native Wayland
+
+A new dialog with a managed, visible parent opens near the upper center of
+that parent's visible area on the same monitor. It keeps the requested size;
+if it is wider than the parent it may extend beside it within the usable
+output. This is initial placement only: restored geometry, ordinary
+windows, menus, tooltips and notifications are not repositioned by this rule.
+On native Wayland the compositor waits for the first client buffer before positioning the dialog. XWayland placement is not changed by this rule.
+
 ## Pin an application's spawn location
 
 Move a regular application window to the monitor and tag(s) where it should
