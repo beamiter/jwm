@@ -46,7 +46,7 @@ fn parent_dialog_position(
 }
 
 /// Keep an explicitly modeless tool near the parent without covering its
-/// central 30% of its width. Prefer a side gap; use an inset rail on large parents.
+/// central working area. Prefer a side gap or inset rail, then an upper/lower edge.
 fn modeless_parent_dialog_position(
     parent: &Rect,
     work_area: &Rect,
@@ -76,13 +76,37 @@ fn modeless_parent_dialog_position(
     } else {
         [outside_left, outside_right, inside_left, inside_right]
     };
-    let x = candidates.into_iter().find(|&x| {
-        let end = x + width64;
-        x >= work_left && end <= work_right && (end <= mid_left || x >= mid_right)
-    })?;
     let work_top = i64::from(work_area.y);
     let work_bottom = work_top + i64::from(work_area.h);
-    let y = (top + (h - height64) / 2).clamp(work_top, work_bottom - height64);
+    if let Some(x) = candidates.into_iter().find(|&x| {
+        let end = x + width64;
+        x >= work_left && end <= work_right && (end <= mid_left || x >= mid_right)
+    }) {
+        let y = (top + (h - height64) / 2).clamp(work_top, work_bottom - height64);
+        return Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?));
+    }
+
+    // A wide, shallow tool can leave the working area free vertically even
+    // when neither horizontal edge fits. Prefer the lower edge on a tie so
+    // a tool does not cover the parent's title or toolbar unnecessarily.
+    let bottom = top + h;
+    let mid_top = top + h * 35 / 100;
+    let mid_bottom = top + (h * 65 + 99) / 100;
+    let outside_bottom = bottom + gap;
+    let outside_top = top - gap - height64;
+    let inside_bottom = bottom - gap - height64;
+    let inside_top = top + gap;
+    let bottom_first = work_bottom - bottom >= top - work_top;
+    let candidates = if bottom_first {
+        [outside_bottom, outside_top, inside_bottom, inside_top]
+    } else {
+        [outside_top, outside_bottom, inside_top, inside_bottom]
+    };
+    let y = candidates.into_iter().find(|&y| {
+        let end = y + height64;
+        y >= work_top && end <= work_bottom && (end <= mid_top || y >= mid_bottom)
+    })?;
+    let x = (left + (w - width64) / 2).clamp(work_left, work_right - width64);
     Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?))
 }
 
@@ -7151,6 +7175,15 @@ mod unmanage_minimized_tests {
         assert_eq!(
             super::modeless_parent_dialog_position(&enough_left, &work, 320, 200),
             Some((-756, 264))
+        );
+        assert_eq!(
+            super::modeless_parent_dialog_position(&large, &work, 680, 200),
+            Some((-855, 541))
+        );
+        let more_space_above = Rect::new(-1020, 260, 1000, 420);
+        assert_eq!(
+            super::modeless_parent_dialog_position(&more_space_above, &work, 680, 120),
+            Some((-860, 124))
         );
         assert_eq!(
             super::modeless_parent_dialog_position(&large, &work, 680, 420),
