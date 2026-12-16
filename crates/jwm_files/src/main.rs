@@ -1741,7 +1741,7 @@ fn open_window_for_tabs(
     let drop_strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let drag_selected = gtk::Label::new(Some(drop_copy_ui::SOURCE));
     let drop_here = gtk::Label::new(Some(drop_copy_ui::TARGET));
-    drag_selected.set_tooltip_text(Some("选择一个普通文件或文件夹，拖到其他窗口复制"));
+    drag_selected.set_tooltip_text(Some("可直接拖动图标或文件名，复制到文件夹或其他窗口"));
     drop_here.set_tooltip_text(Some("只复制到当前目录，不移动或覆盖原文件"));
     for label in [&drag_selected, &drop_here] {
         label.add_css_class("jwm-drop-handle");
@@ -2505,8 +2505,15 @@ fn open_window_for_tabs(
     if row_drag_enabled {
         drop_copy_ui::install(&drag_selected, &drop_here, &state, &selection, &copy_status);
         system_transfer::install_drop(&primary_overlay, &state, &copy_status);
-        drop_copy_ui::install_folder_target(&list, &model, &state, &copy_status, folder_drop_rows);
-        drop_copy_ui::install_folder_target(&grid, &model, &state, &copy_status, grid_rows);
+        drop_copy_ui::install_view(&list, &model, &state, &copy_status, Some(folder_drop_rows));
+        drop_copy_ui::install_view(&grid, &model, &state, &copy_status, Some(grid_rows));
+        drop_copy_ui::install_view(
+            &state.borrow().empty_folder.panel,
+            &model,
+            &state,
+            &copy_status,
+            None,
+        );
     }
     let breadcrumb = breadcrumb::Breadcrumb::with_new_tab(
         {
@@ -5857,8 +5864,8 @@ mod wayland_acceptance {
         let drop_label = control(&to, drop_copy_ui::TARGET);
         let drag_controller = |label: &gtk::Label| {
             let source = label
-                .parent()
-                .filter(|widget| widget.has_css_class("jwm-file-row"))
+                .ancestor(gtk::ListView::static_type())
+                .or_else(|| label.ancestor(gtk::GridView::static_type()))
                 .unwrap_or_else(|| label.clone().upcast());
             let controllers = source.observe_controllers();
             (0..controllers.n_items())
@@ -6387,6 +6394,173 @@ mod wayland_acceptance {
                 assert_eq!(text_clipboard(&display), "unchanged independent clipboard");
                 println!(
                     "GTK4 {backend_label} folder icon target: reflow of live tiles cleared acceptance, stale release wrote nothing"
+                );
+            }
+        }
+
+        // Start from the file itself, including the quick second press that
+        // GTK would otherwise activate before a drag can cross the threshold.
+        for icons in [true, false] {
+            let action = if icons {
+                "win.show-grid"
+            } else {
+                "win.show-list"
+            };
+            gtk::prelude::WidgetExt::activate_action(&from, action, None).unwrap();
+            let view = if icons {
+                "jwm-files-grid"
+            } else {
+                "jwm-files-list"
+            };
+            let visible = |text: &str| {
+                descendants(from.upcast_ref())
+                    .into_iter()
+                    .find(|w| w.widget_name() == view && w.is_mapped())
+                    .and_then(|w| {
+                        descendants(&w)
+                            .into_iter()
+                            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                            .find(|label| {
+                                label.text() == text && hit_center(&from, label).is_some()
+                            })
+                    })
+            };
+            let name = jwm_file_core::display_native_name(raw);
+            let folder = if icons {
+                folder_name.to_string()
+            } else {
+                format!("▸ {folder_name}")
+            };
+            until(
+                || visible(&name).is_some() && visible(&folder).is_some(),
+                "source view ready",
+            );
+            let file = visible(&name).unwrap();
+            let folder = visible(&folder).unwrap();
+            let controller = drag_controller(&file).unwrap();
+            let (fx, fy) = widget_center(&from, &folder);
+            let click_then_drag = |x, y| {
+                move_in("source", x, y);
+                pump_for(40);
+                xd(&["mousedown", "1"]);
+                pump_for(30);
+                xd(&["mouseup", "1"]);
+                pump_for(45);
+                xd(&["mousedown", "1"]);
+                pump_for(130);
+                move_in("source", x + 28, y);
+                until(
+                    || controller.drag().is_some(),
+                    "quick second press started a drag",
+                );
+            };
+            click_then_drag(fx, fy);
+            move_in("source", fx, fy);
+            pump_for(120);
+            assert!(
+                !folder
+                    .parent()
+                    .unwrap()
+                    .state_flags()
+                    .contains(gtk::StateFlags::DROP_ACTIVE)
+            );
+            xd(&["mouseup", "1"]);
+            until(|| controller.drag().is_none(), "self-drop ended");
+            assert!(!incoming.join(folder_name).exists());
+            assert_eq!(
+                from.title().as_deref(),
+                Some(crate::browser_title(source.as_os_str()).as_str())
+            );
+
+            let (sx, sy) = if icons {
+                let icon = file.parent().unwrap().first_child().unwrap();
+                let bounds = icon.compute_bounds(&from).unwrap();
+                let (tx, ty) = from.surface_transform();
+                (
+                    ((bounds.x() + bounds.width() / 2.) as f64 - tx).round() as i32,
+                    ((bounds.y() + bounds.height() / 2.) as f64 - ty).round() as i32,
+                )
+            } else {
+                widget_center(&from, &file)
+            };
+            click_then_drag(sx, sy);
+            assert_eq!(selection.selected(), model_position(raw).unwrap());
+            move_in("source", fx, fy);
+            pump_for(120);
+            move_in("source", fx + 4, fy);
+            until(
+                || {
+                    folder
+                        .parent()
+                        .unwrap()
+                        .state_flags()
+                        .contains(gtk::StateFlags::DROP_ACTIVE)
+                },
+                "same-window destination highlighted",
+            );
+            let copied = incoming.join(raw);
+            assert!(!copied.exists());
+            display.sync();
+            xd(&["mouseup", "1"]);
+            until(
+                || controller.drag().is_none() && copied.exists(),
+                "same-window drop copied file",
+            );
+            assert_eq!(fs::read(&copied).unwrap(), b"exact raw source");
+            assert_eq!(source_id(&input), original);
+            assert_eq!(text_clipboard(&display), "unchanged independent clipboard");
+            fs::remove_file(copied).unwrap();
+            println!(
+                "GTK4 {backend_label} {view}: click then drag copied into sibling folder, self-drop rejected"
+            );
+            if icons {
+                gtk::prelude::WidgetExt::activate_action(&to, "win.show-list", None).unwrap();
+                let background = || {
+                    let x = f64::from(to_list.width()) / 2.;
+                    let y = f64::from(to_list.height()) - 40.;
+                    if !to_list.is_mapped()
+                        || to_list.pick(x, y, gtk::PickFlags::DEFAULT).as_ref()
+                            != Some(to_list.upcast_ref())
+                    {
+                        return None;
+                    }
+                    let point = to_list
+                        .compute_point(&to, &gtk::graphene::Point::new(x as f32, y as f32))?;
+                    let (tx, ty) = to.surface_transform();
+                    Some((
+                        (f64::from(point.x()) - tx).round() as i32,
+                        (f64::from(point.y()) - ty).round() as i32,
+                    ))
+                };
+                until(|| background().is_some(), "target list exposes blank space");
+                start_drag(&file, &controller);
+                let (x, y) = background().unwrap();
+                move_in("target", x, y);
+                pump_for(120);
+                move_in("target", x + 4, y);
+                until(
+                    || {
+                        // The local source can report COPY before the target
+                        // has seen the motion or accepted the Wayland offer.
+                        to_list.state_flags().contains(gtk::StateFlags::DROP_ACTIVE)
+                            && controller.drag().is_some_and(|drag| {
+                                drag.selected_action() == gtk::gdk::DragAction::COPY
+                            })
+                    },
+                    "background accepts an exact inter-window copy",
+                );
+                assert!(!output.exists());
+                display.sync();
+                xd(&["mouseup", "1"]);
+                until(
+                    || controller.drag().is_none() && output.exists(),
+                    "background copy completed",
+                );
+                assert_eq!(fs::read(&output).unwrap(), b"exact raw source");
+                assert_eq!(source_id(&input), original);
+                assert_eq!(text_clipboard(&display), "unchanged independent clipboard");
+                println!(
+                    "GTK4 {backend_label} grid file copied to another window's blank list area"
                 );
             }
         }

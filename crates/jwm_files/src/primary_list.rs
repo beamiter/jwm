@@ -1,6 +1,6 @@
 use crate::{
     RevealWidget,
-    drop_copy_ui::{self, FolderRowTargets, RowDragView},
+    drop_copy_ui::{FolderRowTargets, RowDragView},
     row_model::{FileRowModel, RowPresentation},
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
@@ -568,8 +568,7 @@ pub(crate) fn factory(
             icon.set_margin_start(10);
             icon.set_can_target(false);
             child.prepend(&icon);
-            if drag_enabled && let Some(model) = model.upgrade() {
-                drop_copy_ui::install_row(&child, item, &model, browser.clone());
+            if drag_enabled {
                 folder_targets.setup(item, &child);
             }
             if let Some(model) = model.upgrade() {

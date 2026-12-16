@@ -73,16 +73,18 @@ impl Pending {
     }
 
     fn still_current_in_other_window(&self, target: &Shared) -> bool {
+        !self.view.ptr_eq(&Rc::downgrade(target)) && self.still_current()
+    }
+
+    fn still_current(&self) -> bool {
         let Some(view) = self.view.upgrade() else {
             return false;
         };
-        if Rc::ptr_eq(&view, target)
-            || self.selection.as_ref().is_some_and(|selected| {
-                selected
-                    .upgrade()
-                    .is_none_or(|selected| selected.selected() != self.index)
-            })
-        {
+        if self.selection.as_ref().is_some_and(|selected| {
+            selected
+                .upgrade()
+                .is_none_or(|selected| selected.selected() != self.index)
+        }) {
             return false;
         }
         let Ok(browser) = view.try_borrow() else {
@@ -133,22 +135,26 @@ pub(super) fn upload_source(drag: &gdk::Drag) -> Option<Result<SelectedSource, &
     })
 }
 
-fn clear(drag: &gdk::Drag) {
+fn take_offer(drag: &gdk::Drag) -> Option<Pending> {
     ACTIVE.with_borrow_mut(|active| {
-        if active.as_ref().is_some_and(|offer| is_ours(offer, drag)) {
-            let _ = active.take();
+        if !is_ours(active.as_ref()?, drag) {
+            return None;
         }
-    });
+        active.take().map(|offer| offer.pending)
+    })
 }
 
-fn install_source(widget: &impl IsA<gtk::Widget>, prepare: impl Fn() -> Option<Pending> + 'static) {
+fn install_source(
+    widget: &impl IsA<gtk::Widget>,
+    prepare: impl Fn(f64, f64) -> Option<Pending> + 'static,
+) -> gtk::DragSource {
     let source = gtk::DragSource::new();
     source.set_actions(gdk::DragAction::COPY);
     let prepared = Rc::new(RefCell::new(None::<Pending>));
     source.connect_prepare({
         let prepared = prepared.clone();
-        move |_, _, _| {
-            let pending = prepare();
+        move |_, x, y| {
+            let pending = prepare(x, y);
             let content = pending.as_ref().and_then(|pending| {
                 let native = crate::system_transfer::provider(
                     &[pending.source.path.join(&pending.source.name)],
@@ -166,6 +172,20 @@ fn install_source(widget: &impl IsA<gtk::Widget>, prepare: impl Fn() -> Option<P
     });
     source.connect_drag_begin(move |_, drag| {
         if let Some(pending) = prepared.take() {
+            let preview = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            preview.add_css_class("jwm-file-drag-preview");
+            let icon = gtk::Image::new();
+            crate::row_model::FileIcon::for_entry(pending.kind, &pending.source.name).apply(&icon);
+            icon.set_pixel_size(20);
+            let name = gtk::Label::new(Some(&jwm_file_core::display_native_name(
+                &pending.source.name,
+            )));
+            name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            name.set_max_width_chars(28);
+            preview.append(&icon);
+            preview.append(&name);
+            gtk::DragIcon::for_drag(drag).set_child(Some(&preview));
+            drag.set_hotspot(-10, -12);
             ACTIVE.with_borrow_mut(|active| {
                 active.replace(Offer {
                     drag: drag.downgrade(),
@@ -175,44 +195,125 @@ fn install_source(widget: &impl IsA<gtk::Widget>, prepare: impl Fn() -> Option<P
         }
     });
     source.connect_drag_cancel(|_, drag, _| {
-        clear(drag);
+        take_offer(drag);
         false
     });
-    source.connect_drag_end(|_, drag, _| clear(drag));
-    widget.add_controller(source);
+    source.connect_drag_end(|_, drag, _| {
+        take_offer(drag);
+    });
+    widget.add_controller(source.clone());
+    source
 }
 
 pub(super) type RowDragView = Rc<RefCell<Weak<RefCell<crate::Browser>>>>;
 
-pub(super) fn install_row(
-    widget: &impl IsA<gtk::Widget>,
-    item: &gtk::ListItem,
+/// One pair of gestures per view, independent of recycled rows and grid tiles.
+/// GTK normally activates on the second press. Defer that press until release
+/// so an immediate drag after selecting a file cannot also open it.
+fn install_view_source(
+    view: &gtk::Widget,
     model: &crate::row_model::FileRowModel,
-    view: RowDragView,
+    state: &Shared,
+    rows: Rc<FolderRowTargets>,
 ) {
-    let item = item.downgrade();
-    let model = model.downgrade();
-    install_source(widget, move || {
-        let (item, model, view) = (item.upgrade()?, model.upgrade()?, view.borrow().upgrade()?);
-        let bound = item.item()?;
-        Pending::capture(&view, item.position(), None, Some((&model, &bound)))
+    let hit = Rc::new({
+        let (view, model) = (view.downgrade(), model.downgrade());
+        move |x, y| {
+            let view = view.upgrade().filter(|view| view.is_mapped())?;
+            let model = model.upgrade()?;
+            let selection = view
+                .property::<Option<gtk::SelectionModel>>("model")
+                .and_downcast::<gtk::MultiSelection>()?;
+            let item = rows.at(&view, x, y)?;
+            let bound = item.item()?;
+            let index = item.position();
+            (selection.model().as_ref() == Some(model.upcast_ref())
+                && model.item(index).as_ref() == Some(&bound))
+            .then_some((index, bound, selection))
+        }
     });
+
+    let pressed = Rc::new(glib::WeakRef::<glib::Object>::new());
+    let activate = Rc::new(Cell::new(false));
+    let source = install_source(view, {
+        let (state, model) = (Rc::downgrade(state), model.downgrade());
+        let (pressed, activate, hit) = (pressed.clone(), activate.clone(), hit.clone());
+        move |x, y| {
+            activate.set(false);
+            let (index, bound, selection) = hit(x, y)?;
+            if pressed.upgrade().as_ref() != Some(&bound) {
+                return None;
+            }
+            let pending = Pending::capture(
+                &state.upgrade()?,
+                index,
+                None,
+                Some((&model.upgrade()?, &bound)),
+            )?;
+            if !selection.is_selected(index) {
+                selection.set_selected(index);
+            }
+            pending.still_current().then_some(pending)
+        }
+    });
+    source.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    click.connect_pressed({
+        let (pressed, activate, hit) = (pressed.clone(), activate.clone(), hit.clone());
+        move |click, count, x, y| {
+            let bound = hit(x, y).map(|(_, bound, _)| bound);
+            let double_click = count == 2
+                && bound.is_some()
+                && pressed.upgrade() == bound
+                && !click
+                    .current_event_state()
+                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK);
+            pressed.set(bound.as_ref());
+            activate.set(double_click && click.set_state(gtk::EventSequenceState::Claimed));
+        }
+    });
+    click.connect_released(move |click, _, x, y| {
+        if activate.replace(false)
+            && let Some((index, bound, _)) = hit(x, y)
+            && pressed.upgrade().as_ref() == Some(&bound)
+            && let Some(view) = click.widget()
+        {
+            view.emit_by_name::<()>("activate", &[&index]);
+        }
+    });
+    view.add_controller(click.clone());
+    click.group_with(&source);
 }
 
 #[derive(Default)]
 pub(super) struct FolderRowTargets {
     view: glib::WeakRef<gtk::Widget>,
     rows: RefCell<std::collections::HashMap<usize, glib::WeakRef<gtk::ListItem>>>,
-    hover: RefCell<Option<FolderHover>>,
+    hover: RefCell<Option<ViewHover>>,
     watching_geometry: Cell<bool>,
 }
 
-struct FolderHover {
+struct ViewHover {
     drag: glib::WeakRef<gdk::Drag>,
     rows: std::sync::Weak<Vec<FileEntry>>,
-    active: Option<glib::WeakRef<gtk::ListItem>>,
-    bounds: (f32, f32, f32, f32),
+    active: Option<HoverSpot>,
     invalidated: bool,
+}
+
+enum HoverSpot {
+    Background,
+    Folder(glib::WeakRef<gtk::ListItem>, (f32, f32, f32, f32)),
+}
+
+impl HoverSpot {
+    fn item(&self) -> Option<gtk::ListItem> {
+        match self {
+            Self::Folder(item, _) => item.upgrade(),
+            Self::Background => None,
+        }
+    }
 }
 
 impl FolderRowTargets {
@@ -304,13 +405,7 @@ impl FolderRowTargets {
         let active = {
             let mut hover = self.hover.borrow_mut();
             hover.as_mut().is_some_and(|hover| {
-                if hover
-                    .active
-                    .as_ref()
-                    .and_then(glib::WeakRef::upgrade)
-                    .as_ref()
-                    != Some(item)
-                {
+                if hover.active.as_ref().and_then(HoverSpot::item).as_ref() != Some(item) {
                     return false;
                 }
                 hover.invalidated = true;
@@ -332,7 +427,7 @@ impl FolderRowTargets {
             .borrow_mut()
             .as_mut()
             .and_then(|hover| hover.active.take())
-            .and_then(|item| item.upgrade());
+            .and_then(|spot| spot.item());
         if let Some(old) = old {
             Self::set_highlight(&old, false);
         }
@@ -344,11 +439,14 @@ impl FolderRowTargets {
     }
 
     fn invalidate_moved(&self, view: &gtk::Widget) -> bool {
-        let active = self
-            .hover
-            .borrow()
-            .as_ref()
-            .and_then(|hover| Some((hover.active.as_ref()?.upgrade()?, hover.bounds)));
+        let active =
+            self.hover
+                .borrow()
+                .as_ref()
+                .and_then(|hover| match hover.active.as_ref()? {
+                    HoverSpot::Folder(item, bounds) => Some((item.upgrade()?, *bounds)),
+                    HoverSpot::Background => None,
+                });
         if let Some((item, bounds)) = active {
             if Self::bounds(&item, view) == Some(bounds) {
                 return true;
@@ -378,20 +476,26 @@ impl FolderRowTargets {
     fn update(
         self: &Rc<Self>,
         drag: &gdk::Drag,
-        item: &gtk::ListItem,
+        item: Option<&gtk::ListItem>,
         rows: &Arc<Vec<FileEntry>>,
     ) -> bool {
         let Some(view) = self.view.upgrade() else {
             return false;
         };
         self.invalidate_moved(&view);
-        let Some(bounds) = Self::bounds(item, &view) else {
-            self.clear_highlight();
-            return false;
-        };
         if self.accepts(drag, item, rows) {
             return true;
         }
+        let spot = match item {
+            Some(item) => {
+                let Some(bounds) = Self::bounds(item, &view) else {
+                    self.clear_highlight();
+                    return false;
+                };
+                HoverSpot::Folder(item.downgrade(), bounds)
+            }
+            None => HoverSpot::Background,
+        };
         let weak_rows = Arc::downgrade(rows);
         let allowed = {
             let mut hover = self.hover.borrow_mut();
@@ -410,80 +514,128 @@ impl FolderRowTargets {
         if !allowed {
             return false;
         }
-        self.hover.replace(Some(FolderHover {
+        self.hover.replace(Some(ViewHover {
             drag: drag.downgrade(),
             rows: weak_rows,
-            active: Some(item.downgrade()),
-            bounds,
+            active: Some(spot),
             invalidated: false,
         }));
-        Self::set_highlight(item, true);
-        self.watch_geometry(&view);
+        if let Some(item) = item {
+            Self::set_highlight(item, true);
+            self.watch_geometry(&view);
+        }
         true
     }
 
-    fn accepts(&self, drag: &gdk::Drag, item: &gtk::ListItem, rows: &Arc<Vec<FileEntry>>) -> bool {
+    fn accepts(
+        &self,
+        drag: &gdk::Drag,
+        item: Option<&gtk::ListItem>,
+        rows: &Arc<Vec<FileEntry>>,
+    ) -> bool {
         self.hover.borrow().as_ref().is_some_and(|hover| {
             !hover.invalidated
                 && hover.drag.upgrade().as_ref() == Some(drag)
                 && hover.rows.ptr_eq(&Arc::downgrade(rows))
-                && hover
-                    .active
-                    .as_ref()
-                    .and_then(glib::WeakRef::upgrade)
-                    .as_ref()
-                    == Some(item)
+                && match (&hover.active, item) {
+                    (Some(HoverSpot::Background), None) => true,
+                    (Some(HoverSpot::Folder(held, _)), Some(item)) => {
+                        held.upgrade().as_ref() == Some(item)
+                    }
+                    _ => false,
+                }
         })
     }
 }
 
-fn live_offer_for(drag: &gdk::Drag, state: &Shared) -> bool {
+fn accepts_destination(drag: &gdk::Drag, identity: jwm_file_core::FileIdentity) -> bool {
     ACTIVE.with_borrow(|active| {
         active.as_ref().is_some_and(|offer| {
-            is_ours(offer, drag) && offer.pending.still_current_in_other_window(state)
+            is_ours(offer, drag)
+                && offer.pending.still_current()
+                && identity != offer.pending.source.identity
+                && identity != offer.pending.source.parent.identity()
         })
     })
+}
+
+// Only a direct hit on the view background may target its directory. A
+// rejected file, gap inside a cell, or stale tile must never fall back to it.
+struct ViewDrop {
+    state: Shared,
+    rows: Arc<Vec<FileEntry>>,
+    folder: Option<(gtk::ListItem, copy_ui::StashedCopy)>,
+}
+
+impl ViewDrop {
+    fn item(&self) -> Option<&gtk::ListItem> {
+        self.folder.as_ref().map(|(item, _)| item)
+    }
 }
 
 fn target_drag(target: &gtk::DropTarget) -> Option<gdk::Drag> {
     target.property::<Option<gdk::Drop>>("drop")?.drag()
 }
 
-pub(super) fn install_folder_target(
+pub(super) fn install_view(
     view: &impl IsA<gtk::Widget>,
     model: &crate::row_model::FileRowModel,
     state: &Shared,
     status: &gtk::Label,
-    targets: Rc<FolderRowTargets>,
+    rows: Option<Rc<FolderRowTargets>>,
 ) {
+    // The empty-folder panel covers the middle of the viewport. It has no
+    // file items of its own and can only receive a current-directory drop.
+    let empty_panel = rows.is_none();
+    if let Some(rows) = &rows {
+        install_view_source(view.upcast_ref(), model, state, rows.clone());
+    }
+    let targets = rows.unwrap_or_default();
     // The view, unlike a recycled row or tile, can still answer the native drop.
     targets.view.set(Some(view.upcast_ref()));
     let target = gtk::DropTarget::new(u64::static_type(), gdk::DragAction::COPY);
     target.set_preload(true);
     let state = Rc::downgrade(state);
-    target.connect_accept({
-        let state = state.clone();
-        move |_, drop| {
-            drop.actions() == gdk::DragAction::COPY
-                && drop.drag().is_some_and(|drag| {
-                    state
-                        .upgrade()
-                        .is_some_and(|state| live_offer_for(&drag, &state))
-                })
-        }
+    target.connect_accept(|_, drop| {
+        drop.actions() == gdk::DragAction::COPY
+            && drop.drag().is_some_and(|drag| is_active_drag(&drag))
     });
     let capture = Rc::new({
         let model = model.downgrade();
         let targets = targets.clone();
         move |target: &gtk::DropTarget, drag: &gdk::Drag, x: f64, y: f64| {
             let (model, state) = (model.upgrade()?, state.upgrade()?);
-            if !live_offer_for(drag, &state) {
-                return None;
+            let view = target.widget()?;
+            let hit = view.pick(x, y, gtk::PickFlags::DEFAULT)?;
+            if empty_panel || hit == view {
+                let rows = {
+                    let browser = state.try_borrow().ok()?;
+                    if browser.pending.is_some()
+                        || browser.dialog_open
+                        || (empty_panel && !browser.entries.is_empty())
+                        || !model.represents(&browser.entries)
+                        || !accepts_destination(drag, browser.parent.as_ref()?.identity())
+                    {
+                        return None;
+                    }
+                    browser.entries.clone()
+                };
+                return Some(ViewDrop {
+                    state,
+                    rows,
+                    folder: None,
+                });
             }
-            let item = targets.at(&target.widget()?, x, y)?;
+            let item = targets.row_ancestor(&view, &hit)?;
             let bound = item.item()?;
             let folder = Pending::capture(&state, item.position(), None, Some((&model, &bound)))?;
-            (folder.kind == FileKind::Directory).then_some((item, state, folder))
+            (folder.kind == FileKind::Directory
+                && accepts_destination(drag, folder.source.identity))
+            .then_some(ViewDrop {
+                state,
+                rows: folder.rows,
+                folder: Some((item, folder.source)),
+            })
         }
     });
     let indicate = Rc::new({
@@ -491,7 +643,7 @@ pub(super) fn install_folder_target(
         move |target: &gtk::DropTarget, x: f64, y: f64| {
             let selected = target_drag(target).is_some_and(|drag| {
                 capture(target, &drag, x, y)
-                    .is_some_and(|(item, _, folder)| targets.update(&drag, &item, &folder.rows))
+                    .is_some_and(|site| targets.update(&drag, site.item(), &site.rows))
             });
             if selected {
                 gdk::DragAction::COPY
@@ -517,27 +669,24 @@ pub(super) fn install_folder_target(
                 return None;
             }
             let drag = target_drag(target)?;
-            let (item, state, folder) = capture(target, &drag, x, y)?;
-            if !targets.invalidate_moved(&target.widget()?)
-                || !targets.accepts(&drag, &item, &folder.rows)
+            let site = capture(target, &drag, x, y)?;
+            if !targets.accepts(&drag, site.item(), &site.rows)
+                || (site.folder.is_some() && !targets.invalidate_moved(&target.widget()?))
             {
                 return None;
             }
             let status = status.upgrade()?;
-            let offer = ACTIVE.with_borrow_mut(|active| {
-                if active.as_ref().is_some_and(|offer| is_ours(offer, &drag)) {
-                    active.take()
-                } else {
-                    None
-                }
-            })?;
-            Some(copy_ui::dispatch_drop_into_folder(
-                &state,
-                &status,
-                folder.source,
-                offer.pending.source,
-                offer.pending.kind,
-            ))
+            let pending = take_offer(&drag)?;
+            Some(match site.folder {
+                Some((_, folder)) => copy_ui::dispatch_drop_into_folder(
+                    &site.state,
+                    &status,
+                    folder,
+                    pending.source,
+                    pending.kind,
+                ),
+                None => dispatch_current(&site.state, &status, pending),
+            })
         };
         let accepted = dispatch().unwrap_or(false);
         targets.clear_highlight();
@@ -556,7 +705,7 @@ pub(super) fn install(
     install_source(source_handle, {
         let state = Rc::downgrade(state);
         let selection = selection.downgrade();
-        move || Pending::capture_selection(&state.upgrade()?, &selection.upgrade()?)
+        move |_, _| Pending::capture_selection(&state.upgrade()?, &selection.upgrade()?)
     });
 
     let target = gtk::DropTarget::new(u64::static_type(), gdk::DragAction::COPY);
@@ -590,53 +739,7 @@ pub(super) fn install(
             let Some(drag) = drop.drag() else {
                 return false;
             };
-            let offered = ACTIVE.with_borrow_mut(|active| {
-                if active.as_ref().is_some_and(|offer| is_ours(offer, &drag)) {
-                    active.take()
-                } else {
-                    None
-                }
-            });
-            let Some(offer) = offered else {
-                return false;
-            };
-            if !offer.pending.still_current_in_other_window(&state) {
-                return false;
-            }
-            let target = {
-                let Ok(browser) = state.try_borrow() else {
-                    return false;
-                };
-                if browser.pending.is_some() || browser.dialog_open {
-                    return false;
-                }
-                browser
-                    .parent
-                    .as_ref()
-                    .map(|parent| (parent.clone(), browser.path().clone()))
-            };
-            let Some((parent, path)) = target else {
-                return false;
-            };
-            // true only acknowledges enqueue; the terminal receipt is separate.
-            match offer.pending.kind {
-                FileKind::Regular => copy_ui::dispatch_regular_copy(
-                    &state,
-                    &status,
-                    parent,
-                    path,
-                    offer.pending.source,
-                    false,
-                ),
-                FileKind::Directory => {
-                    if parent.identity() == offer.pending.source.parent.identity() {
-                        copy_ui::notice(&status, "请选择不同的目标目录。同名项目不会被覆盖。");
-                        return false;
-                    }
-                    copy_ui::dispatch_tree_copy(&state, &status, parent, path, offer.pending.source)
-                }
-                _ => false,
-            }
+            take_offer(&drag).is_some_and(|pending| dispatch_current(&state, &status, pending))
         }
     });
     destination.add_controller(target);
@@ -670,4 +773,39 @@ pub(super) fn install(
         let update = update.clone();
         glib::idle_add_local_once(move || update());
     });
+}
+
+fn dispatch_current(state: &Shared, status: &gtk::Label, pending: Pending) -> bool {
+    if !pending.still_current_in_other_window(state) {
+        return false;
+    }
+    let target = {
+        let Ok(browser) = state.try_borrow() else {
+            return false;
+        };
+        if browser.pending.is_some() || browser.dialog_open {
+            return false;
+        }
+        browser
+            .parent
+            .as_ref()
+            .map(|parent| (parent.clone(), browser.path().clone()))
+    };
+    let Some((parent, path)) = target else {
+        return false;
+    };
+    // true only acknowledges enqueue; the terminal receipt is separate.
+    match pending.kind {
+        FileKind::Regular => {
+            copy_ui::dispatch_regular_copy(state, status, parent, path, pending.source, false)
+        }
+        FileKind::Directory => {
+            if parent.identity() == pending.source.parent.identity() {
+                copy_ui::notice(status, "请选择不同的目标目录。同名项目不会被覆盖。");
+                return false;
+            }
+            copy_ui::dispatch_tree_copy(state, status, parent, path, pending.source)
+        }
+        _ => false,
+    }
 }

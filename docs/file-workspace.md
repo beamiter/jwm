@@ -1110,15 +1110,18 @@ recovery, cleanup, or cross-mount move action.
 cut formats. The main pane can paste local URIs from compatible applications.
 File shortcuts leave editable widgets' normal text shortcuts to the widget.
 
-Drag a regular file or folder from its list row, or from the
-**拖拽复制所选项目** handle after selecting it. Use **拖到这里复制到当前目录** to
-accept a local file URI drop in the current directory. Files dropped from
-another application onto the main list or grid also land in the current
-directory. Folder rows and icons
-also accept an exact single-item drop inside this Files process. Drops are
-copy-only, and each destination name is published without replacing an
-existing entry. The status reports the result after the worker finishes.
-An outbound drag advertises its local URI to other applications.
+Drag a regular file or folder by its icon, name, or list row. You can also
+select one item and drag the **拖拽复制所选项目** handle. The pointer shows
+the single item being copied. A quick second press can start a drag.
+Release without dragging to finish a double-click.
+
+In Files, drop on a highlighted folder in the same window or another window,
+or on the blank area of another window's file view to copy into that directory.
+The **拖到这里复制到当前目录** target also accepts drops into the current
+directory. Other applications receive a local file URI. Files dropped from
+another application onto the main list or grid land in the current directory.
+Drops preserve the original and never replace an existing entry. The status
+reports the result after the worker finishes.
 The X11 tests use separate processes for the clipboard and physical drag.
 A local nested Sway run also used keyboard events to copy between two
 native Wayland Files processes and verified the URI and resulting bytes.
