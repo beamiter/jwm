@@ -5,7 +5,7 @@ struct DesktopClock(Child);
 
 impl DesktopClock {
     fn start(backend: &str) -> Option<Self> {
-        if std::env::var_os("JWM_DESKTOP_CLOCK").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        if std::env::var_os("JWM_DESKTOP_CLOCK").is_some_and(|value| value != "1") {
             return None;
         }
         let toolkit = match backend {
@@ -34,6 +34,7 @@ impl DesktopClock {
         crate::external_command::unblock_sigchld_in_child(&mut command);
         match command.spawn() {
             Ok(child) => Some(Self(child)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 log::warn!("[desktop clock] unable to start optional widget: {error}");
                 None

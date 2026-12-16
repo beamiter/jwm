@@ -33,10 +33,10 @@ whichever GTK display backend JWM's session provides.
 binary. To check the face without a display server, run `--preview clock.png`;
 this is a reproducible sample, not a live window screenshot.
 
-## Resident desktop widget (opt-in)
+## Resident desktop widget
 
-Install the clock where JWM can find it on PATH. Add `JWM_DESKTOP_CLOCK=1` to
-the JWM session launch environment to let JWM start its clock helper on login.
+Install the clock where JWM can find it on PATH. After installation, JWM starts
+the clock helper by default on login. If it is not installed, JWM skips it.
 To try the companion in an already running session, in that graphical session:
 
 ```sh
@@ -47,8 +47,10 @@ jwm-desktop-clock --desktop
 Run `jwm-desktop-clock --desktop-disable` to remove the widget (and cancel its
 live timers/alarms) without restarting JWM. Use `--desktop-enable` again to
 restore it. The config lives at `$XDG_CONFIG_HOME/jwm/desktop-clock/clock.ini`
-(default `~/.config/jwm/desktop-clock/clock.ini`). It defaults to off.
-Omitting the session environment flag stops startup on the next login. A usable
+(default `~/.config/jwm/desktop-clock/clock.ini`). With no setting it is on;
+an explicit `Enabled=false` is preserved. Use `--desktop-status` to read that
+preference without a display, or set `JWM_DESKTOP_CLOCK=0` in the session launch
+environment to skip the helper entirely on the next login. A usable
 standalone clock remains available without desktop integration.
 
 ```ini

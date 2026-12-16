@@ -323,6 +323,7 @@ int main(int argc,char **argv) {
     Clock s={.alarm_minute=-1,.timer_minutes=25};
     gboolean self=FALSE, lat=FALSE,lon=FALSE; const char *png=NULL;
     int enable=-1;
+    gboolean status_only=FALSE;
     for(int i=1;i<argc;i++) {
         const char *a=argv[i];
         if(!strcmp(a,"--self-test")) self=TRUE;
@@ -331,12 +332,13 @@ int main(int argc,char **argv) {
         else if(!strcmp(a,"--desktop")) s.desktop=TRUE;
         else if(!strcmp(a,"--desktop-enable")) enable=1;
         else if(!strcmp(a,"--desktop-disable")) enable=0;
+        else if(!strcmp(a,"--desktop-status")) status_only=TRUE;
         else if(!strcmp(a,"--preview")&&i+1<argc) png=argv[++i];
         else if(!strcmp(a,"--alarm")&&i+1<argc&&parse_time(argv[++i],&s.alarm_minute)) s.armed=TRUE;
         else if(!strcmp(a,"--latitude")&&i+1<argc&&parse_number(argv[++i],-89.9,89.9,&s.lat)) lat=TRUE;
         else if(!strcmp(a,"--longitude")&&i+1<argc&&parse_number(argv[++i],-180.,180.,&s.lon)) lon=TRUE;
         else {
-            fprintf(stderr,"Usage: %s [--desktop | --desktop-enable | --desktop-disable | --fullscreen] [--lunar] [--alarm HH:MM] [--latitude N --longitude E] [--preview PNG | --self-test]\n",argv[0]);
+            fprintf(stderr,"Usage: %s [--desktop | --desktop-enable | --desktop-disable | --desktop-status | --fullscreen] [--lunar] [--alarm HH:MM] [--latitude N --longitude E] [--preview PNG | --self-test]\n",argv[0]);
             return !strcmp(a,"--help")?0:2;
         }
     }
@@ -346,11 +348,16 @@ int main(int argc,char **argv) {
     if(s.desktop&&s.fullscreen) { fputs("Desktop mode cannot use fullscreen.\n",stderr); return 2; }
     g_autofree char *config_dir=NULL;
     g_autofree char *config_file=NULL;
-    if((s.desktop&&!png&&!self)||enable>=0) {
+    if((s.desktop&&!png&&!self)||enable>=0||status_only) {
         config_dir=g_build_filename(g_get_user_config_dir(),"jwm","desktop-clock",NULL);
         config_file=g_build_filename(config_dir,"clock.ini",NULL);
-        if(g_mkdir_with_parents(config_dir,0700)<0) { perror(config_dir); return 1; }
+        if(!status_only&&g_mkdir_with_parents(config_dir,0700)<0) { perror(config_dir); return 1; }
         s.config_file=config_file;
+    }
+    if(status_only) {
+        if(enable>=0||png||self||s.desktop||s.fullscreen) return 2;
+        puts(desktop_config(config_file).enabled?"enabled":"disabled");
+        return 0;
     }
     if(enable>=0) {
         g_autoptr(GError) error=NULL;

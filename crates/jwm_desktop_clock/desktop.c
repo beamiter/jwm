@@ -14,8 +14,15 @@ static int setting(GKeyFile *f,const char *key,int fallback,int lo,int hi) {
 DesktopConfig desktop_config(const char *path) {
     DesktopConfig out={.width=460,.top=76,.right=88};
     g_autoptr(GKeyFile) f=g_key_file_new();
-    if(!g_key_file_load_from_file(f,path,G_KEY_FILE_NONE,NULL)) return out;
-    out.enabled=g_key_file_get_boolean(f,"Desktop","Enabled",NULL);
+    g_autoptr(GError) read_error=NULL;
+    if(!g_key_file_load_from_file(f,path,G_KEY_FILE_NONE,&read_error)) {
+        out.enabled=g_error_matches(read_error,G_FILE_ERROR,G_FILE_ERROR_NOENT);
+        return out;
+    }
+    g_autoptr(GError) enabled_error=NULL;
+    out.enabled=g_key_file_get_boolean(f,"Desktop","Enabled",&enabled_error);
+    if(g_error_matches(enabled_error,G_KEY_FILE_ERROR,G_KEY_FILE_ERROR_KEY_NOT_FOUND)||
+       g_error_matches(enabled_error,G_KEY_FILE_ERROR,G_KEY_FILE_ERROR_GROUP_NOT_FOUND)) out.enabled=TRUE;
     out.show_lunar=g_key_file_get_boolean(f,"Desktop","ShowLunar",NULL);
     out.width=setting(f,"Width",out.width,280,800);
     out.top=setting(f,"Top",out.top,0,256);
