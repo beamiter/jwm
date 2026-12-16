@@ -88,9 +88,15 @@ impl PolicyOps {
             state.pending_initial_configure.remove(&win);
         }
         let Geometry { x, y, w, h, .. } = geometry;
+        // Match udev's placeholder convention: a new native transient
+        // chooses its size before the first visible placement.
+        let choose_natural_size = !state.initial_dialog_buffer_reported.contains(&win)
+            && w == 800
+            && h == 600
+            && state.is_dialog_like_toplevel(win);
         if let Some(toplevel) = state.try_lookup_toplevel(win) {
             toplevel.with_pending_state(|s| {
-                s.size = Some((w as i32, h as i32).into());
+                s.size = (!choose_natural_size).then_some((w as i32, h as i32).into());
             });
         }
         // Explicit configures always resend. An animation needs a wire
