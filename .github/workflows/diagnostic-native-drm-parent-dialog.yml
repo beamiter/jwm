@@ -1,4 +1,4 @@
-name: Native DRM parent dialog placement and focus
+name: Native DRM keyboard-initiated dialog and control focus
 on:
   push:
     branches: ['diagnostic/native-drm-parent-dialog-dec16']
@@ -20,7 +20,6 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD^)" = 54986e85a4ce4664fc0e4f77b4b4f0b111752edb
           git merge-base --is-ancestor 54986e85a4ce4664fc0e4f77b4b4f0b111752edb HEAD
           test "$(git rev-parse '54986e85a4ce4664fc0e4f77b4b4f0b111752edb^{tree}')" = eeec6ffbbfe129d697f46fbd1a4125d005334cd4
           test "$(git diff --name-only 54986e85a4ce4664fc0e4f77b4b4f0b111752edb HEAD)" = '.github/workflows/diagnostic-native-drm-parent-dialog.yml'
@@ -78,13 +77,23 @@ jobs:
               def activate(app):
                   p=Gtk.ApplicationWindow(application=app,title="DRM dialog parent "+state.name)
                   p.set_default_size(600,420)
+                  box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8)
+                  other=Gtk.Entry()
+                  other.set_text("unrelated")
                   entry=Gtk.Entry()
-                  entry.set_text("Original focus witness")
-                  p.set_child(entry)
-                  p.present()
-                  entry.grab_focus()
-                  def create_when_requested():
-                      if not (state/"open").exists(): return True
+                  entry.set_text("original")
+                  box.append(other)
+                  box.append(entry)
+                  p.set_child(box)
+                  def record():
+                      (state/"fields.json.tmp").write_text(json.dumps([other.get_text(),entry.get_text()]))
+                      (state/"fields.json.tmp").replace(state/"fields.json")
+                  other.connect("changed",lambda _widget:record())
+                  entry.connect("changed",lambda _widget:record())
+                  record()
+                  def create_when_requested(_entry):
+                      if active: return
+                      (state/"entry-activated").write_text("second field received keyboard Enter\n")
                       child=Gtk.Window(application=app,title="DRM dialog child "+state.name,
                                        transient_for=p,modal=True,decorated=False)
                       child.set_default_size(320,200)
@@ -111,7 +120,10 @@ jobs:
                           app.quit()
                           return False
                       return True
-                  GLib.timeout_add(20,create_when_requested)
+                  entry.connect("activate",create_when_requested)
+                  p.present()
+                  entry.grab_focus()
+                  entry.set_position(-1)
                   GLib.timeout_add(50,close_when_requested)
               app.connect("activate",activate)
               return app.run([sys.argv[0]])
@@ -239,7 +251,8 @@ jobs:
                   time.sleep(.25)
                   assert marker(head) is None,"background looks like the synthetic child"
                   launched=time.monotonic()
-                  (folder/"open").touch()
+                  private_input("key ENTER")
+                  wait_value(lambda:(folder/"entry-activated").exists(),"real Enter on the original control")
                   visible=wait_value(lambda:marker(head),"first sampled synthetic dialog pixels")
                   (folder/"first-sampled.png").write_bytes(visible[2])
                   child=wait_value(lambda:window(process.pid,child_title),"exact GTK child")
@@ -260,11 +273,16 @@ jobs:
                   wait_value(lambda:(folder/"escape").exists() and not window(process.pid,child_title),"owned dialog Esc and close")
                   final=wait_value(lambda:(p if (p:=window(process.pid,parent_title)) and p["is_focused"] else None),"focus returns to own parent")
                   assert final["connector"]==head and final["tags"]==parent["tags"],final
+                  assert json.loads((folder/"fields.json").read_text())==["unrelated","original"]
+                  private_input("key Z")
+                  fields=wait_value(lambda:(values if (values:=json.loads((folder/"fields.json").read_text()))
+                            ==["unrelated","originalz"] else None),"a real keystroke reached the original input after Esc")
                   records.append(dict(name=name,connector=head,scale=layout[head][0],
                                       parent=[parent[k] for k in ("x","y","w","h")],
                                       child=[child[k] for k in ("x","y","w","h")],
                                       first_sampled_bbox=visible[0],settled_bbox=settled[0],
-                                      observed_until_settled_ms=round(elapsed_ms,2),escape_and_parent_focus=True))
+                                      observed_until_settled_ms=round(elapsed_ms,2),escape_and_parent_focus=True,
+                                      enter_opened_from_exact_control=True,focus_fields_after_escape=fields))
                   print("DRM_DIALOG "+json.dumps(records[-1]),flush=True)
               finally:
                   (folder/"exit").touch()
@@ -272,6 +290,7 @@ jobs:
                   except subprocess.TimeoutExpired: process.terminate();process.wait(timeout=4)
           (out/"dual-glass.json").write_text(json.dumps({"verified_drm_parent_dialog":records,"scope":"first sampled pixel, not every refresh or physical scanout"},indent=2))
           PY
+          python3 -m py_compile scripts/probe-native-dual-glass.py scripts/fixtures/private-glass-evdev.py
           root="$RUNNER_TEMP/dual-vkms-proof"
           mkdir -p "$root"
           bash scripts/ci-install-deps.sh acl build-essential pkg-config libgtk-4-dev libjpeg-dev \
