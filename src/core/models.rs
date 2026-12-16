@@ -419,6 +419,10 @@ pub struct ClientState {
     /// `jwm::closed_placement`.
     pub remembers_closed_placement: bool,
 
+    /// The first native map is the only time to apply new dialog placement.
+    pub(crate) initial_native_dialog_pending: bool,
+    /// Native xdg children own their committed size, not their root coordinates.
+    pub(crate) native_dialog_anchor_applied: bool,
     pub dock_layer_info: Option<LayerSurfaceInfo>,
 }
 
