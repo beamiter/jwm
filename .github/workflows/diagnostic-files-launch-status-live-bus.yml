@@ -1,0 +1,108 @@
+name: Files launcher read-only real bus diagnostic
+on:
+  push:
+    branches: ['diagnostic/files-launch-status-live-bus-8a78611']
+permissions:
+  contents: read
+jobs:
+  private-session:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify pinned helper against a private D-Bus
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          root=$(mktemp -d /tmp/jwm-launch-passive.XXXXXX)
+          trap 'rm -rf "$root"' EXIT
+          cp crates/jwm_files/scripts/jwm-files-default "$root/jwm-files-default"
+          test "$(git hash-object "$root/jwm-files-default")" = 'c947d7996a5e3a6e0c0994fa85e9ef6346ffecc7'
+          cat >"$root/owner.c" <<'JWM_C_EOF'
+          typedef struct GDBusConnection GDBusConnection;
+          typedef struct GVariant GVariant;
+          typedef struct {unsigned domain; int code; char *message;} GError;
+          typedef unsigned guint32;
+          extern GDBusConnection *g_bus_get_sync(int,void *,GError **);
+          extern GVariant *g_dbus_connection_call_sync(GDBusConnection *,const char *,const char *,const char *,const char *,GVariant *,const char *,int,int,void *,GError **);
+          extern GVariant *g_variant_new(const char *,...);
+          extern void g_variant_get(GVariant *,const char *,...);
+          extern void g_printerr(const char *,...);
+          #define G_BUS_TYPE_SESSION 2
+          #define G_VARIANT_TYPE(x) (x)
+          #include <stddef.h>
+          #include <stdio.h>
+          int main(int argc, char **argv) {
+            if (argc != 2) return 2;
+            GError *error = NULL;
+            GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+            if (!conn) { g_printerr("%s\n", error->message); return 3; }
+            GVariant *reply = g_dbus_connection_call_sync(conn, "org.freedesktop.DBus",
+              "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+              g_variant_new("(su)", argv[1], 4), G_VARIANT_TYPE("(u)"), 0, 1000, NULL, &error);
+            if (!reply) { g_printerr("%s\n", error->message); return 4; }
+            guint32 code; g_variant_get(reply, "(u)", &code);
+            if (code != 1) return 5;
+            puts("READY"); fflush(stdout);
+            return fgetc(stdin) == EOF ? 0 : 6;
+          }
+          
+          JWM_C_EOF
+          cat >"$root/driver.py" <<'JWM_DRIVER_EOF'
+          import hashlib,json,os,pathlib,shutil,subprocess,sys
+          from contextlib import ExitStack
+          root=pathlib.Path(sys.argv[1])
+          os.environ["PATH"]=str(root)+":/usr/bin:/bin"
+          helper=root/"jwm-files-default"
+          gtk="gtk_application"; fms="file_manager_service"
+          launch=root/"jwm-files"
+          native=root/"owner-gtk"; separate=root/"owner-fms"
+          shutil.copy2(root/"owner",native); shutil.copy2(root/"owner",separate)
+          launch.symlink_to(native)
+          def probe(env=None):
+              return json.loads(subprocess.check_output([sys.executable,helper,"launch-status","--json"],
+                                                       env=env,timeout=15))
+          def owner(stack,binary,name):
+              p=stack.enter_context(subprocess.Popen([binary,name], stdin=subprocess.PIPE,
+                                               stdout=subprocess.PIPE,text=True))
+              stack.callback(p.stdin.close)
+              assert p.stdout.readline()=="READY\n", (name,p.poll())
+              return p
+          activatable=subprocess.check_output(["gdbus","call","--session","--dest","org.freedesktop.DBus","--object-path","/org/freedesktop/DBus","--method","org.freedesktop.DBus.ListActivatableNames"],text=True,timeout=5)
+          assert "'org.freedesktop.FileManager1'" in activatable, activatable
+          missing=probe()
+          assert missing[gtk]==missing[fms]=={"state":"not_running"}, missing
+          assert not (root/"unexpected-activated").exists()
+          with ExitStack() as stack:
+              a=owner(stack,native,"org.jwm.Files")
+              b=owner(stack,separate,"org.freedesktop.FileManager1")
+              stable=probe()
+              assert stable["path_candidate"]==str(launch),stable
+              assert stable[gtk]==dict(state="running",pid=a.pid,executable=str(native),matches_path_candidate=True),stable
+              assert stable[fms]==dict(state="running",pid=b.pid,executable=str(separate),matches_path_candidate=False),stable
+              next_bin=root/"replacement"
+              shutil.copy2(root/"owner",next_bin)
+              next_bin.replace(native)
+              stale=probe()
+              assert stale[gtk]==dict(state="running",pid=a.pid,executable=str(native)+" (deleted)",matches_path_candidate=False),stale
+              assert stale[fms]==stable[fms],stale
+              launch.unlink()
+              no_candidate=probe()
+              assert no_candidate["path_candidate"] is None and no_candidate[gtk]["matches_path_candidate"] is None and no_candidate[fms]["matches_path_candidate"] is None,no_candidate
+          assert probe()[gtk]==probe()[fms]=={"state":"not_running"}
+          assert not (root/"unexpected-activated").exists()
+          without_bus=dict(os.environ); del without_bus["DBUS_SESSION_BUS_ADDRESS"]
+          unavailable=probe(without_bus)
+          assert unavailable[gtk]==unavailable[fms]=={"state":"unavailable"},unavailable
+          blob=helper.read_bytes()
+          print(json.dumps({"git_blob_sha1":hashlib.sha1(f"blob {len(blob)}\\0".replace("\\0",chr(0)).encode()+blob).hexdigest(),"case_results":["no owner; activatable service not started","two live owners; symlink same file / other file","atomic on-disk replacement; old running inode detected","PATH candidate missing => null","private owner exit; bus names released without activation","no session bus => unavailable"]},ensure_ascii=False))
+          
+          JWM_DRIVER_EOF
+          cc -Wall -Wextra -Werror "$root/owner.c" -o "$root/owner" -l:libgio-2.0.so.0 -l:libglib-2.0.so.0
+          mkdir -p "$root/data/dbus-1/services" "$root/home" "$root/cfg" "$root/state" "$root/runtime"
+          printf '[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/touch %s/unexpected-activated\n' "$root" >"$root/data/dbus-1/services/org.freedesktop.FileManager1.service"
+          HOME="$root/home" XDG_CONFIG_HOME="$root/cfg" XDG_STATE_HOME="$root/state" XDG_DATA_HOME="$root/data" XDG_DATA_DIRS="$root/data" XDG_RUNTIME_DIR="$root/runtime" timeout 25s dbus-run-session -- python3 "$root/driver.py" "$root"
+          test -z "$(find "$root/cfg" "$root/state" -type f -print -quit)"
