@@ -315,13 +315,15 @@ impl Jwm {
                         client.geometry.w,
                         client.geometry.h,
                     );
-                    let skip_wayland_dialog_probe = get_backend_family() == BackendFamily::Wayland
-                        && target.w == 800
-                        && target.h == 600
-                        && backend
-                            .property_ops()
-                            .get_window_types(client.win)
-                            .contains(&WindowType::Dialog);
+                    let skip_wayland_dialog_probe = (client.state.initial_native_dialog_pending
+                        && self.parent_client_of(backend, client_key).is_some())
+                        || (get_backend_family() == BackendFamily::Wayland
+                            && target.w == 800
+                            && target.h == 600
+                            && backend
+                                .property_ops()
+                                .get_window_types(client.win)
+                                .contains(&WindowType::Dialog));
                     if skip_wayland_dialog_probe {
                         info!(
                             "[manage] skip appear animation for provisional Wayland dialog {:?}",
@@ -1876,12 +1878,14 @@ impl Jwm {
         }
     }
 
-    /// The first xdg buffer has committed before this event reaches JWM.
-    /// Reposition before the first presentation, without sending a resize.
-    pub(crate) fn place_native_dialog_at_first_map(
+    /// The backend reports the first real xdg buffer size even if manager
+    /// visibility already consumed the generic WindowMapped notification.
+    pub(crate) fn place_native_dialog_at_first_commit(
         &mut self,
         backend: &mut dyn Backend,
         win: WindowId,
+        width: u32,
+        height: u32,
     ) {
         let Some(key) = self.wintoclient(win) else {
             return;
@@ -1901,8 +1905,8 @@ impl Jwm {
             return;
         };
         let border = i32::try_from(initial.border).unwrap_or(i32::MAX);
-        let width = i32::try_from(initial.w).unwrap_or(i32::MAX);
-        let height = i32::try_from(initial.h).unwrap_or(i32::MAX);
+        let width = i32::try_from(width).unwrap_or(i32::MAX);
+        let height = i32::try_from(height).unwrap_or(i32::MAX);
         let border = border.saturating_mul(2);
         let Some((x, y)) = self.new_parent_dialog_anchor(
             backend,

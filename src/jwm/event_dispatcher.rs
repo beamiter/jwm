@@ -462,6 +462,7 @@ impl WMController for Jwm {
         height: u32,
     ) {
         if get_backend_family() == BackendFamily::Wayland {
+            self.place_native_dialog_at_first_commit(backend, win, width, height);
             sync_configured_client_geometry(self, backend, win, x, y, width, height);
         }
 
@@ -17303,7 +17304,6 @@ impl EventHandler for Jwm {
             BackendEvent::WindowCreated(win) => self.on_map_request(backend, win),
             BackendEvent::WindowDestroyed(win) => self.on_destroy_notify(backend, win),
             BackendEvent::WindowMapped(win) => {
-                self.place_native_dialog_at_first_map(backend, win);
                 // Track override-redirect windows so the compositor can render them.
                 // BUT filter out the compositor's overlay window to avoid feedback loops.
                 let is_overlay = backend.compositor_overlay_window() == Some(win);
