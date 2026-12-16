@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=JWM Desktop Clock
+Name[zh_CN]=JWM 桌面时钟
+Exec=jwm-desktop-clock
+Icon=preferences-system-time
+Terminal=false
+Categories=Utility;Clock;
