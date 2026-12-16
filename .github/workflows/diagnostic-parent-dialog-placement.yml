@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
       - name: Install build and isolated X11 dependencies
         run: |
@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 'af3f4f7c0639499ecb437d837201fa97c8bb612d'
+          git merge-base --is-ancestor 'af3f4f7c0639499ecb437d837201fa97c8bb612d' HEAD
           git merge-base --is-ancestor 'edcabff94661f9481ca95331a0ac4030ab1eaba9' HEAD
           test "$(git diff --name-only 'edcabff94661f9481ca95331a0ac4030ab1eaba9' HEAD -- src)" = src/jwm/client.rs
           out="$RUNNER_TEMP/parent-dialog-placement"
@@ -51,10 +51,14 @@ jobs:
           #include <X11/Xutil.h>
           #include <stdio.h>
           #include <stdlib.h>
+          #include <unistd.h>
           static Window make(Display *d,const char *title,int x,int y,int w,int h,int fixed,Window parent,int dialog) {
             Window root=DefaultRootWindow(d);
             Window id=XCreateSimpleWindow(d,root,x,y,w,h,0,0,WhitePixel(d,DefaultScreen(d)));
             XStoreName(d,id,title);
+            unsigned long pid=(unsigned long)getpid();
+            XChangeProperty(d,id,XInternAtom(d,"_NET_WM_PID",False),XA_CARDINAL,32,
+                            PropModeReplace,(unsigned char *)&pid,1);
             XClassHint cls={.res_name="fixture",.res_class="JwmParentPlacementOwned"};
             XSetClassHint(d,id,&cls);
             XSizeHints hint={0};
@@ -121,8 +125,11 @@ jobs:
                   def val(key): return int(re.search(r"^\s*"+re.escape(key)+r":\s*(-?[0-9]+)",text,re.M).group(1))
                   return [val("Absolute upper-left X"),val("Absolute upper-left Y"),val("Width"),val("Height"),
                           val("Border width")]
-              def window(xid):
-                  return next((w for w in ipc("get_windows") if w["id"]==xid),None)
+              def window(title):
+                  hits=[w for w in ipc("get_windows") if w["name"]==title and
+                        w["class"].lower()=="jwmparentplacementowned" and w.get("pid")==probe.pid]
+                  assert len(hits)<=1,hits
+                  return hits[0] if hits else None
               run(launch_bin,"--backend",backend,"--gen-config")
               cfg=work/"config/jwm/config_x11.toml"
               cfg.write_text(cfg.read_text().replace("show_bar = true","show_bar = false")
@@ -133,22 +140,22 @@ jobs:
                   wait(lambda:ipc("get_monitors"),"JWM did not start")
                   probe=subprocess.Popen([fixture],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True)
                   p,q=map(int,gets(probe.stdout).split())
-                  wait(lambda:window(p) and window(q),"both parent XIDs must be managed")
+                  wait(lambda:window("Parent A") and window("Parent B"),"both exact owned parent records must be managed")
                   rp,rq=geometry(p),geometry(q)
                   assert rp[2:4]==[630,480] and rq[2:4]==[290,360],(rp,rq)
                   for kind,parent,before,expected_size in [(1,p,rp,[220,160]),(2,q,rq,[760,460]),(3,None,None,[240,150])]:
                       probe.stdin.write(f"{kind}\n"); probe.stdin.flush()
                       child=int(gets(probe.stdout))
-                      win=wait(lambda:window(child),"owned dialog/control did not become managed")
+                      name=["", "Owned small dialog", "Owned wide dialog", "Unparented dialog control"][kind]
+                      win=wait(lambda:window(name),"owned dialog/control did not become managed")
                       time.sleep(.25)
                       actual=geometry(child)
                       assert actual[2:4]==expected_size,actual
                       assert geometry(p)==rp and geometry(q)==rq,"opening a dialog must not move either parent"
                       if parent:
                           assert win["is_floating"],win
-                          par=window(parent)
-                          if "tags" in win and "tags" in par: assert win["tags"]==par["tags"],(win,par)
-                          if "monitor_num" in win and "monitor_num" in par: assert win["monitor_num"]==par["monitor_num"],(win,par)
+                          par=window("Parent A" if parent==p else "Parent B")
+                          assert (win["tags"],win["monitor"])==(par["tags"],par["monitor"]),(win,par)
                           x,y,w,h,border=actual
                           px,py,pw,ph,pb=before
                           # XTranslateCoordinates and JWM differ by at most border thickness.
