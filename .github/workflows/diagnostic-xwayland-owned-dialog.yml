@@ -40,12 +40,20 @@ jobs:
           before='        del native["DISPLAY"]\n'
           assert text.count(before)==1
           injection=r"""        import selectors
+                  # The winit backend does not implement compositor_xwayland_status.
+                  # Use its readiness event from this compositor's private process log.
                   def ready_xwayland():
-                      status=jwm_query("get_xwayland_status")
-                      return status if status.get("available") and status.get("wm_ready") and status.get("display") else None
-                  xwayland=bounded(ready_xwayland,"exact nested XWayland display")
-                  xdisplay=xwayland["display"]
-                  assert re.fullmatch(r":\d+",xdisplay) and xdisplay!=env["DISPLAY"], (xwayland,env["DISPLAY"])
+                      assert compositor.poll() is None, "nested compositor exited before XWayland"
+                      log.flush()
+                      lines=Path(log.name).read_text(errors="replace").splitlines()
+                      displays=[m.group(1) for line in lines if
+                                (m:=re.search(r"\[nested-xwayland\] ready on DISPLAY=(:\d+)\s*$",line))]
+                      assert len(displays)<=1,displays
+                      return displays[0] if displays else None
+                  xdisplay=bounded(ready_xwayland,"exact nested XWayland display from owned process")
+                  assert xdisplay!=env["DISPLAY"], (xdisplay,env["DISPLAY"])
+                  assert Path(f"/tmp/.X11-unix/X{xdisplay[1:]}").is_socket(),xdisplay
+                  print(f"Owned nested XWayland is {xdisplay}; outer Xvfb is {env['DISPLAY']}",flush=True)
                   client_env=dict(native,DISPLAY=xdisplay)
                   client_env.pop("WAYLAND_DISPLAY")
                   fixture=Path(args.grid_wheel_test)
