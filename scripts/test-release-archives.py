@@ -86,6 +86,14 @@ def verify_files_default(destination, stable_paths, work, run):
     assert installed == files_paths, f"incomplete Files payload: {files_paths - installed}"
 
     prefix = destination / "usr/local"
+    # The additional launcher is not a folder handler. Older archives without it
+    # remain valid, but a packaged launcher must not claim a default association.
+    knowledge_id = "org.jwm.Files.Knowledge.desktop"
+    knowledge_path = f"usr/local/share/applications/{knowledge_id}"
+    if knowledge_path in stable_paths:
+        shortcut = (prefix / "share/applications" / knowledge_id).read_text(encoding="utf-8")
+        assert "Exec=jwm-files --knowledge" in shortcut.splitlines()
+        assert not any(line.startswith(("MimeType=", "DBusActivatable=")) for line in shortcut.splitlines())
     profile = work / "files-default"
     for name in ("config", "data/applications", "system-config", "system-data", "state", "cache", "runtime"):
         (profile / name).mkdir(mode=0o700, parents=True)
