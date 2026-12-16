@@ -33,8 +33,14 @@ impl DesktopClock {
         environment.apply(&mut command);
         crate::external_command::unblock_sigchld_in_child(&mut command);
         match command.spawn() {
-            Ok(child) => Some(Self(child)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(child) => {
+                log::info!("[desktop clock] launched on {toolkit} (pid {})", child.id());
+                Some(Self(child))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                log::info!("[desktop clock] skipped: jwm-desktop-clock not found on PATH");
+                None
+            }
             Err(error) => {
                 log::warn!("[desktop clock] unable to start optional widget: {error}");
                 None
@@ -50,11 +56,11 @@ impl Drop for DesktopClock {
     }
 }
 
-pub(super) struct SessionClock {
+pub(crate) struct SessionClock {
     _child: Option<DesktopClock>,
 }
 
-pub(super) fn start(backend: &str) -> SessionClock {
+pub(crate) fn start(backend: &str) -> SessionClock {
     SessionClock {
         _child: DesktopClock::start(backend),
     }

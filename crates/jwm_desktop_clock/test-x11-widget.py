@@ -58,8 +58,16 @@ def run(binary):
                     with Image.open(BytesIO(result.stdout)) as image:
                         image = image.convert("RGB")
                         assert image.size == (460, 261), image.size
-                        blue = sum(b > 90 and b > r + 35 for r, g, b in image.crop((30, 40, 430, 150)).getdata())
-                    if blue <= 2000:
+                        # The transparent face uses white digits with a dark
+                        # shadow. Check both time positions and the blue timer.
+                        def bright_digits(left, right):
+                            part = image.crop((left, 65, right, 169))
+                            return sum(min(rgb) > 210 for rgb in part.getdata())
+
+                        timer = image.crop((174, 186, 286, 228))
+                        blue = sum(b > 100 and b > r + 35 for r, g, b in timer.getdata())
+                        painted = min(bright_digits(50, 212), bright_digits(248, 410)) > 1000
+                    if not painted or blue <= 1200:
                         return False
                     # Check the settled first frame, not the instant between GTK
                     # mapping and the ensuing no-input hint write.

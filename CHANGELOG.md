@@ -5,6 +5,22 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Desktop clock
+
+- Show the clock on every monitor. Each view follows its output and shares
+  the same controls and reminders, including after reconnecting a display.
+- Set the location, countdown and alarm from the clock. The widget previews
+  sunrise and sunset offline, supports pause and resume, and remembers
+  recurring alarms, five-minute snoozes and countdowns across JWM restarts.
+
+- The clock now uses Shell Hub colors and defaults to a transparent background.
+  Right-click to switch to Liquid Glass without interrupting a countdown.
+- An X11 restart with the clock running now completes the window handoff
+  before closing the widget. The new JWM starts it with its saved background.
+- The full source installer now builds the clock when its dependencies are
+  available. The widget works with Ubuntu 22.04's GLib, starts even when
+  inotify instances run out and stays behind unfocused X11 windows.
+
 ### Files
 
 - Run `jwm-files-default launch-status` to compare the running Files and

@@ -45,6 +45,11 @@ fn blend_color(base: [f32; 4], highlight: [f32; 4], weight: f32) -> [f32; 4] {
     }
 }
 
+// Only the resident clock advertises these classes. Its standalone window
+// keeps its normal application frame. See jwm_desktop_clock/desktop.c.
+pub(crate) const CLOCK_CLEAR: &str = "jwm-desktop-clock-transparent";
+pub(crate) const CLOCK_GLASS: &str = "jwm-desktop-clock-glass";
+
 /// Whether a window takes part in ordinary compositor borders — both in the
 /// count that decides whether any client ring is drawn and as a candidate
 /// for a border. A lone counted client still gets all four sides.
@@ -59,7 +64,7 @@ pub(crate) fn counts_for_smart_borders(
     status_bar_name: &str,
     is_or: bool,
 ) -> bool {
-    if is_or {
+    if is_or || matches!(class_name, CLOCK_CLEAR | CLOCK_GLASS) {
         return false;
     }
     // No configured bar means no window is the bar; an empty needle would
@@ -202,6 +207,9 @@ mod tests {
         // A lone tiled client still counts; IME popups, the bar, and other
         // override-redirect overlays do not — they never take a ring.
         assert!(counts_for_smart_borders("Alacritty", "jwm-bar", false));
+        assert!(counts_for_smart_borders("jwm-desktop-clock", "", false));
+        assert!(!counts_for_smart_borders(super::CLOCK_CLEAR, "", false));
+        assert!(!counts_for_smart_borders(super::CLOCK_GLASS, "", false));
         assert!(!counts_for_smart_borders("fcitx", "jwm-bar", true));
         assert!(!counts_for_smart_borders("jwm-bar", "jwm-bar", false));
         assert!(!counts_for_smart_borders("xbar-jwm-bar", "jwm-bar", false));

@@ -936,6 +936,9 @@ pub fn run_with_context(
         if options.benchmark.is_none() {
             jwm.start_files_session_defaults(&*backend);
         }
+        // The X11 widget is a managed window. Keep it alive through exit
+        // preflight and any cancelled restart that re-enters the event loop.
+        let desktop_clock = crate::jwm::desktop_clock::start(&jwm.runtime_backend);
 
         // Exit preparation is fail-closed. Keep this JWM and its ClientKeys
         // alive when either restart identity encoding or the bounded
@@ -1060,6 +1063,9 @@ pub fn run_with_context(
             )
         };
 
+        // Release the widget after the last X11 handoff operation, before
+        // exec replaces this process without running its destructors.
+        drop(desktop_clock);
         if restarting {
             info!("[application] restarting via exec");
             let (handoff, payload) = prepared_scratchpad_handoff

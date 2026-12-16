@@ -892,9 +892,9 @@ impl Jwm {
                 // fallback remains managed.
                 warn!("[manage] could not iconify adopted client {win:?}: {error}");
             }
-        } else if placed_by_restart {
-            // Initial adoption is not a newly launched app. Never reveal an
-            // off-view tag or steal focus while rebuilding the saved desktop.
+        } else if placed_by_restart || self.state.clients[client_key].state.is_desktop {
+            // Neither restart adoption nor mapping a desktop surface should
+            // change focus or replace the selection on another output.
             let monitor = self
                 .state
                 .clients
@@ -1806,11 +1806,17 @@ impl Jwm {
         // can make geometric fallback reservations count the same edge twice.
         // Window types are authoritative here: initial adoption sets is_dock
         // later, after this placement pass.
-        if backend
-            .property_ops()
-            .get_window_types(win)
-            .contains(&WindowType::Dock)
-        {
+        let types = backend.property_ops().get_window_types(win);
+        if types.contains(&WindowType::Dock) {
+            return;
+        }
+        // X11 desktop widgets position themselves before MapWindow. Assign
+        // their actual output before attachment instead of clamping every
+        // widget into the selected monitor's work area.
+        if types.contains(&WindowType::Desktop) && backend.capabilities().supports_client_list {
+            if let Some(output) = self.monitor_for_client_drop(client_key) {
+                self.state.clients[client_key].mon = Some(output);
+            }
             return;
         }
 
@@ -6255,6 +6261,48 @@ mod unmanage_minimized_tests {
         )
         .unwrap();
         jwm.wintoclient(window).expect("window managed")
+    }
+
+    #[test]
+    fn desktop_windows_keep_their_own_output_and_leave_both_selections_alone() {
+        let mut backend = ClientSpyBackend::new();
+        backend.supports_client_list = true;
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        jwm.add_monitor(second_output());
+        let first = jwm.state.monitor_order[0];
+        let second = jwm.state.monitor_order[1];
+        jwm.switch_to_monitor(&mut backend, second).unwrap();
+        let right = manage_window(&mut jwm, &mut backend, 0x6701);
+        jwm.switch_to_monitor(&mut backend, first).unwrap();
+        let left = manage_window(&mut jwm, &mut backend, 0x6702);
+        for (id, x, output) in [(0x6703, 1372, first), (0x6704, 3292, second)] {
+            let win = WindowId::from_raw(id);
+            backend
+                .property_ops
+                .popup_properties
+                .lock()
+                .unwrap()
+                .insert(win, (WindowType::Desktop, None));
+            jwm.manage(
+                &mut backend,
+                win,
+                &Geometry {
+                    x,
+                    y: 76,
+                    w: 460,
+                    h: 261,
+                    border: 0,
+                },
+            )
+            .unwrap();
+            let widget = &jwm.state.clients[jwm.wintoclient(win).unwrap()];
+            assert_eq!(widget.mon, Some(output));
+            assert_eq!((widget.geometry.x, widget.geometry.y), (x, 76));
+            assert!(widget.state.is_desktop);
+            assert_eq!(jwm.state.sel_mon, Some(first));
+            assert_eq!(jwm.state.monitors[first].sel, Some(left));
+            assert_eq!(jwm.state.monitors[second].sel, Some(right));
+        }
     }
 
     #[test]
