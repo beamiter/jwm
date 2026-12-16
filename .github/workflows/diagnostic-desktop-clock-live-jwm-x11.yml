@@ -1,0 +1,143 @@
+name: Desktop clock actual JWM X11 focus
+on:
+  push:
+    branches: ['diagnostic/desktop-clock-live-jwm-x11-1c863a8']
+permissions:
+  contents: read
+jobs:
+  x11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      LP_NUM_THREADS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Install build and isolated X11 dependencies
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libicu-dev libx11-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev \
+            libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev xauth xvfb xterm xdotool x11-utils dbus-x11
+      - name: Build exact JWM and test resident clock focus and shutdown
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '1c863a845d51742617ffd2e4925de0018901e77d'
+          test -z "$(git diff --name-only HEAD^ HEAD -- crates src)"
+          make -C crates/jwm_desktop_clock
+          cargo build --locked --no-default-features --features backend-x11rb --bin jwm --bin jwm-tool
+          export JWM_TEST_WORKTREE="$PWD"
+          export JWM_CLOCK_LOG_EXPORT="$RUNNER_TEMP"
+          cat > "$RUNNER_TEMP/probe.py" <<'PY'
+          import json, os, pathlib, re, subprocess, tempfile, time
+          tree=pathlib.Path(os.environ["JWM_TEST_WORKTREE"])
+          report=pathlib.Path(os.environ["JWM_CLOCK_LOG_EXPORT"])
+          clock=tree/"crates/jwm_desktop_clock/jwm-desktop-clock"
+          jwm=tree/"target/debug/jwm"
+          tool=tree/"target/debug/jwm-tool"
+          title="JWM 桌面时钟"
+          anchor="Owned terminal focus control"
+          with tempfile.TemporaryDirectory() as folder, (report/"jwm-clock-process.log").open("w") as log:
+              root=pathlib.Path(folder)
+              for child in ("home","config","data","state","cache","runtime"):
+                  (root/child).mkdir(mode=0o700)
+              env=dict(os.environ, HOME=str(root/"home"), XDG_CONFIG_HOME=str(root/"config"),
+                       XDG_DATA_HOME=str(root/"data"), XDG_STATE_HOME=str(root/"state"), XDG_CACHE_HOME=str(root/"cache"),
+                       XDG_RUNTIME_DIR=str(root/"runtime"), GTK_A11Y="none", GSETTINGS_BACKEND="memory", GSK_RENDERER="cairo",
+                       GDK_SCALE="1", PATH=str(clock.parent)+":"+os.environ["PATH"])
+              env.pop("JWM_DESKTOP_CLOCK",None)
+              env.pop("WAYLAND_DISPLAY",None)
+              def run(*a): return subprocess.check_output(a,text=True,env=env,stderr=subprocess.STDOUT,timeout=5).strip()
+              def wait(f,label):
+                  for _ in range(180):
+                      try:
+                          value=f()
+                          if value: return value
+                      except (subprocess.SubprocessError,OSError,ValueError,KeyError): pass
+                      time.sleep(.04)
+                  raise AssertionError(label)
+              def windows():
+                  response=json.loads(run(tool,"msg","get_windows","--raw"))
+                  assert response.get("success", True),response
+                  return response.get("data",response)
+              def exists(pid,name):
+                  try:
+                      output=run("xdotool","search","--onlyvisible","--pid",str(pid),"--name","^"+re.escape(name)+"$")
+                  except subprocess.CalledProcessError:
+                      return None
+                  ids=output.splitlines()
+                  assert len(ids)==1,ids
+                  return ids[0]
+              def strict_child(pid):
+                  try:
+                      path=pathlib.Path("/proc")/str(pid)/"exe"
+                      return path.resolve(strict=True)==clock
+                  except OSError:
+                      return False
+              run(jwm,"--backend","x11rb","--gen-config")
+              cfg=root/"config/jwm/config_x11.toml"
+              cfg.write_text(cfg.read_text().replace("show_bar = true","show_bar = false").replace('wallpaper_effect = "daily"','wallpaper_effect = "none"'))
+              wm=subprocess.Popen([jwm,"--backend","x11rb"],env=env,stdout=log,stderr=log)
+              term=None
+              child=None
+              try:
+                  wait(lambda: json.loads(run(tool,"msg","get_monitors","--raw")).get("success"),"JWM IPC ready")
+                  def pid_of_child():
+                      if wm.poll() is not None: raise AssertionError("JWM exited")
+                      p=pathlib.Path(f"/proc/{wm.pid}/task/{wm.pid}/children")
+                      pids=[int(x) for x in p.read_text().split() if strict_child(int(x))]
+                      assert len(pids)<=1,pids
+                      return pids[0] if pids else None
+                  child=wait(pid_of_child,"clock should autostart as exact JWM child")
+                  clock_ref=wait(lambda:exists(child,title),"clock appeared by default")
+                  hint=run("xprop","-id",clock_ref,"WM_HINTS","_NET_WM_WINDOW_TYPE")
+                  assert "_NET_WM_WINDOW_TYPE_DESKTOP" in hint,hint
+                  print("JWM_CLOCK default_child=true wm_hint_accepts_input="+str("input focus: True" in hint),flush=True)
+                  term=subprocess.Popen(["xterm","-T",anchor],env=env,stdout=log,stderr=log)
+                  term_ref=wait(lambda:exists(term.pid,anchor),"terminal control mapped")
+                  def term_focused():
+                      targets=[w for w in windows() if w.get("pid")==term.pid and w.get("name")==anchor]
+                      assert len(targets)<=1,targets
+                      return targets and targets[0].get("is_focused") and run("xdotool","getwindowfocus")==term_ref
+                  wait(term_focused,"terminal control gets real JWM focus")
+                  for cycle in range(3):
+                      run(clock,"--desktop-disable")
+                      wait(lambda:not exists(child,title),"clock disabled while helper stays")
+                      assert strict_child(child) and term_focused(), (cycle,windows())
+                      run(clock,"--desktop-enable")
+                      new=wait(lambda:exists(child,title),"clock re-enabled on same helper")
+                      assert new!=clock_ref,(new,clock_ref)
+                      for _ in range(12):
+                          assert term_focused(),(cycle,windows(),run("xdotool","getwindowfocus"))
+                          time.sleep(.04)
+                      clock_ref=new
+                      print(f"JWM_CLOCK cycle={cycle} remap_preserved_native_focus=true",flush=True)
+                  run(tool,"quit")
+                  wm.wait(timeout=8)
+                  wait(lambda:not strict_child(child),"clock child did not stop with JWM")
+                  print("JWM_CLOCK child_cleaned_after_graceful_jwm_exit=true",flush=True)
+              finally:
+                  for p in (term,wm):
+                      if p and p.poll() is None:
+                          p.terminate()
+                          try: p.wait(timeout=3)
+                          except subprocess.TimeoutExpired: p.kill(); p.wait(timeout=3)
+                  if child and strict_child(child):
+                      os.kill(child,15)
+          PY
+          timeout 50s dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' \
+            python3 "$RUNNER_TEMP/probe.py" | tee "$RUNNER_TEMP/jwm-clock-receipt.log"
+          test "$(grep -c '^JWM_CLOCK' "$RUNNER_TEMP/jwm-clock-receipt.log")" -eq 5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: desktop-clock-jwm-focus-receipts
+          path: ${{ runner.temp }}/jwm-clock-*.log
+          if-no-files-found: warn
