@@ -1,4 +1,4 @@
-name: Diagnostic JWM and Ubuntu Mutter X11 dialog placement
+name: Diagnostic X11 real GTK Save As on JWM and Mutter
 on:
   push:
     branches: ['diagnostic/x11-parent-placement-mutter-baseline-dec16']
@@ -28,7 +28,7 @@ jobs:
             libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev \
             libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev \
             libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev xauth xvfb xterm xdotool x11-utils dbus-x11 mutter
+            libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev xauth xvfb xterm xdotool x11-utils dbus-x11 mutter python3-gi python3-gi-cairo gir1.2-gtk-4.0
           dpkg-query -W mutter xserver-xorg-core xvfb > "$out/packages.txt" || test -s "$out/packages.txt"
           mutter --version >> "$out/packages.txt"
           export CARGO_PROFILE_DEV_DEBUG=0
@@ -83,6 +83,99 @@ jobs:
           }
           C
           cc -std=c17 -Wall -Wextra -Werror "$out/fixture.c" -lX11 -o "$out/fixture"
+          cat >"$out/gtk.py" <<'GTKPY'
+          import json,sys
+          from pathlib import Path
+          def run_gtk(folder):
+              import gi
+              gi.require_version("Gtk","4.0")
+              gi.require_foreign("cairo")
+              from gi.repository import Gtk,Gio,GLib
+              app=Gtk.Application(application_id="org.jwm.PrivateDrmDialogProbe")
+              state=Path(folder)
+              active=[]
+              def activate(app):
+                  p=Gtk.ApplicationWindow(application=app,title="DRM dialog parent "+state.name)
+                  p.set_default_size(600,420)
+                  box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8)
+                  other=Gtk.Entry()
+                  other.set_text("unrelated")
+                  entry=Gtk.Entry()
+                  entry.set_text("original")
+                  box.append(other)
+                  box.append(entry)
+                  p.set_child(box)
+                  def record():
+                      (state/"fields.json.tmp").write_text(json.dumps([other.get_text(),entry.get_text()]))
+                      (state/"fields.json.tmp").replace(state/"fields.json")
+                  other.connect("changed",lambda _widget:record())
+                  entry.connect("changed",lambda _widget:record())
+                  record()
+                  def create_when_requested(_entry):
+                      if active: return
+                      phase="save" if (state/"cancelled").exists() else "cancel"
+                      (state/f"{phase}-activated").write_text("second field received keyboard Enter\n")
+                      child=Gtk.FileChooserDialog(title="DRM GTK Save As "+state.name,transient_for=p,
+                                                 modal=True,action=Gtk.FileChooserAction.SAVE)
+                      child.set_application(app)
+                      child.set_default_size(640,520)
+                      child.add_button("_Cancel",Gtk.ResponseType.CANCEL)
+                      save=child.add_button("_Save",Gtk.ResponseType.ACCEPT)
+                      child.set_default_response(Gtk.ResponseType.ACCEPT)
+                      target=state/"save-target"/"picked-demo.txt"
+                      child.set_current_folder(Gio.File.new_for_path(str(target.parent)))
+                      child.set_current_name(target.name)
+                      area=Gtk.DrawingArea()
+                      area.set_content_height(72)
+                      def paint(_widget,cr,_w,_h):
+                          cr.set_source_rgb(0.96,0.03,0.68)
+                          cr.paint()
+                      area.set_draw_func(paint)
+                      child.get_content_area().prepend(area)
+                      def response(dialog,result):
+                          if result==Gtk.ResponseType.ACCEPT:
+                              picked=dialog.get_file()
+                              chosen=Path(picked.get_path()) if picked and picked.get_path() else None
+                              (state/"chosen-path").write_text(str(chosen))
+                              if phase=="save" and chosen==target:
+                                  with target.open("xb") as stream:
+                                      stream.write(b"JWM synthetic Save As witness\n")
+                                  (state/"saved").touch()
+                              else:
+                                  (state/"unexpected-response").write_text(f"{phase}:{result}:{chosen}")
+                          elif result in (Gtk.ResponseType.CANCEL,Gtk.ResponseType.DELETE_EVENT,Gtk.ResponseType.CLOSE) and phase=="cancel":
+                              (state/"cancelled").touch()
+                          else:
+                              (state/"unexpected-response").write_text(f"{phase}:{result}")
+                          active.clear()
+                          dialog.destroy()
+                      child.connect("response",response)
+                      active.append(child)
+                      child.present()
+                      if phase=="save":
+                          def focus_save():
+                              if not active: return False
+                              selected=child.get_file()
+                              if selected is None or selected.get_path()!=str(target) or not save.get_sensitive():
+                                  return True
+                              save.grab_focus()
+                              (state/"save-ready").touch()
+                              return False
+                          GLib.timeout_add(40,focus_save)
+                  def close_when_requested():
+                      if (state/"exit").exists():
+                          app.quit()
+                          return False
+                      return True
+                  entry.connect("activate",create_when_requested)
+                  p.present()
+                  entry.grab_focus()
+                  entry.set_position(-1)
+                  GLib.timeout_add(50,close_when_requested)
+              app.connect("activate",activate)
+              return app.run([sys.argv[0]])
+          raise SystemExit(run_gtk(sys.argv[1]))
+          GTKPY
           cat >"$out/probe.py" <<'PY'
           import json, os, pathlib, re, selectors, subprocess, sys, tempfile, time
           product,fixture,output=map(pathlib.Path,sys.argv[1:4])
@@ -175,6 +268,52 @@ jobs:
                   app.stdin.write("0\n")
                   app.stdin.flush()
                   assert app.wait(timeout=5)==0
+                  appdir=root/"gtk-state"
+                  appdir.mkdir()
+                  (appdir/"save-target").mkdir()
+                  app=subprocess.Popen(["/usr/bin/python3",str(output.parent/"gtk.py"),str(appdir)],
+                                       env=dict(env,GDK_BACKEND="x11",GSK_RENDERER="cairo",GTK_A11Y="none"),
+                                       stdout=log,stderr=log)
+                  def xid_for(title):
+                      hits=run("xdotool","search","--onlyvisible","--pid",str(app.pid),"--name","^"+title+"$")
+                      ids=[int(l) for l in hits.splitlines()]
+                      return ids[0] if len(ids)==1 and client(ids[0]) else None
+                  def gtk_key(key):
+                      run("xdotool","key","--clearmodifiers",key)
+                  parent=wait(lambda:xid_for("DRM dialog parent gtk-state"),"real GTK parent was not mapped")
+                  run("xdotool","windowactivate","--sync",str(parent))
+                  time.sleep(.3)
+                  stable_parent=geom(parent)
+                  gtk_key("Return")
+                  wait((appdir/"cancel-activated").is_file,"Enter did not reach original GTK entry")
+                  chooser=wait(lambda:xid_for("DRM GTK Save As gtk-state"),"real GTK chooser was not mapped")
+                  time.sleep(.5)
+                  shape=geom(chooser)
+                  assert hex(parent) in run("xprop","-id",str(chooser),"WM_TRANSIENT_FOR")
+                  assert geom(parent)==stable_parent,("real GTK owner moved",stable_parent,geom(parent))
+                  gtk_key("Escape")
+                  wait((appdir/"cancelled").is_file,"Escape did not cancel real GTK chooser")
+                  wait(lambda:run("xdotool","getactivewindow").strip()==str(parent),"owner did not regain focus")
+                  target=appdir/"save-target"/"picked-demo.txt"
+                  assert not target.exists(),"Escape wrote a file"
+                  gtk_key("z")
+                  wait(lambda:json.loads((appdir/"fields.json").read_text())==["unrelated","originalz"],
+                       "after Escape, real Z did not reach original field")
+                  gtk_key("Return")
+                  wait((appdir/"save-activated").is_file,"second Enter did not reopen chooser")
+                  wait((appdir/"save-ready").is_file,"real GTK Save button never became ready")
+                  gtk_key("Return")
+                  wait((appdir/"saved").is_file,"real GTK Save did not commit the synthetic file")
+                  assert target.read_bytes()==b"JWM synthetic Save As witness\n"
+                  assert not (appdir/"unexpected-response").exists()
+                  px,py,pw,ph,_=stable_parent
+                  x,y,w,h,_=shape
+                  print("GTK_SAVE_AS_COMPARISON",json.dumps({"wm":mode,"parent":stable_parent,
+                        "child":shape,"center_delta":[x+w/2-(px+pw/2),y+h/2-(py+ph/2)],
+                        "normalized_center_delta":[(x+w/2-(px+pw/2))/pw,(y+h/2-(py+ph/2))/ph],
+                        "esc_no_write":True,"typed_back_in_original_field":True,"exact_file":True}),flush=True)
+                  (appdir/"exit").touch()
+                  assert app.wait(timeout=5)==0
               finally:
                   for child in [app,wm]:
                       if child and child.poll() is None:
@@ -182,13 +321,14 @@ jobs:
                           try: child.wait(timeout=5)
                           except subprocess.TimeoutExpired: child.kill(); child.wait(timeout=5)
           PY
-          python3 -m py_compile "$out/probe.py"
+          python3 -m py_compile "$out/probe.py" "$out/gtk.py"
           for mode in jwm mutter; do
             timeout 45s dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' \
               python3 "$out/probe.py" "$PWD/target/debug/jwm" "$out/fixture" "$out/$mode.log" "$mode" \
               | tee -a "$out/results.log"
           done
           test "$(grep -c '^WM_PLACEMENT ' "$out/results.log")" -eq 10
+          test "$(grep -c '^GTK_SAVE_AS_COMPARISON ' "$out/results.log")" -eq 2
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
