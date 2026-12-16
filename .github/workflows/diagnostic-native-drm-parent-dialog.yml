@@ -1,4 +1,4 @@
-name: Master Wayland modeless parent pointer click
+name: Master Wayland actual pointer focus on the original entry
 on:
   push:
     branches: ['diagnostic/native-drm-parent-dialog-dec16']
@@ -148,9 +148,26 @@ jobs:
                   gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
                   def clicked(_gesture,_presses,x,y):
                       (state/"native-parent-click.json").write_text(json.dumps([x,y]))
-                      entry.grab_focus()
                   gesture.connect("pressed",clicked)
                   p.add_controller(gesture)
+                  keys=Gtk.EventControllerKey.new()
+                  keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                  def observe_key(_keys,sym,_code,_mods):
+                      focus=p.get_focus()
+                      with (state/"parent-key-route.jsonl").open("a") as out:
+                          out.write(json.dumps({"sym":Gdk.keyval_name(sym),"active":p.is_active(),
+                                    "inside_original_entry":bool(focus and (focus==entry or focus.is_ancestor(entry)))})+"\n")
+                      return False
+                  keys.connect("key-pressed",observe_key)
+                  p.add_controller(keys)
+                  def record_bounds():
+                      valid,bounds=entry.compute_bounds(p)
+                      if valid and bounds.get_height()>18:
+                          (state/"original-entry-geometry.json").write_text(json.dumps(
+                              [bounds.get_x(),bounds.get_y(),bounds.get_width(),bounds.get_height()]))
+                          return False
+                      return True
+                  GLib.timeout_add(80,record_bounds)
                   entry.connect("activate",create_when_requested)
                   p.present()
                   entry.grab_focus()
@@ -389,6 +406,20 @@ jobs:
                               candidate=[x,y]
                               break
                       assert candidate, "no verified native pointer in the parent's safe exposed region"
+                      bx,by,bw,bh=json.loads((folder/"original-entry-geometry.json").read_text())
+                      target=(bx+min(240,bw*.5),by+bh*.5)
+                      for _ in range(18):
+                          cur_x,cur_y=candidate
+                          if bx+95<=cur_x<=bx+bw-12 and by+5<=cur_y<=by+bh-5: break
+                          ox,oy=target[0]-cur_x,target[1]-cur_y
+                          dx=round(max(-82,min(82,ox*.57)))
+                          dy=round(max(-82,min(82,oy*.57)))
+                          now=time.monotonic_ns()
+                          private_move(dx,dy)
+                          fresh=wait_value(lambda: (v[:2] if (v:=json.loads(motion_receipt.read_text()))[2]>=now else None),
+                                           "continued native movement did not reach original parent surface")
+                          candidate=fresh
+                      assert bx+95<=candidate[0]<=bx+bw-12 and by+5<=candidate[1]<=by+bh-5,(candidate,[bx,by,bw,bh])
                       private_input("click")
                       point=wait_value(lambda: json.loads((folder/"native-parent-click.json").read_text())
                                        if (folder/"native-parent-click.json").exists() else None,
@@ -400,6 +431,14 @@ jobs:
                                  "native mouse click focused the original parent while the tool remained open")
                       assert window(process.pid,child_title), "focusing parent closed its tool"
                       private_input("key X")
+                      key_route=folder/"parent-key-route.jsonl"
+                      def x_received():
+                          for raw in key_route.read_text().splitlines():
+                              row=json.loads(raw)
+                              if row["sym"]=="x": return row
+                          return None
+                      x_route=wait_value(x_received,"the physical X key was not routed to the parent")
+                      assert x_route["active"] and x_route["inside_original_entry"],x_route
                       wait_value(lambda:json.loads((folder/"fields.json").read_text())==["unrelated","originalx"],
                                  "real X typed into parent while the tool remains open")
                       time.sleep(.60)
