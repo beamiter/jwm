@@ -12,14 +12,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - run: bash scripts/ci-install-deps.sh build-essential libgtk-4-dev libicu-dev libx11-dev xauth xvfb xdotool xterm x11-utils dbus-x11
       - name: Verify isolated GTK clock and reversible settings
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '1c863a845d51742617ffd2e4925de0018901e77d'
-          test -z "$(git diff --name-only HEAD^ HEAD -- crates src)"
+          git merge-base --is-ancestor '1c863a845d51742617ffd2e4925de0018901e77d' HEAD
+          test -z "$(git diff --name-only '1c863a845d51742617ffd2e4925de0018901e77d' HEAD -- crates src)"
           make -C crates/jwm_desktop_clock check | tee "$RUNNER_TEMP/clock-make.log"
           root=$(mktemp -d "$RUNNER_TEMP/jwm-clock.XXXXX")
           install -dm700 "$root"/{home,state,config,cache,data,runtime}
@@ -65,7 +65,10 @@ jobs:
           printf 'CLOCK_X11 accepted_input_focus_hint=%s\n' "$focus_hint"
           test "$(xdotool getwindowfocus)" = "$term"
           xwininfo -id "$w" | tee "$XDG_STATE_HOME/geometry"
-          grep -Eq 'Width: +460          "$CLOCK_TEST_BIN" --desktop-disable
+          grep -Eq 'Width: +460$' "$XDG_STATE_HOME/geometry"
+          grep -Eq 'Height: +261$' "$XDG_STATE_HOME/geometry"
+          printf 'CLOCK_X11 desktop_role=true focus_preserved_without_wm=true\n'
+          "$CLOCK_TEST_BIN" --desktop-disable
           for _ in $(seq 1 100); do
             test -z "$(clock_window || true)" && break
             sleep .05
@@ -82,53 +85,6 @@ jobs:
           SH
           timeout 30s dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' bash "$root/probe.sh" | tee "$RUNNER_TEMP/clock-native-x11.log"
           test "$(grep -c '^CLOCK_X11' "$RUNNER_TEMP/clock-native-x11.log")" -eq 4
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: desktop-clock-x11-receipts
-          path: ${{ runner.temp }}/clock-*.log
-          if-no-files-found: warn
- "$XDG_STATE_HOME/geometry"
-          grep -Eq 'Height: +261          "$CLOCK_TEST_BIN" --desktop-disable
-          for _ in $(seq 1 100); do
-            test -z "$(clock_window || true)" && break
-            sleep .05
-          done
-          test -z "$(clock_window || true)"
-          test "$(xdotool getwindowfocus)" = "$term"
-          kill -0 "$clockpid"
-          "$CLOCK_TEST_BIN" --desktop-enable
-          restored=$(until_map)
-          test "$w" != "$restored"
-          test "$(xdotool getwindowfocus)" = "$term"
-          printf 'CLOCK_X11 disabled_unmapped_reenabled_same_resident_process\n'
-          SH
-          timeout 30s dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' bash "$root/probe.sh" | tee "$RUNNER_TEMP/clock-native-x11.log"
-          test "$(grep -c '^CLOCK_X11' "$RUNNER_TEMP/clock-native-x11.log")" -eq 3
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: desktop-clock-x11-receipts
-          path: ${{ runner.temp }}/clock-*.log
-          if-no-files-found: warn
- "$XDG_STATE_HOME/geometry"
-          printf 'CLOCK_X11 desktop_role=true focus_preserved_without_wm=true\n'
-          "$CLOCK_TEST_BIN" --desktop-disable
-          for _ in $(seq 1 100); do
-            test -z "$(clock_window || true)" && break
-            sleep .05
-          done
-          test -z "$(clock_window || true)"
-          test "$(xdotool getwindowfocus)" = "$term"
-          kill -0 "$clockpid"
-          "$CLOCK_TEST_BIN" --desktop-enable
-          restored=$(until_map)
-          test "$w" != "$restored"
-          test "$(xdotool getwindowfocus)" = "$term"
-          printf 'CLOCK_X11 disabled_unmapped_reenabled_same_resident_process\n'
-          SH
-          timeout 30s dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' bash "$root/probe.sh" | tee "$RUNNER_TEMP/clock-native-x11.log"
-          test "$(grep -c '^CLOCK_X11' "$RUNNER_TEMP/clock-native-x11.log")" -eq 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
