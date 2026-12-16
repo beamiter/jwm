@@ -1,0 +1,316 @@
+name: Verify Files Knowledge launch, scoped indexing and full-text search end-to-end
+on:
+  push:
+    branches: ['diag/knowledge-launcher-native-alt-r']
+    paths: ['.github/workflows/private-knowledge-launcher-native-alt-r.yml']
+permissions:
+  contents: read
+jobs:
+  owned-x11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Exercise separate Files and Knowledge entries with private X11 and MIME state
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD^)" = ed7636cf99709b0ca0276d3f952c0aa367ba53b1
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 9160928034b4d961621cfc3ff79d5e2b4bc4f7d9
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/private-knowledge-launcher-native-alt-r.yml'
+            bash scripts/ci-install-deps.sh \
+              build-essential \
+              pkg-config \
+              libglib2.0-dev \
+              libcairo2-dev \
+              libpango1.0-dev \
+              libasound2-dev \
+              libdbus-1-dev \
+              libudev-dev \
+              libinput-dev \
+              libseat-dev \
+              libdrm-dev \
+              libgbm-dev \
+              libegl1-mesa-dev \
+              libgl1-mesa-dev \
+              libwayland-dev \
+              libxkbcommon-dev libxkbcommon-x11-dev \
+              libx11-dev \
+              libx11-xcb-dev \
+              libxext-dev \
+              libxxf86vm-dev \
+              libxcb1-dev \
+              libxcb-composite0-dev \
+              libxcb-damage0-dev \
+              libxcb-present-dev \
+              libxcb-randr0-dev \
+              libxcb-shape0-dev \
+              libxcb-xfixes0-dev \
+              libxcursor-dev \
+              libxfixes-dev \
+              libxi-dev \
+              libxrandr-dev \
+              libxrender-dev \
+              xauth \
+              xwayland \
+              xserver-xephyr \
+              xdotool \
+              x11-xserver-utils \
+              x11-apps \
+              x11-utils \
+              python3-pil imagemagick \
+              dbus-daemon \
+              xvfb python3-gi libgl1-mesa-dri dbus-x11 fonts-dejavu-core fonts-noto-cjk desktop-file-utils libglib2.0-bin libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev python3-pyatspi at-spi2-core
+          proof="$RUNNER_TEMP/knowledge-native-alt-r"
+          mkdir "$proof"
+          cat > "$proof/drive.py" <<'PY'
+          import importlib.util,json,os,shutil,subprocess,sys,time
+          from pathlib import Path
+          repo=Path.cwd()
+          spec=importlib.util.spec_from_file_location("owned_desktop",repo/"eva/tests/desktop-ipc.py")
+          f=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(f)
+          proof=Path(sys.argv[2])
+          root=Path(sys.argv[3])
+          root.mkdir(mode=0o700)
+          wm=Path(sys.argv[1]).resolve(strict=True)
+          real_files=(repo/"crates/jwm_files/target/debug/jwm-files").resolve(strict=True)
+          env={k:os.environ[k] for k in ("PATH","LANG","LC_ALL","TZ","DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
+          for key,leaf in [("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_DATA_HOME","data"),
+                           ("XDG_CACHE_HOME","cache"),("XDG_STATE_HOME","state"),("XDG_RUNTIME_DIR","runtime"),
+                           ("XDG_DATA_DIRS","system-data"),("XDG_CONFIG_DIRS","system-config")]:
+              p=root/leaf;p.mkdir(mode=0o700);env[key]=str(p)
+          env.update(LIBGL_ALWAYS_SOFTWARE="1",JWM_COMPOSITOR_API="glx",WINIT_UNIX_BACKEND="x11",
+                     JWM_SOCKET=str(root/"runtime/jwm-ipc.sock"),GTK_USE_PORTAL="0",GDK_BACKEND="x11",GSK_RENDERER="cairo",GTK_A11Y="atspi",GIO_USE_VFS="local",
+                     DBUS_SYSTEM_BUS_ADDRESS="unix:path="+str(root/"no-system-bus"),
+                     JWM_OWNED_LAUNCH_RECEIPT=str(proof/"argv.txt"))
+          home=root/"home"
+          positive=home/"知识验收-proof.txt"
+          query="meadowquartzproof"
+          positive.write_text("Private pilot data only. This text contains "+query+" as a unique body marker.\n",encoding="utf-8")
+          (home/"decoy-never-match.txt").write_text("Private negative control. No shared unique marker.\n",encoding="utf-8")
+          appdir=root/"data/applications";appdir.mkdir(mode=0o700)
+          shutil.copyfile(repo/"crates/jwm_files/data/org.jwm.Files.desktop", appdir/"org.jwm.Files.desktop")
+          bin_dir=root/"bin";bin_dir.mkdir(mode=0o700)
+          record=bin_dir/"jwm-files"
+          env["JWM_REAL_FILES"]=str(real_files)
+          record.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$JWM_OWNED_LAUNCH_RECEIPT.tmp\"\nmv \"$JWM_OWNED_LAUNCH_RECEIPT.tmp\" \"$JWM_OWNED_LAUNCH_RECEIPT\"\nexec \"$JWM_REAL_FILES\" \"$@\"\n")
+          record.chmod(0o700)
+          env["PATH"]=str(bin_dir)+":"+str(real_files.parent)+":"+env["PATH"]
+          def gio(*argv):
+              return subprocess.check_output(["gio",*argv],env=env,timeout=5,text=True)
+          def cache():
+              subprocess.run(["update-desktop-database",str(appdir)],env=env,check=True,timeout=5)
+          cache()
+          gio("mime","inode/directory","org.jwm.Files.desktop")
+          before=gio("mime","inode/directory")
+          assert before.splitlines()[0].endswith("org.jwm.Files.desktop"),before
+          knowledge=appdir/"org.jwm.Files.Knowledge.desktop"
+          shutil.copyfile(repo/"crates/jwm_files/data/org.jwm.Files.Knowledge.desktop",knowledge)
+          subprocess.run(["desktop-file-validate",str(knowledge)],check=True,timeout=5)
+          cache()
+          assert gio("mime","inode/directory")==before
+          assert "org.jwm.Files.Knowledge.desktop" not in before
+          def snapshot_mime():
+              return {str(p.relative_to(root)):p.read_text() for p in root.rglob("mimeapps.list")}
+          mime_before=snapshot_mime()
+          assert mime_before,"private setting did not leave a persisted receipt"
+          (proof/"mime-before.txt").write_text(before)
+          (proof/"candidate.desktop").write_text(knowledge.read_text())
+          assert shutil.which("jwm-files",path=env["PATH"])==str(record)
+          config=root/"config/jwm";config.mkdir(mode=0o700)
+          subprocess.run([str(wm),"--backend","x11rb","--gen-config"],env=env,check=True,capture_output=True,timeout=30)
+          files=list(config.glob("config_*.toml"));assert files
+          for conf in files:
+              s=f.edit_setting(conf.read_text(),"status_bar","show_bar","false")
+              s=f.edit_setting(s,"behavior","compositor","true")
+              s=f.edit_setting(s,"desktop_shell","enabled","false",required=False)
+              conf.write_text(s)
+          def until(fn,what,seconds=12):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  try:
+                      if v:=fn(): return v
+                  except (OSError,RuntimeError,ValueError,subprocess.SubprocessError): pass
+                  time.sleep(.04)
+              raise AssertionError(what)
+          children=f.Children()
+          try:
+              env["DISPLAY"]=children.display("Xvfb",env,proof)
+              env["DISPLAY"]=children.display("Xephyr",env,proof)
+              os.environ.update({k:v for k,v in env.items() if k not in ("PATH","LANG","LC_ALL","TZ")})
+              import pyatspi
+              p=children.spawn([str(wm),"--backend","x11rb"],env,proof/"wm.log")
+              socket=Path(env["JWM_SOCKET"])
+              context=until(lambda:f.query(socket,"get_execution_context"),"private JWM socket",30)
+              assert p.poll() is None and context["windows_complete"] is True
+              pid=int(context["wm_pid"])
+              assert os.readlink(f"/proc/{pid}/exe")==str(wm)
+              def xdo(*args):
+                  return subprocess.check_output(["xdotool",*args],env=env,timeout=8)
+              def launch(label, argv):
+                  dest=proof/"argv.txt"
+                  dest.unlink(missing_ok=True)
+                  xdo("key","--clearmodifiers","alt+r")
+                  time.sleep(.7)
+                  xdo("type","--clearmodifiers","--delay","50",label)
+                  time.sleep(.35)
+                  xdo("key","--clearmodifiers","Return")
+                  observed=until(lambda:dest.read_text().splitlines(),f"native Alt+R failed: {label}")
+                  assert observed==argv,(label,observed,argv)
+                  return observed
+              def windows():
+                  listing=xdo("search","--onlyvisible","--name","^JWM Files").decode().splitlines()
+                  owned=[]
+                  for wid in listing:
+                      pid=int(xdo("getwindowpid",wid))
+                      try:
+                          if os.readlink(f"/proc/{pid}/exe")==str(real_files):
+                              owned.append((wid,pid))
+                      except OSError:
+                          pass
+                  return owned
+              def files_ui(expected_pids, find_name=None, find_role="push button"):
+                  out=[]
+                  matches=[]
+                  desktop=pyatspi.Registry.getDesktop(0)
+                  def walk(node, depth):
+                      if depth>14: return
+                      role=node.getRoleName()
+                      if node.name and node.getState().contains(pyatspi.STATE_SHOWING):
+                          out.append([role,node.name])
+                          if find_name is not None and node.name==find_name and role==find_role:
+                              matches.append(node)
+                      for k in range(min(node.childCount,120)):
+                          c=node.getChildAtIndex(k)
+                          if c is not None: walk(c,depth+1)
+                  for n in range(desktop.childCount):
+                      app=desktop.getChildAtIndex(n)
+                      if app is not None and app.get_process_id() in expected_pids:
+                          walk(app,0)
+                  return matches if find_name is not None else out
+              def capture_window(wid,name):
+                  subprocess.run(["import","-window",wid,str(proof/(name+".png"))],
+                                 env=env,check=True,timeout=6)
+              normal=launch("apps: jwm files",["--"])
+              ordinary=until(windows,"no real JWM Files window")
+              ordinary_pids={p for _,p in ordinary}
+              base=until(lambda:files_ui(ordinary_pids),"ordinary visible GTK accessibility tree",20)
+              assert not any("选择当前目录作为来源" in v for _,v in base),base
+              (proof/"ordinary-tree.json").write_text(json.dumps(base,ensure_ascii=False))
+              capture_window(ordinary[0][0],"ordinary")
+              direct=launch("apps: jwm knowledge",["--knowledge"])
+              def knowledge_panel():
+                  ws=windows()
+                  nodes=files_ui({p for _,p in ws})
+                  (proof/"knowledge-last-tree.json").write_text(json.dumps(nodes,ensure_ascii=False))
+                  if any("选择当前目录作为来源" in v for _,v in nodes) and any("先输入名称并新建知识空间" in v for _,v in nodes):
+                      return ws,nodes
+              scoped,nodes=until(knowledge_panel,"real Knowledge UI or first-use guidance was not visible",30)
+              assert ordinary_pids & {p for _,p in scoped},"ordinary Files instance disappeared"
+              def active_files_window():
+                  wid=xdo("getactivewindow").decode().strip()
+                  title=xdo("getwindowname",wid).decode().strip()
+                  pid=int(xdo("getwindowpid",wid))
+                  if title.startswith("JWM Files") and os.readlink(f"/proc/{pid}/exe")==str(real_files):
+                      return wid,pid,title
+              chosen,chosen_pid,chosen_title=until(active_files_window,"mapped/focused real Files window after Alt+R",15)
+              (proof/"knowledge-window.json").write_text(json.dumps({"window":chosen,"pid":chosen_pid,"title":chosen_title}))
+              assert chosen not in {w for w,_ in ordinary},(ordinary,chosen)
+              capture_window(chosen,"knowledge")
+              (proof/"knowledge-tree.json").write_text(json.dumps(nodes,ensure_ascii=False))
+              selected_pids={chosen_pid}
+              buttons=files_ui(selected_pids,"新建空间")
+              assert len(buttons)==1,buttons
+              button=buttons[0]
+              group=button.parent
+              writable=[]
+              for n in range(group.childCount):
+                  child=group.getChildAtIndex(n)
+                  if child is not None and child.getState().contains(pyatspi.STATE_EDITABLE):
+                      writable.append(child)
+              assert len(writable)==1,[(group.getChildAtIndex(n).getRoleName(),group.getChildAtIndex(n).name)
+                                        for n in range(group.childCount)]
+              assert writable[0].queryEditableText().setTextContents("Private Knowledge Pilot")
+              assert button.queryAction().doAction(0)
+              def missing_source():
+                  nodes=files_ui(selected_pids)
+                  (proof/"known-space-last-tree.json").write_text(json.dumps(nodes,ensure_ascii=False))
+                  return nodes if any("此空间还没有来源" in v or "当前空间尚无来源目录" in v for _,v in nodes) else None
+              ready=until(missing_source,"created private space did not show the add-source guidance")
+              (proof/"known-space-tree.json").write_text(json.dumps(ready,ensure_ascii=False))
+              capture_window(chosen,"known-space")
+              def visible_named(name,role="push button"):
+                  results=files_ui(selected_pids,name,role)
+                  return results[0] if len(results)==1 and results[0].getState().contains(pyatspi.STATE_SENSITIVE) else None
+              def invoke(name):
+                  node=until(lambda:visible_named(name),f"missing actionable {name}",25)
+                  assert node.queryAction().doAction(0),name
+              assert str(home) in chosen_title,(home,chosen_title)
+              invoke("选择当前目录作为来源…")
+              confirmation=files_ui(selected_pids)
+              (proof/"source-confirmation.json").write_text(json.dumps(confirmation,ensure_ascii=False))
+              invoke("加入空间并建立索引")
+              def indexed():
+                  current=files_ui(selected_pids)
+                  (proof/"index-last-tree.json").write_text(json.dumps(current,ensure_ascii=False))
+                  if any("来源已就绪" in v or "知识库索引已完成" in v for _,v in current):
+                      return current
+              idx=until(indexed,"selected private directory did not reach ready state",50)
+              (proof/"indexed-tree.json").write_text(json.dumps(idx,ensure_ascii=False))
+              time.sleep(.35)
+              query_entry=until(lambda:visible_named("搜索知识空间中的资料","text"),"text-search field")
+              assert query_entry.queryComponent().grabFocus()
+              until(lambda:query_entry.getState().contains(pyatspi.STATE_FOCUSED),"search field did not get native focus")
+              assert xdo("getactivewindow").decode().strip()==chosen
+              xdo("key","--clearmodifiers","ctrl+a")
+              xdo("type","--clearmodifiers","--delay","25",query)
+              observed=until(lambda:(v if (v:=query_entry.queryText().getText(0,-1))==query else None),
+                             "physical keyboard text did not reach search field")
+              (proof/"actual-query-input.txt").write_text(observed)
+              xdo("key","--clearmodifiers","Return")
+              time.sleep(.2)
+              capture_window(chosen,"query-submitted")
+              def exact_query_hit():
+                  current=files_ui(selected_pids)
+                  (proof/"query-last-tree.json").write_text(json.dumps(current,ensure_ascii=False))
+                  if any("知识验收-proof" in v for _,v in current) and any("正文" in v and "命中" in v for _,v in current) and not any("decoy-never-match" in v for _,v in current):
+                      return current
+              try:
+                  hits=until(exact_query_hit,"expected body evidence and isolated hit were not shown",35)
+              except AssertionError:
+                  capture_window(chosen,"query-unexpected")
+                  (proof/"query-final-input.txt").write_text(query_entry.queryText().getText(0,-1))
+                  raise
+              (proof/"query-tree.json").write_text(json.dumps(hits,ensure_ascii=False))
+              capture_window(chosen,"query-result")
+              assert positive.read_text(encoding="utf-8").endswith(query+" as a unique body marker.\n")
+              assert snapshot_mime()==mime_before,"launch rewrote private MIME transaction"
+              assert gio("mime","inode/directory")==before
+              result={"native_alt_r":True,"ordinary_files_argv":normal,"direct_knowledge_argv":direct,
+                      "default_manager":"org.jwm.Files.desktop","mime_bytes_unchanged":True,
+                      "configured_backend":"x11rb","synthetic_executable":False,"gtk_knowledge_first_use_visible":True,"private_space_creation_and_add_source_guide":True,
+                        "private_source_confirmed_and_indexed":True,"unique_body_only_query_hit":True,"used_user_desktop":False}
+              (proof/"result.json").write_text(json.dumps(result,indent=2)+"\n")
+              print("native JWM direct Knowledge pilot passed; original Files MIME association unchanged")
+          finally:
+              children.close()
+          PY
+          printf 'candidate=%s\n' "$(git rev-parse HEAD^)" > "$proof/identity.txt"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features --features backend-x11rb --bin jwm 2>&1 | tee "$proof/build.log"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path crates/jwm_files/Cargo.toml --bins 2>&1 | tee "$proof/files-build.log"
+          sha256sum target/debug/jwm crates/jwm_files/target/debug/jwm-files crates/jwm_files/data/org.jwm.Files*.desktop >> "$proof/identity.txt"
+          env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DBUS_SESSION_BUS_ADDRESS -u XAUTHORITY dbus-run-session -- /usr/bin/python3 "$proof/drive.py" target/debug/jwm "$proof" "$RUNNER_TEMP/owned-launch-root" 2>&1 | tee "$proof/launch.log"
+          grep -F "native JWM direct Knowledge pilot passed; original Files MIME association unchanged" "$proof/launch.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: knowledge-native-shortcut-pilot
+          path: ${{ runner.temp }}/knowledge-native-alt-r/
+          if-no-files-found: ignore
+          retention-days: 5
