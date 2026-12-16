@@ -1,5 +1,6 @@
 // Config rule lookups, VRR, monitor, blur quality
 use super::*;
+use crate::backend::compositor_common::border_style::CLOCK_CLEAR;
 use crate::backend::compositor_common::rules as common_rules;
 use glow::HasContext;
 use std::collections::HashMap;
@@ -54,10 +55,13 @@ fn shell_owns_backdrop(
     class_name: &str,
     status_bar_name: &str,
 ) -> bool {
-    four_edge
-        && has_rgba
-        && !status_bar_name.is_empty()
-        && (class_name == status_bar_name || class_name.contains(status_bar_name))
+    // A rectangular blur behind clear clock pixels would leave a visible
+    // patch of wallpaper even though the client draws no panel there.
+    has_rgba
+        && (class_name == CLOCK_CLEAR
+            || (four_edge
+                && !status_bar_name.is_empty()
+                && (class_name == status_bar_name || class_name.contains(status_bar_name))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,6 +768,25 @@ mod tests {
     use super::{
         blur_cache_matches, blur_status_snapshot, shell_owns_backdrop, temporal_cache_matches,
     };
+
+    #[test]
+    fn only_the_clear_desktop_clock_opts_out_of_backdrop_blur() {
+        for edges in [true, false] {
+            assert!(shell_owns_backdrop(
+                edges,
+                true,
+                "jwm-desktop-clock-transparent",
+                ""
+            ));
+            assert!(!shell_owns_backdrop(
+                edges,
+                true,
+                "jwm-desktop-clock-glass",
+                ""
+            ));
+            assert!(!shell_owns_backdrop(edges, true, "jwm-desktop-clock", ""));
+        }
+    }
 
     #[test]
     fn four_panel_argb_sheets_keep_ownership_of_their_rounded_backdrop() {

@@ -173,6 +173,16 @@ a changed JWM-specific file is backed up as `jwm-mimeapps.list.bak`. Both X11
 and Wayland session entries set `XDG_CURRENT_DESKTOP=jwm`; log out and select
 the updated JWM session after installing if your current session lacks it.
 
+The full source installer builds [JWM Desktop Clock](crates/jwm_desktop_clock/README.md)
+when the GTK4, X11, JSON-GLib and ICU development libraries are available.
+JWM starts a transparent clock behind application windows on each monitor.
+All monitors share one countdown and alarm. Right-click a clock
+to switch to Liquid Glass. Click the sunset, countdown or alarm controls to
+choose a location, set a duration or schedule a reminder. Use
+`jwm-desktop-clock --desktop-disable`
+to hide it or `--desktop-enable` to restore it. Wayland desktop mode also
+requires `gtk4-layer-shell-0` at build time.
+
 The source installer also builds **JWM Files**, its index service
 `jwm-contentd`, and the native `jwm-video` executable used to reopen Knowledge
 citations with selected audio or subtitle tracks. These use the checked-out

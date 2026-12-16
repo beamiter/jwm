@@ -3,7 +3,7 @@ pub mod client;
 pub mod client_stack;
 pub(crate) mod closed_placement;
 pub mod constraints;
-mod desktop_clock;
+pub(crate) mod desktop_clock;
 pub(crate) mod desktop_shell;
 pub(crate) mod eva;
 pub mod event_dispatcher;
@@ -2285,7 +2285,6 @@ impl Jwm {
         crate::backend::compositor_common::companion_scene::start(
             self.async_update_notifier.clone(),
         );
-        let _desktop_clock = desktop_clock::start(&self.runtime_backend);
         info!("[run] Handing over control to backend");
         Ok(backend.run(self)?)
     }

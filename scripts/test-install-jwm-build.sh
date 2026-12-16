@@ -32,6 +32,16 @@ touch "$REPO/bars/tao_glow_bar/Cargo.toml" "$REPO/bridge/Cargo.toml" "$REPO/brid
 touch "$REPO/bars/xilem_bar/Cargo.toml" "$REPO/bars/tao_pixels_bar/Cargo.toml" "$REPO/bars/tauri_leptos_bar/Cargo.toml" "$REPO/crates/jwm_shell/Cargo.toml"
 cp "$ROOT/bridge/dist/jwm-player.desktop" "$ROOT/bridge/dist/jwm-video.desktop" "$REPO/bridge/dist/"
 cp "$ROOT/crates/jwm_apps/dist/"*.desktop "$REPO/crates/jwm_apps/dist/"
+mkdir -p "$REPO/crates/jwm_desktop_clock"
+cp "$ROOT/crates/jwm_desktop_clock/org.jwm.DesktopClock.desktop" "$REPO/crates/jwm_desktop_clock/"
+cat > "$REPO/crates/jwm_desktop_clock/Makefile" <<'STUB'
+.PHONY: jwm-desktop-clock
+jwm-desktop-clock:
+	@touch "$$CASE_DIR/clock-build"
+	@test "$$SCENARIO" != clock-failure
+	@printf '%s\n' '#!/bin/sh' 'echo wayland-layer-shell=no' > "$@"
+	@chmod +x "$@"
+STUB
 touch "$REPO/crates/jwm_apps/Cargo.toml" "$REPO/crates/jwm_files/Cargo.toml" "$REPO/crates/jwm_video/Cargo.toml"
 cp "$ROOT/crates/jwm_files/data/org.jwm.Files.desktop" "$REPO/crates/jwm_files/data/"
 cp "$ROOT/crates/jwm_files/scripts/jwm-files-default" "$REPO/crates/jwm_files/scripts/"
@@ -137,6 +147,7 @@ cat > "$TEST_ROOT/bin/pkg-config" <<'STUB'
 #!/usr/bin/env bash
 if [[ ( $SCENARIO == eva-deps-failure || $SCENARIO == eva-skip ) && $* == *libpulse* ]]; then exit 1; fi
 if [[ $SCENARIO == apps-deps-failure && $* == *pangocairo* ]]; then exit 1; fi
+if [[ $SCENARIO == clock-no-icu && $* == *icu-i18n* ]]; then exit 1; fi
 if [[ $SCENARIO == files-deps-failure && $* == *gtk4* ]]; then exit 1; fi
 if [[ $SCENARIO == video-deps-failure && $* == *gstreamer* ]]; then exit 1; fi
 if [[ $SCENARIO == tauri-webkit-old ]]; then
@@ -242,6 +253,16 @@ run_case() {
         for desktop in org.jwm.Notes.desktop org.jwm.ImageViewer.desktop; do
             grep -Fq "install -Dm644 $REPO/crates/jwm_apps/dist/$desktop /usr/local/share/applications/$desktop" "$CASE_DIR/system.log" || fail "native app desktop entry missing: $desktop"
         done
+        if [[ $scenario == clock-no-icu ]]; then
+            [[ ! -e $CASE_DIR/clock-build ]] || fail 'clock built without ICU'
+            ! grep -Fq 'jwm_desktop_clock/' "$CASE_DIR/system.log" || fail 'installed stale clock without ICU'
+            grep -Fq 'libicu-dev' "$CASE_DIR/output.log" || fail 'missing clock dependency was hidden'
+        else
+            [[ -f $CASE_DIR/clock-build ]] || fail 'desktop clock build missing'
+            grep -Fq "install -m755 $REPO/crates/jwm_desktop_clock/jwm-desktop-clock /usr/local/bin/" "$CASE_DIR/system.log" || fail 'clock binary missing'
+            grep -Fq "install -Dm644 $REPO/crates/jwm_desktop_clock/org.jwm.DesktopClock.desktop /usr/local/share/applications/org.jwm.DesktopClock.desktop" "$CASE_DIR/system.log" || fail 'clock desktop entry missing'
+            grep -Fq 'gtk4-layer-shell-0' "$CASE_DIR/output.log" || fail 'X11-only clock was not reported'
+        fi
         grep -Fq "build <--locked> <--manifest-path> <$REPO/crates/jwm_files/Cargo.toml> <--target-dir> <$resolved/files>" "$CASE_DIR/cargo.log" || fail 'Files standalone build missing'
         grep -Fq "install -m755 $resolved/files/$mode/jwm-files /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Files binary missing'
         grep -Fq "install -m755 $resolved/files/$mode/jwm-contentd /usr/local/bin/" "$CASE_DIR/system.log" || fail 'Knowledge index service binary missing'
@@ -306,8 +327,11 @@ run_case() {
             [[ $(cat "$CASE_DIR/config/jwm/wallpapers/01-fixture.png") == "bundled fixture" ]] || fail 'bundled wallpaper install missing'
         fi
     else
-        if [[ $scenario != bridge-failure && $scenario != install-failure && $scenario != player-missing && $scenario != player-install-failure && $scenario != apps-* && $scenario != files-* && $scenario != video-* && $scenario != eva-* ]]; then
+        if [[ $scenario != bridge-failure && $scenario != install-failure && $scenario != player-missing && $scenario != player-install-failure && $scenario != apps-* && $scenario != clock-* && $scenario != files-* && $scenario != video-* && $scenario != eva-* ]]; then
             [[ ! -e $CASE_DIR/system.log ]] || fail 'failed build installed system files'
+        fi
+        if [[ $scenario == clock-failure ]]; then
+            ! grep -Fq 'jwm_desktop_clock/' "$CASE_DIR/system.log" || fail 'clock build failure installed a stale binary'
         fi
         if [[ $scenario == apps-* || $scenario == files-* || $scenario == video-* ]]; then
             [[ ! -e $CASE_DIR/config/jwm-mimeapps.list ]] || fail 'failed native app install changed defaults'
@@ -364,6 +388,8 @@ run_case apps-failure release 'apps failed target' 101
 run_case apps-missing debug 'apps missing target' 1
 run_case apps-install-failure release 'apps install failed target' 73
 run_case apps-deps-failure release 'apps missing Cairo target' 1
+run_case clock-no-icu release 'clock missing ICU target' 0
+run_case clock-failure debug 'clock failed target' 2
 run_case files-failure release 'Files failed target' 101
 run_case files-missing debug 'Files missing target' 1
 run_case files-install-failure release 'Files install failed target' 73
@@ -398,6 +424,7 @@ check_bar_selection() {
     grep -Fq "\"$expected_config\"" "$CASE_DIR/config/jwm/config_x11.toml" || fail "$name changed or failed to change the selected bar"
     grep -Fq "\"$expected_config\"" "$CASE_DIR/config/jwm/config_wayland.toml" || fail "$name ignored the Wayland bar configuration"
     [[ ! -e $CASE_DIR/eva-systemctl.log && ! -e $CASE_DIR/eva.log ]] || fail '--skip-jwm touched Eva'
+    [[ ! -e $CASE_DIR/clock-build ]] || fail '--skip-jwm built desktop clock'
     ! grep -Fq '/jwm_video/Cargo.toml>' "$CASE_DIR/cargo.log" || fail '--skip-jwm built native Video'
 }
 check_bar_selection default '' xilem_bar

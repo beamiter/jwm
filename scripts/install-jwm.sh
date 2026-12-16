@@ -159,6 +159,7 @@ usage() {
     会话启动尊重已有目录偏好和持久关闭选择。
     jwm-files-default disable 可撤销并关闭自动关联；重启、登录或升级不会重新接管，主动 enable 才重新启用。
   - 同时安装原生 jwm-notes 备忘录和 jwm-image-viewer 图片查看器（Cairo/Pango 自绘，支持 X11/Wayland）。
+  - 依赖齐全时安装 jwm-desktop-clock 桌面时钟，保留已有开关。Wayland 桌面模式另需 gtk4-layer-shell-0。
   - 通过用户配置目录中的 jwm-mimeapps.list 设置 JWM 会话的默认音视频、文本、图片应用；Ubuntu/GNOME 的默认设置不变。
   - jwm 通过 ~/.config/jwm/config_x11.toml 和 config_wayland.toml 的 status_bar.name
     在运行时选择 bar，切换 bar 不需要重编 jwm。
@@ -622,6 +623,22 @@ build_and_install_shell() {
     install_system_binary "$JWM_TARGET_DIR/shell-host/$profile/jwm-shell" /usr/local/bin
 }
 
+# The clock is an optional C helper outside the Cargo workspace.
+build_and_install_desktop_clock() {
+    local clock_dir="$PROJECT_ROOT/crates/jwm_desktop_clock"
+    if ! command -v make >/dev/null || ! pkg-config --exists gtk4 gtk4-x11 icu-i18n x11 xrandr json-glib-1.0; then
+        warn "跳过 jwm-desktop-clock，桌面时钟需要 build-essential pkg-config libgtk-4-dev libicu-dev libx11-dev libxrandr-dev libjson-glib-dev"
+        return 0
+    fi
+    info "构建桌面时钟 jwm-desktop-clock ..."
+    make -C "$clock_dir" jwm-desktop-clock
+    install_system_binary "$clock_dir/jwm-desktop-clock" /usr/local/bin
+    sudo install -Dm644 "$clock_dir/org.jwm.DesktopClock.desktop" /usr/local/share/applications/org.jwm.DesktopClock.desktop
+    if "$clock_dir/jwm-desktop-clock" --desktop-capabilities | grep -Fxq 'wayland-layer-shell=no'; then
+        warn "桌面时钟已支持 X11，Wayland 桌面模式需安装 gtk4-layer-shell-0 开发库后重新构建"
+    fi
+}
+
 # GUI dependencies have an independent lock, like the shared shell and bars.
 build_and_install_apps() {
     info "构建原生备忘录和图片查看器（$BUILD_MODE 模式）..."
@@ -639,6 +656,7 @@ build_and_install_apps() {
     for desktop in org.jwm.Notes.desktop org.jwm.ImageViewer.desktop; do
         sudo install -Dm644 "$PROJECT_ROOT/crates/jwm_apps/dist/$desktop" "/usr/local/share/applications/$desktop"
     done
+    build_and_install_desktop_clock
     if command -v update-desktop-database >/dev/null 2>&1; then
         sudo update-desktop-database /usr/local/share/applications || \
             warn "原生应用已安装，桌面应用缓存更新失败；可稍后运行 update-desktop-database"
