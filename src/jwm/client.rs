@@ -1828,11 +1828,12 @@ impl Jwm {
         key: ClientKey,
         width: i32,
         height: i32,
+        require_dialog_type: bool,
     ) -> Option<(i32, i32)> {
         let child = self.state.clients.get(key)?;
         let mon = child.mon?;
         let types = backend.property_ops().get_window_types(child.win);
-        if !types.contains(&WindowType::Dialog)
+        if (require_dialog_type && !types.contains(&WindowType::Dialog))
             || types.iter().any(|ty| {
                 matches!(
                     ty,
@@ -1869,9 +1870,13 @@ impl Jwm {
         let Some(client) = self.state.clients.get(key) else {
             return;
         };
-        if let Some((x, y)) =
-            self.new_parent_dialog_anchor(backend, key, client.total_width(), client.total_height())
-            && let Some(child) = self.state.clients.get_mut(key)
+        if let Some((x, y)) = self.new_parent_dialog_anchor(
+            backend,
+            key,
+            client.total_width(),
+            client.total_height(),
+            true,
+        ) && let Some(child) = self.state.clients.get_mut(key)
         {
             child.geometry.x = x;
             child.geometry.y = y;
@@ -1913,6 +1918,9 @@ impl Jwm {
             key,
             width.saturating_add(border),
             height.saturating_add(border),
+            // Native xdg parent identity is authoritative; the nested host's
+            // generic WindowType can still be Normal.
+            false,
         ) else {
             return;
         };
