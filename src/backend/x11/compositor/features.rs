@@ -1886,7 +1886,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
         use crate::backend::compositor_common::media::VAAPI_DEVICE;
         use crate::backend::compositor_common::media::{
-            RecordingEncoder, append_recording_audio_input, append_recording_audio_output,
+            RecordingEncoder, append_recording_audio_output, append_recording_inputs,
             append_recording_log_args, append_software_encoder_pacing, deprioritize_encoder,
             recording_audio_available, select_recording_encoder,
         };
@@ -1920,27 +1920,14 @@ impl<C: CompositorConnection> Compositor<C> {
         if matches!(encoder, RecordingEncoder::Vaapi) {
             args.extend(["-vaapi_device", VAAPI_DEVICE].map(str::to_string));
         }
-        // Input: use wall clock timestamps so video duration matches real time.
-        // The nominal `-r` is moved to the output side; ffmpeg duplicates/drops
-        // frames automatically to produce a constant-frame-rate file.
-        args.extend(
-            [
-                "-use_wallclock_as_timestamps",
-                "1",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                if self.recording_nv12 { "nv12" } else { "rgba" },
-                "-s",
-                size_str.as_str(),
-                "-i",
-                "pipe:0",
-            ]
-            .map(str::to_string),
+        append_recording_inputs(
+            &mut args,
+            &size_str,
+            self.recording_nv12,
+            capture_frame_bytes,
+            fps,
+            with_audio.then_some(audio_device.as_str()),
         );
-        if with_audio {
-            append_recording_audio_input(&mut args, audio_device);
-        }
         // The packing shader samples the capture target upside down, so on that
         // path the bytes already arrive the right way up and no `vflip` is
         // needed. The RGBA fallback reads a bottom-up framebuffer and still

@@ -50,14 +50,66 @@ pub fn recording_audio_available(_device: &str) -> bool {
     false
 }
 
-/// Add a timestamped ALSA input after the raw-video input.
-pub fn append_recording_audio_input(args: &mut Vec<String>, device: &str) {
+// FFmpeg timestamps raw packets as it reads them. With a second live input
+// the encoder can wait for audio for well over a second. Its default eight
+// video packets cover only 267 ms at 30 fps, after which stdin stops draining
+// and the compositor has to drop frames. Buffer *after* timestamping, without
+// making the compositor's pre-timestamp queue deeper. Limit queued payload
+// even for high frame rates, 4K and the more expensive RGBA fallback.
+const VIDEO_QUEUE_BYTE_BUDGET: usize = 384 * 1024 * 1024;
+
+fn video_queue_packets(fps: u32, frame_bytes: usize, with_audio: bool) -> usize {
+    let target = if with_audio { fps as usize * 2 } else { 8 };
+    target
+        .min(VIDEO_QUEUE_BYTE_BUDGET / frame_bytes.max(1))
+        .max(1)
+}
+
+/// Input options belong before the corresponding `-i`. Keep the rawvideo
+/// time base at the configured capture rate (FFmpeg otherwise assumes 25 Hz).
+/// The output `-r` still fills gaps when the desktop is idle.
+pub fn append_recording_inputs(
+    args: &mut Vec<String>,
+    size: &str,
+    nv12: bool,
+    frame_bytes: usize,
+    fps: u32,
+    audio_device: Option<&str>,
+) {
+    let packets = video_queue_packets(fps, frame_bytes, audio_device.is_some());
     args.extend(
         [
             "-thread_queue_size",
-            "1024",
+            &packets.to_string(),
             "-use_wallclock_as_timestamps",
             "1",
+            "-f",
+            "rawvideo",
+            "-framerate",
+            &fps.to_string(),
+            "-pix_fmt",
+            if nv12 { "nv12" } else { "rgba" },
+            "-s",
+            size,
+            "-i",
+            "pipe:0",
+        ]
+        .map(str::to_string),
+    );
+    if let Some(device) = audio_device {
+        append_recording_audio_input(args, device);
+    }
+}
+
+/// ALSA already supplies the PCM format and capture timestamps. Probing it
+/// synchronously would stall the video reader until the first audio burst.
+/// Restamping a whole burst at its arrival time also loses the sample spacing.
+pub fn append_recording_audio_input(args: &mut Vec<String>, device: &str) {
+    args.extend(
+        [
+            "-nofind_stream_info",
+            "-thread_queue_size",
+            "1024",
             "-f",
             "alsa",
             "-i",
@@ -68,8 +120,8 @@ pub fn append_recording_audio_input(args: &mut Vec<String>, device: &str) {
     );
 }
 
-/// Map and encode the synchronized microphone track. `aresample=async=1`
-/// compensates small drift between the GPU frame clock and the audio clock.
+/// With probing disabled, explicitly rebase ALSA's clock to the first
+/// captured sample before compensating drift against the video clock.
 pub fn append_recording_audio_output(args: &mut Vec<String>, bitrate: &str) {
     args.extend(
         [
@@ -82,7 +134,7 @@ pub fn append_recording_audio_output(args: &mut Vec<String>, bitrate: &str) {
             "-b:a",
             bitrate,
             "-af",
-            "aresample=async=1:first_pts=0",
+            "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0",
             "-shortest",
         ]
         .into_iter()
@@ -390,17 +442,156 @@ mod tests {
     }
 
     #[test]
+    fn live_audio_cannot_steal_the_rawvideo_queue_options() {
+        let mut args = Vec::new();
+        let bytes = super::super::recording_nv12::nv12_frame_bytes(2548, 1378);
+        append_recording_inputs(&mut args, "2548x1378", true, bytes, 30, Some("hw:1,0"));
+        let mut inputs = args.split(|arg| arg == "pipe:0");
+        let video = inputs.next().unwrap();
+        let audio = inputs.next().unwrap();
+        assert!(inputs.next().is_none());
+        assert!(
+            video
+                .windows(2)
+                .any(|pair| pair == ["-thread_queue_size", "60"])
+        );
+        assert!(
+            video
+                .windows(2)
+                .any(|pair| pair == ["-use_wallclock_as_timestamps", "1"])
+        );
+        assert!(video.windows(2).any(|pair| pair == ["-framerate", "30"]));
+        assert!(video.windows(2).any(|pair| pair == ["-pix_fmt", "nv12"]));
+        assert!(video.windows(2).any(|pair| pair == ["-s", "2548x1378"]));
+        assert!(!video.iter().any(|arg| arg == "-nofind_stream_info"));
+        assert!(audio.iter().any(|arg| arg == "-nofind_stream_info"));
+        assert!(
+            !audio
+                .iter()
+                .any(|arg| arg == "-use_wallclock_as_timestamps")
+        );
+        assert!(
+            audio
+                .windows(2)
+                .any(|pair| pair == ["-thread_queue_size", "1024"])
+        );
+        assert!(audio.ends_with(&["-f".into(), "alsa".into(), "-i".into(), "hw:1,0".into()]));
+    }
+
+    #[test]
+    fn video_only_uses_a_small_reader_queue_and_the_requested_rate() {
+        let mut args = Vec::new();
+        append_recording_inputs(&mut args, "1280x720", false, 1280 * 720 * 4, 60, None);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-thread_queue_size", "8"])
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-framerate", "60"]));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "rgba"]));
+        assert_eq!(args.iter().filter(|arg| *arg == "-i").count(), 1);
+        assert_eq!(args.last().unwrap(), "pipe:0");
+    }
+
+    #[test]
+    fn video_packet_queue_is_limited_by_time_and_raw_frame_bytes() {
+        assert_eq!(video_queue_packets(1, 1280 * 720 * 4, true), 2);
+        assert_eq!(video_queue_packets(60, 1920 * 1080 * 3 / 2, true), 120);
+        for bytes in [3840 * 2160 * 3 / 2, 3840 * 2160 * 4, 7680 * 4320 * 4] {
+            for with_audio in [true, false] {
+                let packets = video_queue_packets(240, bytes, with_audio);
+                assert!(packets > 0);
+                assert!(packets * bytes <= VIDEO_QUEUE_BYTE_BUDGET);
+            }
+        }
+        assert_eq!(video_queue_packets(30, usize::MAX, true), 1);
+    }
+
+    #[test]
     fn synchronized_audio_args_map_second_input_and_bound_duration() {
         let mut args = Vec::new();
-        append_recording_audio_input(&mut args, "hw:1,0");
         append_recording_audio_output(&mut args, "160k");
-        assert!(args.windows(2).any(|pair| pair == ["-f", "alsa"]));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "0:v:0"]));
         assert!(args.windows(2).any(|pair| pair == ["-map", "1:a:0"]));
         assert!(args.windows(2).any(|pair| pair == ["-b:a", "160k"]));
         assert!(
             args.iter()
-                .any(|arg| arg == "aresample=async=1:first_pts=0")
+                .any(|arg| arg == "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0")
         );
         assert!(args.iter().any(|arg| arg == "-shortest"));
+    }
+
+    /// Exercise the real writer queue and FFmpeg without opening a display or
+    /// recording a microphone. Release 20 ms audio packets in one-second
+    /// batches, restoring their sample timestamps after the artificial delay.
+    #[test]
+    #[ignore = "real-time FFmpeg regression, requires lavfi, arealtime, libx264 and AAC"]
+    fn audio_bursts_do_not_block_the_screen_recording_writer() {
+        use crate::backend::compositor_common::recording_nv12::nv12_frame_bytes;
+        use crate::backend::compositor_common::recording_sink::RecordingSink;
+        use crate::backend::recording_completion::{RecordingStopReceipt, WriterOutcome};
+        use std::time::Instant;
+
+        let mut args = Vec::new();
+        let bytes = nv12_frame_bytes(320, 180);
+        append_recording_log_args(&mut args);
+        append_recording_inputs(&mut args, "320x180", true, bytes, 30, Some("synthetic"));
+        // Substitute lavfi for the ALSA device, keeping all input options.
+        let format = args.iter().position(|arg| arg == "alsa").unwrap();
+        args[format] = "lavfi".into();
+        *args.last_mut().unwrap() = "anullsrc=r=48000:cl=stereo:n=960,\
+            asetpts=ceil(N/48000)/TB,arealtime,asetpts=N/SR/TB"
+            .into();
+        args.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+            ]
+            .map(str::to_string),
+        );
+        append_recording_audio_output(&mut args, "128k");
+        // Exercise MP4's constant-rate scheduling. Fragmentation lets us
+        // discard the encoded output without needing a seekable file.
+        let child = Command::new("ffmpeg")
+            .args(args)
+            .args([
+                "-r",
+                "30",
+                "-f",
+                "mp4",
+                "-movflags",
+                "+frag_keyframe+empty_moov",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start FFmpeg");
+        let mut sink = RecordingSink::spawn(child, bytes, "test");
+        let start = Instant::now();
+        for frame in 0..120 {
+            let at = start + Duration::from_secs_f64(f64::from(frame) / 30.0);
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            let mut pixels = sink.take_buffer();
+            pixels.fill(frame);
+            sink.submit(pixels);
+        }
+        let (stats, writer) = sink.finish_tracked();
+        let mut receipt = RecordingStopReceipt::from_writer(Some(writer));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(outcome) = receipt.poll() {
+                assert_eq!(outcome, WriterOutcome::Finished);
+                break;
+            }
+            assert!(Instant::now() < deadline, "encoder did not finalize");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Allow brief process startup jitter. With eight packets the writer
+        // drops most of the frames on each one-second cycle.
+        assert!(stats.submitted >= 114, "{stats}");
     }
 }

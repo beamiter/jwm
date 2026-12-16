@@ -149,11 +149,20 @@ example `start_audio_recording --args '{"path":"/tmp/note.opus"}'`.
 ## Recording the microphone with the screen
 
 By default an MP4 screen recording also captures the microphone and writes it
-straight into the MP4 as an AAC track. Video frames and audio carry their own
-system-clock timestamps, and ffmpeg's asynchronous resampling corrects the
-slight clock drift of long recordings. Stopping the screen recording ends both
-tracks together, and segmented recordings keep the audio track through the
-final concatenation.
+straight into the MP4 as an AAC track. FFmpeg timestamps video as it reads
+each frame and uses ALSA's capture timestamps for audio, even when several
+audio packets arrive together. Asynchronous resampling compensates for clock
+drift. Stopping the screen recording ends both tracks together, and segmented
+recordings keep the audio track through the final concatenation.
+
+On X11 and native Wayland, FFmpeg can queue up to two seconds of timestamped
+video while waiting for audio. The raw packet budget is 384 MiB, so larger
+frames or higher frame rates can shorten that interval. The compositor still
+hands off frames without waiting. To check for overload during capture, run
+`jwm-tool msg get_recording_status` and inspect `capture.dropped_frames`.
+An increasing count means the writer queue filled. The finished MP4 can
+still report the configured frame rate because FFmpeg repeats frames to fill
+gaps.
 
 Once recording starts, the encoder writes directly to
 `Videos/recording-YYYYMMDD-HHMMSS.mp4` (or the directory `recording_output_dir`

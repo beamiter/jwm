@@ -424,10 +424,9 @@ impl RecordingState {
         // Keep ffmpeg diagnostics available: discarding stderr makes a failed
         // encoder look like a successfully-created but unplayable MP4.
         let size = format!("{}x{}", self.width, self.height);
-        let fps = fps.to_string();
         use crate::backend::compositor_common::media::VAAPI_DEVICE;
         use crate::backend::compositor_common::media::{
-            RecordingEncoder, append_recording_audio_input, append_recording_audio_output,
+            RecordingEncoder, append_recording_audio_output, append_recording_inputs,
             append_recording_log_args, append_software_encoder_pacing, deprioritize_encoder,
             recording_audio_available, select_recording_encoder,
         };
@@ -449,25 +448,15 @@ impl RecordingState {
         if matches!(encoder, RecordingEncoder::Vaapi) {
             args.extend(["-vaapi_device", VAAPI_DEVICE].map(str::to_string));
         }
-        args.extend(
-            [
-                "-n",
-                "-use_wallclock_as_timestamps",
-                "1",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                if self.nv12 { "nv12" } else { "rgba" },
-                "-s",
-                size.as_str(),
-                "-i",
-                "pipe:0",
-            ]
-            .map(str::to_string),
+        args.push("-n".into());
+        append_recording_inputs(
+            &mut args,
+            &size,
+            self.nv12,
+            self.frame_bytes(),
+            fps,
+            with_audio.then_some(audio_device.as_str()),
         );
-        if with_audio {
-            append_recording_audio_input(&mut args, audio_device);
-        }
         // The packing shader samples the capture target upside down, so on that
         // path the bytes already arrive the right way up. The RGBA fallback
         // reads a bottom-up framebuffer and still needs the flip. VAAPI uploads
@@ -533,7 +522,14 @@ impl RecordingState {
             args.extend(["-pix_fmt", "yuv420p"].map(str::to_string));
         }
         args.extend(
-            ["-r", fps.as_str(), "-movflags", "+faststart", output_path].map(str::to_string),
+            [
+                "-r",
+                &fps.to_string(),
+                "-movflags",
+                "+faststart",
+                output_path,
+            ]
+            .map(str::to_string),
         );
         let codec_name = encoder.codec_name("libx264");
         log::info!(
