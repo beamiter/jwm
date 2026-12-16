@@ -1,4 +1,4 @@
-name: Native DRM keyboard-initiated dialog and control focus
+name: Native DRM GTK Save As and keyboard focus
 on:
   push:
     branches: ['diagnostic/native-drm-parent-dialog-dec16']
@@ -70,7 +70,7 @@ jobs:
               import gi
               gi.require_version("Gtk","4.0")
               gi.require_foreign("cairo")
-              from gi.repository import Gtk,Gdk,GLib
+              from gi.repository import Gtk,Gio,GLib
               app=Gtk.Application(application_id="org.jwm.PrivateDrmDialogProbe")
               state=Path(folder)
               active=[]
@@ -93,28 +93,55 @@ jobs:
                   record()
                   def create_when_requested(_entry):
                       if active: return
-                      (state/"entry-activated").write_text("second field received keyboard Enter\n")
-                      child=Gtk.Window(application=app,title="DRM dialog child "+state.name,
-                                       transient_for=p,modal=True,decorated=False)
-                      child.set_default_size(320,200)
+                      phase="save" if (state/"cancelled").exists() else "cancel"
+                      (state/f"{phase}-activated").write_text("second field received keyboard Enter\n")
+                      child=Gtk.FileChooserDialog(title="DRM GTK Save As "+state.name,transient_for=p,
+                                                 modal=True,action=Gtk.FileChooserAction.SAVE)
+                      child.set_application(app)
+                      child.set_default_size(640,520)
+                      child.add_button("_Cancel",Gtk.ResponseType.CANCEL)
+                      save=child.add_button("_Save",Gtk.ResponseType.ACCEPT)
+                      child.set_default_response(Gtk.ResponseType.ACCEPT)
+                      target=state/"save-target"/"picked-demo.txt"
+                      child.set_current_folder(Gio.File.new_for_path(str(target.parent)))
+                      child.set_current_name(target.name)
                       area=Gtk.DrawingArea()
+                      area.set_content_height(72)
                       def paint(_widget,cr,_w,_h):
                           cr.set_source_rgb(0.96,0.03,0.68)
                           cr.paint()
                       area.set_draw_func(paint)
-                      child.set_child(area)
-                      sensor=Gtk.EventControllerKey.new()
-                      def key(_ctrl, sym, _code, _state):
-                          if sym==Gdk.KEY_Escape:
-                              (state/"escape").write_text("exact dialog received Esc\n")
-                              child.close()
-                              return True
-                          return False
-                      sensor.connect("key-pressed",key)
-                      child.add_controller(sensor)
+                      child.get_content_area().prepend(area)
+                      def response(dialog,result):
+                          if result==Gtk.ResponseType.ACCEPT:
+                              picked=dialog.get_file()
+                              chosen=Path(picked.get_path()) if picked and picked.get_path() else None
+                              (state/"chosen-path").write_text(str(chosen))
+                              if phase=="save" and chosen==target:
+                                  with target.open("xb") as stream:
+                                      stream.write(b"JWM synthetic Save As witness\n")
+                                  (state/"saved").touch()
+                              else:
+                                  (state/"unexpected-response").write_text(f"{phase}:{result}:{chosen}")
+                          elif result in (Gtk.ResponseType.CANCEL,Gtk.ResponseType.DELETE_EVENT,Gtk.ResponseType.CLOSE) and phase=="cancel":
+                              (state/"cancelled").touch()
+                          else:
+                              (state/"unexpected-response").write_text(f"{phase}:{result}")
+                          active.clear()
+                          dialog.destroy()
+                      child.connect("response",response)
                       active.append(child)
                       child.present()
-                      return False
+                      if phase=="save":
+                          def focus_save():
+                              if not active: return False
+                              selected=child.get_file()
+                              if selected is None or selected.get_path()!=str(target) or not save.get_sensitive():
+                                  return True
+                              save.grab_focus()
+                              (state/"save-ready").touch()
+                              return False
+                          GLib.timeout_add(40,focus_save)
                   def close_when_requested():
                       if (state/"exit").exists():
                           app.quit()
@@ -241,9 +268,11 @@ jobs:
               move_to(head,direction)
               folder=out/name
               folder.mkdir()
+              target=folder/"save-target"/"picked-demo.txt"
+              target.parent.mkdir()
               process=subprocess.Popen([sys.executable,__file__,"--dialog-gtk",str(folder)])
               parent_title="DRM dialog parent "+name
-              child_title="DRM dialog child "+name
+              child_title="DRM GTK Save As "+name
               try:
                   parent=wait_value(lambda:window(process.pid,parent_title),"exact GTK parent")
                   assert parent["connector"]==head,parent
@@ -252,15 +281,19 @@ jobs:
                   assert marker(head) is None,"background looks like the synthetic child"
                   launched=time.monotonic()
                   private_input("key ENTER")
-                  wait_value(lambda:(folder/"entry-activated").exists(),"real Enter on the original control")
+                  wait_value(lambda:(folder/"cancel-activated").exists(),"real Enter on the original control")
                   visible=wait_value(lambda:marker(head),"first sampled synthetic dialog pixels")
                   (folder/"first-sampled.png").write_bytes(visible[2])
                   child=wait_value(lambda:window(process.pid,child_title),"exact GTK child")
                   assert child["is_floating"] and child["connector"]==head and child["tags"]==parent["tags"],(parent,child)
                   assert child.get("transient_for")==parent["id"],(parent,child)
-                  assert child["w"]==320 and child["h"]==200,child
-                  assert abs(child["x"]-(parent["x"]+(parent["w"]-child["w"])//2))<=18,(parent,child)
-                  assert abs(child["y"]-(parent["y"]+int((parent["h"]-child["h"])*2/5)))<=18,(parent,child)
+                  output_x=by_connector[head]["geometry"][0]
+                  assert 320<=child["w"]<=1024 and 250<=child["h"]<=720,child
+                  assert output_x<=child["x"] and child["x"]+child["w"]<=output_x+1024,child
+                  assert 48<=child["y"] and child["y"]+child["h"]<=768,child
+                  expected_x=max(output_x,min(parent["x"]+(parent["w"]-child["w"])//2,output_x+1024-child["w"]))
+                  expected_y=max(48,min(parent["y"]+int((parent["h"]-child["h"])*2/5),768-child["h"]))
+                  assert abs(child["x"]-expected_x)<=18 and abs(child["y"]-expected_y)<=18,(parent,child,expected_x,expected_y)
                   time.sleep(.35)
                   settled=wait_value(lambda:marker(head),"settled synthetic dialog pixels")
                   alt=b if head==a else a
@@ -270,19 +303,30 @@ jobs:
                   elapsed_ms=(time.monotonic()-launched)*1000
                   wait_value(lambda:(w if (w:=window(process.pid,child_title)) and w["is_focused"] else None),"dialog native focus")
                   private_input("key ESC")
-                  wait_value(lambda:(folder/"escape").exists() and not window(process.pid,child_title),"owned dialog Esc and close")
+                  wait_value(lambda:(folder/"cancelled").exists() and not window(process.pid,child_title),"real Esc cancelled the GTK picker")
+                  assert not target.exists() and not (folder/"unexpected-response").exists()
                   final=wait_value(lambda:(p if (p:=window(process.pid,parent_title)) and p["is_focused"] else None),"focus returns to own parent")
                   assert final["connector"]==head and final["tags"]==parent["tags"],final
                   assert json.loads((folder/"fields.json").read_text())==["unrelated","original"]
                   private_input("key Z")
                   fields=wait_value(lambda:(values if (values:=json.loads((folder/"fields.json").read_text()))
                             ==["unrelated","originalz"] else None),"a real keystroke reached the original input after Esc")
+                  private_input("key ENTER")
+                  wait_value(lambda:(folder/"save-activated").exists(),"second Enter reopened the same GTK picker")
+                  wait_value(lambda:(w if (w:=window(process.pid,child_title)) and w["is_focused"] else None),"reopened picker focus")
+                  wait_value(lambda:(folder/"save-ready").exists(),"real Save button focused for exact private path")
+                  private_input("key ENTER")
+                  wait_value(lambda:(folder/"saved").exists() and not window(process.pid,child_title),"keyboard Save response and close")
+                  assert not (folder/"unexpected-response").exists()
+                  assert list(target.parent.iterdir())==[target],list(target.parent.iterdir())
+                  assert target.read_bytes()==b"JWM synthetic Save As witness\n"
                   records.append(dict(name=name,connector=head,scale=layout[head][0],
                                       parent=[parent[k] for k in ("x","y","w","h")],
                                       child=[child[k] for k in ("x","y","w","h")],
                                       first_sampled_bbox=visible[0],settled_bbox=settled[0],
                                       observed_until_settled_ms=round(elapsed_ms,2),escape_and_parent_focus=True,
-                                      enter_opened_from_exact_control=True,focus_fields_after_escape=fields))
+                                      enter_opened_from_exact_control=True,focus_fields_after_escape=fields,
+                                      exact_file=True,esc_writes_nothing=True))
                   print("DRM_DIALOG "+json.dumps(records[-1]),flush=True)
               finally:
                   (folder/"exit").touch()
