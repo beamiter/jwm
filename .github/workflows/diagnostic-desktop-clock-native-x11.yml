@@ -1,0 +1,137 @@
+name: Desktop Clock native X11 diagnostic
+on:
+  push:
+    branches: ['diagnostic/desktop-clock-x11-default-1c863a8']
+permissions:
+  contents: read
+jobs:
+  x11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: bash scripts/ci-install-deps.sh build-essential libgtk-4-dev libicu-dev libx11-dev xauth xvfb xdotool xterm x11-utils dbus-x11
+      - name: Verify isolated GTK clock and reversible settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '1c863a845d51742617ffd2e4925de0018901e77d'
+          test -z "$(git diff --name-only HEAD^ HEAD -- crates src)"
+          make -C crates/jwm_desktop_clock check | tee "$RUNNER_TEMP/clock-make.log"
+          root=$(mktemp -d "$RUNNER_TEMP/jwm-clock.XXXXX")
+          install -dm700 "$root"/{home,state,config,cache,data,runtime}
+          export HOME="$root/home" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XDG_CACHE_HOME="$root/cache" XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/runtime"
+          export GTK_A11Y=none GSETTINGS_BACKEND=memory GDK_BACKEND=x11 GSK_RENDERER=cairo LC_ALL=C.UTF-8 GDK_SCALE=1
+          export CLOCK_TEST_BIN="$PWD/crates/jwm_desktop_clock/jwm-desktop-clock"
+          cat >"$root/probe.sh" <<'SH'
+          set -euo pipefail
+          clockpid= termpid=
+          cleanup() {
+            if [ -n "$clockpid" ]; then kill "$clockpid" 2>/dev/null || true; wait "$clockpid" 2>/dev/null || true; fi
+            if [ -n "$termpid" ]; then kill "$termpid" 2>/dev/null || true; wait "$termpid" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT
+          clock_window() { xdotool search --onlyvisible --pid "$clockpid" --name '^JWM 桌面时钟$' 2>/dev/null; }
+          until_map() {
+            for _ in $(seq 1 100); do
+              w=$(clock_window || true)
+              if [ -n "$w" ]; then
+                [ "$(printf '%s\n' "$w" | wc -l)" = 1 ]
+                printf '%s\n' "$w"; return
+              fi
+              sleep .05
+            done
+            return 1
+          }
+          xterm -T 'Clock focus control' -geometry 42x10+20+30 &
+          termpid=$!
+          term=$(timeout 7s xdotool search --sync --onlyvisible --pid "$termpid" --name '^Clock focus control$')
+          xdotool windowfocus --sync "$term"
+          "$CLOCK_TEST_BIN" --desktop >"$XDG_STATE_HOME/clock.log" 2>&1 &
+          clockpid=$!
+          gdbus wait --session --timeout 5 org.jwm.DesktopClock.Widget
+          w=$(until_map)
+          kill -0 "$clockpid"
+          test "$("$CLOCK_TEST_BIN" --desktop-status)" = enabled
+          test ! -e "$XDG_CONFIG_HOME/jwm/desktop-clock/clock.ini"
+          printf 'CLOCK_X11 default_enabled_and_no_preferences_file\n'
+          xprop -id "$w" _NET_WM_WINDOW_TYPE WM_HINTS | tee "$XDG_STATE_HOME/role"
+          grep -Fq '_NET_WM_WINDOW_TYPE_DESKTOP' "$XDG_STATE_HOME/role"
+          focus_hint=$(sed -n 's/^.*Client accepts input or input focus: //p' "$XDG_STATE_HOME/role")
+          case "$focus_hint" in True|False) ;; *) exit 2 ;; esac
+          printf 'CLOCK_X11 accepted_input_focus_hint=%s\n' "$focus_hint"
+          test "$(xdotool getwindowfocus)" = "$term"
+          xwininfo -id "$w" | tee "$XDG_STATE_HOME/geometry"
+          grep -Eq 'Width: +460          "$CLOCK_TEST_BIN" --desktop-disable
+          for _ in $(seq 1 100); do
+            test -z "$(clock_window || true)" && break
+            sleep .05
+          done
+          test -z "$(clock_window || true)"
+          test "$("$CLOCK_TEST_BIN" --desktop-status)" = disabled
+          test "$(xdotool getwindowfocus)" = "$term"
+          kill -0 "$clockpid"
+          "$CLOCK_TEST_BIN" --desktop-enable
+          restored=$(until_map)
+          test "$w" != "$restored"
+          test "$(xdotool getwindowfocus)" = "$term"
+          printf 'CLOCK_X11 disabled_unmapped_reenabled_same_resident_process\n'
+          SH
+          timeout 30s dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' bash "$root/probe.sh" | tee "$RUNNER_TEMP/clock-native-x11.log"
+          test "$(grep -c '^CLOCK_X11' "$RUNNER_TEMP/clock-native-x11.log")" -eq 4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: desktop-clock-x11-receipts
+          path: ${{ runner.temp }}/clock-*.log
+          if-no-files-found: warn
+ "$XDG_STATE_HOME/geometry"
+          grep -Eq 'Height: +261          "$CLOCK_TEST_BIN" --desktop-disable
+          for _ in $(seq 1 100); do
+            test -z "$(clock_window || true)" && break
+            sleep .05
+          done
+          test -z "$(clock_window || true)"
+          test "$(xdotool getwindowfocus)" = "$term"
+          kill -0 "$clockpid"
+          "$CLOCK_TEST_BIN" --desktop-enable
+          restored=$(until_map)
+          test "$w" != "$restored"
+          test "$(xdotool getwindowfocus)" = "$term"
+          printf 'CLOCK_X11 disabled_unmapped_reenabled_same_resident_process\n'
+          SH
+          timeout 30s dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' bash "$root/probe.sh" | tee "$RUNNER_TEMP/clock-native-x11.log"
+          test "$(grep -c '^CLOCK_X11' "$RUNNER_TEMP/clock-native-x11.log")" -eq 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: desktop-clock-x11-receipts
+          path: ${{ runner.temp }}/clock-*.log
+          if-no-files-found: warn
+ "$XDG_STATE_HOME/geometry"
+          printf 'CLOCK_X11 desktop_role=true focus_preserved_without_wm=true\n'
+          "$CLOCK_TEST_BIN" --desktop-disable
+          for _ in $(seq 1 100); do
+            test -z "$(clock_window || true)" && break
+            sleep .05
+          done
+          test -z "$(clock_window || true)"
+          test "$(xdotool getwindowfocus)" = "$term"
+          kill -0 "$clockpid"
+          "$CLOCK_TEST_BIN" --desktop-enable
+          restored=$(until_map)
+          test "$w" != "$restored"
+          test "$(xdotool getwindowfocus)" = "$term"
+          printf 'CLOCK_X11 disabled_unmapped_reenabled_same_resident_process\n'
+          SH
+          timeout 30s dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' bash "$root/probe.sh" | tee "$RUNNER_TEMP/clock-native-x11.log"
+          test "$(grep -c '^CLOCK_X11' "$RUNNER_TEMP/clock-native-x11.log")" -eq 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: desktop-clock-x11-receipts
+          path: ${{ runner.temp }}/clock-*.log
+          if-no-files-found: warn
