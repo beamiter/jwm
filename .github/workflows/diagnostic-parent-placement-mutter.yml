@@ -275,7 +275,7 @@ jobs:
                                        env=dict(env,GDK_BACKEND="x11",GSK_RENDERER="cairo",GTK_A11Y="none"),
                                        stdout=log,stderr=log)
                   def xid_for(title):
-                      hits=run("xdotool","search","--onlyvisible","--pid",str(app.pid),"--name","^"+title+"$")
+                      hits=run("xdotool","search","--all","--onlyvisible","--pid",str(app.pid),"--name","^"+title+"$")
                       ids=[int(l) for l in hits.splitlines()]
                       return ids[0] if len(ids)==1 and client(ids[0]) else None
                   def gtk_key(key):
@@ -289,7 +289,8 @@ jobs:
                   chooser=wait(lambda:xid_for("DRM GTK Save As gtk-state"),"real GTK chooser was not mapped")
                   time.sleep(.5)
                   shape=geom(chooser)
-                  assert hex(parent) in run("xprop","-id",str(chooser),"WM_TRANSIENT_FOR")
+                  owner=run("xprop","-id",str(chooser),"WM_TRANSIENT_FOR")
+                  assert re.findall(r"0x[0-9a-f]+",owner)==[hex(parent)],(mode,parent,chooser,owner)
                   assert geom(parent)==stable_parent,("real GTK owner moved",stable_parent,geom(parent))
                   gtk_key("Escape")
                   wait((appdir/"cancelled").is_file,"Escape did not cancel real GTK chooser")
