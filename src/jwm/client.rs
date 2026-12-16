@@ -701,7 +701,11 @@ impl Jwm {
             && !initially_minimized
             && !initial_maximize.any()
         {
-            if matches!(self.runtime_backend.as_str(), "x11rb" | "xcb") {
+            let x11_dialog = matches!(self.runtime_backend.as_str(), "x11rb" | "xcb")
+                || self.state.clients.get(client_key).is_some_and(|client| {
+                    backend.property_ops().xwayland_dialog_parent(client.win).is_some()
+                });
+            if x11_dialog {
                 self.place_new_x11_parent_dialog(backend, client_key);
             } else if self.runtime_backend.starts_with("wayland")
                 && let Some(client) = self.state.clients.get_mut(client_key)
@@ -1895,6 +1899,9 @@ impl Jwm {
         width: u32,
         height: u32,
     ) {
+        if backend.property_ops().xwayland_dialog_parent(win).is_some() {
+            return;
+        }
         let Some(key) = self.wintoclient(win) else {
             return;
         };
