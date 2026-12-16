@@ -15,7 +15,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 16
+      - name: Verify exact isolated product inputs
+        run: |
+          stock=5146c8fe1ce9d0d3c0d854597c4fbf68d2734df6
+          candidate=017f6abce57deda60c1891e0c3ce94056a844f1b
+          git merge-base --is-ancestor "$stock" "$candidate"
+          git merge-base --is-ancestor "$candidate" HEAD
+          test "$(git diff --name-only "$candidate" HEAD)" = ".github/workflows/diagnostic-xwayland-owned-dialog.yml"
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
       - name: Install native compositor and GTK probe dependencies
         run: |
