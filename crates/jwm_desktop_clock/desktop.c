@@ -50,6 +50,11 @@ gboolean set_desktop_enabled(const char *path,gboolean enabled,GError **error) {
 }
 /* GTK4 4.18 deprecates these bridge calls; they remain the GTK4 X11 ABI. */
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+static void no_keyboard_focus(Display *x,Window id) {
+    XWMHints *hints=XGetWMHints(x,id);
+    if(!hints) hints=XAllocWMHints();
+    if(hints) { hints->flags|=InputHint; hints->input=False; XSetWMHints(x,id,hints); XFree(hints); }
+}
 static void position_x11(GtkWindow *window,const DesktopConfig *config,GdkMonitor *monitor,
                          int width,int height,const GdkRectangle *geo) {
     gtk_widget_realize(GTK_WIDGET(window));
@@ -59,9 +64,8 @@ static void position_x11(GtkWindow *window,const DesktopConfig *config,GdkMonito
     Atom type=XInternAtom(x,"_NET_WM_WINDOW_TYPE",False);
     Atom desktop=XInternAtom(x,"_NET_WM_WINDOW_TYPE_DESKTOP",False);
     XChangeProperty(x,id,type,XA_ATOM,32,PropModeReplace,(unsigned char *)&desktop,1);
-    XWMHints *hints=XGetWMHints(x,id);
-    if(!hints) hints=XAllocWMHints();
-    if(hints) { hints->flags|=InputHint; hints->input=False; XSetWMHints(x,id,hints); XFree(hints); }
+    gdk_x11_surface_set_user_time(surface,0);
+    no_keyboard_focus(x,id);
     int scale=gdk_monitor_get_scale_factor(monitor);
     int px=geo->x+MAX(0,geo->width-width-config->right);
     int py=geo->y+MIN(config->top,MAX(0,geo->height-height));
@@ -85,6 +89,7 @@ gboolean desktop_prepare(GtkWindow *window,const DesktopConfig *config) {
     gtk_window_set_default_size(window,width,height);
     gtk_window_set_decorated(window,FALSE);
     gtk_window_set_resizable(window,FALSE);
+    gtk_widget_set_can_focus(GTK_WIDGET(window),FALSE);
     if(GDK_IS_X11_DISPLAY(display)) {
         position_x11(window,config,monitor,width,height,&geo);
         return TRUE;
@@ -107,9 +112,16 @@ gboolean desktop_prepare(GtkWindow *window,const DesktopConfig *config) {
     return FALSE;
 }
 
-G_GNUC_END_IGNORE_DEPRECATIONS
-
 void desktop_present(GtkWindow *window) {
     /* Unlike gtk_window_present(), mapping does not request activation. */
     gtk_widget_set_visible(GTK_WIDGET(window),TRUE);
+    GdkSurface *surface=gtk_native_get_surface(GTK_NATIVE(window));
+    if(GDK_IS_X11_SURFACE(surface)) {
+        /* GTK X11 rebuilds WM_HINTS synchronously when mapping. Preserve its
+         * group leader and other fields, then restore the desktop input bit. */
+        Display *x=gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
+        no_keyboard_focus(x,gdk_x11_surface_get_xid(surface));
+        XFlush(x);
+    }
 }
+G_GNUC_END_IGNORE_DEPRECATIONS

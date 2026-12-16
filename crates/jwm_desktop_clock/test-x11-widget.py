@@ -49,12 +49,6 @@ def run(binary):
                     return result[0] if result else None
 
                 def rendered(window):
-                    props = capture("xprop", "-id", window, "_NET_WM_WINDOW_TYPE",
-                                    "WM_HINTS", "_NET_WM_STRUT", env=env).stdout.decode()
-                    assert re.search(r"_NET_WM_WINDOW_TYPE\(ATOM\) = _NET_WM_WINDOW_TYPE_DESKTOP\s*$",
-                                     props, re.MULTILINE), props
-                    assert "Client accepts input or input focus: False" in props, props
-                    assert not re.search(r"^_NET_WM_STRUT\(CARDINAL\) =", props, re.MULTILINE), props
                     # Capture the actual GTK window contents; no offscreen preview substitute.
                     from io import BytesIO
                     from PIL import Image
@@ -65,7 +59,17 @@ def run(binary):
                         image = image.convert("RGB")
                         assert image.size == (460, 261), image.size
                         blue = sum(b > 90 and b > r + 35 for r, g, b in image.crop((30, 40, 430, 150)).getdata())
-                        return blue > 2000
+                    if blue <= 2000:
+                        return False
+                    # Check the settled first frame, not the instant between GTK
+                    # mapping and the ensuing no-input hint write.
+                    props = capture("xprop", "-id", window, "_NET_WM_WINDOW_TYPE",
+                                    "WM_HINTS", "_NET_WM_STRUT", env=env).stdout.decode()
+                    assert re.search(r"_NET_WM_WINDOW_TYPE\(ATOM\) = _NET_WM_WINDOW_TYPE_DESKTOP\s*$",
+                                     props, re.MULTILINE), props
+                    assert "Client accepts input or input focus: False" in props, props
+                    assert not re.search(r"^_NET_WM_STRUT\(CARDINAL\) =", props, re.MULTILINE), props
+                    return True
 
                 assert not Path(env["XDG_CONFIG_HOME"]).exists()
                 first = until("default-on owned clock", visible)
