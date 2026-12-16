@@ -1388,6 +1388,7 @@ impl JwmWaylandState {
         })
     }
 
+    #[cfg(feature = "backend-wayland-udev")]
     pub(crate) fn is_explicit_native_modeless_dialog(&self, win: WindowId) -> bool {
         let Some(toplevel) = self.toplevels.get(&win) else {
             return false;
