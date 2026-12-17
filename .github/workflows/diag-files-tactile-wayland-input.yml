@@ -1,0 +1,121 @@
+name: Check native Wayland Files palette keyboard continuity
+on:
+  push:
+    branches: [diag/glass-volume-optical-master-dec16]
+    paths: ['.github/workflows/diag-files-tactile-wayland-input.yml']
+permissions:
+  contents: read
+jobs:
+  ui:
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [baseline, fixed]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      JWM_PALETTE_ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install isolated native GTK dependencies (no screenshot fonts)
+        timeout-minutes: 8
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus xdotool weston
+      - name: Verify the already-committed UI test on its own private display
+        run: |
+          set -euo pipefail
+          base=0269e91c554dab01fc20377eced26d696cf7ed8d
+          test "$(git rev-parse HEAD^1)" = "$base"
+          test "$(git diff --name-only "$base" HEAD)" = ".github/workflows/diag-files-tactile-wayland-input.yml"
+          out="$RUNNER_TEMP/tactile-ui"
+          mkdir "$out"
+          git rev-parse HEAD HEAD^1 > "$out/source.txt"
+          python3 - <<'PY'
+          from pathlib import Path
+          path=Path("crates/jwm_files/src/ui_upgrade_acceptance.rs")
+          s=path.read_text()
+          old='    gtk::prelude::WidgetExt::activate_action(&window, "win.command-palette", None).unwrap();'
+          new='''    let xdo=|args: &[&str]| -> String {
+                  let out=std::process::Command::new("timeout").args(["3s","xdotool"])
+                      .env("DISPLAY",std::env::var_os("JWM_PRIVATE_WESTON_X").unwrap())
+                      .args(args).output().unwrap();
+                  assert!(out.status.success(),"{args:?}: {}",String::from_utf8_lossy(&out.stderr));
+                  String::from_utf8(out.stdout).unwrap().trim().to_string()
+              };
+              list.grab_focus();
+              xdo(&["key","--clearmodifiers","ctrl+k"]);'''
+          assert s.count(old)==1
+          s=s.replace(old,new)
+          old='    search.set_text("inspector");'
+          assert s.count(old)==1
+          s=s.replace(old,"    let pump=|| {\n        let end=std::time::Instant::now()+std::time::Duration::from_millis(120);\n        while std::time::Instant::now()<end {\n            for _ in 0..16 {if !glib::MainContext::default().iteration(false) {break;}}\n            std::thread::sleep(std::time::Duration::from_millis(3));\n        }\n    };\n    pump();\n    let active_key=gtk::EventControllerKey::new();\n    active_key.set_propagation_phase(gtk::PropagationPhase::Capture);\n    active_key.connect_key_pressed(|_,key,_,state| {\n        println!(\"PALETTE_EVENT key={key:?} state={state:?}\");\n        glib::Propagation::Proceed\n    });\n    palette.add_controller(active_key);\n    let search_focused=|| descendants(search.upcast_ref()).iter().any(|w|w.has_focus());\n    println!(\"PALETTE_INITIAL active={} search_focus={}\",palette.is_active(),search_focused());\n    until(||palette.is_active(),\"window manager activates palette\");\n    until(search_focused,\"palette editable receives GTK focus\");\n    pump();\n    xdo(&[\"key\",\"--clearmodifiers\",\"a\"]);\n    pump();\n    assert_eq!(search.text(),\"a\",\"plain search keystroke before moving selection\");\n    for (key,expected) in [(\"a\",\"a\"),(\"shift+b\",\"B\")] {\n        search.set_text(\"inspector\");\n        search.set_text(\"\");\n        search.grab_focus();\n        pump();\n        assert_eq!(palette_list.selected_row().unwrap().index(),0);\n        xdo(&[\"key\",\"--clearmodifiers\",\"Down\"]);\n        until(|| palette_list.selected_row().is_some_and(|row| row.index()==1),\"real Down selects second row\");\n        xdo(&[\"key\",\"--clearmodifiers\",key]);\n        pump();\n        println!(\"PALETTE_AFTER_DOWN key={key} expected={expected} actual={:?}\",search.text().as_str());\n        if std::env::var(\"JWM_PALETTE_ARM\").unwrap()==\"fixed\" {\n            assert_eq!(search.text(),expected);\n            assert!(search_focused());\n        } else if key==\"a\" {\n            assert_eq!(search.text(),\"\",\"baseline drops the first post-arrow key\");\n        }\n    }\n    if std::env::var(\"JWM_PALETTE_ARM\").unwrap()==\"fixed\" {\n        search.set_text(\"inspector\");\n        search.set_text(\"\");\n        search.grab_focus();\n        pump();\n        let scroller=palette_list.parent().unwrap().parent().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();\n        let adj=scroller.vadjustment();\n        let first=adj.value();\n        xdo(&[\"key\",\"--clearmodifiers\",\"--repeat\",\"16\",\"Down\"]);\n        until(||palette_list.selected_row().is_some_and(|row| row.index()==16),\"arrow burst selects row 16\");\n        pump();\n        let row=palette_list.selected_row().unwrap();\n        let rect=row.compute_bounds(&palette_list).unwrap();\n        let top=f64::from(rect.y());\n        assert!(adj.value()>first && top+1.0>=adj.value() && top+f64::from(rect.height())<=adj.value()+adj.page_size()+1.0,\n                    \"selected row is on-screen after scroll: {top} {} {}\",adj.value(),adj.page_size());\n        assert!(search_focused());\n        println!(\"PALETTE_VISIBLE_AFTER_ARROWS row=16 scroll={}\",adj.value());\n    }\n    xdo(&[\"key\",\"--clearmodifiers\",\"Escape\"]);\n    until(||palette_win().is_none(),\"real Escape closes the command palette\");\n    pump();\n    println!(\"PALETTE_PARENT_ACTIVE_AFTER_ESCAPE {}\",window.is_active());\n    if !window.is_active() {\n        let host=std::env::var(\"JWM_PRIVATE_WESTON_WINDOW\").unwrap();\n        xdo(&[\"mousemove\",\"--window\",&host,\"640\",\"400\",\"click\",\"1\"]);\n        until(||window.is_active(),\"explicit click reactivates parent after Escape\");\n    }\n    xdo(&[\"key\",\"--clearmodifiers\",\"ctrl+k\"]);\n    until(||palette_win().is_some(),\"real Ctrl+K reopens after Escape\");\n    let palette=palette_win().unwrap();\n    let search:gtk::SearchEntry=named(palette.upcast_ref(),\"jwm-files-palette-search\");\n    let palette_list:gtk::ListBox=named(palette.upcast_ref(),\"jwm-files-palette-list\");\n    until(||palette.is_active(),\"Wayland activates reopened palette\");\n    until(||descendants(search.upcast_ref()).iter().any(|w|w.has_focus()),\"reopened palette editable receives focus\");\n    pump();\n    xdo(&[\"type\",\"--clearmodifiers\",\"inspector\"]);\n    until(||search.text()==\"inspector\",\"first press of every ordinary query letter\");\n")
+          old='    let row = palette_list.selected_row().unwrap();\n    palette_list.emit_by_name::<()>("row-activated", &[&row]);'
+          assert s.count(old)==1
+          s=s.replace(old,'    xdo(&["key","--clearmodifiers","Return"]);')
+          path.write_text(s)
+          PY
+          if [[ "$JWM_PALETTE_ARM" == fixed ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path("crates/jwm_files/src/command_palette.rs")
+          s=p.read_text()
+          old='    let keys = gtk::EventControllerKey::new();'
+          assert s.count(old)==1
+          s=s.replace(old,"    // Navigate results without moving keyboard focus away from the search entry.\n    let adjustment = scroll.vadjustment();\n    let keys = gtk::EventControllerKey::new();")
+          old='        let (dialog, list, execute) = (dialog.downgrade(), list.clone(), execute.clone());'
+          assert s.count(old)==1
+          s=s.replace(old,old+"\n        let reveal_list = list.clone();\n        let select_and_reveal = move |row: &gtk::ListBoxRow| {\n            reveal_list.select_row(Some(row));\n            if let Some(bounds) = row.compute_bounds(&reveal_list) {\n                let top = f64::from(bounds.y());\n                adjustment.clamp_page(top, top + f64::from(bounds.height()));\n            }\n        };")
+          for row in ("next","prev"):
+              old=f'list.select_row(Some(&{row}));\n                    {row}.grab_focus();'
+              assert s.count(old)==1,(row,s.count(old))
+              s=s.replace(old,f'select_and_reveal(&{row});')
+          p.write_text(s)
+          PY
+          fi
+          git diff --check
+          export JWM_UI_EVIDENCE="$out"
+          cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files --no-run --message-format=json-render-diagnostics > "$out/build.jsonl"
+          binary=$(python3 -c 'import json,sys; x=[j["executable"] for l in open(sys.argv[1]) if (j:=json.loads(l)).get("reason")=="compiler-artifact" and j["target"]["name"]=="jwm-files" and j.get("executable") and j["profile"]["test"]]; assert len(x)==1,x; print(x[0])' "$out/build.jsonl")
+          case_name=ui_upgrade_acceptance::native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane_and_task_center
+          profile=$(mktemp -d)
+          export HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" \
+            XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state" XDG_RUNTIME_DIR="$profile/runtime" \
+            GSK_RENDERER=cairo GTK_A11Y=none LANG=C.UTF-8
+          install -d -m 700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1440x1000x24 -nolisten tcp -noreset' \
+            bash -eu -c '
+              export JWM_PRIVATE_WESTON_X="$DISPLAY" WAYLAND_DISPLAY=files-palette-test
+              weston --backend=x11 --renderer=pixman --no-config --socket="$WAYLAND_DISPLAY" \
+                --width=1280 --height=800 --idle-time=0 --log="$3/weston.txt" &
+              wm=$!
+              trap "kill $wm 2>/dev/null || true" EXIT
+              for _ in $(seq 1 100); do
+                [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] || break
+                kill -0 "$wm"
+                sleep .1
+              done
+              [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+              win=$(timeout 8s xdotool search --sync --onlyvisible --class "^Weston Compositor$")
+              [[ "$win" =~ ^[0-9]+$ ]]
+              export JWM_PRIVATE_WESTON_WINDOW="$win"
+              xdotool windowfocus --sync "$win"
+              env -u DISPLAY -u WAYLAND_SOCKET GDK_BACKEND=wayland WAYLAND_DEBUG=client \
+                "$1" --exact "$2" --ignored --nocapture 2>"$3/wayland.txt" || { tail -n 55 "$3/wayland.txt" >&2; exit 1; }
+            ' _ "$binary" "$case_name" "$out" | tee "$out/native.txt"
+          for key in 30 48 108 1 28; do
+            grep -Eq "wl_keyboard[@#][0-9]+\.key\([0-9]+, [0-9]+, $key, 1\)" "$out/wayland.txt"
+          done
+          grep -F '1 passed; 0 failed' "$out/native.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-tactile-native-wayland-keyboard-${{ matrix.arm }}
+          path: |
+            ${{ runner.temp }}/tactile-ui/*.txt
+          if-no-files-found: error
