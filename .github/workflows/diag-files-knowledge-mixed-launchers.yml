@@ -1,0 +1,234 @@
+name: Verify both directions of mixed-version Knowledge desktop launch
+on:
+  push:
+    branches: [diag/glass-volume-optical-master-dec16]
+    paths: ['.github/workflows/diag-files-knowledge-mixed-launchers.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 36
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install isolated GTK and accessibility dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth x11-utils desktop-file-utils dbus at-spi2-core python3-gi gir1.2-atspi-2.0
+      - name: Exercise the published action and verify that the default handler remains unchanged
+        run: |
+          set -euo pipefail
+          base=71a2c9b6b7ebf6a646e90cc033180f3f4d4d5865
+          candidate=016aca409f5535b00cffca22dbd6527e95249fc5
+          test_tree=6ff719b6c1c3e00723568d3c5f426a44706e9b8f
+          test "$(git rev-parse HEAD^1)" = "$base"
+          test "$(git diff --name-only "$base" HEAD)" = ".github/workflows/diag-files-knowledge-mixed-launchers.yml"
+          out="$RUNNER_TEMP/knowledge-action"
+          mkdir "$out"
+          git fetch --no-tags origin refs/pull/757/head
+          test "$(git rev-parse FETCH_HEAD)" = "$candidate"
+          test "$(git rev-parse "$candidate^{tree}")" = "$test_tree"
+          git rev-parse HEAD HEAD^1 "$candidate" > "$out/revisions.txt"
+          cat > "$out/probe.py" <<'PY'
+          import json,os,re,shutil,sqlite3,subprocess,sys,time
+          from pathlib import Path
+          root=Path(sys.argv[1]).resolve()
+          binary=Path(sys.argv[2]).resolve()
+          desktop=Path(sys.argv[3]).resolve()
+          for suffix in ("DATA","CONFIG","STATE","CACHE","RUNTIME"):
+              path=root/suffix.lower()
+              path.mkdir(mode=0o700)
+              os.environ[f"XDG_{suffix}_DIR" if suffix=="RUNTIME" else f"XDG_{suffix}_HOME"]=str(path)
+          profile=root/"home"
+          profile.mkdir(mode=0o700)
+          os.environ["HOME"]=str(profile)
+          branch=sys.argv[4]
+          (profile/"private-probe.md").write_text("# Synthetic\n\nTest-only private source marker.\n")
+          os.environ.update(GDK_BACKEND="x11",GSK_RENDERER="cairo",GTK_A11Y="atspi",
+                            GIO_USE_VFS="local",GIO_USE_VOLUME_MONITOR="unix")
+          bin_path=root/"bin"
+          bin_path.mkdir()
+          (bin_path/"jwm-files").symlink_to(binary)
+          os.environ["PATH"]=str(bin_path)+":"+os.environ["PATH"]
+          desktop_dir=root/"data"/"applications"
+          desktop_dir.mkdir()
+          shutil.copyfile(desktop,desktop_dir/"org.jwm.Files.desktop")
+          other=desktop_dir/"fixture.Other.desktop"
+          other.write_text("[Desktop Entry]\nType=Application\nName=Private Default Witness\nExec=/usr/bin/false\nMimeType=inode/directory;\n")
+          mime=root/"config"/"mimeapps.list"
+          mime.write_text("[Default Applications]\ninode/directory=fixture.Other.desktop;\n")
+          expected_mime=mime.read_bytes()
+          subprocess.run(['update-desktop-database', str(desktop_dir)], check=True, timeout=4)
+          import gi
+          gi.require_version("Atspi","2.0")
+          from gi.repository import Atspi,Gio
+          def check_default():
+              assert mime.read_bytes()==expected_mime
+              handler=Gio.AppInfo.get_default_for_type("inode/directory",False)
+              assert handler and handler.get_id()=="fixture.Other.desktop"
+          def wait(check,label):
+              end=time.monotonic()+20
+              while time.monotonic()<end:
+                  try:
+                      result=check()
+                      if result:return result
+                  except Exception as error:
+                      last=repr(error)
+                  time.sleep(.08)
+              raise AssertionError(f"{label}; last={locals().get('last')}")
+          def window_ids(pid):
+              tree=subprocess.check_output(["xwininfo","-root","-tree"],text=True,timeout=4)
+              values=[]
+              for wid,title in re.findall(r'^\s*(0x[0-9a-f]+) "(JWM Files[^"]*)":',tree,re.M):
+                  owner=subprocess.check_output(["xprop","-id",wid,"_NET_WM_PID"],text=True,timeout=4)
+                  m=re.search(r"= (\d+)",owner)
+                  if m:
+                      if int(m[1]) != pid:
+                          assert branch=="reverse",(tree,owner,pid)
+                          continue
+                      values.append({"id":wid,"title":title,"pid":int(m[1])})
+              return sorted(values,key=lambda v:v["id"])
+          def desc(node,depth=0):
+              if node is None or depth>22:return
+              yield node
+              for i in range(node.get_child_count()):
+                  yield from desc(node.get_child_at_index(i),depth+1)
+          def witness(pid):
+              display=Atspi.get_desktop(0)
+              apps=[display.get_child_at_index(i) for i in range(display.get_child_count())]
+              rows=[]
+              for app in apps:
+                  if app is None or app.get_process_id()!=pid:continue
+                  for i in range(app.get_child_count()):
+                      frame=app.get_child_at_index(i)
+                      if frame is None:continue
+                      shown=[]
+                      for n in desc(frame):
+                          if n.get_state_set().contains(Atspi.StateType.SHOWING):
+                              label=n.get_name()
+                              if label and label.strip() in ("知识库","知识空间","来源目录","新建空间"):
+                                  shown.append({"label":label,"role":n.get_role_name()})
+                      rows.append({"title":frame.get_name(),"witnesses":shown})
+              return rows
+          def read_receipt(pid,n):
+              windows=window_ids(pid)
+              if len(windows)!=n:return None
+              frames=witness(pid)
+              appears=any(any(w["label"]=="知识库" and w["role"]=="label" for w in f["witnesses"]) for f in frames)
+              if len(frames)!=n or appears!=(n>=2):return None
+              return {"windows":windows,"frames":frames}
+          def roots():
+              result=[]
+              for db in (root/"data").rglob("knowledge.sqlite"):
+                  try:
+                      with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, timeout=.2) as c:
+                          for label,path in c.execute("SELECT s.name,r.path FROM spaces s JOIN space_roots sr ON s.id=sr.space_id JOIN roots r ON r.id=sr.root_id ORDER BY s.id,r.id"):
+                              result.append({"space":label,"path":os.fsdecode(path)})
+                  except sqlite3.OperationalError:
+                      continue
+              return result
+          assert Atspi.init() in (0,1)
+          check_default()
+          if branch=="reverse":
+              with (root/"old.log").open("wb") as old_log, (root/"new.log").open("wb") as new_log:
+                  old=subprocess.Popen([binary],stdout=old_log,stderr=old_log)
+                  new=None
+                  try:
+                      before=wait(lambda:read_receipt(old.pid,1),"old primary before the new launch")
+                      new=subprocess.Popen([Path(sys.argv[5]).resolve(),"--knowledge"],stdout=new_log,stderr=new_log)
+                      wins=wait(lambda:window_ids(new.pid),"new receiver's own native window")
+                      frames=wait(lambda:[f for f in witness(new.pid) if any(
+                          w["label"]=="知识库" and w["role"]=="label" for w in f["witnesses"]
+                      )],"standalone Knowledge rendered by the new binary")
+                      assert len(wins)==1 and len(frames)==1
+                      time.sleep(1)
+                      assert old.poll() is None and new.poll() is None
+                      assert window_ids(old.pid)==before["windows"] and roots()==[]
+                      check_default()
+                      result=dict(arm=branch,old=before,new=dict(windows=wins,frames=frames),knowledge_roots=roots(),
+                                  mime_default=Gio.AppInfo.get_default_for_type("inode/directory",False).get_id())
+                      (root/"action.json").write_text(json.dumps(result,ensure_ascii=False,indent=2))
+                      print(json.dumps(result,ensure_ascii=False))
+                  finally:
+                      for proc in (new,old):
+                          if proc is not None and proc.poll() is None:
+                              proc.terminate()
+                              proc.wait(timeout=6)
+              sys.exit(0)
+          with (root/"jwm-files.log").open("wb") as f:
+              proc=subprocess.Popen([binary],stdout=f,stderr=f)
+              try:
+                  before=wait(lambda:read_receipt(proc.pid,1),"ordinary Files window")
+                  assert roots()==[]
+                  info=Gio.DesktopAppInfo.new("org.jwm.Files.desktop")
+                  assert info and Path(info.get_filename()).resolve()==desktop_dir/"org.jwm.Files.desktop"
+                  assert "Knowledge" in info.list_actions()
+                  info.launch_action("Knowledge",None)
+                  after=wait(lambda:read_receipt(proc.pid,2),"Knowledge in a second window owned by the same Files process")
+                  assert any(x["id"]==before["windows"][0]["id"] for x in after["windows"])
+                  check_default()
+                  if branch=="baseline":
+                      sources=wait(lambda:roots(),"automatic Knowledge source appears")
+                      assert sources==[{"space":"默认空间","path":str(profile)}],sources
+                  else:
+                      time.sleep(1)
+                      sources=roots()
+                      assert not sources,sources
+                  explicit=[]
+                  legacy_bare=[]
+                  if branch=="candidate":
+                      legacy=subprocess.run([Path(sys.argv[5]).resolve(),"--knowledge"],capture_output=True,text=True,timeout=8)
+                      assert legacy.returncode==0,legacy
+                      wait(lambda:read_receipt(proc.pid,3),"old launcher forwarded to new receiver")
+                      time.sleep(.5)
+                      legacy_bare=roots()
+                      assert not legacy_bare,legacy_bare
+                      project=root/"intended-project"
+                      project.mkdir()
+                      (project/"sample.md").write_text("# Synthetic explicit source\n")
+                      cli=subprocess.run([binary,"--knowledge",project],capture_output=True,text=True,timeout=8)
+                      assert cli.returncode==0,cli
+                      wait(lambda:read_receipt(proc.pid,4),"explicit target Knowledge window")
+                      explicit=wait(lambda:roots(),"explicit Knowledge directory attached")
+                      assert explicit==[{"space":"默认空间","path":str(project)}],explicit
+                      check_default()
+                  result=dict(before=before,after=after,arm=branch,knowledge_roots=sources,legacy_bare_roots=legacy_bare,explicit_roots=explicit,mime_default=Gio.AppInfo.get_default_for_type("inode/directory",False).get_id(),action="Knowledge")
+                  (root/"action.json").write_text(json.dumps(result,ensure_ascii=False,indent=2))
+                  print(json.dumps(result,ensure_ascii=False))
+              finally:
+                  proc.terminate()
+                  proc.wait(timeout=6)
+          PY
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/files-cargo"
+          for arm in baseline candidate; do
+            if [[ "$arm" == baseline ]]; then source="$base"; else source="$candidate"; fi
+            git worktree add --detach "$RUNNER_TEMP/files-$arm" "$source"
+            (
+              cd "$RUNNER_TEMP/files-$arm"
+              test "$(git rev-parse HEAD)" = "$source"
+              cargo build --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files
+              mkdir -p "$out/$arm" "$RUNNER_TEMP/build-$arm"
+              cp "$CARGO_TARGET_DIR/debug/jwm-files" "$RUNNER_TEMP/build-$arm/jwm-files"
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/bin/python3 "$out/probe.py" "$out/$arm" \
+                "$RUNNER_TEMP/build-$arm/jwm-files" crates/jwm_files/data/org.jwm.Files.desktop "$arm" "$RUNNER_TEMP/build-baseline/jwm-files"
+            )
+          done
+          mkdir "$out/reverse"
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/bin/python3 "$out/probe.py" "$out/reverse" \
+            "$RUNNER_TEMP/build-baseline/jwm-files" crates/jwm_files/data/org.jwm.Files.desktop reverse "$RUNNER_TEMP/build-candidate/jwm-files"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-knowledge-browse-only
+          path: |
+            ${{ runner.temp }}/knowledge-action/*/action.json
+            ${{ runner.temp }}/knowledge-action/*.txt
+            ${{ runner.temp }}/knowledge-action/*.patch
+            ${{ runner.temp }}/knowledge-action/*.log
+            ${{ runner.temp }}/knowledge-action/*/*.log
