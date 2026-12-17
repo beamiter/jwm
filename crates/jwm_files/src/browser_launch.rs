@@ -382,12 +382,7 @@ fn run_on_display(
                 let path = path
                     .filter(|path| explicit_source || *path != home.as_path())
                     .map(Path::to_path_buf);
-                LaunchLocation::Knowledge(path).open(
-                    app,
-                    &home,
-                    &special,
-                    &copy_buffer,
-                );
+                LaunchLocation::Knowledge(path).open(app, &home, &special, &copy_buffer);
             }
             LaunchRequest::Reveal(path) => return reveal(app, path, &home, &special, &copy_buffer),
             LaunchRequest::Remote(location) => {
@@ -529,7 +524,13 @@ mod tests {
         arguments[0] = "--knowledge-attach".into();
         assert!(matches!(
             request(&arguments),
-            Some((LaunchRequest::Knowledge { explicit_source: true, .. }, _))
+            Some((
+                LaunchRequest::Knowledge {
+                    explicit_source: true,
+                    ..
+                },
+                _
+            ))
         ));
         arguments[0] = "--knowledge-browse".into();
         assert!(matches!(
