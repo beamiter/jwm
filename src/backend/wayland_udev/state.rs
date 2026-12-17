@@ -7986,6 +7986,121 @@ mod protocol_hardening_tests {
     }
 
     #[test]
+    fn layer_pointer_hit_respects_regions_and_subsurface_origin() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Client;
+        use std::os::fd::AsRawFd;
+
+        let mut server = Server::new();
+        let output = test_output("LAYER-OFFSET");
+        output.change_current_state(None, None, None, Some((105, 13).into()));
+        output.create_global::<JwmWaylandState>(&server.display.handle());
+        server.state.outputs.push(output);
+        let mut client = server.connect();
+        let compositor = client.bind("wl_compositor", 6);
+        let subcompositor = client.bind("wl_subcompositor", 1);
+        let shell = client.bind("zwlr_layer_shell_v1", 4);
+        let shm = client.bind("wl_shm", 1);
+        let wl_output = client.bind("wl_output", 3);
+        server.roundtrip();
+        let bound = client.events();
+        assert!(
+            !bound.iter().any(|e| e.sender == 1 && e.opcode == 0),
+            "global binding failed"
+        );
+
+        let backing = tempfile::tempfile().expect("make test buffer backing");
+        backing.set_len(40 * 30 * 4).expect("size test backing");
+        let pool = client.new_id();
+        client.request_with_fd_args(shm, 0, &[pool, 40 * 30 * 4], backing.as_raw_fd());
+        server.roundtrip();
+        let pool_events = client.events();
+        assert!(
+            !pool_events.iter().any(|e| e.sender == 1 && e.opcode == 0),
+            "SHM pool creation failed"
+        );
+
+        let make_layer = |client: &mut Client, server: &mut Server, level, label| {
+            let surface = client.new_id();
+            client.request(compositor, 0, &[surface]);
+            let role = client.new_id();
+            let mut args = vec![role, surface, wl_output, level];
+            args.extend(string_words(label));
+            client.request(shell, 0, &args);
+            client.request(role, 0, &[40, 30]); // set_size
+            client.request(role, 1, &[1 | 4]); // top | left
+            client.request(role, 3, &[5, 0, 0, 6]); // local offset (6, 5)
+            client.request(role, 2, &[u32::MAX]); // use full output, never reserve it
+            server.roundtrip();
+            client.request(surface, 6, &[]);
+            server.roundtrip();
+            let events = client.events();
+            let trace: Vec<_> = events
+                .iter()
+                .map(|e| (e.sender, e.opcode, &e.args))
+                .collect();
+            eprintln!("fixture layer {label} role {role}: {trace:?}");
+            assert!(
+                !events.iter().any(|e| e.sender == 1 && e.opcode == 0),
+                "layer protocol error for {label}: {trace:?}"
+            );
+            let configure = events
+                .iter()
+                .find(|event| event.sender == role && event.opcode == 0)
+                .expect("configured layer must emit the initial event");
+            client.request(role, 6, &[configure.args[0]]);
+            let buffer = client.new_id();
+            client.request(pool, 0, &[buffer, 0, 40, 30, 160, 1]); // XRGB8888
+            client.request(surface, 1, &[buffer, 0, 0]);
+            surface
+        };
+        let top = make_layer(&mut client, &mut server, 2, "fixture-top");
+        client.request(top, 6, &[]);
+        server.roundtrip();
+        let overlay = make_layer(&mut client, &mut server, 3, "fixture-overlay");
+        let region = client.new_id();
+        client.request(compositor, 1, &[region]);
+        client.request(region, 1, &[0, 0, 3, 3]);
+        client.request(overlay, 5, &[region]);
+        client.request(region, 0, &[]);
+        client.request(overlay, 6, &[]);
+        server.roundtrip();
+
+        let pick = |server: &Server, x, y| {
+            server
+                .state
+                .surface_under((x, y).into())
+                .map(|(win, s, p)| {
+                    assert!(win.is_none());
+                    (s.id().protocol_id(), (p.x, p.y))
+                })
+        };
+        assert_eq!(pick(&server, 112.0, 19.0), Some((overlay, (111.0, 18.0))));
+        assert_eq!(
+            pick(&server, 117.0, 24.0),
+            Some((top, (111.0, 18.0))),
+            "point excluded by overlay must reach top layer"
+        );
+        assert_eq!(pick(&server, 109.0, 20.0), None);
+
+        let child = client.new_id();
+        client.request(compositor, 0, &[child]);
+        let sub = client.new_id();
+        client.request(subcompositor, 1, &[sub, child, overlay]);
+        client.request(sub, 1, &[9, 7]);
+        let child_buffer = client.new_id();
+        client.request(pool, 0, &[child_buffer, 0, 5, 4, 20, 1]);
+        client.request(child, 1, &[child_buffer, 0, 0]);
+        client.request(child, 6, &[]);
+        client.request(overlay, 6, &[]);
+        server.roundtrip();
+
+        assert_eq!(pick(&server, 121.0, 26.0), Some((child, (120.0, 25.0))));
+        assert_eq!(pick(&server, 117.0, 24.0), Some((top, (111.0, 18.0))));
+        server.state.session_locked = true;
+        assert_eq!(pick(&server, 121.0, 26.0), None);
+    }
+
+    #[test]
     fn destroying_a_layer_role_retires_its_window() {
         let mut server = Server::new();
         server.state.outputs.push(test_output("LAYER-1"));
