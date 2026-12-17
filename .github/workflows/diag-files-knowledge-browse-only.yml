@@ -1,0 +1,210 @@
+name: Verify bare Files Knowledge launch stays browse-only
+on:
+  push:
+    branches: [diag/glass-volume-optical-master-dec16]
+    paths: ['.github/workflows/diag-files-knowledge-browse-only.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 36
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install isolated GTK and accessibility dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth x11-utils desktop-file-utils dbus at-spi2-core python3-gi gir1.2-atspi-2.0
+      - name: Exercise the published action and verify that the default handler remains unchanged
+        run: |
+          set -euo pipefail
+          base=5c2c2498ade6f1f302e3d3d3c984995464a93592
+          test "$(git rev-parse HEAD^1)" = "$base"
+          test "$(git diff --name-only "$base" HEAD)" = ".github/workflows/diag-files-knowledge-browse-only.yml"
+          out="$RUNNER_TEMP/knowledge-action"
+          mkdir "$out"
+          git rev-parse HEAD HEAD^1 > "$out/revisions.txt"
+          cat > "$out/probe.py" <<'PY'
+          import json,os,re,shutil,sqlite3,subprocess,sys,time
+          from pathlib import Path
+          root=Path(sys.argv[1]).resolve()
+          binary=Path(sys.argv[2]).resolve()
+          desktop=Path(sys.argv[3]).resolve()
+          for suffix in ("DATA","CONFIG","STATE","CACHE","RUNTIME"):
+              path=root/suffix.lower()
+              path.mkdir(mode=0o700)
+              os.environ[f"XDG_{suffix}_DIR" if suffix=="RUNTIME" else f"XDG_{suffix}_HOME"]=str(path)
+          profile=root/"home"
+          profile.mkdir(mode=0o700)
+          os.environ["HOME"]=str(profile)
+          branch=sys.argv[4]
+          (profile/"private-probe.md").write_text("# Synthetic\n\nTest-only private source marker.\n")
+          os.environ.update(GDK_BACKEND="x11",GSK_RENDERER="cairo",GTK_A11Y="atspi",
+                            GIO_USE_VFS="local",GIO_USE_VOLUME_MONITOR="unix")
+          bin_path=root/"bin"
+          bin_path.mkdir()
+          (bin_path/"jwm-files").symlink_to(binary)
+          os.environ["PATH"]=str(bin_path)+":"+os.environ["PATH"]
+          desktop_dir=root/"data"/"applications"
+          desktop_dir.mkdir()
+          shutil.copyfile(desktop,desktop_dir/"org.jwm.Files.desktop")
+          other=desktop_dir/"fixture.Other.desktop"
+          other.write_text("[Desktop Entry]\nType=Application\nName=Private Default Witness\nExec=/usr/bin/false\nMimeType=inode/directory;\n")
+          mime=root/"config"/"mimeapps.list"
+          mime.write_text("[Default Applications]\ninode/directory=fixture.Other.desktop;\n")
+          expected_mime=mime.read_bytes()
+          subprocess.run(['update-desktop-database', str(desktop_dir)], check=True, timeout=4)
+          import gi
+          gi.require_version("Atspi","2.0")
+          from gi.repository import Atspi,Gio
+          def check_default():
+              assert mime.read_bytes()==expected_mime
+              handler=Gio.AppInfo.get_default_for_type("inode/directory",False)
+              assert handler and handler.get_id()=="fixture.Other.desktop"
+          def wait(check,label):
+              end=time.monotonic()+20
+              while time.monotonic()<end:
+                  try:
+                      result=check()
+                      if result:return result
+                  except Exception as error:
+                      last=repr(error)
+                  time.sleep(.08)
+              raise AssertionError(f"{label}; last={locals().get('last')}")
+          def window_ids(pid):
+              tree=subprocess.check_output(["xwininfo","-root","-tree"],text=True,timeout=4)
+              values=[]
+              for wid,title in re.findall(r'^\s*(0x[0-9a-f]+) "(JWM Files[^"]*)":',tree,re.M):
+                  owner=subprocess.check_output(["xprop","-id",wid,"_NET_WM_PID"],text=True,timeout=4)
+                  m=re.search(r"= (\d+)",owner)
+                  if m:
+                      assert int(m[1])==pid,(tree,owner,pid)
+                      values.append({"id":wid,"title":title,"pid":int(m[1])})
+              return sorted(values,key=lambda v:v["id"])
+          def desc(node,depth=0):
+              if node is None or depth>22:return
+              yield node
+              for i in range(node.get_child_count()):
+                  yield from desc(node.get_child_at_index(i),depth+1)
+          def witness(pid):
+              display=Atspi.get_desktop(0)
+              apps=[display.get_child_at_index(i) for i in range(display.get_child_count())]
+              rows=[]
+              for app in apps:
+                  if app is None or app.get_process_id()!=pid:continue
+                  for i in range(app.get_child_count()):
+                      frame=app.get_child_at_index(i)
+                      if frame is None:continue
+                      shown=[]
+                      for n in desc(frame):
+                          if n.get_state_set().contains(Atspi.StateType.SHOWING):
+                              label=n.get_name()
+                              if label and label.strip() in ("知识库","知识空间","来源目录","新建空间"):
+                                  shown.append({"label":label,"role":n.get_role_name()})
+                      rows.append({"title":frame.get_name(),"witnesses":shown})
+              return rows
+          def read_receipt(pid,n):
+              windows=window_ids(pid)
+              if len(windows)!=n:return None
+              frames=witness(pid)
+              appears=any(any(w["label"]=="知识库" and w["role"]=="label" for w in f["witnesses"]) for f in frames)
+              if len(frames)!=n or appears!=(n>=2):return None
+              return {"windows":windows,"frames":frames}
+          def roots():
+              result=[]
+              for db in (root/"data").rglob("knowledge.sqlite"):
+                  try:
+                      with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, timeout=.2) as c:
+                          for label,path in c.execute("SELECT s.name,r.path FROM spaces s JOIN space_roots sr ON s.id=sr.space_id JOIN roots r ON r.id=sr.root_id ORDER BY s.id,r.id"):
+                              result.append({"space":label,"path":os.fsdecode(path)})
+                  except sqlite3.OperationalError:
+                      continue
+              return result
+          assert Atspi.init() in (0,1)
+          check_default()
+          with (root/"jwm-files.log").open("wb") as f:
+              proc=subprocess.Popen([binary],stdout=f,stderr=f)
+              try:
+                  before=wait(lambda:read_receipt(proc.pid,1),"ordinary Files window")
+                  assert roots()==[]
+                  info=Gio.DesktopAppInfo.new("org.jwm.Files.desktop")
+                  assert info and Path(info.get_filename()).resolve()==desktop_dir/"org.jwm.Files.desktop"
+                  assert "Knowledge" in info.list_actions()
+                  info.launch_action("Knowledge",None)
+                  after=wait(lambda:read_receipt(proc.pid,2),"Knowledge in a second window owned by the same Files process")
+                  assert any(x["id"]==before["windows"][0]["id"] for x in after["windows"])
+                  check_default()
+                  if branch=="baseline":
+                      sources=wait(lambda:roots(),"automatic Knowledge source appears")
+                      assert sources==[{"space":"默认空间","path":str(profile)}],sources
+                  else:
+                      time.sleep(1)
+                      sources=roots()
+                      assert not sources,sources
+                  explicit=[]
+                  if branch=="candidate":
+                      project=root/"intended-project"
+                      project.mkdir()
+                      (project/"sample.md").write_text("# Synthetic explicit source\n")
+                      cli=subprocess.run([binary,"--knowledge",project],capture_output=True,text=True,timeout=8)
+                      assert cli.returncode==0,cli
+                      wait(lambda:read_receipt(proc.pid,3),"explicit target Knowledge window")
+                      explicit=wait(lambda:roots(),"explicit Knowledge directory attached")
+                      assert explicit==[{"space":"默认空间","path":str(project)}],explicit
+                      check_default()
+                  result=dict(before=before,after=after,arm=branch,knowledge_roots=sources,explicit_roots=explicit,mime_default=Gio.AppInfo.get_default_for_type("inode/directory",False).get_id(),action="Knowledge")
+                  (root/"action.json").write_text(json.dumps(result,ensure_ascii=False,indent=2))
+                  print(json.dumps(result,ensure_ascii=False))
+              finally:
+                  proc.terminate()
+                  proc.wait(timeout=6)
+          PY
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/files-cargo"
+          for arm in baseline candidate; do
+            source=$base
+            git worktree add --detach "$RUNNER_TEMP/files-$arm" "$source"
+            (
+              cd "$RUNNER_TEMP/files-$arm"
+              test "$(git rev-parse HEAD)" = "$source"
+              if [[ "$arm" == candidate ]]; then
+                python3 - <<'PATCH'
+          from pathlib import Path
+          for path,hunks in [["crates/jwm_files/src/browser_launch.rs",[["    Open(&'a Path),\n    Knowledge {\n        path: &'a Path,\n        profile: (u64, u64),\n    },","    Open(&'a Path),\n    Knowledge {\n        path: Option<&'a Path>,\n        profile: (u64, u64),\n    },"],["            Self::Native(path) => crate::open_window(app, &path, home, special, copy_buffer),\n            Self::Knowledge(path) => {\n                let mut tabs = crate::Tabs::new(path.unwrap_or_else(|| home.to_path_buf()));\n                tabs.active_mut().knowledge.active = true;\n                crate::open_window_with_tabs(app, tabs, home, special, copy_buffer, None);\n            }","            Self::Native(path) => crate::open_window(app, &path, home, special, copy_buffer),\n            Self::Knowledge(path) => {\n                let browse_only = path.is_none();\n                let mut tabs = crate::Tabs::new(path.unwrap_or_else(|| home.to_path_buf()));\n                let knowledge = &mut tabs.active_mut().knowledge;\n                knowledge.active = true;\n                knowledge.browse_only_launch = browse_only;\n                crate::open_window_with_tabs(app, tabs, home, special, copy_buffer, None);\n            }"],["        }\n        [verb, path, device, inode, _, _, _]\n            if (verb == \"--knowledge\" || verb == \"--knowledge-preview\")\n                && Path::new(path).is_absolute() =>\n        {\n            Some((\n                LaunchRequest::Knowledge {\n                    path: Path::new(path),\n                    profile: (\n                        device.to_str()?.parse().ok()?,","        }\n        [verb, path, device, inode, _, _, _]\n            if (verb == \"--knowledge\"\n                || verb == \"--knowledge-preview\"\n                || verb == \"--knowledge-browse\")\n                && Path::new(path).is_absolute() =>\n        {\n            Some((\n                LaunchRequest::Knowledge {\n                    path: (verb != \"--knowledge-browse\").then(|| Path::new(path)),\n                    profile: (\n                        device.to_str()?.parse().ok()?,"],["                    // Receivers from before the source landing page reject the\n                    // new verb, so a freshly installed Files opens it locally.\n                    \"--knowledge-preview\".into(),\n                    path.unwrap_or_else(|| home.to_path_buf()).into_os_string(),\n                    device.to_string().into(),","                    // Receivers from before the source landing page reject the\n                    // new verb, so a freshly installed Files opens it locally.\n                    if path.is_some() {\n                        \"--knowledge-preview\"\n                    } else {\n                        \"--knowledge-browse\"\n                    }\n                    .into(),\n                    path.unwrap_or_else(|| home.to_path_buf()).into_os_string(),\n                    device.to_string().into(),"],["                    return WINDOW_LIMIT_REACHED;\n                }\n                LaunchLocation::Knowledge(Some(path.to_path_buf())).open(\n                    app,\n                    &home,","                    return WINDOW_LIMIT_REACHED;\n                }\n                LaunchLocation::Knowledge(path.map(Path::to_path_buf)).open(\n                    app,\n                    &home,"],["            panic!(\"expected a scoped Knowledge launch\");\n        };\n        assert_eq!(native, path);\n        assert_eq!(profile, (17, 63));\n        assert_eq!(scope, &arguments[4..]);","            panic!(\"expected a scoped Knowledge launch\");\n        };\n        assert_eq!(native, Some(path.as_path()));\n        assert_eq!(profile, (17, 63));\n        assert_eq!(scope, &arguments[4..]);"],["            Some((LaunchRequest::Knowledge { .. }, _))\n        ));\n        arguments[1] = relative;\n        assert!(request(&arguments).is_none());","            Some((LaunchRequest::Knowledge { .. }, _))\n        ));\n        arguments[0] = \"--knowledge-browse\".into();\n        assert!(matches!(\n            request(&arguments),\n            Some((LaunchRequest::Knowledge { path: None, .. }, _))\n        ));\n        arguments[1] = relative;\n        assert!(request(&arguments).is_none());"]]],["crates/jwm_files/src/knowledge_ui.rs",[["pub(super) struct TabState {\n    pub(super) active: bool,\n    space: Option<SpaceId>,\n    collection: Option<CollectionId>,","pub(super) struct TabState {\n    pub(super) active: bool,\n    pub(super) browse_only_launch: bool,\n    space: Option<SpaceId>,\n    collection: Option<CollectionId>,"],["                self.open_incoming_excerpt(id);\n            } else if state.intake.is_none()\n                && state.synced_location.as_ref() != Some(&target.synced_location())\n            {","                self.open_incoming_excerpt(id);\n            } else if state.intake.is_none()\n                && !state.browse_only_launch\n                && state.synced_location.as_ref() != Some(&target.synced_location())\n            {"],["            let tab = &mut browser.tabs.active_mut().knowledge;\n            tab.active = active;\n            if let Some(intake) = intake {\n                tab.intake = Some(intake);","            let tab = &mut browser.tabs.active_mut().knowledge;\n            tab.active = active;\n            // A deliberate mode switch is distinct from a bare desktop launch.\n            tab.browse_only_launch = false;\n            if let Some(intake) = intake {\n                tab.intake = Some(intake);"]]]]:
+              file=Path(path)
+              text=file.read_text()
+              for old,new in hunks:
+                  assert text.count(old)==1,(path,old)
+                  text=text.replace(old,new)
+              file.write_text(text)
+          PATCH
+                git diff --check
+                test "$(git diff --name-only | paste -sd,)" = 'crates/jwm_files/src/browser_launch.rs,crates/jwm_files/src/knowledge_ui.rs'
+                git diff > "$out/browse-only.patch"
+              fi
+              cargo build --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files
+              if [[ "$arm" == candidate ]]; then
+                cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files \
+                  knowledge_wire_scopes_the_launch_and_preserves_native_directory_bytes -- --nocapture | tee "$out/wire.log"
+                grep -F '1 passed; 0 failed' "$out/wire.log"
+              fi
+              mkdir "$out/$arm"
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/bin/python3 "$out/probe.py" "$out/$arm" \
+                "$CARGO_TARGET_DIR/debug/jwm-files" crates/jwm_files/data/org.jwm.Files.desktop "$arm"
+            )
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-knowledge-browse-only
+          path: |
+            ${{ runner.temp }}/knowledge-action/*/action.json
+            ${{ runner.temp }}/knowledge-action/*.txt
+            ${{ runner.temp }}/knowledge-action/*.patch
+            ${{ runner.temp }}/knowledge-action/*.log
+            ${{ runner.temp }}/knowledge-action/*/*.log
