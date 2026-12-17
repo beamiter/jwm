@@ -1,0 +1,46 @@
+name: Verify the exact Relm installer preflight and legacy release lifecycle
+on:
+  push:
+    branches: ['diag/glass-volume-optical-master-dec16']
+    paths: ['.github/workflows/glass-dual-native-layout.yml']
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run mocked source install and release upgrade checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="b8b88d07badd7912d727ddd82e4ecf33212814ee"
+          candidate="fa17c61dd19ecf512f0f7dc17cd447123f4ad1a2"
+          test "$(git rev-parse HEAD^)" = "$base"
+          test "$(git diff --name-only "$base" HEAD)" = '.github/workflows/glass-dual-native-layout.yml'
+          test "$(git rev-parse "$candidate^")" = "$base"
+          test "$(git rev-parse "$candidate^{tree}")" = '8b32b8cdc4113dc830d638b27fd2d6b5751a4ffd'
+          evidence="$RUNNER_TEMP/relm-installer-proof"
+          mkdir -p "$evidence"
+          git worktree add --detach "$RUNNER_TEMP/installer-product" "$base"
+          cd "$RUNNER_TEMP/installer-product"
+          git restore --source="$candidate" --worktree -- README.md scripts/install-jwm.sh scripts/test-install-jwm-build.sh
+          test "$(git hash-object README.md)" = "80a9c64aee743773d9202f7a46d5f5baa45fd8cf"
+          test "$(git hash-object scripts/install-jwm.sh)" = "3fac538cdb6e5404b1c90df9b0014ec451b284f2"
+          test "$(git hash-object scripts/test-install-jwm-build.sh)" = "de55fd5c7dbbe630de880aba329177dce4dccfd2"
+          git diff --check
+          test "$(git diff --name-only)" = "$(printf '%s\n' README.md scripts/install-jwm.sh scripts/test-install-jwm-build.sh)"
+          bash -n scripts/install-jwm.sh scripts/test-install-jwm-build.sh
+          bash scripts/test-install-jwm-build.sh 2>&1 | tee "$evidence/source-install.txt"
+          bash scripts/test-install-lifecycle.sh 2>&1 | tee "$evidence/release-lifecycle.txt"
+          git diff --stat > "$evidence/changes.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: relm-install-preflight-and-lifecycle
+          path: ${{ runner.temp }}/relm-installer-proof
+          if-no-files-found: warn
