@@ -222,6 +222,7 @@ impl Toolbar {
             "知识库模式",
             "Alt+K",
         );
+        knowledge.set_tooltip_text(Some("将当前目录加入知识库并切换到知识库模式（Alt+K）"));
         knowledge.set_widget_name("jwm-files-knowledge-button");
         workspace_tools.append(&knowledge);
         container.append(&workspace_tools);

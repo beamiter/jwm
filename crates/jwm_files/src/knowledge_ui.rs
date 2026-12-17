@@ -23,6 +23,7 @@ use std::{
 };
 
 mod asset_marks;
+mod auto_attach;
 mod backlinks;
 mod batch_sources;
 mod code;
@@ -74,6 +75,7 @@ pub(super) struct TabState {
     incoming_excerpt: Option<String>,
     intake: Option<Intake>,
     query: search::Query,
+    synced_location: Option<auto_attach::SyncedLocation>,
 }
 
 impl TabState {
@@ -756,17 +758,21 @@ impl View {
             let Some(browser) = view.browser.upgrade() else {
                 return;
             };
-            let (state, local, current) = {
+            let (state, local, current, target) = {
                 let browser = browser.borrow();
                 let tab = browser.tabs.active();
                 (
                     tab.knowledge.clone(),
                     tab.remote.is_none(),
                     tab.knowledge.active.then(|| browser.tabs.active_id()),
+                    auto_attach::CurrentTarget::from_tab(
+                        &tab.path,
+                        tab.remote.as_ref().map(|remote| remote.location()),
+                    ),
                 )
             };
             if current == shown {
-                view.show_page(state, local, shown);
+                view.show_page(state, local, shown, target);
             }
         });
     }
@@ -797,7 +803,13 @@ impl View {
         }
     }
 
-    fn show_page(self: &Rc<Self>, state: TabState, local: bool, shown: Option<TabId>) {
+    fn show_page(
+        self: &Rc<Self>,
+        state: TabState,
+        local: bool,
+        shown: Option<TabId>,
+        target: auto_attach::CurrentTarget,
+    ) {
         self.displayed.set(shown);
         self.layout.show_sources_page("local");
         self.layout.show_reader(false);
@@ -824,6 +836,10 @@ impl View {
             if let Some(id) = state.incoming_excerpt {
                 self.update(|tab| tab.incoming_excerpt = None);
                 self.open_incoming_excerpt(id);
+            } else if state.intake.is_none()
+                && state.synced_location.as_ref() != Some(&target.synced_location())
+            {
+                self.open_current_location(state, target);
             } else {
                 self.refresh(state);
             }
@@ -834,6 +850,106 @@ impl View {
             let remote = browser.borrow().remote_view.clone();
             remote.focus();
         }
+    }
+
+    fn open_current_location(self: &Rc<Self>, state: TabState, target: auto_attach::CurrentTarget) {
+        let hold = match &target {
+            auto_attach::CurrentTarget::Local(path) => {
+                if device_release::is_preparing(path) {
+                    self.status.set_text(device_release::PREPARING);
+                    self.refresh(state);
+                    return;
+                }
+                match self.hold(path) {
+                    Some(hold) => Some(hold),
+                    None => {
+                        self.refresh(state);
+                        return;
+                    }
+                }
+            }
+            auto_attach::CurrentTarget::Sftp { .. } => None,
+            auto_attach::CurrentTarget::Docker => {
+                self.update(|tab| tab.synced_location = Some(auto_attach::SyncedLocation::Docker));
+                self.status
+                    .set_text("知识库暂不支持直接加入 Docker 容器目录。");
+                self.refresh(state);
+                return;
+            }
+        };
+        self.layout
+            .set_document(state.document.is_some() || self.source_browser.showing_preview());
+        self.search.prepare(&state.query);
+        self.rebuilding.set(true);
+        clear_rows(&self.documents);
+        self.documents.set_sensitive(false);
+        self.collections.set_sensitive(false);
+        self.roots.set_sensitive(false);
+        self.rebuilding.set(false);
+        let space = state.space;
+        let collection = state.collection;
+        let inbox = state.inbox;
+        self.run(
+            Job::Write,
+            hold,
+            move |mut store, _| match target {
+                auto_attach::CurrentTarget::Local(path) => {
+                    auto_attach::attach_and_read_local(&mut store, space, collection, inbox, &path)
+                }
+                auto_attach::CurrentTarget::Sftp { server, path, uri } => {
+                    auto_attach::attach_and_read_sftp(
+                        &mut store, space, collection, inbox, &server, &path, &uri,
+                    )
+                }
+                auto_attach::CurrentTarget::Docker => unreachable!(),
+            },
+            move |view, outcome| {
+                let status = outcome.status_message();
+                let attached_new = outcome.attached_new;
+                let auto_attach::AutoAttachOutcome {
+                    space,
+                    collection,
+                    root,
+                    folder,
+                    location,
+                    ssh_folder,
+                    catalog,
+                    jobs,
+                    synced,
+                    ..
+                } = outcome;
+                view.catalog.replace(catalog);
+                let Some(state) = view.update(|state| {
+                    state.space = Some(space);
+                    state.collection = collection;
+                    state.root = root;
+                    state.location = location;
+                    state.ssh_folder = ssh_folder;
+                    state.synced_location = Some(synced);
+                    state.show_collected = false;
+                    state.document = None;
+                    state.pdf_page = None;
+                    state.query = search::Query::default();
+                    state.source_preferences.focus_folder(folder);
+                }) else {
+                    return;
+                };
+                view.clear_reader();
+                if attached_new {
+                    view.search.reset_index_attempt();
+                    view.unified_sources.invalidate();
+                }
+                view.rebuilding.set(true);
+                view.search.restore(&state.query);
+                view.source_browser.restore(&state.source_preferences);
+                view.rebuilding.set(false);
+                if let Some(message) = status {
+                    view.status.set_text(&message);
+                }
+                view.render_catalog(&state);
+                view.resume_index_jobs(Some(space), jobs);
+            },
+        );
     }
 
     fn show(self: &Rc<Self>, active: bool, intake: Option<Intake>) {

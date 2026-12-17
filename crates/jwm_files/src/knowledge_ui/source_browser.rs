@@ -67,6 +67,19 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(super) fn focus_folder(&mut self, folder: Option<PathBuf>) {
+        self.kind = FileCategory::All;
+        self.filter.clear();
+        self.selected = None;
+        self.scope = BrowseScope {
+            folder,
+            ..BrowseScope::default()
+        };
+        self.mark_filter.clear();
+        self.dismissed = false;
+        self.git_tracked = false;
+    }
+
     pub(super) fn to_json(&self) -> serde_json::Value {
         let encode = |path: &Option<PathBuf>| {
             path.as_deref().map(|path| {
@@ -1430,7 +1443,7 @@ impl View {
                     pane.files.replace(outcome.files);
                     pane.truncated.set(outcome.truncated);
                     pane.git_partial.set(outcome.git_partial);
-                    view.render_source_files(first_render, false);
+                    view.render_source_files_with(first_render, false, first_render);
                 }
                 _ => pane.set_summary("无法读取来源目录。"),
             }
@@ -1438,6 +1451,15 @@ impl View {
     }
 
     fn render_source_files(self: &Rc<Self>, restore_page: bool, preview_selection: bool) {
+        self.render_source_files_with(restore_page, preview_selection, false);
+    }
+
+    fn render_source_files_with(
+        self: &Rc<Self>,
+        restore_page: bool,
+        preview_selection: bool,
+        auto_select_tracked: bool,
+    ) {
         let pane = &self.source_browser;
         if !pane.rendered.get() {
             return;
@@ -1493,6 +1515,18 @@ impl View {
             .filter(|&&index| files[index].git_tracked)
             .count();
         let tracked_total = files.iter().filter(|file| file.git_tracked).count();
+        let untracked_matches = scoped.len().saturating_sub(tracked_matches);
+        if auto_select_tracked
+            && !settings.git_tracked
+            && untracked_matches == 0
+            && tracked_matches > 0
+            && settings.filter.is_empty()
+            && settings.mark_filter.is_empty()
+            && settings.kind == FileCategory::All
+        {
+            settings.git_tracked = true;
+            self.update(|state| state.source_preferences.git_tracked = true);
+        }
         pane.tracked.render(
             tracked_matches,
             tracked_total,

@@ -22,6 +22,10 @@ pub(in crate::knowledge_ui) use history::{HistoryOutcome, visit_history};
 const MAX_FILES: usize = 120_000;
 const GENERATED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "dist", "build"];
 
+pub(in crate::knowledge_ui) fn is_generated_dir(name: &std::ffi::OsStr) -> bool {
+    GENERATED_DIRS.iter().any(|directory| name == *directory)
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::knowledge_ui) enum FileCategory {
     #[default]

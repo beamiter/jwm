@@ -2939,21 +2939,44 @@ fn first_use_from_view(index_on_attach: bool) {
     let pick: gtk::Button = named("jwm-knowledge-use-current-folder")
         .downcast()
         .unwrap();
-    let confirm: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
-    let confirm_index: gtk::Button = named("jwm-knowledge-add-index").downcast().unwrap();
     let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
     let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
-    let rebuild: gtk::Button = named("jwm-knowledge-index-rebuild").downcast().unwrap();
-    let query: gtk::Entry = named("jwm-knowledge-query").downcast().unwrap();
-    let submit: gtk::Button = named("jwm-knowledge-search").downcast().unwrap();
-    let hits: gtk::ListBox = named("jwm-knowledge-search-results").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-index-status").downcast().unwrap();
+    let source_preview = named("jwm-knowledge-source-preview");
+    let preview_has = |expected: &str| {
+        find(&source_preview, &|text: &gtk::TextView| {
+            let buffer = text.buffer();
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .contains(expected)
+        })
+        .is_some()
+    };
+    // Opening Knowledge mode from the current path auto-creates the default space,
+    // attaches the directory, loads previews, and queues background indexing.
     until(
-        || hint.is_mapped() && hint.text().contains("新建知识空间") && create.is_sensitive(),
-        "fresh Knowledge gives the first step",
+        || {
+            spaces.active_text().as_deref() == Some(auto_attach::DEFAULT_SPACE_NAME)
+                && roots.active() == Some(1)
+                && preview_has("cedarcheckpoint")
+                && status.text().contains("已索引 1 项")
+        },
+        "fresh Knowledge auto-attaches current directory, loads preview, and indexes it",
     );
-    assert!(!pick.is_sensitive());
-    assert!(!confirm.is_visible());
-    assert!(!confirm_index.is_visible());
+    let default_space = Store::from_environment().unwrap().spaces().unwrap()[0].0;
+    let default_roots = Store::from_environment()
+        .unwrap()
+        .roots(default_space)
+        .unwrap();
+    assert_eq!(default_roots.len(), 1);
+    assert_eq!(default_roots[0].path, source);
+
+    // Creating a second space ("First library", sorted before "默认空间") still supports
+    // explicit folder staging and confirmation via knowledge-add-root on a separate directory.
+    let secondary = data.join(format!("jwm-knowledge-secondary-{}", std::process::id()));
+    fs::create_dir_all(&secondary).unwrap();
+    let secondary_payload = "Secondary workspace evidence: maplecheckpoint\n";
+    fs::write(secondary.join("secondary.txt"), secondary_payload).unwrap();
 
     name.set_text("First library");
     create.emit_clicked();
@@ -2965,13 +2988,58 @@ fn first_use_from_view(index_on_attach: bool) {
         },
         "empty space gives an actionable source step",
     );
-    pick.emit_clicked();
+    action("win.files-mode");
     until(
-        || confirm.is_visible() && confirm.is_sensitive() && confirm_index.is_visible(),
-        "current directory is staged for explicit confirmation",
+        || file_view.is_mapped(),
+        "returned to the original file tab",
+    );
+    window.close();
+
+    crate::open_window(
+        &app,
+        &secondary,
+        &secondary,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
+    let file_view: gtk::ListView = named("jwm-files-list").downcast().unwrap();
+    until(
+        || file_view.model().is_some_and(|model| model.n_items() == 1),
+        "secondary Files directory ready",
+    );
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    action("win.knowledge-add-root");
+    let hint: gtk::Label = named("jwm-knowledge-setup-hint").downcast().unwrap();
+    let confirm: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let confirm_index: gtk::Button = named("jwm-knowledge-add-index").downcast().unwrap();
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
+    let rebuild: gtk::Button = named("jwm-knowledge-index-rebuild").downcast().unwrap();
+    let query: gtk::Entry = named("jwm-knowledge-query").downcast().unwrap();
+    let submit: gtk::Button = named("jwm-knowledge-search").downcast().unwrap();
+    let hits: gtk::ListBox = named("jwm-knowledge-search-results").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-index-status").downcast().unwrap();
+    until(
+        || {
+            spaces.active_text().as_deref() == Some("First library")
+                && confirm.is_visible()
+                && confirm.is_sensitive()
+                && confirm_index.is_visible()
+        },
+        "secondary directory is staged for explicit confirmation",
     );
     assert!(!rebuild.is_sensitive());
-    let space = Store::from_environment().unwrap().spaces().unwrap()[0].0;
+    let space = Store::from_environment()
+        .unwrap()
+        .spaces()
+        .unwrap()
+        .into_iter()
+        .find(|(_, label)| label == "First library")
+        .unwrap()
+        .0;
     assert!(
         Store::from_environment()
             .unwrap()
@@ -2980,7 +3048,6 @@ fn first_use_from_view(index_on_attach: bool) {
             .is_empty()
     );
 
-    let status: gtk::Label = named("jwm-knowledge-index-status").downcast().unwrap();
     if index_on_attach {
         confirm_index.emit_clicked();
         until(
@@ -3009,9 +3076,9 @@ fn first_use_from_view(index_on_attach: bool) {
     );
     let stored = Store::from_environment().unwrap().roots(space).unwrap();
     assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].path, source);
+    assert_eq!(stored[0].path, secondary);
     assert!(hint.text().contains("搜索正文"));
-    query.set_text("cedarcheckpoint");
+    query.set_text("maplecheckpoint");
     until(|| submit.is_sensitive(), "local lexical search enabled");
     submit.emit_clicked();
     until(
@@ -3020,13 +3087,17 @@ fn first_use_from_view(index_on_attach: bool) {
     );
     assert!(hits.row_at_index(1).is_none());
     assert_eq!(
+        fs::read_to_string(secondary.join("secondary.txt")).unwrap(),
+        secondary_payload
+    );
+    assert_eq!(
         fs::read_to_string(source.join("evidence.txt")).unwrap(),
         payload
     );
     action("win.files-mode");
     until(
         || file_view.is_mapped(),
-        "returned to the original file tab",
+        "returned to the secondary file tab",
     );
     window.close();
     println!(
@@ -3101,9 +3172,28 @@ fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
     let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
 
     let create_space: gtk::Button = named("jwm-knowledge-create-space").downcast().unwrap();
+    let preview_has = |expected: &str| {
+        find(&source_preview, &|text: &gtk::TextView| {
+            let buffer = text.buffer();
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .contains(expected)
+        })
+        .is_some()
+    };
+    // Toggling into Knowledge mode immediately creates the default space, attaches the
+    // current directory, lists its files (skipping node_modules), and previews the newest file.
     until(
-        || panel.is_mapped() && create_space.is_sensitive(),
-        "Knowledge workspace mapped and idle",
+        || {
+            panel.is_mapped()
+                && create_space.is_sensitive()
+                && spaces.active_text().as_deref() == Some(auto_attach::DEFAULT_SPACE_NAME)
+                && browse_toggle.is_active()
+                && source_files.row_at_index(2).is_some()
+                && source_files.row_at_index(3).is_none()
+                && preview_has(recent_body.trim())
+        },
+        "Knowledge mode auto-attaches current directory and previews the newest file",
     );
     // Empty submit shows validation hint instead of failing silently.
     space_name.emit_activate();
@@ -3152,21 +3242,18 @@ fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
             == "recent.txt")
         .is_some()
     );
-    let preview_has = |expected: &str| {
-        find(&source_preview, &|text: &gtk::TextView| {
-            let buffer = text.buffer();
-            buffer
-                .text(&buffer.start_iter(), &buffer.end_iter(), false)
-                .contains(expected)
-        })
-        .is_some()
-    };
     until(
         || preview_has(recent_body.trim()),
         "newest file has a read-only preview before collection",
     );
     let store = Store::from_environment().unwrap();
-    let space = store.spaces().unwrap()[0].0;
+    let space = store
+        .spaces()
+        .unwrap()
+        .into_iter()
+        .find(|(_, label)| label == "Workspace KB")
+        .unwrap()
+        .0;
     assert!(store.documents(space, None).unwrap().is_empty());
 
     source_kind.set_active_id(Some("markdown"));
@@ -3968,4 +4055,187 @@ fn native_project_picker_matches_notes_and_opens_builtin_view() {
     );
     assert!(store.source_views(space).unwrap().is_empty());
     window.close();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_knowledge_auto_attaches_current_path_and_loads_previews() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+
+    let fixture = data.join(format!("jwm-auto-attach-native-{}", std::process::id()));
+    let folder_a = fixture.join("folder-a");
+    let nested = folder_a.join("nested");
+    let git_repo = fixture.join("git-only-repo");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&git_repo).unwrap();
+
+    // Populate folder-a with multiple previewable formats (image, CSV, Markdown).
+    let pixbuf =
+        gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 24, 18).unwrap();
+    pixbuf.fill(0x2266ccff);
+    pixbuf
+        .savev(folder_a.join("diagram.png"), "png", &[])
+        .unwrap();
+    fs::write(folder_a.join("metrics.csv"), "step,loss\n1,0.42\n").unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+    fs::write(
+        nested.join("summary.md"),
+        "# Nested Summary\n\nAuto-attached preview loads immediately.\n",
+    )
+    .unwrap();
+
+    // Populate a clean Git repository with only git-tracked files.
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(&git_repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    fs::write(
+        git_repo.join("README.md"),
+        "# Clean Git Repo\n\nTracked markdown previews automatically.\n",
+    )
+    .unwrap();
+    run_git(&["add", "README.md"]);
+
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeAutoAttachAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let copy_buffer = crate::copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &folder_a, &folder_a, &[], &copy_buffer);
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+
+    action("win.knowledge");
+    let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
+    let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
+    let rows: gtk::ListBox = named("jwm-knowledge-source-files").downcast().unwrap();
+    let kind: gtk::ComboBoxText = named("jwm-knowledge-source-kind").downcast().unwrap();
+    let source_preview = named("jwm-knowledge-source-preview");
+    let preview_has = |expected: &str| {
+        find(&source_preview, &|text: &gtk::TextView| {
+            let buffer = text.buffer();
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .contains(expected)
+        })
+        .is_some()
+    };
+
+    until(
+        || {
+            spaces.active_text().as_deref() == Some(auto_attach::DEFAULT_SPACE_NAME)
+                && roots.active() == Some(1)
+                && rows.row_at_index(2).is_some()
+                && preview_has("Auto-attached preview loads immediately.")
+        },
+        "folder-a auto-attached and newest markdown preview loaded",
+    );
+
+    // Switching category to image previews diagram.png directly.
+    kind.set_active_id(Some("image"));
+    until(
+        || {
+            rows.row_at_index(0).is_some()
+                && rows.row_at_index(1).is_none()
+                && find(&source_preview, &|label: &gtk::Label| {
+                    label.widget_name() == "jwm-knowledge-source-preview-detail"
+                        && label.text().contains("图片 24 × 18")
+                })
+                .is_some()
+        },
+        "image preview loaded automatically inside auto-attached folder",
+    );
+    window.close();
+
+    // Opening directly on a subdirectory of an existing root reuses the root and scopes to nested.
+    crate::open_window(&app, &nested, &nested, &[], &copy_buffer);
+    let sub_window = app.active_window().unwrap();
+    let sub_widget = sub_window.upcast_ref::<gtk::Widget>();
+    gtk::prelude::WidgetExt::activate_action(&sub_window, "win.knowledge", None).unwrap();
+    let sub_rows: gtk::ListBox = find(sub_widget, &|list: &gtk::ListBox| {
+        list.widget_name() == "jwm-knowledge-source-files"
+    })
+    .unwrap();
+    let sub_folder_path: gtk::Entry = find(sub_widget, &|entry: &gtk::Entry| {
+        entry.widget_name() == "jwm-knowledge-source-folder-path"
+    })
+    .unwrap();
+    until(
+        || {
+            sub_rows.row_at_index(0).is_some()
+                && sub_rows.row_at_index(1).is_none()
+                && sub_folder_path.text().ends_with("nested")
+        },
+        "subdirectory reuses existing root and scopes to nested folder",
+    );
+    let space = Store::from_environment().unwrap().spaces().unwrap()[0].0;
+    assert_eq!(
+        Store::from_environment()
+            .unwrap()
+            .roots(space)
+            .unwrap()
+            .len(),
+        1
+    );
+    sub_window.close();
+
+    // Opening directly on a clean Git repo via LaunchLocation::Knowledge attaches it,
+    // automatically shows Git-tracked files, and loads the README preview.
+    crate::browser_launch::LaunchLocation::Knowledge(Some(git_repo.clone())).open(
+        &app,
+        &git_repo,
+        &[],
+        &copy_buffer,
+    );
+    let git_window = app.active_window().unwrap();
+    let git_widget = git_window.upcast_ref::<gtk::Widget>();
+    let git_rows: gtk::ListBox = find(git_widget, &|list: &gtk::ListBox| {
+        list.widget_name() == "jwm-knowledge-source-files"
+    })
+    .unwrap();
+    let git_toggle: gtk::ToggleButton = find(git_widget, &|button: &gtk::ToggleButton| {
+        button.widget_name() == "jwm-knowledge-git-tracked-toggle"
+    })
+    .unwrap();
+    let git_preview = find(git_widget, &|child: &gtk::Widget| {
+        child.widget_name() == "jwm-knowledge-source-preview"
+    })
+    .unwrap();
+    until(
+        || {
+            git_toggle.is_active()
+                && git_rows.row_at_index(0).is_some()
+                && find(&git_preview, &|text: &gtk::TextView| {
+                    let buffer = text.buffer();
+                    buffer
+                        .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                        .contains("Tracked markdown previews automatically.")
+                })
+                .is_some()
+        },
+        "clean git repo auto-attaches, enables tracked view, and loads preview",
+    );
+    assert_eq!(
+        Store::from_environment()
+            .unwrap()
+            .roots(space)
+            .unwrap()
+            .len(),
+        2
+    );
+    git_window.close();
+    fs::remove_dir_all(fixture).unwrap();
 }
