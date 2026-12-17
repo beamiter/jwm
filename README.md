@@ -79,7 +79,9 @@ JWM_CN_MIRROR=1 bash scripts/bootstrap_deps.sh # China: rustup + cargo via rspro
 bash scripts/bootstrap_deps.sh --help       # options include --with-portal, --with-tauri, --cn
 ```
 
-The default [`gpui_kit_bar`](bars/gpui_kit_bar/README.md) uses Rust 1.100.
+The default [`relm_bar`](bars/README.md#official-bar) requires GTK 4.14 or
+newer and libadwaita development files. The optional
+[`gpui_kit_bar`](bars/gpui_kit_bar/README.md) uses Rust 1.100.
 The installer runs Cargo in the bar directory so rustup selects its toolchain.
 For optional Tauri bars, run
 `bash scripts/bootstrap_deps.sh --with-tauri` and follow the
@@ -135,7 +137,7 @@ hot-tunable changes that must become valid together; non-hot-tunable values must
 be edited in the configuration file.
 
 The installation helper builds JWM, the Eva voice service, the independent
-`jwm-shell` host, and the selected status bar (`gpui_kit_bar` by default,
+`jwm-shell` host, and the selected status bar (`relm_bar` by default,
 use `--bar` to choose another crate under `bars/`), installs
 the session files (Wayland session recommended), and checks both configuration
 templates against their last installed versions. The records are stored beside

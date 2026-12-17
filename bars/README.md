@@ -8,14 +8,14 @@ configuration, interaction and geometry contract is in
 
 ## Official bar
 
-**[`gpui_kit_bar`](gpui_kit_bar/README.md)** is the JWM default. It uses
-GPUI Kit for the native X11 and Wayland windows and shares JWM's desktop
-header and upright sidebar renderers with the other GPUI bars. The independent
-`jwm-shell` process owns the shared left, right and bottom panels.
+**[`relm_bar`](relm_bar/)** is the JWM default. It uses Relm4 and shares
+GTK widgets with `gtk_bar` through `xbar_gtk`. Building it requires GTK 4.14
+or newer and libadwaita development files. The independent `jwm-shell`
+process owns the shared left, right and bottom panels.
 
 ```bash
 bash scripts/bootstrap_deps.sh
-scripts/install-jwm.sh --bar gpui_kit_bar
+scripts/install-jwm.sh --bar relm_bar
 ```
 
 A plain reinstall preserves the existing `status_bar.name`; explicit `--bar`
@@ -124,7 +124,7 @@ status_bar_height = 48 # Physical thickness: height at top/bottom, width at left
 status_bar_padding = 4
 
 [status_bar]
-name = "gpui_kit_bar"
+name = "relm_bar"
 show_bar = true
 position = "top" # top, bottom, left, right
 

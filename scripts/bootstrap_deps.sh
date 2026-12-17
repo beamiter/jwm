@@ -125,7 +125,7 @@ APT_BAR=(
     libglib2.0-dev libcairo2-dev libpango1.0-dev
     libgdk-pixbuf-2.0-dev libharfbuzz-dev libgtk-3-dev
     # GTK4 serves Files, native Video, and compatible bar frontends.
-    libgtk-4-dev
+    libgtk-4-dev libadwaita-1-dev
 )
 
 # Files PDF and media previews, and the native Video build and playback dependencies.
@@ -187,6 +187,7 @@ if [[ "$DO_APT" == true ]]; then
         warn "  wayland:   libwayland libdrm libgbm libEGL libGLES libinput libseat libudev pixman"
         warn "  misc:      libasound2 libdbus-1 fontconfig freetype openssl"
         warn "  eva:       libpulse PipeWire/SPA development headers meson"
+        warn "  relm_bar:  GTK 4.14+ and libadwaita development libraries"
         warn "  content:   GTK4 GStreamer 1.20+ development libraries and playback plugins, Poppler utils, qpdf"
         warn "  runtime:   brightnessctl (+ device permission rules) ffmpeg mpv xwayland"
         if [[ "$WITH_TAURI" == "1" ]]; then

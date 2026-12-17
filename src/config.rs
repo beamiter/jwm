@@ -495,7 +495,7 @@ pub fn get_backend_family() -> BackendFamily {
 
 /// Matches the bar installed by `scripts/install-jwm.sh` when the user
 /// does not select another implementation explicitly.
-pub const STATUS_BAR_NAME: &str = "gpui_kit_bar";
+pub const STATUS_BAR_NAME: &str = "relm_bar";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TomlConfig {
@@ -8947,6 +8947,7 @@ mod tests {
             .strip_prefix("${JWM_BAR_NAME:-")
             .and_then(|value| value.strip_suffix('}'))
             .unwrap_or(selected);
+        assert_eq!(Config::default().status_bar_name(), "relm_bar");
         for bar in [STATUS_BAR_NAME, selected] {
             assert!(supported.contains(&bar), "unsupported default bar: {bar}");
         }

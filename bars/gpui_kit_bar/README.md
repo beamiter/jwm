@@ -1,6 +1,6 @@
 # gpui_kit_bar
 
-JWM's default status bar is built with `gpui-kit` 1.0. Kit supplies GPUI,
+This status bar is built with `gpui-kit` 1.0. Kit supplies GPUI,
 the native X11 and Wayland backends, component theme, assets and window root.
 The horizontal `StatusBar` hosts JWM's shared desktop header. Left and right
 bars use the shared upright sidebar and minimized-window dock.

@@ -35,7 +35,9 @@ fn main() {
     // In a bare KMS/udev session there is typically no D-Bus session bus.
     // Without NON_UNIQUE, GApplication hangs forever trying to register the
     // single-instance name, so no window is ever created.
-    let app = RelmApp::new(&app_id);
+    // The shared ring path is AppModel's input. GApplication would treat it
+    // as a file to open and skip normal activation.
+    let app = RelmApp::new(&app_id).with_args(env::args().take(1).collect());
     app.allow_multiple_instances(true);
     app.run::<AppModel>(shared_path);
 }

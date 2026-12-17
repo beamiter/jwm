@@ -7,7 +7,7 @@ projection, with native X11 and Wayland backends.
 
 This bar uses the published `gpui` and `gpui_platform` 0.3 crates with
 both the X11 and Wayland backends enabled. It shares GPUI rendering code with
-[`gpui_component_bar`](../gpui_component_bar/README.md) and the default
+[`gpui_component_bar`](../gpui_component_bar/README.md) and
 [`gpui_kit_bar`](../gpui_kit_bar/README.md).
 
 Keep the transparency probe on the framework's graphics stack. The current

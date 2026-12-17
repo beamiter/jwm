@@ -35,7 +35,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--shell-bin", type=Path, default=ROOT / "crates/jwm_shell/target/debug/jwm-shell")
     parser.add_argument("--client-bin", type=Path, default=ROOT / "crates/jwm_shell/target/debug/examples/native_shell_client")
-    parser.add_argument("--bar", default="gpui_kit_bar")
+    parser.add_argument("--bar", default="relm_bar")
     parser.add_argument("--bar-bin", type=Path)
     parser.add_argument("--second-bar", default="tao_pixels_bar")
     parser.add_argument("--second-bar-bin", type=Path)
@@ -60,6 +60,10 @@ def main():
         work = Path(temporary)
         env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", GDK_BACKEND="x11", NO_AT_BRIDGE="1",
                    JWM_SHELL_BIN=str(args.shell_bin.resolve()), WINIT_X11_SCALE_FACTOR=str(args.host_scale))
+        # The outer Xvfb display is for winit. Run Relm on JWM's Wayland socket
+        # without waiting for the nested XWayland server to start.
+        if args.bar == "relm_bar":
+            env["GDK_BACKEND"] = "wayland"
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "JWM_SOCKET",
                      "JWM_BACKEND", "JWM_DESKTOP_SHELL_BACKEND", "JWM_DESKTOP_SHELL", "JWM_BAR_LAYOUT"):
             env.pop(name, None)

@@ -25,7 +25,7 @@ cargo run -- /path/to/shared-ring-buffer
 
 This bar pairs `gpui-component` 1.0 with `gpui` and `gpui_platform` 0.3.
 The native platform enables X11 and Wayland. Check the shared header and
-sidebar with [`gpui_bar`](../gpui_bar/README.md) and the default
+sidebar with [`gpui_bar`](../gpui_bar/README.md) and
 [`gpui_kit_bar`](../gpui_kit_bar/README.md) when updating these dependencies.
 
 Edit global theme colors through `Theme::update` so the rendered

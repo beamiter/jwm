@@ -1,6 +1,6 @@
 # Shared shell validation evidence
 
-The configured default is **GPUI Kit (`gpui_kit_bar`)**. TaoGlow and Leptos results
+The configured default is **Relm4 (`relm_bar`)**. TaoGlow and Leptos results
 below identify the exact frontend used in those historical runs; they do not
 select the current default or establish current-master compatibility. Changing
 shared schema, Shell, frontend, compositor or dependencies requires a fresh

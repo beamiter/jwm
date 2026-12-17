@@ -6,7 +6,7 @@ TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/jwm-build-test.XXXXXXXX")
 TEST_HOST_PATH=$PATH
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 REPO="$TEST_ROOT/project space"
-mkdir -p "$REPO/scripts" "$REPO/bars/tao_glow_bar" "$REPO/bars/gpui_kit_bar" "$REPO/bars/xilem_bar" "$REPO/bars/tao_pixels_bar" "$REPO/bars/tauri_leptos_bar" "$REPO/crates/jwm_shell" "$REPO/crates/jwm_apps/dist" "$REPO/crates/jwm_files/data" "$REPO/crates/jwm_files/scripts" "$REPO/crates/jwm_video" "$REPO/bridge/dist" "$REPO/eva/dist" "$REPO/assets/wallpapers" "$REPO/packaging" "$TEST_ROOT/bin"
+mkdir -p "$REPO/scripts" "$REPO/bars/tao_glow_bar" "$REPO/bars/relm_bar" "$REPO/bars/xilem_bar" "$REPO/bars/tao_pixels_bar" "$REPO/bars/tauri_leptos_bar" "$REPO/crates/jwm_shell" "$REPO/crates/jwm_apps/dist" "$REPO/crates/jwm_files/data" "$REPO/crates/jwm_files/scripts" "$REPO/crates/jwm_video" "$REPO/bridge/dist" "$REPO/eva/dist" "$REPO/assets/wallpapers" "$REPO/packaging" "$TEST_ROOT/bin"
 cp "$ROOT/packaging/69-jwm-touchpad-gestures.rules" "$REPO/packaging/"
 cp "$ROOT/scripts/install-jwm.sh" "$ROOT/scripts/install-wallpapers.sh" "$ROOT/scripts/jwm-toggle-sidebar-mode" "$ROOT/scripts/jwm-display-preview" "$ROOT/scripts/install-eva.sh" "$REPO/scripts/"
 cp "$ROOT/scripts/set-jwm-defaults.py" "$REPO/scripts/"
@@ -29,7 +29,7 @@ printf 'PKG_CONFIG_PATH=%s/pipewire/lib/pkgconfig\nJWM_PIPEWIRE_PREFIX=%s/pipewi
 STUB
 printf 'bundled fixture\n' > "$REPO/assets/wallpapers/01-fixture.png"
 touch "$REPO/bars/tao_glow_bar/Cargo.toml" "$REPO/bridge/Cargo.toml" "$REPO/bridge/dist/org.freedesktop.Notifications.service"
-touch "$REPO/bars/gpui_kit_bar/Cargo.toml" "$REPO/bars/xilem_bar/Cargo.toml" "$REPO/bars/tao_pixels_bar/Cargo.toml" "$REPO/bars/tauri_leptos_bar/Cargo.toml" "$REPO/crates/jwm_shell/Cargo.toml"
+touch "$REPO/bars/relm_bar/Cargo.toml" "$REPO/bars/xilem_bar/Cargo.toml" "$REPO/bars/tao_pixels_bar/Cargo.toml" "$REPO/bars/tauri_leptos_bar/Cargo.toml" "$REPO/crates/jwm_shell/Cargo.toml"
 cp "$ROOT/bridge/dist/jwm-player.desktop" "$ROOT/bridge/dist/jwm-video.desktop" "$REPO/bridge/dist/"
 cp "$ROOT/crates/jwm_apps/dist/"*.desktop "$REPO/crates/jwm_apps/dist/"
 mkdir -p "$REPO/crates/jwm_desktop_clock"
@@ -427,7 +427,7 @@ check_bar_selection() {
     [[ ! -e $CASE_DIR/clock-build ]] || fail '--skip-jwm built desktop clock'
     ! grep -Fq '/jwm_video/Cargo.toml>' "$CASE_DIR/cargo.log" || fail '--skip-jwm built native Video'
 }
-check_bar_selection default '' gpui_kit_bar
+check_bar_selection default '' relm_bar
 check_bar_selection xilem '' xilem_bar --bar xilem_bar
 check_bar_selection environment tao_pixels_bar tao_pixels_bar
 check_bar_selection argument tao_glow_bar tao_pixels_bar --bar tao_pixels_bar

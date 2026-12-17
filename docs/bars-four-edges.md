@@ -1,6 +1,6 @@
 # Four-edge bars
 
-The JWM default frontend is `gpui_kit_bar`. For the session-supervised
+The JWM default frontend is `relm_bar`. For the session-supervised
 three-sidebar host shared by all frontends, use [Shared desktop shell](shared-desktop-shell.md).
 The Tao-specific sections below document the legacy standalone paths; frontend
 acceptance is recorded separately in [the coverage inventory](shared-shell-coverage.json).
