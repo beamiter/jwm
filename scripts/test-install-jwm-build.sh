@@ -150,6 +150,13 @@ if [[ $SCENARIO == apps-deps-failure && $* == *pangocairo* ]]; then exit 1; fi
 if [[ $SCENARIO == clock-no-icu && $* == *icu-i18n* ]]; then exit 1; fi
 if [[ $SCENARIO == files-deps-failure && $* == *gtk4* ]]; then exit 1; fi
 if [[ $SCENARIO == video-deps-failure && $* == *gstreamer* ]]; then exit 1; fi
+if [[ $SCENARIO == relm-old-gtk ]]; then
+    case "$*" in
+        '--atleast-version=4.14 gtk4') exit 1 ;;
+        '--modversion gtk4') printf '4.8.3\n'; exit 0 ;;
+    esac
+fi
+if [[ $SCENARIO == relm-missing-adwaita && $* == '--exists libadwaita-1' ]]; then exit 1; fi
 if [[ $SCENARIO == tauri-webkit-old ]]; then
     case "$*" in
         '--atleast-version=2.52.6 webkit2gtk-4.1') exit 1 ;;
@@ -432,6 +439,28 @@ check_bar_selection xilem '' xilem_bar --bar xilem_bar
 check_bar_selection environment tao_pixels_bar tao_pixels_bar
 check_bar_selection argument tao_glow_bar tao_pixels_bar --bar tao_pixels_bar
 check_bar_selection argument-over-environment tao_pixels_bar tao_glow_bar --bar tao_glow_bar
+# The default Relm preflight fails before any build or configuration write.
+check_relm_preflight() {
+    local scenario=$1 expected=$2 status=0
+    export CASE_DIR="$TEST_ROOT/bar-$scenario" SCENARIO=$scenario
+    mkdir -p "$CASE_DIR/home" "$CASE_DIR/config/jwm"
+    printf '[status_bar]\nname = "custom_bar"\n' > "$CASE_DIR/config/jwm/config_x11.toml"
+    cp "$CASE_DIR/config/jwm/config_x11.toml" "$CASE_DIR/config/jwm/config_wayland.toml"
+    local -a env_args=(JWM_BAR_NAME= "PATH=$TEST_ROOT/bin:$PATH" "HOME=$CASE_DIR/home"
+        "CARGO_HOME=$CASE_DIR/home/.cargo" "XDG_CONFIG_HOME=$CASE_DIR/config")
+    env "${env_args[@]}" bash "$REPO/scripts/install-jwm.sh" --skip-jwm >"$CASE_DIR/output.log" 2>&1 || status=$?
+    [[ $status == 1 ]] || fail "$scenario did not reject unsupported Relm prerequisites"
+    grep -Fq "$expected" "$CASE_DIR/output.log" || fail "$scenario did not explain the missing prerequisite"
+    [[ ! -e $CASE_DIR/cargo.log && ! -e $CASE_DIR/system.log ]] || fail "$scenario started a build or install"
+    printf '[status_bar]\nname = "custom_bar"\n' | cmp - "$CASE_DIR/config/jwm/config_x11.toml"
+    cmp "$CASE_DIR/config/jwm/config_x11.toml" "$CASE_DIR/config/jwm/config_wayland.toml"
+    env "${env_args[@]}" bash "$REPO/scripts/install-jwm.sh" --skip-jwm --skip-bar >"$CASE_DIR/skipped.log" 2>&1
+    [[ ! -e $CASE_DIR/cargo.log ]] || fail "$scenario attempted a build with --skip-bar"
+    env "${env_args[@]}" bash "$REPO/scripts/install-jwm.sh" --skip-jwm --bar xilem_bar >"$CASE_DIR/alternative.log" 2>&1
+    grep -Fq -- "--path> <$REPO/bars/xilem_bar>" "$CASE_DIR/cargo.log" || fail "$scenario blocked an alternative frontend"
+}
+check_relm_preflight relm-old-gtk '检测到：4.8.3'
+check_relm_preflight relm-missing-adwaita '缺少 libadwaita-1'
 # A bar-only/no-op invocation must never remove an existing JWM installation.
 export CASE_DIR="$TEST_ROOT/skip-jwm" SCENARIO=success
 mkdir -p "$CASE_DIR/home/.cargo/bin"

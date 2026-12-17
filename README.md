@@ -69,9 +69,9 @@ executables (the `ffmpeg` package on Debian/Ubuntu).
 The core workspace supports Rust 1.89 with its committed `Cargo.lock`. This minimum
 is declared in `Cargo.toml` and checked in CI.
 
-On a fresh Debian/Ubuntu machine, `scripts/bootstrap_deps.sh` installs every
-native dependency plus the Rust toolchain (via rustup, since distro packages are
-older than the 1.89 floor) in one step:
+On Debian/Ubuntu releases with the required library versions,
+`scripts/bootstrap_deps.sh` installs the native dependencies plus Rust via
+rustup. It does not upgrade a distribution's GTK version:
 
 ```bash
 bash scripts/bootstrap_deps.sh              # apt packages + Rust + default bar prerequisites
@@ -80,7 +80,10 @@ bash scripts/bootstrap_deps.sh --help       # options include --with-portal, --w
 ```
 
 The default [`relm_bar`](bars/README.md#official-bar) requires GTK 4.14 or
-newer and libadwaita development files. The optional
+newer and libadwaita development files. Check `pkg-config --modversion gtk4`
+if using an older distro. The source installer checks this prerequisite before
+building Relm; an explicitly selected alternative bar follows its own requirements.
+The optional
 [`gpui_kit_bar`](bars/gpui_kit_bar/README.md) uses Rust 1.100.
 The installer runs Cargo in the bar directory so rustup selects its toolchain.
 For optional Tauri bars, run
@@ -950,9 +953,11 @@ sign-off uses [docs/hardware-validation.md](docs/hardware-validation.md).
 ## Releases and versioning
 
 Release automation accepts only `jwm-v<semver>` tags whose version exactly
-matches the root `jwm` package. It builds an x86_64 Linux bundle on Ubuntu 22.04,
-a tagged source archive, `SHA256SUMS`, and artifact provenance. Other systems
-should build from source; no multi-architecture binary support is claimed.
+matches the root `jwm` package. It builds an x86_64 Linux bundle on Ubuntu 24.04,
+a tagged source archive, `SHA256SUMS`, and artifact provenance. The runner version
+is not a runtime compatibility guarantee for older systems. Other systems should
+build from source with the required libraries; no multi-architecture binary
+support is claimed.
 
 Monorepo components use independent SemVer. A JWM tag does not change the
 version of the bridge, portal, shared protocol, bar core/providers, or bars.
