@@ -105,13 +105,14 @@ ALL_BARS=(
     xilem_bar
     gpui_bar
     gpui_component_bar
+    gpui_kit_bar
 )
 
 # ============================================================
 # 默认值
 # ============================================================
 BUILD_MODE="release"
-JWM_BAR_NAME="${JWM_BAR_NAME:-xilem_bar}"
+JWM_BAR_NAME="${JWM_BAR_NAME:-gpui_kit_bar}"
 JWM_BAR_SET_BY_ARGS=false
 UPDATED_CONFIG_PATHS=()
 SKIP_BAR=false
@@ -145,7 +146,7 @@ usage() {
 
 说明:
   - 推荐日用会话是 Wayland（jwm-wayland.desktop / wayland-udev）；X11 会话条目仍会安装，作为兼容面。
-  - 官方默认 status bar 是 xilem_bar；可通过 JWM_BAR_NAME 或 -b 选择其它 bar，-b 优先。
+  - 官方默认 status bar 是 gpui_kit_bar；可通过 JWM_BAR_NAME 或 -b 选择其它 bar，-b 优先。
   - 所有 bar 的源码都在本仓库 bars/ 目录下，随 jwm 一起版本化，无需克隆外部仓库。
   - 真正会被安装的 bar 只有 JWM_BAR_NAME（即 -b 的第一个参数、环境变量或官方默认值）。
   - 原生 Rust bar 使用 cargo install --path ... 安装到 cargo bin 目录（通常是 ~/.cargo/bin）。
@@ -171,7 +172,7 @@ usage() {
     缺失的配置会自动生成；手动 jwm --gen-config 可主动强制重置。
 
 示例:
-  $(basename "$0")                           # 安装 jwm + 官方默认 bar（xilem_bar）
+  $(basename "$0")                           # 安装 jwm + 官方默认 bar（gpui_kit_bar）
   $(basename "$0") --gen-config              # 同上，并按字段变化更新配置
   $(basename "$0") -m debug                  # debug 模式编译安装
   $(basename "$0") -b xcb_bar                # 安装示例 bar（非官方默认）
@@ -607,7 +608,11 @@ build_bar() {
     fi
 
     info "安装 $bar（$BUILD_MODE 模式）..."
-    cargo install --locked --target-dir "$JWM_TARGET_DIR/bar-install/$bar" --path "$bar_dir" --force "${CARGO_INSTALL_MODE_ARGS[@]}" "${CARGO_JOBS_ARGS[@]}" --root "$(cargo_install_root)"
+    # Run in the package directory so rustup can select its local toolchain.
+    (
+        cd "$bar_dir"
+        cargo install --locked --target-dir "$JWM_TARGET_DIR/bar-install/$bar" --path "$bar_dir" --force "${CARGO_INSTALL_MODE_ARGS[@]}" "${CARGO_JOBS_ARGS[@]}" --root "$(cargo_install_root)"
+    )
 
     ok "$bar 安装完成: $(cargo_bin_dir)"
 }
@@ -1215,5 +1220,5 @@ ok "全部完成！"
 echo ""
 info "日用推荐: 在显示管理器里选「JWM」Wayland 会话（jwm-wayland.desktop）。"
 info "启动前跑: jwm --backend wayland-udev --doctor"
-info "官方 bar: ${JWM_BAR_NAME:-xilem_bar}（见 bars/README.md）"
+info "官方 bar: ${JWM_BAR_NAME:-gpui_kit_bar}（见 bars/README.md）"
 info "真机验收清单: docs/hardware-validation.md"

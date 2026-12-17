@@ -15,16 +15,14 @@ points so external packagers can pick the project up after the first
 | Checksums / provenance | `SHA256SUMS` + `actions/attest` |
 
 Prefer installing the Wayland session (`jwm-wayland.desktop`) and the official
-bar `xilem_bar` and the independent `jwm-shell` host. See [hardware-validation](../docs/hardware-validation.md)
+bar `gpui_kit_bar` and the independent `jwm-shell` host. See [hardware-validation](../docs/hardware-validation.md)
 before calling a package "stable".
 
-Manifest format 3 requires both `jwm-shell` and `xilem_bar` in the versioned
-payload and stable executable map. Missing either is a failed installation.
-The installer also accepts format 2 (the former `tauri_leptos_bar` default) and
-format 1 for older releases. Upgrade and rollback preserve their stable paths;
-runtime shell registration also checks the IPC protocol version. The payload
-also retains `tauri_leptos_bar` so existing saved bar selections still work after
-an upgrade.
+Manifest format 4 requires both `jwm-shell` and `gpui_kit_bar` in the versioned
+payload and stable executable map. The installer also accepts formats 1–3.
+The release keeps the defaults from formats 2 and 3 (`tauri_leptos_bar` and
+`xilem_bar`) available for existing configurations. Upgrade and rollback
+preserve stable paths. Runtime shell registration checks the IPC version.
 
 The default shared panels auto-hide; Super+Shift+B toggles enabled panels to
 pinned mode and back. The packaged `jwm-toggle-sidebar-mode` compatibility helper

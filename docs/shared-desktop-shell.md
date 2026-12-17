@@ -3,7 +3,7 @@
 JWM supervises one `jwm-shell` process per session. Each output has a left
 application/workspace panel, right sound/display panel, and bottom media/window
 Dock. The selected status bar keeps its own toolkit and renders the primary
-bar. The built-in and source-installer default is `xilem_bar`.
+bar. The built-in and source-installer default is `gpui_kit_bar`.
 
 Click the bottom Dock's media artwork or title to open or raise **JWM Player**.
 With no running media player, its play button also opens JWM Player so you can
@@ -21,7 +21,7 @@ Merge into the existing JWM configuration for the active backend:
 
 ```toml
 [status_bar]
-name = "xilem_bar"
+name = "gpui_kit_bar"
 
 [desktop_shell]
 enabled = true
@@ -220,7 +220,7 @@ pointer interaction and does not advertise this native keyboard capability.
 
 ### Semantic appearance and Agent activity
 
-The default Xilem header and shared sidebars inherit all seven named desktop
+The optional Xilem header and shared sidebars inherit all seven named desktop
 palettes through bounded `get_ui_theme` snapshots. Socket work runs on a worker;
 render/input threads take the latest validated snapshot without waiting. Missing
 or incompatible replies retain the last valid appearance. Font family/size and

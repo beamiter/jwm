@@ -132,6 +132,7 @@ valid_stable_path() {
         usr/local/bin/jwm-display-preview|\
         usr/lib/udev/rules.d/69-jwm-touchpad-gestures.rules|\
         usr/local/bin/tauri_leptos_bar|\
+        usr/local/bin/gpui_kit_bar|\
         usr/local/bin/xilem_bar|\
         usr/local/bin/tao_glow_bar|\
         usr/local/bin/tao_pixels_bar|\
@@ -272,6 +273,7 @@ load_manifest() {
         '# JWM release manifest, format 1.') manifest_format=1 ;;
         '# JWM release manifest, format 2.') manifest_format=2 ;;
         '# JWM release manifest, format 3.') manifest_format=3 ;;
+        '# JWM release manifest, format 4.') manifest_format=4 ;;
         *) die "unsupported release manifest format" ;;
     esac
     while IFS=$'\t' read -r kind source version_path stable_path mode extra || [[ -n ${kind:-} ]]; do
@@ -327,6 +329,8 @@ load_manifest() {
         required+=(usr/local/bin/jwm-shell usr/local/bin/tauri_leptos_bar)
     elif [[ $manifest_format == 3 ]]; then
         required+=(usr/local/bin/jwm-shell usr/local/bin/xilem_bar)
+    elif [[ $manifest_format == 4 ]]; then
+        required+=(usr/local/bin/jwm-shell usr/local/bin/gpui_kit_bar)
     fi
     local required_path found
     for required_path in "${required[@]}"; do

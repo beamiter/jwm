@@ -357,7 +357,7 @@ fn shared_shell_inventory_covers_every_frontend_without_counting_the_host() {
         .iter()
         .map(|item| item["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names.len(), 28);
+    assert_eq!(names.len(), 29);
     assert_eq!(names, bar_directories());
     assert!(
         repository_root()
@@ -385,7 +385,7 @@ fn rust_wasm_frontends_include_an_executable_trunk_entrypoint() {
 fn release_bundle_and_source_install_include_the_shared_host_and_default_frontend() {
     let root = repository_root();
     let manifest = fs::read_to_string(root.join("packaging/release-manifest.tsv")).unwrap();
-    for name in ["jwm-shell", "xilem_bar"] {
+    for name in ["jwm-shell", "gpui_kit_bar", "xilem_bar"] {
         assert!(
             manifest
                 .lines()
@@ -394,6 +394,6 @@ fn release_bundle_and_source_install_include_the_shared_host_and_default_fronten
         );
     }
     let installer = fs::read_to_string(root.join("scripts/install-jwm.sh")).unwrap();
-    assert!(installer.contains("JWM_BAR_NAME=\"${JWM_BAR_NAME:-xilem_bar}\""));
+    assert!(installer.contains("JWM_BAR_NAME=\"${JWM_BAR_NAME:-gpui_kit_bar}\""));
     assert!(installer.contains("build_and_install_shell"));
 }

@@ -255,6 +255,10 @@ jobs:
             manifest: bars/gpui_component_bar/Cargo.toml
             extra-packages: libgtk-3-dev
             full_format: true
+          - name: gpui-kit
+            manifest: bars/gpui_kit_bar/Cargo.toml
+            extra-packages: libgtk-3-dev
+            full_format: true
           - name: gtk4
             manifest: bars/gtk_bar/Cargo.toml
             extra-packages: libgtk-4-dev
@@ -327,7 +331,7 @@ jobs:
       # Check the resolved closure, not just the direct Cargo.toml entries:
       # an internal GPUI dependency must not reintroduce the editor checkout.
       - name: Verify standalone GPUI dependency sources
-        if: ${{ matrix.name == 'gpui' || matrix.name == 'gpui-component' }}
+        if: ${{ startsWith(matrix.name, 'gpui') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -347,13 +351,18 @@ jobs:
                   repo = url.path.rstrip("/").removesuffix(".git").lower()
                   if url.hostname == "github.com" and repo == "/zed-industries/zed":
                       raise SystemExit(f"Zed monorepo dependency: {package['id']}")
-          gpui = [package for package in packages if package["name"].startswith("gpui-pre")]
+          # Kit 1.x resolves the published gpui/gpui_platform pair. Older
+          # toolkit releases use gpui-pre/gpui-pre-platform instead.
+          gpui = [
+              package for package in packages
+              if package["name"].startswith("gpui") and not package["name"].endswith("_bar")
+          ]
           if not gpui or any(
               not (package["source"] or "").startswith("registry+") for package in gpui
           ):
               raise SystemExit("GPUI must resolve to published registry packages")
-          core = [package for package in gpui if package["name"] == "gpui-pre"]
-          platform = [package for package in gpui if package["name"] == "gpui-pre-platform"]
+          core = [package for package in gpui if package["name"] in ("gpui", "gpui-pre")]
+          platform = [package for package in gpui if package["name"] in ("gpui_platform", "gpui-pre-platform")]
           if len(core) != 1 or len(platform) != 1 or core[0]["version"] != platform[0]["version"]:
               raise SystemExit("GPUI core and platform must share one snapshot version")
           print(f"Verified {len(gpui)} GPUI packages at snapshot {core[0]['version']}; no Zed monorepo dependency")
@@ -363,13 +372,13 @@ jobs:
         run: cargo check --manifest-path "${{ matrix.manifest }}" --all-targets
 
       - name: Install GPUI smoke dependencies
-        if: ${{ matrix.name == 'gpui' || matrix.name == 'gpui-component' }}
+        if: ${{ startsWith(matrix.name, 'gpui') }}
         run: |
           sudo apt-get install -y --no-install-recommends \
             xvfb xauth xdotool sway wayland-utils mesa-vulkan-drivers fonts-dejavu-core
 
       - name: Run native GPUI tests and smoke
-        if: ${{ matrix.name == 'gpui' || matrix.name == 'gpui-component' }}
+        if: ${{ startsWith(matrix.name, 'gpui') }}
         shell: bash
         run: |
           set -euo pipefail

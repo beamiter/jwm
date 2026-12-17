@@ -2797,6 +2797,36 @@
       }
     },
     {
+      "name": "gpui_kit_bar",
+      "manifest": "bars/gpui_kit_bar/Cargo.toml",
+      "build": [
+        "cargo",
+        "build",
+        "--manifest-path",
+        "Cargo.toml",
+        "--locked",
+        "-j",
+        "2"
+      ],
+      "build_cwd": "bars/gpui_kit_bar",
+      "binary": "bars/gpui_kit_bar/target/debug/gpui_kit_bar",
+      "dependencies": [
+        "Rust 1.100",
+        "ALSA development library (audio provider)",
+        "X11/XCB client libraries",
+        "fontconfig and FreeType",
+        "libxkbcommon",
+        "wgpu graphics adapter"
+      ],
+      "session_backends": [
+        "xcb",
+        "x11rb"
+      ],
+      "build_status": "not_in_baseline",
+      "runtime": {},
+      "validation_notes": "Added after the 2026-10-29 baseline. Run scripts/validate-shared-shell-matrix.py --bars gpui_kit_bar for current results."
+    },
+    {
       "name": "gtk_bar",
       "manifest": "bars/gtk_bar/Cargo.toml",
       "build": [
@@ -21264,11 +21294,11 @@
     }
   ],
   "validated_at_utc": "2026-10-29T09:48:09.815893+00:00",
-  "scope": "P4 current aligned desktop headers: 28 exact frontend builds, 56 private XCB/X11RB generic and 56 sparse original-ID/active-tag/right-click/wheel cases. Every generic case also verifies TaoGlow body material, outer boundary, and transparent corners; shared host is not an additional frontend",
+  "scope": "Historical P4 aligned desktop headers (excluding gpui_kit_bar): 28 exact frontend builds, 56 private XCB/X11RB generic and 56 sparse original-ID/active-tag/right-click/wheel cases. Every generic case also verifies TaoGlow body material, outer boundary, and transparent corners; shared host is not an additional frontend",
   "validation_base_commit": "91136b8d84143b01748a825d82d176af2ea34429",
   "working_tree_changes": true,
   "summary": {
-    "frontends": 28,
+    "frontends": 29,
     "builds_passed": 28,
     "runtime_cases": 56,
     "runtime_passed": 56,

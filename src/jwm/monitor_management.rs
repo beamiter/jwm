@@ -782,7 +782,12 @@ impl Jwm {
             "JWM_BAR_PADDING",
             cfg.status_bar_padding().max(0).to_string(),
         );
-        if let Some(output) = launch_config.output {
+        // A Wayland layer surface needs its output before its first commit.
+        // Pass the initial rectangle without making later moves restart the bar.
+        if let Some(output) = launch_config
+            .output
+            .or_else(|| self.secondary_bar_output(monitor_id))
+        {
             command.env("JWM_BAR_OUTPUT_X", output.x.to_string());
             command.env("JWM_BAR_OUTPUT_Y", output.y.to_string());
             command.env("JWM_BAR_OUTPUT_WIDTH", output.w.max(1).to_string());
@@ -839,25 +844,18 @@ impl Jwm {
         config: &crate::config::Config,
         monitor_id: i32,
     ) -> super::types::BarLaunchConfig {
-        self.get_monitor_by_id(monitor_id)
-            .and_then(|key| self.state.monitors.get(key))
-            .filter(|monitor| monitor.geometry.m_w > 0 && monitor.geometry.m_h > 0)
-            .map_or_else(
-                || super::types::BarLaunchConfig::for_monitor(config, monitor_id),
-                |monitor| {
-                    let geometry = &monitor.geometry;
-                    super::types::BarLaunchConfig::for_output(
-                        config,
-                        monitor_id,
-                        crate::core::types::Rect::new(
-                            geometry.m_x,
-                            geometry.m_y,
-                            geometry.m_w,
-                            geometry.m_h,
-                        ),
-                    )
-                },
-            )
+        self.secondary_bar_output(monitor_id).map_or_else(
+            || super::types::BarLaunchConfig::for_monitor(config, monitor_id),
+            |output| super::types::BarLaunchConfig::for_output(config, monitor_id, output),
+        )
+    }
+
+    fn secondary_bar_output(&self, monitor_id: i32) -> Option<crate::core::types::Rect> {
+        let key = self.get_monitor_by_id(monitor_id)?;
+        let geometry = &self.state.monitors.get(key)?.geometry;
+        (geometry.m_w > 0 && geometry.m_h > 0).then(|| {
+            crate::core::types::Rect::new(geometry.m_x, geometry.m_y, geometry.m_w, geometry.m_h)
+        })
     }
 
     /// A config reload changes every affected output atomically from the

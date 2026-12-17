@@ -36,6 +36,7 @@ exclude = [
     "bars/egui_bar",
     "bars/gpui_bar",
     "bars/gpui_component_bar",
+    "bars/gpui_kit_bar",
     "bars/gtk_bar",
     "bars/iced_bar",
     "bars/relm_bar",

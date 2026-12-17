@@ -3,7 +3,7 @@
 
 This orchestrator never marks compile-only or stale binary results as accepted.
 Run with --bars NAME,NAME to resume a subset. Independent runs can use separate
---output files; the static inventory always remains the 28-item scope.
+--output files; the static inventory always retains the full frontend list.
 Explicit ELF loader/rpath overrides are local validation settings: their
 absolute native dependencies do not establish portable distribution support.
 """
@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--bars', help='comma-separated subset; default all 28')
+    parser.add_argument('--bars', help='comma-separated subset; default all frontends')
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--backend', choices=('xcb', 'x11rb', 'both'), default='both')
     parser.add_argument('--build-only', action='store_true')
@@ -47,13 +47,13 @@ def main():
     evidence_dir = destination.parent / (destination.stem + '-logs')
     evidence_dir.mkdir(exist_ok=True)
     backends = ['xcb', 'x11rb'] if args.backend == 'both' else [args.backend]
-    report = {'format': 2, 'default_frontend': 'xilem_bar', 'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(), 'frontends': []}
+    report = {'format': 2, 'default_frontend': 'gpui_kit_bar', 'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(), 'frontends': []}
 
     def exercise(item):
         name = item['name']
         directory = ROOT / 'bars' / name
         tauri = (directory / 'src-tauri').is_dir()
-        workdir = ROOT
+        workdir = directory if (directory / 'rust-toolchain.toml').is_file() else ROOT
         manifest = ROOT / item['manifest']
         command = ['cargo', 'build', '--manifest-path', str(manifest), '-j', '2']
         tracked_lock = subprocess.run(['git', 'ls-files', '--error-unmatch', str(manifest.with_name('Cargo.lock'))], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0

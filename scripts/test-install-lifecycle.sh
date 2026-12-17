@@ -94,8 +94,8 @@ chmod 0751 -- "$DESTDIR/usr/local/bin/jwm"
 # and restore collisions only with explicit --replace.
 LEGACY_MANIFEST="$TMP_ROOT/release-manifest-v1.tsv"
 awk -F '\t' '
-    NR == 1 { sub("format 3", "format 1") }
-    $1 == "built" && ($2 == "jwm-remote" || $2 == "jwm-player" || $2 == "jwm-shell" || $2 == "xilem_bar" || $2 == "tauri_leptos_bar" || $2 == "jwm-notes" || $2 == "jwm-image-viewer" || $2 == "jwm-files" || $2 == "jwm-contentd") { next }
+    NR == 1 { sub("format 4", "format 1") }
+    $1 == "built" && ($2 == "jwm-remote" || $2 == "jwm-player" || $2 == "jwm-shell" || $2 == "gpui_kit_bar" || $2 == "xilem_bar" || $2 == "tauri_leptos_bar" || $2 == "jwm-notes" || $2 == "jwm-image-viewer" || $2 == "jwm-files" || $2 == "jwm-contentd") { next }
     $2 ~ /^crates\/jwm_apps\/dist\// || $2 ~ /^crates\/jwm_files\// { next }
     $2 == "bridge/dist/jwm-player.desktop" || $2 == "bridge/dist/jwm-video.desktop" || $2 == "scripts/jwm-toggle-sidebar-mode" || $2 == "scripts/jwm-display-preview" { next }
     $2 == "packaging/69-jwm-touchpad-gestures.rules" { next }
@@ -105,13 +105,13 @@ awk -F '\t' '
 BUNDLE_V1=$(make_fake_bundle 1.0.0 release-v1 "$LEGACY_MANIFEST")
 BUNDLE_V2=$(make_fake_bundle 2.0.0 release-v2 "$MANIFEST")
 
-# Format 3 cannot silently omit the shared host or the selected default.
-for missing in jwm-shell xilem_bar; do
+# Format 4 cannot silently omit the shared host or the selected default.
+for missing in jwm-shell gpui_kit_bar; do
     reduced="$TMP_ROOT/manifest-missing-$missing.tsv"
     awk -F '\t' -v missing="$missing" '$2 != missing { print }' "$MANIFEST" > "$reduced"
-    incomplete=$(make_fake_bundle "3.0.0-missing-$missing" incomplete "$reduced")
+    incomplete=$(make_fake_bundle "4.0.0-missing-$missing" incomplete "$reduced")
     if bash "$incomplete/install-release.sh" install --destdir "$DESTDIR" --replace > "$TMP_ROOT/missing-$missing.log" 2>&1; then
-        fail "format 3 accepted missing required executable: $missing"
+        fail "format 4 accepted missing required executable: $missing"
     fi
     grep -Fq "manifest omits required destination: usr/local/bin/$missing" "$TMP_ROOT/missing-$missing.log" || fail "missing-$missing was rejected for the wrong reason"
 done
@@ -120,18 +120,34 @@ done
 # that shipped the former Leptos default.
 LEPTOS_MANIFEST="$TMP_ROOT/release-manifest-v2.tsv"
 awk -F '\t' '
-    NR == 1 { sub("format 3", "format 2") }
-    $1 == "built" && $2 == "xilem_bar" { next }
+    NR == 1 { sub("format 4", "format 2") }
+    $1 == "built" && ($2 == "gpui_kit_bar" || $2 == "xilem_bar") { next }
     { print }
 ' "$MANIFEST" > "$LEPTOS_MANIFEST"
 LEPTOS_BUNDLE=$(make_fake_bundle 1.5.0 legacy-leptos "$LEPTOS_MANIFEST")
 COMPAT_ROOT="$TMP_ROOT/leptos-compat-root"
 bash "$LEPTOS_BUNDLE/install-release.sh" install --destdir "$COMPAT_ROOT"
 bash "$BUNDLE_V2/install-release.sh" install --destdir "$COMPAT_ROOT"
-[[ -x $COMPAT_ROOT/usr/local/bin/xilem_bar ]] || fail 'upgrade omitted Xilem default'
+[[ -x $COMPAT_ROOT/usr/local/bin/gpui_kit_bar ]] || fail 'upgrade omitted GPUI Kit default'
 [[ -x $COMPAT_ROOT/usr/local/bin/tauri_leptos_bar ]] || fail 'upgrade broke saved Leptos configurations'
 bash "$BUNDLE_V2/install-release.sh" rollback --destdir "$COMPAT_ROOT"
 [[ -x $COMPAT_ROOT/usr/local/bin/tauri_leptos_bar ]] || fail 'rollback lost legacy Leptos default'
+bash "$BUNDLE_V2/install-release.sh" uninstall --destdir "$COMPAT_ROOT"
+
+# Format 3 shipped Xilem. Keep saved configurations working across a round trip.
+XILEM_MANIFEST="$TMP_ROOT/release-manifest-v3.tsv"
+awk -F '\t' '
+    NR == 1 { sub("format 4", "format 3") }
+    $2 != "gpui_kit_bar" { print }
+' "$MANIFEST" > "$XILEM_MANIFEST"
+XILEM_BUNDLE=$(make_fake_bundle 1.8.0 legacy-xilem "$XILEM_MANIFEST")
+COMPAT_ROOT="$TMP_ROOT/xilem-compat-root"
+bash "$XILEM_BUNDLE/install-release.sh" install --destdir "$COMPAT_ROOT"
+bash "$BUNDLE_V2/install-release.sh" install --destdir "$COMPAT_ROOT"
+[[ -x $COMPAT_ROOT/usr/local/bin/gpui_kit_bar ]] || fail 'upgrade omitted GPUI Kit default'
+[[ -x $COMPAT_ROOT/usr/local/bin/xilem_bar ]] || fail 'upgrade broke saved Xilem configurations'
+bash "$BUNDLE_V2/install-release.sh" rollback --destdir "$COMPAT_ROOT"
+[[ -x $COMPAT_ROOT/usr/local/bin/xilem_bar ]] || fail 'rollback lost legacy Xilem default'
 bash "$BUNDLE_V2/install-release.sh" uninstall --destdir "$COMPAT_ROOT"
 
 # Bundle extraction metadata is untrusted input. A privileged installation
@@ -343,6 +359,7 @@ for required_path in \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/tao_pixels_bar \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/jwm-shell \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/jwm-toggle-sidebar-mode \
+    payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/gpui_kit_bar \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/xilem_bar \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/tauri_leptos_bar \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/share/xsessions/jwm-x11rb.desktop \

@@ -8,18 +8,21 @@ configuration, interaction and geometry contract is in
 
 ## Official bar
 
-**`xilem_bar`** is the JWM default. It is a native Rust frontend using
-Xilem, Masonry and Vello, built with Cargo. The independent `jwm-shell` process
-continues to own the shared left, right and bottom panels.
+**[`gpui_kit_bar`](gpui_kit_bar/README.md)** is the JWM default. It uses
+GPUI Kit for the native X11 and Wayland windows and shares JWM's desktop
+header and upright sidebar renderers with the other GPUI bars. The independent
+`jwm-shell` process owns the shared left, right and bottom panels.
 
 ```bash
 bash scripts/bootstrap_deps.sh
-scripts/install-jwm.sh --bar xilem_bar
+scripts/install-jwm.sh --bar gpui_kit_bar
 ```
 
 A plain reinstall preserves the existing `status_bar.name`; explicit `--bar`
 updates both JWM configuration files. `JWM_BAR_NAME` selects the installer
 default and explicit `--bar` takes precedence.
+
+### Optional Xilem bar
 
 `xilem_bar` follows JWM's live `behavior.blur_status_bar`: `false` gives a
 clear background, while `true` enables compositor blur with a 55% tint. An
@@ -121,7 +124,7 @@ status_bar_height = 48 # Physical thickness: height at top/bottom, width at left
 status_bar_padding = 4
 
 [status_bar]
-name = "xilem_bar"
+name = "gpui_kit_bar"
 show_bar = true
 position = "top" # top, bottom, left, right
 
@@ -189,7 +192,7 @@ Horizontal and pinch gestures leave those settings alone.
 
 ## Wheel and touchpad input
 
-The Cairo/Tao/Winit, egui, GTK/Relm, GPUI/GPUI-component, Iced and Xilem
+The Cairo/Tao/Winit, egui, GTK/Relm, Iced, Xilem and all three GPUI
 adapters share scroll accumulation, units and control ownership. Native
 gesture phases are retained where the toolkit exposes them; egui, Iced and
 Xilem use the idle boundary where their widget API has no scroll phase.
@@ -241,18 +244,18 @@ JWM's own input-device and system-panel configuration.
 
 ## Package boundaries and checks
 
-The 22 non-Tauri bar packages are independent of the root Cargo workspace so
-their GUI dependency graphs stay separate. Fifteen consume the shared Scene;
-the other seven use GTK/Relm, GPUI/GPUI-component, Iced, Xilem or Dioxus. The six
-Tauri frontend applications share `xbar_tauri`, whose explicit `[workspace]`
-boundary allows it to be checked independently too.
+The 23 non-Tauri bar packages are independent of the root Cargo workspace so
+their GUI dependency graphs stay separate. Fifteen consume the shared Scene.
+The other eight use GTK/Relm, GPUI, GPUI Component, GPUI Kit, Iced, Xilem or
+Dioxus. The six Tauri frontend applications share `xbar_tauri`, whose explicit
+`[workspace]` boundary allows it to be checked independently too.
 
-Both GPUI bars use the same pinned, standalone `gpui-pre` framework and
-`gpui-pre-platform` packages from crates.io. Building them does not fetch the
-Zed editor monorepo. The plain bar also aligns its transparency probe with
-GPUI's graphics dependencies. See [GPUI dependencies](gpui_bar/README.md) for
-the version policy and build commands. Both bars receive an all-target compile
-check and a resolved-source check in the native-bars workflow.
+The three GPUI bars share header, sidebar and transparency code.
+[`gpui_bar`](gpui_bar/README.md) uses GPUI directly,
+[`gpui_component_bar`](gpui_component_bar/README.md) adds GPUI Component,
+and [`gpui_kit_bar`](gpui_kit_bar/README.md) uses the `gpui-kit` crate for
+the framework, platform, components and assets. The native-bars workflow
+checks all targets and verifies that GPUI dependencies come from the registry.
 
 Run these commands from the repository root:
 
@@ -341,8 +344,8 @@ also use this fallback; their producer sampling path is not adaptive.
 ### Validation limits
 
 Shared palette tests cover the numerical contrast policy independently of any
-GUI. All 22 non-Tauri bar packages and the standalone Tauri bridge have passed
-package checks during the four-edge refactor. The bridge also passes 13 library
+GUI. The four-edge refactor checked the 22 non-Tauri bar packages present at
+the time and the standalone Tauri bridge. The bridge also passes 13 library
 tests; Leptos and Yew pass Rust checks for `wasm32-unknown-unknown`. React, Solid,
 Svelte and Vue production builds pass. The layout browser regression uses each
 of the seven HTML frontends' real stylesheet and exercises four edges, three

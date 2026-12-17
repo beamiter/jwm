@@ -1,6 +1,6 @@
 # Four-edge bars
 
-The JWM default frontend is now `xilem_bar`. For the session-supervised
+The JWM default frontend is `gpui_kit_bar`. For the session-supervised
 three-sidebar host shared by all frontends, use [Shared desktop shell](shared-desktop-shell.md).
 The Tao-specific sections below document the legacy standalone paths; frontend
 acceptance is recorded separately in [the coverage inventory](shared-shell-coverage.json).
@@ -427,7 +427,7 @@ both minimum and natural requests. The shared HTML adapter gives percentage
 pills fixed grid columns with tabular numerals. Hover highlights retain their
 one-pixel border and use an inset shadow, avoiding the previous border-width
 change. No additional configuration is required for these paths. GPUI,
-GPUI-component, Iced and Xilem retain their experimental widget renderers.
+GPUI Component, GPUI Kit, Iced and Xilem use their own widget renderers.
 
 Pango measurement memoization shares repeated glyph probes within one
 font/context snapshot. The normal Cairo presenter recreates that snapshot
@@ -601,8 +601,8 @@ physical, including negative positions on multi-monitor desktops.
 These policies live in `crates/xbar_core`; GUI dependencies remain at frontend
 boundaries. Fifteen bars consume the shared Scene: egui, four Tao variants,
 four winit variants, three x11rb variants and three XCB variants. GTK/Relm share
-`xbar_gtk`; GPUI/GPUI-component, Iced, Xilem and Dioxus use their own widget or
-DOM hosts. Six Tauri frontends share `xbar_tauri`. The GUI packages and adapters
+`xbar_gtk`. The three GPUI bars, Iced, Xilem and Dioxus use their own widget
+or DOM hosts. Six Tauri frontends share `xbar_tauri`. The GUI packages and adapters
 have independent Cargo boundaries so their dependency graphs do not become
 root-workspace requirements. `xbar_tauri` now explicitly declares `[workspace]`
 and can be checked through its own manifest.

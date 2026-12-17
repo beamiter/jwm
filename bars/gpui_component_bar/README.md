@@ -23,16 +23,12 @@ cargo run -- /path/to/shared-ring-buffer
 
 ## Framework compatibility
 
-The GPUI component toolkit and the native platform must use the same GPUI
-snapshot: this bar pairs `gpui-component 0.13.0` with `gpui-pre 0.3.16` and
-`gpui-pre-platform 0.3.16`. Update these together after checking all targets.
-The older `gpui 0.2.2` is a different package with incompatible component types;
-using the aligned packages also removes its obsolete xattr dependency.
-
-The plain [`gpui_bar`](../gpui_bar/README.md) uses the same published GPUI
-snapshot. Keep both bars aligned when updating their shared sidebar API.
+This bar pairs `gpui-component` 1.0 with `gpui` and `gpui_platform` 0.3.
+The native platform enables X11 and Wayland. Check the shared header and
+sidebar with [`gpui_bar`](../gpui_bar/README.md) and the default
+[`gpui_kit_bar`](../gpui_kit_bar/README.md) when updating these dependencies.
 
 Edit global theme colors through `Theme::update` so the rendered
 background tokens and the Base theme projection stay synchronized. The bar's
-startup background uses this path. Both GPUI bars and their shared sidebar use
+startup background uses this path. All three GPUI bars use the
 `ScrollEvent` / `on_scroll` API.

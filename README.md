@@ -66,8 +66,8 @@ JWM requires the normal Linux X11, Wayland, DRM/GBM, libinput, libseat, EGL/GL,
 ALSA, D-Bus, and font/rendering development packages for your distribution.
 The built-in MP4 recorder additionally requires the `ffmpeg` and `ffprobe`
 executables (the `ffmpeg` package on Debian/Ubuntu).
-The minimum supported Rust version with the committed `Cargo.lock` is 1.89;
-it is declared in `Cargo.toml` and checked in CI.
+The core workspace supports Rust 1.89 with its committed `Cargo.lock`. This minimum
+is declared in `Cargo.toml` and checked in CI.
 
 On a fresh Debian/Ubuntu machine, `scripts/bootstrap_deps.sh` installs every
 native dependency plus the Rust toolchain (via rustup, since distro packages are
@@ -79,7 +79,9 @@ JWM_CN_MIRROR=1 bash scripts/bootstrap_deps.sh # China: rustup + cargo via rspro
 bash scripts/bootstrap_deps.sh --help       # options include --with-portal, --with-tauri, --cn
 ```
 
-The default `xilem_bar` builds with Cargo. For optional Tauri bars, run
+The default [`gpui_kit_bar`](bars/gpui_kit_bar/README.md) uses Rust 1.100.
+The installer runs Cargo in the bar directory so rustup selects its toolchain.
+For optional Tauri bars, run
 `bash scripts/bootstrap_deps.sh --with-tauri` and follow the
 [WebKitGTK and frontend prerequisites](bars/README.md#optional-tauri-bars).
 
@@ -133,7 +135,7 @@ hot-tunable changes that must become valid together; non-hot-tunable values must
 be edited in the configuration file.
 
 The installation helper builds JWM, the Eva voice service, the independent
-`jwm-shell` host, and the selected status bar (`xilem_bar` by default;
+`jwm-shell` host, and the selected status bar (`gpui_kit_bar` by default,
 use `--bar` to choose another crate under `bars/`), installs
 the session files (Wayland session recommended), and checks both configuration
 templates against their last installed versions. The records are stored beside
@@ -211,7 +213,7 @@ All six Linux `tauri_*_bar` builds require the `pkg-config` WebKitGTK developmen
 SDK to be version 2.52.6 or newer; older or missing SDKs fail before the Tauri
 build proceeds.
 
-All 28 status-bar frontends can keep their own top bar while JWM supervises one
+All 29 status-bar frontends can keep their own top bar while JWM supervises one
 `jwm-shell` process for the shared left, right and bottom panels. These panels
 are enabled by default in hover mode; changing `status_bar.name`
 then replaces only the top bar. See the [configuration and rollback guide](docs/shared-desktop-shell.md)

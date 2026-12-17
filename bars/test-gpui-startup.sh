@@ -3,12 +3,13 @@
 set -euo pipefail
 binary="$(realpath "$1")"
 app="$(basename "$binary")"
-case "$app" in gpui_bar|gpui_component_bar) ;; *) exit 2 ;; esac
+case "$app" in gpui_bar|gpui_component_bar|gpui_kit_bar) ;; *) exit 2 ;; esac
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 mkdir -m 700 "$scratch"/{home,config,runtime}
 export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" XDG_RUNTIME_DIR="$scratch/runtime"
 unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY XAUTHORITY
+unset XBAR_CONFIG XBAR_POSITION JWM_BAR_POSITION JWM_BAR_THICKNESS
 export LIBGL_ALWAYS_SOFTWARE=1
 
 xvfb-run -a -s '-screen 0 1280x720x24' bash -s -- "$binary" "$app" "$scratch" <<'X11'
@@ -36,8 +37,20 @@ cat >"$scratch/sway.conf" <<'SWAY'
 output * mode 1280x720
 seat seat0 fallback true
 SWAY
+# Sway checks the host driver even for a headless Pixman output. Use Mesa's
+# software Vulkan driver for the client when available on NVIDIA hosts.
+sway_args=()
+if [[ -d /sys/module/nvidia ]]; then
+  sway_args+=(--unsupported-gpu)
+  for icd in /usr/share/vulkan/icd.d/lvp_icd*.json; do
+    if [[ -f "$icd" ]]; then
+      export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-$icd}"
+      break
+    fi
+  done
+fi
 WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman \
-  sway --config "$scratch/sway.conf" >"$scratch/sway.log" 2>&1 &
+  sway "${sway_args[@]}" --config "$scratch/sway.conf" >"$scratch/sway.log" 2>&1 &
 compositor=$!
 client=""
 cleanup_wayland() {
@@ -74,64 +87,6 @@ from pathlib import Path
 log = Path(sys.argv[1]).read_text(errors="replace")
 # libwayland's newer debug logger uses # for wire object IDs.
 log = re.sub(r"\b(wl_\w+|xdg_\w+)#(\d+)", r"\1@\2", log)
-top = re.search(r'xdg_toplevel@(\d+)\.set_app_id\("' + re.escape(sys.argv[2]) + r'"\)', log)
-if not top:
-    sys.exit(1)
-xdg = re.search(r'xdg_surface@(\d+)\.get_toplevel\(new id xdg_toplevel@' + top[1] + r'\)', log)
-if not xdg:
-    sys.exit(1)
-surface = re.search(r'get_xdg_surface\(new id xdg_surface@' + xdg[1] + r', wl_surface@(\d+)\)', log)
-if not surface:
-    sys.exit(1)
-name = r'wl_surface@' + surface[1]
-# A null attachment or the initial empty xdg-shell commit is not a frame.
-if not re.search(name + r'\.attach\(wl_buffer@\d+,[^\n]*\n.*?' + name + r'\.commit\(\)', log, re.S):
-    sys.exit(1)
-print(f"Wayland: {sys.argv[2]} attached a non-null buffer and committed on its xdg surface")
-PY
-  then exit 0; fi
-  sleep .2
-done
-cat "$scratch/sway.log"
-tail -n 120 "$scratch/wayland.log"
-exit 1
- <<<"$geometry" || { printf '%s\n' "$geometry"; exit 1; }
-    printf 'X11: %s visible, %s\n' "$2" "$(grep 'Geometry:' <<<"$geometry")"
-    exit 0
-  fi
-  sleep .2
-done
-echo "No visible X11 window for $2" >&2
-exit 1
-X11
-
-weston --no-config --backend=headless-backend.so --socket=gpui-ci \
-  --width=1280 --height=720 --idle-time=0 --use-pixman >"$scratch/sway.log" 2>&1 &
-compositor=$!
-client=""
-cleanup_wayland() {
-  if [[ -n "$client" ]]; then kill "$client" 2>/dev/null || true; wait "$client" 2>/dev/null || true; fi
-  kill "$compositor" 2>/dev/null || true
-  wait "$compositor" 2>/dev/null || true
-  rm -rf "$scratch"
-}
-trap cleanup_wayland EXIT
-for _ in $(seq 1 100); do
-  [[ -S "$XDG_RUNTIME_DIR/gpui-ci" ]] && break
-  kill -0 "$compositor" 2>/dev/null || break
-  sleep .1
-done
-if [[ ! -S "$XDG_RUNTIME_DIR/gpui-ci" ]]; then cat "$scratch/sway.log"; exit 1; fi
-WAYLAND_DISPLAY=gpui-ci WAYLAND_DEBUG=client "$binary" "$scratch/missing-ring" >"$scratch/wayland.log" 2>&1 &
-client=$!
-for _ in $(seq 1 150); do
-  kill -0 "$client" 2>/dev/null || break
-  if python3 - "$scratch/wayland.log" "$app" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-log = Path(sys.argv[1]).read_text(errors="replace")
 top = re.search(r'xdg_toplevel@(\d+)\.set_app_id\("' + re.escape(sys.argv[2]) + r'"\)', log)
 if not top:
     sys.exit(1)
