@@ -40,6 +40,7 @@ repo-file	bridge/dist/jwm-video.desktop	share/applications/jwm-video.desktop	usr
 repo-file	crates/jwm_apps/dist/org.jwm.Notes.desktop	share/applications/org.jwm.Notes.desktop	usr/local/share/applications/org.jwm.Notes.desktop	0644
 repo-file	crates/jwm_apps/dist/org.jwm.ImageViewer.desktop	share/applications/org.jwm.ImageViewer.desktop	usr/local/share/applications/org.jwm.ImageViewer.desktop	0644
 repo-file	crates/jwm_files/data/org.jwm.Files.desktop	share/applications/org.jwm.Files.desktop	usr/local/share/applications/org.jwm.Files.desktop	0644
+repo-file	crates/jwm_files/data/org.jwm.Files.Knowledge.desktop	share/applications/org.jwm.Files.Knowledge.desktop	usr/local/share/applications/org.jwm.Files.Knowledge.desktop	0644
 repo-file	README.md	share/doc/jwm/README.md	-	0644
 repo-file	CHANGELOG.md	share/doc/jwm/CHANGELOG.md	-	0644
 repo-file	LICENSE	share/doc/jwm/LICENSE	-	0644
