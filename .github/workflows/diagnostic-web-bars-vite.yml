@@ -1,0 +1,72 @@
+name: Verify frozen patched Vite dependencies and browser behavior for JWM web bars
+on:
+  push:
+    branches: ['diag/web-bars-vite-audit-dec17']
+    paths: ['.github/workflows/diagnostic-web-bars-vite.yml']
+permissions:
+  contents: read
+jobs:
+  dependency:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        frontend: [react, vue, solid, svelte]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Resolve patched Vite without install scripts
+        env:
+          FRONTEND: ${{ matrix.frontend }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 'cad8a1c6fd84bd36a63248c851de175c25298e2c'
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/diagnostic-web-bars-vite.yml'
+          npm install --global --ignore-scripts pnpm@11.25.0
+          dir="bars/tauri_${FRONTEND}_bar"
+          cd "$dir"
+          pnpm add -D --save-exact --lockfile-only --ignore-scripts vite@8.3.7
+          cd ../..
+          mkdir -p "$RUNNER_TEMP/proof"
+          git diff -- "$dir/package.json" "$dir/pnpm-lock.yaml" > "$RUNNER_TEMP/proof/lockfile.patch"
+          cp "$dir/package.json" "$dir/pnpm-lock.yaml" "$RUNNER_TEMP/proof/"
+          (cd "$RUNNER_TEMP/proof"; sha256sum package.json pnpm-lock.yaml lockfile.patch > sha256.txt)
+          git diff --check
+          git diff --name-only
+          test "$(git diff --name-only)" = "$(printf '%s\n' "$dir/package.json" "$dir/pnpm-lock.yaml")"
+          cd "$dir"
+          node -e '
+            const fs = require("node:fs");
+            const actual = require("./package.json").devDependencies.vite;
+            const keys = [...fs.readFileSync("pnpm-lock.yaml","utf8").matchAll(/^  ["\x27]?vite@([^(:\x27"\s]+)/gm)].map(x=>x[1]);
+            console.log(JSON.stringify({vite:actual, lockKeys:keys}));
+            if (actual !== "8.3.7" || keys.length < 2 || keys.some(v => v !== "8.3.7")) process.exit(1);
+          '
+      - name: Frozen build, software audit and browser regression
+        env:
+          BAR_FRONTENDS: ${{ matrix.frontend }}
+        run: |
+          set -euo pipefail
+          (
+            cd "bars/tauri_${BAR_FRONTENDS}_bar"
+            pnpm install --frozen-lockfile --ignore-scripts
+            pnpm audit --audit-level high
+            pnpm run build
+            if [[ "$BAR_FRONTENDS" == react ]]; then pnpm test; fi
+          )
+          npm install --prefix "$RUNNER_TEMP/xbar-browser" --ignore-scripts --no-package-lock playwright@1.62.1
+          "$RUNNER_TEMP/xbar-browser/node_modules/.bin/playwright" install --with-deps chromium
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/xbar-browser/node_modules/playwright" node scripts/test_bar_web_frontends.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: vite-lock-${{ matrix.frontend }}
+          path: ${{ runner.temp }}/proof
+          if-no-files-found: warn
