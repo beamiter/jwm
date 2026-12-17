@@ -623,19 +623,7 @@ impl Library {
                 row.get::<_, i64>(0)
             })
             .optional()?;
-        if current_root != Some(root_id)
-            || transaction.query_row(
-                "SELECT EXISTS(
-                    SELECT path,identity FROM tracks WHERE root_id=?1
-                    EXCEPT SELECT path,identity FROM scan_prior
-                 ) OR EXISTS(
-                    SELECT path,identity FROM scan_prior
-                    EXCEPT SELECT path,identity FROM tracks WHERE root_id=?1
-                 )",
-                [root_id],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
+        if current_root != Some(root_id) || scan_catalog_changed(&transaction, root_id)? {
             return Err("Music catalog changed during scan; retry".into());
         }
         transaction.execute(
@@ -657,6 +645,21 @@ impl Library {
         Ok(summary)
     }
 }
+// Both path sets are unique and contain only non-null paths copied from
+// tracks. Equal counts and an exact lookup of every current identity prove
+// equality in both directions without building EXCEPT temp trees under the
+// main writer lock. The caller holds its immediate transaction.
+fn scan_catalog_changed(connection: &Connection, root_id: i64) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT
+            (SELECT count(*) FROM tracks WHERE root_id=?1) != (SELECT count(*) FROM scan_prior)
+            OR EXISTS(SELECT 1 FROM tracks t LEFT JOIN scan_prior p ON p.path=t.path
+              WHERE t.root_id=?1 AND (p.path IS NULL OR p.identity != t.identity))",
+        [root_id],
+        |row| row.get(0),
+    )
+}
+
 type ExtractTrack<'a> = dyn FnMut(&Path, &std::fs::File, &AtomicBool) -> Result<Track> + 'a;
 
 struct Scan<'a> {
@@ -1354,3 +1357,103 @@ mod initialization_tests {
 
 #[cfg(test)]
 mod search_performance;
+
+#[cfg(test)]
+mod publication_comparison_probe {
+    use super::*;
+    const OLD: &str = "SELECT EXISTS(SELECT path,identity FROM tracks WHERE root_id=?1
+        EXCEPT SELECT path,identity FROM scan_prior) OR EXISTS(
+        SELECT path,identity FROM scan_prior EXCEPT SELECT path,identity FROM tracks WHERE root_id=?1)";
+    fn changed(db: &Connection, sql: &str) -> bool {
+        db.query_row(sql, [1], |r| r.get(0)).unwrap()
+    }
+    #[test]
+    fn indexed_catalog_equality_preserves_conflict_detection() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(
+            "INSERT INTO roots VALUES(1,'/music'),(2,'/other');
+             INSERT INTO tracks VALUES(1,1,'/music/一.flac','old-a','a','','',NULL),
+              (2,1,'/music/二.flac','old-b','b','','',NULL),
+              (3,2,'/other/一.flac','other','c','','',NULL);
+             CREATE TEMP TABLE scan_prior(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
+             INSERT INTO scan_prior SELECT path,identity FROM tracks WHERE root_id=1;",
+        )
+        .unwrap();
+        for (edit, expected) in [
+            ("SELECT 1", false),
+            ("UPDATE tracks SET identity='new-a' WHERE id=1", true),
+            ("UPDATE tracks SET path='/music/new.flac' WHERE id=1", true),
+            ("DELETE FROM tracks WHERE id=2", true),
+            (
+                "INSERT INTO tracks VALUES(4,1,'/music/new.flac','new','d','','',NULL)",
+                true,
+            ),
+            ("UPDATE tracks SET root_id=2 WHERE id=2", true),
+            ("UPDATE tracks SET identity='changed' WHERE id=3", false),
+        ] {
+            c.execute_batch("SAVEPOINT compare").unwrap();
+            c.execute_batch(edit).unwrap();
+            assert_eq!(changed(&c, OLD), expected, "{edit}");
+            assert_eq!(scan_catalog_changed(&c, 1).unwrap(), expected, "{edit}");
+            c.execute_batch("ROLLBACK TO compare; RELEASE compare")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "100K Music scan publication timing; run explicitly"]
+    fn main_catalog_comparison() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch("INSERT INTO roots VALUES(1,'/music'),(2,'/other');
+            CREATE TEMP TABLE scan_prior(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
+            WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<100000)
+            INSERT INTO tracks(id,root_id,path,identity,title,artist,album)
+            SELECT n,1,printf('/music/%06d 歌曲.flac',n),printf('identity-%06d',n),'title','artist','album' FROM i;
+            INSERT INTO tracks VALUES(100001,2,'/other/one.flac','same','title','artist','album',NULL);
+            INSERT INTO scan_prior SELECT path,identity FROM tracks WHERE root_id=1;").unwrap();
+        assert!(!changed(&c, OLD));
+        assert!(!scan_catalog_changed(&c, 1).unwrap());
+        for update in [
+            "UPDATE tracks SET identity='replacement' WHERE id=99999",
+            "UPDATE tracks SET path='/music/new.flac' WHERE id=1",
+            "DELETE FROM tracks WHERE id=1",
+            "INSERT INTO tracks VALUES(100002,1,'/music/extra.flac','extra','title','artist','album',NULL)",
+            "UPDATE tracks SET root_id=2 WHERE id=1",
+        ] {
+            c.execute_batch("SAVEPOINT mutation").unwrap();
+            c.execute_batch(update).unwrap();
+            assert!(changed(&c, OLD), "{update}");
+            assert!(scan_catalog_changed(&c, 1).unwrap(), "{update}");
+            c.execute_batch("ROLLBACK TO mutation; RELEASE mutation")
+                .unwrap();
+        }
+        c.execute_batch("UPDATE tracks SET identity='unrelated root' WHERE id=100001")
+            .unwrap();
+        let mut times = [vec![], vec![]];
+        for i in 0..24 {
+            for k in [i % 2, 1 - i % 2] {
+                // Start the same production lock mode; only time the comparison.
+                c.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let start = Instant::now();
+                assert!(!if k == 0 {
+                    changed(&c, OLD)
+                } else {
+                    scan_catalog_changed(&c, 1).unwrap()
+                });
+                if i >= 4 {
+                    times[k].push(start.elapsed().as_secs_f64() * 1000.);
+                }
+                c.execute_batch("ROLLBACK").unwrap();
+            }
+        }
+        for v in &mut times {
+            v.sort_by(f64::total_cmp);
+        }
+        eprintln!(
+            "equal 100K root; EXCEPT/indexed ms p50,p95 {:?}",
+            times.map(|v| ((v[9] + v[10]) / 2., v[18]))
+        );
+    }
+}
