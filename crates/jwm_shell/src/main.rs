@@ -628,21 +628,21 @@ fn dispatch(
             return invoke("media_play_pause", Value::Null);
         }
         Action::Model(action) => action,
-        Action::Level { audio, percent } => {
-            let current = if audio {
-                providers.snapshot().audio.volume_percent
-            } else {
-                providers.snapshot().brightness.percent
-            };
-            let Some(current) = current else {
+        Action::Level {
+            audio: true,
+            percent,
+        } => {
+            report_issues(&providers.set_master_volume(percent));
+            return Ok(());
+        }
+        Action::Level {
+            audio: false,
+            percent,
+        } => {
+            let Some(current) = providers.snapshot().brightness.percent else {
                 return Ok(());
             };
-            let delta = percent.clamp(0, 100) - i32::from(current.rounded());
-            if audio {
-                UserAction::AdjustVolume(delta)
-            } else {
-                UserAction::AdjustBrightness(delta)
-            }
+            UserAction::AdjustBrightness(percent.clamp(0, 100) - i32::from(current.rounded()))
         }
         Action::Files => {
             if let Some(home) = std::env::var_os("HOME") {
