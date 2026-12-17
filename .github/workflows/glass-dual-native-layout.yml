@@ -1,0 +1,341 @@
+name: Verify the GPUI output candidate with odd offsets and 125% scaling
+on:
+  push:
+    branches: ['diag/glass-volume-optical-master-dec16']
+    paths: ['.github/workflows/glass-dual-native-layout.yml']
+permissions:
+  contents: read
+jobs:
+  topology:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Create and account for two outputs on one disposable VKMS card
+        env:
+          EXACT_HEAD: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
+          test "$(git rev-parse HEAD^)" = "cad8a1c6fd84bd36a63248c851de175c25298e2c"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/glass-dual-native-layout.yml"
+          fixture="b7584822dbafde2de999e198a73652043fca5fde"
+          if ! git cat-file -e "$fixture^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin refs/pull/728/head
+            test "$(git rev-parse FETCH_HEAD)" = "$fixture"
+          fi
+          for path in scripts/fixtures/private-brightnessctl.py scripts/fixtures/private-glass-evdev.py \
+             scripts/fixtures/private-wpctl-volume.py scripts/probe-jwm-dual-vkms-session.sh \
+             scripts/probe-native-dual-glass.py scripts/probe-vkms-dual-layout.c; do
+            mkdir -p "$(dirname "$path")"
+            git show "$fixture:$path" > "$path"
+          done
+          root="$RUNNER_TEMP/dual-vkms-proof"
+          mkdir -p "$root"
+          bash scripts/ci-install-deps.sh acl build-essential pkg-config libgtk-4-dev libjpeg-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev libasound2-dev libdbus-1-dev libudev-dev \
+            libseat-dev libinput-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libgl1-mesa-dri cmake clang libclang-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev wayland-utils libwayland-dev libwayland-bin wlr-randr=0.3.0-1 \
+            seatd xwayland grim python3-pil python3-numpy python3-evdev python3-gi python3-gi-cairo gir1.2-gtk-4.0 tesseract-ocr fonts-dejavu-core
+          command -v Xwayland
+          /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
+          mkdir -p scripts/.gpui-dual-bin
+          cat >scripts/.gpui-dual-bin/gpui_kit_bar <<'SH'
+          #!/usr/bin/env bash
+          set -eu
+          trace="$XDG_RUNTIME_DIR/gpui-output-$$.log"
+          printf 'REQUESTED_OUTPUT=%s,%s\n' "${JWM_BAR_OUTPUT_X-}" "${JWM_BAR_OUTPUT_Y-}" >"$trace"
+          shopt -s nullglob
+          drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#drivers[@]}" = 1
+          export VK_DRIVER_FILES="${drivers[0]}"
+          export WAYLAND_DEBUG=client
+          exec "$(dirname -- "$0")/../.gpui-dual-real" "$@" 2>>"$trace"
+          SH
+          chmod +x scripts/.gpui-dual-bin/gpui_kit_bar
+          /usr/bin/python3 - <<'PATCH'
+          from pathlib import Path
+          sh=Path("scripts/probe-jwm-dual-vkms-session.sh")
+          s=sh.read_text()
+          a='PATH=$audio:$mock:/usr/bin:/bin'
+          assert s.count(a)==1
+          s=s.replace(a,'PATH=$PWD/scripts/.gpui-dual-bin:$audio:$mock:/usr/bin:/bin')
+          a="path.write_text(updated)"
+          assert s.count(a)==1
+          s=s.replace(a,r'''text,count=re.subn(r'(?ms)^\[status_bar\]\n.*?(?=^\[|\Z)',
+                  '[status_bar]\nname="diagnostic_delay_until_mixed_layout"\nshow_bar=true\nposition="top"\nlayout="single"\n\n',updated)
+          assert count==1
+          assert tomllib.loads(text)["status_bar"]["name"]=="diagnostic_delay_until_mixed_layout"
+          path.write_text(text)''')
+          original='trap \'cp -a "$out/." "$proof/glass/"; cleanup\' EXIT'
+          assert s.count(original)==1
+          s=s.replace(original,'trap \'cp -a "$out/." "$proof/glass/"; for trace in "$runtime"/gpui-output-*.log; do cp "$trace" "$proof/glass/"; done; cleanup\' EXIT')
+          sh.write_text(s)
+          py=Path("scripts/probe-native-dual-glass.py")
+          s=py.read_text()
+          s=s[:s.index("\ndef private_input")]
+          assert s.count("{a: [1.0, 0, 0], b: [1.5, 1024, 0]}")==1
+          s=s.replace("{a: [1.0, 0, 0], b: [1.5, 1024, 0]}","{a: [1.0, 0, 0], b: [1.25, 1025, 3]}")
+          s=s.replace("def ipc(kind, name):","def ipc(kind, name, args=None):").replace('{kind: name, "args": {}}','{kind: name, "args": args or {}}')
+          py.write_text(s)
+          c=Path("scripts/probe-vkms-dual-layout.c")
+          s=c.read_text()
+          assert s.count("h, i * 1024, 0)")==1 and s.count("i ? 1.5 : 1.0")==1
+          c.write_text(s.replace("h, i * 1024, 0)","h, i * 1025, i * 3)").replace("i ? 1.5 : 1.0","i ? 1.25 : 1.0"))
+          PATCH
+          cat >>scripts/probe-native-dual-glass.py <<'PY'
+          expected_binary=Path(__file__).with_name(".gpui-dual-real").resolve()
+          context=ipc("query","get_execution_context")
+          expected={m["connector"]:m for m in context["monitors"]}
+          assert set(expected)==set(heads),context
+          (out/"mixed-context.json").write_text(json.dumps(context,indent=2))
+          ipc("command","set_config",{"key":"status_bar.name","value":"gpui_kit_bar"})
+          def await_bars():
+              deadline=time.monotonic()+100
+              while time.monotonic()<deadline:
+                  try:
+                      state=ipc("query","get_desktop_shell")
+                      window_rows={w["id"]:w for w in ipc("query","get_windows")}
+                      monitors=ipc("query","get_monitors")
+                      rows=state["host"]["top_bars"]
+                      if len(rows)==2 and all(row.get("pid") and row.get("window") in window_rows for row in rows):
+                          def painted(r):
+                              trace=Path(os.environ["XDG_RUNTIME_DIR"])/f"gpui-output-{r['pid']}.log"
+                              if not trace.exists(): return False
+                              t=trace.read_text(errors="replace")
+                              role=re.search(r'get_layer_surface\(new id (?:zwlr_layer_surface_v1|\[unknown\])[@#]\d+, wl_surface[@#](\d+),',t)
+                              return role and re.search(rf'wl_surface[@#]{role[1]}\.attach\((?:wl_buffer[@#]\d+)',t[role.end():])
+                          if all(painted(row) for row in rows):
+                              return rows,window_rows,monitors
+                  except (OSError,ValueError,AssertionError,KeyError):
+                      pass
+                  time.sleep(.25)
+              (out/"bar-state-timeout.json").write_text(json.dumps(ipc("query","get_desktop_shell"),indent=2))
+              raise AssertionError("two managed GPUI Kit bars did not map")
+          rows,windows,monitors=await_bars()
+          report=[]
+          for row in sorted(rows,key=lambda r:r["output"]):
+              pid=row["pid"]; window=windows[row["window"]]
+              assert Path(f"/proc/{pid}/exe").resolve()==expected_binary,(row,window)
+              path=Path(os.environ["XDG_RUNTIME_DIR"])/f"gpui-output-{pid}.log"
+              trace=path.read_text(errors="replace")
+              (out/f"gpui-output-{pid}.log").write_text(trace)
+              pos=tuple(map(int,re.search(r"REQUESTED_OUTPUT=(-?\d+),(-?\d+)",trace).groups()))
+              head=next(h for h,m in expected.items() if tuple(m["geometry"][:2])==pos)
+              names={}; xdg={}
+              for line in trace.splitlines():
+                  found=re.search(r'zxdg_output_manager_v1[@#]\d+\.get_xdg_output\(new id (?:zxdg_output_v1|\[unknown\])[@#](\d+), wl_output[@#](\d+)\)',line)
+                  if found: xdg[found[1]]=found[2]
+                  found=re.search(r'(wl_output|zxdg_output_v1)[@#](\d+)\.name\("([^"]+)"\)',line)
+                  if found:
+                      obj=found[2] if found[1]=="wl_output" else xdg.get(found[2])
+                      if obj: names[obj]=found[3]
+              surface=re.search(r'zwlr_layer_shell_v1[@#]\d+\.get_layer_surface\(new id (?:zwlr_layer_surface_v1|\[unknown\])[@#]\d+, wl_surface[@#](\d+), (?:wl_output[@#](\d+)|nil|null), \d+, "gpui_kit_bar"\)',trace)
+              assert surface and surface[2],(head,"missing explicit initial wl_output",path.name)
+              assert re.search(rf'wl_surface[@#]{surface[1]}\.commit\(\)',trace[surface.end():]),(head,"first commit missing")
+              assert names.get(surface[2])==head,(head,names,surface.groups())
+              assert window["name"]=="gpui_kit_bar" and window["is_dock"] and window["connector"]==head,window
+              assert pos[0]<=window["x"]<pos[0]+expected[head]["geometry"][2],(head,window)
+              shot=out/f"bar-{head}.png"
+              scale=layout[head][0]
+              command("grim","-s",str(scale),"-o",head,str(shot))
+              with Image.open(shot) as image:
+                  assert image.size==(1024,768),(head,image.size)
+              report.append(dict(head=head,pid=pid,window=window,first_output=names[surface[2]],initial_position=pos,screenshot=shot.name))
+          assert {r["head"] for r in report}==set(heads),report
+          result={"status":"passed","layout":layout,"bars":report,"monitors":monitors,"scope":"first explicit layer commit after layout is configured; no physical GPU or startup before hot-plug assumptions"}
+          (out/"exact-gpui-dual.json").write_text(json.dumps(result,indent=2))
+          print(json.dumps(result))
+          PY
+          protocol="$RUNNER_TEMP/wlr-output-protocol"
+          mkdir "$protocol"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+             https://archive.ubuntu.com/ubuntu/pool/universe/w/wlroots/wlroots_0.17.1.orig.tar.gz -o "$protocol/wlroots.tar.gz"
+          (cd "$protocol" && echo 'b4b1b08daf0728cd2648fb57660493e5b3eafe4fcc081c138de864895181cdfe  wlroots.tar.gz' | sha256sum --check)
+          tar -xzf "$protocol/wlroots.tar.gz" -C "$protocol" wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml
+          xml="$protocol/wlroots-0.17.1/protocol/wlr-output-management-unstable-v1.xml"
+          wayland-scanner client-header "$xml" "$protocol/output-client.h"
+          wayland-scanner private-code "$xml" "$protocol/output-client.c"
+          cc -std=c17 -Wall -Wextra -Werror -I"$protocol" scripts/probe-vkms-dual-layout.c \
+             "$protocol/output-client.c" -o scripts/.probe-vkms-dual-layout $(pkg-config --cflags --libs wayland-client)
+          product="$RUNNER_TEMP/dual-vkms-product"
+          git worktree add --detach "$product" "cad8a1c6fd84bd36a63248c851de175c25298e2c"
+          test "$(git -C "$product" rev-parse HEAD)" = "cad8a1c6fd84bd36a63248c851de175c25298e2c"
+          test "$(git -C "$product" rev-parse 'HEAD^{tree}')" = "edacb42ddf9ca2a9487dd39ae44518ed67db4852"
+          test -z "$(git -C "$product" status --porcelain)"
+          { git -C "$product" rev-parse HEAD; git -C "$product" rev-parse 'HEAD^{tree}'; git rev-parse HEAD; printf '%s\n' "$fixture"; } > "$root/exact-product.txt"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/Cargo.toml" \
+            --no-default-features --features backend-wayland-udev --bin jwm
+          baseline="$product/target/debug/jwm"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path "$product/crates/jwm_shell/Cargo.toml" --target-dir "$RUNNER_TEMP/exact-jwm-shell" --bin jwm-shell
+          cp "$RUNNER_TEMP/exact-jwm-shell/debug/jwm-shell" scripts/.gpui-dual-bin/jwm-shell
+          dpkg-query -W mesa-vulkan-drivers vulkan-tools > "$root/mesa-vulkan.txt"
+          /usr/bin/python3 - "$product/bars/gpui_kit_bar/src/main.rs" <<'RS'
+          from pathlib import Path
+          import sys
+          src=Path(sys.argv[1])
+          s=src.read_text()
+          anchor='            let output = env_pixels("JWM_BAR_OUTPUT_X")'
+          assert s.count(anchor)==1
+          end="                .or_else(|| cx.primary_display());"
+          start=s.index(anchor)
+          tail=s.index(end,start)+len(end)
+          candidate='''            let explicit_output = if managed && wayland {
+                          let rect = ["JWM_BAR_OUTPUT_X","JWM_BAR_OUTPUT_Y","JWM_BAR_OUTPUT_WIDTH","JWM_BAR_OUTPUT_HEIGHT"]
+                              .map(|key| std::env::var(key).ok().and_then(|v| v.parse::<i32>().ok()));
+                          match rect {
+                              [Some(x),Some(y),Some(w),Some(h)] if w>0 && h>0 => {
+                                  let mut displays = cx.displays().into_iter().filter(|display| {
+                                      let b = display.bounds();
+                                      (1_u32..=8).any(|q| {
+                                          let q = q as f32;
+                                          b.origin == point(px(x as f32/q),px(y as f32/q))
+                                          && b.size == size(px(w as f32/q),px(h as f32/q))
+                                      })
+                                  });
+                                  let one = displays.next();
+                                  if displays.next().is_none() { one } else { None }
+                              }
+                              _ => None,
+                          }
+                      } else { None };
+                      for display in cx.displays() {
+                          eprintln!("DIAG_GPUI_DISPLAY id={:?} bounds={:?}", display.id(), display.bounds());
+                      }
+                      let output = explicit_output.or_else(|| env_pixels("JWM_BAR_OUTPUT_X")
+                          .zip(env_pixels("JWM_BAR_OUTPUT_Y"))
+                          .and_then(|(x,y)| cx.displays().into_iter().find(|d|d.bounds().origin==point(x,y))))
+                          .or_else(|| cx.primary_display());'''
+          src.write_text(s[:start]+candidate+s[tail:])
+          RS
+          git -C "$product" diff --check
+          test "$(git -C "$product" diff --name-only)" = "bars/gpui_kit_bar/src/main.rs"
+          git -C "$product" diff > "$root/diagnostic-scale-selection.patch"
+          rustup toolchain install 1.100 --profile minimal
+          (
+            cd "$product/bars/gpui_kit_bar"
+            CARGO_PROFILE_DEV_DEBUG=0 cargo +1.100 build --locked
+          )
+          cp "$product/bars/gpui_kit_bar/target/debug/gpui_kit_bar" scripts/.gpui-dual-real
+          sha256sum "$baseline" scripts/.gpui-dual-real > "$root/binary.sha256"
+          exec > >(tee "$root/run.log") 2>&1
+          uname -a
+          modinfo vkms > "$root/module.txt"
+          if ! modinfo -p vkms | grep -E '^create_default_dev:'; then
+            echo "This runner lacks a selectable private VKMS instance."
+            exit 2
+          fi
+          if test -d /sys/module/vkms; then
+            echo "VKMS already exists; device and module left unchanged."
+            exit 2
+          fi
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-before.txt"
+          config="$(mktemp -d "$RUNNER_TEMP/vkms-config.XXXXXX")"
+          instance="$config/vkms/jwm-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mounted=0
+          loaded=0
+          created=0
+          input_loaded=0
+          cleanup() {
+            set +e
+            if ((created)); then
+              echo 0 | sudo -n tee "$instance/enabled" >/dev/null
+              for q in 1 0; do
+                sudo -n rm -f -- "$instance/connectors/out$q/possible_encoders/encoder$q"
+                sudo -n rm -f -- "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+                sudo -n rm -f -- "$instance/planes/plane$q/possible_crtcs/crtc$q"
+                sudo -n rmdir -- "$instance/connectors/out$q" "$instance/encoders/encoder$q" \
+                  "$instance/planes/plane$q" "$instance/crtcs/crtc$q"
+              done
+              sudo -n rmdir -- "$instance"
+            fi
+            if ((input_loaded)); then sudo -n modprobe -r uinput; fi
+            if ((loaded)); then sudo -n modprobe -r vkms; fi
+            if ((mounted)); then sudo -n umount -- "$config"; fi
+            rmdir -- "$config"
+          }
+          trap cleanup EXIT
+          sudo -n mount -t configfs none "$config"
+          mounted=1
+          sudo -n modprobe vkms create_default_dev=0
+          loaded=1
+          test -d "$config/vkms"
+          test "$(cat /sys/module/vkms/parameters/create_default_dev)" = N
+          sudo -n mkdir -- "$instance"
+          created=1
+          for q in 0 1; do
+            sudo -n mkdir -- "$instance/planes/plane$q" "$instance/crtcs/crtc$q" \
+              "$instance/encoders/encoder$q" "$instance/connectors/out$q"
+            echo 1 | sudo -n tee "$instance/planes/plane$q/type" >/dev/null
+            echo 1 | sudo -n tee "$instance/connectors/out$q/status" >/dev/null
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/planes/plane$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/crtcs/crtc$q" "$instance/encoders/encoder$q/possible_crtcs/crtc$q"
+            sudo -n ln -s -- "$instance/encoders/encoder$q" "$instance/connectors/out$q/possible_encoders/encoder$q"
+          done
+          echo 1 | sudo -n tee "$instance/enabled" >/dev/null
+          udevadm settle --timeout=10
+          find /sys/class/drm -maxdepth 1 -name 'card*' -printf '%f\n' | LC_ALL=C sort > "$root/drm-after.txt"
+          comm -13 "$root/drm-before.txt" "$root/drm-after.txt" | tee "$root/drm-new.txt"
+          mapfile -t cards < <(grep -E '^card[0-9]+$' "$root/drm-new.txt")
+          test "$(printf '%s\n' "${cards[@]}" | grep -Ec '^card[0-9]+$')" -eq 1
+          card="$(cat "$root/drm-new.txt" | grep -E '^card[0-9]+$')"
+          test -c "/dev/dri/$card"
+          readlink -f "/sys/class/drm/$card" | tee "$root/card-path.txt"
+          owned_name="$(basename -- "$instance")"
+          test "$(cat "$root/card-path.txt")" = "/sys/devices/faux/$owned_name/drm/$card"
+          # Only this newly created private VKMS node is made readable for
+          # startup inventory; the build remains unmodified.
+          sudo -n setfacl -m "u:$(id -un):rw" "/dev/dri/$card"
+          test -r "/dev/dri/$card"
+          test -w "/dev/dri/$card"
+          getfacl -p "/dev/dri/$card" > "$root/private-card-acl.txt"
+          count=0
+          while IFS= read -r conn; do
+            case "$conn" in
+              "$card"-Virtual-*)
+                state="$(cat "/sys/class/drm/$conn/status")"
+                printf '%s\t%s\n' "$conn" "$state" | tee -a "$root/connectors.tsv"
+                if test "$state" = connected; then
+                  cat "/sys/class/drm/$conn/modes" > "$root/$conn-modes.txt"
+                  test -s "$root/$conn-modes.txt"
+                  count=$((count + 1))
+                fi
+                ;;
+            esac
+          done < "$root/drm-new.txt"
+          test "$count" -eq 2
+          head_names="$(awk -v card="$card-" '$2=="connected" {sub("^" card, "", $1); print $1}' "$root/connectors.tsv" | paste -sd' ' -)"
+          test "$(wc -w <<< "$head_names")" -eq 2
+          if test ! -c /dev/uinput; then sudo -n modprobe uinput; input_loaded=1; fi
+          test -c /dev/uinput
+          host_mnt="$(readlink /proc/self/ns/mnt)"
+          bash -n scripts/probe-jwm-dual-vkms-session.sh
+          python3 -m py_compile scripts/probe-native-dual-glass.py
+          arm=baseline
+          mkdir "$root/$arm"
+          sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" JWM_DIAGNOSTIC_HOST_MNT="$host_mnt" \
+            JWM_EXPECTED_VKMS_HEADS="$head_names" JWM_DIAGNOSTIC_DRM_ACCESS=private-node-acl \
+            JWM_EXPECTED_PRIVATE_DRM_PATH="$(cat "$root/card-path.txt")" \
+            unshare --mount --propagation private -- bash scripts/probe-jwm-dual-vkms-session.sh \
+            "/dev/dri/$card" "$(id -un)" "$baseline" "$root/$arm" "$arm"
+          cat "$root/$arm/glass/exact-gpui-dual.json"
+          cleanup
+          trap - EXIT
+          set -e
+          udevadm settle --timeout=10
+          test ! -e "/sys/class/drm/$card"
+          test ! -e /sys/module/vkms
+          test ! -e "$config"
+          printf 'private-dual-vkms card=%s connected=%d cleanup=verified\n' "$card" "$count" | tee "$root/verified.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: private-dual-gpui-first-layer
+          path: ${{ runner.temp }}/dual-vkms-proof
+          if-no-files-found: warn
