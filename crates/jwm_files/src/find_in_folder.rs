@@ -981,7 +981,8 @@ pub(super) fn install(
     views: &gtk::Stack,
     grid_initializer: Rc<crate::grid::GridInitializer>,
 ) -> Rc<Finder> {
-    bar.set_transition_type(gtk::RevealerTransitionType::None);
+    bar.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+    bar.set_transition_duration(150);
     bar.bind_property("reveal-child", &bar, "visible")
         .sync_create()
         .build();

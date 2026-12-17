@@ -26,15 +26,15 @@ fn view_menu(
     hidden: &gtk::ToggleButton,
     icons: &gtk::ToggleButton,
 ) -> (gtk::MenuButton, gtk::Button) {
-    let container = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    container.set_margin_top(4);
-    container.set_margin_bottom(4);
-    container.set_margin_start(4);
-    container.set_margin_end(4);
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    container.set_margin_top(6);
+    container.set_margin_bottom(6);
+    container.set_margin_start(6);
+    container.set_margin_end(6);
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     controls.set_widget_name("jwm-files-view-controls");
-    let modes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    modes.add_css_class("linked");
+    let modes = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    modes.add_css_class("jwm-segmented-control");
     let list = gtk::ToggleButton::with_label("列表");
     list.set_tooltip_text(Some("列表视图（Ctrl+1）"));
     list.set_group(Some(icons));
@@ -51,15 +51,15 @@ fn view_menu(
     controls.append(hidden);
     container.append(&controls);
 
-    let zoom_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let zoom_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     zoom_row.add_css_class("jwm-zoom-bar");
     let zoom_label = gtk::Label::new(Some("图标大小"));
     zoom_label.add_css_class("dim-label");
     zoom_label.set_xalign(0.0);
     zoom_label.set_hexpand(true);
-    let zoom_controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let zoom_controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     zoom_controls.set_widget_name("jwm-files-zoom-controls");
-    zoom_controls.add_css_class("linked");
+    zoom_controls.add_css_class("jwm-segmented-control");
     let zoom_out = command("zoom-out-symbolic", "win.zoom-out", "缩小图标", "Ctrl+-");
     let zoom_reset = gtk::Button::with_label("100%");
     zoom_reset.set_widget_name("jwm-files-zoom-reset");
@@ -73,6 +73,68 @@ fn view_menu(
     zoom_row.append(&zoom_label);
     zoom_row.append(&zoom_controls);
     container.append(&zoom_row);
+
+    // Interface Density segmented control
+    let density_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    density_row.add_css_class("jwm-view-popover-section");
+    let density_label = gtk::Label::new(Some("界面密度"));
+    density_label.add_css_class("dim-label");
+    density_label.set_xalign(0.0);
+    density_label.set_hexpand(true);
+    let density_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    density_group.set_widget_name("jwm-files-density-controls");
+    density_group.add_css_class("jwm-segmented-control");
+    let mut density_leader: Option<gtk::ToggleButton> = None;
+    let active_density = crate::browser_chrome::current_density();
+    for (variant, key, title) in crate::browser_chrome::UiDensity::ALL {
+        let btn = gtk::ToggleButton::with_label(title);
+        btn.set_widget_name(&format!("jwm-files-density-{key}"));
+        btn.set_action_name(Some("win.ui-density"));
+        btn.set_action_target_value(Some(&key.to_variant()));
+        if let Some(leader) = &density_leader {
+            btn.set_group(Some(leader));
+        } else {
+            density_leader = Some(btn.clone());
+        }
+        if variant == active_density {
+            btn.set_active(true);
+        }
+        density_group.append(&btn);
+    }
+    density_row.append(&density_label);
+    density_row.append(&density_group);
+    container.append(&density_row);
+
+    // Theme Mode segmented control
+    let scheme_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    scheme_row.add_css_class("jwm-view-popover-section");
+    let scheme_label = gtk::Label::new(Some("外观主题"));
+    scheme_label.add_css_class("dim-label");
+    scheme_label.set_xalign(0.0);
+    scheme_label.set_hexpand(true);
+    let scheme_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    scheme_group.set_widget_name("jwm-files-scheme-controls");
+    scheme_group.add_css_class("jwm-segmented-control");
+    let mut scheme_leader: Option<gtk::ToggleButton> = None;
+    let active_scheme = crate::browser_chrome::current_color_scheme();
+    for (variant, key, title) in crate::browser_chrome::ColorScheme::ALL {
+        let btn = gtk::ToggleButton::with_label(title);
+        btn.set_widget_name(&format!("jwm-files-scheme-{key}"));
+        btn.set_action_name(Some("win.color-scheme"));
+        btn.set_action_target_value(Some(&key.to_variant()));
+        if let Some(leader) = &scheme_leader {
+            btn.set_group(Some(leader));
+        } else {
+            scheme_leader = Some(btn.clone());
+        }
+        if variant == active_scheme {
+            btn.set_active(true);
+        }
+        scheme_group.append(&btn);
+    }
+    scheme_row.append(&scheme_label);
+    scheme_row.append(&scheme_group);
+    container.append(&scheme_row);
 
     let menu = gio::Menu::new();
     let item = gio::MenuItem::new(None, None);
@@ -115,7 +177,7 @@ fn view_menu(
 impl Toolbar {
     pub(super) fn new(show_hidden: bool, show_icons: bool) -> Self {
         let container = gtk::Box::builder()
-            .spacing(5)
+            .spacing(6)
             .accessible_role(gtk::AccessibleRole::Toolbar)
             .build();
         container.set_widget_name("jwm-files-toolbar");
@@ -129,8 +191,8 @@ impl Toolbar {
         crate::browser_chrome::accessible_text(&sidebar, "显示或隐藏侧栏", Some("F9"));
         container.append(&sidebar);
 
-        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        navigation.add_css_class("linked");
+        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        navigation.add_css_class("jwm-toolbar-group");
         let history = navigation_history::button();
         history.set_icon_name("document-open-recent-symbolic");
         crate::browser_chrome::accessible_text(&history, "目录历史", Some("Alt+↓"));
@@ -160,8 +222,8 @@ impl Toolbar {
         location_bar.add_named(&address, Some("entry"));
         container.append(&location_bar);
 
-        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        tools.add_css_class("linked");
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        tools.add_css_class("jwm-toolbar-group");
         tools.append(&command(
             "edit-find-symbolic",
             "win.find-in-folder",
@@ -192,8 +254,8 @@ impl Toolbar {
         ));
         container.append(&tools);
 
-        let workspace_tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        workspace_tools.add_css_class("linked");
+        let workspace_tools = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        workspace_tools.add_css_class("jwm-toolbar-group");
         let palette = command(
             "system-run-symbolic",
             "win.command-palette",
@@ -216,13 +278,14 @@ impl Toolbar {
         inspector.set_tooltip_text(Some("预览与详情侧栏（Alt+P）"));
         crate::browser_chrome::accessible_text(&inspector, "预览与详情侧栏", Some("Alt+P"));
         workspace_tools.append(&inspector);
+        container.append(&workspace_tools);
+
         let knowledge = gtk::Button::with_label("知识库");
         knowledge.set_action_name(Some("win.knowledge"));
         crate::browser_chrome::accessible_text(&knowledge, "知识库模式", Some("Alt+K"));
         knowledge.set_tooltip_text(Some("将当前目录加入知识库并切换到知识库模式（Alt+K）"));
         knowledge.set_widget_name("jwm-files-knowledge-button");
-        workspace_tools.append(&knowledge);
-        container.append(&workspace_tools);
+        container.append(&knowledge);
 
         let task_center = gtk::MenuButton::builder()
             .icon_name("emblem-synchronizing-symbolic")

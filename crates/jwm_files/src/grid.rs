@@ -368,6 +368,7 @@ fn row_factory(
             tile.set_margin_bottom(6);
             let image = gtk::Image::new();
             image.set_widget_name("jwm-files-grid-icon");
+            image.set_halign(gtk::Align::Center);
             tile.append(&image);
             let label = gtk::Label::new(None);
             label.set_wrap(true);

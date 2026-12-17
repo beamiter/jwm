@@ -1,68 +1,243 @@
-.jwm-browser #jwm-files-toolbar {
-    background-color: @theme_bg_color;
-    padding: 5px 8px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .12);
+/* ============================================================================
+ * JWM Files — Tactile Spatial Design System (GTK 4.6+ Adaptive Light & Dark)
+ * Combines multi-tier tonal surface elevation with crisp optical hairlines,
+ * emphasized motion curves, and desktop-precision information density.
+ * ============================================================================ */
+
+@define-color jwm_canvas @theme_base_color;
+@define-color jwm_chrome mix(@theme_bg_color, @theme_base_color, 0.28);
+@define-color jwm_sidebar_bg mix(@theme_bg_color, @theme_base_color, 0.16);
+@define-color jwm_surface_low mix(@theme_bg_color, @theme_base_color, 0.44);
+@define-color jwm_surface_card mix(@theme_bg_color, @theme_base_color, 0.72);
+@define-color jwm_surface_high mix(@theme_bg_color, @theme_base_color, 0.88);
+@define-color jwm_hairline alpha(@theme_fg_color, 0.085);
+@define-color jwm_hairline_strong alpha(@theme_fg_color, 0.14);
+@define-color jwm_hover alpha(@theme_fg_color, 0.065);
+@define-color jwm_active alpha(@theme_fg_color, 0.115);
+@define-color jwm_accent @theme_selected_bg_color;
+@define-color jwm_accent_soft alpha(@theme_selected_bg_color, 0.14);
+@define-color jwm_accent_med alpha(@theme_selected_bg_color, 0.21);
+@define-color jwm_accent_ring alpha(@theme_selected_bg_color, 0.42);
+@define-color jwm_accent_strong alpha(@theme_selected_bg_color, 0.72);
+
+/* Global Window Canvas & Scrollbar Refinement */
+.jwm-browser {
+    background-color: @jwm_canvas;
 }
+
+.jwm-browser paned > separator {
+    min-width: 1px;
+    min-height: 1px;
+    background-color: @jwm_hairline;
+    transition: background-color 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser paned > separator:hover {
+    background-color: @jwm_accent_ring;
+}
+
+.jwm-browser scrollbar slider {
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 99px;
+    background-color: alpha(@theme_fg_color, 0.18);
+    transition: background-color 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser scrollbar slider:hover {
+    background-color: alpha(@theme_fg_color, 0.34);
+}
+.jwm-browser scrollbar slider:active {
+    background-color: @jwm_accent_strong;
+}
+
+/* ============================================================================
+ * 1. Top Navigation Chrome & Sculpted Location Omnibox
+ * ============================================================================ */
+.jwm-browser #jwm-files-toolbar {
+    background-color: @jwm_chrome;
+    padding: 7px 10px;
+    border-bottom: 1px solid @jwm_hairline;
+    box-shadow: inset 0 1px 0 alpha(white, 0.06);
+}
+
+/* De-boxed quiet chrome buttons: reveal soft tonal capsule on hover/active */
 .jwm-browser #jwm-files-toolbar button,
 .jwm-browser #jwm-files-toolbar menubutton > button {
-    border-radius: 6px;
-    padding-left: 6px;
-    padding-right: 6px;
-    min-width: 24px;
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    box-shadow: none;
+    border-radius: 9px;
+    min-height: 30px;
+    min-width: 28px;
+    padding: 2px 6px;
+    color: alpha(@theme_fg_color, 0.88);
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                border-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 150ms cubic-bezier(0.2, 0, 0, 1),
+                color 130ms cubic-bezier(0.2, 0, 0, 1);
 }
+.jwm-browser #jwm-files-toolbar button:hover,
+.jwm-browser #jwm-files-toolbar menubutton > button:hover {
+    background-color: @jwm_hover;
+    color: @theme_text_color;
+}
+.jwm-browser #jwm-files-toolbar button:active,
+.jwm-browser #jwm-files-toolbar menubutton > button:active {
+    background-color: @jwm_active;
+}
+.jwm-browser #jwm-files-toolbar button:disabled,
+.jwm-browser #jwm-files-toolbar menubutton > button:disabled {
+    opacity: 0.36;
+}
+
+/* Grouped tonal capsules instead of heavy GTK linked box borders */
+.jwm-browser #jwm-files-toolbar .jwm-toolbar-group {
+    background-color: alpha(@theme_fg_color, 0.042);
+    border-radius: 11px;
+    padding: 2px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, 0.055);
+}
+.jwm-browser #jwm-files-toolbar .jwm-toolbar-group button {
+    border-radius: 8px;
+    min-height: 26px;
+    min-width: 28px;
+    padding: 2px 7px;
+}
+
+/* Active toggle pills: M3 tonal accent container + subtle specular border */
 .jwm-browser #jwm-files-sidebar-toggle:checked,
 .jwm-browser #jwm-files-inspector-toggle:checked,
 .jwm-browser #jwm-files-dual-pane-toggle:checked {
-    background-color: alpha(@theme_selected_bg_color, .18);
+    background-color: @jwm_accent_soft;
     background-image: none;
     color: @theme_text_color;
-    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .35);
+    border-color: transparent;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring,
+                0 1px 2px alpha(black, 0.06);
 }
+.jwm-browser #jwm-files-sidebar-toggle:checked:hover,
+.jwm-browser #jwm-files-inspector-toggle:checked:hover,
+.jwm-browser #jwm-files-dual-pane-toggle:checked:hover {
+    background-color: @jwm_accent_med;
+}
+
+/* Knowledge CTA pill: distinct inviting tonal tint */
+.jwm-browser #jwm-files-toolbar #jwm-files-knowledge-button {
+    background-color: alpha(@theme_selected_bg_color, 0.13);
+    color: @theme_text_color;
+    font-weight: 600;
+    padding-left: 11px;
+    padding-right: 11px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.28);
+}
+.jwm-browser #jwm-files-toolbar #jwm-files-knowledge-button:hover {
+    background-color: alpha(@theme_selected_bg_color, 0.22);
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
+}
+
+/* Sculpted Floating Location Omnibox */
 .jwm-browser #jwm-files-location-bar {
-    background-color: @theme_base_color;
-    border-radius: 8px;
-    padding: 1px 4px;
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .16);
-    transition: box-shadow 120ms ease-out;
+    background-color: @jwm_canvas;
+    border-radius: 11px;
+    padding: 2px 5px;
+    min-height: 32px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 2px alpha(black, 0.045);
+    transition: box-shadow 150ms cubic-bezier(0.2, 0, 0, 1),
+                background-color 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser #jwm-files-location-bar:hover {
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, 0.2),
+                0 1px 3px alpha(black, 0.06);
 }
 .jwm-browser #jwm-files-location-bar:focus-within {
-    box-shadow: inset 0 0 0 1.5px alpha(@theme_selected_bg_color, .72);
+    box-shadow: inset 0 0 0 1.5px @jwm_accent_strong,
+                0 0 0 3px alpha(@theme_selected_bg_color, 0.14);
+}
+.jwm-browser #jwm-files-location-bar entry {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    min-height: 28px;
+    padding: 0 8px;
+}
+.jwm-browser #jwm-files-location-bar button,
+.jwm-browser #jwm-files-location-bar menubutton > button {
+    min-height: 26px;
+    min-width: 24px;
+    padding: 1px 7px;
+    border-radius: 7px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+.jwm-browser #jwm-files-location-bar button:hover,
+.jwm-browser #jwm-files-location-bar menubutton > button:hover {
+    background-color: @jwm_hover;
+}
+.jwm-browser #jwm-files-location-bar .jwm-crumb-sep {
+    opacity: 0.42;
+    font-size: 0.92em;
+    margin: 0 1px;
 }
 .jwm-browser #jwm-files-location-bar .jwm-current-crumb {
     color: @theme_text_color;
-    font-weight: 600;
+    font-weight: 700;
+    background-color: alpha(@theme_fg_color, 0.055);
 }
+.jwm-browser #jwm-files-location-bar .jwm-current-crumb:hover {
+    background-color: alpha(@theme_fg_color, 0.1);
+}
+.jwm-browser #jwm-files-location-bar .jwm-copy-confirmed {
+    background-color: alpha(#2f9e66, 0.16);
+    color: mix(@theme_fg_color, #278f5a, 0.85);
+}
+
+/* ============================================================================
+ * 2. Elevated Browser-Grade Tab Strip
+ * ============================================================================ */
 .jwm-browser #jwm-files-tab-bar {
-    background-color: mix(@theme_bg_color, @theme_base_color, .18);
-    padding: 4px 2px 4px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .1);
+    background-color: @jwm_sidebar_bg;
+    padding: 5px 8px;
+    border-bottom: 1px solid @jwm_hairline;
 }
 .jwm-browser .jwm-tab-item {
-    border-radius: 7px;
-    padding: 0 2px 0 0;
-    transition: background-color 120ms ease-out;
+    border-radius: 9px;
+    padding: 0 3px 0 0;
+    margin: 0 1px;
+    background-color: transparent;
+    transition: background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-tab-item:hover {
-    background-color: alpha(@theme_fg_color, .06);
+    background-color: @jwm_hover;
 }
 .jwm-browser .jwm-tab-item.jwm-tab-item-active {
-    background-color: alpha(@theme_selected_bg_color, .15);
-    box-shadow: inset 0 -2px @theme_selected_bg_color,
-                inset 0 0 0 1px alpha(@theme_selected_bg_color, .22);
+    background-color: @jwm_canvas;
+    box-shadow: 0 2px 5px alpha(black, 0.08),
+                inset 0 0 0 1px @jwm_hairline_strong,
+                inset 0 -2px 0 @jwm_accent;
 }
 .jwm-browser .jwm-tab-item.jwm-tab-item-active:hover {
-    background-color: alpha(@theme_selected_bg_color, .21);
+    background-color: @jwm_canvas;
+    box-shadow: 0 2px 6px alpha(black, 0.1),
+                inset 0 0 0 1px alpha(@theme_fg_color, 0.18),
+                inset 0 -2px 0 @jwm_accent;
 }
 .jwm-browser .jwm-tab {
-    padding: 3px 8px;
-    border-radius: 6px;
+    padding: 4px 9px;
+    border-radius: 8px;
     background-color: transparent;
     background-image: none;
     border-color: transparent;
     box-shadow: none;
+    color: alpha(@theme_fg_color, 0.76);
 }
 .jwm-browser .jwm-tab:hover {
     background-color: transparent;
+    color: @theme_text_color;
 }
 .jwm-browser .jwm-tab.jwm-tab-active {
     background-color: transparent;
@@ -77,7 +252,8 @@
     background-color: transparent;
 }
 .jwm-browser .jwm-tab-pin-icon {
-    opacity: .72;
+    opacity: 0.78;
+    color: @jwm_accent;
 }
 .jwm-browser .jwm-tab-close {
     min-width: 20px;
@@ -85,629 +261,1320 @@
     padding: 1px;
     margin-right: 2px;
     border-radius: 99px;
-    opacity: .62;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    opacity: 0.45;
+    transition: opacity 120ms cubic-bezier(0.2, 0, 0, 1),
+                background-color 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-tab-item:hover .jwm-tab-close,
+.jwm-browser .jwm-tab-item.jwm-tab-item-active .jwm-tab-close {
+    opacity: 0.72;
 }
 .jwm-browser .jwm-tab-close:hover {
     opacity: 1.0;
-    background-color: alpha(@theme_fg_color, .14);
+    background-color: alpha(@theme_fg_color, 0.13);
 }
 .jwm-browser .jwm-tab-control {
-    border-radius: 6px;
+    border-radius: 8px;
+    min-width: 28px;
+    min-height: 26px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1);
 }
+.jwm-browser .jwm-tab-control:hover {
+    background-color: @jwm_hover;
+}
+
+/* ============================================================================
+ * 3. Folder Find & Tonal Filter Chips Bar
+ * ============================================================================ */
 .jwm-browser .jwm-folder-search {
-    background-color: mix(@theme_bg_color, @theme_base_color, .38);
-    padding: 6px 10px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .11);
+    background-color: @jwm_surface_low;
+    padding: 8px 12px;
+    border-bottom: 1px solid @jwm_hairline;
+}
+.jwm-browser .jwm-folder-search entry {
+    background-color: @jwm_canvas;
+    border-radius: 10px;
+    min-height: 32px;
+    padding: 0 8px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong;
+    border: none;
+    transition: box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-folder-search entry:focus-within {
+    box-shadow: inset 0 0 0 1.5px @jwm_accent_strong,
+                0 0 0 3px alpha(@theme_selected_bg_color, 0.13);
+}
+.jwm-browser .jwm-folder-search button {
+    border-radius: 9px;
+    background-color: alpha(@theme_fg_color, 0.055);
+    background-image: none;
+    border: 1px solid transparent;
+    box-shadow: none;
+    min-height: 28px;
+    padding: 2px 10px;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                border-color 130ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-folder-search button:hover {
+    background-color: alpha(@theme_fg_color, 0.11);
+}
+.jwm-browser .jwm-folder-search button.flat:not(.jwm-filter-chip) {
+    background-color: transparent;
+}
+.jwm-browser .jwm-folder-search button.flat:not(.jwm-filter-chip):hover {
+    background-color: @jwm_hover;
+}
+.jwm-browser .jwm-folder-search .linked button {
+    border-radius: 8px;
+    padding: 2px 7px;
+    border-color: @jwm_hairline;
 }
 .jwm-browser .jwm-filter-chips {
-    padding-top: 2px;
+    padding-top: 4px;
 }
 .jwm-browser .jwm-filter-chip {
-    min-height: 22px;
-    padding: 2px 9px;
+    min-height: 25px;
+    padding: 2px 11px;
     border-radius: 99px;
-    font-size: .88em;
-    background-color: alpha(@theme_fg_color, .06);
+    font-size: 0.88em;
+    background-color: alpha(@theme_fg_color, 0.055);
+    background-image: none;
     border: 1px solid transparent;
-    transition: background-color 110ms ease-out;
+    box-shadow: none;
+    color: alpha(@theme_fg_color, 0.85);
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                border-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 140ms cubic-bezier(0.2, 0, 0, 1),
+                color 130ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-filter-chip:hover {
-    background-color: alpha(@theme_fg_color, .11);
+    background-color: alpha(@theme_fg_color, 0.11);
+    color: @theme_text_color;
 }
 .jwm-browser .jwm-filter-chip:checked {
-    background-color: alpha(@theme_selected_bg_color, .2);
-    border-color: alpha(@theme_selected_bg_color, .45);
+    background-color: @jwm_accent_soft;
+    border-color: @jwm_accent_ring;
+    box-shadow: 0 1px 2px alpha(black, 0.05);
     color: @theme_text_color;
     font-weight: 600;
 }
 .jwm-browser .jwm-filter-mode-toggle {
-    min-height: 24px;
-    padding: 2px 9px;
-    border-radius: 6px;
-    font-size: .9em;
+    min-height: 28px;
+    padding: 2px 11px;
+    border-radius: 9px;
+    font-size: 0.9em;
+    background-color: alpha(@theme_fg_color, 0.055);
+    background-image: none;
+    border: 1px solid transparent;
+    box-shadow: none;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-filter-mode-toggle:hover {
+    background-color: alpha(@theme_fg_color, 0.1);
 }
 .jwm-browser .jwm-filter-mode-toggle:checked {
-    background-color: alpha(@theme_selected_bg_color, .2);
-    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .42);
+    background-color: @jwm_accent_soft;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
     color: @theme_text_color;
     font-weight: 600;
 }
 .jwm-browser .jwm-find-status {
-    padding: 2px 8px;
-    border-radius: 5px;
-    font-size: .9em;
+    padding: 3px 10px;
+    border-radius: 99px;
+    font-size: 0.86em;
+    background-color: alpha(@theme_fg_color, 0.045);
+    color: alpha(@theme_fg_color, 0.78);
 }
 .jwm-browser .jwm-find-empty {
-    background-color: alpha(#d05848, .16);
-    color: mix(@theme_fg_color, #c24234, .78);
-    font-weight: bold;
+    background-color: alpha(#d05848, 0.16);
+    color: mix(@theme_fg_color, #c24234, 0.8);
+    font-weight: 600;
 }
+
+/* ============================================================================
+ * 4. Sidebar Navigation Rail (Material 3+ Capsule Indicators)
+ * ============================================================================ */
 .jwm-browser .jwm-sidebar {
-    background-color: mix(@theme_bg_color, @theme_base_color, .26);
-    padding: 10px 8px 8px;
-    border-right: 1px solid alpha(@theme_fg_color, .09);
+    background-color: @jwm_sidebar_bg;
+    padding: 12px 10px 10px;
+    border-right: 1px solid @jwm_hairline;
 }
 .jwm-browser .jwm-sidebar list,
 .jwm-browser .jwm-sidebar listview {
     background-color: transparent;
 }
 .jwm-browser .jwm-section-title {
-    font-size: .84em;
+    font-size: 0.79em;
     font-weight: 700;
-    letter-spacing: .03em;
-    opacity: .72;
-    margin: 6px 8px 4px;
+    letter-spacing: 0.06em;
+    opacity: 0.62;
+    margin: 8px 10px 4px;
 }
 .jwm-browser .jwm-sidebar .navigation-sidebar {
     padding: 0;
 }
 .jwm-browser .jwm-sidebar .navigation-sidebar row {
-    min-height: 26px;
-    margin: 1px 0;
-    padding: 5px 10px;
-    border-radius: 7px;
-    transition: background-color 110ms ease-out;
+    min-height: 30px;
+    margin: 2px 0;
+    padding: 6px 12px;
+    border-radius: 10px;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-sidebar .navigation-sidebar row:hover {
-    background-color: alpha(@theme_fg_color, .06);
+    background-color: @jwm_hover;
 }
 .jwm-browser .jwm-sidebar row.jwm-current-place {
-    background-color: alpha(@theme_selected_bg_color, .17);
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
     font-weight: 600;
-    box-shadow: inset 3px 0 @theme_selected_bg_color;
+    box-shadow: inset 3px 0 0 @jwm_accent,
+                inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.2);
+}
+.jwm-browser .jwm-sidebar row.jwm-current-place:hover {
+    background-color: @jwm_accent_med;
 }
 .jwm-browser .jwm-sidebar .jwm-sidebar-action {
-    min-height: 26px;
-    margin: 2px 0 0;
-    padding: 5px 10px;
-    border-radius: 7px;
+    min-height: 30px;
+    margin: 2px 0;
+    padding: 5px 12px;
+    border-radius: 10px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-sidebar .jwm-sidebar-action:hover {
-    background-color: alpha(@theme_fg_color, .07);
+    background-color: @jwm_hover;
 }
 .jwm-browser .jwm-sidebar expander > title {
-    padding: 5px 6px;
-    border-radius: 7px;
+    padding: 6px 8px;
+    border-radius: 9px;
+    font-weight: 600;
+    font-size: 0.92em;
+    color: alpha(@theme_fg_color, 0.8);
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-sidebar expander > title:hover {
-    background-color: alpha(@theme_fg_color, .07);
+    background-color: @jwm_hover;
+    color: @theme_text_color;
 }
 .jwm-browser .jwm-sidebar separator {
-    margin: 6px 4px;
+    margin: 8px 6px;
+    background-color: @jwm_hairline;
 }
+/* Semantic Sidebar Place Icon Accents */
+.jwm-browser .jwm-place-home { color: mix(@theme_fg_color, #3b82d6, 0.85); }
+.jwm-browser .jwm-place-desktop { color: mix(@theme_fg_color, #5a6fd6, 0.85); }
+.jwm-browser .jwm-place-documents { color: mix(@theme_fg_color, #d45b4e, 0.85); }
+.jwm-browser .jwm-place-downloads { color: mix(@theme_fg_color, #2f9e66, 0.85); }
+.jwm-browser .jwm-place-pictures { color: mix(@theme_fg_color, #9564d1, 0.85); }
+.jwm-browser .jwm-place-music { color: mix(@theme_fg_color, #d95686, 0.85); }
+.jwm-browser .jwm-place-videos { color: mix(@theme_fg_color, #d98926, 0.85); }
+.jwm-browser .jwm-place-drive { color: mix(@theme_fg_color, #4a7ec7, 0.8); }
+.jwm-browser .jwm-place-trash { color: mix(@theme_fg_color, #c9584d, 0.78); }
+
+/* ============================================================================
+ * 5. Main Listing — Floating Tactile Rows & Spatial Grid Cards
+ * ============================================================================ */
 .jwm-browser .jwm-list-headings {
-    background-color: alpha(@theme_fg_color, .035);
-    border-bottom: 1px solid alpha(@theme_fg_color, .1);
-    padding: 1px 0;
+    background-color: @jwm_chrome;
+    border-bottom: 1px solid @jwm_hairline;
+    padding: 3px 12px;
+}
+.jwm-browser .jwm-list-headings button {
+    border-radius: 7px;
+    padding: 2px 6px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-list-headings button:hover {
+    background-color: @jwm_hover;
+}
+.jwm-browser .jwm-list-headings .heading {
+    font-size: 0.85em;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    opacity: 0.68;
+}
+.jwm-browser .jwm-list-headings button.jwm-sort-active {
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
+}
+.jwm-browser .jwm-list-headings button.jwm-sort-active .heading {
+    opacity: 1.0;
+    color: @theme_text_color;
+}
+.jwm-browser .jwm-list-headings button.jwm-sort-active image {
+    color: @jwm_accent;
+}
+.jwm-browser .jwm-kind-badge {
+    padding: 2px 0;
+    border-radius: 99px;
+    background-color: alpha(@theme_fg_color, 0.055);
+    color: alpha(@theme_fg_color, 0.76);
+}
+.jwm-browser #jwm-files-list > row:selected .jwm-kind-badge {
+    background-color: alpha(@theme_selected_bg_color, 0.16);
+    color: @theme_text_color;
+}
+
+.jwm-browser #jwm-files-list,
+.jwm-browser #jwm-files-comparison-list {
+    background-color: @jwm_canvas;
+    padding: 6px 0;
 }
 .jwm-browser #jwm-files-list > row,
 .jwm-browser #jwm-files-comparison-list > row {
-    box-shadow: inset 0 -1px alpha(@theme_fg_color, .055);
-}
-.jwm-browser #jwm-files-grid {
-    padding: 6px;
-}
-.jwm-browser #jwm-files-grid > child {
+    margin: 1px 8px;
+    padding: 1px 4px;
     border-radius: 10px;
-    padding: 2px;
-    transition: background-color 110ms ease-out;
+    box-shadow: none;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser #jwm-files-list > row:hover,
-.jwm-browser #jwm-files-comparison-list > row:hover,
-.jwm-browser #jwm-files-grid > child:hover {
-    background-color: alpha(@theme_fg_color, .06);
+.jwm-browser #jwm-files-comparison-list > row:hover {
+    background-color: @jwm_hover;
 }
 .jwm-browser #jwm-files-list > row:selected,
-.jwm-browser #jwm-files-comparison-list > row:selected,
-.jwm-browser #jwm-files-grid > child:selected {
-    background-color: alpha(@theme_selected_bg_color, .18);
+.jwm-browser #jwm-files-comparison-list > row:selected {
+    background-color: @jwm_accent_soft;
     color: @theme_text_color;
+    box-shadow: inset 3px 0 0 @jwm_accent;
 }
 .jwm-browser #jwm-files-list > row:selected:focus,
-.jwm-browser #jwm-files-comparison-list > row:selected:focus,
-.jwm-browser #jwm-files-grid > child:selected:focus {
-    background-color: alpha(@theme_selected_bg_color, .26);
-    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .38);
+.jwm-browser #jwm-files-comparison-list > row:selected:focus {
+    background-color: @jwm_accent_med;
+    box-shadow: inset 3px 0 0 @jwm_accent,
+                inset 0 0 0 1px @jwm_accent_ring;
 }
+
+/* Spatial Grid Cards */
+.jwm-browser #jwm-files-grid {
+    background-color: @jwm_canvas;
+    padding: 12px;
+}
+.jwm-browser #jwm-files-grid > child {
+    border-radius: 14px;
+    padding: 6px 4px;
+    margin: 4px;
+    background-color: transparent;
+    box-shadow: inset 0 0 0 1px transparent;
+    transition: background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser #jwm-files-grid > child:hover {
+    background-color: alpha(@theme_fg_color, 0.048);
+    box-shadow: inset 0 0 0 1px @jwm_hairline,
+                0 2px 6px alpha(black, 0.05);
+}
+.jwm-browser #jwm-files-grid > child:selected {
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
+    box-shadow: inset 0 0 0 1.5px @jwm_accent_ring,
+                0 2px 8px alpha(@theme_selected_bg_color, 0.14);
+}
+.jwm-browser #jwm-files-grid > child:selected:focus {
+    background-color: @jwm_accent_med;
+    box-shadow: inset 0 0 0 1.5px @jwm_accent_strong,
+                0 3px 10px alpha(@theme_selected_bg_color, 0.2);
+}
+
+/* Tactile Icon Squircle Badges & Gallery Thumbnail Frames */
+.jwm-browser #jwm-files-list .jwm-file-icon,
+.jwm-browser #jwm-files-comparison-list .jwm-file-icon {
+    padding: 4px;
+    border-radius: 8px;
+    background-color: alpha(@theme_fg_color, 0.06);
+}
+.jwm-browser #jwm-files-grid .jwm-file-icon:not(.jwm-has-thumbnail) {
+    padding: 8px;
+    border-radius: 14px;
+    background-color: alpha(@theme_fg_color, 0.055);
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, 0.05);
+}
+.jwm-browser #jwm-files-grid .jwm-file-icon.jwm-has-thumbnail {
+    padding: 0;
+    border-radius: 10px;
+    background-color: transparent;
+    box-shadow: 0 2px 8px alpha(black, 0.16),
+                inset 0 0 0 1px @jwm_hairline_strong;
+}
+
+/* Preserve semantic file-kind color identity + tonal squircle wash */
+.jwm-browser .jwm-kind-folder { color: mix(@theme_fg_color, #3b82d6, 0.85); }
+.jwm-browser .jwm-kind-archive { color: mix(@theme_fg_color, #c28529, 0.85); }
+.jwm-browser .jwm-kind-sheet { color: mix(@theme_fg_color, #2f966a, 0.85); }
+.jwm-browser .jwm-kind-code { color: mix(@theme_fg_color, #23989e, 0.86); }
+.jwm-browser .jwm-kind-document { color: mix(@theme_fg_color, #cf5448, 0.85); }
+.jwm-browser .jwm-kind-slides { color: mix(@theme_fg_color, #d4792c, 0.85); }
+.jwm-browser .jwm-kind-font { color: mix(@theme_fg_color, #6873c4, 0.84); }
+.jwm-browser .jwm-kind-link { color: mix(@theme_fg_color, #5882d4, 0.85); }
+.jwm-browser .jwm-kind-image,
+.jwm-browser .jwm-kind-video,
+.jwm-browser .jwm-kind-audio { color: mix(@theme_fg_color, #9568c7, 0.84); }
+.jwm-browser .jwm-kind-file { color: alpha(@theme_fg_color, 0.74); }
+
+.jwm-browser #jwm-files-list .jwm-kind-folder,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-folder,
+.jwm-browser #jwm-files-grid .jwm-kind-folder:not(.jwm-has-thumbnail) {
+    background-color: alpha(#3b82d6, 0.12);
+}
+.jwm-browser #jwm-files-list .jwm-kind-archive,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-archive,
+.jwm-browser #jwm-files-grid .jwm-kind-archive:not(.jwm-has-thumbnail) {
+    background-color: alpha(#c28529, 0.13);
+}
+.jwm-browser #jwm-files-list .jwm-kind-sheet,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-sheet,
+.jwm-browser #jwm-files-grid .jwm-kind-sheet:not(.jwm-has-thumbnail) {
+    background-color: alpha(#2f966a, 0.13);
+}
+.jwm-browser #jwm-files-list .jwm-kind-code,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-code,
+.jwm-browser #jwm-files-grid .jwm-kind-code:not(.jwm-has-thumbnail) {
+    background-color: alpha(#23989e, 0.13);
+}
+.jwm-browser #jwm-files-list .jwm-kind-document,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-document,
+.jwm-browser #jwm-files-grid .jwm-kind-document:not(.jwm-has-thumbnail) {
+    background-color: alpha(#cf5448, 0.13);
+}
+.jwm-browser #jwm-files-list .jwm-kind-slides,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-slides,
+.jwm-browser #jwm-files-grid .jwm-kind-slides:not(.jwm-has-thumbnail) {
+    background-color: alpha(#d4792c, 0.13);
+}
+.jwm-browser #jwm-files-list .jwm-kind-font,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-font,
+.jwm-browser #jwm-files-grid .jwm-kind-font:not(.jwm-has-thumbnail) {
+    background-color: alpha(#6873c4, 0.13);
+}
+.jwm-browser #jwm-files-list .jwm-kind-link,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-link,
+.jwm-browser #jwm-files-grid .jwm-kind-link:not(.jwm-has-thumbnail) {
+    background-color: alpha(#5882d4, 0.13);
+}
+.jwm-browser #jwm-files-list .jwm-kind-image,
+.jwm-browser #jwm-files-list .jwm-kind-video,
+.jwm-browser #jwm-files-list .jwm-kind-audio,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-image,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-video,
+.jwm-browser #jwm-files-comparison-list .jwm-kind-audio,
+.jwm-browser #jwm-files-grid .jwm-kind-image:not(.jwm-has-thumbnail),
+.jwm-browser #jwm-files-grid .jwm-kind-video:not(.jwm-has-thumbnail),
+.jwm-browser #jwm-files-grid .jwm-kind-audio:not(.jwm-has-thumbnail) {
+    background-color: alpha(#9568c7, 0.13);
+}
+
 .jwm-browser .jwm-entry-hidden {
-    opacity: .64;
+    opacity: 0.62;
 }
 .jwm-browser .jwm-entry-symlink label {
     font-style: italic;
 }
 .jwm-browser .jwm-entry-cut {
-    opacity: .42;
+    opacity: 0.4;
 }
 .jwm-browser .jwm-numeric {
     font-feature-settings: "tnum";
 }
+
+/* Empty Folder Sculpted Hero Card */
+.jwm-browser .jwm-empty-card {
+    background-color: @jwm_surface_card;
+    border-radius: 20px;
+    padding: 28px 34px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 6px 20px alpha(black, 0.06);
+}
+.jwm-browser .jwm-empty-icon-badge {
+    background-color: @jwm_accent_soft;
+    color: @jwm_accent;
+    border-radius: 99px;
+    padding: 16px;
+    margin-bottom: 4px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.22);
+}
+.jwm-browser .jwm-empty-card button {
+    border-radius: 99px;
+    padding: 5px 16px;
+    min-height: 32px;
+}
+
+/* ============================================================================
+ * 6. Density Presets (Compact / Comfortable / Spacious)
+ * ============================================================================ */
+.jwm-browser.jwm-density-compact #jwm-files-toolbar {
+    padding: 4px 8px;
+}
+.jwm-browser.jwm-density-compact .jwm-list-headings {
+    padding: 2px 9px;
+}
+.jwm-browser.jwm-density-compact #jwm-files-list > row,
+.jwm-browser.jwm-density-compact #jwm-files-comparison-list > row {
+    margin: 0 6px;
+    padding: 0 3px;
+    border-radius: 7px;
+}
+.jwm-browser.jwm-density-compact .jwm-file-row label {
+    margin-top: 2px;
+    margin-bottom: 2px;
+}
+.jwm-browser.jwm-density-compact .jwm-sidebar .navigation-sidebar row {
+    min-height: 24px;
+    padding: 3px 10px;
+    margin: 1px 0;
+}
+
+.jwm-browser.jwm-density-spacious #jwm-files-toolbar {
+    padding: 9px 12px;
+}
+.jwm-browser.jwm-density-spacious .jwm-list-headings {
+    padding: 4px 16px;
+}
+.jwm-browser.jwm-density-spacious #jwm-files-list > row,
+.jwm-browser.jwm-density-spacious #jwm-files-comparison-list > row {
+    margin: 3px 10px;
+    padding: 4px 6px;
+    border-radius: 12px;
+}
+.jwm-browser.jwm-density-spacious #jwm-files-grid > child {
+    padding: 10px 8px;
+    margin: 6px;
+    border-radius: 16px;
+}
+.jwm-browser.jwm-density-spacious .jwm-sidebar .navigation-sidebar row {
+    min-height: 36px;
+    padding: 8px 13px;
+    margin: 3px 0;
+}
+
+/* ============================================================================
+ * 7. Status Footer, Contextual Selection Quick-Actions & Banners
+ * ============================================================================ */
 .jwm-browser .jwm-footer {
-    background-color: @theme_bg_color;
-    border-top: 1px solid alpha(@theme_fg_color, .12);
+    background-color: @jwm_chrome;
+    border-top: 1px solid @jwm_hairline;
 }
 .jwm-browser .jwm-directory-status {
-    padding: 5px 12px;
+    padding: 6px 12px;
+    font-size: 0.92em;
 }
 .jwm-browser .jwm-disk-space {
-    font-size: .9em;
-    padding: 2px 8px;
+    font-size: 0.88em;
+    padding: 3px 10px;
     border-radius: 99px;
-    background-color: alpha(@theme_fg_color, .06);
-    transition: background-color 110ms ease-out;
+    background-color: alpha(@theme_fg_color, 0.055);
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-disk-space:hover {
-    background-color: alpha(@theme_selected_bg_color, .14);
+    background-color: @jwm_accent_soft;
 }
 .jwm-browser .jwm-disk-space-low {
-    color: mix(@theme_fg_color, #c94034, .82);
-    background-color: alpha(#c94034, .14);
+    color: mix(@theme_fg_color, #cf4638, 0.84);
+    background-color: alpha(#cf4638, 0.13);
     font-weight: 600;
 }
+.jwm-browser #jwm-files-selection-summary {
+    border-radius: 99px;
+    padding: 3px 11px;
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
+    font-weight: 600;
+    font-size: 0.88em;
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.24);
+}
+
+/* Contextual Selection Quick-Action Pill */
+.jwm-browser .jwm-selection-quick-bar {
+    background-color: @jwm_surface_card;
+    border-radius: 99px;
+    padding: 2px 4px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 3px alpha(black, 0.06);
+}
+.jwm-browser .jwm-selection-quick-bar button {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1),
+                color 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-selection-quick-bar button:hover {
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
+}
+.jwm-browser .jwm-selection-quick-bar button.jwm-quick-danger:hover {
+    background-color: alpha(#cf4638, 0.16);
+    color: mix(@theme_fg_color, #cf4638, 0.85);
+}
+
+/* Footer Segmented View Switcher */
+.jwm-browser #jwm-files-footer-view-switcher {
+    background-color: alpha(@theme_fg_color, 0.05);
+    border-radius: 10px;
+    padding: 2px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
+}
+.jwm-browser #jwm-files-footer-view-switcher togglebutton {
+    min-width: 28px;
+    min-height: 24px;
+    padding: 1px 7px;
+    border-radius: 7px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 130ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser #jwm-files-footer-view-switcher togglebutton:hover {
+    background-color: @jwm_hover;
+}
+.jwm-browser #jwm-files-footer-view-switcher togglebutton:checked {
+    background-color: @jwm_canvas;
+    color: @jwm_accent;
+    box-shadow: 0 1px 2px alpha(black, 0.1),
+                inset 0 0 0 1px @jwm_hairline_strong;
+}
+
+/* View Popover Segmented Controls */
+.jwm-view-popover-section {
+    padding: 2px 0;
+}
+.jwm-segmented-control {
+    background-color: alpha(@theme_fg_color, 0.055);
+    border-radius: 10px;
+    padding: 2px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
+}
+.jwm-segmented-control togglebutton,
+.jwm-segmented-control button {
+    min-height: 26px;
+    padding: 2px 9px;
+    border-radius: 8px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    font-size: 0.9em;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 130ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-segmented-control togglebutton:hover,
+.jwm-segmented-control button:hover {
+    background-color: @jwm_hover;
+}
+.jwm-segmented-control togglebutton:checked {
+    background-color: @jwm_canvas;
+    color: @theme_text_color;
+    font-weight: 600;
+    box-shadow: 0 1px 2px alpha(black, 0.1),
+                inset 0 0 0 1px @jwm_hairline_strong;
+}
+
 .jwm-browser .jwm-zoom-bar {
     padding-top: 2px;
 }
 .jwm-browser .jwm-crumb-popover {
-    padding: 2px;
+    padding: 4px;
 }
-.jwm-browser #jwm-files-selection-summary {
-    border-radius: 99px;
-    padding: 2px 9px;
-    background-color: alpha(@theme_selected_bg_color, .14);
-    font-size: .9em;
-}
-.jwm-browser .jwm-operation-banner {
-    margin: 0 12px 6px;
-    padding: 5px 8px 5px 12px;
+.jwm-browser .jwm-crumb-popover button {
     border-radius: 7px;
-    background-color: alpha(@theme_selected_bg_color, .1);
-    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .22);
+}
+
+.jwm-browser .jwm-operation-banner {
+    margin: 0 12px 8px;
+    padding: 6px 10px 6px 14px;
+    border-radius: 11px;
+    background-color: @jwm_accent_soft;
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.28),
+                0 2px 6px alpha(black, 0.05);
 }
 .jwm-browser .jwm-banner-dismiss {
-    min-width: 22px;
-    min-height: 22px;
+    min-width: 24px;
+    min-height: 24px;
     padding: 2px;
-    border-radius: 5px;
+    border-radius: 99px;
 }
+
 .jwm-browser .jwm-drop-handle {
-    padding: 3px 9px;
-    border: 1px dashed alpha(@theme_fg_color, .26);
-    border-radius: 6px;
-    font-size: .88em;
+    padding: 3px 10px;
+    border: 1px dashed alpha(@theme_fg_color, 0.18);
+    border-radius: 99px;
+    font-size: 0.84em;
+    color: alpha(@theme_fg_color, 0.68);
+    background-color: transparent;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                border-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                color 130ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-drop-handle:hover {
+    border-color: alpha(@theme_fg_color, 0.34);
+    color: @theme_text_color;
 }
 .jwm-browser .jwm-drop-handle:drop(active) {
-    background-color: alpha(@theme_selected_bg_color, .2);
-    border-color: @theme_selected_bg_color;
+    background-color: @jwm_accent_med;
+    border-style: solid;
+    border-color: @jwm_accent;
+    color: @theme_text_color;
 }
 .jwm-browser .jwm-file-row:drop(active),
 .jwm-browser .jwm-file-tile:drop(active) {
-    background-color: alpha(@theme_selected_bg_color, .22);
-    box-shadow: inset 0 0 0 2px @theme_selected_bg_color;
-    border-radius: 6px;
+    background-color: @jwm_accent_med;
+    box-shadow: inset 0 0 0 2px @jwm_accent;
+    border-radius: 10px;
 }
 .jwm-file-drag-preview {
-    background-color: @theme_bg_color;
-    color: @theme_fg_color;
-    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .65);
-    border-radius: 8px;
-    padding: 6px 10px;
+    background-color: @jwm_canvas;
+    color: @theme_text_color;
+    box-shadow: inset 0 0 0 1.5px @jwm_accent_strong,
+                0 6px 18px alpha(black, 0.18);
+    border-radius: 12px;
+    padding: 7px 12px;
 }
 .jwm-browser .jwm-dialog-hint {
-    font-size: .92em;
-    color: alpha(@theme_fg_color, .75);
+    font-size: 0.9em;
+    color: alpha(@theme_fg_color, 0.72);
 }
 .jwm-browser .jwm-hint-warning {
-    color: mix(@theme_fg_color, #b8741e, .82);
+    color: mix(@theme_fg_color, #c47a1a, 0.84);
 }
 .jwm-browser .jwm-hint-error {
-    color: mix(@theme_fg_color, #c94034, .82);
+    color: mix(@theme_fg_color, #cf4638, 0.84);
 }
+
+/* ============================================================================
+ * 8. Dual-Pane Comparison View
+ * ============================================================================ */
 .jwm-browser .jwm-comparison-pane {
-    border-left: 1px solid alpha(@theme_fg_color, .14);
+    border-left: 1px solid @jwm_hairline;
+    background-color: @jwm_canvas;
 }
 .jwm-browser .jwm-comparison-pane:focus-within {
-    border-left: 2px solid @theme_selected_bg_color;
+    border-left: 2px solid @jwm_accent;
 }
 .jwm-browser .jwm-comparison-header {
-    background-color: mix(@theme_bg_color, @theme_base_color, .32);
+    background-color: @jwm_chrome;
     padding: 8px 10px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .12);
+    border-bottom: 1px solid @jwm_hairline;
+}
+.jwm-browser .jwm-comparison-header .jwm-toolbar-group {
+    background-color: alpha(@theme_fg_color, 0.045);
+    border-radius: 10px;
+    padding: 2px;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, 0.055);
+}
+.jwm-browser .jwm-comparison-header button,
+.jwm-browser .jwm-comparison-header togglebutton {
+    border-radius: 8px;
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    box-shadow: none;
+    min-height: 26px;
+    padding: 2px 8px;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-comparison-header button:hover,
+.jwm-browser .jwm-comparison-header togglebutton:hover {
+    background-color: @jwm_hover;
+}
+.jwm-browser .jwm-comparison-header togglebutton:checked {
+    background-color: @jwm_accent_soft;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
+    color: @theme_text_color;
+    font-weight: 600;
+}
+.jwm-browser .jwm-comparison-path-box {
+    background-color: @jwm_canvas;
+    border-radius: 10px;
+    padding: 3px 8px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong;
+}
+.jwm-browser .jwm-comparison-header .jwm-comparison-actions button {
+    background-color: @jwm_surface_card;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong;
+    font-weight: 500;
+}
+.jwm-browser .jwm-comparison-header .jwm-comparison-actions button:hover {
+    background-color: @jwm_surface_high;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, 0.2);
+}
+.jwm-browser .jwm-comparison-header .jwm-comparison-actions button:disabled {
+    opacity: 0.42;
 }
 .jwm-browser .jwm-comparison-path {
     font-weight: 600;
-    font-size: .94em;
+    font-size: 0.92em;
 }
 .jwm-browser .jwm-comparison-path-entry {
-    min-height: 28px;
-    border-radius: 6px;
-    font-size: .92em;
+    min-height: 30px;
+    border-radius: 9px;
+    font-size: 0.92em;
 }
 .jwm-browser .jwm-comparison-result {
-    font-size: .9em;
-    padding: 5px 8px;
-    border-radius: 6px;
-    background-color: alpha(@theme_fg_color, .05);
+    font-size: 0.88em;
+    padding: 6px 10px;
+    border-radius: 9px;
+    background-color: alpha(@theme_fg_color, 0.05);
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
 }
-/* Docked Preview & Inspector Sidebar */
+
+/* ============================================================================
+ * 9. Docked Studio Preview & Inspector Sidebar
+ * ============================================================================ */
 .jwm-browser .jwm-inspector {
-    background-color: mix(@theme_bg_color, @theme_base_color, .3);
-    border-left: 1px solid alpha(@theme_fg_color, .12);
+    background-color: @jwm_sidebar_bg;
+    border-left: 1px solid @jwm_hairline;
 }
 .jwm-browser .jwm-inspector-header {
-    padding: 8px 12px 6px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .09);
+    padding: 10px 14px 9px;
+    border-bottom: 1px solid @jwm_hairline;
+}
+.jwm-browser .jwm-inspector-header button {
+    border-radius: 99px;
+    min-width: 26px;
+    min-height: 26px;
 }
 .jwm-browser .jwm-inspector-preview-box {
-    background-color: @theme_base_color;
-    border-radius: 10px;
-    padding: 12px;
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .1);
-    min-height: 150px;
+    background-color: @jwm_canvas;
+    border-radius: 16px;
+    padding: 14px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 2px 8px alpha(black, 0.045);
+    min-height: 144px;
+    transition: box-shadow 150ms cubic-bezier(0.2, 0, 0, 1),
+                background-color 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-inspector-preview-box.jwm-preview-interactive:hover {
+    box-shadow: inset 0 0 0 1.5px @jwm_accent_ring,
+                0 4px 14px alpha(@theme_selected_bg_color, 0.14);
 }
 .jwm-browser .jwm-inspector-snippet {
     font-family: monospace;
-    font-size: .86em;
-    padding: 8px;
-    border-radius: 6px;
-    background-color: alpha(@theme_fg_color, .04);
+    font-size: 0.84em;
+    padding: 10px;
+    border-radius: 10px;
+    background-color: alpha(@theme_fg_color, 0.038);
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
+}
+.jwm-browser .jwm-inspector-action {
+    min-height: 32px;
+    padding: 3px 10px;
+    border-radius: 10px;
+    background-color: @jwm_surface_card;
+    background-image: none;
+    border: none;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 2px alpha(black, 0.04);
+    font-weight: 500;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-inspector-action:hover {
+    background-color: @jwm_surface_high;
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, 0.2),
+                0 2px 5px alpha(black, 0.07);
+}
+.jwm-browser .jwm-inspector-primary-action {
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
+    font-weight: 600;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring,
+                0 1px 3px alpha(@theme_selected_bg_color, 0.14);
+}
+.jwm-browser .jwm-inspector-primary-action:hover {
+    background-color: @jwm_accent_med;
+    box-shadow: inset 0 0 0 1px @jwm_accent_strong,
+                0 2px 6px alpha(@theme_selected_bg_color, 0.2);
 }
 .jwm-browser .jwm-inspector-card {
-    background-color: mix(@theme_bg_color, @theme_base_color, .55);
-    border-radius: 9px;
-    padding: 10px 12px;
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .1);
+    background-color: @jwm_surface_card;
+    border-radius: 14px;
+    padding: 12px 14px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 3px alpha(black, 0.035);
 }
 .jwm-browser .jwm-inspector-title {
     font-weight: 700;
-    font-size: 1.04em;
+    font-size: 1.08em;
+    letter-spacing: -0.01em;
 }
 .jwm-browser .jwm-inspector-key {
-    font-size: .88em;
-    opacity: .68;
+    font-size: 0.78em;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    opacity: 0.58;
 }
 .jwm-browser .jwm-inspector-val {
-    font-size: .9em;
+    font-size: 0.9em;
 }
-/* Command Palette */
+
+/* ============================================================================
+ * 10. Spotlight-Grade Command Palette (Ctrl+K)
+ * ============================================================================ */
 .jwm-command-palette {
-    background-color: @theme_bg_color;
+    background-color: @jwm_chrome;
 }
 .jwm-command-palette .jwm-palette-search {
-    min-height: 38px;
-    font-size: 1.05em;
-    border-radius: 9px;
-    padding: 4px 10px;
+    min-height: 44px;
+    font-size: 1.08em;
+    border-radius: 13px;
+    padding: 4px 14px;
+    background-color: @jwm_canvas;
+    border: none;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 2px 8px alpha(black, 0.06);
+    transition: box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-command-palette .jwm-palette-search:focus-within {
+    box-shadow: inset 0 0 0 1.5px @jwm_accent_strong,
+                0 0 0 3px alpha(@theme_selected_bg_color, 0.14),
+                0 3px 10px alpha(black, 0.08);
 }
 .jwm-command-palette .jwm-palette-list {
     background-color: transparent;
 }
 .jwm-command-palette .jwm-palette-list > row {
-    border-radius: 7px;
-    padding: 6px 10px;
-    margin: 1px 0;
+    border-radius: 10px;
+    padding: 8px 12px;
+    margin: 2px 0;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 130ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-command-palette .jwm-palette-list > row:hover {
+    background-color: @jwm_hover;
 }
 .jwm-command-palette .jwm-palette-list > row:selected {
-    background-color: alpha(@theme_selected_bg_color, .22);
+    background-color: @jwm_accent_soft;
     color: @theme_text_color;
+    box-shadow: inset 3px 0 0 @jwm_accent,
+                inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.24);
 }
 .jwm-command-palette .jwm-palette-badge {
-    font-size: .8em;
-    padding: 1px 7px;
+    font-size: 0.78em;
+    font-weight: 600;
+    padding: 2px 9px;
     border-radius: 99px;
-    background-color: alpha(@theme_fg_color, .09);
-    opacity: .84;
+    background-color: alpha(@theme_fg_color, 0.075);
+    color: alpha(@theme_fg_color, 0.8);
+}
+.jwm-command-palette .jwm-cat-tools {
+    background-color: alpha(#d48926, 0.15);
+    color: mix(@theme_fg_color, #b56f14, 0.85);
+}
+.jwm-command-palette .jwm-cat-view {
+    background-color: alpha(#6366d6, 0.15);
+    color: mix(@theme_fg_color, #5256c4, 0.85);
+}
+.jwm-command-palette .jwm-cat-find {
+    background-color: alpha(#23989e, 0.15);
+    color: mix(@theme_fg_color, #1a8187, 0.85);
+}
+.jwm-command-palette .jwm-cat-file {
+    background-color: alpha(#3b82d6, 0.15);
+    color: mix(@theme_fg_color, #2c71c4, 0.85);
+}
+.jwm-command-palette .jwm-cat-action {
+    background-color: alpha(#d9567c, 0.15);
+    color: mix(@theme_fg_color, #c43f66, 0.85);
+}
+.jwm-command-palette .jwm-cat-appearance {
+    background-color: alpha(#9564d1, 0.16);
+    color: mix(@theme_fg_color, #814fc0, 0.85);
+}
+.jwm-command-palette .jwm-cat-tag {
+    background-color: alpha(#cf5448, 0.15);
+    color: mix(@theme_fg_color, #ba3f33, 0.85);
+}
+.jwm-command-palette .jwm-cat-nav {
+    background-color: alpha(#2f9e66, 0.15);
+    color: mix(@theme_fg_color, #248554, 0.85);
 }
 .jwm-command-palette .jwm-keycap {
     font-family: monospace;
-    font-size: .84em;
-    padding: 2px 7px;
-    border-radius: 5px;
-    background-color: alpha(@theme_fg_color, .09);
-    box-shadow: inset 0 -1px 0 alpha(@theme_fg_color, .16);
+    font-size: 0.82em;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background-color: @jwm_canvas;
+    color: alpha(@theme_fg_color, 0.84);
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                inset 0 -2px 0 alpha(@theme_fg_color, 0.12),
+                0 1px 1px alpha(black, 0.05);
 }
-/* Unified Task Center Popover */
+
+/* ============================================================================
+ * 11. Unified Task Center Popover & Batch Rename Pills
+ * ============================================================================ */
 .jwm-task-center {
-    padding: 8px;
-    min-width: 310px;
+    padding: 12px;
+    min-width: 330px;
 }
 .jwm-task-center .jwm-task-card {
-    padding: 8px 10px;
-    border-radius: 8px;
-    background-color: mix(@theme_bg_color, @theme_base_color, .5);
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .11);
+    padding: 10px 12px;
+    border-radius: 12px;
+    background-color: @jwm_surface_card;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 4px alpha(black, 0.05);
 }
 .jwm-task-center .jwm-task-row {
-    padding: 5px 6px;
-    border-radius: 6px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-task-center .jwm-task-row:hover {
-    background-color: alpha(@theme_fg_color, .05);
+    background-color: @jwm_hover;
 }
 .jwm-browser .jwm-task-badge-active {
-    background-color: alpha(@theme_selected_bg_color, .22);
+    background-color: @jwm_accent_med;
     color: @theme_text_color;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
 }
-/* Batch Rename Status Badges */
 .jwm-rename-pill-ready {
-    color: mix(@theme_fg_color, #2f8a5b, .82);
+    color: mix(@theme_fg_color, #2f9a62, 0.84);
     font-weight: 600;
 }
 .jwm-rename-pill-warn {
-    color: mix(@theme_fg_color, #b8741e, .84);
+    color: mix(@theme_fg_color, #c47a1a, 0.84);
     font-weight: 600;
 }
 .jwm-rename-pill-error {
-    color: mix(@theme_fg_color, #c94034, .84);
+    color: mix(@theme_fg_color, #cf4638, 0.84);
     font-weight: 600;
 }
-/* Preview, Properties & Shortcuts Windows */
+
+/* ============================================================================
+ * 12. Preview, Properties & Shortcuts Windows
+ * ============================================================================ */
 .jwm-preview-window .jwm-preview-header {
-    background-color: @theme_bg_color;
-    padding: 10px 14px 8px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .13);
+    background-color: @jwm_chrome;
+    padding: 11px 16px 9px;
+    border-bottom: 1px solid @jwm_hairline;
 }
 .jwm-preview-window .jwm-preview-notice {
-    font-size: .94em;
-    color: alpha(@theme_fg_color, .78);
+    font-size: 0.92em;
+    color: alpha(@theme_fg_color, 0.75);
 }
 .jwm-preview-window .jwm-preview-find-bar {
-    padding: 6px 12px;
-    background-color: mix(@theme_bg_color, @theme_base_color, .45);
-    border-bottom: 1px solid alpha(@theme_fg_color, .12);
+    padding: 7px 14px;
+    background-color: @jwm_surface_low;
+    border-bottom: 1px solid @jwm_hairline;
 }
 .jwm-properties-window .jwm-property-card {
-    padding: 12px 14px;
-    border-radius: 9px;
-    background-color: mix(@theme_bg_color, @theme_base_color, .45);
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .12);
+    padding: 14px 16px;
+    border-radius: 14px;
+    background-color: @jwm_surface_card;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 4px alpha(black, 0.04);
 }
 .jwm-properties-window .jwm-permissions-section {
-    margin-top: 4px;
-    padding-top: 8px;
-    border-top: 1px solid alpha(@theme_fg_color, .1);
+    margin-top: 6px;
+    padding-top: 10px;
+    border-top: 1px solid @jwm_hairline;
 }
 .jwm-properties-window .jwm-permissions-grid {
     padding: 6px 4px;
 }
 .jwm-properties-window .jwm-checksum-value {
-    font-size: .9em;
-    padding: 6px 8px;
-    border-radius: 6px;
-    background-color: alpha(@theme_fg_color, .05);
+    font-family: monospace;
+    font-size: 0.88em;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background-color: @jwm_canvas;
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
+}
+.jwm-shortcuts-window {
+    background-color: @jwm_chrome;
 }
 .jwm-shortcuts-window .jwm-shortcuts-card {
-    padding: 12px 14px;
-    border-radius: 9px;
-    background-color: mix(@theme_bg_color, @theme_base_color, .45);
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .12);
+    padding: 14px 16px;
+    border-radius: 14px;
+    background-color: @jwm_surface_card;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 2px 6px alpha(black, 0.04);
 }
 .jwm-shortcuts-window .jwm-shortcut-row {
-    padding: 3px 0;
+    padding: 4px 0;
 }
 .jwm-shortcuts-window .jwm-keycap {
     font-family: monospace;
-    font-size: .88em;
-    padding: 2px 7px;
-    border-radius: 5px;
-    background-color: alpha(@theme_fg_color, .09);
-    box-shadow: inset 0 -1px 0 alpha(@theme_fg_color, .16);
+    font-size: 0.84em;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background-color: @jwm_canvas;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                inset 0 -2px 0 alpha(@theme_fg_color, 0.12);
 }
-.jwm-browser .jwm-kind-folder { color: mix(@theme_fg_color, #438ac0, .78); }
-.jwm-browser .jwm-kind-archive { color: mix(@theme_fg_color, #b58332, .78); }
-.jwm-browser .jwm-kind-sheet { color: mix(@theme_fg_color, #43886a, .78); }
-.jwm-browser .jwm-kind-code { color: mix(@theme_fg_color, #2f9499, .78); }
-.jwm-browser .jwm-kind-document { color: mix(@theme_fg_color, #c4574c, .76); }
-.jwm-browser .jwm-kind-slides { color: mix(@theme_fg_color, #cc7832, .76); }
-.jwm-browser .jwm-kind-font { color: mix(@theme_fg_color, #6873b0, .74); }
-.jwm-browser .jwm-kind-link { color: mix(@theme_fg_color, #5c7ec2, .74); }
-.jwm-browser .jwm-kind-image,
-.jwm-browser .jwm-kind-video,
-.jwm-browser .jwm-kind-audio { color: mix(@theme_fg_color, #9674b5, .72); }
-.jwm-browser row:selected .jwm-file-icon,
-.jwm-browser gridview child:selected .jwm-file-icon { color: inherit; }
-/* Persistent Color Tags & Grid Metadata */
+
+/* ============================================================================
+ * 13. Persistent Color Tags & Grid Metadata
+ * ============================================================================ */
 .jwm-browser .jwm-tile-meta {
-    font-size: .82em;
+    font-size: 0.82em;
+    opacity: 0.72;
 }
 .jwm-tag-dot {
-    font-size: .78em;
+    font-size: 0.82em;
     line-height: 1;
 }
-.jwm-tag-red { color: #e05252; }
-.jwm-tag-orange { color: #e0863a; }
-.jwm-tag-yellow { color: #d4a928; }
-.jwm-tag-green { color: #3fa06c; }
-.jwm-tag-blue { color: #4488cc; }
-.jwm-tag-purple { color: #9065c4; }
-.jwm-tag-gray { color: #7e8691; }
+.jwm-tag-red { color: #e55353; }
+.jwm-tag-orange { color: #e88938; }
+.jwm-tag-yellow { color: #d9ac26; }
+.jwm-tag-green { color: #38a86b; }
+.jwm-tag-blue { color: #3d88db; }
+.jwm-tag-purple { color: #9664d1; }
+.jwm-tag-gray { color: #828b96; }
+
 .jwm-browser .jwm-tag-pill {
     min-height: 24px;
-    padding: 2px 7px;
+    padding: 2px 8px;
     border-radius: 99px;
-    font-size: .85em;
-    background-color: alpha(@theme_fg_color, .05);
+    font-size: 0.82em;
+    background-color: alpha(@theme_fg_color, 0.05);
+    background-image: none;
     border: 1px solid transparent;
+    box-shadow: none;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1),
+                border-color 120ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-tag-pill:hover {
-    background-color: alpha(@theme_fg_color, .1);
+    background-color: alpha(@theme_fg_color, 0.1);
 }
 .jwm-browser .jwm-tag-pill:checked {
-    background-color: alpha(@theme_selected_bg_color, .18);
-    border-color: alpha(@theme_selected_bg_color, .45);
+    background-color: @jwm_accent_soft;
+    border-color: @jwm_accent_ring;
+    color: @theme_text_color;
     font-weight: 600;
 }
-/* Space Analyzer Window */
+/* Per-color semantic glow when an inspector color tag is active */
+.jwm-browser .jwm-tag-pill.jwm-tag-pill-red:checked {
+    background-color: alpha(#e55353, 0.18);
+    border-color: alpha(#e55353, 0.52);
+}
+.jwm-browser .jwm-tag-pill.jwm-tag-pill-orange:checked {
+    background-color: alpha(#e88938, 0.19);
+    border-color: alpha(#e88938, 0.52);
+}
+.jwm-browser .jwm-tag-pill.jwm-tag-pill-yellow:checked {
+    background-color: alpha(#d9ac26, 0.2);
+    border-color: alpha(#d9ac26, 0.52);
+}
+.jwm-browser .jwm-tag-pill.jwm-tag-pill-green:checked {
+    background-color: alpha(#38a86b, 0.18);
+    border-color: alpha(#38a86b, 0.52);
+}
+.jwm-browser .jwm-tag-pill.jwm-tag-pill-blue:checked {
+    background-color: alpha(#3d88db, 0.18);
+    border-color: alpha(#3d88db, 0.52);
+}
+.jwm-browser .jwm-tag-pill.jwm-tag-pill-purple:checked {
+    background-color: alpha(#9664d1, 0.19);
+    border-color: alpha(#9664d1, 0.52);
+}
+.jwm-browser .jwm-tag-pill.jwm-tag-pill-gray:checked {
+    background-color: alpha(#828b96, 0.2);
+    border-color: alpha(#828b96, 0.5);
+}
+
+/* ============================================================================
+ * 14. Space Analyzer Window
+ * ============================================================================ */
 .jwm-space-analyzer .jwm-space-stacked-bar {
-    border-radius: 7px;
-    background-color: alpha(@theme_fg_color, .06);
-    padding: 2px;
+    border-radius: 10px;
+    background-color: alpha(@theme_fg_color, 0.06);
+    padding: 3px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
 }
 .jwm-space-analyzer .jwm-space-segment {
-    border-radius: 4px;
-    min-height: 10px;
+    border-radius: 6px;
+    min-height: 12px;
 }
-.jwm-space-analyzer .jwm-space-cat-images { background-color: #9674b5; color: #9674b5; }
-.jwm-space-analyzer .jwm-space-cat-media { background-color: #d0587a; color: #d0587a; }
-.jwm-space-analyzer .jwm-space-cat-documents { background-color: #c4574c; color: #c4574c; }
-.jwm-space-analyzer .jwm-space-cat-code { background-color: #2f9499; color: #2f9499; }
-.jwm-space-analyzer .jwm-space-cat-archives { background-color: #b58332; color: #b58332; }
-.jwm-space-analyzer .jwm-space-cat-other { background-color: #5c7ec2; color: #5c7ec2; }
+.jwm-space-analyzer .jwm-space-cat-images { background-color: #9664d1; color: #9664d1; }
+.jwm-space-analyzer .jwm-space-cat-media { background-color: #d9567c; color: #d9567c; }
+.jwm-space-analyzer .jwm-space-cat-documents { background-color: #cf5448; color: #cf5448; }
+.jwm-space-analyzer .jwm-space-cat-code { background-color: #23989e; color: #23989e; }
+.jwm-space-analyzer .jwm-space-cat-archives { background-color: #c28529; color: #c28529; }
+.jwm-space-analyzer .jwm-space-cat-other { background-color: #5882d4; color: #5882d4; }
 .jwm-space-analyzer .jwm-tag-dot { background-color: transparent; }
 .jwm-space-analyzer .jwm-space-row {
-    padding: 6px 8px;
-    border-radius: 7px;
-    background-color: mix(@theme_bg_color, @theme_base_color, .42);
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .08);
+    padding: 8px 11px;
+    border-radius: 11px;
+    background-color: @jwm_surface_card;
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
 }
 .jwm-space-analyzer .jwm-space-bar trough {
-    min-height: 6px;
+    min-height: 7px;
     border-radius: 99px;
+    background-color: alpha(@theme_fg_color, 0.08);
 }
 .jwm-space-analyzer .jwm-space-bar progress {
-    min-height: 6px;
+    min-height: 7px;
     border-radius: 99px;
 }
-/* Knowledge Workspace */
+
+/* ============================================================================
+ * 15. Knowledge Workspace
+ * ============================================================================ */
 .jwm-browser .jwm-knowledge {
-    background-color: @theme_bg_color;
+    background-color: @jwm_canvas;
 }
 .jwm-browser .jwm-knowledge-toolbar {
-    background-color: @theme_bg_color;
-    padding: 6px 10px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .12);
+    background-color: @jwm_chrome;
+    padding: 7px 12px;
+    border-bottom: 1px solid @jwm_hairline;
 }
 .jwm-browser .jwm-knowledge-toolbar button {
-    border-radius: 6px;
+    border-radius: 9px;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-knowledge-title {
     font-weight: 700;
-    font-size: 1.04em;
-    margin-left: 2px;
-    margin-right: 4px;
+    font-size: 1.05em;
+    letter-spacing: -0.01em;
+    margin-left: 4px;
+    margin-right: 6px;
 }
 .jwm-browser .jwm-knowledge-nav {
-    background-color: mix(@theme_bg_color, @theme_base_color, .24);
-    padding: 10px 10px 14px;
+    background-color: @jwm_sidebar_bg;
+    padding: 12px 10px 14px;
 }
 .jwm-browser #jwm-knowledge-navigation {
-    border-right: 1px solid alpha(@theme_fg_color, .1);
+    border-right: 1px solid @jwm_hairline;
 }
 .jwm-browser .jwm-knowledge-setup-hint {
-    background-color: alpha(@theme_selected_bg_color, .1);
-    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .24);
-    border-radius: 8px;
-    padding: 8px 10px;
-    font-size: .9em;
+    background-color: @jwm_accent_soft;
+    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.28);
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-size: 0.9em;
 }
 .jwm-browser .jwm-knowledge-intake-card {
-    background-color: mix(@theme_bg_color, @theme_base_color, .55);
-    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .35);
-    border-radius: 8px;
-    padding: 8px 10px;
+    background-color: @jwm_surface_card;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring,
+                0 2px 6px alpha(black, 0.045);
+    border-radius: 12px;
+    padding: 10px 12px;
 }
 .jwm-browser .jwm-knowledge-doc-column {
-    padding: 10px 10px 8px;
-    border-right: 1px solid alpha(@theme_fg_color, .1);
+    padding: 12px 12px 10px;
+    border-right: 1px solid @jwm_hairline;
 }
 .jwm-browser .jwm-knowledge-reader-column {
-    padding: 10px 12px 8px;
+    padding: 12px 16px 10px;
 }
 .jwm-browser .jwm-knowledge-reader-header {
-    padding-bottom: 6px;
-    border-bottom: 1px solid alpha(@theme_fg_color, .1);
+    padding-bottom: 8px;
+    border-bottom: 1px solid @jwm_hairline;
 }
 .jwm-browser .jwm-knowledge-mode-bar togglebutton {
-    min-height: 26px;
-    padding: 2px 8px;
-    font-size: .92em;
+    min-height: 28px;
+    padding: 2px 10px;
+    border-radius: 8px;
+    font-size: 0.9em;
+    transition: background-color 130ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-knowledge-mode-bar togglebutton:checked {
-    background-color: alpha(@theme_selected_bg_color, .18);
+    background-color: @jwm_accent_soft;
     color: @theme_text_color;
     font-weight: 600;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
 }
 .jwm-browser .jwm-knowledge-list {
-    background-color: @theme_base_color;
-    border-radius: 8px;
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .1);
+    background-color: @jwm_canvas;
+    border-radius: 12px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong;
 }
 .jwm-browser .jwm-knowledge-list > row {
-    border-radius: 6px;
-    margin: 2px 4px;
-    transition: background-color 110ms ease-out;
+    border-radius: 9px;
+    margin: 3px 5px;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 130ms cubic-bezier(0.2, 0, 0, 1);
 }
 .jwm-browser .jwm-knowledge-list > row:hover {
-    background-color: alpha(@theme_fg_color, .06);
+    background-color: @jwm_hover;
 }
 .jwm-browser .jwm-knowledge-list > row:selected {
-    background-color: alpha(@theme_selected_bg_color, .18);
+    background-color: @jwm_accent_soft;
     color: @theme_text_color;
-    box-shadow: inset 0 0 0 1px alpha(@theme_selected_bg_color, .32);
+    box-shadow: inset 3px 0 0 @jwm_accent,
+                inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.26);
 }
 .jwm-browser .jwm-knowledge-gallery-card {
-    background-color: @theme_base_color;
-    border-radius: 8px;
-    padding: 7px;
-    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, .12);
+    background-color: @jwm_surface_card;
+    border-radius: 12px;
+    padding: 8px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 4px alpha(black, 0.045);
+    transition: box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-knowledge-gallery-card:hover {
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, 0.2),
+                0 3px 8px alpha(black, 0.08);
 }
 .jwm-browser flowboxchild:selected .jwm-knowledge-gallery-card {
-    box-shadow: inset 0 0 0 2px alpha(@theme_selected_bg_color, .55);
+    box-shadow: inset 0 0 0 2px @jwm_accent_strong,
+                0 3px 10px alpha(@theme_selected_bg_color, 0.18);
 }
 .jwm-browser .jwm-knowledge-row-title {
     font-weight: 600;
 }
 .jwm-browser .jwm-knowledge-row-path {
-    font-size: .84em;
+    font-size: 0.84em;
+    opacity: 0.72;
 }
 .jwm-browser .jwm-knowledge-badge {
-    font-size: .76em;
+    font-size: 0.76em;
     font-weight: 600;
-    padding: 1px 6px;
+    padding: 2px 7px;
     border-radius: 99px;
-    background-color: alpha(@theme_fg_color, .09);
+    background-color: alpha(@theme_fg_color, 0.08);
 }
 .jwm-browser .jwm-knowledge-badge-collected {
-    font-size: .76em;
+    font-size: 0.76em;
     font-weight: 600;
-    padding: 1px 6px;
+    padding: 2px 7px;
     border-radius: 99px;
-    background-color: alpha(@theme_selected_bg_color, .18);
+    background-color: @jwm_accent_soft;
     color: @theme_text_color;
 }
 .jwm-browser .jwm-knowledge-state-inbox {
-    background-color: alpha(#d48b28, .18);
+    background-color: alpha(#d98f26, 0.18);
 }
 .jwm-browser .jwm-knowledge-state-reading {
-    background-color: alpha(@theme_selected_bg_color, .18);
+    background-color: @jwm_accent_soft;
 }
 .jwm-browser .jwm-knowledge-state-organized {
-    background-color: alpha(#3fa06c, .18);
+    background-color: alpha(#38a86b, 0.18);
 }
 .jwm-browser .jwm-knowledge-empty {
-    padding: 20px 14px;
+    padding: 24px 16px;
 }
 .jwm-browser .jwm-knowledge-status-bar {
-    padding: 4px 12px 6px;
-    font-size: .9em;
-    border-top: 1px solid alpha(@theme_fg_color, .09);
-    background-color: mix(@theme_bg_color, @theme_base_color, .22);
+    padding: 5px 12px 7px;
+    font-size: 0.88em;
+    border-top: 1px solid @jwm_hairline;
+    background-color: @jwm_chrome;
 }

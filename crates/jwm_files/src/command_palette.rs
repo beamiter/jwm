@@ -690,7 +690,52 @@ fn build_catalog(state: &Shared, places: &[(&'static str, PathBuf)]) -> Vec<Comm
         }
     }
 
+    // Add UI Density & Color Scheme appearance commands
+    for (_, key, label) in crate::browser_chrome::UiDensity::ALL {
+        entries.push(CommandEntry {
+            title: format!("界面密度：{label}"),
+            subtitle: Some("实时调整列表行高、网格间距与工具栏节奏".into()),
+            category: "外观",
+            icon: "view-list-symbolic",
+            shortcut: None,
+            keywords: format!("density layout spacing ui 密度 布局 间距 {key} {label}"),
+            target: CommandTarget::Action {
+                name: "win.ui-density",
+                parameter: Some(key.to_variant()),
+            },
+        });
+    }
+    for (_, key, label) in crate::browser_chrome::ColorScheme::ALL {
+        entries.push(CommandEntry {
+            title: format!("外观主题：{label}"),
+            subtitle: Some("在系统自适应、浅色与深色界面之间即时切换".into()),
+            category: "外观",
+            icon: "weather-clear-night-symbolic",
+            shortcut: None,
+            keywords: format!(
+                "theme color scheme dark light system 主题 外观 深色 浅色 系统 {key} {label}"
+            ),
+            target: CommandTarget::Action {
+                name: "win.color-scheme",
+                parameter: Some(key.to_variant()),
+            },
+        });
+    }
+
     entries
+}
+
+fn category_css_class(category: &str) -> &'static str {
+    match category {
+        "工具" => "jwm-cat-tools",
+        "视图" => "jwm-cat-view",
+        "查找" => "jwm-cat-find",
+        "文件" => "jwm-cat-file",
+        "操作" => "jwm-cat-action",
+        "外观" => "jwm-cat-appearance",
+        "标签" => "jwm-cat-tag",
+        _ => "jwm-cat-nav",
+    }
 }
 
 fn build_row(entry: &CommandEntry) -> gtk::ListBoxRow {
@@ -721,6 +766,7 @@ fn build_row(entry: &CommandEntry) -> gtk::ListBoxRow {
 
     let category = gtk::Label::new(Some(entry.category));
     category.add_css_class("jwm-palette-badge");
+    category.add_css_class(category_css_class(entry.category));
     category.set_valign(gtk::Align::Center);
     hbox.append(&category);
 

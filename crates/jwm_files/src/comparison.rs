@@ -98,8 +98,8 @@ fn browse_widgets(
     header.add_css_class("jwm-comparison-header");
 
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let nav = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    nav.add_css_class("linked");
+    let nav = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    nav.add_css_class("jwm-toolbar-group");
     let back = gtk::Button::with_label("后退");
     back.set_sensitive(false);
     let forward = gtk::Button::with_label("前进");
@@ -141,6 +141,7 @@ fn browse_widgets(
     header.append(&toolbar);
 
     let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    path_row.add_css_class("jwm-comparison-path-box");
     let path_stack = gtk::Stack::builder()
         .hexpand(true)
         .hhomogeneous(false)
@@ -178,6 +179,7 @@ fn browse_widgets(
     header.append(&path_row);
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    actions.add_css_class("jwm-comparison-actions");
     let paste = gtk::Button::with_label("粘贴副本到此");
     paste.set_tooltip_text(Some(
         "先在主栏复制一个普通文件，再粘贴到此目录；不覆盖同名文件",
