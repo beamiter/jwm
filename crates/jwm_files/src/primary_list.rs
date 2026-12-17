@@ -182,12 +182,13 @@ pub(super) fn detail_row(name: &gtk::Label) -> gtk::Box {
 fn local_detail_row(name: &gtk::Label, tags: &gtk::Box) -> gtk::Box {
     let size = column(SIZE_CHARS, 1.0);
     let time = column(TIME_CHARS, 0.0);
-    let kind = column(KIND_CHARS, 0.0);
+    let kind = column(KIND_CHARS, 0.5);
     size.add_css_class("dim-label");
     size.add_css_class("jwm-numeric");
     time.add_css_class("dim-label");
     time.add_css_class("jwm-numeric");
-    kind.add_css_class("dim-label");
+    kind.add_css_class("jwm-kind-badge");
+    kind.set_valign(gtk::Align::Center);
     local_columns(
         name.upcast_ref(),
         size.upcast_ref(),
@@ -317,6 +318,11 @@ impl SortHeading {
                 };
                 arrow.set_icon_name(Some(icon));
                 arrow.set_opacity(if active { 1.0 } else { 0.0 });
+                if active {
+                    button.add_css_class("jwm-sort-active");
+                } else {
+                    button.remove_css_class("jwm-sort-active");
+                }
                 button.set_tooltip_text(Some(&hint));
             }
         };

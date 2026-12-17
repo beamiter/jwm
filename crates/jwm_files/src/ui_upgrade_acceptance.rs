@@ -432,10 +432,61 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     let copy_crumb: gtk::Button = named(window.upcast_ref(), "jwm-files-breadcrumb-copy");
     let sidebar_tags: gtk::Expander = named(window.upcast_ref(), "jwm-files-sidebar-tags");
     let footer_switcher: gtk::Box = named(window.upcast_ref(), "jwm-files-footer-view-switcher");
+    let quick_bar: gtk::Box = named(window.upcast_ref(), "jwm-files-selection-quick-bar");
     assert!(copy_crumb.is_mapped() && sidebar_tags.is_mapped() && footer_switcher.is_mapped());
+    until(
+        || quick_bar.is_visible(),
+        "selection quick-action bar visible while items are selected",
+    );
+    copy_crumb.emit_clicked();
+    assert!(
+        copy_crumb.has_css_class("jwm-copy-confirmed"),
+        "breadcrumb copy button displays immediate confirmation state"
+    );
+
+    // UI density and color scheme live switching.
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.ui-density",
+        Some(&"compact".to_variant()),
+    )
+    .unwrap();
+    assert!(window.has_css_class("jwm-density-compact"));
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.ui-density",
+        Some(&"spacious".to_variant()),
+    )
+    .unwrap();
+    assert!(window.has_css_class("jwm-density-spacious"));
+    assert!(!window.has_css_class("jwm-density-compact"));
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.ui-density",
+        Some(&"comfortable".to_variant()),
+    )
+    .unwrap();
+    assert!(!window.has_css_class("jwm-density-spacious"));
+
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.color-scheme",
+        Some(&"dark".to_variant()),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::browser_chrome::current_color_scheme(),
+        crate::browser_chrome::ColorScheme::Dark
+    );
+    gtk::prelude::WidgetExt::activate_action(
+        &window,
+        "win.color-scheme",
+        Some(&"system".to_variant()),
+    )
+    .unwrap();
 
     window.close();
     println!(
-        "GTK4 UI upgrade acceptance passed: palette, inspector, live filter + clear + kind/tagged chips, color tags + sidebar tags, Type column, 200% zoom, dual-pane edit+swap+copy, space analyzer, duplicate finder, hex + CSV table + line-number preview, Ctrl+M glob select, Alt+1..9 tab jump, breadcrumb copy, footer switcher, and task center"
+        "GTK4 UI upgrade acceptance passed: palette, inspector, live filter + clear + kind/tagged chips, color tags + sidebar tags, Type column, 200% zoom, dual-pane edit+swap+copy, space analyzer, duplicate finder, hex + CSV table + line-number preview, Ctrl+M glob select, Alt+1..9 tab jump, breadcrumb copy confirmation, selection quick-bar, density/theme switchers, footer switcher, and task center"
     );
 }

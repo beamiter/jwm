@@ -48,7 +48,9 @@ enum PreviewResult {
         encrypted: bool,
     },
     Directory {
-        child_count: Option<usize>,
+        folders: usize,
+        files: usize,
+        truncated: bool,
     },
     None,
 }
@@ -66,6 +68,7 @@ pub(super) struct Inspector {
     visible: Cell<bool>,
     generation: Cell<u64>,
     cancel: RefCell<Option<Cancellation>>,
+    preview_frame: gtk::Box,
     preview_stack: gtk::Stack,
     preview_icon: gtk::Image,
     preview_picture: gtk::Picture,
@@ -136,8 +139,15 @@ fn action_button(label: &str, icon: &str, action: &str) -> gtk::Button {
     inner.append(&img);
     inner.append(&gtk::Label::new(Some(label)));
     let btn = gtk::Button::builder().child(&inner).build();
+    btn.add_css_class("jwm-inspector-action");
     btn.set_action_name(Some(action));
     btn.set_hexpand(true);
+    btn
+}
+
+fn primary_action_button(label: &str, icon: &str, action: &str) -> gtk::Button {
+    let btn = action_button(label, icon, action);
+    btn.add_css_class("jwm-inspector-primary-action");
     btn
 }
 
@@ -203,10 +213,29 @@ fn load_detail_in_background(
 
     let preview = match kind {
         FileKind::Directory => {
-            let count = std::fs::read_dir(&path)
-                .ok()
-                .map(|entries| entries.take(1001).count());
-            PreviewResult::Directory { child_count: count }
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                let mut folders = 0usize;
+                let mut files = 0usize;
+                let mut truncated = false;
+                for (seen, entry) in entries.enumerate() {
+                    if seen >= 1000 {
+                        truncated = true;
+                        break;
+                    }
+                    let Ok(entry) = entry else { continue };
+                    match entry.file_type() {
+                        Ok(ft) if ft.is_dir() => folders += 1,
+                        _ => files += 1,
+                    }
+                }
+                PreviewResult::Directory {
+                    folders,
+                    files,
+                    truncated,
+                }
+            } else {
+                PreviewResult::None
+            }
         }
         FileKind::Regular => {
             if let (Some(parent), Some(identity)) = (parent, identity) {
@@ -293,7 +322,8 @@ impl Inspector {
         let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
         container.set_widget_name("jwm-files-inspector");
         container.add_css_class("jwm-inspector");
-        container.set_width_request(270);
+        container.set_hexpand(false);
+        container.set_width_request(312);
         container.set_visible(false);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -320,6 +350,19 @@ impl Inspector {
         let preview_frame = gtk::Box::new(gtk::Orientation::Vertical, 6);
         preview_frame.add_css_class("jwm-inspector-preview-box");
         preview_frame.set_valign(gtk::Align::Start);
+        {
+            let click = gtk::GestureClick::new();
+            let win_weak = window.downgrade();
+            click.connect_released(move |gesture, _, _, _| {
+                if let Some(widget) = gesture.widget()
+                    && widget.has_css_class("jwm-preview-interactive")
+                    && let Some(win) = win_weak.upgrade()
+                {
+                    let _ = WidgetExt::activate_action(&win, "win.quick-preview", None);
+                }
+            });
+            preview_frame.add_controller(click);
+        }
 
         let preview_stack = gtk::Stack::builder()
             .hhomogeneous(false)
@@ -385,7 +428,7 @@ impl Inspector {
 
         let scroll = gtk::ScrolledWindow::builder()
             .vexpand(true)
-            .hexpand(true)
+            .hexpand(false)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&body)
             .build();
@@ -398,6 +441,7 @@ impl Inspector {
             visible: Cell::new(false),
             generation: Cell::new(0),
             cancel: RefCell::new(None),
+            preview_frame,
             preview_stack,
             preview_icon,
             preview_picture,
@@ -516,6 +560,10 @@ impl Inspector {
         clear_box(&self.meta_rows);
         clear_box(&self.actions_box);
         self.preview_caption.set_visible(false);
+        self.preview_frame
+            .remove_css_class("jwm-preview-interactive");
+        self.preview_frame.set_tooltip_text(None);
+        self.preview_frame.set_cursor_from_name(None);
 
         if count == 0 {
             self.preview_icon.set_icon_name(Some("folder-symbolic"));
@@ -612,7 +660,8 @@ impl Inspector {
         self.subtitle.set_text(&size_summary);
 
         let row1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        row1.append(&action_button(
+        row1.set_homogeneous(true);
+        row1.append(&primary_action_button(
             "打开",
             "document-open-symbolic",
             "win.open-selection",
@@ -625,14 +674,15 @@ impl Inspector {
             ));
         } else {
             row1.append(&action_button(
-                "属性",
-                "dialog-information-symbolic",
-                "win.item-properties",
+                "新标签页",
+                "tab-new-symbolic",
+                "win.open-folder-in-tab",
             ));
         }
         self.actions_box.append(&row1);
 
         let row2 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row2.set_homogeneous(true);
         row2.append(&action_button(
             "属性",
             "document-properties-symbolic",
@@ -648,6 +698,7 @@ impl Inspector {
         // Interactive color tag toggle pills
         let tag_box = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(false)
             .row_spacing(4)
             .column_spacing(4)
             .max_children_per_line(4)
@@ -667,6 +718,7 @@ impl Inspector {
             toggle.set_widget_name(&format!("jwm-files-inspector-tag-{}", color.key()));
             toggle.add_css_class("flat");
             toggle.add_css_class("jwm-tag-pill");
+            toggle.add_css_class(&format!("jwm-tag-pill-{}", color.key()));
             let tag_path = path.clone();
             let caption = self.subtitle.downgrade();
             toggle.connect_toggled(move |btn| {
@@ -781,6 +833,10 @@ impl Inspector {
                 );
                 self.preview_picture.set_paintable(Some(&texture));
                 self.preview_stack.set_visible_child_name("image");
+                self.preview_frame.add_css_class("jwm-preview-interactive");
+                self.preview_frame
+                    .set_tooltip_text(Some("点击打开完整快速预览（Space）"));
+                self.preview_frame.set_cursor_from_name(Some("pointer"));
                 let fmt = match format {
                     PreviewFormat::Png => "PNG",
                     PreviewFormat::Jpeg => "JPEG",
@@ -802,6 +858,10 @@ impl Inspector {
             } => {
                 self.preview_text.set_text(&snippet);
                 self.preview_stack.set_visible_child_name("text");
+                self.preview_frame.add_css_class("jwm-preview-interactive");
+                self.preview_frame
+                    .set_tooltip_text(Some("点击打开完整快速预览（Space）"));
+                self.preview_frame.set_cursor_from_name(Some("pointer"));
                 let suffix = if truncated {
                     "（已截断，按空格完整预览）"
                 } else {
@@ -831,19 +891,33 @@ impl Inspector {
                 }
                 self.preview_text.set_text(text.trim_end());
                 self.preview_stack.set_visible_child_name("text");
+                self.preview_frame.add_css_class("jwm-preview-interactive");
+                self.preview_frame
+                    .set_tooltip_text(Some("点击打开完整快速预览（Space）"));
+                self.preview_frame.set_cursor_from_name(Some("pointer"));
                 self.preview_caption
                     .set_text(&format!("归档摘要 · {entries} 项"));
                 self.preview_caption.set_visible(true);
             }
-            PreviewResult::Directory { child_count } => {
-                if let Some(count) = child_count {
-                    let text = if count > 1000 {
-                        "超过 1000 项".to_string()
-                    } else {
-                        format!("{count} 项")
-                    };
-                    add_meta_row(&self.meta_rows, "子项数量", &text, false);
-                }
+            PreviewResult::Directory {
+                folders,
+                files,
+                truncated,
+            } => {
+                let summary = if folders == 0 && files == 0 {
+                    "空文件夹".to_string()
+                } else if truncated {
+                    format!("超过 1000 项（已扫描 {folders} 个文件夹 · {files} 个文件）")
+                } else {
+                    match (folders, files) {
+                        (f, 0) => format!("{f} 个文件夹"),
+                        (0, n) => format!("{n} 个文件"),
+                        (f, n) => format!("{f} 个文件夹 · {n} 个文件"),
+                    }
+                };
+                self.preview_caption.set_text(&summary);
+                self.preview_caption.set_visible(true);
+                add_meta_row(&self.meta_rows, "目录内容", &summary, false);
             }
             PreviewResult::None => {}
         }

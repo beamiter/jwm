@@ -1714,10 +1714,11 @@ fn open_window_for_tabs(
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("JWM Files")
-        .default_width(1040)
-        .default_height(680)
+        .default_width(1120)
+        .default_height(720)
         .build();
     browser_chrome::style(&window);
+    browser_chrome::install_appearance_actions(&window);
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let browser_toolbar::Toolbar {
         container: header,
@@ -2004,7 +2005,7 @@ fn open_window_for_tabs(
     workspace_row.set_vexpand(true);
     workspace_row.append(&workspace_stack);
     panes.set_end_child(Some(&workspace_row));
-    panes.set_position(180);
+    panes.set_position(216);
     panes.set_resize_start_child(false);
     let modes = gtk::Stack::builder()
         .hhomogeneous(false)
@@ -2080,13 +2081,65 @@ fn open_window_for_tabs(
     directory_status.append(&status);
     directory_status.append(&disk_space);
     directory_status.append(&summary);
+    {
+        let quick_bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        quick_bar.set_widget_name("jwm-files-selection-quick-bar");
+        quick_bar.add_css_class("jwm-selection-quick-bar");
+        quick_bar.set_visible(false);
+        for (icon, action, tip, danger) in [
+            (
+                "view-reveal-symbolic",
+                "win.quick-preview",
+                "快速预览（Space）",
+                false,
+            ),
+            (
+                "edit-copy-symbolic",
+                "win.copy-file",
+                "复制所选项目（Ctrl+C）",
+                false,
+            ),
+            (
+                "document-edit-symbolic",
+                "win.rename",
+                "重命名（F2）",
+                false,
+            ),
+            (
+                "dialog-information-symbolic",
+                "win.item-properties",
+                "查看属性（Alt+Enter）",
+                false,
+            ),
+            (
+                "user-trash-symbolic",
+                "win.move-to-home-trash",
+                "移到回收站（Delete）",
+                true,
+            ),
+        ] {
+            let btn = gtk::Button::from_icon_name(icon);
+            btn.add_css_class("flat");
+            if danger {
+                btn.add_css_class("jwm-quick-danger");
+            }
+            btn.set_action_name(Some(action));
+            btn.set_tooltip_text(Some(tip));
+            browser_chrome::accessible_text(&btn, tip, None);
+            quick_bar.append(&btn);
+        }
+        summary
+            .bind_property("visible", &quick_bar, "visible")
+            .sync_create()
+            .build();
+        directory_status.append(&quick_bar);
+    }
     if drop_copy_ui::available() {
         directory_status.append(&drop_strip);
     }
     {
-        let quick_views = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let quick_views = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         quick_views.set_widget_name("jwm-files-footer-view-switcher");
-        quick_views.add_css_class("linked");
         let list_btn = gtk::ToggleButton::new();
         list_btn.set_icon_name("view-list-symbolic");
         list_btn.set_action_name(Some("win.show-list"));
@@ -4896,6 +4949,7 @@ fn main() -> glib::ExitCode {
     ]
     .map(|kind| (kind, glib::user_special_dir(kind)));
     view_preferences::initialize();
+    browser_chrome::initialize_appearance();
     if !export_file_manager || session.is_some() {
         return browser_launch::run(initial, &home, &special, session);
     }

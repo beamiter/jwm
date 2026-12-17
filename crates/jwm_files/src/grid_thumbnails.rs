@@ -442,6 +442,7 @@ impl Thumbnails {
         };
         for (image, icon, raster) in accepted {
             let Ok(raster) = raster else {
+                image.remove_css_class("jwm-has-thumbnail");
                 image.set_icon_name(Some(icon));
                 continue;
             };
@@ -453,6 +454,7 @@ impl Thumbnails {
                 &bytes,
                 raster.width as usize * 4,
             );
+            image.add_css_class("jwm-has-thumbnail");
             image.set_paintable(Some(&texture));
         }
         self.schedule();

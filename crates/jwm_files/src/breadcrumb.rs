@@ -7,7 +7,7 @@ use std::{
 };
 
 const TAIL_COUNT: usize = 2;
-const COMPACT_WIDTH: f64 = 270.0;
+const COMPACT_WIDTH: f64 = 210.0;
 const CONTEXT_NAME: &str = "jwm-files-breadcrumb-context";
 
 fn crumbs(path: &Path) -> Vec<PathBuf> {
@@ -66,6 +66,7 @@ impl Breadcrumb {
         crate::browser_chrome::accessible_text(&copy_path, "复制当前目录路径", None);
         container.append(&copy_path);
         let edit = gtk::Button::from_icon_name("document-edit-symbolic");
+        edit.add_css_class("flat");
         edit.set_action_name(Some("win.location"));
         edit.set_tooltip_text(Some("输入位置（Ctrl+L）"));
         crate::browser_chrome::accessible_text(&edit, "输入位置", Some("Ctrl+L"));
@@ -78,8 +79,10 @@ impl Breadcrumb {
             navigate: Rc::new(navigate),
             open_in_tab: Rc::new(open_in_tab),
         });
+        let copy_epoch = Rc::new(Cell::new(0u64));
         copy_path.connect_clicked({
             let weak = Rc::downgrade(&bar);
+            let copy_epoch = copy_epoch.clone();
             move |btn| {
                 if let Some(bar) = weak.upgrade()
                     && let Some(path) = bar.shown.borrow().as_deref()
@@ -88,6 +91,25 @@ impl Breadcrumb {
                     gtk::prelude::WidgetExt::display(btn)
                         .clipboard()
                         .set_text(&text);
+                    let ticket = copy_epoch.get().wrapping_add(1);
+                    copy_epoch.set(ticket);
+                    btn.set_icon_name("object-select-symbolic");
+                    btn.add_css_class("jwm-copy-confirmed");
+                    btn.set_tooltip_text(Some("已复制当前目录路径"));
+                    let weak_btn = btn.downgrade();
+                    let copy_epoch = copy_epoch.clone();
+                    gtk::glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(1300),
+                        move || {
+                            if copy_epoch.get() == ticket
+                                && let Some(btn) = weak_btn.upgrade()
+                            {
+                                btn.set_icon_name("edit-copy-symbolic");
+                                btn.remove_css_class("jwm-copy-confirmed");
+                                btn.set_tooltip_text(Some("复制当前目录路径"));
+                            }
+                        },
+                    );
                 }
             }
         });
@@ -141,10 +163,14 @@ impl Breadcrumb {
             let (overflow, visible) = middle.split_at(split);
             self.append_ancestors(overflow);
             for ancestor in visible {
-                self.children.append(&gtk::Label::new(Some("›")));
+                let sep = gtk::Label::new(Some("›"));
+                sep.add_css_class("jwm-crumb-sep");
+                self.children.append(&sep);
                 self.children.append(&self.button(ancestor, 18));
             }
-            self.children.append(&gtk::Label::new(Some("›")));
+            let sep = gtk::Label::new(Some("›"));
+            sep.add_css_class("jwm-crumb-sep");
+            self.children.append(&sep);
         }
         self.append_current(current);
     }
