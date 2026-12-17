@@ -45,7 +45,7 @@ jobs:
           toolchain: '1.92.0'
       - name: Install GTK4 and private accessibility dependencies
         run: |
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev xvfb xauth xdotool dbus-x11 at-spi2-core gir1.2-atspi-2.0 python3-gi
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth xdotool dbus-x11 at-spi2-core gir1.2-atspi-2.0 python3-gi
           dpkg-query -W at-spi2-core gir1.2-atspi-2.0 libgtk-4-1
       - name: Install Weston for native Wayland accessibility
         if: matrix.backend == 'Wayland'
