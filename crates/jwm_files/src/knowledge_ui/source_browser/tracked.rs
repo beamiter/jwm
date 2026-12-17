@@ -5,7 +5,7 @@ use jwm_content_core::FileVersion;
 use jwm_file_core::Cancellation;
 use jwm_knowledge::local_source;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, OpenOptions},
     io::{self, Read},
     os::unix::{ffi::OsStringExt, fs::OpenOptionsExt},
@@ -74,7 +74,9 @@ struct Index {
 
 pub(super) struct Classifier {
     indexes: BTreeMap<PathBuf, Option<Index>>,
-    checked: BTreeSet<PathBuf>,
+    checked: HashSet<PathBuf>,
+    last_parent: PathBuf,
+    last_repository: Option<PathBuf>,
     metadata_bytes: usize,
     entries: usize,
     pub(super) incomplete: bool,
@@ -84,7 +86,9 @@ impl Classifier {
     pub(super) fn new(root: &Path, cancel: &Cancellation) -> Self {
         let mut value = Self {
             indexes: BTreeMap::new(),
-            checked: BTreeSet::new(),
+            checked: HashSet::new(),
+            last_parent: PathBuf::new(),
+            last_repository: None,
             metadata_bytes: 0,
             entries: 0,
             incomplete: false,
@@ -99,10 +103,9 @@ impl Classifier {
     }
 
     pub(super) fn inspect(&mut self, directory: &Path, cancel: &Cancellation) -> bool {
-        if self.checked.contains(directory) {
+        if !self.checked.insert(directory.to_path_buf()) {
             return self.indexes.contains_key(directory);
         }
-        self.checked.insert(directory.to_path_buf());
         if cancel.check().is_err() {
             return false;
         }
@@ -115,6 +118,8 @@ impl Classifier {
                 return false;
             }
         };
+        self.last_parent.clear();
+        self.last_repository = None;
         if self.indexes.len() >= MAX_REPOSITORIES
             || self.metadata_bytes >= MAX_METADATA_BYTES
             || self.entries >= MAX_INDEX_ENTRIES
@@ -155,30 +160,55 @@ impl Classifier {
         true
     }
 
-    pub(super) fn contains(&self, path: &Path) -> bool {
-        // A nested repository overrides its parent's index, including an empty
-        // index. A missing or unreadable index keeps the file visible as an asset.
-        for parent in path.parent().into_iter().flat_map(Path::ancestors) {
-            if let Some(index) = self.indexes.get(parent) {
-                return index.as_ref().is_some_and(|index| {
-                    path.strip_prefix(parent)
-                        .is_ok_and(|path| index.paths.contains(path))
-                });
-            }
-        }
-        false
+    // A nested repository shadows its parent even when its own index was
+    // unreadable. Cache the directory lookup, never the result for a file.
+    fn repository(&self, parent: &Path) -> Option<&Path> {
+        parent.ancestors().find_map(|ancestor| {
+            self.indexes
+                .get_key_value(ancestor)
+                .map(|(path, _)| path.as_path())
+        })
     }
 
-    pub(super) fn paths_within(&self, root: &Path) -> Vec<PathBuf> {
+    pub(super) fn contains(&mut self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if self.indexes.is_empty() {
+            return false;
+        }
+        if self.last_parent.as_os_str() != parent.as_os_str() {
+            self.last_repository = self.repository(parent).map(Path::to_path_buf);
+            self.last_parent.clear();
+            self.last_parent.push(parent);
+        }
+        let Some(repo) = &self.last_repository else {
+            return false;
+        };
+        self.indexes
+            .get(repo)
+            .and_then(Option::as_ref)
+            .is_some_and(|index| {
+                path.strip_prefix(repo)
+                    .is_ok_and(|relative| index.paths.contains(relative))
+            })
+    }
+
+    pub(super) fn paths_within<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
         self.indexes
             .iter()
             .flat_map(|(directory, index)| {
-                index
-                    .iter()
-                    .flat_map(move |index| index.paths.iter().map(move |path| directory.join(path)))
+                index.iter().flat_map(move |index| {
+                    index
+                        .paths
+                        .iter()
+                        .map(move |path| (directory, directory.join(path)))
+                })
             })
-            .filter(|path| path.starts_with(root) && self.contains(path))
-            .collect()
+            .filter_map(move |(repo, path)| {
+                (path.starts_with(root) && self.repository(path.parent()?) == Some(repo.as_path()))
+                    .then_some(path)
+            })
     }
 }
 
@@ -453,6 +483,7 @@ mod tests {
         for version in ["2", "3", "4"] {
             git(&directory, &["update-index", "--index-version", version]);
             let mut classifier = Classifier::new(&directory, &cancel);
+            assert!(!classifier.contains(&nested.join("tracked.txt")));
             classifier.inspect(&nested, &cancel);
             assert!(!classifier.incomplete);
             assert!(classifier.contains(&directory.join("tracked.md")));

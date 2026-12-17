@@ -1487,7 +1487,7 @@ impl Host {
             return;
         };
         let target = ((1.0 - (y - top) / height).clamp(0.0, 1.0) * 100.0).round() as i32;
-        if target != i32::from(current.rounded()) {
+        if audio || target != i32::from(current.rounded()) {
             self.send(Action::Level {
                 audio,
                 percent: target,

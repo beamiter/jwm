@@ -1032,6 +1032,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "gtk4",
+ "hashbrown",
  "jwm_content_core",
  "jwm_content_index",
  "jwm_content_recent",

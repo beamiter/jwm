@@ -144,14 +144,19 @@ glib::wrapper! {
 
 impl Stream {
     pub(crate) fn for_uri(uri: &str) -> Result<Self, String> {
-        Self::for_bounded_uri(uri, 1920, 1080)
+        Self::for_bounded_uri(uri, 1920, 1080, 4)
     }
 
     pub(crate) fn for_thumbnail_uri(uri: &str) -> Result<Self, String> {
-        Self::for_bounded_uri(uri, 320, 240)
+        Self::for_bounded_uri(uri, 320, 240, 1)
     }
 
-    fn for_bounded_uri(uri: &str, width: i32, height: i32) -> Result<Self, String> {
+    fn for_bounded_uri(
+        uri: &str,
+        width: i32,
+        height: i32,
+        decoder_threads: i32,
+    ) -> Result<Self, String> {
         gst::init().map_err(|error| error.to_string())?;
         let stream: Self = glib::Object::new();
         let pipeline = gst::ElementFactory::make("playbin")
@@ -160,6 +165,19 @@ impl Stream {
             .property("buffer-duration", 2_000_000_000i64)
             .build()
             .map_err(|error| error.to_string())?;
+        // Libav can allocate a full-resolution frame per worker even for
+        // a paused poster. Bound that pool before the downstream resize.
+        if let Some(bin) = pipeline.downcast_ref::<gst::Bin>() {
+            bin.connect_deep_element_added(move |_, _, element| {
+                if element
+                    .factory()
+                    .is_some_and(|factory| factory.name().starts_with("avdec_"))
+                    && element.find_property("max-threads").is_some()
+                {
+                    element.set_property("max-threads", decoder_threads);
+                }
+            });
+        }
         let frames = Arc::new(Mutex::new(None));
         let output = frames.clone();
         let preroll = frames.clone();
@@ -292,7 +310,9 @@ impl Stream {
                 }
                 gst::MessageView::AsyncDone(_) => {
                     self.prepare(&pipeline);
-                    if let Some(position) = pipeline.query_position::<gst::ClockTime>() {
+                    if self.is_prepared()
+                        && let Some(position) = pipeline.query_position::<gst::ClockTime>()
+                    {
                         self.update(position.useconds() as i64);
                     }
                     if self.is_seeking() {
@@ -321,7 +341,9 @@ impl Stream {
             }
             self.invalidate_contents();
         }
-        if let Some(position) = pipeline.query_position::<gst::ClockTime>() {
+        if self.is_prepared()
+            && let Some(position) = pipeline.query_position::<gst::ClockTime>()
+        {
             self.update(position.useconds() as i64);
         }
     }

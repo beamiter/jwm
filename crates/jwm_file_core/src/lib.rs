@@ -126,7 +126,7 @@ pub use directory_usage::{DirectoryUsage, DirectoryUsageError, directory_usage};
 pub use index_walk::{
     IndexChildKey, IndexChildState, IndexEntry, WalkOptions, WalkSummary, check_index_root,
     observe_index_child, validate_indexed_entry, validate_indexed_regular, visit_index_children,
-    visit_local_index, visit_watched_local_index,
+    visit_local_index, visit_local_index_for_browse, visit_watched_local_index,
 };
 pub use local::LocalProvider;
 #[cfg(target_os = "linux")]

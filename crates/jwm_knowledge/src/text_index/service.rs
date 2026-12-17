@@ -182,6 +182,7 @@ struct Source {
     watch_after: Instant,
     retry_after: Instant,
     retry: Duration,
+    over_budget: Vec<IndexRefreshJob>,
 }
 
 impl Source {
@@ -191,6 +192,19 @@ impl Source {
             watch_after: now,
             retry_after: now,
             retry: IDLE_INTERVAL,
+            over_budget: Vec::new(),
+        }
+    }
+
+    fn refresh_failed(&mut self, jobs: &[IndexRefreshJob], error: TextIndexError) {
+        if matches!(&error, TextIndexError::Catalog(cause) if cause.is::<jwm_content_index::ResearchLimit>())
+        {
+            // Keep the durable requests and any previous index. Only pause this
+            // exact batch: an explicit refresh issues a fresh request token.
+            self.over_budget = jobs.to_vec();
+            eprintln!("jwm-contentd: pausing oversized Knowledge source: {error}");
+        } else {
+            self.failed(error);
         }
     }
 
@@ -247,7 +261,10 @@ impl Service {
         let now = Instant::now();
         let eligible = || {
             targets.iter().filter(|(key, target)| {
-                !target.jobs.is_empty() && self.sources[*key].retry_after <= now
+                let source = &self.sources[*key];
+                !target.jobs.is_empty()
+                    && source.over_budget != target.jobs
+                    && source.retry_after <= now
             })
         };
         let next = eligible()
@@ -283,7 +300,7 @@ impl Service {
                 Ok(IndexRefreshOutcome::Waiting) => {
                     source.retry_after = Instant::now() + IDLE_INTERVAL;
                 }
-                Err(error) => source.failed(error),
+                Err(error) => source.refresh_failed(&target.jobs, error),
             }
         }
         Ok(changed)
@@ -356,6 +373,44 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn oversized_request_waits_for_a_new_token_without_blocking_other_roots() {
+        let _worker = super::super::INDEX_TEST.lock().unwrap();
+        let fixture = Fixture::new();
+        let mut store = Store::at(&fixture.0.join("data")).unwrap();
+        let index = TextIndex::at(&fixture.0.join("state")).unwrap();
+        let cancel = Cancellation::default();
+        let space = store.create_space("Research").unwrap();
+        let outputs = fixture.root("outputs");
+        let other = fixture.root("reports");
+        for root in [&outputs, &other] {
+            store.allow_root(space, &root.path, &root.identity).unwrap();
+            fs::write(root.path.join("note.md"), "Measured subject").unwrap();
+        }
+
+        let original = store.request_index_refresh(space, &outputs).unwrap();
+        let mut worker = Service::default();
+        let mut source = Source::new(Instant::now());
+        source.refresh_failed(
+            std::slice::from_ref(&original),
+            TextIndexError::Catalog(jwm_content_index::ResearchLimit::Payload.into()),
+        );
+        worker.sources.insert(SourceKey::from(&outputs), source);
+        store.request_index_refresh(space, &other).unwrap();
+        assert!(worker.poll(&store, &index, &cancel).unwrap());
+        assert_eq!(store.pending_index_refreshes(space).unwrap(), [original]);
+        assert!(!index.catalog_directory(&outputs).exists());
+
+        store.request_index_refresh(space, &outputs).unwrap();
+        assert!(worker.poll(&store, &index, &cancel).unwrap());
+        assert!(
+            index
+                .index_revision(&store, space, &outputs)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

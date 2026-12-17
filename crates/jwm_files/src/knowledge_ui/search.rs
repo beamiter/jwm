@@ -1520,6 +1520,9 @@ fn passage_range(
 
 fn index_error(error: TextIndexError) -> String {
     match error {
+        TextIndexError::Catalog(cause) if cause.is::<jwm_content_index::ResearchLimit>() => {
+            "此来源超过全文索引上限。仍可浏览和预览文件。要搜索正文，请单独添加较小的子目录作为来源。".into()
+        }
         TextIndexError::HitExpired => "搜索命中已过期，请更新来源索引后重试。".into(),
         TextIndexError::CursorExpired => "搜索结果已过期，请刷新后继续浏览。".into(),
         TextIndexError::RootNotAuthorized => "来源授权已变更，请刷新知识空间后重试。".into(),

@@ -1265,7 +1265,7 @@ fn scan_local_with_store(
         .source_marks(space)
         .map_err(|error| error.to_string())?
         .into_iter()
-        .map(|mark| (mark.path.clone(), mark))
+        .map(|mark| (mark.path.clone(), std::sync::Arc::new(mark)))
         .collect::<HashMap<_, _>>();
     let files =
         catalog::scan_roots_with_depth(std::slice::from_ref(&root), &collected, Some(8), cancel)
@@ -1309,11 +1309,11 @@ fn scan_local_with_store(
         if let Some(mark) = marks.get(&file.full) {
             file.mark = mark.clone();
         }
-        if let Some(mark) = catalog::project_path(&file).and_then(|project| marks.get(&project)) {
+        if let Some(mark) = catalog::project_path(&file).and_then(|project| marks.get(project)) {
             file.project_mark = mark.clone();
         }
-        let mark = Mark::from(&file.mark);
-        let project_mark = Mark::from(&file.project_mark);
+        let mark = Mark::from(file.mark.as_ref());
+        let project_mark = Mark::from(file.project_mark.as_ref());
         if !request.mark.matches(&mark, &project_mark) {
             continue;
         }
