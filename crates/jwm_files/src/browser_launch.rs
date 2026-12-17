@@ -23,7 +23,8 @@ const RECENT_ANCHOR_REQUESTS: usize = 128;
 enum LaunchRequest<'a> {
     Open(&'a Path),
     Knowledge {
-        path: &'a Path,
+        path: Option<&'a Path>,
+        explicit_source: bool,
         profile: (u64, u64),
     },
     Reveal(&'a Path),
@@ -59,8 +60,11 @@ impl LaunchLocation {
         match self {
             Self::Native(path) => crate::open_window(app, &path, home, special, copy_buffer),
             Self::Knowledge(path) => {
+                let browse_only = path.is_none();
                 let mut tabs = crate::Tabs::new(path.unwrap_or_else(|| home.to_path_buf()));
-                tabs.active_mut().knowledge.active = true;
+                let knowledge = &mut tabs.active_mut().knowledge;
+                knowledge.active = true;
+                knowledge.browse_only_launch = browse_only;
                 crate::open_window_with_tabs(app, tabs, home, special, copy_buffer, None);
             }
             Self::Reveal(path) => {
@@ -87,12 +91,16 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
             Some((LaunchRequest::Open(Path::new(path)), &arguments[1..]))
         }
         [verb, path, device, inode, _, _, _]
-            if (verb == "--knowledge" || verb == "--knowledge-preview")
+            if (verb == "--knowledge"
+                || verb == "--knowledge-preview"
+                || verb == "--knowledge-browse"
+                || verb == "--knowledge-attach")
                 && Path::new(path).is_absolute() =>
         {
             Some((
                 LaunchRequest::Knowledge {
-                    path: Path::new(path),
+                    path: (verb != "--knowledge-browse").then(|| Path::new(path)),
+                    explicit_source: verb == "--knowledge-attach",
                     profile: (
                         device.to_str()?.parse().ok()?,
                         inode.to_str()?.parse().ok()?,
@@ -228,7 +236,12 @@ pub(super) fn run(
                 args.extend([
                     // Receivers from before the source landing page reject the
                     // new verb, so a freshly installed Files opens it locally.
-                    "--knowledge-preview".into(),
+                    if path.is_some() {
+                        "--knowledge-attach"
+                    } else {
+                        "--knowledge-browse"
+                    }
+                    .into(),
                     path.unwrap_or_else(|| home.to_path_buf()).into_os_string(),
                     device.to_string().into(),
                     inode.to_string().into(),
@@ -352,14 +365,24 @@ fn run_on_display(
                 }
                 crate::open_window(app, path, &home, &special, &copy_buffer);
             }
-            LaunchRequest::Knowledge { path, profile } => {
+            LaunchRequest::Knowledge {
+                path,
+                explicit_source,
+                profile,
+            } => {
                 if Store::profile_witness_from_environment().ok() != Some(profile) {
                     return DIFFERENT_KNOWLEDGE_PROFILE;
                 }
                 if crate::browser_window_count(app) >= crate::WINDOW_LIMIT {
                     return WINDOW_LIMIT_REACHED;
                 }
-                LaunchLocation::Knowledge(Some(path.to_path_buf())).open(
+                // Older launchers put HOME on the wire both for a bare
+                // entry and an explicit HOME request. Do not infer permission
+                // to attach the whole home directory from that ambiguity.
+                let path = path
+                    .filter(|path| explicit_source || *path != home.as_path())
+                    .map(Path::to_path_buf);
+                LaunchLocation::Knowledge(path).open(
                     app,
                     &home,
                     &special,
@@ -486,6 +509,7 @@ mod tests {
         let (
             LaunchRequest::Knowledge {
                 path: native,
+                explicit_source,
                 profile,
             },
             scope,
@@ -493,13 +517,24 @@ mod tests {
         else {
             panic!("expected a scoped Knowledge launch");
         };
-        assert_eq!(native, path);
+        assert_eq!(native, Some(path.as_path()));
+        assert!(!explicit_source);
         assert_eq!(profile, (17, 63));
         assert_eq!(scope, &arguments[4..]);
         arguments[0] = "--knowledge-preview".into();
         assert!(matches!(
             request(&arguments),
             Some((LaunchRequest::Knowledge { .. }, _))
+        ));
+        arguments[0] = "--knowledge-attach".into();
+        assert!(matches!(
+            request(&arguments),
+            Some((LaunchRequest::Knowledge { explicit_source: true, .. }, _))
+        ));
+        arguments[0] = "--knowledge-browse".into();
+        assert!(matches!(
+            request(&arguments),
+            Some((LaunchRequest::Knowledge { path: None, .. }, _))
         ));
         arguments[1] = relative;
         assert!(request(&arguments).is_none());
