@@ -964,10 +964,18 @@ impl View {
             if active && let Some(request) = browser.activation.take() {
                 request.cancel.cancel();
             }
-            let tab = &mut browser.tabs.active_mut().knowledge;
-            tab.active = active;
+            let tab = browser.tabs.active_mut();
+            tab.knowledge.active = active;
             if let Some(intake) = intake {
-                tab.intake = Some(intake);
+                // Explicit intake already determines the active source.
+                // Returning to this tab must restore its reader, not run a
+                // second auto-attach for the same browser location.
+                let target = auto_attach::CurrentTarget::from_tab(
+                    &tab.path,
+                    tab.remote.as_ref().map(|remote| remote.location()),
+                );
+                tab.knowledge.synced_location = Some(target.synced_location());
+                tab.knowledge.intake = Some(intake);
             }
         }
         self.sync(&browser.borrow().tabs);
