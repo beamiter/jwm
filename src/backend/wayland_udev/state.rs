@@ -4222,12 +4222,19 @@ impl JwmWaylandState {
             let output_origin = output.current_location().to_f64();
             let local_location = location - output_origin;
 
-            // Prefer overlay then top layer for hit-testing.
+            // A painter's bounding box is not the client's input region.
+            // A transparent or deliberately input-empty surface must not
+            // block the next layer or the managed windows underneath it.
             for layer in [Layer::Overlay, Layer::Top] {
-                if let Some(ls) = map.layer_under(layer, local_location) {
-                    if let Some(geo) = map.layer_geometry(ls) {
-                        let origin = output_origin + geo.loc.to_f64();
-                        return Some((None, ls.wl_surface().clone(), origin));
+                for ls in map.layers_on(layer).rev() {
+                    let Some(geo) = map.layer_geometry(ls) else {
+                        continue;
+                    };
+                    let root = (geo.loc - ls.geometry().loc).to_f64();
+                    if let Some((surface, child_offset)) =
+                        ls.surface_under(local_location - root, WindowSurfaceType::ALL)
+                    {
+                        return Some((None, surface, output_origin + root + child_offset.to_f64()));
                     }
                 }
             }
