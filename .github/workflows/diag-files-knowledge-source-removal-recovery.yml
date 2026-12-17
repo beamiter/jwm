@@ -1,0 +1,122 @@
+name: Observe bare Knowledge reopening on current Files master
+on:
+  push:
+    branches: [diag/glass-volume-optical-master-dec16]
+    paths: ['.github/workflows/diag-files-knowledge-source-removal-recovery.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Set up isolated GTK and media dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus x11-utils fonts-dejavu-core
+      - name: Exercise actual GTK source removal and verify what appears on reopening
+        run: |
+          set -euo pipefail
+          base=71a2c9b6b7ebf6a646e90cc033180f3f4d4d5865
+          test "$(git rev-parse HEAD^1)" = "$base"
+          test "$(git diff --name-only "$base" HEAD)" = ".github/workflows/diag-files-knowledge-source-removal-recovery.yml"
+          out="$RUNNER_TEMP/knowledge-recovery"
+          mkdir "$out"
+          git rev-parse HEAD HEAD^1 > "$out/revisions.txt"
+          git worktree add --detach "$RUNNER_TEMP/recovery-source" "$base"
+          cd "$RUNNER_TEMP/recovery-source"
+          cat > "$out/probe.rs" <<'RUST'
+          #[test]
+          #[ignore = "requires an isolated native display and private Knowledge profile"]
+          fn native_recovery_remove_local_root_and_reopen_bare_knowledge() {
+              gtk::init().unwrap();
+              gtk::Settings::default().unwrap().set_property("gtk-enable-animations", false);
+              let home = PathBuf::from(std::env::var_os("JWM_RECOVERY_HOME").unwrap());
+              assert!(home.starts_with(std::env::temp_dir()));
+              let file = home.join("synthetic-private.md");
+              let text = "# Keep original\n\nSynthetic scope witness.\n";
+              fs::write(&file, text).unwrap();
+              let space = {
+                  let mut store = Store::from_environment().unwrap();
+                  let space = store.create_space("Recovery fixture").unwrap();
+                  text_workspace::attach_root(&mut store, space, &home).unwrap();
+                  space
+              };
+              let app = gtk::Application::builder()
+                  .application_id("org.jwm.Files.KnowledgeRecovery")
+                  .flags(gio::ApplicationFlags::NON_UNIQUE)
+                  .build();
+              app.register(gio::Cancellable::NONE).unwrap();
+              let copy = crate::copy_ui::CopyBuffer::default();
+              let open = || {
+                  crate::browser_launch::LaunchLocation::Knowledge(None).open(&app, &home, &[], &copy);
+                  app.active_window().unwrap()
+              };
+              let window = open();
+              let root = window.upcast_ref::<gtk::Widget>();
+              let combo: gtk::ComboBoxText =
+                  find(root, &|widget: &gtk::Widget| widget.widget_name() == "jwm-knowledge-roots")
+                      .unwrap().downcast().unwrap();
+              let remove: gtk::Button =
+                  find(root, &|widget: &gtk::Widget| widget.widget_name() == "jwm-knowledge-remove-root")
+                      .unwrap().downcast().unwrap();
+              until(|| combo.model().is_some_and(|m| m.iter_n_children(None) == 2), "one seeded source plus all");
+              combo.set_active(Some(1));
+              until(|| remove.is_sensitive(), "remove chosen source");
+              remove.emit_clicked();
+              let dialog = || gtk::Window::list_toplevels().into_iter()
+                  .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
+                  .find(|w| w.widget_name() == "jwm-knowledge-confirm-root-removal");
+              until(|| dialog().is_some(), "native remove source confirmation");
+              dialog().unwrap().response(gtk::ResponseType::Accept);
+              let is_member = || Store::from_environment().unwrap().roots(space).unwrap()
+                  .iter().any(|r| r.path == home);
+              until(|| !is_member(), "original source detached");
+              until(|| combo.model().is_some_and(|m| m.iter_n_children(None) == 1), "UI source removed");
+              assert_eq!(fs::read_to_string(&file).unwrap(), text);
+              window.destroy();
+              let window = open();
+              let roots: gtk::ComboBoxText =
+                  find(window.upcast_ref::<gtk::Widget>(), &|w: &gtk::Widget| w.widget_name() == "jwm-knowledge-roots")
+                      .unwrap().downcast().unwrap();
+              let end = std::time::Instant::now() + std::time::Duration::from_millis(1800);
+              let context = glib::MainContext::default();
+              let mut catalog_visible = false;
+              while std::time::Instant::now() < end {
+                  while context.pending() {
+                      context.iteration(false);
+                  }
+                  catalog_visible |= roots.model().is_some_and(|m| m.iter_n_children(None) >= 1);
+                  std::thread::sleep(std::time::Duration::from_millis(10));
+              }
+              assert!(catalog_visible, "reopened Knowledge catalog reached a usable state");
+              assert_eq!(fs::read_to_string(&file).unwrap(), text);
+              println!("recovery-receipt reattached={} originals_unchanged=true", is_member());
+              window.destroy();
+          }
+          RUST
+          cat "$out/probe.rs" >> crates/jwm_files/src/knowledge_ui/tests.rs
+          profile=$(mktemp -d)
+          mkdir -m 700 "$profile/home"
+          (
+            cd crates/jwm_files
+            export HOME="$profile/home" JWM_RECOVERY_HOME="$profile/home"
+            export XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache"
+            export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              cargo test --locked --bin jwm-files knowledge_ui::tests::native_recovery_remove_local_root_and_reopen_bare_knowledge -- --exact --ignored --nocapture
+          ) | tee "$out/baseline.log"
+          grep -F '1 passed; 0 failed' "$out/baseline.log"
+          grep -E 'recovery-receipt reattached=(true|false) originals_unchanged=true' "$out/baseline.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: knowledge-removal-recovery
+          path: ${{ runner.temp }}/knowledge-recovery
