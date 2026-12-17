@@ -3,6 +3,9 @@
 mod batch;
 pub(in crate::knowledge_ui) mod catalog;
 pub(in crate::knowledge_ui) mod gallery;
+mod navigation;
+#[cfg(test)]
+mod performance;
 pub(in crate::knowledge_ui) mod preview;
 mod projects;
 pub(in crate::knowledge_ui) mod tools;
@@ -34,6 +37,8 @@ use std::{
 };
 
 const PAGE_SIZE: usize = 80;
+const DEFER_FILTER_AT: usize = 2_000;
+const FILTER_DELAY: std::time::Duration = std::time::Duration::from_millis(80);
 
 #[derive(Clone)]
 pub(super) struct Preferences {
@@ -67,17 +72,18 @@ impl Default for Preferences {
 }
 
 impl Preferences {
-    pub(super) fn focus_folder(&mut self, folder: Option<PathBuf>) {
+    pub(super) fn reset_location(&mut self) {
         self.kind = FileCategory::All;
         self.filter.clear();
         self.selected = None;
-        self.scope = BrowseScope {
-            folder,
-            ..BrowseScope::default()
-        };
+        self.scope = BrowseScope::default();
         self.mark_filter.clear();
         self.dismissed = false;
         self.git_tracked = false;
+    }
+
+    pub(super) fn focus_folder(&mut self, folder: Option<PathBuf>) {
+        self.scope.folder = folder;
     }
 
     pub(super) fn to_json(&self) -> serde_json::Value {
@@ -201,6 +207,7 @@ pub(super) struct Pane {
     layout: gtk::ComboBoxText,
     gallery_large: gtk::CheckButton,
     filter: gtk::Entry,
+    filter_timer: RefCell<Option<glib::SourceId>>,
     summary: gtk::Label,
     tracked: tracked::Pane,
     list: gtk::ListBox,
@@ -219,6 +226,7 @@ pub(super) struct Pane {
     projects: RefCell<Vec<PathBuf>>,
     folders: RefCell<Vec<PathBuf>>,
     navigation: RefCell<Option<NavigationKey>>,
+    directories: RefCell<navigation::Directories>,
     truncated: Cell<bool>,
     git_partial: Cell<bool>,
     rendered: Cell<bool>,
@@ -456,6 +464,7 @@ impl Pane {
             layout,
             gallery_large,
             filter,
+            filter_timer: RefCell::default(),
             summary,
             tracked,
             list,
@@ -474,6 +483,7 @@ impl Pane {
             projects: RefCell::default(),
             folders: RefCell::default(),
             navigation: RefCell::default(),
+            directories: RefCell::default(),
             truncated: Cell::default(),
             git_partial: Cell::default(),
             rendered: Cell::default(),
@@ -549,7 +559,7 @@ impl Pane {
                 (!entry.text().is_empty()).then_some("edit-clear-symbolic"),
             );
             if let Some(view) = weak.upgrade() {
-                view.adapt_source_filters(false);
+                view.source_filter_changed(entry);
             }
         });
         self.filter.connect_icon_release(|entry, pos| {
@@ -621,6 +631,23 @@ impl Pane {
                     .current()
                     .and_then(|state| state.source_preferences.scope.project);
                 view.change_source_folder(project, Some(folder));
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.folder_path.connect_changed(move |entry| {
+            let Some(view) = weak.upgrade() else { return };
+            let pane = &view.source_browser;
+            if pane.updating.get()
+                || entry.text().is_empty()
+                || pane.folder_completion.iter_first().is_some()
+            {
+                return;
+            }
+            // Most users navigate via the dropdown. Materialize GTK rows
+            // only once someone actually types a path.
+            for path in pane.directories.borrow().completions() {
+                pane.folder_completion
+                    .insert_with_values(None, &[(0, &display_path(path))]);
             }
         });
         let weak = Rc::downgrade(view);
@@ -767,6 +794,7 @@ impl Pane {
         });
         let weak = Rc::downgrade(view);
         self.marks.connect_changed(move |mark| {
+            let mark = std::sync::Arc::new(mark.clone());
             let Some(view) = weak.upgrade() else { return };
             let pane = &view.source_browser;
             pane.cancel_scan();
@@ -782,26 +810,32 @@ impl Pane {
                 .files
                 .borrow_mut()
                 .iter_mut()
-                .filter(|file| project_path(file).as_ref() == Some(&mark.path))
+                .filter(|file| project_path(file) == Some(mark.path.as_path()))
             {
                 file.project_mark = mark.clone();
             }
             if let Some(state) = view.current() {
                 sort_files(&mut pane.files.borrow_mut(), state.source_preferences.order);
             }
+            pane.batch.reconcile(&pane.files.borrow());
             view.render_source_files(true, false);
         });
         for (button, back) in [(&self.previous, true), (&self.next, false)] {
             let weak = Rc::downgrade(view);
             button.connect_clicked(move |_| {
                 let Some(view) = weak.upgrade() else { return };
-                let offset = &view.source_browser.offset;
-                offset.set(if back {
-                    offset.get().saturating_sub(PAGE_SIZE)
+                let pane = &view.source_browser;
+                let Some(state) = view.current().filter(TabState::shows_source_files) else {
+                    return;
+                };
+                let offset = if back {
+                    pane.offset.get().saturating_sub(PAGE_SIZE)
                 } else {
-                    offset.get() + PAGE_SIZE
-                });
-                view.render_source_files(false, true);
+                    pane.offset.get() + PAGE_SIZE
+                };
+                if offset < pane.filtered.borrow().len() {
+                    view.render_source_page(&state, offset, 0, !state.source_preferences.dismissed);
+                }
             });
         }
 
@@ -848,6 +882,7 @@ impl Pane {
     }
 
     pub(super) fn restore(&self, settings: &Preferences) {
+        self.cancel_filter();
         self.updating.set(true);
         self.kind.set_active_id(Some(settings.kind.id()));
         self.sort.set_active_id(Some(settings.order.id()));
@@ -862,6 +897,13 @@ impl Pane {
         self.gallery.set_large(settings.gallery_large);
         self.tracked.toggle.set_active(settings.git_tracked);
         self.updating.set(false);
+    }
+
+    fn cancel_filter(&self) {
+        if let Some(timer) = self.filter_timer.take() {
+            timer.remove();
+            self.pages.set_sensitive(true);
+        }
     }
 
     fn cancel_scan(&self) {
@@ -894,6 +936,7 @@ impl Pane {
     }
 
     pub(super) fn cancel(&self) {
+        self.cancel_filter();
         self.cancel_scan();
         self.cancel_preview();
         self.gallery.cancel();
@@ -901,18 +944,26 @@ impl Pane {
     }
 
     pub(super) fn clear(&self) {
+        self.cancel_filter();
         self.cancel_scan();
         self.gallery.clear();
         self.scope.take();
-        self.files.borrow_mut().clear();
+        self.files.take();
         self.visible.borrow_mut().clear();
-        self.filtered.borrow_mut().clear();
+        self.filtered.take();
         self.navigation.take();
+        self.directories.take();
+        self.updating.set(true);
+        self.folder_completion.clear();
+        self.project.remove_all();
+        self.folder.remove_all();
+        self.projects.take();
+        self.folders.take();
         self.truncated.set(false);
         self.git_partial.set(false);
         self.rendered.set(false);
         self.offset.set(0);
-        self.updating.set(true);
+        self.batch.clear_checks();
         clear_rows(&self.list);
         self.updating.set(false);
         self.pages.set_visible(false);
@@ -932,7 +983,26 @@ impl Pane {
         self.files.borrow().get(index).cloned()
     }
 
-    fn render_navigation(&self, files: &[SourceFile], settings: &Preferences) {
+    fn install_directories(&self, directories: navigation::Directories) {
+        self.updating.set(true);
+        self.navigation.take();
+        self.folder_completion.clear();
+        self.project.remove_all();
+        self.project.append_text("全部项目");
+        for (project, count) in &directories.projects {
+            let name = project
+                .file_name()
+                .map(jwm_file_core::display_native_name)
+                .unwrap_or_default();
+            self.project.append_text(&format!("{name} · {count}"));
+        }
+        self.projects
+            .replace(directories.projects.keys().cloned().collect());
+        self.directories.replace(directories);
+        self.updating.set(false);
+    }
+
+    fn render_navigation(&self, settings: &Preferences) {
         let navigation = NavigationKey {
             epoch: self.epoch.get(),
             project: settings.scope.project.clone(),
@@ -942,62 +1012,19 @@ impl Pane {
             return;
         }
         self.navigation.replace(Some(navigation));
-        let mut projects = BTreeMap::<PathBuf, usize>::new();
-        let mut folders = BTreeMap::<PathBuf, usize>::new();
-        let mut all_folders = BTreeMap::<PathBuf, ()>::new();
-        for file in files {
-            let mut parent = file.full.parent();
-            while let Some(path) = parent.filter(|path| path.starts_with(&file.root)) {
-                all_folders.insert(path.to_path_buf(), ());
-                parent = path.parent();
-            }
-            if let Some(project) = project_path(file) {
-                *projects.entry(project).or_default() += 1;
-            }
-            if settings
-                .scope
-                .project
-                .as_ref()
-                .is_some_and(|project| !file.full.starts_with(project))
-            {
-                continue;
-            }
-            let base = settings.scope.folder.as_deref().unwrap_or(&file.root);
-            let Some(parent) = file
-                .full
-                .parent()
-                .and_then(|parent| parent.strip_prefix(base).ok())
-            else {
-                continue;
-            };
-            if let Some(child) = parent.components().next() {
-                *folders.entry(base.join(child)).or_default() += 1;
-            }
-        }
-        let project_paths = projects.keys().cloned().collect::<Vec<_>>();
-        self.project.remove_all();
-        self.project.append_text("全部项目");
-        for (project, count) in &projects {
-            let name = project
-                .file_name()
-                .map(jwm_file_core::display_native_name)
-                .unwrap_or_default();
-            self.project.append_text(&format!("{name} · {count}"));
-        }
         let active = settings
             .scope
             .project
             .as_ref()
-            .and_then(|path| project_paths.iter().position(|project| project == path))
+            .and_then(|path| {
+                self.projects
+                    .borrow()
+                    .iter()
+                    .position(|project| project == path)
+            })
             .map_or(0, |index| index as u32 + 1);
-        self.projects.replace(project_paths);
         self.project.set_active(Some(active));
-        self.folder_completion.clear();
-        for folder in all_folders.into_keys() {
-            let iter = self.folder_completion.append();
-            self.folder_completion
-                .set(&iter, &[(0, &display_path(&folder))]);
-        }
+        let folders = self.directories.borrow().children(&settings.scope);
         self.folder.remove_all();
         self.folder.append_text(
             &settings
@@ -1213,32 +1240,35 @@ impl View {
 
     pub(super) fn step_source_preview(self: &Rc<Self>, forward: bool) {
         let pane = &self.source_browser;
-        let selected = pane.selected_file();
-        let files = pane.files.borrow();
-        let filtered = pane.filtered.borrow();
-        let Some(position) = selected.and_then(|selected| {
-            filtered
-                .iter()
-                .position(|&index| files[index].full == selected.full)
-        }) else {
+        if pane.filter_timer.borrow().is_some() {
+            return;
+        }
+        let Some(row) = pane.list.selected_row() else {
             return;
         };
+        let position = pane.offset.get() + row.index() as usize;
         let next = if forward {
             position.checked_add(1)
         } else {
             position.checked_sub(1)
         };
-        let Some(next) = next.filter(|&next| next < filtered.len()) else {
+        let Some(next) = next.filter(|&i| i < pane.filtered.borrow().len()) else {
             return;
         };
-        let selected = files[filtered[next]].full.clone();
-        drop(filtered);
-        drop(files);
-        self.update(|state| {
-            state.source_preferences.selected = Some(selected);
-            state.source_preferences.dismissed = false;
-        });
-        self.render_source_files(true, true);
+        let offset = next / PAGE_SIZE * PAGE_SIZE;
+        let row = next - offset;
+        if offset == pane.offset.get() {
+            // Keep the existing rows, gallery thumbnails and scroll position.
+            if let Some(item) = pane.list.row_at_index(row as i32) {
+                pane.updating.set(true);
+                pane.list.select_row(Some(&item));
+                pane.gallery.select(item.index());
+                pane.updating.set(false);
+                self.preview_source_row(item.index());
+            }
+        } else if let Some(state) = self.current().filter(TabState::shows_source_files) {
+            self.render_source_page(&state, offset, row, true);
+        }
     }
 
     pub(super) fn dismiss_source_preview(&self) {
@@ -1302,6 +1332,44 @@ impl View {
         if let Some(row) = pane.list.selected_row() {
             self.preview_source_row(row.index());
         }
+    }
+
+    fn source_filter_changed(self: &Rc<Self>, entry: &gtk::Entry) {
+        let pane = &self.source_browser;
+        if pane.updating.get() {
+            return;
+        }
+        // Save text immediately so a tab switch or a completing scan sees
+        // the latest query. Only coalesce expensive list and preview work.
+        if self
+            .update(|state| {
+                state.source_preferences.filter = entry.text().to_string();
+                state.source_preferences.selected = None;
+                state.source_preferences.dismissed = false;
+            })
+            .is_none()
+        {
+            return;
+        }
+        pane.offset.set(0);
+        pane.cancel_filter();
+        if pane.files.borrow().len() < DEFER_FILTER_AT {
+            self.render_source_files(false, true);
+            return;
+        }
+        pane.pages.set_sensitive(false);
+        let weak = Rc::downgrade(self);
+        pane.filter_timer.replace(Some(glib::timeout_add_local_once(
+            FILTER_DELAY,
+            move || {
+                if let Some(view) = weak.upgrade() {
+                    let pane = &view.source_browser;
+                    pane.filter_timer.take();
+                    pane.pages.set_sensitive(true);
+                    view.render_source_files(false, true);
+                }
+            },
+        )));
     }
 
     fn adapt_source_filters(self: &Rc<Self>, resort: bool) {
@@ -1407,17 +1475,22 @@ impl View {
                     .map_err(|_| ())?;
                 let marks = marks
                     .into_iter()
-                    .map(|mark| (mark.path.clone(), mark))
+                    .map(|mark| (mark.path.clone(), std::sync::Arc::new(mark)))
                     .collect::<BTreeMap<_, _>>();
-                for file in &mut outcome.files {
-                    if let Some(mark) = marks.get(&file.full) {
-                        file.mark = mark.clone();
-                    }
-                    if let Some(mark) = project_path(file).and_then(|project| marks.get(&project)) {
-                        file.project_mark = mark.clone();
+                if !marks.is_empty() {
+                    for file in &mut outcome.files {
+                        if let Some(mark) = marks.get(&file.full) {
+                            file.mark = mark.clone();
+                        }
+                        if let Some(mark) =
+                            project_path(file).and_then(|project| marks.get(project))
+                        {
+                            file.project_mark = mark.clone();
+                        }
                     }
                 }
-                Ok::<_, ()>(outcome)
+                let directories = navigation::Directories::build(&outcome.files, &cancel)?;
+                Ok::<_, ()>((outcome, directories))
             })
             .await;
             let Some(view) = weak
@@ -1435,11 +1508,13 @@ impl View {
                 return;
             };
             match result {
-                Ok(Ok(mut outcome)) => {
+                Ok(Ok((mut outcome, directories))) => {
+                    pane.install_directories(directories);
                     if state.source_preferences.order != SortOrder::RecentlyAdded {
                         sort_files(&mut outcome.files, state.source_preferences.order);
                     }
                     let first_render = !pane.rendered.replace(true);
+                    pane.batch.reconcile(&outcome.files);
                     pane.files.replace(outcome.files);
                     pane.truncated.set(outcome.truncated);
                     pane.git_partial.set(outcome.git_partial);
@@ -1461,13 +1536,14 @@ impl View {
         auto_select_tracked: bool,
     ) {
         let pane = &self.source_browser;
+        pane.cancel_filter();
         if !pane.rendered.get() {
             return;
         }
-        let Some(state) = self.current().filter(|state| state.shows_source_files()) else {
+        let Some(mut state) = self.current().filter(|state| state.shows_source_files()) else {
             return;
         };
-        let mut settings = state.source_preferences;
+        let settings = &mut state.source_preferences;
         let roots = pane
             .scope
             .borrow()
@@ -1488,34 +1564,36 @@ impl View {
         let query = FilenameQuery::new(&settings.filter);
         let now = SystemTime::now();
         pane.updating.set(true);
-        clear_rows(&pane.list);
         let files = pane.files.borrow();
-        pane.batch.reconcile(&files);
-        pane.render_navigation(&files, &settings);
-        let scoped: Vec<usize> = files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| {
-                settings.scope.matches(file, now)
-                    && query.matches(file)
-                    && match settings.mark_filter.as_str() {
-                        "starred" => file.mark.starred || file.project_mark.starred,
-                        "noted" => !file.mark.note.is_empty() || !file.project_mark.note.is_empty(),
-                        "important" | "todo" | "done" => {
-                            file.mark.label.id() == settings.mark_filter
-                                || file.project_mark.label.id() == settings.mark_filter
-                        }
-                        _ => true,
-                    }
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let tracked_matches = scoped
-            .iter()
-            .filter(|&&index| files[index].git_tracked)
-            .count();
-        let tracked_total = files.iter().filter(|file| file.git_tracked).count();
-        let untracked_matches = scoped.len().saturating_sub(tracked_matches);
+        pane.render_navigation(settings);
+        let mut counts = [[0usize; FileCategory::ALL.len()]; 2];
+        let mut tracked_total = 0;
+        let mut matches = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            tracked_total += usize::from(file.git_tracked);
+            if !settings.scope.matches(file, now) || !query.matches(file) {
+                continue;
+            }
+            let marked = match settings.mark_filter.as_str() {
+                "starred" => file.mark.starred || file.project_mark.starred,
+                "noted" => !file.mark.note.is_empty() || !file.project_mark.note.is_empty(),
+                "important" | "todo" | "done" => {
+                    file.mark.label.id() == settings.mark_filter
+                        || file.project_mark.label.id() == settings.mark_filter
+                }
+                _ => true,
+            };
+            if marked {
+                let group = &mut counts[usize::from(file.git_tracked)];
+                group[FileCategory::All as usize] += 1;
+                group[file.category as usize] += 1;
+                if settings.kind.matches(file) {
+                    matches.push(index);
+                }
+            }
+        }
+        let tracked_matches = counts[1][FileCategory::All as usize];
+        let untracked_matches = counts[0][FileCategory::All as usize];
         if auto_select_tracked
             && !settings.git_tracked
             && untracked_matches == 0
@@ -1533,37 +1611,23 @@ impl View {
             pane.git_partial.get(),
             settings.git_tracked,
         );
-        let scoped: Vec<_> = scoped
-            .into_iter()
-            .filter(|&index| files[index].git_tracked == settings.git_tracked)
-            .collect();
-        let mut counts = BTreeMap::<&str, usize>::new();
-        for &index in &scoped {
-            *counts.entry(files[index].category.id()).or_default() += 1;
-        }
+        let counts = &counts[usize::from(settings.git_tracked)];
         pane.kind.remove_all();
         for category in FileCategory::ALL {
-            let count = if category == FileCategory::All {
-                scoped.len()
-            } else {
-                counts.get(category.id()).copied().unwrap_or_default()
-            };
+            let count = counts[category as usize];
             pane.kind.append(
                 Some(category.id()),
                 &format!("{} · {count}", category.label()),
             );
         }
         pane.kind.set_active_id(Some(settings.kind.id()));
-        let mut matches: Vec<_> = scoped
-            .into_iter()
-            .filter(|&index| settings.kind.matches(&files[index]))
-            .collect();
+        matches.retain(|&index| files[index].git_tracked == settings.git_tracked);
         if settings.layout == "grouped" {
-            matches.sort_by_key(|&index| {
-                project_path(&files[index]).unwrap_or_else(|| files[index].root.clone())
+            matches.sort_by_cached_key(|&index| {
+                project_path(&files[index]).unwrap_or(&files[index].root)
             });
         }
-        pane.filtered.replace(matches.clone());
+
         let selected = settings
             .selected
             .as_ref()
@@ -1575,75 +1639,10 @@ impl View {
                 .get()
                 .min(matches.len().saturating_sub(1) / PAGE_SIZE * PAGE_SIZE)
         };
-        pane.offset.set(offset);
-        let end = (offset + PAGE_SIZE).min(matches.len());
-        pane.visible.replace(matches[offset..end].to_vec());
-        let mut previous_project = None;
-        for &index in &matches[offset..end] {
-            let file = &files[index];
-            let row = file_row(
-                file,
-                &display_path(&file.relative),
-                settings.layout != "compact",
-            );
-            if let Some(content) = row.child() {
-                row.set_child(None::<&gtk::Widget>);
-                let body = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-                body.append(&pane.batch.check(file));
-                content.set_hexpand(true);
-                body.append(&content);
-                row.set_child(Some(&body));
-            }
-            if settings.layout == "grouped" {
-                let project = project_path(file).unwrap_or_else(|| file.root.clone());
-                if previous_project.as_ref() != Some(&project) {
-                    let label = gtk::Label::builder()
-                        .label(
-                            project
-                                .file_name()
-                                .map(jwm_file_core::display_native_name)
-                                .unwrap_or_default(),
-                        )
-                        .xalign(0.0)
-                        .margin_top(10)
-                        .margin_bottom(4)
-                        .build();
-                    label.add_css_class("heading");
-                    row.set_header(Some(&label));
-                    previous_project = Some(project);
-                }
-            }
-            pane.list.append(&row);
-        }
         let row = selected
-            .filter(|&index| (offset..end).contains(&index))
-            .map_or(0, |index| index - offset);
-        let selected_row = pane.list.row_at_index(row as i32);
-        pane.list.select_row(selected_row.as_ref());
-        pane.gallery_large.set_visible(settings.layout == "gallery");
-        if settings.layout == "gallery" {
-            let page_files = matches[offset..end]
-                .iter()
-                .map(|&index| files[index].clone())
-                .collect();
-            if let Some(space) = state.space {
-                pane.gallery
-                    .render(space, page_files, row as i32, &pane.batch);
-            }
-            pane.presentation.set_visible_child_name("gallery");
-        } else {
-            pane.gallery.clear();
-            pane.presentation.set_visible_child_name("list");
-        }
-        pane.updating.set(false);
-        pane.pages.set_visible(matches.len() > PAGE_SIZE);
-        pane.previous.set_sensitive(offset > 0);
-        pane.next.set_sensitive(end < matches.len());
-        pane.page_label.set_text(&format!(
-            "{} / {}",
-            offset / PAGE_SIZE + 1,
-            matches.len().div_ceil(PAGE_SIZE).max(1)
-        ));
+            .and_then(|index| index.checked_sub(offset))
+            .filter(|&i| i < PAGE_SIZE)
+            .unwrap_or(0);
         let source = pane.scope.borrow().as_ref().and_then(|scope| {
             let [root] = scope.roots.as_slice() else {
                 return None;
@@ -1671,6 +1670,94 @@ impl View {
             summary
         };
         pane.set_summary(&summary);
+        pane.filtered.replace(matches);
+        drop(files);
+        self.render_source_page(&state, offset, row, auto_preview);
+    }
+
+    // Navigation operates on the already sorted, filtered snapshot. Only
+    // changes to the inventory or filters rebuild the matching index list.
+    fn render_source_page(
+        self: &Rc<Self>,
+        state: &TabState,
+        offset: usize,
+        row: usize,
+        auto_preview: bool,
+    ) {
+        let pane = &self.source_browser;
+        let settings = &state.source_preferences;
+        let matches = pane.filtered.borrow();
+        let files = pane.files.borrow();
+        pane.updating.set(true);
+        pane.batch.clear_checks();
+        clear_rows(&pane.list);
+        pane.offset.set(offset);
+        let end = (offset + PAGE_SIZE).min(matches.len());
+        pane.visible.replace(matches[offset..end].to_vec());
+        let mut previous_project = None;
+        for &index in &matches[offset..end] {
+            let file = &files[index];
+            let row = file_row(
+                file,
+                &display_path(&file.relative),
+                settings.layout != "compact",
+            );
+            if let Some(content) = row.child() {
+                row.set_child(None::<&gtk::Widget>);
+                let body = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                body.append(&pane.batch.check(file));
+                content.set_hexpand(true);
+                body.append(&content);
+                row.set_child(Some(&body));
+            }
+            if settings.layout == "grouped" {
+                let project = project_path(file).unwrap_or(&file.root);
+                if previous_project != Some(project) {
+                    let label = gtk::Label::builder()
+                        .label(
+                            project
+                                .file_name()
+                                .map(jwm_file_core::display_native_name)
+                                .unwrap_or_default(),
+                        )
+                        .xalign(0.0)
+                        .margin_top(10)
+                        .margin_bottom(4)
+                        .build();
+                    label.add_css_class("heading");
+                    row.set_header(Some(&label));
+                    previous_project = Some(project);
+                }
+            }
+            pane.list.append(&row);
+        }
+        let selected_row = pane.list.row_at_index(row as i32);
+        pane.list.select_row(selected_row.as_ref());
+        pane.gallery_large.set_visible(settings.layout == "gallery");
+        if settings.layout == "gallery" {
+            let page_files = matches[offset..end]
+                .iter()
+                .map(|&index| files[index].clone())
+                .collect();
+            if let Some(space) = state.space {
+                pane.gallery
+                    .render(space, page_files, row as i32, &pane.batch);
+            }
+            pane.presentation.set_visible_child_name("gallery");
+        } else {
+            pane.gallery.clear();
+            pane.presentation.set_visible_child_name("list");
+        }
+        pane.updating.set(false);
+        pane.pages.set_visible(matches.len() > PAGE_SIZE);
+        pane.previous.set_sensitive(offset > 0);
+        pane.next.set_sensitive(end < matches.len());
+        pane.page_label.set_text(&format!(
+            "{} / {}",
+            offset / PAGE_SIZE + 1,
+            matches.len().div_ceil(PAGE_SIZE).max(1)
+        ));
+        drop(matches);
         drop(files);
         if auto_preview {
             if let Some(row) = selected_row {
@@ -1980,7 +2067,7 @@ mod tests {
         assert!(Preferences::from_json(&invalid).is_none());
     }
 
-    fn named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+    pub(super) fn named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
         if widget.widget_name() == name {
             return Some(widget.clone());
         }
@@ -1994,7 +2081,7 @@ mod tests {
         None
     }
 
-    fn wait(mut ready: impl FnMut() -> bool) {
+    pub(super) fn wait(mut ready: impl FnMut() -> bool) {
         let context = glib::MainContext::default();
         let deadline = Instant::now() + Duration::from_secs(12);
         while !ready() {

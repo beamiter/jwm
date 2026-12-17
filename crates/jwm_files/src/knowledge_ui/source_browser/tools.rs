@@ -664,19 +664,30 @@ fn compare(view: &Rc<View>) {
     let Some(first) = view.source_browser.selected_file() else {
         return;
     };
-    let mut files = view.source_browser.filtered_files();
-    let Some(second) = files
-        .iter()
-        .find(|file| file.full != first.full && file.category == first.category)
-        .or_else(|| files.iter().find(|file| file.full != first.full))
-        .cloned()
-    else {
-        view.status.set_text("至少需要两份资料才能对比。");
-        return;
+    // Choose the best partner from the entire result set, but only clone
+    // the bounded set of rows the comparison window can actually show.
+    let files = {
+        let inventory = view.source_browser.files.borrow();
+        let filtered = view.source_browser.filtered.borrow();
+        let others = filtered
+            .iter()
+            .map(|&index| &inventory[index])
+            .filter(|file| file.full != first.full);
+        let Some(second) = others
+            .clone()
+            .find(|file| file.category == first.category)
+            .or_else(|| others.clone().next())
+        else {
+            view.status.set_text("至少需要两份资料才能对比。");
+            return;
+        };
+        [&first, second]
+            .into_iter()
+            .chain(others.filter(|file| file.full != second.full))
+            .take(COMPARISON_CHOICES)
+            .cloned()
+            .collect()
     };
-    files.retain(|file| file.full != first.full && file.full != second.full);
-    files.insert(0, second);
-    files.insert(0, first);
     open_comparison(view, files);
 }
 

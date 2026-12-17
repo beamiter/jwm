@@ -18,7 +18,7 @@ use crate::BatteryState;
 #[cfg(feature = "provider-brightnessctl")]
 use crate::BrightnessState;
 #[cfg(feature = "provider-alsa")]
-use crate::{AudioDeviceInfo, AudioState, Percent};
+use crate::{AudioDeviceInfo, AudioState, Percent, audio_manager::AudioChange};
 #[cfg(feature = "transport-shared")]
 use crate::{
     DockItemGeometry, MAX_MODEL_MINIMIZED_WINDOWS, SendOutcome, SharedTransport, WindowToken,
@@ -1306,40 +1306,35 @@ impl BarRuntime {
         RuntimeUpdate::default()
     }
 
+    /// Apply a sidebar slider position directly, even if the default output
+    /// changed since the last rendered frame.
+    #[cfg(feature = "provider-alsa")]
+    pub fn set_master_volume(&mut self, percent: i32) -> RuntimeUpdate {
+        self.change_audio("set_volume", AudioChange::Set(percent, false))
+    }
+
+    #[cfg(feature = "provider-alsa")]
+    fn change_audio(&mut self, operation: &'static str, change: AudioChange) -> RuntimeUpdate {
+        let result = self.audio.change_master(change);
+        let mut update = self.sync_audio();
+        if let Err(error) = result {
+            update.issues.push(RuntimeIssue::AdapterFailed {
+                adapter: RuntimeAdapter::Audio,
+                operation,
+                message: error.to_string(),
+            });
+        }
+        update
+    }
+
     fn execute_audio(&mut self, effect: BarEffect) -> RuntimeUpdate {
         #[cfg(feature = "provider-alsa")]
-        {
-            let operation = match effect {
-                BarEffect::ToggleMute => "toggle_mute",
-                BarEffect::AdjustVolume(_) => "adjust_volume",
-                _ => unreachable!("execute_audio only receives audio effects"),
-            };
-            let device = self.audio.get_master_device().cloned();
-            let result = match (device, effect) {
-                (Some(device), BarEffect::ToggleMute) => self
-                    .audio
-                    .toggle_mute(&device.name)
-                    .map(|_| ())
-                    .map_err(|error| error.to_string()),
-                (Some(device), BarEffect::AdjustVolume(delta)) => self
-                    .audio
-                    .adjust_volume(&device.name, delta)
-                    .map(|_| ())
-                    .map_err(|error| error.to_string()),
-                (None, _) => Err("no playback volume device is available".to_owned()),
-                _ => unreachable!("execute_audio only receives audio effects"),
-            };
-
-            let mut update = RuntimeUpdate::default();
-            if let Err(error) = result {
-                update.issues.push(RuntimeIssue::AdapterFailed {
-                    adapter: RuntimeAdapter::Audio,
-                    operation,
-                    message: error,
-                });
+        match effect {
+            BarEffect::ToggleMute => self.change_audio("toggle_mute", AudioChange::ToggleMute),
+            BarEffect::AdjustVolume(delta) => {
+                self.change_audio("adjust_volume", AudioChange::Adjust(delta))
             }
-            update.merge(self.sync_audio());
-            update
+            _ => unreachable!("execute_audio only receives audio effects"),
         }
 
         #[cfg(not(feature = "provider-alsa"))]

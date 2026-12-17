@@ -4116,9 +4116,9 @@ fn native_knowledge_auto_attaches_current_path_and_loads_previews() {
     let window = app.active_window().unwrap();
     let widget = window.upcast_ref::<gtk::Widget>();
     let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
-    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
-
-    action("win.knowledge");
+    let knowledge: gtk::Button = named("jwm-files-knowledge-button").downcast().unwrap();
+    assert_eq!(knowledge.label().as_deref(), Some("知识库"));
+    knowledge.emit_clicked();
     let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
     let roots: gtk::ComboBoxText = named("jwm-knowledge-roots").downcast().unwrap();
     let rows: gtk::ListBox = named("jwm-knowledge-source-files").downcast().unwrap();

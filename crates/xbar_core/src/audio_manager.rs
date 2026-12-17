@@ -58,10 +58,16 @@ impl AudioDeviceType {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AudioChange {
+    Set(i32, bool),
+    Adjust(i32),
+    ToggleMute,
+}
+
 /// Audio system manager with a single source of truth for device state.
 #[derive(Debug)]
 pub struct AudioManager {
-    mixer: Option<Mixer>,
     /// The single, authoritative list of audio devices.
     devices: Vec<AudioDevice>,
     last_update: Instant,
@@ -79,7 +85,6 @@ impl AudioManager {
         let now = Instant::now();
 
         let mut manager = Self {
-            mixer: None,
             devices: Vec::new(),
             last_update: now,
             last_refresh_attempt: now,
@@ -98,21 +103,22 @@ impl AudioManager {
         manager
     }
 
-    /// Initializes the ALSA mixer.
-    fn initialize_mixer() -> Result<Mixer> {
-        let mixer = Mixer::new("default", false).context("Failed to initialize ALSA mixer")?;
-        info!("Successfully initialized ALSA mixer");
-        Ok(mixer)
-    }
-
     /// Refreshes the list of audio devices from the system.
     pub fn refresh_devices(&mut self) -> Result<()> {
-        let refresh_result = self.scan_devices();
+        self.current_mixer().map(drop)
+    }
+
+    // The ALSA PulseAudio plugin resolves the default sink when attached.
+    // handle_events() alone keeps targeting that sink after a route change.
+    // Scope the handle to one poll or read-modify-write transaction so even
+    // the first scroll between polls starts from the new sink's actual level.
+    fn current_mixer(&mut self) -> Result<Mixer> {
+        let refresh_result = Self::scan_devices();
         let now = Instant::now();
         self.last_refresh_attempt = now;
 
         match refresh_result {
-            Ok(new_devices) => {
+            Ok((mixer, new_devices)) => {
                 self.devices = new_devices;
                 self.last_update = now;
                 self.consecutive_refresh_failures = 0;
@@ -120,33 +126,18 @@ impl AudioManager {
                 self.error_count = 0;
 
                 debug!("Refreshed {} audio devices", self.devices.len());
-                Ok(())
+                Ok(mixer)
             }
             Err(error) => {
                 self.consecutive_refresh_failures =
                     self.consecutive_refresh_failures.saturating_add(1);
-                // A failed handle must not permanently prevent recovery. The next scheduled
-                // refresh will create a fresh mixer while the last good device cache remains.
-                self.mixer = None;
                 Err(error)
             }
         }
     }
 
-    fn scan_devices(&mut self) -> Result<Vec<AudioDevice>> {
-        if self.mixer.is_none() {
-            self.mixer = Some(Self::initialize_mixer()?);
-        }
-
-        let mixer = self
-            .mixer
-            .as_ref()
-            .ok_or_else(|| anyhow!("Mixer not available during device refresh"))?;
-
-        mixer
-            .handle_events()
-            .context("Failed to process ALSA mixer events")?;
-
+    fn scan_devices() -> Result<(Mixer, Vec<AudioDevice>)> {
+        let mixer = Mixer::new("default", false).context("Failed to initialize ALSA mixer")?;
         let mut new_devices = Vec::new();
 
         for selem in mixer.iter().filter_map(Selem::new) {
@@ -182,7 +173,7 @@ impl AudioManager {
             );
         }
 
-        Ok(new_devices)
+        Ok((mixer, new_devices))
     }
 
     /// Returns a slice of all available audio devices.
@@ -210,84 +201,88 @@ impl AudioManager {
 
     /// Sets the volume and mute state for a given device.
     pub fn set_volume(&mut self, device_name: &str, volume: i32, mute: bool) -> Result<()> {
-        let volume = clamp_volume(volume);
-        let mixer = self
-            .mixer
-            .as_ref()
-            .ok_or_else(|| anyhow!("No mixer available to set volume"))?;
-
-        let selem = mixer
-            .find_selem(&SelemId::new(device_name, 0))
-            .ok_or_else(|| anyhow!("Audio device '{}' not found", device_name))?;
-
-        let has_volume = selem.has_playback_volume();
-        let has_switch = selem.has_playback_switch();
-
-        if has_volume {
-            let (min, max) = selem.get_playback_volume_range();
-            let alsa_volume = percentage_to_alsa_volume(volume, min, max);
-            selem
-                .set_playback_volume_all(alsa_volume)
-                .with_context(|| format!("Failed to set volume for '{}'", device_name))?;
-        }
-
-        if has_switch {
-            let switch_val = if mute { 0 } else { 1 };
-            selem
-                .set_playback_switch_all(switch_val)
-                .with_context(|| format!("Failed to set mute for '{}'", device_name))?;
-        }
-
-        // Update the state in our single source of truth.
-        update_cached_device(
-            &mut self.devices,
-            device_name,
-            has_volume.then_some(volume),
-            has_switch.then_some(mute),
-        );
-
-        info!(
-            "Set '{}' volume to {}%, muted: {}",
-            device_name, volume, mute
-        );
+        self.change(Some(device_name), AudioChange::Set(volume, mute))?;
         Ok(())
     }
 
-    /// Toggles the mute state of a device.
+    /// Toggle mute without rewriting the current volume or channel balance.
     pub fn toggle_mute(&mut self, device_name: &str) -> Result<bool> {
-        let current_state = self
-            .find_device(device_name)
-            .cloned() // Clone to avoid mutable/immutable borrow issues.
-            .ok_or_else(|| anyhow!("Device '{}' not found for toggling mute", device_name))?;
-
-        if !current_state.has_switch_control {
-            return Err(anyhow!("Audio device '{}' has no mute switch", device_name));
-        }
-
-        let new_mute_state = !current_state.is_muted;
-        self.set_volume(device_name, current_state.volume, new_mute_state)?;
-
-        Ok(new_mute_state)
+        Ok(self
+            .change(Some(device_name), AudioChange::ToggleMute)?
+            .is_muted)
     }
 
-    /// Adjusts the volume of a device by a given step.
+    /// Adjust the current level without changing the mute switch.
     pub fn adjust_volume(&mut self, device_name: &str, step: i32) -> Result<i32> {
-        let current_device = self
-            .find_device(device_name)
-            .cloned() // Clone to avoid mutable/immutable borrow issues.
-            .ok_or_else(|| anyhow!("Device '{}' not found for adjusting volume", device_name))?;
+        Ok(self
+            .change(Some(device_name), AudioChange::Adjust(step))?
+            .volume)
+    }
 
-        if !current_device.has_volume_control {
-            return Err(anyhow!(
-                "Audio device '{}' has no playback volume control",
-                device_name
-            ));
+    pub(crate) fn change_master(&mut self, change: AudioChange) -> Result<()> {
+        self.change(None, change)?;
+        Ok(())
+    }
+
+    fn change(&mut self, name: Option<&str>, change: AudioChange) -> Result<&AudioDevice> {
+        let mixer = self.current_mixer()?;
+        let device = match name {
+            Some(name) => self
+                .find_device(name)
+                .with_context(|| format!("Audio device '{name}' not found"))?,
+            None => self
+                .get_master_device()
+                .context("No playback volume device available")?,
+        };
+        let index = device.index;
+        let name = &device.name;
+        let selem = mixer
+            .find_selem(&SelemId::new(name, 0))
+            .with_context(|| format!("Audio device '{name}' not found"))?;
+
+        // Never rewrite the volume when toggling mute (or vice versa on scroll).
+        let (volume, mute) = match change {
+            AudioChange::Set(volume, mute) => (
+                device.has_volume_control.then_some(clamp_volume(volume)),
+                device.has_switch_control.then_some(mute),
+            ),
+            AudioChange::Adjust(step) => {
+                if !device.has_volume_control {
+                    return Err(anyhow!(
+                        "Audio device '{name}' has no playback volume control"
+                    ));
+                }
+                (
+                    Some(adjusted_volume(Self::get_element_volume(&selem)?, step)),
+                    None,
+                )
+            }
+            AudioChange::ToggleMute => {
+                if !device.has_switch_control {
+                    return Err(anyhow!("Audio device '{name}' has no mute switch"));
+                }
+                (None, Some(!Self::get_element_mute_status(&selem)?))
+            }
+        };
+        if let Some(volume) = volume {
+            let (min, max) = selem.get_playback_volume_range();
+            selem
+                .set_playback_volume_all(percentage_to_alsa_volume(volume, min, max))
+                .with_context(|| format!("Failed to set volume for '{name}'"))?;
+        }
+        if let Some(mute) = mute {
+            selem
+                .set_playback_switch_all(i32::from(!mute))
+                .with_context(|| format!("Failed to set mute for '{name}'"))?;
         }
 
-        let new_volume = adjusted_volume(current_device.volume, step);
-        self.set_volume(device_name, new_volume, current_device.is_muted)?;
-
-        Ok(new_volume)
+        let device = &mut self.devices[index];
+        update_cached_device(device, volume, mute);
+        info!(
+            "Set '{}' volume to {}%, muted: {}",
+            device.name, device.volume, device.is_muted
+        );
+        Ok(device)
     }
 
     /// Refreshes devices if the update interval has passed.
@@ -405,19 +400,12 @@ fn first_playback_channel(selem: &Selem<'_>) -> Result<SelemChannelId> {
         .ok_or_else(|| anyhow!("Mixer element has no playback channel"))
 }
 
-fn update_cached_device(
-    devices: &mut [AudioDevice],
-    device_name: &str,
-    volume: Option<i32>,
-    mute: Option<bool>,
-) {
-    if let Some(device) = devices.iter_mut().find(|device| device.name == device_name) {
-        if let Some(volume) = volume {
-            device.volume = clamp_volume(volume);
-        }
-        if let Some(mute) = mute {
-            device.is_muted = mute;
-        }
+fn update_cached_device(device: &mut AudioDevice, volume: Option<i32>, mute: Option<bool>) {
+    if let Some(volume) = volume {
+        device.volume = clamp_volume(volume);
+    }
+    if let Some(mute) = mute {
+        device.is_muted = mute;
     }
 }
 
@@ -427,7 +415,7 @@ fn percentage_to_alsa_volume(percentage: i32, min: i64, max: i64) -> i64 {
     }
 
     let span = i128::from(max) - i128::from(min);
-    let scaled = i128::from(min) + span * i128::from(clamp_volume(percentage)) / 100;
+    let scaled = i128::from(min) + (span * i128::from(clamp_volume(percentage)) + 50) / 100;
     // `scaled` is a point between two i64 endpoints, so this conversion cannot fail.
     i64::try_from(scaled).unwrap_or(min)
 }
@@ -440,7 +428,7 @@ fn alsa_volume_to_percentage(volume: i64, min: i64, max: i64) -> i32 {
     let volume = volume.clamp(min, max);
     let offset = i128::from(volume) - i128::from(min);
     let span = i128::from(max) - i128::from(min);
-    (offset * 100 / span) as i32
+    ((offset * 100 + span / 2) / span) as i32
 }
 
 fn refresh_retry_interval(base_interval: Duration, consecutive_failures: u32) -> Duration {
@@ -511,19 +499,19 @@ mod tests {
 
     #[test]
     fn cached_volume_is_clamped_to_percentage_range() {
-        let mut devices = vec![test_device("Master", 0, 50)];
+        let mut device = test_device("Master", 0, 50);
 
-        update_cached_device(&mut devices, "Master", Some(150), Some(true));
-        assert_eq!(devices[0].volume, 100);
-        assert!(devices[0].is_muted);
+        update_cached_device(&mut device, Some(150), Some(true));
+        assert_eq!(device.volume, 100);
+        assert!(device.is_muted);
 
-        update_cached_device(&mut devices, "Master", Some(-20), Some(false));
-        assert_eq!(devices[0].volume, 0);
-        assert!(!devices[0].is_muted);
+        update_cached_device(&mut device, Some(-20), Some(false));
+        assert_eq!(device.volume, 0);
+        assert!(!device.is_muted);
 
-        update_cached_device(&mut devices, "Master", None, Some(true));
-        assert_eq!(devices[0].volume, 0);
-        assert!(devices[0].is_muted);
+        update_cached_device(&mut device, None, Some(true));
+        assert_eq!(device.volume, 0);
+        assert!(device.is_muted);
     }
 
     #[test]
@@ -532,6 +520,14 @@ mod tests {
         assert_eq!(adjusted_volume(50, i32::MIN), 0);
         assert_eq!(adjusted_volume(90, 20), 100);
         assert_eq!(adjusted_volume(10, -20), 0);
+    }
+
+    #[test]
+    fn pulse_levels_round_trip_without_losing_a_percent_on_each_scroll() {
+        for percent in 0..=100 {
+            let raw = percentage_to_alsa_volume(percent, 0, 65536);
+            assert_eq!(alsa_volume_to_percentage(raw, 0, 65536), percent);
+        }
     }
 
     #[test]

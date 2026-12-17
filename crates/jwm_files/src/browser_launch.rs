@@ -17,6 +17,9 @@ const WINDOW_LIMIT_REACHED: glib::ExitCode = glib::ExitCode::new(4);
 const SESSION_CONFLICT: glib::ExitCode = glib::ExitCode::new(5);
 const DIFFERENT_KNOWLEDGE_PROFILE: glib::ExitCode = glib::ExitCode::new(6);
 const ANCHOR_REQUEST_CONFLICT: glib::ExitCode = glib::ExitCode::new(7);
+// Avoid forwarding a new launch to a pre-upgrade primary that still
+// extracts an oversized tree before checking its traversal budget.
+const KNOWLEDGE_VERB: &str = "--knowledge-browse";
 const ANCHOR_PROTOCOL: &str = "1";
 const RECENT_ANCHOR_REQUESTS: usize = 128;
 
@@ -87,7 +90,10 @@ fn request(arguments: &[OsString]) -> Option<(LaunchRequest<'_>, &[OsString])> {
             Some((LaunchRequest::Open(Path::new(path)), &arguments[1..]))
         }
         [verb, path, device, inode, _, _, _]
-            if (verb == "--knowledge" || verb == "--knowledge-preview")
+            if (verb == KNOWLEDGE_VERB
+                || verb == "--knowledge-attach"
+                || verb == "--knowledge-preview"
+                || verb == "--knowledge")
                 && Path::new(path).is_absolute() =>
         {
             Some((
@@ -226,9 +232,7 @@ pub(super) fn run(
                     return glib::ExitCode::FAILURE;
                 };
                 args.extend([
-                    // Receivers from before the source landing page reject the
-                    // new verb, so a freshly installed Files opens it locally.
-                    "--knowledge-preview".into(),
+                    KNOWLEDGE_VERB.into(),
                     path.unwrap_or_else(|| home.to_path_buf()).into_os_string(),
                     device.to_string().into(),
                     inode.to_string().into(),
@@ -496,11 +500,14 @@ mod tests {
         assert_eq!(native, path);
         assert_eq!(profile, (17, 63));
         assert_eq!(scope, &arguments[4..]);
-        arguments[0] = "--knowledge-preview".into();
-        assert!(matches!(
-            request(&arguments),
-            Some((LaunchRequest::Knowledge { .. }, _))
-        ));
+        for verb in ["--knowledge-preview", "--knowledge-attach", KNOWLEDGE_VERB] {
+            arguments[0] = verb.into();
+            assert!(matches!(
+                request(&arguments),
+                Some((LaunchRequest::Knowledge { path: native, profile: (17, 63) }, scope))
+                    if native == path && scope == &arguments[4..]
+            ));
+        }
         arguments[1] = relative;
         assert!(request(&arguments).is_none());
         arguments[1] = path.into_os_string();

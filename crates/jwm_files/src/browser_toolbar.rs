@@ -216,12 +216,9 @@ impl Toolbar {
         inspector.set_tooltip_text(Some("预览与详情侧栏（Alt+P）"));
         crate::browser_chrome::accessible_text(&inspector, "预览与详情侧栏", Some("Alt+P"));
         workspace_tools.append(&inspector);
-        let knowledge = command(
-            "accessories-dictionary-symbolic",
-            "win.knowledge",
-            "知识库模式",
-            "Alt+K",
-        );
+        let knowledge = gtk::Button::with_label("知识库");
+        knowledge.set_action_name(Some("win.knowledge"));
+        crate::browser_chrome::accessible_text(&knowledge, "知识库模式", Some("Alt+K"));
         knowledge.set_tooltip_text(Some("将当前目录加入知识库并切换到知识库模式（Alt+K）"));
         knowledge.set_widget_name("jwm-files-knowledge-button");
         workspace_tools.append(&knowledge);

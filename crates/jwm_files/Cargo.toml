@@ -20,6 +20,7 @@ path = "src/bin/jwm-contentd.rs"
 [dependencies]
 futures-channel = "=0.3.34"
 gtk4 = "=0.11.4"
+hashbrown = { version = "=0.17.2", default-features = false }
 gstreamer = { version = "0.25", features = ["v1_20"] }
 gstreamer-app = { version = "0.25", features = ["v1_20"] }
 gstreamer-video = { version = "0.25", features = ["v1_20"] }
