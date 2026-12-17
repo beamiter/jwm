@@ -877,6 +877,12 @@ impl View {
                 return;
             }
         };
+        // Reset the previous location before dispatch. Filters entered while
+        // the new source is being attached must survive the worker reply.
+        let Some(state) = self.update(|state| state.source_preferences.reset_location()) else {
+            return;
+        };
+        self.source_browser.restore(&state.source_preferences);
         self.layout
             .set_document(state.document.is_some() || self.source_browser.showing_preview());
         self.search.prepare(&state.query);

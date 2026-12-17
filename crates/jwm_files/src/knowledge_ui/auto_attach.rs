@@ -488,6 +488,34 @@ mod tests {
     }
 
     #[test]
+    fn recreated_directory_replaces_stale_root_and_queues_its_own_index() {
+        let base = temp_dir("recreated");
+        let dir = base.join("outputs");
+        fs::create_dir(&dir).unwrap();
+        let mut store = Store::at(&base.join("knowledge")).unwrap();
+        let space = store.create_space("outputs").unwrap();
+        let original = local_source::root_identity(&dir).unwrap();
+        store
+            .allow_root(space, &dir, &original.key_bytes())
+            .unwrap();
+
+        fs::rename(&dir, base.join("previous")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let current = local_source::root_identity(&dir).unwrap();
+        assert_ne!(original, current);
+        let outcome = attach_and_read_local(&mut store, None, None, false, &dir).unwrap();
+        assert_eq!(outcome.space, space);
+        assert_eq!(outcome.root.as_deref(), Some(dir.as_path()));
+        assert_eq!(outcome.catalog.roots.len(), 1);
+        assert_eq!(outcome.catalog.roots[0].identity, current.key_bytes());
+        assert!(outcome.catalog.unavailable_roots.is_empty());
+        assert_eq!(outcome.jobs.len(), 1);
+        assert_eq!(outcome.jobs[0].root().identity, current.key_bytes());
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn selects_space_that_already_owns_current_directory() {
         let base = temp_dir("multi-space");
         let a = base.join("alpha");

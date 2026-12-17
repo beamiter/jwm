@@ -36,7 +36,7 @@ pub(in crate::knowledge_ui) fn visit(
         .source_marks(space)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|m| (m.path.clone(), m))
+        .map(|m| (m.path.clone(), std::sync::Arc::new(m)))
         .collect::<HashMap<_, _>>();
     let outcome: catalog::HistoryOutcome = catalog::visit_history(
         std::slice::from_ref(&root),
@@ -46,7 +46,7 @@ pub(in crate::knowledge_ui) fn visit(
             if let Some(mark) = marks.get(&file.full) {
                 file.mark = mark.clone();
             }
-            if let Some(mark) = catalog::project_path(&file).and_then(|p| marks.get(&p)) {
+            if let Some(mark) = catalog::project_path(&file).and_then(|p| marks.get(p)) {
                 file.project_mark = mark.clone();
             }
             let relative = file.relative.clone();
@@ -65,8 +65,8 @@ pub(in crate::knowledge_ui) fn visit(
                 kind: file.category,
                 git_tracked: file.git_tracked,
                 rank: 0,
-                mark: model::Mark::from(&file.mark),
-                project_mark: model::Mark::from(&file.project_mark),
+                mark: model::Mark::from(file.mark.as_ref()),
+                project_mark: model::Mark::from(file.project_mark.as_ref()),
                 stale: false,
                 target: model::Target::Local {
                     root: root.clone(),

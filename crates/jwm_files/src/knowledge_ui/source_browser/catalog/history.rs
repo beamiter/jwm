@@ -47,7 +47,7 @@ pub(in crate::knowledge_ui) fn visit_history(
         let started = Instant::now();
         let walking = Cancellation::default();
         let mut timed_out = false;
-        let result = visit_local_index(
+        let result = visit_local_index_for_browse(
             &root.path,
             root_identity,
             jwm_file_core::WalkOptions {
@@ -55,7 +55,7 @@ pub(in crate::knowledge_ui) fn visit_history(
                 ..RESEARCH_WALK_OPTIONS
             },
             &walking,
-            |entry| {
+            |entry, created| {
                 if cancel.check().is_err() {
                     walking.cancel();
                     return;
@@ -92,14 +92,14 @@ pub(in crate::knowledge_ui) fn visit_history(
                 if !seen.insert(full.clone()) {
                     return;
                 }
-                if let Some(file) = observe_file(
+                if let Some(file) = from_metadata(
                     root,
                     root_identity,
                     entry,
+                    created,
                     category,
                     tracked,
                     collected.get(&full).map(|id| (*id).clone()),
-                    &walking,
                 ) {
                     outcome.visited += 1;
                     emit(file);

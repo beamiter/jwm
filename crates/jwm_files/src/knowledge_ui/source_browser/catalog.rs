@@ -4,7 +4,8 @@ use super::super::{code_workspace, image_workspace, media_workspace, pdf, text_w
 use super::tracked::Classifier;
 use jwm_content_index::RESEARCH_WALK_OPTIONS;
 use jwm_file_core::{
-    Cancellation, FileIdentity, FileKind, IndexEntry, open_indexed_preview, visit_local_index,
+    Cancellation, FileIdentity, FileKind, IndexEntry, open_indexed_preview,
+    visit_local_index_for_browse,
 };
 use jwm_knowledge::{
     local_source,
@@ -12,7 +13,9 @@ use jwm_knowledge::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -189,10 +192,22 @@ pub(in crate::knowledge_ui) struct SourceFile {
     pub(in crate::knowledge_ui) added: SystemTime,
     pub(in crate::knowledge_ui) modified: SystemTime,
     pub(in crate::knowledge_ui) bytes: u64,
-    pub(in crate::knowledge_ui) mark: SourceMark,
-    pub(in crate::knowledge_ui) project_mark: SourceMark,
-    pub(in crate::knowledge_ui) search_key: String,
-    name_key: String,
+    pub(in crate::knowledge_ui) mark: Arc<SourceMark>,
+    pub(in crate::knowledge_ui) project_mark: Arc<SourceMark>,
+    // Lowercase UTF-8 paths can be searched directly without a second copy.
+    folded: Option<Box<str>>,
+}
+
+impl SourceFile {
+    fn search_key(&self) -> &str {
+        self.folded
+            .as_deref()
+            .unwrap_or_else(|| self.full.to_str().expect("unfolded UTF-8 path"))
+    }
+
+    fn name_key(&self) -> &str {
+        self.search_key().rsplit('/').next().unwrap_or_default()
+    }
 }
 
 pub(in crate::knowledge_ui) struct ScanOutcome {
@@ -218,9 +233,14 @@ impl BrowseScope {
         {
             return false;
         }
-        let folder = self.folder.as_deref().unwrap_or(&file.root);
-        if !file.full.starts_with(folder)
-            || (self.direct_only && file.full.parent() != Some(folder))
+        // Inventory rows already belong to their root; only narrow further
+        // for an explicit folder or a direct-child query.
+        if self
+            .folder
+            .as_ref()
+            .is_some_and(|folder| !file.full.starts_with(folder))
+            || (self.direct_only
+                && file.full.parent() != Some(self.folder.as_deref().unwrap_or(&file.root)))
         {
             return false;
         }
@@ -256,28 +276,39 @@ impl FilenameQuery {
     }
 
     pub(in crate::knowledge_ui) fn matches(&self, file: &SourceFile) -> bool {
-        let directory = file
-            .full
-            .parent()
-            .unwrap_or(&file.root)
-            .to_string_lossy()
-            .to_lowercase();
-        let note = format!("{} {}", file.mark.note, file.project_mark.note).to_lowercase();
-        self.terms
-            .iter()
-            .all(|term| file.search_key.contains(term) || note.contains(term))
-            && self.directories.iter().all(|term| directory.contains(term))
+        if self.terms.is_empty() && self.directories.is_empty() {
+            return true;
+        }
+        let path = file.search_key();
+        let directory = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if !self.directories.iter().all(|term| directory.contains(term)) {
+            return false;
+        }
+        let mut notes = None;
+        self.terms.iter().all(|term| {
+            path.contains(term)
+                || ((!file.mark.note.is_empty() || !file.project_mark.note.is_empty())
+                    && notes
+                        .get_or_insert_with(|| {
+                            format!("{} {}", file.mark.note, file.project_mark.note).to_lowercase()
+                        })
+                        .contains(term))
+        })
     }
 }
 
-pub(in crate::knowledge_ui) fn project_path(file: &SourceFile) -> Option<PathBuf> {
-    let mut parts = file.relative.components();
-    let first = parts.next()?;
-    parts.next().map(|_| file.root.join(first.as_os_str()))
+pub(in crate::knowledge_ui) fn project_path(file: &SourceFile) -> Option<&Path> {
+    // Borrow the project prefix instead of allocating it on each filter or sort.
+    let depth = file.relative.components().count();
+    if depth < 2 {
+        return None;
+    }
+    file.full.ancestors().nth(depth - 1)
 }
 
 pub(in crate::knowledge_ui) fn sort_files(files: &mut [SourceFile], order: SortOrder) {
-    files.sort_by(|left, right| {
+    // Full path breaks ties in this de-duplicated inventory. Sort in place.
+    files.sort_unstable_by(|left, right| {
         let date_order = match order {
             SortOrder::RecentlyAdded => right.added.cmp(&left.added),
             SortOrder::RecentlyModified => right.modified.cmp(&left.modified),
@@ -294,7 +325,7 @@ pub(in crate::knowledge_ui) fn sort_files(files: &mut [SourceFile], order: SortO
                 .then_with(|| right.modified.cmp(&left.modified)),
         };
         date_order
-            .then_with(|| left.name_key.cmp(&right.name_key))
+            .then_with(|| left.name_key().cmp(right.name_key()))
             .then_with(|| left.full.cmp(&right.full))
     });
 }
@@ -307,6 +338,41 @@ pub(in crate::knowledge_ui) fn scan_roots(
     scan_roots_with_depth(roots, collected, None, cancel)
 }
 
+// Hold only row indices during discovery. The path in each row remains
+// the equality check, including for hash collisions and overlapping roots.
+// Row indices are discarded before sorting the inventory.
+#[derive(Default)]
+struct Inventory {
+    files: Vec<SourceFile>,
+    paths: hashbrown::HashTable<usize>,
+    hasher: RandomState,
+}
+
+impl Inventory {
+    fn contains(&self, path: &Path) -> bool {
+        self.paths
+            .find(self.hasher.hash_one(path), |&i| self.files[i].full == path)
+            .is_some()
+    }
+
+    fn insert(&mut self, file: SourceFile) {
+        let hash = self.hasher.hash_one(&file.full);
+        if let hashbrown::hash_table::Entry::Vacant(slot) = self.paths.entry(
+            hash,
+            |&i| self.files[i].full == file.full,
+            |&i| self.hasher.hash_one(&self.files[i].full),
+        ) {
+            slot.insert(self.files.len());
+            self.files.push(file);
+        }
+    }
+
+    fn rollback(&mut self, start: usize) {
+        self.paths.retain(|i| *i < start);
+        self.files.truncate(start);
+    }
+}
+
 pub(in crate::knowledge_ui) fn scan_roots_with_depth(
     roots: &[Root],
     collected: &[(PathBuf, String)],
@@ -315,8 +381,7 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
 ) -> Result<ScanOutcome, ()> {
     cancel.check().map_err(|_| ())?;
     let collected: HashMap<_, _> = collected.iter().map(|(path, id)| (path, id)).collect();
-    let mut files = Vec::new();
-    let mut seen = HashSet::new();
+    let mut inventory = Inventory::default();
     let mut truncated = false;
     let mut git_partial = false;
     for root in roots {
@@ -333,8 +398,9 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
             device: identity.device,
             inode: identity.inode,
         };
+        let start = inventory.files.len();
         let mut git = Classifier::new(&root.path, cancel);
-        let result = visit_local_index(
+        let result = visit_local_index_for_browse(
             &root.path,
             root_identity,
             jwm_file_core::WalkOptions {
@@ -342,7 +408,7 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
                 ..RESEARCH_WALK_OPTIONS
             },
             cancel,
-            |entry| {
+            |entry, created| {
                 if entry.kind == FileKind::Directory {
                     git.inspect(&root.path.join(entry.relative), cancel);
                     return;
@@ -371,23 +437,21 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
                 else {
                     return;
                 };
-                if files.len() >= MAX_FILES {
+                if inventory.files.len() >= MAX_FILES {
                     truncated = true;
                     return;
                 }
-                if !seen.insert(full.clone()) {
-                    return;
-                }
-                match observe_file(
+                let collected_id = collected.get(&full).map(|id| (*id).clone());
+                match from_metadata(
                     root,
                     root_identity,
                     entry,
+                    created,
                     category,
                     git_tracked,
-                    collected.get(&full).map(|id| (*id).clone()),
-                    cancel,
+                    collected_id,
                 ) {
-                    Some(file) => files.push(file),
+                    Some(file) => inventory.insert(file),
                     None => truncated = true,
                 }
             },
@@ -404,10 +468,10 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
         // through the same constrained root before exposing them to the reader.
         for full in git.paths_within(&root.path) {
             cancel.check().map_err(|_| ())?;
-            if seen.contains(&full) {
+            if inventory.contains(&full) {
                 continue;
             }
-            if files.len() >= MAX_FILES {
+            if inventory.files.len() >= MAX_FILES {
                 truncated = true;
                 break;
             }
@@ -465,23 +529,18 @@ pub(in crate::knowledge_ui) fn scan_roots_with_depth(
                 collected.get(&full).map(|id| (*id).clone()),
                 cancel,
             ) {
-                seen.insert(full.clone());
-                files.push(file);
+                inventory.insert(file);
             }
         }
         if local_source::root_identity(&root.path).ok() != Some(identity) {
-            files.retain(|file| {
-                if file.root == root.path {
-                    seen.remove(&file.full);
-                    false
-                } else {
-                    true
-                }
-            });
+            inventory.rollback(start);
             truncated = true;
         }
     }
     cancel.check().map_err(|_| ())?;
+    let mut files = inventory.files;
+    drop(inventory.paths);
+    files.shrink_to_fit();
     sort_files(&mut files, SortOrder::RecentlyAdded);
     Ok(ScanOutcome {
         files,
@@ -564,18 +623,50 @@ fn observe_file(
     )
     .ok()?;
     let metadata = source.clone_input().ok()?.metadata().ok()?;
-    let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
-    let added = metadata.created().unwrap_or(modified);
+    from_metadata(
+        root,
+        root_identity,
+        IndexEntry {
+            bytes: Some(metadata.len()),
+            modified: metadata.modified().ok(),
+            ..entry
+        },
+        metadata.created().ok(),
+        category,
+        git_tracked,
+        collected_id,
+    )
+}
+
+// A walk already pinned the parent and leaf. Keep their witnesses for the
+// preview/collect paths, which revalidate them before reading any content.
+fn from_metadata(
+    root: &Root,
+    root_identity: FileIdentity,
+    entry: IndexEntry<'_>,
+    created: Option<SystemTime>,
+    category: FileCategory,
+    git_tracked: bool,
+    collected_id: Option<String>,
+) -> Option<SourceFile> {
+    static EMPTY_MARK: LazyLock<Arc<SourceMark>> = LazyLock::new(Arc::default);
+    let IndexEntry {
+        relative,
+        parent_identity,
+        identity,
+        ..
+    } = entry;
+    let modified = entry.modified.unwrap_or(UNIX_EPOCH);
+    let added = created.unwrap_or(modified);
     let full = root.path.join(relative);
+    let folded = match full.to_str() {
+        Some(path) if path.is_ascii() && !path.bytes().any(|b| b.is_ascii_uppercase()) => None,
+        _ => Some(full.to_string_lossy().to_lowercase().into_boxed_str()),
+    };
     Some(SourceFile {
         root: root.path.clone(),
         root_identity,
-        search_key: full.to_string_lossy().to_lowercase(),
-        name_key: relative
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase(),
+        folded,
         relative: relative.into(),
         full,
         identity,
@@ -585,9 +676,9 @@ fn observe_file(
         collected_id,
         added,
         modified,
-        bytes: metadata.len(),
-        mark: SourceMark::default(),
-        project_mark: SourceMark::default(),
+        bytes: entry.bytes?,
+        mark: EMPTY_MARK.clone(),
+        project_mark: EMPTY_MARK.clone(),
     })
 }
 
@@ -595,6 +686,66 @@ fn observe_file(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink, time::Duration};
+
+    #[test]
+    fn overlapping_sources_deduplicate_paths_and_preserve_raw_names_and_witnesses() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::temp_dir().join(format!(
+            "jwm-overlap-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        let project = base.join("Reports");
+        fs::create_dir_all(&project).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"SUMMARY-\xff.md");
+        let original = project.join(name);
+        fs::write(&original, "first").unwrap();
+        fs::write(base.join(name), "second").unwrap();
+        let root = |path: &Path| Root {
+            path: path.to_owned(),
+            identity: local_source::root_identity(path)
+                .unwrap()
+                .key_bytes()
+                .to_vec(),
+        };
+        let cancel = Cancellation::default();
+        let outcome = scan_roots(&[root(&base), root(&project)], &[], &cancel).unwrap();
+        assert_eq!(outcome.files.len(), 2);
+        assert!(!outcome.truncated);
+        let query = FilenameQuery::new("dir:reports SUMMARY");
+        let matches: Vec<_> = outcome
+            .files
+            .iter()
+            .filter(|file| query.matches(file))
+            .collect();
+        assert_eq!(matches.len(), 1);
+        let file = matches[0];
+        assert_eq!(project_path(file), Some(project.as_path()));
+        assert_eq!(file.full, original);
+        assert_eq!(file.bytes, 5);
+        assert!(Arc::ptr_eq(&file.mark, &file.project_mark));
+        fs::rename(&original, project.join("saved.md")).unwrap();
+        fs::write(&original, "replacement").unwrap();
+        assert!(
+            open_indexed_preview(
+                &file.root,
+                file.root_identity,
+                &file.relative,
+                file.parent_identity,
+                file.identity,
+                &cancel
+            )
+            .is_err()
+        );
+
+        let mut inventory = Inventory::default();
+        for file in &outcome.files {
+            inventory.insert(file.clone());
+        }
+        inventory.rollback(1);
+        assert!(inventory.contains(&outcome.files[0].full));
+        assert!(!inventory.contains(&outcome.files[1].full));
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn scoped_discovery_stops_at_its_directory_horizon() {
@@ -780,8 +931,8 @@ mod tests {
             .find(|file| file.category == FileCategory::Html)
             .unwrap();
         report.modified = now - Duration::from_secs(8 * 86_400);
-        report.mark.note = "verified robot experiment".into();
-        report.mark.starred = true;
+        Arc::make_mut(&mut report.mark).note = "verified robot experiment".into();
+        Arc::make_mut(&mut report.mark).starred = true;
         assert!(FilenameQuery::new("robot experiment").matches(report));
         scope.age_days = 7;
         assert!(!scope.matches(report, now));

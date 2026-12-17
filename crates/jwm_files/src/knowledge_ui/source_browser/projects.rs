@@ -48,15 +48,15 @@ fn projects(files: &[SourceFile]) -> Vec<Project> {
         let Some(path) = project_path(file) else {
             continue;
         };
-        let project = projects.entry(path.clone()).or_insert_with(|| Project {
+        let project = projects.entry(path).or_insert_with(|| Project {
             name: path
                 .file_name()
                 .map(jwm_file_core::display_native_name)
-                .unwrap_or_else(|| display_path(&path)),
-            path,
+                .unwrap_or_else(|| display_path(path)),
+            path: path.to_path_buf(),
             files: 0,
             marked_files: 0,
-            mark: file.project_mark.clone(),
+            mark: (*file.project_mark).clone(),
         });
         if !file.git_tracked {
             project.files += 1;

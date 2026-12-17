@@ -166,6 +166,11 @@ impl Pane {
         }
     }
 
+    pub(super) fn clear_checks(&self) {
+        // The selections span pages, the check widgets only live on one.
+        self.checks.borrow_mut().clear();
+    }
+
     pub(super) fn check(self: &Rc<Self>, file: &SourceFile) -> gtk::CheckButton {
         let check = gtk::CheckButton::new();
         check.set_widget_name("jwm-knowledge-source-batch-check");
@@ -405,7 +410,7 @@ fn apply(view: &Rc<View>, patch: SourceMarkPatch) {
                 pane.busy.set(false);
                 pane.refresh();
             }
-            for mark in &marks {
+            for mark in marks.iter().cloned().map(std::sync::Arc::new) {
                 for file in view
                     .source_browser
                     .files

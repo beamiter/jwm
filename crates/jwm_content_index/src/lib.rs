@@ -89,6 +89,26 @@ static ACTIVE_SCANS: AtomicUsize = AtomicUsize::new(0);
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Whole-source limits that retrying the same scan cannot resolve.
+#[derive(Debug)]
+pub enum ResearchLimit {
+    Traversal,
+    Documents,
+    Payload,
+}
+
+impl std::fmt::Display for ResearchLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Traversal => "Research root exceeds the traversal budget",
+            Self::Documents => "Research root exceeds the document budget",
+            Self::Payload => "Research root exceeds the indexed payload budget",
+        })
+    }
+}
+
+impl std::error::Error for ResearchLimit {}
+
 fn limit_database(db: &Connection, schema: &str, bytes: i64) -> Result<i64> {
     let page_size: i64 = db.pragma_query_value(Some(schema), "page_size", |row| row.get(0))?;
     let original: i64 = db.pragma_query_value(Some(schema), "max_page_count", |row| row.get(0))?;
@@ -698,7 +718,7 @@ impl<'conn> ResearchStage<'conn> {
         }
         self.eligible += 1;
         if self.eligible > MAX_RESEARCH_DOCS {
-            return Err("Research root exceeds the document budget".into());
+            return Err(ResearchLimit::Documents.into());
         }
         let open = || {
             open_indexed_preview(
@@ -772,7 +792,7 @@ impl<'conn> ResearchStage<'conn> {
             unreachable!("a verified research entry has a prior or staged payload");
         };
         if self.bytes > MAX_RESEARCH_BYTES {
-            return Err("Research root exceeds the indexed payload budget".into());
+            return Err(ResearchLimit::Payload.into());
         }
         let (page_count, examined_pages, text_pages, truncated) = match coverage {
             Some(PdfCoverage::Extracted {
@@ -1100,6 +1120,31 @@ impl Store {
             .scope_at(&root.path)?
             .filter(|scope| scope.root == *root)
             .ok_or("Enable the current content root before indexing")?;
+        // Before the first extraction, reject trees that cannot fit a
+        // complete walk. Staging their bodies would create up to a GiB of
+        // disposable SQLite data. The real walk still checks for races.
+        if !snapshot.is_indexed() {
+            let mut documents = 0;
+            let summary = visit_local_index(
+                &root.path,
+                root.identity,
+                RESEARCH_WALK_OPTIONS,
+                cancel,
+                |entry| {
+                    if entry.kind == FileKind::Regular
+                        && Kind::of_research_path(entry.relative).is_some()
+                    {
+                        documents += 1;
+                    }
+                },
+            )?;
+            if summary.limit_reached {
+                return Err(ResearchLimit::Traversal.into());
+            }
+            if documents > MAX_RESEARCH_DOCS {
+                return Err(ResearchLimit::Documents.into());
+            }
+        }
         self.0.pragma_update(None, "temp_store", "FILE")?;
         self.0
             .pragma_update(Some("temp"), "cache_size", -16 * 1024)?;
@@ -1158,7 +1203,11 @@ impl Store {
                 return Err(error);
             }
             cancel.check()?;
-            if outcome?.incomplete {
+            let summary = outcome?;
+            if summary.limit_reached {
+                return Err(ResearchLimit::Traversal.into());
+            }
+            if summary.incomplete {
                 return Err(
                     "Research root exceeds the traversal budget or has unreadable directories"
                         .into(),
@@ -2211,6 +2260,33 @@ mod tests {
                 inode: metadata.ino(),
             },
         }
+    }
+
+    #[test]
+    fn first_research_scan_rejects_excessive_depth_before_staging() {
+        let _worker = INDEX_FIXTURE.lock().unwrap();
+        let work = owned("over-depth");
+        let source = work.join("source");
+        let deep: PathBuf = std::iter::repeat_n("d", RESEARCH_WALK_OPTIONS.depth + 1).collect();
+        fs::create_dir_all(source.join(&deep)).unwrap();
+        fs::write(source.join("report.md"), "A searchable report").unwrap();
+        let root = root(source);
+        let mut index = Store::at(&work.join("catalog")).unwrap();
+        index.enable(&root).unwrap();
+        let cancel = Cancellation::default();
+        let error = index
+            .rebuild_research(&root, &cancel, || panic!("must not publish"))
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ResearchLimit>(),
+            Some(ResearchLimit::Traversal)
+        ));
+        assert!(!index.indexed(&root).unwrap());
+        fs::remove_dir(root.path.join(&deep)).unwrap();
+        let scan = index.rebuild_research(&root, &cancel, || Ok(())).unwrap();
+        assert_eq!(scan.indexed, 1);
+        drop(index);
+        fs::remove_dir_all(work).unwrap();
     }
 
     #[test]

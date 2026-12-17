@@ -1289,8 +1289,13 @@ both the 10,000-file duplicate-name task and a 100,000-file worker and GTK pilot
 
 ### Knowledge workspace
 
-Use **视图 → 知识库** to open the active tab's knowledge workspace. **文件**
-returns to the tab's directory view and selection.
+Choose **知识库** on the toolbar or **视图 → 知识库** to open the active
+tab's knowledge workspace. **文件** returns to the directory view and
+selection. **Alt+K** toggles between the two views.
+Opening Knowledge from a local or SFTP directory attaches the current
+location or focuses it within an existing source. If a local directory
+was recreated at the same path, opening it in Knowledge again registers
+the current directory and requests a fresh index.
 The **知识库** action in the desktop launcher opens the workspace directly.
 From a terminal, use `jwm-files --knowledge [directory]`. Without a directory,
 it uses your home folder as the starting location.
@@ -1300,6 +1305,15 @@ you return. Widen the window to see all three panes.
 
 With a source attached, the workspace opens on **来源文件** and previews the
 first file. Use **文件类型** to choose a category or filter by filename or path.
+For large local trees, Files reads metadata breadth first, covering shallow
+project folders before deeper subtrees. It checks the file and its parent
+again before opening a preview. The inventory retains up to 120,000 files.
+If **部分目录未列出** appears, the counts and filters cover the files found
+so far. Use **选择本地目录…** to attach a smaller folder separately.
+Page navigation and the previous/next preview buttons reuse the current
+filtered list. Refresh with **F5** to include new files. For inventories
+of 2,000 files or more, Files waits for an 80 ms pause in filename input
+before filtering and opening a preview. Other filters apply immediately.
 **最近加入** sorts by filesystem creation time, falling back to modification
 time when creation time is unavailable. You can also sort by modification time
 or filename. Select a row to preview it and choose **收藏并阅读** to add a
@@ -1541,9 +1555,15 @@ in quotation marks to match it literally.
 Opening a PDF from a question takes you to its best matching indexed page and
 highlights the passage in the reader.
 
-A source can index up to 120,000 documents and 768 MiB of derived text and
-metadata. A refresh reuses unchanged entries and publishes its results only
-after the scan finishes and source authorization is rechecked.
+Before building a first full-text index, Files checks whether the source
+fits within 160,000 names, 16,384 directories and 24 directory levels.
+The index covers up to 120,000 documents and 768 MiB of derived text and
+metadata. Above these limits you can still browse and preview source files.
+For full-text search, add a smaller subdirectory as a separate source or
+reduce the source size and choose **更新所选来源索引**. The background
+worker pauses retries for the oversized batch until the requests change or
+the worker restarts. A refresh reuses unchanged entries and publishes its
+results only after the scan finishes and source authorization is rechecked.
 
 Each explicit refresh is saved as a request for the attached source. Requests
 for the same source in the space are coalesced. Retry scans reuse previously

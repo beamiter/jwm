@@ -4,7 +4,7 @@ use rustix::fd::{BorrowedFd, OwnedFd};
 use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     ffi::{CString, OsStr},
     io,
     os::unix::ffi::OsStrExt,
@@ -42,6 +42,8 @@ pub struct WalkSummary {
     /// Mount boundaries intentionally outside the selected root's search scope.
     pub excluded_mounts: usize,
     pub incomplete: bool,
+    /// An entry, directory or depth cap prevented a complete walk.
+    pub limit_reached: bool,
     /// A failure or work limit prevented a complete traversal inside the chosen depth.
     pub incomplete_within_depth: bool,
 }
@@ -107,6 +109,35 @@ pub fn visit_local_index(
         open_entry,
         visit,
     )
+}
+
+/// Browse shallow folders first so one deep subtree cannot crowd out
+/// sibling projects. Observe creation times from the pinned regular files
+/// without opening their contents. As with `visit_local_index`, observations
+/// are provisional and must be revalidated before opening a file.
+pub fn visit_local_index_for_browse(
+    root: &Path,
+    identity: FileIdentity,
+    options: WalkOptions,
+    cancel: &Cancellation,
+    visit: impl FnMut(IndexEntry<'_>, Option<SystemTime>),
+) -> Result<WalkSummary, ListError> {
+    walk_from(
+        (root, identity),
+        options,
+        cancel,
+        Start::Browse,
+        open_entry,
+        visit,
+    )
+}
+
+fn birth_time(fd: BorrowedFd<'_>) -> Option<SystemTime> {
+    let stat = fs::statx(fd, "", fs::AtFlags::EMPTY_PATH, fs::StatxFlags::BTIME).ok()?;
+    if stat.stx_mask & fs::StatxFlags::BTIME.bits() == 0 {
+        return None;
+    }
+    crate::local::timestamp(stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)
 }
 
 fn open_entry(parent: BorrowedFd<'_>, name: &std::ffi::CStr) -> Result<OwnedFd, Errno> {
@@ -254,7 +285,7 @@ fn visit_local_index_with_open(
     options: WalkOptions,
     cancel: &Cancellation,
     open: impl FnMut(BorrowedFd<'_>, &std::ffi::CStr) -> Result<OwnedFd, Errno>,
-    visit: impl FnMut(IndexEntry<'_>),
+    mut visit: impl FnMut(IndexEntry<'_>),
 ) -> Result<WalkSummary, ListError> {
     walk_from(
         (displayed_root, expected_root),
@@ -262,11 +293,12 @@ fn visit_local_index_with_open(
         cancel,
         Start::Root(None),
         open,
-        visit,
+        |entry, _| visit(entry),
     )
 }
 
 enum Start<'a> {
+    Browse,
     Root(Option<&'a mut crate::IndexWatchSet>),
     Children(&'a Path, FileIdentity, Option<&'a BTreeSet<CString>>),
 }
@@ -279,7 +311,7 @@ pub fn visit_watched_local_index(
     options: WalkOptions,
     cancel: &Cancellation,
     watch: &mut crate::IndexWatchSet,
-    visit: impl FnMut(IndexEntry<'_>),
+    mut visit: impl FnMut(IndexEntry<'_>),
 ) -> Result<WalkSummary, ListError> {
     if !watch.begin_index_walk() {
         return Err(invalid(root, "expected a fresh index watch set"));
@@ -290,7 +322,7 @@ pub fn visit_watched_local_index(
         cancel,
         Start::Root(Some(&mut *watch)),
         open_entry,
-        visit,
+        |entry, _| visit(entry),
     );
     if !result.as_ref().is_ok_and(|summary| !summary.incomplete) {
         watch.invalidate_hints();
@@ -306,7 +338,7 @@ pub fn visit_index_children(
     directory: (&Path, FileIdentity),
     options: WalkOptions,
     cancel: &Cancellation,
-    visit: impl FnMut(IndexEntry<'_>),
+    mut visit: impl FnMut(IndexEntry<'_>),
 ) -> Result<WalkSummary, ListError> {
     walk_from(
         (root, identity),
@@ -314,7 +346,7 @@ pub fn visit_index_children(
         cancel,
         Start::Children(directory.0, directory.1, None),
         open_entry,
-        visit,
+        |entry, _| visit(entry),
     )
 }
 
@@ -327,7 +359,7 @@ impl crate::WatchedDirectory {
         identity: FileIdentity,
         options: WalkOptions,
         cancel: &Cancellation,
-        visit: impl FnMut(IndexEntry<'_>),
+        mut visit: impl FnMut(IndexEntry<'_>),
     ) -> Result<WalkSummary, ListError> {
         walk_from(
             (root, identity),
@@ -335,7 +367,7 @@ impl crate::WatchedDirectory {
             cancel,
             Start::Children(&self.relative, self.identity, self.metadata_names.as_ref()),
             open_entry,
-            visit,
+            |entry, _| visit(entry),
         )
     }
 }
@@ -362,7 +394,7 @@ fn walk_from(
     cancel: &Cancellation,
     mut start: Start<'_>,
     mut open: impl FnMut(BorrowedFd<'_>, &std::ffi::CStr) -> Result<OwnedFd, Errno>,
-    mut visit: impl FnMut(IndexEntry<'_>),
+    mut visit: impl FnMut(IndexEntry<'_>, Option<SystemTime>),
 ) -> Result<WalkSummary, ListError> {
     use rustix::fd::AsFd;
     if !displayed_root.is_absolute()
@@ -385,9 +417,10 @@ fn walk_from(
         return Err(invalid(displayed_root, "local index root changed"));
     }
     let mut summary = WalkSummary::default();
-    let recursive = matches!(start, Start::Root(_));
+    let browse = matches!(start, Start::Browse);
+    let recursive = matches!(start, Start::Root(_) | Start::Browse);
     let initial = match &start {
-        Start::Root(_) => (PathBuf::new(), expected_root, 0usize, None),
+        Start::Root(_) | Start::Browse => (PathBuf::new(), expected_root, 0usize, None),
         Start::Children(path, id, _) => {
             if path
                 .components()
@@ -398,8 +431,9 @@ fn walk_from(
             (path.to_path_buf(), *id, 0usize, None)
         }
     };
-    let mut pending = vec![initial];
-    'walk: while let Some((relative, expected_dir, depth, expected_modified)) = pending.pop() {
+    let mut pending = VecDeque::from([initial]);
+    'walk: while let Some((relative, expected_dir, depth, expected_modified)) = pending.pop_front()
+    {
         cancel.check()?;
         let token = if relative.as_os_str().is_empty() {
             OsStr::new(".")
@@ -461,6 +495,7 @@ fn walk_from(
                 continue;
             }
             if summary.observed_names >= options.entries {
+                summary.limit_reached = true;
                 summary.note_incomplete();
                 break 'walk;
             }
@@ -502,27 +537,54 @@ fn walk_from(
             }
             let file_kind = kind(&stat);
             let modified = crate::local::timestamp(stat.st_mtime, stat.st_mtime_nsec);
-            visit(IndexEntry {
-                relative: &path,
-                kind: file_kind,
-                identity: id,
-                parent_identity: expected_dir,
-                bytes: if file_kind == FileKind::Regular {
-                    u64::try_from(stat.st_size).ok()
-                } else {
-                    None
+            let created = if browse && file_kind == FileKind::Regular {
+                if fs::accessat(
+                    &fd,
+                    name,
+                    fs::Access::READ_OK,
+                    fs::AtFlags::EACCESS | fs::AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .is_err()
+                {
+                    summary.note_incomplete();
+                    summary.skipped += 1;
+                    continue;
+                }
+                birth_time(candidate.as_fd())
+            } else {
+                None
+            };
+            visit(
+                IndexEntry {
+                    relative: &path,
+                    kind: file_kind,
+                    identity: id,
+                    parent_identity: expected_dir,
+                    bytes: if file_kind == FileKind::Regular {
+                        u64::try_from(stat.st_size).ok()
+                    } else {
+                        None
+                    },
+                    modified,
                 },
-                modified,
-            });
+                created,
+            );
             if recursive && file_kind == FileKind::Directory {
                 if depth >= options.depth {
+                    summary.limit_reached = true;
                     summary.incomplete = true;
                     summary.skipped += 1;
                 } else if summary.read_directories + pending.len() >= options.directories {
+                    summary.limit_reached = true;
                     summary.note_incomplete();
                     summary.skipped += 1;
                 } else {
-                    pending.push((path, id, depth + 1, modified));
+                    let child = (path, id, depth + 1, modified);
+                    if browse {
+                        pending.push_back(child);
+                    } else {
+                        pending.push_front(child);
+                    }
                 }
             }
         }
@@ -1186,6 +1248,44 @@ mod tests {
     }
 
     #[test]
+    fn browse_gives_each_project_a_turn_before_deep_files_consume_the_budget() {
+        let root = Fixture::new();
+        for project in ["alpha", "beta"] {
+            let path = root.0.join(project);
+            std::fs::create_dir_all(path.join("data")).unwrap();
+            std::fs::write(path.join("report.md"), b"hello").unwrap();
+            std::fs::write(path.join("data/deep.md"), b"deep").unwrap();
+        }
+        let mut reports = Vec::new();
+        let summary = visit_local_index_for_browse(
+            &root.0,
+            root.id(),
+            WalkOptions {
+                entries: 6,
+                ..options()
+            },
+            &Cancellation::default(),
+            |entry, created| {
+                if entry.kind == FileKind::Regular {
+                    let metadata = root.0.join(entry.relative).metadata().unwrap();
+                    assert_eq!(entry.bytes, Some(5));
+                    assert_eq!(entry.modified, metadata.modified().ok());
+                    assert_eq!(created, metadata.created().ok());
+                    reports.push(entry.relative.to_path_buf());
+                }
+            },
+        )
+        .unwrap();
+        reports.sort();
+        assert_eq!(
+            reports,
+            [Path::new("alpha/report.md"), Path::new("beta/report.md")]
+        );
+        assert!(summary.limit_reached && summary.incomplete);
+        assert_eq!(summary.observed_names, 6);
+    }
+
+    #[test]
     fn hidden_names_use_the_budget_without_becoming_results() {
         let root = Fixture::new();
         for name in [".one", ".two", ".three"] {
@@ -1217,6 +1317,7 @@ mod tests {
         .unwrap();
         assert_eq!(exact.observed_names, 3);
         assert!(!exact.incomplete);
+        assert!(!exact.limit_reached);
     }
 
     #[test]
