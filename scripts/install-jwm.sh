@@ -300,6 +300,23 @@ if [[ "$SKIP_BAR" == false ]] && ! is_valid_bar "$JWM_BAR_NAME"; then
     exit 2
 fi
 
+# Check the selected Relm frontend before any build, install, or config write.
+if [[ "$SKIP_BAR" == false && "$JWM_BAR_NAME" == relm_bar ]]; then
+    if ! command -v pkg-config >/dev/null 2>&1; then
+        err "relm_bar 需要 pkg-config、GTK 4.14 或更新版本及 libadwaita 开发库"
+        exit 1
+    fi
+    if ! pkg-config --atleast-version=4.14 gtk4; then
+        gtk_version=$(pkg-config --modversion gtk4 2>/dev/null || true)
+        err "relm_bar 需要 GTK 4.14 或更新版本（检测到：${gtk_version:-未找到 GTK4 开发库}）"
+        exit 1
+    fi
+    if ! pkg-config --exists libadwaita-1; then
+        err "relm_bar 缺少 libadwaita-1 开发库（Debian/Ubuntu: libadwaita-1-dev）"
+        exit 1
+    fi
+fi
+
 # ============================================================
 # 构建参数
 # ============================================================
