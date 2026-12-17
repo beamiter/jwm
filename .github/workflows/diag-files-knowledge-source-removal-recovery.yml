@@ -1,0 +1,151 @@
+name: Verify Files remove-source recovery before and after the browse-only merge resolution
+on:
+  push:
+    branches: [diag/glass-volume-optical-master-dec16]
+    paths: ['.github/workflows/diag-files-knowledge-source-removal-recovery.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Set up isolated GTK and media dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus x11-utils fonts-dejavu-core
+      - name: Exercise actual GTK source removal and verify what appears on reopening
+        run: |
+          set -euo pipefail
+          base=850f5111559062c2c25baae6838e1b13b7c2b7a5
+          old=e44785b2ecc66178cfb3cd38c7b28d79f81598db
+          test "$(git rev-parse HEAD^1)" = "$base"
+          test "$(git diff --name-only "$base" HEAD)" = ".github/workflows/diag-files-knowledge-source-removal-recovery.yml"
+          git cat-file -e "$old^{commit}" || git fetch --no-tags origin refs/pull/757/head
+          test "$(git rev-parse "$old^{tree}")" = c22bee196639a2621b31d4e75dd0bb32d04f8c7a
+          out="$RUNNER_TEMP/knowledge-recovery"
+          mkdir "$out"
+          git rev-parse HEAD HEAD^1 "$old" > "$out/revisions.txt"
+          git worktree add --detach "$RUNNER_TEMP/recovery-source" "$base"
+          cd "$RUNNER_TEMP/recovery-source"
+          cat > "$out/probe.rs" <<'RUST'
+          #[test]
+          #[ignore = "requires an isolated native display and private Knowledge profile"]
+          fn native_recovery_remove_local_root_and_reopen_bare_knowledge() {
+              gtk::init().unwrap();
+              gtk::Settings::default().unwrap().set_property("gtk-enable-animations", false);
+              let home = PathBuf::from(std::env::var_os("JWM_RECOVERY_HOME").unwrap());
+              assert!(home.starts_with(std::env::temp_dir()));
+              let file = home.join("synthetic-private.md");
+              let text = "# Keep original\n\nSynthetic scope witness.\n";
+              fs::write(&file, text).unwrap();
+              let space = {
+                  let mut store = Store::from_environment().unwrap();
+                  let space = store.create_space("Recovery fixture").unwrap();
+                  text_workspace::attach_root(&mut store, space, &home).unwrap();
+                  space
+              };
+              let app = gtk::Application::builder()
+                  .application_id("org.jwm.Files.KnowledgeRecovery")
+                  .flags(gio::ApplicationFlags::NON_UNIQUE)
+                  .build();
+              app.register(gio::Cancellable::NONE).unwrap();
+              let copy = crate::copy_ui::CopyBuffer::default();
+              let open = || {
+                  crate::browser_launch::LaunchLocation::Knowledge(None).open(&app, &home, &[], &copy);
+                  app.active_window().unwrap()
+              };
+              let window = open();
+              let root = window.upcast_ref::<gtk::Widget>();
+              let combo: gtk::ComboBoxText =
+                  find(root, &|widget: &gtk::Widget| widget.widget_name() == "jwm-knowledge-roots")
+                      .unwrap().downcast().unwrap();
+              let remove: gtk::Button =
+                  find(root, &|widget: &gtk::Widget| widget.widget_name() == "jwm-knowledge-remove-root")
+                      .unwrap().downcast().unwrap();
+              until(|| combo.model().is_some_and(|m| m.iter_n_children(None) == 2), "one seeded source plus all");
+              combo.set_active(Some(1));
+              until(|| remove.is_sensitive(), "remove chosen source");
+              remove.emit_clicked();
+              let dialog = || gtk::Window::list_toplevels().into_iter()
+                  .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
+                  .find(|w| w.widget_name() == "jwm-knowledge-confirm-root-removal");
+              until(|| dialog().is_some(), "native remove source confirmation");
+              dialog().unwrap().response(gtk::ResponseType::Accept);
+              let is_member = || Store::from_environment().unwrap().roots(space).unwrap()
+                  .iter().any(|r| r.path == home);
+              until(|| !is_member(), "original source detached");
+              until(|| combo.model().is_some_and(|m| m.iter_n_children(None) == 1), "UI source removed");
+              assert_eq!(fs::read_to_string(&file).unwrap(), text);
+              window.destroy();
+              let window = open();
+              let roots: gtk::ComboBoxText =
+                  find(window.upcast_ref::<gtk::Widget>(), &|w: &gtk::Widget| w.widget_name() == "jwm-knowledge-roots")
+                      .unwrap().downcast().unwrap();
+              let guarded = std::env::var_os("JWM_EXPECT_BROWSE_RECOVERY").is_some();
+              if guarded {
+                  until(|| roots.model().is_some_and(|m| m.iter_n_children(None) == 1), "browse-only landing catalog");
+                  let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                  let context = glib::MainContext::default();
+                  while std::time::Instant::now() < end {
+                      while context.pending() {
+                          context.iteration(false);
+                      }
+                      assert!(!is_member(), "the bare shortcut must not re-enroll the removed source");
+                      std::thread::sleep(std::time::Duration::from_millis(10));
+                  }
+              } else {
+                  until(is_member, "baseline reproduces re-enrollment on the next bare launch");
+              }
+              assert_eq!(fs::read_to_string(&file).unwrap(), text);
+              println!("recovery-receipt guarded={guarded} reattached={} originals_unchanged=true", is_member());
+              window.destroy();
+          }
+          RUST
+          for arm in baseline candidate; do
+            if [[ "$arm" == candidate ]]; then
+              git show "$old:crates/jwm_files/src/browser_launch.rs" > "crates/jwm_files/src/browser_launch.rs"
+              python3 - <<'RESOLVE'
+          from pathlib import Path
+          p=Path("crates/jwm_files/src/knowledge_ui.rs")
+          s=p.read_text()
+          for old,new in [["    pub(super) active: bool,\n    space:","    pub(super) active: bool,\n    pub(super) browse_only_launch: bool,\n    space:"],["            } else if state.intake.is_none()\n                && state.synced_location","            } else if state.intake.is_none()\n                && !state.browse_only_launch\n                && state.synced_location"],["            tab.knowledge.active = active;\n            if let Some(intake)","            tab.knowledge.active = active;\n            // A deliberate mode switch is distinct from a bare desktop launch.\n            tab.knowledge.browse_only_launch = false;\n            if let Some(intake)"]]:
+              assert s.count(old)==1
+              s=s.replace(old,new)
+          p.write_text(s)
+          RESOLVE
+              git diff --check
+              git diff > "$out/product.patch"
+            fi
+            cat "$out/probe.rs" >> crates/jwm_files/src/knowledge_ui/tests.rs
+            profile=$(mktemp -d)
+            mkdir -m 700 "$profile/home"
+            (
+              cd crates/jwm_files
+              export HOME="$profile/home" JWM_RECOVERY_HOME="$profile/home"
+              export XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache"
+              export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
+              if [[ "$arm" == candidate ]]; then export JWM_EXPECT_BROWSE_RECOVERY=1; fi
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+                cargo test --locked --bin jwm-files knowledge_ui::tests::native_recovery_remove_local_root_and_reopen_bare_knowledge -- --exact --ignored --nocapture
+            ) | tee "$out/$arm.log"
+            grep -F '1 passed; 0 failed' "$out/$arm.log"
+            if [[ "$arm" == baseline ]]; then
+              grep -F 'guarded=false reattached=true originals_unchanged=true' "$out/$arm.log"
+            else
+              grep -F 'guarded=true reattached=false originals_unchanged=true' "$out/$arm.log"
+            fi
+            git restore crates/jwm_files/src/knowledge_ui/tests.rs
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: knowledge-removal-recovery
+          path: ${{ runner.temp }}/knowledge-recovery
