@@ -302,6 +302,33 @@ fn wayland_panel(edge: BarEdge, padding: Pixels) -> WindowKind {
     })
 }
 
+// Wayland gives GPUI display-local logical bounds using the integer wl_output
+// scale. JWM's launch rectangle is in physical pixels. Compare the complete
+// rectangle in a single scale, and do not guess between multiple matches.
+fn unique_requested_display<T>(
+    displays: impl IntoIterator<Item = T>,
+    request: MonitorGeometry,
+    bounds: impl Fn(&T) -> Bounds<Pixels>,
+) -> Option<T> {
+    if request.width == 0 || request.height == 0 {
+        return None;
+    }
+    let mut matches = displays.into_iter().filter(|display| {
+        let actual = bounds(display);
+        (1..=8).any(|scale| {
+            let scale = scale as f32;
+            actual.origin == point(px(request.x as f32 / scale), px(request.y as f32 / scale))
+                && actual.size
+                    == size(
+                        px(request.width as f32 / scale),
+                        px(request.height as f32 / scale),
+                    )
+        })
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().skip(1).next_back().unwrap_or_default();
     let _ = xbar_core::logging::init(APP_ID, &path);
@@ -335,19 +362,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     background(config.theme, 1.).into()
                 };
             });
-            let env_pixels = |name| {
-                std::env::var(name)
-                    .ok()?
-                    .parse::<i32>()
-                    .ok()
-                    .map(|n| px(n as f32))
+            let env_number = |name| std::env::var(name).ok()?.parse::<i32>().ok();
+            let env_pixels = |name| env_number(name).map(|value| px(value as f32));
+            let explicit_output = if managed && wayland {
+                match (
+                    env_number("JWM_BAR_OUTPUT_X"),
+                    env_number("JWM_BAR_OUTPUT_Y"),
+                    env_number("JWM_BAR_OUTPUT_WIDTH"),
+                    env_number("JWM_BAR_OUTPUT_HEIGHT"),
+                ) {
+                    (Some(x), Some(y), Some(width), Some(height)) => {
+                        MonitorGeometry::from_raw(x, y, width, height).and_then(|rect| {
+                            unique_requested_display(cx.displays(), rect, |display| {
+                                display.bounds()
+                            })
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             };
-            let output = env_pixels("JWM_BAR_OUTPUT_X")
-                .zip(env_pixels("JWM_BAR_OUTPUT_Y"))
-                .and_then(|(x, y)| {
-                    cx.displays()
-                        .into_iter()
-                        .find(|d| d.bounds().origin == point(x, y))
+            let output = explicit_output
+                .or_else(|| {
+                    env_pixels("JWM_BAR_OUTPUT_X")
+                        .zip(env_pixels("JWM_BAR_OUTPUT_Y"))
+                        .and_then(|(x, y)| {
+                            cx.displays()
+                                .into_iter()
+                                .find(|d| d.bounds().origin == point(x, y))
+                        })
                 })
                 .or_else(|| cx.primary_display());
             let mut display = output
@@ -399,6 +443,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_wayland_output_matches_scaled_odd_and_negative_origins() {
+        let first = Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(768.)));
+        let second = Bounds::new(point(px(-512.5), px(1.5)), size(px(512.), px(384.)));
+        let request = MonitorGeometry {
+            x: -1025,
+            y: 3,
+            width: 1024,
+            height: 768,
+        };
+        assert_eq!(
+            unique_requested_display([first, second], request, |bounds| *bounds),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn requested_wayland_output_does_not_guess_between_matching_rectangles() {
+        let first = Bounds::new(point(px(1024.), px(0.)), size(px(1024.), px(768.)));
+        let second = Bounds::new(point(px(512.), px(0.)), size(px(512.), px(384.)));
+        let request = MonitorGeometry {
+            x: 1024,
+            y: 0,
+            width: 1024,
+            height: 768,
+        };
+        assert!(unique_requested_display([first, second], request, |bounds| *bounds).is_none());
+        let wrong_size = Bounds::new(point(px(512.), px(0.)), size(px(500.), px(384.)));
+        assert!(unique_requested_display([wrong_size], request, |bounds| *bounds).is_none());
+    }
 
     #[test]
     fn wayland_layer_identifies_the_bar_without_reserving_space_twice() {
