@@ -157,7 +157,7 @@ def main():
                 text += 'left="hover"\nright="hover"\nbottom="hover"\n'
                 text = ''.join(block for block in re.split(r'(?m)(?=^\[)', text) if not (block.startswith('[[keybindings.keys]]') and 'toggle_desktop_shell_mode' in block))
                 text += '\n[[keybindings.keys]]\nmodifier=["Mod4","Shift"]\nkey="b"\nfunction="spawn"\nargument=' + json.dumps([str(args.compat_helper.resolve()), '--tool', str((args.bin_dir / 'jwm-tool').resolve())]) + '\n'
-            for key, value in {'wallpaper': json.dumps(str(ROOT / 'assets/wallpapers/08-cloud-sea.png')), 'wallpaper_effect': '"off"', 'wallpaper_colors': 'false'}.items():
+            for key, value in {'wallpaper': json.dumps(str(ROOT / 'assets/wallpapers/cloud-sea.png')), 'wallpaper_effect': '"off"', 'wallpaper_colors': 'false'}.items():
                 text = re.sub(r'(?m)^' + key + r' = .*$', key + ' = ' + value, text)
             config.write_text(text)
             (evidence / 'config_x11.toml').write_text(text)

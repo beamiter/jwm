@@ -1541,6 +1541,10 @@ impl Config {
         }
         for (key, minutes) in [
             (
+                "behavior.wallpaper_heic_day_minutes",
+                behavior.wallpaper_heic_day_minutes,
+            ),
+            (
                 "behavior.wallpaper_earth_rotation_minutes",
                 behavior.wallpaper_earth_rotation_minutes,
             ),

@@ -26,7 +26,10 @@ a codec job panic releases its permit without killing the pool worker.
 Regular files and symlinks to regular files are accepted. FIFO and directory
 inputs are rejected without waiting for a FIFO writer. Extension-based format
 selection is retained. HEIC bundles allow 256 MiB of compressed input.
-For a full hourly schedule with crossfades enabled, the local minute and
+The desktop, accent workers and live thumbnail use the same HEIC clock. It
+maps local civil time modulo the configured day length to a 24-hour schedule.
+The date participates in the calculation so custom periods carry over midnight.
+For a full hourly schedule with crossfades enabled, the playback minute and
 both frame indices identify a rendered sample. Workers interpolate in linear
 light. When both skies contain an isolated bright disc, the renderer aligns
 its position and radius through the transition so the moon moves as one disc.

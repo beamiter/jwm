@@ -40,11 +40,35 @@ struct Playback {
     blend: bool,
 }
 
+/// Anchor every worker and the picker to the same civil clock. Include the
+/// date so periods that do not divide 24 hours continue across midnight.
+fn playback_second(local: chrono::NaiveDateTime, day_minutes: u32) -> u32 {
+    if day_minutes == 1440 || day_minutes == 0 {
+        return local.num_seconds_from_midnight();
+    }
+    let period_ms = i64::from(day_minutes) * 60_000;
+    let elapsed_ms = local.and_utc().timestamp_millis().rem_euclid(period_ms);
+    (elapsed_ms * 86_400 / period_ms) as u32
+}
+
+pub(crate) fn day_label(minutes: u32) -> String {
+    match minutes {
+        1440 => "Local time".into(),
+        60 => "1 h/day".into(),
+        _ => format!("{minutes} min/day"),
+    }
+}
+
 impl Playback {
     fn now() -> Self {
+        let config = crate::config::CONFIG.load();
+        let behavior = config.behavior();
         Self {
-            second: chrono::Local::now().num_seconds_from_midnight(),
-            blend: crate::config::CONFIG.load().behavior().wallpaper_crossfade,
+            second: playback_second(
+                chrono::Local::now().naive_local(),
+                behavior.wallpaper_heic_day_minutes,
+            ),
+            blend: behavior.wallpaper_crossfade,
         }
     }
 }
@@ -248,7 +272,7 @@ impl Clock {
     }
 
     /// Scrubbing belongs only to the highlighted thumbnail. Enter still applies
-    /// the original path using the machine's local time.
+    /// the original path using the live HEIC clock.
     pub(crate) fn step_preview(&mut self, hours: i32) {
         if let Some(preview) = &mut self.preview {
             if preview
@@ -270,19 +294,41 @@ impl Clock {
         self.preview.as_ref().map(|p| p.time.second)
     }
 
+    pub(crate) fn has_timed_preview(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| is_timed(&p.schedule))
+    }
+
+    /// Resume the live thumbnail on the next UI sync. Wake active desktops
+    /// immediately, retaining the previous sample for change detection.
+    pub(crate) fn reset_playback(&mut self, now: Instant) {
+        self.set_preview(None, now);
+        if let Some((deadline, _)) = &mut self.check {
+            *deadline = now;
+        }
+    }
+
     pub(crate) fn preview_hint(&self) -> Option<String> {
         let preview = self.preview.as_ref()?;
         if !preview.timed && !preview.pinned {
             return None;
         }
-        let status = if preview.pinned { "Preview" } else { "Local" };
+        let status = if preview.pinned {
+            "Preview".into()
+        } else {
+            day_label(
+                crate::config::CONFIG
+                    .load()
+                    .behavior()
+                    .wallpaper_heic_day_minutes,
+            )
+        };
         let t = if preview.pinned {
             preview.time.second
         } else {
             Playback::now().second
         };
         Some(format!(
-            "{status} {:02}:{:02}    ← →  hour    F5  now    Enter  apply live",
+            "{status}  {:02}:{:02}    F6 speed    ← → hour    F5 live    Enter apply",
             t / 3600,
             t / 60 % 60
         ))
@@ -359,6 +405,62 @@ mod tests {
             second,
             blend: true,
         }
+    }
+
+    #[test]
+    fn one_hour_day_visits_every_keyframe_and_blend_minute_then_wraps() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 12, 18)
+            .unwrap()
+            .and_hms_opt(23, 0, 0)
+            .unwrap();
+        let table = hourly();
+        for minute in 0..1440 {
+            let local = start + chrono::Duration::milliseconds(minute * 2500);
+            assert_eq!(
+                playback_second(local, 1440),
+                local.num_seconds_from_midnight()
+            );
+            let second = playback_second(local, 60);
+            assert_eq!(second, minute as u32 * 60);
+            let sample = table.sample(at(second)).unwrap();
+            assert_eq!(sample.current, minute as usize / 60);
+            assert_eq!(sample.minute, (minute % 60) as u8);
+        }
+        assert_eq!(playback_second(start + chrono::Duration::hours(1), 60), 0);
+        let midnight = start + chrono::Duration::hours(1);
+        for period in [1, 15, 30, 60, 77, 1440, 525600] {
+            let before = midnight - chrono::Duration::seconds(1);
+            let later = before + chrono::Duration::minutes(period.into());
+            assert_eq!(
+                playback_second(before, period),
+                playback_second(later, period)
+            );
+        }
+    }
+
+    #[test]
+    fn changing_speed_releases_scrubbing_and_rechecks_active_sources() {
+        let path = "/test/virtual-day.heic";
+        *schedule_for(Path::new(path)).lock().unwrap() = Some(Arc::new(hourly()));
+        let mut clock = Clock::default();
+        let now = Instant::now();
+        clock.set_sources([path].into_iter(), now);
+        clock.set_preview(Some(path), now);
+        clock.step_preview(1);
+        assert!(clock.has_timed_preview());
+        clock.reset_playback(now);
+        assert_eq!(clock.next_wakeup(now), Some(Duration::ZERO));
+        clock.set_preview(Some(path), now);
+        assert!(!clock.preview.as_ref().unwrap().pinned);
+        clock.preview.as_mut().unwrap().time = at(3599);
+        assert_eq!(
+            clock.advance(at(3599), at(3600)),
+            Refresh {
+                wallpapers: true,
+                preview: true
+            }
+        );
+        assert_eq!(clock.preview_second(), Some(3600));
     }
 
     #[test]

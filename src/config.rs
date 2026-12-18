@@ -1379,6 +1379,9 @@ pub struct BehaviorConfig {
     /// Used as the default wallpaper for all monitors unless overridden by wallpaper_monitors.
     #[serde(default)]
     pub wallpaper: String,
+    /// Real minutes per h24 HEIC/HEIF day. 1440 follows local civil time.
+    #[serde(default = "default_wallpaper_heic_day_minutes")]
+    pub wallpaper_heic_day_minutes: u32,
     /// Optional live wallpaper. Static paths and daily rotation remain fallbacks.
     #[serde(default = "default_wallpaper_rotation")]
     pub wallpaper_effect: String,
@@ -1933,6 +1936,10 @@ fn default_wallpaper_astronomy_timezone() -> String {
 
 fn default_wallpaper_solar_spin_speed() -> f64 {
     718.035
+}
+
+fn default_wallpaper_heic_day_minutes() -> u32 {
+    1440
 }
 
 fn default_wallpaper_sky_rotation_minutes() -> u32 {
@@ -2617,6 +2624,7 @@ impl Default for Config {
                         .join("wallpaper.jpg")
                         .to_string_lossy()
                         .into_owned(),
+                    wallpaper_heic_day_minutes: default_wallpaper_heic_day_minutes(),
                     wallpaper_effect: "off".into(),
                     wallpaper_earth_texture: String::new(),
                     wallpaper_moon_texture: String::new(),
@@ -5335,6 +5343,10 @@ impl Config {
                 "# Set to \"\" for black when no static override/daily rotation applies.\n",
                 "# Example: wallpaper = \"/home/alice/Pictures/Wallpapers/forest.jpg\"\n",
             )),
+            ("behavior", "wallpaper_heic_day_minutes") => Some(concat!(
+                "# Real minutes per dynamic HEIC day (1..525600). Default 1440 follows local time.\n",
+                "# Set to 60 for a full day every hour (24x speed).\n",
+            )),
             ("behavior", "wallpaper_effect") => Some(concat!(
                 "# Live effect: \"off\" (default), \"astronomy\", or \"solar-system\" (X11 only).\n",
                 "# Astronomy draws above the static fallback; failures/disable restore it.\n",
@@ -6153,13 +6165,16 @@ impl Config {
                 }
                 self.inner.behavior.wallpaper_sky_rotation_minutes = minutes;
             }
-            "behavior.wallpaper_earth_rotation_minutes"
+            "behavior.wallpaper_heic_day_minutes"
+            | "behavior.wallpaper_earth_rotation_minutes"
             | "behavior.wallpaper_moon_rotation_minutes" => {
                 let minutes = as_u32()?;
                 if !(1..=525600).contains(&minutes) {
                     return Err(format!("{key} must be an integer in 1..=525600"));
                 }
-                if key == "behavior.wallpaper_earth_rotation_minutes" {
+                if key == "behavior.wallpaper_heic_day_minutes" {
+                    self.inner.behavior.wallpaper_heic_day_minutes = minutes;
+                } else if key == "behavior.wallpaper_earth_rotation_minutes" {
                     self.inner.behavior.wallpaper_earth_rotation_minutes = minutes;
                 } else {
                     self.inner.behavior.wallpaper_moon_rotation_minutes = minutes;
@@ -7952,8 +7967,10 @@ mod tests {
         let behavior = table.get_mut("behavior").unwrap().as_table_mut().unwrap();
         behavior.remove("wallpaper_rotation");
         behavior.remove("wallpaper_rotation_paths");
+        behavior.remove("wallpaper_heic_day_minutes");
         let legacy: TomlConfig = toml::from_str(&toml::to_string(&table).unwrap()).unwrap();
         assert_eq!(legacy.behavior.wallpaper_rotation, "off");
+        assert_eq!(legacy.behavior.wallpaper_heic_day_minutes, 1440);
         assert!(legacy.behavior.wallpaper_rotation_paths.is_empty());
 
         let mut config = Config {
@@ -7962,10 +7979,12 @@ mod tests {
             gesture_policy_generation: super::next_gesture_policy_generation(),
         };
         config.inner.behavior.wallpaper_rotation = "daily".into();
+        config.inner.behavior.wallpaper_heic_day_minutes = 60;
         config.inner.behavior.wallpaper_rotation_paths =
             vec!["/walls/01.png".into(), "/walls/02.png".into()];
         let loaded: TomlConfig = toml::from_str(&toml::to_string(&config.inner).unwrap()).unwrap();
         assert_eq!(loaded.behavior.wallpaper_rotation, "daily");
+        assert_eq!(loaded.behavior.wallpaper_heic_day_minutes, 60);
         assert_eq!(
             loaded.behavior.wallpaper_rotation_paths,
             config.behavior().wallpaper_rotation_paths
@@ -10445,6 +10464,7 @@ argument = ["duplicate"]
         let first = std::fs::read_to_string(&path).unwrap();
         for key in [
             "wallpaper",
+            "wallpaper_heic_day_minutes",
             "wallpaper_effect",
             "wallpaper_earth_texture",
             "wallpaper_moon_texture",

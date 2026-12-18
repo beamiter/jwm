@@ -271,7 +271,7 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             text = re.sub(r'(?ms)^\[status_bar\]\n.*?(?=^\[|\Z)', f'[status_bar]\nname="{args.bar}"\nshow_bar=true\nposition="top"\nlayout="single"\n\n', text)
             text = re.sub(r'(?ms)^\[desktop_shell\]\n.*?(?=^\[|\Z)', '', text)
             text += '\n[desktop_shell]\nenabled=true\nleft="always"\nright="always"\nbottom="always"\n'
-            for key, value in {"wallpaper": json.dumps(str(ROOT / "assets/wallpapers/08-cloud-sea.png")),
+            for key, value in {"wallpaper": json.dumps(str(ROOT / "assets/wallpapers/cloud-sea.png")),
                                "wallpaper_effect": '"off"', "wallpaper_colors": "false",
                                "status_bar_height": "42", "status_bar_padding": "5"}.items():
                 text = re.sub(r'(?m)^' + key + r' = .*$', f'{key} = {value}', text)

@@ -50,17 +50,29 @@ twin of `Enter` — and closes the picker the same way a list-row click does.
 
 ## 24-hour Dynamic Desktop
 
-Open **Alt+Ctrl+W** and highlight `gemini_alpine_lake_24h.heic` to try the
-bundled lake scene. **←** and **→** step the preview by one hour and wrap at
-midnight. **F5** returns to local time and refreshes the library. **Enter**
-or a click applies the live wallpaper, even while previewing another hour.
-Moving to a different file or closing the picker clears the preview time.
+Open **Shell Hub → Wallpaper** (**Alt+Ctrl+W**) and highlight
+`cloud_sea_24h.heic` or `gemini_alpine_lake_24h.heic`. Press **F6** once
+from the default **Local time** to select **1 h/day**, then **Enter** to
+apply the scene. Each real hour starts at virtual midnight. At 15 minutes
+past the hour it is 06:00 in the scene, at half past it is noon, and at
+45 minutes past it is 18:00. Each hourly frame lasts 2 minutes 30 seconds
+with transitions off.
 
-The lake follows the computer’s local clock. At each hour it shows the original
-frame. Between hours JWM blends the light once a minute, including the interval
-from 23:00 to midnight. Turn **Global image transitions** off for hourly changes
-only. This applies to 24-frame hourly schedules. Other schedules keep their
-specified transition times.
+**F6** on a timed preview or a click on **HEIC time scale** cycles through
+local time, 1 hour, 30 minutes and 15 minutes per virtual day. The setting
+applies immediately to all timed HEIC and HEIF wallpapers in this session.
+It leaves static images, celestial scenes, the system clock and daily file
+rotation unchanged. The preview shows the selected speed and scene time.
+
+**←** and **→** step only the preview by an hour and wrap at midnight.
+**F5** refreshes the library and resumes the selected clock. Changing speed,
+moving to another file or closing the picker clears the preview time.
+**Enter** or a click applies the live wallpaper even after scrubbing.
+
+With **Global image transitions** on, JWM blends adjacent hourly frames,
+including 23:00 to midnight. At 1 h/day each virtual minute takes 2.5 seconds.
+The clock checks for changes once per real second, so faster settings can
+skip intermediate blends. Sparse schedules switch at their specified times.
 
 To create your own HEIC, open **Alt+Ctrl+W → Import 24-hour wallpaper folder…**
 and choose your image folder. When packing finishes, reopen the picker and select the new
@@ -82,8 +94,8 @@ of the images have timestamps, provide exactly 24 images in filename order
 
 Each HEIC contains its images and an Apple `h24` time table. JWM reads that
 table from the primary image, including schedules from other tools with uneven
-transition times. It selects the active frame on open and follows local civil
-time across midnight, clock changes and sleep. The existing wallpaper scaling,
+transition times. It selects the active frame on open and resamples the
+clock after time changes and sleep. The existing wallpaper scaling,
 transitions, previews, monitor/tag overrides and accent settings apply. A HEIC
 without a time table displays its primary image. Playback uses the system
 `libheif.so.1` with an HEVC decoder. Packing also requires an HEVC encoder
@@ -93,7 +105,8 @@ For a persistent selection, set these keys in the existing `[behavior]` section
 of the X11 or native Wayland config.
 
 ```toml
-wallpaper = "~/.config/jwm/wallpapers/gemini_alpine_lake_24h.heic"
+wallpaper = "~/.config/jwm/wallpapers/cloud_sea_24h.heic"
+wallpaper_heic_day_minutes = 60 # 1..525600 real minutes, default 1440 follows local time
 wallpaper_effect = "off"
 wallpaper_rotation = "off"
 ```
@@ -111,6 +124,7 @@ configuration; reload or restart restores the values in your TOML file.
 | **Global image sizing: Stretch** | Match the screen dimensions, allowing distortion. |
 | **Global image sizing: Center** | Keep native pixels and clip anything outside the screen. |
 | **Global image transitions** | Toggle the configured image crossfade. Re-enabling a zero-duration transition restores 500 ms. |
+| **HEIC time scale · F6** | Cycle the time a full virtual day takes on every timed HEIC or HEIF. |
 | **Wallpaper accent colors** | Toggle future wallpaper-derived theme updates; disabling keeps the colours already applied. |
 | **Rotate this image library daily · all screens** | Start daily rotation from the complete retained image list. |
 | **Stop daily rotation · restore static wallpapers** | Return to the static image, monitor and tag settings. |
@@ -170,10 +184,11 @@ a symlink to an image is listed, one to a folder or a dangling one is not.
 ## Bundled wallpapers
 
 A full `scripts/install-jwm.sh` installation copies the static mountain scene
-and dynamic lake from `assets/wallpapers/` to these paths.
+and both dynamic scenes from `assets/wallpapers/` to these paths.
 
 ```text
-~/.config/jwm/wallpapers/08-cloud-sea.png
+~/.config/jwm/wallpapers/cloud-sea.png
+~/.config/jwm/wallpapers/cloud_sea_24h.heic
 ~/.config/jwm/wallpapers/gemini_alpine_lake_24h.heic
 ```
 
@@ -193,7 +208,7 @@ under `~/.local/share/jwm/wallpapers/jwm-14/` are deliberately left untouched;
 existing explicit paths pointing there continue working while the files remain.
 
 To keep one image selected, set `behavior.wallpaper` to its path and leave
-`wallpaper_rotation = "off"`. The HEIC follows local time independently of
+`wallpaper_rotation = "off"`. A timed HEIC follows the selected clock independently of
 daily rotation. To switch between different files each day, use
 **Rotate this image library daily · all screens** or set
 `wallpaper_rotation = "daily"` and supply `wallpaper_rotation_paths`.
@@ -298,7 +313,7 @@ source identity, resource lifetime and reproducible rendering checks.
 
 Choose **Rotate this image library daily · all screens** after the library scan
 finishes to start rotation immediately. It uses the full retained library,
-including both bundled wallpapers and the retained current image, up to 200 entries;
+including all bundled wallpapers and the retained current image, up to 200 entries;
 the search query does not narrow the collection. Starting it disables a
 celestial effect and clears today's manual daily choice. Refreshing the library
 later does not change the rotation collection until you choose the action
@@ -310,7 +325,7 @@ Both actions are session-only. For a persistent schedule, edit TOML:
 [behavior]
 wallpaper_rotation = "daily" # "off" restores static wallpaper selection
 wallpaper_rotation_paths = [
-  "/home/me/.config/jwm/wallpapers/08-cloud-sea.png",
+  "/home/me/.config/jwm/wallpapers/cloud_sea_24h.heic",
   "/home/me/.config/jwm/wallpapers/gemini_alpine_lake_24h.heic",
 ]
 ```

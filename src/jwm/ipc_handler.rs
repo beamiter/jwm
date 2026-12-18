@@ -6823,6 +6823,7 @@ impl Jwm {
             "focus_highlight_color": cfg.behavior().focus_highlight_color,
             "wallpaper_crossfade": cfg.behavior().wallpaper_crossfade,
             "wallpaper_crossfade_duration_ms": cfg.behavior().wallpaper_crossfade_duration_ms,
+            "wallpaper_heic_day_minutes": cfg.behavior().wallpaper_heic_day_minutes,
             "wallpaper_dir": cfg.behavior().wallpaper_dir,
             "wallpaper_rotation": cfg.behavior().wallpaper_rotation,
             "wallpaper_rotation_paths": cfg.behavior().wallpaper_rotation_paths,

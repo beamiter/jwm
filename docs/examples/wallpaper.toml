@@ -8,6 +8,8 @@
 # Legacy "solar-system" remains supported; use scene = "solar-system" in new layouts.
 # Keep the default 2D wallpaper; set to "astronomy" to opt into the 3D scenes below.
 wallpaper_effect = "off"
+# Real minutes per dynamic HEIC day. Set to 60 to play all 24 hours in one hour.
+wallpaper_heic_day_minutes = 1440
 # Native picker: Alt+Ctrl+W; Apply to chooses all screens or a connector/group.
 # Select a scene, layout or Share with row; celestial choices persist in the config.
 # Reference dimensions, material provenance and source URLs: docs/astronomy-science.md.

@@ -1,16 +1,26 @@
 {
-  "count": 2,
+  "count": 3,
   "source_directory": "assets/wallpapers",
   "user_install_subdirectory": "jwm/wallpapers",
   "files": [
     {
-      "file": "08-cloud-sea.png",
+      "file": "cloud-sea.png",
       "title": "云海松晖",
       "width": 1672,
       "height": 941,
       "bytes": 2098752,
       "sha256": "3c80d7a8edb31f35012783b17e30a553fbdc38ddd2be030a7f51445c43ff692f",
       "generator": "built-in image_gen"
+    },
+    {
+      "file": "cloud_sea_24h.heic",
+      "title": "云海昼夜",
+      "width": 1344,
+      "height": 756,
+      "frames": 24,
+      "schedule": "h24",
+      "bytes": 10263601,
+      "sha256": "1a7a996c69f6c7e192c35d2e7fa98adba215214065d1e6bce209f936e5e78923"
     },
     {
       "file": "gemini_alpine_lake_24h.heic",

@@ -328,7 +328,7 @@ def main():
             # Keep native rendering deterministic and use a real bundled
             # wallpaper for the screenshot rather than an invented UI mock.
             import re
-            wallpaper = ROOT / "assets/wallpapers/08-cloud-sea.png"
+            wallpaper = ROOT / "assets/wallpapers/cloud-sea.png"
             content = jwm_config.read_text()
             content = re.sub(r'^wallpaper = .*$', 'wallpaper = ' + json.dumps(str(wallpaper)), content, flags=re.M)
             content = re.sub(r'^wallpaper_effect = .*$', 'wallpaper_effect = "off"', content, flags=re.M)

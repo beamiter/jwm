@@ -797,7 +797,7 @@ def main():
             text = re.sub(r'(?ms)^\[desktop_shell\]\n.*?(?=^\[|\Z)', '', text)
             if not (args.legacy_four_edge or args.legacy_edge_shell):
                 text += '\n[desktop_shell]\nenabled=true\nleft="always"\nright="always"\nbottom="always"\n'
-            for key, value in {"wallpaper": json.dumps(str(ROOT / "assets/wallpapers/08-cloud-sea.png")),
+            for key, value in {"wallpaper": json.dumps(str(ROOT / "assets/wallpapers/cloud-sea.png")),
                                "wallpaper_effect": '"off"', "wallpaper_colors": "false",
                                "status_bar_height": "42", "status_bar_padding": "5"}.items():
                 text = re.sub(r'(?m)^' + key + r' = .*$', f'{key} = {value}', text)

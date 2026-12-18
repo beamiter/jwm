@@ -262,7 +262,7 @@ def main():
             run(str(BIN / "jwm"), "--backend", BACKEND, "--gen-config")
             config = work / "config/jwm/config_x11.toml"
             text = config.read_text()
-            replacements = {"wallpaper": json.dumps(str(ROOT / "assets/wallpapers/08-cloud-sea.png")),
+            replacements = {"wallpaper": json.dumps(str(ROOT / "assets/wallpapers/cloud-sea.png")),
                             "wallpaper_effect": '"off"', "wallpaper_colors": "false",
                             "status_bar_height": "42", "status_bar_padding": "5", "blur_status_bar": "true"}
             for key, value in replacements.items():

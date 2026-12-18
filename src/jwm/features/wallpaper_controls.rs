@@ -1,10 +1,11 @@
-//! Session-only static wallpaper controls, shared by the native picker backends.
+//! Session-only image controls, shared by the native picker backends.
 
 use crate::config::BehaviorConfig;
 
 const PREFIX: &str = "jwm-wallpaper:image:";
 pub(crate) const REFRESH: &str = "jwm-wallpaper:image:refresh";
 pub(crate) const PACK_FOLDER: &str = "jwm-wallpaper:image:pack-folder";
+pub(crate) const HEIC_DAY: &str = "jwm-wallpaper:image:heic-day";
 pub(crate) const ROTATE_GALLERY: &str = "jwm-wallpaper:image:rotate-gallery";
 
 pub(crate) fn is_choice(key: &str) -> bool {
@@ -16,6 +17,15 @@ pub(crate) fn rows(behavior: &BehaviorConfig) -> Vec<(String, String)> {
     rows.push((
         PACK_FOLDER.into(),
         "Import 24-hour wallpaper folder…".into(),
+    ));
+    rows.push((
+        HEIC_DAY.into(),
+        format!(
+            "HEIC time scale · {} · F6 cycle",
+            crate::backend::compositor_common::dynamic_wallpaper::day_label(
+                behavior.wallpaper_heic_day_minutes
+            )
+        ),
     ));
     for (mode, label) in [
         ("fill", "Fill · crop to screen"),
@@ -81,6 +91,15 @@ pub(crate) fn changes(
         "mode:fill" | "mode:fit" | "mode:stretch" | "mode:center" => {
             vec![("behavior.wallpaper_mode".into(), json!(&action[5..]))]
         }
+        "heic-day" => {
+            let minutes = match behavior.wallpaper_heic_day_minutes {
+                1440 => 60,
+                60 => 30,
+                30 => 15,
+                _ => 1440,
+            };
+            vec![("behavior.wallpaper_heic_day_minutes".into(), json!(minutes))]
+        }
         "colors" => vec![(
             "behavior.wallpaper_colors".into(),
             json!(!behavior.wallpaper_colors),
@@ -122,6 +141,48 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use serde_json::json;
+
+    #[test]
+    fn heic_day_control_cycles_without_replacing_the_picker_image_or_rotation() {
+        let mut config = Config::default();
+        config
+            .set_values(&[
+                ("behavior.wallpaper_rotation".into(), json!("daily")),
+                (
+                    "behavior.wallpaper_rotation_paths".into(),
+                    json!(["/a.png"]),
+                ),
+            ])
+            .unwrap();
+        let mut config = config.with_picker_wallpaper("/cloud.heic", 100).unwrap();
+        for (minutes, label) in [
+            (60, "1 h/day"),
+            (30, "30 min/day"),
+            (15, "15 min/day"),
+            (1440, "Local time"),
+        ] {
+            config
+                .set_values(&changes(config.behavior(), HEIC_DAY, &[]).unwrap())
+                .unwrap();
+            let b = config.behavior();
+            assert_eq!(b.wallpaper_heic_day_minutes, minutes);
+            assert!(
+                rows(b)
+                    .iter()
+                    .any(|(key, text)| key == HEIC_DAY && text.contains(label))
+            );
+            assert_eq!(b.wallpaper_rotation, "daily");
+            assert_eq!(b.wallpaper_daily_pick, Some((100, "/cloud.heic".into())));
+        }
+        for invalid in [json!(0), json!(-1), json!(525601), json!(1.5), json!("60")] {
+            assert!(
+                config
+                    .set_value("behavior.wallpaper_heic_day_minutes", &invalid)
+                    .is_err()
+            );
+        }
+        assert_eq!(config.behavior().wallpaper_heic_day_minutes, 1440);
+    }
 
     #[test]
     fn static_wallpaper_controls_validate_and_leave_live_scenes_intact() {

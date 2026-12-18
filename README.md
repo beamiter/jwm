@@ -225,10 +225,11 @@ then replaces only the top bar. See the [configuration and rollback guide](docs/
 and [implementation acceptance record](docs/shared-shell-delivery.md). Native
 Wayland physical-output acceptance is tracked separately from nested tests.
 
-The source installer copies a static PNG and a 24-hour alpine lake HEIC into
+The source installer copies a static PNG and two 24-hour HEIC scenes (cloud sea and alpine lake) into
 `~/.config/jwm/wallpapers/` (or `$XDG_CONFIG_HOME/jwm/wallpapers/`). Open the
-wallpaper picker with **Alt+Ctrl+W**. Highlight the HEIC and use **←** and **→**
-to preview different hours. **Enter** applies the scene at the current local time.
+wallpaper picker with **Alt+Ctrl+W**. Highlight either HEIC and use **←** and **→**
+to preview different hours. Press **F6** once from local time to play a day
+in one hour. **Enter** applies the scene with the selected clock.
 Choose **Import 24-hour wallpaper folder…** to pack 24 images into a
 [time-based Dynamic Desktop HEIC](docs/wallpaper.md#24-hour-dynamic-desktop).
 To install or refresh the bundled wallpapers without compiling, run

@@ -2102,7 +2102,11 @@ impl Jwm {
         self.close_system_ui(backend);
     }
 
-    fn apply_wallpaper_image_control(&mut self, backend: &mut dyn Backend, choice: &str) {
+    pub(crate) fn apply_wallpaper_image_control(
+        &mut self,
+        backend: &mut dyn Backend,
+        choice: &str,
+    ) {
         use crate::jwm::features::wallpaper_controls;
         if choice == wallpaper_controls::REFRESH {
             self.refresh_wallpaper_library(backend);
@@ -2149,7 +2153,13 @@ impl Jwm {
             }
         };
         CONFIG.store(std::sync::Arc::new(updated));
-        self.apply_config_changes(backend);
+        if choice == wallpaper_controls::HEIC_DAY {
+            self.features
+                .dynamic_wallpaper
+                .reset_playback(std::time::Instant::now());
+        } else {
+            self.apply_config_changes(backend);
+        }
         // A transaction can clear a manual daily choice before enabling the
         // new collection. Publish only each key's final committed value.
         let committed: std::collections::BTreeMap<_, _> = changes.into_iter().collect();

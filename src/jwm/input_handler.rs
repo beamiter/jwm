@@ -3455,6 +3455,7 @@ impl Jwm {
                 return Ok(());
             }
             if self.features.system_ui.is_wallpaper_picker() {
+                use crate::jwm::features::wallpaper_controls::HEIC_DAY;
                 // Space belongs to the search, so filenames with several
                 // words are searchable. Only Enter or a click commits.
                 if keysym == keys::KEY_Return {
@@ -3467,6 +3468,14 @@ impl Jwm {
                             .dynamic_wallpaper
                             .set_preview(None, std::time::Instant::now());
                         self.refresh_wallpaper_library(backend);
+                    }
+                } else if keysym == keys::KEY_F6 {
+                    if !repeat
+                        && (self.features.dynamic_wallpaper.has_timed_preview()
+                            || self.features.system_ui.selected_wallpaper_choice()
+                                == Some(HEIC_DAY))
+                    {
+                        self.apply_wallpaper_image_control(backend, HEIC_DAY);
                     }
                 } else {
                     if keysym == keys::KEY_Left || keysym == keys::KEY_Right {
