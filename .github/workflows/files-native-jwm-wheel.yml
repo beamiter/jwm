@@ -78,7 +78,7 @@ jobs:
           mkdir -p "$grid"
           python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
             --grid-wheel-test "$(cat "$out/executable.txt")" --evidence "$grid"
-          grep -F 'Native JWM Wayland grid wheel: 75/100/150%, exact selection, bounds, normal scroll and list isolation verified' \
+          grep -F 'Native JWM Wayland grid wheel: 75/100/150/200%, exact selection, bounds, normal scroll and list isolation verified' \
             "$grid/jwm-session.log"
       - name: Feed wheel through private Xvfb and nested JWM into native GTK Wayland
         timeout-minutes: 16
