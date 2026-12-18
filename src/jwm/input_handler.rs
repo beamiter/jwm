@@ -2,8 +2,8 @@
 
 use crate::Jwm;
 use crate::backend::api::{
-    Backend, ExposeNavDirection, HitTarget, LayoutFilmCell, LayoutFilmstrip, SystemUiOverlay,
-    SystemUiViewport, TagsGrid, WindowChanges, WindowType,
+    Backend, ExposeNavDirection, HitTarget, LayoutFilmCell, LayoutFilmstrip, PreviewAction,
+    SystemUiOverlay, SystemUiViewport, TagsGrid, WindowChanges, WindowType,
 };
 use crate::backend::common_define::{ConfigWindowBits, Mods, MouseButton, WindowId, keys};
 use crate::backend::compositor_common::annotation_overlay::{AnnotationLabel, AnnotationQuad};
@@ -548,6 +548,84 @@ impl Jwm {
         self.close_system_ui(backend);
     }
 
+    /// The footer keeps keyboard focus separate from list selection. Consume
+    /// activation even if its button vanished during a repaint.
+    fn handle_preview_focus_key(
+        &mut self,
+        backend: &mut dyn Backend,
+        key: u32,
+        mods: Mods,
+        repeat: bool,
+    ) -> bool {
+        let focus = self.features.system_ui.preview_focus();
+        let toggle = key == keys::KEY_F6 && (mods - Mods::SHIFT).is_empty();
+        if focus.is_none() && !toggle {
+            return false;
+        }
+        if (keys::KEY_Shift_L..=keys::KEY_Hyper_R).contains(&key) {
+            return true;
+        }
+        let active = self
+            .features
+            .theme_preview
+            .as_ref()
+            .is_some_and(|p| p.owns(&CONFIG.load()));
+        let visible = active && backend.compositor_system_ui_has_preview_buttons();
+        let mut handled = true;
+        let next = if toggle {
+            if repeat {
+                return true;
+            }
+            match (focus, visible, mods.contains(Mods::SHIFT)) {
+                (None, true, false) => Some(PreviewAction::Revert),
+                (None, true, true) => Some(PreviewAction::Save),
+                _ => None,
+            }
+        } else if let Some(action) = focus {
+            match key {
+                keys::KEY_Return | keys::KEY_space => {
+                    if visible && !repeat {
+                        if mods.is_empty() {
+                            self.finish_appearance_preview(backend, action);
+                        } else if key == keys::KEY_Return && mods == Mods::CONTROL {
+                            self.finish_appearance_preview(backend, PreviewAction::Keep);
+                        }
+                    }
+                    if visible {
+                        return true;
+                    }
+                    None
+                }
+                keys::KEY_Tab | keys::KEY_ISO_Left_Tab | keys::KEY_Left | keys::KEY_Right
+                    if visible && (mods - Mods::SHIFT).is_empty() =>
+                {
+                    let backward = key == keys::KEY_Left
+                        || key == keys::KEY_ISO_Left_Tab
+                        || (key == keys::KEY_Tab && mods.contains(Mods::SHIFT));
+                    Some(action.adjacent(backward))
+                }
+                keys::KEY_Home if visible => Some(PreviewAction::Revert),
+                keys::KEY_End if visible => Some(PreviewAction::Save),
+                keys::KEY_Up | keys::KEY_Down => None,
+                _ => {
+                    // Let typing, paging and shortcuts resume in the list.
+                    handled = false;
+                    None
+                }
+            }
+        } else {
+            return false;
+        };
+        if self.features.system_ui.set_preview_focus(next) {
+            self.system_ui_query_replace = false;
+            if focus.is_none() && next.is_some() {
+                self.cancel_pointer_scroll(backend);
+            }
+            self.sync_system_ui(backend);
+        }
+        handled
+    }
+
     pub(crate) fn reset_system_ui_buttons(&mut self, backend: &mut dyn Backend) {
         self.features.system_ui_button_down = None;
         backend.compositor_set_system_ui_buttons(Default::default());
@@ -712,16 +790,21 @@ impl Jwm {
             } else {
                 Vec::new()
             };
+            let preview_actions = self.features.system_ui.is_appearance_picker()
+                && self
+                    .features
+                    .theme_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.owns(&config));
+            if !preview_actions {
+                self.features.system_ui.set_preview_focus(None);
+            }
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,
                 query_prompt: self.features.system_ui.search_prompt(),
-                preview_actions: self.features.system_ui.is_appearance_picker()
-                    && self
-                        .features
-                        .theme_preview
-                        .as_ref()
-                        .is_some_and(|preview| preview.owns(&config)),
+                preview_actions,
+                preview_focus: self.features.system_ui.preview_focus(),
                 items: parts.items,
                 selected: parts.selected,
                 hint: parts.hint,
@@ -3305,6 +3388,11 @@ impl Jwm {
                     return Ok(());
                 }
                 self.sync_system_ui(backend);
+                return Ok(());
+            }
+            if self.features.system_ui.is_appearance_picker()
+                && self.handle_preview_focus_key(backend, keysym, clean_state, repeat)
+            {
                 return Ok(());
             }
             // Configured panel toggles have priority. A word edit repeats
@@ -6058,6 +6146,7 @@ mod tests {
         /// The screenshot editor's current rendered stroke points.
         annotation_points: Vec<(f32, f32)>,
         capture_hint: Option<String>,
+        preview_buttons_visible: bool,
         compositor_enabled: bool,
         session_locked: bool,
         fail_focus_change: bool,
@@ -6081,6 +6170,7 @@ mod tests {
                 expose_click_hit: None,
                 annotation_points: Vec::new(),
                 capture_hint: None,
+                preview_buttons_visible: false,
                 compositor_enabled: false,
                 session_locked: false,
                 fail_focus_change: false,
@@ -6101,6 +6191,10 @@ mod tests {
         }
     }
     impl CompositorWorkspaceEffects for ConfigureReplyBackend {
+        fn compositor_system_ui_has_preview_buttons(&self) -> bool {
+            self.preview_buttons_visible
+        }
+
         fn compositor_supports_eva_overlay(&self) -> bool {
             true
         }
@@ -6555,6 +6649,72 @@ mod tests {
         input.select(keysym);
         jwm.on_key_press_internal_with_repeat(backend, 1, mods.bits(), repeat)
             .unwrap();
+    }
+
+    #[test]
+    fn appearance_keyboard_focus_uses_painted_actions_without_moving_the_filtered_cursor() {
+        use crate::backend::api::PreviewAction::{Keep, Revert, Save};
+        use crate::jwm::features::{SystemUiState, theme_preview::ThemePreview};
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let current = crate::config::CONFIG.load_full();
+        jwm.features.system_ui = SystemUiState::appearance_picker(&current);
+        jwm.features.system_ui.prefill_appearance_query("motion");
+        jwm.features.system_ui.move_selection(1);
+        let key = |jwm: &mut Jwm, backend: &mut ConfigureReplyBackend, symbol, mods, repeat| {
+            dispatch_shell_test_key(jwm, backend, &input, symbol, mods, repeat);
+            jwm.features.system_ui.preview_focus()
+        };
+        let none = Mods::empty();
+        backend.preview_buttons_visible = true;
+        assert_eq!(key(&mut jwm, &mut backend, keys::KEY_F6, none, false), None);
+        jwm.features.theme_preview = Some(ThemePreview::new(current.ui_theme().into(), current));
+        backend.preview_buttons_visible = false;
+        assert_eq!(key(&mut jwm, &mut backend, keys::KEY_F6, none, false), None);
+        backend.preview_buttons_visible = true;
+        for (symbol, mods, repeat, expected) in [
+            (keys::KEY_F6, none, false, Some(Revert)),
+            (keys::KEY_F6, none, true, Some(Revert)),
+            (keys::KEY_Left, none, false, Some(Save)),
+            (keys::KEY_KP_Enter, none, true, Some(Save)),
+            (keys::KEY_Right, none, false, Some(Revert)),
+            (keys::KEY_Tab, none, false, Some(Keep)),
+            (keys::KEY_Shift_L, none, false, Some(Keep)),
+            (keys::KEY_Tab, Mods::SHIFT, false, Some(Revert)),
+            (keys::KEY_ISO_Left_Tab, Mods::SHIFT, false, Some(Save)),
+            (keys::KEY_Home, none, false, Some(Revert)),
+            (keys::KEY_End, none, false, Some(Save)),
+            (keys::KEY_F6, none, false, None),
+            (keys::KEY_F6, Mods::SHIFT, false, Some(Save)),
+            (keys::KEY_Up, none, false, None),
+            (keys::KEY_F6, none, false, Some(Revert)),
+            (keys::KEY_space, none, true, Some(Revert)),
+        ] {
+            assert_eq!(
+                key(&mut jwm, &mut backend, symbol, mods, repeat),
+                expected,
+                "key {symbol}"
+            );
+            assert_eq!(
+                jwm.features.system_ui.selected_appearance_choice(),
+                Some("@motion:normal")
+            );
+            assert_eq!(jwm.features.system_ui.search_query(), Some("motion"));
+        }
+        assert_eq!(key(&mut jwm, &mut backend, keys::KEY_n, none, false), None);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("motionn"));
+        assert_eq!(
+            key(&mut jwm, &mut backend, keys::KEY_F6, none, false),
+            Some(Revert)
+        );
+        // The previously focused button vanished during a repaint. Its
+        // activation cannot trigger a hidden decision or the row beneath it.
+        backend.preview_buttons_visible = false;
+        assert_eq!(
+            key(&mut jwm, &mut backend, keys::KEY_Return, none, false),
+            None
+        );
+        assert!(jwm.features.system_ui.is_appearance_picker());
+        assert!(jwm.features.theme_preview.is_some());
     }
 
     #[test]

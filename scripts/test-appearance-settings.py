@@ -101,6 +101,13 @@ def main():
     def open_theme():
         key("alt+F10");wait(lambda:query("get_system_ui")["kind"]=="control_center","Hub")
         key("t");wait(lambda:query("get_system_ui")["kind"]=="theme_picker","Theme settings")
+    def focus_action(shortcut, expected, selection):
+        key(shortcut)
+        def ready():
+            state = query("get_ui_theme")
+            return (state["appearance_focus"] == expected
+                    and state["appearance_selection"] == selection)
+        wait(ready, f"{shortcut} should focus {expected} and keep row {selection}", timeout=4)
     def capture(name):
         time.sleep(.6)  # Capture the settled card/selection, not an opening animation frame.
         subprocess.run(["import","-window","root",str(out/(name+".png"))],env=env,check=True,capture_output=True,timeout=5)
@@ -191,6 +198,32 @@ def main():
         wait(lambda:not query("get_system_ui")["active"],"close after launcher route")
         assert query("get_config")==baseline and config.read_text()==disk
         report["steps"].append("launcher forwards the motion filter, Shift+Space previews and Escape rolls back")
+        open_theme()
+        key(*"motion")
+        focus_action("F6", None, "@motion:reduced")
+        key("Return")
+        wait(lambda:query("get_ui_theme")["scope"]=="preview", "motion preview before focus")
+        key("Down")
+        capture("focus-list")
+        focus_action("F6", "revert", "@motion:normal")
+        focus_action("Right", "keep", "@motion:normal")
+        capture("focus-keep")
+        focus_action("Tab", "save", "@motion:normal")
+        focus_action("shift+Tab", "keep", "@motion:normal")
+        focus_action("F6", None, "@motion:normal")
+        focus_action("shift+F6", "save", "@motion:normal")
+        assert not query("get_config")["animation_enabled"] and config.read_text() == disk
+        key("z")
+        assert query("get_ui_theme")["appearance_focus"] is None
+        assert query("get_ui_theme")["appearance_selection"] is None
+        capture("focus-empty-results")
+        focus_action("F6", "revert", None)
+        key("space")
+        wait(lambda: query("get_system_ui")["kind"]=="control_center", "revert from empty results")
+        key("Escape")
+        wait(lambda:not query("get_system_ui")["active"],"close after footer revert")
+        assert query("get_config")==baseline and config.read_text()==disk
+        report["steps"].append("F6 cycles focus independently, typing resumes filtering and Space reverts even without results")
         open_theme();choose("@density:spacious");choose("@font:18");choose("@motion:reduced")
         choose("@control-center:solid");choose("@save")
         wait(lambda:not query("get_system_ui")["active"],"explicit Save")
@@ -276,6 +309,32 @@ def main():
         assert inactive.read_bytes()==inactive_baseline, "filtered Save changed Wayland configuration"
         capture("filtered-density-saved")
         report["steps"].append("real keyboard filtering retains selection on clear, ignores empty Enter and Ctrl+S saves only the preview")
+        written=config.read_text()
+        # Stage normal motion, then highlight the unpreviewed Reduced row.
+        open_theme()
+        key(*"motion", "Down", "Return", "Up")
+        wait(lambda:query("get_config")["animation_enabled"],"preview normal motion")
+        time.sleep(.5)
+        focus_action("F6", "revert", "@motion:reduced")
+        focus_action("Tab", "keep", "@motion:reduced")
+        key("KP_Enter")
+        wait(lambda:not query("get_system_ui")["active"], "keypad Enter keeps session")
+        assert query("get_config")["animation_enabled"] and config.read_text()==written
+        open_theme()
+        key(*"motion", "Down", "Return", "Up")
+        time.sleep(.5)
+        focus_action("F6", "revert", "@motion:reduced")
+        focus_action("End", "save", "@motion:reduced")
+        capture("focus-save")
+        key("Return")
+        wait(lambda:not query("get_system_ui")["active"], "Enter saves the preview")
+        assert query("get_config")["animation_enabled"]
+        saved_motion = tomllib.loads(config.read_text())
+        before_motion = tomllib.loads(written)
+        before_motion["animation"]["enabled"] = True
+        assert saved_motion == before_motion
+        assert inactive.read_bytes() == inactive_baseline
+        report["steps"].append("focused Keep and Save only act on the preview while a different row is highlighted")
         written=config.read_text()
         open_theme();choose("@font:14")
         fixture.command(path,"set_config",{"key":"appearance.gap_px","value":31})

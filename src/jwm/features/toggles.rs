@@ -2235,9 +2235,9 @@ impl Jwm {
         };
         let count = preview.changed_group_count();
         let status = match count {
-            0 => "Preview · same as opening settings".to_owned(),
-            1 => "Preview · 1 setting changed".to_owned(),
-            _ => format!("Preview · {count} settings changed"),
+            0 => "Preview · unchanged   F6 actions".to_owned(),
+            1 => "Preview · 1 change   F6 actions".to_owned(),
+            _ => format!("Preview · {count} changes   F6 actions"),
         };
         self.features
             .system_ui

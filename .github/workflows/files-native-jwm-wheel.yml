@@ -8,6 +8,7 @@ on:
       - '.github/workflows/files-native-jwm-wheel.yml'
       - 'crates/jwm_files/src/bench_ui.rs'
       - 'crates/jwm_files/src/bench_ui/wheel_probe.rs'
+      - 'crates/jwm_files/src/grid_activation_acceptance.rs'
       - 'scripts/test-files-terminal-wayland.py'
       - 'crates/jwm_files/Cargo.lock'
   push:
@@ -16,6 +17,7 @@ on:
       - '.github/workflows/files-native-jwm-wheel.yml'
       - 'crates/jwm_files/src/bench_ui.rs'
       - 'crates/jwm_files/src/bench_ui/wheel_probe.rs'
+      - 'crates/jwm_files/src/grid_activation_acceptance.rs'
       - 'scripts/test-files-terminal-wayland.py'
       - 'crates/jwm_files/Cargo.lock'
 
@@ -78,7 +80,7 @@ jobs:
           mkdir -p "$grid"
           python3 scripts/test-files-terminal-wayland.py --jwm target/release/jwm --jwm-tool target/release/jwm-tool \
             --grid-wheel-test "$(cat "$out/executable.txt")" --evidence "$grid"
-          grep -F 'Native JWM Wayland grid wheel: 75/100/150%, exact selection, bounds, normal scroll and list isolation verified' \
+          grep -F 'Native JWM Wayland grid wheel: 75/100/150/200%, exact selection, bounds, normal scroll and list isolation verified' \
             "$grid/jwm-session.log"
       - name: Feed wheel through private Xvfb and nested JWM into native GTK Wayland
         timeout-minutes: 16

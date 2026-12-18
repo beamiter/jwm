@@ -515,6 +515,11 @@ impl WaylandCompositor {
         old.and_then(Self::panel_content_space) != new.and_then(Self::panel_content_space)
     }
 
+    pub(crate) fn system_ui_has_preview_buttons(&self) -> bool {
+        self.system_ui_hit_geometry
+            .is_some_and(|geometry| geometry.has_preview_buttons())
+    }
+
     pub(crate) fn system_ui_hit_test(
         &self,
         x: f64,

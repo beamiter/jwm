@@ -1084,6 +1084,10 @@ impl HitGeometry {
         self
     }
 
+    pub(crate) fn has_preview_buttons(self) -> bool {
+        self.preview_buttons.is_some()
+    }
+
     /// Attach the side preview's painted frame as a dead zone. Called with
     /// `None` on every frame the preview is not drawn, so the zone never
     /// outlives the pixels it protects.
@@ -1199,11 +1203,7 @@ pub(crate) struct PreviewButtons {
 
 impl PreviewButtons {
     pub(crate) const GAP: f32 = xbar_core::components::CONTROL_GAP;
-    pub(crate) const ACTIONS: [PreviewAction; 3] = [
-        PreviewAction::Revert,
-        PreviewAction::Keep,
-        PreviewAction::Save,
-    ];
+    pub(crate) const ACTIONS: [PreviewAction; 3] = PreviewAction::ALL;
 
     pub(crate) fn size(labels: [Size; 3]) -> Option<Size> {
         if labels
@@ -1268,6 +1268,14 @@ pub(crate) struct Control {
     pub(crate) stroke: Option<[f32; 4]>,
 }
 
+/// Inset keyboard focus stays separate from the pointer material's outer rim.
+pub(crate) struct FocusRing {
+    pub(crate) rect: Rect,
+    pub(crate) radius: f32,
+    pub(crate) width: f32,
+    pub(crate) color: [f32; 4],
+}
+
 /// Source-over for straight-alpha authored colors before the panel fade.
 fn over(source: [f32; 4], destination: [f32; 4]) -> [f32; 4] {
     let alpha = source[3] + destination[3] * (1.0 - source[3]);
@@ -1319,6 +1327,33 @@ impl ControlStyle<'_> {
                 },
             ),
         }
+    }
+
+    pub(crate) fn preview_focus(&self, rect: Rect) -> FocusRing {
+        let inset = 3.0;
+        FocusRing {
+            rect: [
+                rect[0] + inset,
+                rect[1] + inset,
+                rect[2] - 2.0 * inset,
+                rect[3] - 2.0 * inset,
+            ],
+            radius: (selection_radius(rect[3]) - inset).max(1.0),
+            width: 2.0,
+            color: ui_theme::UiPalette::ink(self.ui.item_ink, self.opacity * 0.95),
+        }
+    }
+
+    pub(crate) fn list_selection(&self, rect: Rect, focused: bool) -> Control {
+        let mut control = self.row(rect, None);
+        if !focused {
+            control.fill[3] *= 0.45;
+            control.stroke = control.stroke.map(|mut color| {
+                color[3] *= 0.4;
+                color
+            });
+        }
+        control
     }
 
     fn interaction_wash(
@@ -2773,7 +2808,11 @@ mod preview_button_tests {
                 assert_eq!(buttons, previous);
             }
             previous = Some(buttons);
-            let geometry = HitGeometry::new(card, &layout, 6).with_preview_buttons(Some(buttons));
+            let bare = HitGeometry::new(card, &layout, 6);
+            assert!(!bare.has_preview_buttons());
+            let geometry = bare.with_preview_buttons(Some(buttons));
+            assert!(geometry.has_preview_buttons());
+            assert!(!geometry.with_preview_buttons(None).has_preview_buttons());
             let track = layout.scroll_track.unwrap();
             assert!(track[1] + track[3] < buttons.rects[0][1]);
             for (rect, action) in buttons.rects.into_iter().zip(PreviewButtons::ACTIONS) {
@@ -2810,6 +2849,41 @@ mod preview_button_tests {
 mod button_feedback_tests {
     use super::*;
     use xbar_core::components::Interaction::{Hover, Press, Rest};
+
+    #[test]
+    fn keyboard_ring_is_inset_and_list_retains_a_quiet_selection() {
+        let rect = [-100.0, 20.0, 130.0, 36.0];
+        for theme in [
+            ui_theme::UiTheme::Glass,
+            ui_theme::UiTheme::GlassDark,
+            ui_theme::UiTheme::Paper,
+            ui_theme::UiTheme::Nord,
+        ] {
+            let style = ControlStyle {
+                ui: theme.palette(),
+                accent: [0.08, 0.43, 0.94, 1.0],
+                opacity: 0.8,
+            };
+            let ring = style.preview_focus(rect);
+            assert!(ring.width >= 2.0);
+            assert!(ring.radius > 0.0);
+            assert!(ring.color[3] >= 0.7);
+            assert!(ring.rect[0] > rect[0] && ring.rect[1] > rect[1]);
+            assert!(ring.rect[0] + ring.rect[2] < rect[0] + rect[2]);
+            assert!(ring.rect[1] + ring.rect[3] < rect[1] + rect[3]);
+            let active = style.list_selection(rect, true);
+            let inactive = style.list_selection(rect, false);
+            assert_eq!(active.rect, inactive.rect);
+            assert_eq!(active.radius, inactive.radius);
+            assert!(inactive.fill[3] > 0.0 && inactive.fill[3] < active.fill[3]);
+            assert!(inactive.stroke.unwrap()[3] < active.stroke.unwrap()[3]);
+            for action in PreviewButtons::ACTIONS {
+                for interaction in [Rest, Hover, Press] {
+                    assert_eq!(style.preview_button(rect, action, interaction).rect, rect);
+                }
+            }
+        }
+    }
 
     #[test]
     fn preview_feedback_changes_material_without_moving_any_action() {

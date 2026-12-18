@@ -1266,6 +1266,8 @@ pub struct SystemUiOverlay {
     pub query_prompt: Option<&'static str>,
     /// A live, owned settings preview can be committed independently of its list.
     pub preview_actions: bool,
+    /// Keyboard focus in the fixed footer. The result cursor is kept separately.
+    pub preview_focus: Option<PreviewAction>,
     pub items: Vec<String>,
     /// Row in `items` the renderer highlights with a selection pill.
     pub selected: Option<usize>,
@@ -1379,11 +1381,31 @@ pub struct SystemUiListViewport {
 }
 
 /// Explicit decisions about an already staged appearance change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PreviewAction {
     Revert,
     Keep,
     Save,
+}
+
+impl PreviewAction {
+    /// One traversal order for the painted controls and the keyboard.
+    pub const ALL: [Self; 3] = [Self::Revert, Self::Keep, Self::Save];
+
+    pub(crate) fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&button| button == self)
+            .expect("all preview actions have a button")
+    }
+
+    pub(crate) fn adjacent(self, backward: bool) -> Self {
+        let buttons = Self::ALL;
+        let at = self.index();
+        let offset = if backward { buttons.len() - 1 } else { 1 };
+        buttons[(at + offset) % buttons.len()]
+    }
 }
 
 /// Buttons live outside the scrolling rows. Their identities are stable
@@ -4022,6 +4044,11 @@ pub trait CompositorWorkspaceEffects: Send {
 
     /// Refresh only the button material, retaining the panel's font textures.
     fn compositor_set_system_ui_buttons(&mut self, _state: SystemUiButtonState) {}
+
+    /// True only if the last painted frame has the complete preview footer.
+    fn compositor_system_ui_has_preview_buttons(&self) -> bool {
+        false
+    }
 
     /// Hit-test the last system-UI frame at global screen coordinates.
     fn compositor_system_ui_hit_test(&self, _x: f64, _y: f64) -> SystemUiHitTarget {

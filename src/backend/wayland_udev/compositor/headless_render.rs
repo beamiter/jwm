@@ -9952,6 +9952,123 @@ fn wayland_debug_hud_rides_the_deferred_linear_route() {
     }
 }
 
+/// Footer focus is paint-only, including at fractional output scales.
+unsafe fn assert_wayland_footer_focus(
+    compositor: &mut super::WaylandCompositor,
+    gl: &smithay::backend::renderer::gles::ffi::Gles2,
+    overlay: &mut crate::backend::api::SystemUiOverlay,
+    width: i32,
+    height: i32,
+) {
+    use crate::backend::api::{PreviewAction, SystemUiHitTarget as Hit};
+    let actions = PreviewAction::ALL;
+    let mut regions = Vec::new();
+    for action in actions {
+        let mut bounds = (width, height, -1, -1);
+        for y in 0..height {
+            for x in 0..width {
+                if compositor.system_ui_hit_test(x as f64, y as f64) == Hit::PreviewAction(action) {
+                    bounds = (
+                        bounds.0.min(x),
+                        bounds.1.min(y),
+                        bounds.2.max(x),
+                        bounds.3.max(y),
+                    );
+                }
+            }
+        }
+        assert!(
+            bounds.0 < bounds.2 && bounds.1 < bounds.3,
+            "missing {action:?} focus target"
+        );
+        // Include the ring outside the button without comparing the list or caret.
+        regions.push((
+            (bounds.0 - 4).max(0),
+            (bounds.1 - 4).max(0),
+            (bounds.2 + 4).min(width - 1),
+            (bounds.3 + 4).min(height - 1),
+        ));
+    }
+    let samples: Vec<_> = regions
+        .iter()
+        .flat_map(|&(x0, y0, x1, y1)| (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| (x, y))))
+        .collect();
+    let hits: Vec<_> = samples
+        .iter()
+        .map(|&(x, y)| compositor.system_ui_hit_test(x as f64, y as f64))
+        .collect();
+    let textures = compositor.sysui_textures;
+    let rest = unsafe { read_fbo_frame(gl, compositor.output_fbo, width, height) };
+    let changes = |before: &[u8], after: &[u8], region: (i32, i32, i32, i32)| {
+        let (x0, y0, x1, y1) = region;
+        (y0..=y1)
+            .map(|y| {
+                (x0..=x1)
+                    .filter(|&x| {
+                        frame_pixel(
+                            before,
+                            width as usize,
+                            height as usize,
+                            x as usize,
+                            y as usize,
+                        ) != frame_pixel(
+                            after,
+                            width as usize,
+                            height as usize,
+                            x as usize,
+                            y as usize,
+                        )
+                    })
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    for focus in actions.into_iter().map(Some).chain(std::iter::once(None)) {
+        overlay.preview_focus = focus;
+        compositor.set_system_ui(Some(overlay.clone()));
+        assert!(
+            !compositor.sysui_text_dirty,
+            "footer focus rerasterized labels"
+        );
+        // Updating focus must retain input ownership even before the next frame.
+        for (&(x, y), expected) in samples.iter().zip(&hits) {
+            assert_eq!(
+                compositor.system_ui_hit_test(x as f64, y as f64),
+                *expected,
+                "focus invalidated footer geometry before rendering"
+            );
+        }
+        compositor.force_full_redraw();
+        assert!(compositor.render_frame(gl, &[], None, false, false, false, None, false));
+        let frame = unsafe { read_fbo_frame(gl, compositor.output_fbo, width, height) };
+        assert_eq!(
+            compositor.sysui_textures, textures,
+            "focus replaced cached labels"
+        );
+        for (index, action) in actions.iter().enumerate() {
+            let changed = changes(&rest, &frame, regions[index]);
+            if focus == Some(*action) {
+                assert!(
+                    changed > 20,
+                    "{action:?} keyboard focus is invisible at 150%"
+                );
+            } else {
+                assert_eq!(
+                    changed, 0,
+                    "{action:?} retained focus paint after focus moved or cleared"
+                );
+            }
+        }
+        for (&(x, y), expected) in samples.iter().zip(&hits) {
+            assert_eq!(
+                compositor.system_ui_hit_test(x as f64, y as f64),
+                *expected,
+                "focus moved a physical hit target"
+            );
+        }
+    }
+}
+
 /// Resolve physical input against the actual 150% GLES frame, including
 /// the transition back to a plain hint when preview ownership ends.
 #[test]
@@ -10150,6 +10267,7 @@ fn wayland_appearance_actions_have_visible_labels_and_retire_their_targets() {
             assert_eq!(compositor.sysui_textures, cached_textures);
             assert!(!compositor.set_system_ui_buttons(SystemUiButtonState::default()));
         }
+        assert_wayland_footer_focus(&mut compositor, &gl, &mut overlay, W, H);
         let (x, y) = save.unwrap();
         overlay.preview_actions = false;
         compositor.set_system_ui(Some(overlay));

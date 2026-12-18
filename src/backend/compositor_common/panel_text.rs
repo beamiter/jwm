@@ -98,7 +98,8 @@ impl SearchField {
         };
         let clear = has_clear(overlay);
         let trailing_pos = trailing_position(layout, query, trailing, clear);
-        let editable = !overlay.locked && overlay.query_prompt.is_some();
+        let editable =
+            !overlay.locked && overlay.query_prompt.is_some() && overlay.preview_focus.is_none();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
@@ -294,6 +295,14 @@ mod tests {
         assert_eq!(filled.caret.unwrap().rect[0], 172.0);
         assert!(!field(&overlay, 140.0, (0.0, 0.0)).clear);
         assert!(!field(&overlay, 180.0, (18.0, 18.0)).clear);
+        overlay.preview_focus = Some(crate::backend::api::PreviewAction::Save);
+        let focused = field(&overlay, 140.0, (18.0, 18.0));
+        assert!(focused.caret.is_none() && !focused.blink);
+        assert_eq!(focused.trailing_pos, filled.trailing_pos);
+        assert!(focused.clear);
+        overlay.preview_focus = None;
+        overlay.query_selected = false;
+        assert!(field(&overlay, 140.0, (18.0, 18.0)).blink);
         overlay.query = Some(String::new());
         let empty = field(&overlay, 16.0, (50.0, 20.0));
         assert!(!empty.clear);

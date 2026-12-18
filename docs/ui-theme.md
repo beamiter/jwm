@@ -267,6 +267,14 @@ such as `glass dark`, every word must match the same choice. Clear with
 | `Ctrl+Enter` on a choice | Include the highlighted choice and keep the result for this session. |
 | **Revert** or `Esc` | Restore the settings from before the preview. A page opened from the Hub returns there. |
 
+Press `F6` to move from the results to **Revert**, or `Shift+F6` to start
+at **Save all**. An outline marks the focused button, while the highlighted
+result stays in place. Use `Left` and `Right` or `Tab` and `Shift+Tab` to
+move between buttons. `Home` and `End` jump to the first and last buttons.
+Press `Enter` or `Space` to activate one. `Ctrl+Enter` in the footer keeps
+only the staged choices. Press `F6`, `Up` or `Down` to return to the list,
+or type to continue filtering. `Esc` still reverts the preview.
+
 The preview buttons stay below the scrolling list. Press and release on
 the same button to confirm. Dragging off and releasing elsewhere cancels
 the click, even over a different button. The preview stays open. The same

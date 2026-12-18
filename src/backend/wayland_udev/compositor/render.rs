@@ -8126,7 +8126,13 @@ impl WaylandCompositor {
                 if self.system_ui_highlight.animating(target) {
                     self.needs_render = true;
                 }
-                self.paint_panel_control(gl, style.row(pill, None));
+                self.paint_panel_control(
+                    gl,
+                    style.list_selection(
+                        pill,
+                        !(buttons.is_some() && overlay.preview_focus.is_some()),
+                    ),
+                );
             }
             self.sysui_apply_list_clip(gl, None, highlight_scissor, highlight_scissor_enabled);
             if let Some(buttons) = buttons {
@@ -8143,6 +8149,20 @@ impl WaylandCompositor {
                             self.system_ui_buttons
                                 .interaction(crate::backend::api::SystemUiButton::Preview(action)),
                         ),
+                    );
+                }
+                if let Some(action) = overlay.preview_focus {
+                    let ring = style.preview_focus(buttons.rects[action.index()]);
+                    let [rx, ry, rw, rh] = ring.rect;
+                    self.sysui_stroke_rounded(
+                        gl,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        ring.radius,
+                        ring.width,
+                        ring.color,
                     );
                 }
             }

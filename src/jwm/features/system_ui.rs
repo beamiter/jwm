@@ -510,6 +510,7 @@ pub enum ListKind {
     /// Full settings page. Its page size is also used for scrolling and hit tests.
     Appearance {
         visible_rows: usize,
+        focus: Option<crate::backend::api::PreviewAction>,
     },
     Workscene,
     AudioOutput,
@@ -600,7 +601,7 @@ impl ListKind {
     fn window(self) -> usize {
         match self {
             Self::Notifications | Self::Clipboard => 14,
-            Self::Appearance { visible_rows } => visible_rows.max(1),
+            Self::Appearance { visible_rows, .. } => visible_rows.max(1),
             Self::Theme => {
                 let cfg = crate::config::CONFIG.load();
                 let pixels =

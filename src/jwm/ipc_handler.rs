@@ -3157,6 +3157,9 @@ impl Jwm {
                     "scope":if self.features.theme_preview.as_ref().is_some_and(|preview|preview.owns(&cfg)){"preview"}else{"session"},
                     "config_revision":jwm_eva_core::protocol::digest(&serde_json::json!({"theme":cfg.ui_theme(),"font":cfg.system_ui_font(),"surface_opacity":cfg.ui_surface_opacity(),"control_center_solid":cfg.control_center_solid(),"density":cfg.ui_density(),"gap":cfg.gap_px(),"bar_height":cfg.status_bar_height(),"bar_padding":cfg.status_bar_padding(),"motion":cfg.animation_enabled(),"blur":cfg.behavior().blur_enabled,"blur_strength":cfg.behavior().blur_strength,"shadow":cfg.behavior().shadow_enabled,"glow":cfg.behavior().border_glow_enabled})),
                     "appearance_selection":self.features.system_ui.selected_appearance_choice(),
+                    "appearance_focus":self.features.theme_preview.as_ref()
+                        .filter(|preview| preview.owns(&cfg))
+                        .and_then(|_| self.features.system_ui.preview_focus()),
                     "surface_opacity":cfg.ui_surface_opacity(),"control_center_solid":cfg.control_center_solid(),"density":cfg.ui_density(), "font":cfg.system_ui_font(), "radius":palette.card_radius,
                     "tokens":palette.semantic_tokens(),
                     "native_colors":[palette.field,palette.panel,palette.chip,palette.track,ink(palette.item_ink),ink(palette.hint_ink),accent,blend(accent,palette.panel,0.28)],

@@ -158,6 +158,23 @@ rename_first_row z-existing.txt
 sleep 0.5
 [[ $(cat "$root/rename-fixture/a-source.txt") == 'source' ]]
 [[ $(cat "$root/rename-fixture/z-existing.txt") == 'destination' ]]
+# Invalid names remain editable in the modal form. Dismiss that form with a
+# real key before asking the browser to open a second rename operation.
+conflict_dialog=$(title_id '^JWM Files · Rename$')
+xdotool windowfocus --sync "$conflict_dialog"
+xdotool key --clearmodifiers Escape
+for attempt in {1..40}; do
+  if ! xdotool getwindowname "$conflict_dialog" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+if xdotool getwindowname "$conflict_dialog" >/dev/null 2>&1; then
+  printf 'GTK4 X11 rename: invalid-name form did not close after Escape\n' >&2
+  exit 1
+fi
+[[ $(cat "$root/rename-fixture/a-source.txt") == 'source' ]]
+[[ $(cat "$root/rename-fixture/z-existing.txt") == 'destination' ]]
 xdotool windowfocus --sync "$window"
 rename_first_row renamed.txt
 for attempt in {1..30}; do

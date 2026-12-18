@@ -1905,6 +1905,9 @@ impl Jwm {
             let (x, y) = self.last_mouse_root;
             let hit = backend.compositor_system_ui_hit_test(x, y);
             use crate::backend::api::SystemUiHitTarget;
+            if self.features.system_ui.set_preview_focus(None) {
+                self.sync_system_ui(backend);
+            }
             let wheel_row = if let SystemUiHitTarget::Item(row, _) = hit {
                 Some(row)
             } else {

@@ -101,6 +101,14 @@ resolve hover and press independently of row selection. These changes
 reuse text textures. Test cancellation across drag, typing and panel
 replacement, including the scaled hit map.
 
+The Appearance footer uses `PreviewAction::ALL` as its shared traversal and
+paint order. `get_ui_theme` reports the list choice in `appearance_selection`
+and the focused action in `appearance_focus` (`revert`, `keep`, `save` or
+`null`). Focus is independent of row selection, query contents and pointer
+hover. Verify the active revision and the last painted button geometry
+before dispatching a keyboard action. Changing focus reuses the same
+text textures and hit regions on both compositors.
+
 For GTK forms, choose the response policy explicitly. A submit dialog can
 default to Accept. A confirmation or destructive dialog starts on Cancel.
 Feature code checks the input again on submission and retains the original

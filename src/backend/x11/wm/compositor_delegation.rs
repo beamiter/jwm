@@ -811,6 +811,10 @@ macro_rules! delegate_compositor_capabilities {
                 }
             }
 
+            fn compositor_system_ui_has_preview_buttons(&self) -> bool {
+                self.compositor.as_ref().is_some_and(|compositor| compositor.system_ui_has_preview_buttons())
+            }
+
             fn compositor_system_ui_hit_test(
                 &self,
                 x: f64,

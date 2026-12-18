@@ -415,6 +415,11 @@ impl<C: CompositorConnection> Compositor<C> {
         false
     }
 
+    pub(crate) fn system_ui_has_preview_buttons(&self) -> bool {
+        self.system_ui_hit_geometry
+            .is_some_and(|geometry| geometry.has_preview_buttons())
+    }
+
     pub(crate) fn system_ui_hit_test(
         &self,
         x: f64,

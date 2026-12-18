@@ -1,6 +1,7 @@
 //! The appearance catalog stays independent of the filtered viewport. Only
 //! the preset key crosses the preview boundary, never a displayed row number.
 use super::{ListKind, ListRow, RowData, SystemUiState};
+use crate::backend::api::PreviewAction;
 use crate::config::{Config, KNOWN_UI_THEMES};
 use crate::jwm::features::theme_preview::{PRESETS, matches_choice};
 
@@ -85,7 +86,10 @@ impl SystemUiState {
             .unwrap_or(0);
         Self::ListPanel {
             list_scroll: None,
-            kind: ListKind::Appearance { visible_rows: 12 },
+            kind: ListKind::Appearance {
+                visible_rows: 12,
+                focus: None,
+            },
             source_rows: Some(rows.clone().into()),
             rows,
             row_icons: Vec::new(),
@@ -107,11 +111,35 @@ impl SystemUiState {
         )
     }
 
+    pub(crate) fn preview_focus(&self) -> Option<PreviewAction> {
+        match self {
+            Self::ListPanel {
+                kind: ListKind::Appearance { focus, .. },
+                ..
+            } => *focus,
+            _ => None,
+        }
+    }
+
+    /// Keep the filtered row and scroll offset intact when moving to the footer.
+    pub(crate) fn set_preview_focus(&mut self, next: Option<PreviewAction>) -> bool {
+        if let Self::ListPanel {
+            kind: ListKind::Appearance { focus, .. },
+            ..
+        } = self
+            && *focus != next
+        {
+            *focus = next;
+            return true;
+        }
+        false
+    }
+
     /// Reserve the title, search, status and full decision row before
     /// deciding how many entries fit. Previewing a font can change the limit.
     pub(crate) fn set_appearance_height_budget(&mut self, height: f32, font: f32) {
         let Self::ListPanel {
-            kind: ListKind::Appearance { visible_rows },
+            kind: ListKind::Appearance { visible_rows, .. },
             ..
         } = self
         else {

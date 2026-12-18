@@ -3279,7 +3279,10 @@ impl<C: CompositorConnection> Compositor<C> {
                 if self.system_ui_highlight.animating(target) {
                     self.needs_render = true;
                 }
-                self.paint_panel_control(style.row(pill, None));
+                self.paint_panel_control(style.list_selection(
+                    pill,
+                    !(buttons.is_some() && overlay.preview_focus.is_some()),
+                ));
             }
             self.sysui_apply_list_clip(None, highlight_scissor, highlight_scissor_enabled);
             if let Some(buttons) = buttons {
@@ -3296,6 +3299,11 @@ impl<C: CompositorConnection> Compositor<C> {
                                 .interaction(crate::backend::api::SystemUiButton::Preview(action)),
                         ),
                     );
+                }
+                if let Some(action) = overlay.preview_focus {
+                    let ring = style.preview_focus(buttons.rects[action.index()]);
+                    let [rx, ry, rw, rh] = ring.rect;
+                    self.sysui_stroke_rounded(rx, ry, rw, rh, ring.radius, ring.width, ring.color);
                 }
             }
             if let Some([dx, dy, dw, dh]) = layout.divider {
