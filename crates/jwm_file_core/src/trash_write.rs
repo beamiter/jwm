@@ -7,6 +7,7 @@ pub use restore_plan::{
 use crate::{
     Cancellation, DirectoryHandle, FileIdentity, FileKind, RegularMoveSource, TrashLocation,
     trash_info::{encode_home_trash_info, encode_volume_trash_info, trash_storage_key},
+    trash_location::{controlled as require_user_controlled, open_child},
 };
 use rustix::{
     fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags},
@@ -385,10 +386,47 @@ fn identity(stat: &fs::Stat) -> FileIdentity {
     }
 }
 
+/// Only the original directory can use this exception. Trash storage and
+/// metadata must remain protected even when reached through another path.
+fn require_original_parent(dir: &DirectoryHandle, displayed: &Path) -> io::Result<()> {
+    let uid = geteuid().as_raw();
+    let stat = fs::fstat(&dir.fd)?;
+    let mode = Mode::from_raw_mode(stat.st_mode);
+    if stat.st_uid != uid || mode.contains(Mode::WOTH) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if !mode.contains(Mode::WGRP) {
+        return Ok(());
+    }
+
+    // A 0002 umask can leave 0775 folders inside a private tree. Walk up
+    // from the held directory, never a lexical prefix that could be swapped.
+    // Stop at mount boundaries and bound the walk by the displayed depth.
+    let mount = mount_id(dir)?;
+    let mut current = dir;
+    let mut ancestor;
+    for _ in displayed.ancestors().skip(1) {
+        ancestor = open_child(current, "..")?;
+        if mount_id(&ancestor)? != mount {
+            break;
+        }
+        let stat = fs::fstat(&ancestor.fd)?;
+        let mode = Mode::from_raw_mode(stat.st_mode);
+        if stat.st_uid != uid || mode.contains(Mode::WOTH) {
+            break;
+        }
+        if !mode.intersects(Mode::XGRP | Mode::XOTH) {
+            return Ok(());
+        }
+        current = &ancestor;
+    }
+    Err(io::ErrorKind::PermissionDenied.into())
+}
+
 fn check_source_name(source: &RegularMoveSource<'_>, expected_type: FileType) -> io::Result<()> {
     let parent = DirectoryHandle::open_without_symlinks(source.displayed_parent)?;
-    require_user_controlled(&parent)?;
     require_same_mount(&parent, source.parent)?;
+    require_original_parent(source.parent, source.displayed_parent)?;
     let entry = fs::statat(&source.parent.fd, source.name, AtFlags::SYMLINK_NOFOLLOW)?;
     if parent.identity() != source.parent.identity()
         || identity(&entry) != source.identity
@@ -634,16 +672,6 @@ impl SidecarReservation {
     }
 }
 
-fn require_user_controlled(dir: &DirectoryHandle) -> io::Result<()> {
-    let meta = fs::fstat(&dir.fd)?;
-    if meta.st_uid != geteuid().as_raw()
-        || Mode::from_raw_mode(meta.st_mode).intersects(Mode::WGRP | Mode::WOTH)
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,6 +731,79 @@ mod tests {
     }
 
     const WHEN: &str = "2026-11-27T14:40:00";
+
+    #[test]
+    fn group_writable_original_under_private_ancestor_supports_trash_restore_and_undo() {
+        let temp = Fixture::new();
+        let origin = temp.0.join("jwm/wallpapers");
+        files::create_dir_all(&origin).unwrap();
+        files::set_permissions(temp.0.join("jwm"), files::Permissions::from_mode(0o755)).unwrap();
+        files::set_permissions(&origin, files::Permissions::from_mode(0o775)).unwrap();
+        let held = DirectoryHandle::open_without_symlinks(&origin).unwrap();
+        let cancel = Cancellation::default();
+        let location =
+            TrashLocation::resolve_for_directory(&temp.0, &origin, &held, &cancel).unwrap();
+        let name = OsStr::new("wallpaper.jpeg");
+        let original = origin.join(name);
+        files::write(&original, b"wallpaper").unwrap();
+        files::set_permissions(&original, files::Permissions::from_mode(0o664)).unwrap();
+        let inode = files::metadata(&original).unwrap().ino();
+        for undo in [true, false] {
+            let (outcome, receipt) = trash_item_at_with_undo(
+                &location,
+                selected(&held, &origin, name),
+                FileKind::Regular,
+                WHEN,
+                &cancel,
+            )
+            .unwrap();
+            assert!(matches!(outcome, HomeTrashWriteOutcome::Moved { .. }));
+            assert!(!original.exists());
+            let restored = if undo {
+                receipt.unwrap().restore(&cancel).unwrap()
+            } else {
+                let snapshot = crate::list_home_trash(&temp.0, &cancel).unwrap();
+                HomeTrashRestorePlan::prepare(&temp.0, &snapshot.entries[0], &cancel)
+                    .unwrap()
+                    .restore(&cancel)
+                    .unwrap()
+            };
+            assert_eq!(restored, HomeTrashRestoreOutcome::Restored);
+            assert_eq!(files::metadata(&original).unwrap().ino(), inode);
+            assert_eq!(files::read(&original).unwrap(), b"wallpaper");
+            assert_eq!(files::metadata(&origin).unwrap().mode() & 0o777, 0o775);
+        }
+    }
+
+    #[test]
+    fn trash_rechecks_group_writable_original_before_rename() {
+        let temp = Fixture::new();
+        let shared = temp.0.join("shared");
+        let private = shared.join("private");
+        let origin = private.join("source");
+        files::create_dir_all(&origin).unwrap();
+        files::set_permissions(&shared, files::Permissions::from_mode(0o777)).unwrap();
+        let held = DirectoryHandle::open_without_symlinks(&origin).unwrap();
+        let name = OsStr::new("item");
+        files::write(origin.join(name), b"saved").unwrap();
+        for (changed, mode) in [(&origin, 0o777), (&private, 0o755)] {
+            files::set_permissions(&private, files::Permissions::from_mode(0o700)).unwrap();
+            files::set_permissions(&origin, files::Permissions::from_mode(0o775)).unwrap();
+            let result = trash_with(
+                selected(&held, &origin, name),
+                &temp.0,
+                WHEN,
+                &Cancellation::default(),
+                || files::set_permissions(changed, files::Permissions::from_mode(mode)).unwrap(),
+            );
+            assert!(matches!(result, Err(HomeTrashWriteError::Refused(e))
+                if e.kind() == io::ErrorKind::PermissionDenied));
+            assert_eq!(files::read(origin.join(name)).unwrap(), b"saved");
+            for dir in ["Trash/info", "Trash/files"] {
+                assert_eq!(files::read_dir(temp.0.join(dir)).unwrap().count(), 0);
+            }
+        }
+    }
 
     #[test]
     fn directory_and_link_trash_refuse_a_same_kind_replacement_before_publish() {

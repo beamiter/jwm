@@ -2539,6 +2539,14 @@ Files, folders and symbolic links are supported where the filesystem
 supports them. A missing safe Trash directory or an unmounted device
 produces an error and leaves the source in place. [Trash Specification](https://specifications.freedesktop.org/trash/latest/)
 
+For both moving to Trash and restoring the original, Files accepts a
+group-writable folder you own inside a private tree, such as a `0775`
+folder under `~/.config` with `0700` permissions. Files checks the path
+up to an ancestor that only you can enter. Each directory in that part
+of the path must be yours, on the same mount and closed to writes by
+others outside the group. Trash storage itself must still disallow group
+and other writes.
+
 **操作 → 回收站 → 撤销上次移到回收站** restores the latest verified Trash items from this
 window, including after you navigate to another folder. Files uses their
 recorded original paths and reports each result in **查看批量操作结果**. If an

@@ -6,7 +6,7 @@ use std::{
     fs,
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::Command,
@@ -91,6 +91,8 @@ fn native_trash_undo_locates_verified_restored_originals() {
     let source = home.join("source");
     let elsewhere = home.join("elsewhere");
     fs::create_dir(&source).unwrap();
+    // A directory created with umask 0002 inside a private user tree.
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o775)).unwrap();
     fs::create_dir(&elsewhere).unwrap();
     fs::write(elsewhere.join("keep"), b"prior view").unwrap();
     let regular = OsStr::from_bytes(b"restored-%\x80.txt");

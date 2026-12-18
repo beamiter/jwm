@@ -1,8 +1,8 @@
 //! Prepare and restore one observed payload from a resolved Trash scope.
 //! Preparing the plan only opens and reads descriptors.
 use super::{
-    SidecarReservation, TrashWriteRoots, identity, mount_id, require_same_mount,
-    require_user_controlled, trash_file_type,
+    SidecarReservation, TrashWriteRoots, identity, mount_id, require_original_parent,
+    require_same_mount, trash_file_type,
 };
 use crate::{
     Cancellation, DirectoryHandle, FileIdentity, FileKind, HomeTrashEntry, HomeTrashInfo,
@@ -586,9 +586,8 @@ impl HomeTrashRestorePlan {
         {
             return Err(changed());
         }
-        require_user_controlled(&self.parent)?;
-        require_user_controlled(&reopened)?;
         require_same_mount(&reopened, &self.parent)?;
+        require_original_parent(&self.parent, displayed)?;
         require_same_mount(&self.parent, &self.roots.files)
     }
 }
