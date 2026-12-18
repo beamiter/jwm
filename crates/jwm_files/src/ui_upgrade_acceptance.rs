@@ -148,14 +148,22 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     let search: gtk::SearchEntry = named(palette.upcast_ref(), "jwm-files-palette-search");
     let palette_list: gtk::ListBox = named(palette.upcast_ref(), "jwm-files-palette-list");
     if real_keys {
-        let search_focused = || descendants(search.upcast_ref()).iter().any(|w| w.has_focus());
+        let search_focused = || {
+            descendants(search.upcast_ref())
+                .iter()
+                .any(|w| w.has_focus())
+        };
         until(
             || palette.is_active() && search_focused(),
             "palette search focused",
         );
         key(&["Down"]);
         until(
-            || palette_list.selected_row().is_some_and(|row| row.index() == 1),
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() == 1)
+            },
             "Down selects the second command",
         );
         key(&["a"]);
@@ -166,7 +174,11 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
         assert!(search_focused());
         search.set_text("");
         until(
-            || palette_list.selected_row().is_some_and(|row| row.index() == 0),
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() == 0)
+            },
             "clearing search selects the first command",
         );
         let scroller = palette_list
@@ -189,14 +201,19 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
                     row.index() == 16
                         && adjustment.value() > start
                         && top + 1.0 >= adjustment.value()
-                        && top + f64::from(bounds.height()) <= adjustment.value() + adjustment.page_size() + 1.0
+                        && top + f64::from(bounds.height())
+                            <= adjustment.value() + adjustment.page_size() + 1.0
                 })
             },
             "Down scrolls the selected command fully into view",
         );
         key(&["Up"]);
         until(
-            || palette_list.selected_row().is_some_and(|row| row.index() == 15),
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() == 15)
+            },
             "Up moves to the preceding command",
         );
         key(&["shift+b"]);
@@ -217,7 +234,9 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
         until(
             || {
                 palette.is_active()
-                    && descendants(search.upcast_ref()).iter().any(|w| w.has_focus())
+                    && descendants(search.upcast_ref())
+                        .iter()
+                        .any(|w| w.has_focus())
             },
             "reopened palette search focused",
         );
