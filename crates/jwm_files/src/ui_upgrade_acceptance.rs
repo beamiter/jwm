@@ -118,8 +118,26 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
         "workspace loaded 4 entries",
     );
 
-    // 1. Ctrl+K Command Palette opens, filters, and executes an action (toggle inspector).
-    gtk::prelude::WidgetExt::activate_action(&window, "win.command-palette", None).unwrap();
+    // The private display CI lane sends real keys; the GTK-only smoke can still run directly.
+    let real_keys = std::env::var_os("JWM_FILES_PALETTE_PRIVATE_X11").is_some();
+    let key = |names: &[&str]| {
+        let out = std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers"])
+            .args(names)
+            .output()
+            .expect("xdotool for private Files keyboard fixture");
+        assert!(
+            out.status.success(),
+            "{names:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    if real_keys {
+        until(|| window.is_active(), "private X11 browser active");
+        key(&["ctrl+k"]);
+    } else {
+        gtk::prelude::WidgetExt::activate_action(&window, "win.command-palette", None).unwrap();
+    }
     let palette_win = || {
         app.windows()
             .into_iter()
@@ -129,13 +147,111 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
     let palette = palette_win().unwrap();
     let search: gtk::SearchEntry = named(palette.upcast_ref(), "jwm-files-palette-search");
     let palette_list: gtk::ListBox = named(palette.upcast_ref(), "jwm-files-palette-list");
-    search.set_text("inspector");
-    until(
-        || palette_list.selected_row().is_some(),
-        "command palette filtered inspector command",
-    );
-    let row = palette_list.selected_row().unwrap();
-    palette_list.emit_by_name::<()>("row-activated", &[&row]);
+    if real_keys {
+        let search_focused = || {
+            descendants(search.upcast_ref())
+                .iter()
+                .any(|w| w.has_focus())
+        };
+        until(
+            || palette.is_active() && search_focused(),
+            "palette search focused",
+        );
+        key(&["Down"]);
+        until(
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() == 1)
+            },
+            "Down selects the second command",
+        );
+        key(&["a"]);
+        until(
+            || search.text() == "a",
+            "first lowercase character reaches search after Down",
+        );
+        assert!(search_focused());
+        search.set_text("");
+        until(
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() == 0)
+            },
+            "clearing search selects the first command",
+        );
+        let scroller = palette_list
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let adjustment = scroller.vadjustment();
+        let start = adjustment.value();
+        key(&["--repeat", "16", "Down"]);
+        until(
+            || {
+                palette_list.selected_row().is_some_and(|row| {
+                    let Some(bounds) = row.compute_bounds(&palette_list) else {
+                        return false;
+                    };
+                    let top = f64::from(bounds.y());
+                    row.index() == 16
+                        && adjustment.value() > start
+                        && top + 1.0 >= adjustment.value()
+                        && top + f64::from(bounds.height())
+                            <= adjustment.value() + adjustment.page_size() + 1.0
+                })
+            },
+            "Down scrolls the selected command fully into view",
+        );
+        key(&["Up"]);
+        until(
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() == 15)
+            },
+            "Up moves to the preceding command",
+        );
+        key(&["shift+b"]);
+        until(
+            || search.text() == "B",
+            "first shifted character reaches search after Up",
+        );
+        assert!(search_focused());
+        key(&["Escape"]);
+        until(
+            || palette_win().is_none() && window.is_active(),
+            "Escape restores parent focus",
+        );
+        key(&["ctrl+k"]);
+        until(|| palette_win().is_some(), "Ctrl+K reopens after Escape");
+        let palette = palette_win().unwrap();
+        let search: gtk::SearchEntry = named(palette.upcast_ref(), "jwm-files-palette-search");
+        until(
+            || {
+                palette.is_active()
+                    && descendants(search.upcast_ref())
+                        .iter()
+                        .any(|w| w.has_focus())
+            },
+            "reopened palette search focused",
+        );
+        key(&["i", "n", "s", "p", "e", "c", "t", "o", "r"]);
+        until(|| search.text() == "inspector", "real query remains intact");
+        key(&["Return"]);
+    } else {
+        search.set_text("inspector");
+        until(
+            || palette_list.selected_row().is_some(),
+            "command palette filtered inspector command",
+        );
+        let row = palette_list.selected_row().unwrap();
+        palette_list.emit_by_name::<()>("row-activated", &[&row]);
+    }
     until(
         || palette_win().is_none(),
         "command palette closed on execute",
