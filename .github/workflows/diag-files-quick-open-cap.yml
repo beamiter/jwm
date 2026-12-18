@@ -1,0 +1,84 @@
+name: Measure Files Knowledge quick-open clone limit
+on:
+  push:
+    branches: [diag/glass-volume-optical-master-dec16]
+    paths: ['.github/workflows/diag-files-quick-open-cap.yml']
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Verify slice output then measure same-host allocation work
+        run: |
+          set -euo pipefail
+          base=ac4589c00eb5760105feb2d92d1ca085eac3a3a4
+          test "$(git rev-parse HEAD^1)" = "$base"
+          test "$(git diff --name-only "$base" HEAD)" = ".github/workflows/diag-files-quick-open-cap.yml"
+          src=crates/jwm_files/src/knowledge_ui.rs
+          grep -F '.map(|doc| (doc.id.clone(), doc.path.clone()))' "$src"
+          grep -F 'knowledge.quick_open_documents().into_iter().take(64)' crates/jwm_files/src/command_palette.rs
+          cat >"$RUNNER_TEMP/quick.rs" <<'RUST'
+          use std::{hint::black_box, path::PathBuf, time::Instant};
+          #[allow(dead_code)]
+          struct Document {id:String, notes_id:Option<String>, path:PathBuf, state:u8}
+          fn current(docs:&[Document], limit:usize)->Vec<(String,PathBuf)> {
+              let full:Vec<_>=docs.iter().map(|doc| (doc.id.clone(), doc.path.clone())).collect();
+              full.into_iter().take(limit).collect()
+          }
+          fn bounded(docs:&[Document], limit:usize)->Vec<(String,PathBuf)> {
+              docs.iter().take(limit).map(|doc| (doc.id.clone(), doc.path.clone())).collect()
+          }
+          fn main(){
+              for n in [0usize,23,64,65,1024,10_000,100_000] {
+                  let docs:Vec<_>=(0..n).map(|i|Document{
+                      id:format!("doc-{i:08}"),notes_id:None,
+                      path:PathBuf::from(format!("/synthetic/library/source-{}/资料/longer-project-reference-{i:08}.md",i%37)),state:0,
+                  }).collect();
+                  for limit in [0,1,64,usize::MAX] {
+                      assert_eq!(current(&docs,limit),bounded(&docs,limit));
+                  }
+                  for i in 0..48 {
+                      for v in if i%2==0 {[0,1]} else {[1,0]} {
+                          let start=Instant::now();
+                          let value=if v==0 {current(black_box(&docs),64)} else {bounded(black_box(&docs),64)};
+                          black_box(&value);
+                          let ns=start.elapsed().as_nanos();
+                          assert_eq!(value.len(),64.min(n));
+                          println!("QUICK_OPEN n={n} trial={i} variant={v} ns={ns}");
+                      }
+                  }
+              }
+          }
+          RUST
+          rustc --edition=2024 -O "$RUNNER_TEMP/quick.rs" -o "$RUNNER_TEMP/quick"
+          cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+          taskset -c "$cpu" "$RUNNER_TEMP/quick" > "$RUNNER_TEMP/quick-raw.txt"
+          python3 - "$RUNNER_TEMP/quick-raw.txt" <<'PY'
+          import collections,math,statistics,sys
+          rows=collections.defaultdict(list)
+          for l in open(sys.argv[1]):
+              arr=l.split()[1:]
+              d={k:int(v) for k,v in [s.split("=") for s in arr]}
+              rows[(d["n"],d["variant"])].append(d["ns"])
+          assert len(rows)==14 and all(len(a)==48 for a in rows.values())
+          for n in sorted({k[0] for k in rows}):
+              def report(v):
+                  seq=sorted(rows[n,v])
+                  return (statistics.median(seq),seq[math.ceil(.95*len(seq))-1])
+              print({"size":n,"old_p50_p95_ns":report(0),"bounded_p50_p95_ns":report(1)})
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: quick-open-clone-pairs
+          path: ${{ runner.temp }}/quick-raw.txt
+          if-no-files-found: error
