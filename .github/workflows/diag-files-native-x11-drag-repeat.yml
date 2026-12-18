@@ -1,0 +1,52 @@
+name: Repeat exact Files drag acceptance on independent private X11 displays
+on:
+  push:
+    branches: [diag/files-native-x11-drag-repeat-dec18]
+    paths: ['.github/workflows/diag-files-native-x11-drag-repeat.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install isolated GTK and X11 test dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth xdotool xclip x11-utils dbus-x11
+      - name: Run three unchanged end-to-end X11 drag tests
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = "402b7e7a1822f7d6d0619b484c1acdd23f22e952"
+          test "$(git diff --name-only HEAD^1 HEAD)" = ".github/workflows/diag-files-native-x11-drag-repeat.yml"
+          cargo test --locked --bin jwm-files --no-run
+          failed=0
+          for run in 1 2 3; do
+            fixture="$(mktemp -d "$RUNNER_TEMP/drag-$run.XXXXXX")"
+            if dbus-run-session -- xvfb-run -a -s '-screen 0 2400x1000x24 -nolisten tcp -noreset' bash -c '
+              GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+              JWM_FILE_DND_PRIVATE_DISPLAY="$DISPLAY" JWM_FILE_DND_FIXTURE="$1" \
+              timeout 50s cargo test --locked --bin jwm-files wayland_acceptance::native_x11_drop_copies_one_exact_file -- --exact --ignored --nocapture
+            ' files-dnd "$fixture" 2>&1 | tee "$RUNNER_TEMP/drag-$run.txt"; then
+              grep -F '1 passed; 0 failed' "$RUNNER_TEMP/drag-$run.txt"
+              echo "X11_DRAG run=$run status=passed"
+            else
+              failed=1
+              echo "X11_DRAG run=$run status=failed"
+            fi
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: native-x11-drag-attempts
+          path: ${{ runner.temp }}/drag-*.txt
+          if-no-files-found: warn
