@@ -50,7 +50,10 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
     def nodes():
         pending=[pyatspi.Registry.getDesktop(0)];found=[]
         while pending and len(found)<1500:
-            node=pending.pop();found.append(node)
+            node=pending.pop()
+            # AT-SPI may return a null child while the transient popup closes.
+            if node is None:continue
+            found.append(node)
             try:pending.extend(node[i] for i in range(min(node.childCount,100)))
             except Exception:pass
         return [node for node in found if node.get_process_id()==process.pid]
