@@ -2,8 +2,98 @@ use super::*;
 use std::{
     fs,
     path::PathBuf,
+    process::Command,
     time::{Duration, Instant},
 };
+
+#[test]
+#[ignore = "requires isolated Xvfb, xdotool, FFmpeg and GStreamer"]
+fn native_video_click_toggles_playback_without_stealing_the_seek_bar() {
+    assert_eq!(std::env::var("GDK_BACKEND").unwrap(), "x11");
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with("/tmp"));
+    let file = data.join("click-test.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=160x96:r=25",
+                "-t",
+                "15",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success()
+    );
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_gtk_enable_animations(false);
+    let pane = Pane::new();
+    let window = gtk::Window::builder()
+        .title("JWM video click regression")
+        .default_width(1100)
+        .default_height(700)
+        .child(pane.widget())
+        .build();
+    window.present();
+    let stream = Stream::for_uri(gio::File::for_path(&file).uri().as_str()).unwrap();
+    pane.attach(stream.clone(), File::open(file).unwrap(), None, false);
+    wait(
+        || stream.is_prepared() && pane.video.height() > 100,
+        "video preroll",
+    );
+    let xid = Command::new("xdotool")
+        .args([
+            "search",
+            "--onlyvisible",
+            "--name",
+            "^JWM video click regression$",
+        ])
+        .output()
+        .unwrap();
+    assert!(xid.status.success());
+    let xid = String::from_utf8(xid.stdout).unwrap();
+    let click = |widget: &gtk::Widget| {
+        let bounds = widget.compute_bounds(&window).unwrap();
+        let x = (bounds.x() + bounds.width() / 2.0).round().to_string();
+        let y = (bounds.y() + bounds.height() / 2.0).round().to_string();
+        assert!(
+            Command::new("xdotool")
+                .args(["mousemove", "--window", xid.trim(), &x, &y, "click", "1"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    assert!(!stream.is_playing());
+    click(pane.video.upcast_ref());
+    wait(
+        || stream.is_playing() && stream.timestamp() > 500_000,
+        "center starts playback",
+    );
+    assert_eq!(pane.play.label().as_deref(), Some("暂停"));
+    click(pane.video.upcast_ref());
+    wait(|| !stream.is_playing(), "second click pauses playback");
+    let seek = crate::knowledge_ui::tests::find(pane.video.upcast_ref(), &|w: &gtk::Scale| {
+        w.is_mapped() && w.width() > 100
+    })
+    .expect("GtkVideo's own seek bar");
+    click(seek.upcast_ref());
+    wait(|| stream.timestamp() > 5_000_000, "embedded slider seeks");
+    assert!(!stream.is_playing());
+    window.close();
+}
 #[test]
 #[ignore = "requires isolated GTK/XDG, ffmpeg and GST_PLUGIN_FEATURE_RANK=avdec_ffv1:NONE"]
 fn native_local_decoder_fallback_rechecks_scope_preserves_state_and_cancels() {

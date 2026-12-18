@@ -229,6 +229,7 @@ impl Engine {
     pub(super) fn new(html: &str, resources: Rc<super::Resources>) -> Result<Self, String> {
         let api = api().ok_or("交互预览需要 WebKitGTK 6 运行时。")?;
         let html = CString::new(html).map_err(|_| "报告含有无效空字符。")?;
+        let display_bridge = super::x11::prepare()?;
         // The default proxy is a bound, unused loopback port owned by the view.
         // Even a browser feature not covered by a report's CSP cannot make HTTP
         // requests on the user's network or through their configured proxies.
@@ -322,6 +323,7 @@ impl Engine {
         // asynchronous process teardown after the view itself has been removed.
         session.connect_local("notify", false, move |_| {
             let _ = &listener;
+            let _ = &display_bridge;
             None
         });
         widget.set_widget_name("jwm-knowledge-interactive-view");

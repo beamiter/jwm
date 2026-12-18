@@ -181,7 +181,7 @@ fn native_web_links_save_in_current_space_and_open_only_on_request() {
     window.destroy();
 }
 
-fn find<T: IsA<gtk::Widget> + Clone + 'static>(
+pub(super) fn find<T: IsA<gtk::Widget> + Clone + 'static>(
     widget: &gtk::Widget,
     predicate: &impl Fn(&T) -> bool,
 ) -> Option<T> {

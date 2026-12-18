@@ -409,6 +409,7 @@ impl Pane {
             .vexpand(true)
             .build();
         video.set_widget_name("jwm-knowledge-remote-video");
+        crate::knowledge_ui::media_stream::bind_video_click(&video, &play);
         page.append(&video);
         let icon = gtk::Image::from_icon_name("audio-x-generic-symbolic");
         icon.set_pixel_size(96);

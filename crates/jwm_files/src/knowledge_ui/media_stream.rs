@@ -437,6 +437,37 @@ pub(crate) fn set_rate(stream: &gtk::MediaStream, rate: f64) -> Result<(), Strin
         .set_rate(rate)
 }
 
+/// GtkVideo's central play glyph is an image. Route clicks on the picture
+/// through the pane's existing button, leaving its embedded controls alone.
+pub(super) fn bind_video_click(video: &gtk::Video, play: &gtk::Button) {
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    click.connect_pressed(|gesture, _, x, y| {
+        let target = gesture
+            .widget()
+            .and_then(|video| video.pick(x, y, gtk::PickFlags::DEFAULT));
+        let on_picture = target.is_some_and(|widget| {
+            !widget.is::<gtk::MediaControls>()
+                && widget.ancestor(gtk::MediaControls::static_type()).is_none()
+        });
+        gesture.set_state(if on_picture {
+            gtk::EventSequenceState::Claimed
+        } else {
+            gtk::EventSequenceState::Denied
+        });
+    });
+    let play = play.downgrade();
+    click.connect_released(move |_, count, _, _| {
+        if count == 1
+            && let Some(play) = play.upgrade().filter(|b| b.is_sensitive())
+        {
+            play.emit_clicked();
+        }
+    });
+    video.add_controller(click);
+}
+
 pub(in crate::knowledge_ui) fn rate_selector(name: &str) -> gtk::ComboBoxText {
     let choice = gtk::ComboBoxText::new();
     choice.set_widget_name(name);

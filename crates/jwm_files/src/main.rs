@@ -4845,6 +4845,24 @@ fn export_notebook(mut arguments: impl Iterator<Item = OsString>) -> glib::ExitC
 }
 
 fn main() -> glib::ExitCode {
+    // WebKit's DMA-BUF path can invalidate GTK's current GL context on
+    // NVIDIA X11, aborting GSK on the next frame. Keep GTK accelerated and
+    // select shared memory for WebKit unless the user chose a transport.
+    if std::env::var_os("DISPLAY").is_some()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && Path::new("/sys/module/nvidia_drm").is_dir()
+        && [
+            "WEBKIT_DISABLE_DMABUF_RENDERER",
+            "WEBKIT_FORCE_DMABUF_RENDERER",
+            "WEBKIT_DMABUF_RENDERER_FORCE_SHM",
+            "WEBKIT_DISABLE_COMPOSITING_MODE",
+        ]
+        .iter()
+        .all(|name| std::env::var_os(name).is_none())
+    {
+        // SAFETY: first action in main, before GTK, GStreamer or workers start.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
     if let Some(result) = profile_sftp::run_askpass_if_requested() {
         return if result == std::process::ExitCode::SUCCESS {
             glib::ExitCode::SUCCESS

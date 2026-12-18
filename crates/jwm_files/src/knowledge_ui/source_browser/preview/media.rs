@@ -77,6 +77,7 @@ impl Pane {
         play.set_widget_name("jwm-knowledge-source-preview-media-play");
         play.set_halign(gtk::Align::Start);
         play.set_sensitive(false);
+        crate::knowledge_ui::media_stream::bind_video_click(&video, &play);
         let controls = gtk::MediaControls::new(None::<&gtk::MediaStream>);
         controls.set_widget_name("jwm-knowledge-source-preview-media-controls");
         controls.set_hexpand(true);

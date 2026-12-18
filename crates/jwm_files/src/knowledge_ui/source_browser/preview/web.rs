@@ -4,6 +4,7 @@ mod editor;
 mod engine;
 mod export;
 mod find;
+mod x11;
 
 use super::{authorized_root, canvas, reports};
 use crate::knowledge_ui::source_browser::catalog::{FileCategory, SourceFile};
