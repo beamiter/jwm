@@ -113,20 +113,24 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
     for (index, doc) in expected.iter().take(64).enumerate() {
         let row = entries.row_at_index(index as i32).unwrap();
         let path = jwm_file_core::display_native_name(doc.path.as_os_str());
-        assert!(find(row.upcast_ref(), &|widget: &gtk::Widget| {
-            widget
-                .downcast_ref::<gtk::Label>()
-                .is_some_and(|label| label.text().as_str() == path)
-        })
-        .is_some());
+        assert!(
+            find(row.upcast_ref(), &|widget: &gtk::Widget| {
+                widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.text().as_str() == path)
+            })
+            .is_some()
+        );
     }
     let first_command = entries.row_at_index(64).unwrap();
-    assert!(find(first_command.upcast_ref(), &|widget: &gtk::Widget| {
-        widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
-            label.text().as_str().starts_with("打开资料：")
+    assert!(
+        find(first_command.upcast_ref(), &|widget: &gtk::Widget| {
+            widget
+                .downcast_ref::<gtk::Label>()
+                .is_some_and(|label| label.text().as_str().starts_with("打开资料："))
         })
-    })
-    .is_none());
+        .is_none()
+    );
     println!("KNOWLEDGE_QUICK_OPEN ordered=64 catalog=65 unchanged=true");
     palette.close();
     let row = list.row_at_index(selected).unwrap();
