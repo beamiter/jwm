@@ -189,14 +189,20 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
             .downcast::<gtk::ScrolledWindow>()
             .unwrap();
         let adjustment = scroller.vadjustment();
+        // Exercise overflow regardless of the font metrics on the test host.
+        for row in (0..128).map_while(|index| palette_list.row_at_index(index)) {
+            row.set_size_request(-1, 64);
+        }
+        adjustment.set_value(adjustment.lower());
         // Clearing the query rebuilds the list synchronously, but GTK sizes it on the next frame.
         // Start the physical key sequence only when the new rows and viewport are laid out.
         until(
             || {
                 adjustment.page_size() > 0.0
+                    && adjustment.upper() > adjustment.page_size() + 64.0
                     && palette_list.row_at_index(16).is_some_and(|row| {
                         row.compute_bounds(&palette_list)
-                            .is_some_and(|bounds| bounds.height() > 0.0)
+                            .is_some_and(|bounds| bounds.height() >= 64.0)
                     })
             },
             "unfiltered commands laid out after clearing search",
@@ -207,7 +213,7 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
             .map_while(|index| palette_list.row_at_index(index))
             .find(|row| {
                 row.compute_bounds(&palette_list).is_some_and(|bounds| {
-                    f64::from(bounds.y()) > start + page && bounds.height() > 0.0
+                    f64::from(bounds.y()) >= start + page && bounds.height() > 0.0
                 })
             })
             .expect("an initially hidden command");
