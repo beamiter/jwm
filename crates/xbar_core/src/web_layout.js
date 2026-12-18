@@ -30,6 +30,8 @@ let metricWheelGesture = null;
 let workspaceWheelGesture = null;
 let adjustingMetric = false;
 let headerTagSignature = null;
+let lastTargets = null;
+let lastReport = 0;
 const resizeTargets = new Set();
 const available = node => {
   if (node.disabled || node.getAttribute('aria-disabled') === 'true' ||
@@ -199,7 +201,7 @@ const layoutDesktopHeader = bar => {
   if (vertical || bar.dataset.desktopHeader !== 'true') return;
   const style = getComputedStyle(bar);
   const gap = parseFloat(style.columnGap) || 8;
-  const available = Math.max(0, bar.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0));
+  const availableWidth = Math.max(0, bar.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0));
   const measure = node => {
     if (!node) return 0;
     const previous = node.style.cssText;
@@ -216,6 +218,13 @@ const layoutDesktopHeader = bar => {
     bar.querySelector('.system-info-container > .usage-pill:nth-child(2)'),
     bar.querySelector('.network-pill'),
   ];
+  const launcher = bar.querySelector('.buttons-container > .shell-menu');
+  const showLauncher = availableWidth >= 480;
+  if (launcher) setAttribute(launcher, 'data-xbar-header-hidden', String(!showLauncher));
+  const launcherWidth = launcher && showLauncher ? launcher.getBoundingClientRect().width + gap : 0;
+  const tags = [...bar.querySelectorAll('.buttons-container > .emoji-button')];
+  const tagNatural = tags.reduce((width, node) => width + node.getBoundingClientRect().width, 0) + Math.max(0, tags.length - 1) * gap;
+  const statusBudget = Math.min(availableWidth * 0.49, Math.max(0, availableWidth - launcherWidth - tagNatural - gap));
   let used = 0;
   for (const node of bar.querySelectorAll('.usage-pill, .volume-pill')) {
     const percent = node.textContent.match(/(\d+(?:\.\d+)?)\s*%/);
@@ -225,22 +234,15 @@ const layoutDesktopHeader = bar => {
     if (!node) continue;
     const width = measure(node);
     const required = width + (used ? gap : 0);
-    const visible = used + required <= available * 0.49;
+    const visible = used + required <= statusBudget;
     setAttribute(node, 'data-xbar-header-hidden', String(!visible));
     if (visible) used += required;
   }
   bar.style.setProperty('--xbar-header-status-width', `${used}px`);
-  const launcher = bar.querySelector('.buttons-container > .shell-menu');
-  const showLauncher = available >= 480;
-  if (launcher) setAttribute(launcher, 'data-xbar-header-hidden', String(!showLauncher));
-  const launcherWidth = launcher && showLauncher ? launcher.getBoundingClientRect().width + gap : 0;
-  const tags = [...bar.querySelectorAll('.buttons-container > .emoji-button')];
-  const tagNatural = tags.reduce((width, node) => width + node.getBoundingClientRect().width, 0) + Math.max(0, tags.length - 1) * gap;
-  const tagBudget = Math.min(available * 0.40, Math.max(32, available - used - launcherWidth - 80 - gap * 2));
-  const leading = launcherWidth + Math.min(tagNatural, tagBudget);
+  const leading = Math.min(availableWidth, launcherWidth + tagNatural);
   bar.style.setProperty('--xbar-header-leading-width', `${leading}px`);
   const title = bar.querySelector('.client-title');
-  if (title) setAttribute(title, 'data-xbar-header-hidden', String(available - used - leading - gap * 2 < 80));
+  if (title) setAttribute(title, 'data-xbar-header-hidden', String(availableWidth - used - leading - gap * 2 < 80));
   const signature = `${bar.clientWidth}:${tags.map(node => `${node.dataset.tagIndex}:${node.getAttribute('aria-pressed')}`).join(',')}`;
   if (signature !== headerTagSignature) {
     headerTagSignature = signature;
@@ -250,6 +252,24 @@ const layoutDesktopHeader = bar => {
       const item = selected.getBoundingClientRect(), bounds = group.getBoundingClientRect();
       const delta = item.left < bounds.left ? item.left - bounds.left : item.right > bounds.right ? item.right - bounds.right : 0;
       group.scrollLeft += delta;
+    }
+  }
+  if (typeof reportHeaderTargets === 'function') {
+    const slots = Array.from({length: 9}, () => ({x: 0, y: 0, width: 0, height: 0}));
+    for (const node of tags) {
+      const index = Number(node.dataset.tagIndex);
+      if (!Number.isInteger(index) || index < 0 || index >= slots.length || !available(node)) continue;
+      const rect = visibleDockRect(node);
+      if (rect) slots[index] = {x: rect.left, y: rect.top, width: rect.width, height: rect.height};
+    }
+    const targets = {width: innerWidth, tags: slots};
+    const key = JSON.stringify(targets);
+    const now = performance.now();
+    // Allow a late WM connection or a busy ring to recover on a later tick.
+    if (lastTargets !== key || now - lastReport >= 2000) {
+      lastTargets = key;
+      lastReport = now;
+      reportHeaderTargets(targets);
     }
   }
 };

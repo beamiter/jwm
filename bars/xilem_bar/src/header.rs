@@ -5,7 +5,9 @@ use masonry::kurbo::{Affine, BezPath, RoundedRect};
 use masonry::parley::style::{FontFamily, FontFamilyName, GenericFamily, StyleProperty};
 use masonry::parley::{FontContext, LayoutContext};
 use std::cell::RefCell;
-use xbar_core::presentation::{InteractionState, LayoutEngine, SceneNode, TextAlign, TextMeasurer};
+use xbar_core::presentation::{
+    InteractionState, LayoutEngine, NodeId, Palette, Rgba, SceneNode, TextAlign, TextMeasurer,
+};
 use xilem::view::canvas;
 
 thread_local! {
@@ -93,6 +95,35 @@ fn image(source: &xbar_core::presentation::ImageSource) -> Option<masonry::penik
     })
 }
 
+// The clear Xilem surface has no header tint behind vacant buttons. Keep
+// their numbers and outlines legible even with a light theme over dark wallpaper.
+fn adapt_clear_buttons(nodes: &mut [SceneNode], ink: Rgba) {
+    for node in nodes {
+        let state = node.visual_state();
+        if state.occupied
+            || state.selected
+            || state.urgent
+            || state.hovered
+            || !matches!(node.id(), NodeId::Tag(_) | NodeId::ShellHub(_))
+        {
+            continue;
+        }
+        match node {
+            SceneNode::RoundedRect { fill, stroke, .. } => {
+                *fill = Rgba { alpha: 0.12, ..ink };
+                if let Some(stroke) = stroke {
+                    stroke.color = Rgba {
+                        alpha: stroke.color.alpha,
+                        ..ink
+                    };
+                }
+            }
+            SceneNode::Text { color, .. } => *color = ink,
+            _ => {}
+        }
+    }
+}
+
 pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
     let bridge = state.geometry_bridge.snapshot();
     let scale = bridge.scale_factor.max(f64::EPSILON);
@@ -147,6 +178,9 @@ pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
         },
     )
     .build(state.runtime.view(), viewport, &InteractionState::default());
+    if let Some(transport) = state.runtime.transport() {
+        transport.report_header(state.runtime.view(), &scene);
+    }
     if let Some(theme) = state
         .semantic_theme
         .as_ref()
@@ -164,6 +198,12 @@ pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
         state.background_opacity,
         state.translucent,
     ) as f32;
+    if alpha < 0.1 {
+        let view = state.runtime.view();
+        let ink = Palette::for_background(view.theme, view.wallpaper_luminance, f64::from(alpha))
+            .muted_text;
+        adapt_clear_buttons(&mut scene.nodes, ink);
+    }
     let corner_radius = state
         .semantic_theme
         .as_ref()
@@ -291,7 +331,7 @@ pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
         });
     })
     .alt_text(
-        "JWM desktop header: launcher, active workspaces, focused application and system status",
+        "JWM desktop header: launcher, numbered workspaces, focused application and system status",
     );
     let controls: Vec<_> = hits
         .into_iter()
@@ -338,6 +378,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clear_header_changes_vacant_ink_without_recoloring_active_or_occupied_tags() {
+        let mut snapshot = xbar_core::BarModel::default().snapshot();
+        snapshot.wm_available = true;
+        snapshot.tags[0].selected = true;
+        snapshot.tags[2].occupied = true;
+        snapshot.tags[3].urgent = true;
+        let mut config = xbar_core::presentation::PresentationConfig::default();
+        config.apply_desktop_header_profile();
+        let engine = LayoutEngine::new(
+            config,
+            Metrics {
+                family: "Sans".into(),
+            },
+        );
+        let scene = engine.build(
+            snapshot.view(),
+            xbar_core::presentation::Size::new(1280.0, 42.0),
+            &InteractionState::default(),
+        );
+        for (theme, sample) in [(ThemeMode::Light, 0), (ThemeMode::Dark, 255)] {
+            let mut nodes = scene.nodes.clone();
+            let ink = Palette::for_background(theme, Some(sample), 0.0).muted_text;
+            adapt_clear_buttons(&mut nodes, ink);
+            let mut digits = 0;
+            for (before, after) in scene.nodes.iter().zip(&nodes) {
+                let NodeId::Tag(id) = before.id() else {
+                    continue;
+                };
+                assert_eq!(before.bounds(), after.bounds());
+                if matches!(id.index(), 0 | 2 | 3) {
+                    assert_eq!(before, after);
+                } else if let SceneNode::Text { color, .. } = after {
+                    assert_eq!(*color, ink);
+                    digits += 1;
+                }
+            }
+            assert_eq!(digits, 6);
+        }
+    }
+
+    #[test]
     fn generic_aliases_are_not_named_fonts() {
         for (alias, expected) in [
             ("Sans", GenericFamily::SansSerif),
@@ -365,7 +446,7 @@ mod tests {
         let metrics = Metrics {
             family: "Sans".into(),
         };
-        for text in ["1", "3", "5", "8", "CPU"] {
+        for text in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "CPU"] {
             let size = metrics.measure(text, 12.0);
             assert!(
                 size.width.is_finite() && size.width > 0.0,

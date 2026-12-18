@@ -47,6 +47,7 @@ fn main() {
         surface.sync(
             &snapshot,
             xbar_core::PresentationProjector::project(snapshot.view(), &theme.presentation),
+            None,
         );
         let window = gtk4::ApplicationWindow::builder()
             .application(app)

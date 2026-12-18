@@ -67,13 +67,20 @@ about one second). They no longer override it with the standalone `XBAR_CONFIG`
 theme. The selected primary bar retains its own toolkit/theme configuration.
 Alternate compositor themes retain their configured accent colors.
 
-Top bars share the `tao_glow_bar` header profile: launcher, numbered workspaces,
-centered client title and compact status indicators. Each monitor displays the
-union of its occupied tags and its active tags, in their original numeric order.
-An empty active tag remains visible. For example, occupied tags 1, 3 and 8 with
-active tag 5 display **1, 3, 5, 8** and highlight 5. Minimized clients count toward
-occupancy; another monitor's clients do not. Right-click toggles a workspace in
-the current view, and the wheel visits the visible workspace sequence.
+Top bars share the `tao_glow_bar` header profile with a launcher, nine numbered
+workspaces, a centered client title and compact status indicators. The numbers
+stay in place as windows open and close. Empty workspaces have translucent
+outlines. Active workspaces stay highlighted even when empty. Minimized windows
+count toward occupancy on their own monitor. Click to switch, right-click to
+toggle a workspace in the current view, or scroll to step through the numbers.
+
+Hold **Alt** and drag a window with the left button. Release over a numbered
+button to move the window to that workspace, including on another unlocked
+monitor. Both monitors keep their current views. A drop preserves the original
+tiling or floating mode. The compositor previews the destination when snap
+previews are enabled. The bar sends its visible button rectangles through
+`SetTagGeometry` in bar-local physical pixels. A hidden bar, gaps between buttons
+and an old bar without geometry reports leave normal edge snapping in effect.
 
 For an older running JWM that already supports shared-shell configuration,
 `jwm-toggle-sidebar-mode` uses its existing IPC commands and persists the same

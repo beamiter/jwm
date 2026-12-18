@@ -42,9 +42,17 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
             return scene;
         }
 
-        // Status values stay readable: yield low-priority controls before
-        // collapsing every metric into a row of identical icon bubbles.
-        let status_budget = available * 0.49;
+        // Reserve the strip before measuring changing status values. On small
+        // outputs give up title / lower priority readings before hiding tags.
+        let tag_count = projected.tags.len() as f32;
+        let strip = tag_count * self.minimum_target_extent() + (tag_count - 1.0).max(0.0) * gap;
+        let launcher_space = if available >= 480.0 {
+            height.clamp(32.0, 40.0) + gap
+        } else {
+            0.0
+        };
+        let status_budget =
+            (available * 0.49).min((available - launcher_space - strip - gap).max(0.0));
         let mut status_used = 0.0;
         let mut status_cells = Vec::new();
         for id in [
@@ -135,11 +143,11 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
             projected.theme,
             view.wallpaper_luminance,
             self.config.tag_contrast,
-        );
-        let tag_budget = (available * 0.40).min((trailing - leading - 80.0).max(32.0));
-        // The same sparse numeric strip is used by every presentation. Its
-        // compact targets fit more than four workspaces when space permits;
-        // on narrow outputs overflow keeps the active workspace reachable.
+        )
+        .for_header();
+        let tag_budget = (available * 0.40)
+            .max(strip)
+            .min((trailing - leading).max(0.0));
         leading = self.push_workspace_group(
             &mut scene,
             projected.tags,
@@ -280,6 +288,67 @@ mod tests {
         }
     }
     #[test]
+    fn empty_header_tags_are_translucent_and_keep_their_targets_when_filled() {
+        let mut config = PresentationConfig::default();
+        config.apply_desktop_header_profile();
+        for width in [480.0, 640.0, 800.0, 1280.0, 1920.0] {
+            let mut model = crate::BarModel::default();
+            let mut tags = vec![crate::TagState::default(); 9];
+            tags[4].selected = true;
+            let mut original = Vec::new();
+            for occupied in [false, true] {
+                tags[7].occupied = occupied;
+                model
+                    .update(crate::BarEvent::WindowManager(crate::WmSnapshot {
+                        tags: tags.clone(),
+                        ..Default::default()
+                    }))
+                    .unwrap();
+                let scene = build_scene(
+                    &config,
+                    &Metrics,
+                    model.view(),
+                    Size::new(width, 38.0),
+                    &InteractionState::default(),
+                );
+                let targets: Vec<_> = scene
+                    .hits
+                    .iter()
+                    .filter_map(|hit| {
+                        let NodeId::Tag(tag) = hit.id else {
+                            return None;
+                        };
+                        assert_eq!(hit.primary, Some(UserAction::ViewTag(tag)));
+                        assert_eq!(hit.secondary, Some(UserAction::ToggleTag(tag)));
+                        Some((tag.index(), hit.bounds))
+                    })
+                    .collect();
+                assert_eq!(
+                    targets.iter().map(|t| t.0).collect::<Vec<_>>(),
+                    (0..9).collect::<Vec<_>>()
+                );
+                if occupied {
+                    assert_eq!(targets, original);
+                } else {
+                    original = targets;
+                }
+                for (i, a) in scene.hits.iter().enumerate() {
+                    assert!(
+                        scene.hits[i + 1..]
+                            .iter()
+                            .all(|b| a.bounds.intersection(b.bounds).is_none())
+                    );
+                }
+                let id = NodeId::Tag(TagId::new(7).unwrap());
+                assert!(scene.nodes_for(id).any(|node| matches!(node,
+                    SceneNode::RoundedRect {fill, stroke, ..} if
+                        if occupied { fill.alpha > 0.8 } else { fill.alpha < 0.5 && stroke.is_some() }
+                )));
+            }
+        }
+    }
+
+    #[test]
     fn active_workspace_survives_narrow_header_and_hidden_tags_stay_reachable() {
         let mut model = crate::model::BarModel::default();
         let active = TagId::new(8).unwrap();
@@ -307,7 +376,7 @@ mod tests {
             &config,
             &Metrics,
             model.view(),
-            Size::new(800.0, 50.0),
+            Size::new(310.0, 50.0),
             &InteractionState::default(),
         );
         assert!(scene.hits.iter().any(|hit| hit.id == NodeId::Tag(active)));
@@ -318,7 +387,7 @@ mod tests {
                 .any(|hit| hit.id == NodeId::WorkspaceOverflow && hit.scroll_down.is_some())
         );
         for hit in scene.hits {
-            assert!(hit.bounds.x >= 0.0 && hit.bounds.right() <= 800.0);
+            assert!(hit.bounds.x >= 0.0 && hit.bounds.right() <= 310.0);
         }
     }
     #[test]
@@ -351,7 +420,7 @@ mod tests {
                 &config,
                 &Metrics,
                 model.view(),
-                Size::new(800.0, 50.0),
+                Size::new(310.0, 50.0),
                 &InteractionState::default(),
             );
             let action = scene

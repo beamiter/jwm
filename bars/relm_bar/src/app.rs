@@ -245,7 +245,8 @@ impl AppModel {
         let presentation =
             PresentationProjector::project(self.snapshot.view(), &self.theme.presentation);
         xbar_gtk::apply_theme_class(&self.root_window, presentation.theme);
-        self.surface.sync(&self.snapshot, presentation);
+        self.surface
+            .sync(&self.snapshot, presentation, self.runtime.transport());
     }
 
     fn refresh_surface_scale(&mut self) {

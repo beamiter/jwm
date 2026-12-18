@@ -14,6 +14,72 @@ use xbar_core::shared_structures::{
 /// 状态栏消息构建器
 pub struct StatusBarBuilder;
 
+/// Owned by one bar process. The frontend knows the logical hit regions,
+/// while only the WM knows the current global position of its surface.
+#[derive(Default)]
+pub(crate) struct TagTargets {
+    width: u32,
+    slots: [crate::core::types::Rect; xbar_core::shared_structures::MAX_TAGS],
+}
+
+impl TagTargets {
+    pub(super) fn update(&mut self, command: &xbar_core::shared_structures::SharedCommand) {
+        let index = command.parameter.trailing_zeros() as usize;
+        if !command.parameter.is_power_of_two() || index >= self.slots.len() || command.flags == 0 {
+            return;
+        }
+        if self.width != command.flags {
+            self.slots.fill(Default::default());
+            self.width = command.flags;
+        }
+        self.slots[index] = crate::core::types::Rect::new(
+            command.anchor_x,
+            command.anchor_y,
+            i32::try_from(command.anchor_w).unwrap_or_default(),
+            i32::try_from(command.anchor_h).unwrap_or_default(),
+        );
+    }
+
+    pub(super) fn hit(
+        &self,
+        bar: crate::core::types::Rect,
+        x: i32,
+        y: i32,
+    ) -> Option<(u32, crate::core::types::Rect)> {
+        let x = x.checked_sub(bar.x)?;
+        let y = y.checked_sub(bar.y)?;
+        if bar.w <= 0
+            || self.width != bar.w as u32
+            || !(0..bar.w).contains(&x)
+            || !(0..bar.h).contains(&y)
+        {
+            return None;
+        }
+        self.slots.iter().enumerate().find_map(|(index, r)| {
+            let right = r.x.checked_add(r.w)?;
+            let bottom = r.y.checked_add(r.h)?;
+            if r.x < 0
+                || r.y < 0
+                || right > bar.w
+                || bottom > bar.h
+                || !(r.x..right).contains(&x)
+                || !(r.y..bottom).contains(&y)
+            {
+                return None;
+            }
+            Some((
+                1 << index,
+                crate::core::types::Rect::new(
+                    bar.x.checked_add(r.x)?,
+                    bar.y.checked_add(r.y)?,
+                    r.w,
+                    r.h,
+                ),
+            ))
+        })
+    }
+}
+
 impl StatusBarBuilder {
     /// Whether a client belongs in the user-facing minimized-window Dock.
     ///

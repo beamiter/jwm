@@ -15,5 +15,6 @@ x11rb = "0.14"
 # projection, the palette, and the shared background-opacity default.
 xbar_core = { path = "../..", default-features = false, features = [
     "config-toml",
+    "transport-shared",
     "glass",
 ] }

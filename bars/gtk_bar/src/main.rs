@@ -250,7 +250,9 @@ impl BarApp {
         let presentation =
             PresentationProjector::project(snapshot.view(), &self.theme.borrow().presentation);
         xbar_gtk::apply_theme_class(&self.window, presentation.theme);
-        self.surface.borrow().sync(&snapshot, presentation);
+        self.surface
+            .borrow()
+            .sync(&snapshot, presentation, self.runtime.borrow().transport());
     }
 
     fn refresh_surface_scale(&self) {

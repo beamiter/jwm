@@ -625,7 +625,11 @@ bindings, size-hint limits and the explicit floating-resize compatibility action
 Existing configuration files keep their own key list; upgrading does not rewrite
 old H/L bindings. The linked guide includes replacement TOML and reload steps.
 
-Mouse users get the same geometry: dragging a floating window to a side edge
+The top bar keeps tags **1–9** in place and outlines empty tags. Hold **Alt**
+and drag a window with the left mouse button onto a tag to move it there.
+You can drop on another unlocked monitor's bar. Both views stay in place.
+
+Outside the tag buttons, dragging a floating window to a side edge
 snaps it to that half of the work area (bar, docks and tab bar excluded),
 dropping it at the top edge performs the same real maximize as `Alt+Shift+Up`,
 and dropping it into a corner quarters it there.

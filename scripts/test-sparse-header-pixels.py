@@ -40,6 +40,11 @@ class Pixels(unittest.TestCase):
                     for row, box in zip(rows, boxes):
                         self.assertLessEqual(abs(row['center'] - (box[0] + box[2]) / 2), 1)
 
+    def test_nine_slots_with_two_selected(self):
+        image, _ = fixture((32,) * 9, selected=(4, 7))
+        rows = selected_pixels(image, RECT, [4, 7], 9)
+        self.assertEqual(len(rows), 9)
+
     def test_three_pill_after_click(self):
         image, _ = fixture((39,) * 3, selected=(1,))
         selected_pixels(image, RECT, [1], 3)
@@ -161,7 +166,8 @@ class FrameGeometry(unittest.TestCase):
         self.assertTrue(any(isinstance(n, ast.Nonlocal) and 'rect' in n.names
                             for n in capture.body))
         source = ast.unparse(capture)
-        self.assertIn('image, rect = capture_with_geometry(read_image, lambda: geometry(xid))', source)
+        assignment = ast.parse('image, rect = capture_with_geometry(read_image, lambda: geometry(xid))')
+        self.assertIn(ast.unparse(assignment), source)
         self.assertIn("result.setdefault('frame_rects', {})[name] = rect", source)
 
     def test_pointer_rechecks_validated_geometry_before_move_and_click(self):

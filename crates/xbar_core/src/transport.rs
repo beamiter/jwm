@@ -1,7 +1,9 @@
 //! Explicit adapter for the current JWM shared-memory protocol.
 
+use crate::presentation::{NodeId, Rect, Scene};
+use shared_structures::MAX_TAGS;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use shared_structures::{SharedCommand, SharedMessage, SharedRingBuffer};
 
@@ -24,11 +26,95 @@ pub enum SendOutcome {
 #[derive(Debug, Clone)]
 pub struct SharedTransport {
     buffer: Arc<SharedRingBuffer>,
+    tag_geometry: Arc<Mutex<TagGeometryCache>>,
+}
+
+#[derive(Debug, Default)]
+struct TagGeometryCache {
+    binding: (u64, i32, u32),
+    sent: [DockItemGeometry; MAX_TAGS],
+}
+
+/// Visible hit boxes in the header's own logical coordinates. HTML bars
+/// supply the same data from clipped DOM rectangles after layout/scroll.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct HeaderTargets {
+    pub width: f32,
+    pub tags: [Rect; MAX_TAGS],
 }
 
 impl SharedTransport {
     fn new(buffer: Arc<SharedRingBuffer>) -> Self {
-        Self { buffer }
+        Self {
+            buffer,
+            tag_geometry: Default::default(),
+        }
+    }
+
+    /// During a WM pointer grab the bar gets no native hover or release.
+    /// Share the actual hit map, independent of font, toolkit and scale.
+    pub fn report_header(&self, view: crate::BarView<'_>, scene: &Scene) {
+        let mut targets = HeaderTargets {
+            width: scene.viewport.width,
+            ..Default::default()
+        };
+        for hit in &scene.hits {
+            if let NodeId::Tag(tag) = hit.id
+                && let Some(slot) = targets.tags.get_mut(tag.index())
+                && let Some(rect) = hit.bounds.intersection(scene.clip)
+            {
+                *slot = rect;
+            }
+        }
+        self.report_header_targets(view, &targets);
+    }
+
+    pub fn report_header_targets(&self, view: crate::BarView<'_>, targets: &HeaderTargets) {
+        let Some(geometry) = view.geometry else {
+            return;
+        };
+        if !view.wm_available
+            || view.wm_session_id == 0
+            || !targets.width.is_finite()
+            || targets.width <= 0.0
+        {
+            return;
+        }
+        // Horizontal snapshots carry the bar's actual physical width. Leave
+        // translation to JWM so moving the output never invalidates the map.
+        let scale = f64::from(geometry.width) / f64::from(targets.width);
+        let binding = (view.wm_session_id, view.monitor.0, geometry.width);
+        let mut cache = self.tag_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.binding != binding {
+            *cache = TagGeometryCache {
+                binding,
+                ..Default::default()
+            };
+        }
+        for (index, rect) in targets.tags.iter().enumerate() {
+            let local = crate::global_physical_geometry(*rect, MonitorGeometry::default(), scale);
+            if cache.sent[index] == local {
+                continue;
+            }
+            let cmd = SharedCommand {
+                wm_session_id: view.wm_session_id,
+                flags: geometry.width,
+                anchor_x: local.x,
+                anchor_y: local.y,
+                anchor_w: local.width,
+                anchor_h: local.height,
+                ..SharedCommand::new(
+                    shared_structures::CommandType::SetTagGeometry,
+                    1 << index,
+                    view.monitor.0,
+                )
+            };
+            // A full queue is retried on the next paint. Never block input.
+            if !matches!(self.buffer.try_send_command(cmd), Ok(true)) {
+                break;
+            }
+            cache.sent[index] = local;
+        }
     }
 
     /// Open an existing window-manager-owned ring buffer.
@@ -221,6 +307,63 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST_PATH: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn header_targets_use_bar_local_pixels_retry_and_withdraw() {
+        let sequence = NEXT_TEST_PATH.fetch_add(1, Ordering::Relaxed);
+        let path = format!("/tmp/xbar-core-header-{}-{sequence}", std::process::id());
+        let owner = shared_structures::SharedRingBufferOptions::new()
+            .command_capacity(2)
+            .create(&path)
+            .unwrap();
+        let transport = SharedTransport::open(&path).unwrap();
+        let mut snapshot = crate::BarModel::default().snapshot();
+        snapshot.wm_available = true;
+        snapshot.wm_session_id = 123;
+        snapshot.monitor = MonitorId(2);
+        snapshot.geometry = MonitorGeometry::from_raw(-1900, 24, 1800, 1080);
+        let mut targets = HeaderTargets {
+            width: 1200.0,
+            ..Default::default()
+        };
+        for i in [0, 2, 8] {
+            targets.tags[i] = Rect::new(50.0 + i as f32 * 40.0, 6.0, 32.0, 26.0);
+        }
+        transport.report_header_targets(snapshot.view(), &targets);
+        let receive = || owner.try_receive_command().unwrap().unwrap();
+        assert_eq!(receive().parameter, 1);
+        assert_eq!(receive().parameter, 4);
+        // The full queue left only tag 9 outstanding.
+        transport
+            .clone()
+            .report_header_targets(snapshot.view(), &targets);
+        let last = receive();
+        assert_eq!(
+            last.get_command_type(),
+            shared_structures::CommandType::SetTagGeometry
+        );
+        assert_eq!(
+            (last.monitor_id, last.wm_session_id, last.flags),
+            (2, 123, 1800)
+        );
+        assert_eq!(
+            (
+                last.parameter,
+                last.anchor_x,
+                last.anchor_y,
+                last.anchor_w,
+                last.anchor_h
+            ),
+            (256, 555, 9, 48, 39)
+        );
+        targets.tags[8] = Rect::default();
+        transport.report_header_targets(snapshot.view(), &targets);
+        let removed = receive();
+        assert_eq!((removed.parameter, removed.anchor_w), (256, 0));
+        transport.report_header_targets(snapshot.view(), &targets);
+        assert!(owner.try_receive_command().unwrap().is_none());
+        owner.destroy().unwrap();
+    }
 
     #[test]
     fn dropping_transport_never_unlinks_the_owner_ring() {

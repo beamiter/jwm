@@ -569,6 +569,13 @@ build_tauri_bar() {
         exit 1
     fi
 
+    install_webkit_bar "$bar" "$output"
+}
+
+# Dioxus and Tauri both paint through WebKitGTK. Keep the selected WebKit,
+# JavaScriptCore and helper processes together when replacing either binary.
+install_webkit_bar() {
+    local bar="$1" output="$2"
     local webkit_prefix="${WEBKIT_INSTALL_PREFIX:-$(target_user_home)/.local/opt/jwm-webkitgtk}"
     if [[ ! -d "$webkit_prefix" && ! -v WEBKIT_INSTALL_PREFIX ]]; then
         webkit_prefix="$(target_user_home)/.local/opt/jwm-webkitgtk-2.50.4"
@@ -619,8 +626,7 @@ build_bar() {
             exit 1
         fi
 
-        install -m755 "$dioxus_output" "$(cargo_bin_dir)/dioxus_bar"
-        ok "dioxus_bar 安装完成: $(cargo_bin_dir)/dioxus_bar"
+        install_webkit_bar "$bar" "$dioxus_output"
         return
     fi
 

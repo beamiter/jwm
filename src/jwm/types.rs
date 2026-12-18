@@ -202,6 +202,7 @@ pub struct SecondaryBarInstance {
     pub monitor_id: i32,
     pub(crate) launch_config: BarLaunchConfig,
     pub(crate) last_strut: Option<[u32; 12]>,
+    pub(crate) tag_targets: super::statusbar::TagTargets,
     pub shmem: Arc<SharedRingBuffer>,
     pub(crate) command_notifier: Option<SharedEventNotifier>,
     pub child: Child,

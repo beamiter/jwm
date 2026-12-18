@@ -593,6 +593,23 @@ check_tauri_private_runtime() (
         [[ $generation != 1 ]] || printf '#!/bin/sh\nexit 49\n' > "$prefix/libexec/jwm/tauri_leptos_bar"
     done
     grep -Fq 'original bar' "$destination.before-webkit" || fail 'original executable backup was overwritten'
+    mkdir -p "$REPO/bars/dioxus_bar"
+    touch "$REPO/bars/dioxus_bar/Cargo.toml"
+    cat > "$TEST_ROOT/bin/dx" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+out=target/dx/dioxus_bar/release/linux/app
+mkdir -p "$out"
+printf '%s\n' '#!/bin/sh' 'printf "%s\\n" "$LD_LIBRARY_PATH" "$1"' > "$out/dioxus_bar"
+chmod +x "$out/dioxus_bar"
+STUB
+    chmod +x "$TEST_ROOT/bin/dx"
+    JWM_BAR_NAME='' bash "$REPO/scripts/install-jwm.sh" --bar dioxus_bar --skip-jwm --skip-eva > "$CASE_DIR/dioxus.log" 2>&1 || {
+        cat "$CASE_DIR/dioxus.log" >&2
+        fail 'Dioxus private runtime install failed'
+    }
+    mapfile -t forwarded < <("$CARGO_HOME/bin/dioxus_bar" 'test ring')
+    [[ ${forwarded[0]} == "$prefix/lib"* && ${forwarded[1]} == 'test ring' ]] || fail 'Dioxus lost the private runtime or shared ring argument'
     cat > "$prefix/libexec/jwm/tauri_leptos_bar" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$LD_LIBRARY_PATH" "$@"

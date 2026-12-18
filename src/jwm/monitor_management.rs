@@ -814,6 +814,7 @@ impl Jwm {
                     monitor_id,
                     launch_config,
                     last_strut: None,
+                    tag_targets: Default::default(),
                     shmem: ring_buffer,
                     command_notifier,
                     pid,

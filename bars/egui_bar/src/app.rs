@@ -576,6 +576,11 @@ impl eframe::App for EguiBarApp {
         );
         let painter = ctx.layer_painter(egui::LayerId::background());
         crate::scene::paint(&painter, viewport.min, &self.scene, &self.style);
+        if self.presentation.desktop_header
+            && let Some(transport) = self.runtime.transport()
+        {
+            transport.report_header(self.runtime.view(), &self.scene);
+        }
 
         let now = Instant::now();
         let runtime_wait = self

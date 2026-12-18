@@ -406,6 +406,9 @@ pub enum CommandType {
     PreviewMinimized = 6,
     /// Publish a minimized-window shelf or item geometry.
     SetMinimizedGeometry = 7,
+    /// One header button. Parameter is its tag bit, flags the bar width,
+    /// anchor fields its bar-local physical rectangle (zero to withdraw).
+    SetTagGeometry = 8,
 }
 
 impl From<u32> for CommandType {
@@ -418,6 +421,7 @@ impl From<u32> for CommandType {
             5 => CommandType::RestoreMinimized,
             6 => CommandType::PreviewMinimized,
             7 => CommandType::SetMinimizedGeometry,
+            8 => CommandType::SetTagGeometry,
             _ => CommandType::None,
         }
     }
@@ -436,6 +440,7 @@ impl CommandType {
             5 => Some(Self::RestoreMinimized),
             6 => Some(Self::PreviewMinimized),
             7 => Some(Self::SetMinimizedGeometry),
+            8 => Some(Self::SetTagGeometry),
             _ => None,
         }
     }
@@ -1125,10 +1130,10 @@ mod tests {
 
     #[test]
     fn test_command_type_unknown_values_map_to_none() {
-        assert_eq!(CommandType::from(8u32), CommandType::None);
+        assert_eq!(CommandType::from(9u32), CommandType::None);
         assert_eq!(CommandType::from(u32::MAX), CommandType::None);
         assert_eq!(CommandType::from(100u32), CommandType::None);
-        assert_eq!(CommandType::from_raw(8), None);
+        assert_eq!(CommandType::from_raw(9), None);
         assert_eq!(CommandType::from_raw(u32::MAX), None);
     }
 
@@ -1143,10 +1148,12 @@ mod tests {
             CommandType::RestoreMinimized,
             CommandType::PreviewMinimized,
             CommandType::SetMinimizedGeometry,
+            CommandType::SetTagGeometry,
         ];
         for &ct in &types {
             let v: u32 = ct.into();
             assert_eq!(CommandType::from(v), ct);
+            assert_eq!(CommandType::from_raw(v), Some(ct));
         }
     }
 

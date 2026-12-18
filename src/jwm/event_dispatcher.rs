@@ -853,6 +853,21 @@ impl WMController for Jwm {
             return;
         }
 
+        // A tag transfer keeps the pre-grab tiling, maximize and floating
+        // geometry. Retire the grab exactly once, without settling its
+        // temporary position on top of the bar or following the window.
+        if detail == 1
+            && let Some(ctl) = self.drag_ctl
+            && let Some((monitor, tag, _)) =
+                self.header_tag_drop(self.last_mouse_root.0, self.last_mouse_root.1)
+        {
+            self.cancel_pointer_drag(backend);
+            if let Err(error) = self.move_client_to_monitor_tag(backend, ctl.client, monitor, tag) {
+                error!("Could not drop {:?} on tag {tag:#x}: {error}", ctl.win);
+            }
+            return;
+        }
+
         // Finish a layout-owned grab before the backend floating path. The
         // release endpoint can be newer than the last delivered motion.
         if let Some(ctl) = self.drag_ctl
@@ -890,7 +905,9 @@ impl WMController for Jwm {
                         }
                         Some(ctl) => {
                             // Notify compositor of window move end (for wobbly windows effect)
-                            if matches!(ctl.mode, DragMode::MoveFloat) && backend.has_compositor() {
+                            if matches!(ctl.mode, DragMode::MoveFloat | DragMode::ClientMove)
+                                && backend.has_compositor()
+                            {
                                 backend.compositor_notify_window_move_end(ctl.win);
                             }
 
@@ -909,7 +926,7 @@ impl WMController for Jwm {
                                 // and a mapped window or an activation can take
                                 // focus mid-drag. The held window still snaps where
                                 // it was dropped.
-                                DragMode::MoveFloat => {
+                                DragMode::MoveFloat | DragMode::ClientMove => {
                                     if let Some(mk) = self.recttomon(backend, rx, ry)
                                         && let Some(plan) =
                                             self.plan_drag_snap_for(ctl.client, mk, rx, ry)
@@ -1296,7 +1313,8 @@ impl WMController for Jwm {
                 // drag position instead of the stale pre-drag geometry.
                 // Also force a compositor redraw since the ConfigureNotify from
                 // set_position is asynchronous and may not arrive this frame.
-                if let Some((win, x, y, w, h)) = backend.interaction_geometry() {
+                let geometry = backend.interaction_geometry();
+                if let Some((win, x, y, w, h)) = geometry {
                     if let Some(&ck) = self.state.win_to_client.get(&win) {
                         if let Some(client) = self.state.clients.get_mut(ck) {
                             client.geometry.x = x;
@@ -1306,7 +1324,15 @@ impl WMController for Jwm {
                         }
                     }
                     backend.compositor_force_full_redraw();
+                }
 
+                // The Wayland backend can track a move without exposing an
+                // interaction rectangle. Tag previews only need the pointer.
+                if let Some((_, _, r)) = self.header_tag_drop(root_x, root_y) {
+                    backend.compositor_set_snap_preview(Some((
+                        r.x as f32, r.y as f32, r.w as f32, r.h as f32,
+                    )));
+                } else if geometry.is_some() {
                     // Snap preview: show where a drop would land — the layout
                     // slot the window would re-attach to (or reorder into),
                     // or the floating half.
@@ -1321,7 +1347,7 @@ impl WMController for Jwm {
                                 let r = plan.preview_rect();
                                 (r.x as f32, r.y as f32, r.w as f32, r.h as f32)
                             }),
-                        Some((DragMode::MoveFloat, _)) | None => {
+                        Some((DragMode::MoveFloat | DragMode::ClientMove, _)) | None => {
                             let is_resize = matches!(
                                 backend.interaction_action(),
                                 Some(InteractionAction::Resize(_))
@@ -1348,6 +1374,8 @@ impl WMController for Jwm {
                         }
                     };
                     backend.compositor_set_snap_preview(preview);
+                } else if matches!(self.drag_ctl.map(|ctl| ctl.mode), Some(DragMode::MoveFloat)) {
+                    backend.compositor_set_snap_preview(None);
                 }
                 self.last_mouse_root = (root_x, root_y);
                 return;
@@ -2172,7 +2200,7 @@ impl Jwm {
             let mode = if !is_floating && tiling_layout {
                 DragMode::Reorder
             } else {
-                DragMode::MoveFloat
+                DragMode::ClientMove
             };
             if let Err(e) = self.start_pointer_drag(backend, client_key, mode) {
                 error!("Error starting drag for _NET_WM_MOVERESIZE: {:?}", e);
@@ -11129,6 +11157,7 @@ mod tests {
                     5,
                 ),
                 last_strut: None,
+                tag_targets: Default::default(),
                 shmem: ring,
                 command_notifier: None,
                 pid: child.id(),
@@ -11191,6 +11220,7 @@ mod tests {
                     5,
                 ),
                 last_strut: None,
+                tag_targets: Default::default(),
                 shmem: ring,
                 command_notifier: Some(notifier),
                 pid: child.id(),
@@ -11541,6 +11571,7 @@ mod tests {
                         monitor_id,
                     ),
                     last_strut: None,
+                    tag_targets: Default::default(),
                     shmem: ring,
                     command_notifier: None,
                     pid: child.id(),
@@ -14887,6 +14918,167 @@ mod tests {
             orig_maximize: jwm.maximize_snapshot(dragged),
         });
         (jwm, backend, dragged, other)
+    }
+
+    fn install_test_header(jwm: &mut Jwm, monitor: crate::jwm::MonitorKey) -> ClientKey {
+        use crate::core::models::WMClient;
+        use crate::jwm::types::{BarLaunchConfig, SecondaryBarInstance};
+        let m = &mut jwm.state.monitors[monitor];
+        let pertag = m.pertag.as_mut().unwrap();
+        pertag.show_bars[pertag.cur_tag] = true;
+        let id = m.num;
+        let win = WindowId::from_raw(0x6e50);
+        let mut panel = WMClient::new(win);
+        panel.mon = Some(monitor);
+        panel.state.is_dock = true;
+        panel.geometry.x = m.geometry.m_x + 5;
+        panel.geometry.y = 5;
+        panel.geometry.w = 1910;
+        panel.geometry.h = 42;
+        let key = jwm.insert_client(panel);
+        let path = format!(
+            "/tmp/jwm-tag-drop-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let ring = xbar_core::shared_structures::SharedRingBufferOptions::new()
+            .create(&path)
+            .unwrap();
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        let now = std::time::Instant::now();
+        jwm.secondary_bars.insert(
+            id,
+            SecondaryBarInstance {
+                monitor_id: id,
+                launch_config: BarLaunchConfig::for_monitor(&CONFIG.load(), id),
+                last_strut: None,
+                tag_targets: Default::default(),
+                shmem: std::sync::Arc::new(ring),
+                command_notifier: None,
+                pid: child.id(),
+                child,
+                client_key: Some(key),
+                window: Some(win),
+                has_focus: false,
+                last_spawn: now,
+                next_health_check: now + std::time::Duration::from_secs(1),
+            },
+        );
+        key
+    }
+
+    fn header_slot(monitor: i32, index: u32) -> xbar_core::shared_structures::SharedCommand {
+        use xbar_core::shared_structures::{CommandType, SharedCommand};
+        SharedCommand {
+            wm_session_id: crate::jwm::wm_session_id(),
+            flags: 1910,
+            anchor_x: 52 + index as i32 * 40,
+            anchor_y: 7,
+            anchor_w: 32,
+            anchor_h: 28,
+            ..SharedCommand::new(CommandType::SetTagGeometry, 1 << index, monitor)
+        }
+    }
+
+    #[test]
+    fn header_tag_drop_tracks_the_grab_and_uses_the_release_slot_over_snap() {
+        let (mut jwm, mut backend, dragged, other) = jwm_with_drag_after_focus_moved();
+        let mon = jwm.state.clients[dragged].mon.unwrap();
+        let id = jwm.state.monitors[mon].num;
+        let before = floating_slot(&jwm, dragged);
+        install_test_header(&mut jwm, mon);
+        jwm.process_bar_commands(
+            &mut backend,
+            vec![(id, header_slot(id, 2)), (id, header_slot(id, 8))],
+        );
+        // Wayland need not expose a live interaction geometry.
+        assert!(backend.interaction_geometry.is_none());
+        recording_motion(&mut jwm, &mut backend, 153.0, 26.0);
+        assert_eq!(
+            backend.snap_previews.last(),
+            Some(&Some((137.0, 12.0, 32.0, 28.0)))
+        );
+        assert_eq!(jwm.state.clients[dragged].state.tags, 1);
+        assert!(jwm.header_tag_drop(169.0, 26.0).is_none(), "gap");
+        assert!(jwm.header_tag_drop(153.0, 40.0).is_none(), "padding");
+        capture_release(&mut jwm, &mut backend, 393.0, 26.0);
+        assert_eq!(jwm.state.clients[dragged].state.tags, 256);
+        assert_eq!(jwm.state.clients[other].state.tags, 1);
+        assert_eq!(jwm.state.monitors[mon].get_active_tags(), 1);
+        assert!(jwm.state.clients[dragged].state.is_floating);
+        assert_eq!(floating_slot(&jwm, dragged), before);
+        assert!(jwm.drag_ctl.is_none());
+        assert_eq!(backend.track_releases, 1);
+        assert_eq!(backend.snap_previews.last(), Some(&None));
+    }
+
+    #[test]
+    fn header_tag_drop_rejects_stale_reports_hidden_bars_and_non_move_gestures() {
+        let (mut jwm, mut backend, dragged, _) = jwm_with_drag_after_focus_moved();
+        let mon = jwm.state.clients[dragged].mon.unwrap();
+        let id = jwm.state.monitors[mon].num;
+        let panel = install_test_header(&mut jwm, mon);
+        let cmd = header_slot(id, 2);
+        let mut stale = cmd;
+        stale.wm_session_id = 0;
+        jwm.process_bar_commands(&mut backend, vec![(id, stale), (id + 1, cmd)]);
+        let hit = |jwm: &Jwm| jwm.header_tag_drop(153.0, 26.0).is_some();
+        assert!(!hit(&jwm));
+        jwm.process_bar_commands(&mut backend, vec![(id, cmd)]);
+        assert!(hit(&jwm));
+        jwm.state.clients[panel].geometry.w = 1000;
+        assert!(!hit(&jwm));
+        jwm.state.clients[panel].geometry.w = 1910;
+        jwm.state.clients[dragged].state.is_sticky = true;
+        assert!(!hit(&jwm));
+        jwm.state.clients[dragged].state.is_sticky = false;
+        for mode in [
+            DragMode::Reorder,
+            DragMode::ClientMove,
+            DragMode::Resize(ResizeEdge::Top),
+        ] {
+            jwm.drag_ctl.as_mut().unwrap().mode = mode;
+            assert!(!hit(&jwm));
+        }
+        let ctl = jwm.drag_ctl.as_mut().unwrap();
+        ctl.mode = DragMode::MoveFloat;
+        ctl.activated = false;
+        ctl.start_root = (152.0, 26.0);
+        assert!(!hit(&jwm));
+        jwm.drag_ctl.as_mut().unwrap().activated = true;
+        let pertag = jwm.state.monitors[mon].pertag.as_mut().unwrap();
+        pertag.show_bars[pertag.cur_tag] = false;
+        assert!(!hit(&jwm));
+    }
+
+    #[test]
+    fn header_tag_drop_flick_moves_a_tile_directly_to_an_unlocked_second_output() {
+        let (mut jwm, left, right) = jwm_with_two_monitors();
+        let mut backend = RenderSpyBackend::new();
+        backend.track_drags = true;
+        let client = add_maximize_test_client(
+            &mut jwm,
+            left,
+            WindowId::from_raw(0x6e60),
+            crate::core::types::Rect::new(100, 100, 600, 400),
+            false,
+        );
+        install_test_header(&mut jwm, right);
+        jwm.process_bar_commands(&mut backend, vec![(1, header_slot(1, 8))]);
+        jwm.last_mouse_root = (200.0, 180.0);
+        jwm.movemouse(&mut backend, &WMArgEnum::Int(0)).unwrap();
+        assert!(!jwm.drag_ctl.unwrap().activated);
+        jwm.features.monitor_lock.lock(1, (1920, 0, 1920, 1080));
+        assert!(jwm.header_tag_drop(2313.0, 26.0).is_none());
+        jwm.features.monitor_lock.unlock(1);
+        capture_release(&mut jwm, &mut backend, 2313.0, 26.0);
+        assert_eq!(jwm.state.clients[client].mon, Some(right));
+        assert_eq!(jwm.state.clients[client].state.tags, 256);
+        assert!(!jwm.state.clients[client].state.is_floating);
+        assert_eq!(jwm.state.sel_mon, Some(left));
+        assert_eq!(jwm.state.monitors[left].get_active_tags(), 1);
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 1);
     }
 
     /// The snap is planned for the window the user holds, not the

@@ -330,7 +330,11 @@ pub struct PresentationProjector;
 impl PresentationProjector {
     #[must_use]
     pub fn project(view: BarView<'_>, config: &PresentationConfig) -> BarPresentation {
-        let workspace_tags = view.workspace_tags();
+        let workspace_tags = if config.desktop_header && !config.edge.is_vertical() {
+            view.header_tags()
+        } else {
+            view.workspace_tags()
+        };
         let tag_count = workspace_tags.len();
         let active_index = workspace_tags
             .iter()

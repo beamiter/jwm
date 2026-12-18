@@ -1598,6 +1598,7 @@ impl IcedBar {
     fn view(&self) -> Element<'_, Message> {
         if self.presentation.desktop_header && !self.presentation.edge.is_vertical() {
             return iced::widget::canvas(header::Header {
+                transport: self.runtime.transport().cloned(),
                 snapshot: self.runtime.snapshot(),
                 config: self.presentation.clone(),
                 background_alpha: self.background.a,

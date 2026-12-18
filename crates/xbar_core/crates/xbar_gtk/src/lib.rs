@@ -317,9 +317,14 @@ impl BarSurface {
     ///
     /// Which cells exist, their order, their glyphs and their state are all
     /// decided by `xbar_core`; this only spends that decision on widgets.
-    pub fn sync(&self, snapshot: &BarSnapshot, presentation: BarPresentation) {
+    pub fn sync(
+        &self,
+        snapshot: &BarSnapshot,
+        presentation: BarPresentation,
+        transport: Option<&xbar_core::SharedTransport>,
+    ) {
         if let Some(header) = &self.header {
-            header.sync(snapshot);
+            header.sync(snapshot, transport);
             return;
         }
         if snapshot.blur_status_bar.unwrap_or(false) {

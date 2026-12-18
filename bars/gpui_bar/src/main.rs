@@ -849,7 +849,7 @@ impl Render for GpuiBar {
         }
         if self.presentation.desktop_header {
             return gpui_header::render(
-                &self.runtime.snapshot(),
+                &self.runtime,
                 &self.presentation,
                 self.background.a,
                 Self::dispatch,

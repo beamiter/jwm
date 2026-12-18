@@ -15,6 +15,7 @@ pub struct State {
 }
 
 pub struct Header {
+    pub transport: Option<xbar_core::SharedTransport>,
     pub snapshot: xbar_core::BarSnapshot,
     pub config: xbar_core::presentation::PresentationConfig,
     pub background_alpha: f32,
@@ -156,6 +157,9 @@ impl canvas::Program<Message> for Header {
         _: mouse::Cursor,
     ) -> Vec<Geometry> {
         let scene = self.scene(bounds, state);
+        if let Some(transport) = &self.transport {
+            transport.report_header(self.snapshot.view(), &scene);
+        }
         let mut frame = Frame::new(renderer, bounds.size());
         for node in scene.nodes {
             match node {
@@ -297,6 +301,7 @@ mod tests {
         let mut config = xbar_core::presentation::PresentationConfig::default();
         config.apply_desktop_header_profile();
         Header {
+            transport: None,
             snapshot,
             config,
             background_alpha: 1.0,
@@ -344,7 +349,7 @@ mod tests {
             mouse::Cursor::Unavailable,
         );
         assert!(
-            matches!(action, Some(Message::Activate(Some(UserAction::ToggleTag(tag)))) if tag.index() == 2)
+            matches!(action, Some(Message::Activate(Some(UserAction::ToggleTag(tag)))) if tag.index() == 1)
         );
     }
 

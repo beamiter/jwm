@@ -908,6 +908,12 @@ impl CairoBar {
         self.renderer_dirty = false;
         self.interaction = next_interaction;
         self.scene = next_scene;
+        #[cfg(feature = "transport-shared")]
+        if self.config.desktop_header
+            && let Some(transport) = self.runtime.transport()
+        {
+            transport.report_header(self.runtime.view(), &self.scene);
+        }
         self.synchronize_dock_scene(scale_factor);
         self.flush_dock_commands(Instant::now());
         Ok(())

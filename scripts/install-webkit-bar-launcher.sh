@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep a private WebKit runtime selected when installing/updating a Tauri bar.
+# Keep a private WebKit runtime selected for the HTML bars.
 set -euo pipefail
 if (($# != 2)); then
   echo "Usage: $0 SOURCE_BINARY DESTINATION" >&2
@@ -22,8 +22,8 @@ if head -c 100 "$source_binary" | grep -Fq JWM_PRIVATE_WEBKIT_LAUNCHER; then
 fi
 bar=$(basename -- "$destination")
 case "$bar" in
-  tauri_leptos_bar|tauri_react_bar|tauri_solid_bar|tauri_svelte_bar|tauri_vue_bar|tauri_yew_bar) ;;
-  *) echo "Not a supported Tauri bar: $bar" >&2; exit 2 ;;
+  dioxus_bar|tauri_leptos_bar|tauri_react_bar|tauri_solid_bar|tauri_svelte_bar|tauri_vue_bar|tauri_yew_bar) ;;
+  *) echo "Not a supported WebKit bar: $bar" >&2; exit 2 ;;
 esac
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p -- "$prefix/bin" "$prefix/libexec/jwm" "$(dirname -- "$destination")"

@@ -22,7 +22,7 @@ const server = createServer(async (req, res) => {
     const path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
     const [, framework, ...parts] = path.split('/');
     assert(supported.includes(framework));
-    const base = resolve(root, `bars/tauri_${framework}_bar/dist`);
+    const base = resolve(process.env.BAR_FRONTENDS_DIR || resolve(root, 'bars'), `tauri_${framework}_bar/dist`);
     const file = resolve(base, parts.join('/') || 'index.html');
     assert(file.startsWith(`${base}/`));
     res.setHeader('Content-Type', mime[extname(file)] || 'application/octet-stream');
@@ -48,8 +48,6 @@ try {
       const callbacks = new Map(), listeners = new Map(), rustListeners = [];
       window.__barRequests = [];
       const state = { selected: false, occupied: false, urgent: false, filled: false };
-      const workspace = (id, selected = false, occupied = true, filled = false) => ({ id, number: id + 1, state: { ...state, selected, occupied, filled } });
-      let projection = [workspace(0, false, true, true), workspace(2), workspace(4, true, false), workspace(7)];
       const snapshot = {
         wm_available: true, wm_sequence: 7, wm_session_id: 11, theme: 'Light',
         geometry: { x: -1280, y: 80, width: 1280, height: 42 },
@@ -61,6 +59,7 @@ try {
         brightness: { percent: 75 }, battery: { percent: 73, charging: false, present: true },
         minimized_windows: [{ token: 1, monitor: 3, title: 'Hidden duplicate Dock', app_id: 'test', flags: 1 }], minimized_overflow: false,
       };
+      let projection = snapshot.tags.map((state, id) => ({ id, number: id + 1, state }));
       const publish = () => {
         const payload = { revision: ++revision, changes: 0xffffffff, partition_changes: 0xff, snapshot: structuredClone(snapshot), workspace_tags: projection,
           header_cpu: '24%', header_memory: '50%', header_network: '↓1.0KiB/s ↑2.0KiB/s', header_clock_compact: '13:07:43' };
@@ -75,6 +74,7 @@ try {
         if (command === 'plugin:window|inner_position') return { x: -1280, y: 80 };
         if (command === 'frontend_ready') { publish(); return; }
         if (command === 'frontend_rendered') return;
+        if (command === 'report_header_targets') { window.__tagTargets = args.targets; return; }
         if (command === 'dispatch_action') { window.__barRequests.push(args.request); return; }
         throw new Error(`Unexpected IPC command ${command}`);
       };
@@ -86,15 +86,25 @@ try {
     });
     await page.goto(`http://127.0.0.1:${server.address().port}/${framework}/`);
     await page.addStyleTag({ content: css });
-    await page.evaluate(`(function(){const edge='top';const thickness=42;${installer}})()`);
+    const installLayout = async policy => page.evaluate(({ script, policy }) => {
+      const report = targets => window.__TAURI_INTERNALS__.invoke('report_header_targets', { targets });
+      new Function('edge', 'thickness', 'configuredScroll', 'reportHeaderTargets', script)('top', 42, policy, report);
+    }, { script: installer, policy });
+    await installLayout();
     try { await page.waitForSelector('.emoji-button[data-tag-index="4"]', { timeout: 15000 }); } catch (error) { console.error(framework, errors, await page.locator('body').innerText()); throw error; }
     await page.waitForFunction(() => document.querySelector('.button-row')?.getAttribute('role') === 'toolbar');
     await page.evaluate(() => document.fonts.ready);
     const readTags = () => page.locator('.buttons-container > .emoji-button').evaluateAll(nodes => nodes.map(node => ({
       id: Number(node.dataset.tagIndex), label: node.textContent.trim(), selected: node.getAttribute('aria-pressed') === 'true', className: node.className,
     })));
-    let tags = await readTags();
-    assert.deepEqual(tags.map(t => t.label), ['1', '3', '5', '8'], `${framework}: original sparse numeric labels`);
+    const tags = await readTags();
+    const ids = Array.from({ length: 9 }, (_, i) => i);
+    assert.deepEqual(tags.map(t => t.id), ids, `${framework}: nine stable workspace IDs`);
+    assert.deepEqual(tags.map(t => t.label), ids.map(id => String(id + 1)));
+    assert.deepEqual(tags.filter(t => t.className.includes('has-clients')).map(t => t.id), [0, 2, 7]);
+    await page.locator('.emoji-button[data-tag-index="8"]').click();
+    assert.deepEqual(await page.evaluate(() => window.__barRequests.at(-1)),
+      { action: 'view_tag_on', tag_index: 8, monitor_id: 3 }, `${framework}: empty tag 9 is clickable`);
     assert.deepEqual(tags.filter(t => t.selected).map(t => t.id), [4], `${framework}: empty actual selected retained despite stale global active`);
     assert(!tags[0].className.includes('state-selected'), `${framework}: focused/filled tag is not selected`);
     await page.locator('.emoji-button[data-tag-index="2"]').click();
@@ -123,11 +133,10 @@ try {
         assert.deepEqual(requests, [{ action: 'view_tag_on', tag_index: expected, monitor_id: 3 }], `${framework}: one normalized eligible wheel action`);
       }
     };
-    // Raw active=8 is stale and unselected: actual selected=5 anchors the
-    // eligible 1/3/5/8 sequence, independent of the hovered pill.
-    await wheel(120, 7);
+    // Selected tag 5 anchors wheel navigation through the full strip, even with a stale active index.
+    await wheel(120, 5);
     await wheel(-.25, null);
-    await wheel(-1, 2, { deltaMode: 1 });
+    await wheel(-1, 3, { deltaMode: 1 });
     await wheel(0, null);
     await wheel(120, null, { ctrlKey: true });
     await page.waitForTimeout(270);
@@ -137,7 +146,7 @@ try {
     });
     await page.waitForFunction(before => window.__barRequests.length > before, precisionBefore);
     assert.deepEqual(await page.evaluate(before => window.__barRequests.slice(before), precisionBefore),
-      [{ action: 'view_tag_on', tag_index: 7, monitor_id: 3 }], `${framework}: 40px threshold and one action for a precision swipe including momentum`);
+      [{ action: 'view_tag_on', tag_index: 5, monitor_id: 3 }], `${framework}: 40px threshold and one action for a precision swipe including momentum`);
     // The native GTK bridge retains the direction/source that WebKitGTK
     // loses: a notch and smooth delta 1.0 both reach DOM as 21 pixels / -120.
     // Real trusted browser events exercise the bridge; synthetic pixel events
@@ -157,7 +166,7 @@ try {
     await recordNative('line', 1);
     await page.mouse.wheel(0, 21);
     await page.waitForFunction(before => window.__barRequests.length > before, beforeNative);
-    assert.deepEqual(await requestsSince(beforeNative), [{ action: 'view_tag_on', tag_index: 7, monitor_id: 3 }], `${framework}: native notch becomes exactly one original-ID action`);
+    assert.deepEqual(await requestsSince(beforeNative), [{ action: 'view_tag_on', tag_index: 5, monitor_id: 3 }], `${framework}: native notch becomes exactly one original-ID action`);
     beforeNative = await nextGesture();
     await recordNative('line', 1, { nativeTimeOffset: -20 }); // An older unmatched packet cannot classify a new precise event.
     await recordNative('pixel', 1);
@@ -167,7 +176,7 @@ try {
     await recordNative('pixel', 2);
     await page.mouse.wheel(0, 42);
     await page.waitForFunction(before => window.__barRequests.length > before, beforeNative);
-    assert.deepEqual(await requestsSince(beforeNative), [{ action: 'view_tag_on', tag_index: 7, monitor_id: 3 }], `${framework}: native precise source retains the 40px threshold`);
+    assert.deepEqual(await requestsSince(beforeNative), [{ action: 'view_tag_on', tag_index: 5, monitor_id: 3 }], `${framework}: native precise source retains the 40px threshold`);
     for (const boundary of ['stop', 'mismatch', 'expired']) {
       beforeNative = await nextGesture();
       await recordNative('line', 1, boundary === 'mismatch' ? { x: pointer.x + 100 } : boundary === 'expired' ? { immediate: true } : { nativeTimeOffset: -20 });
@@ -194,34 +203,35 @@ try {
     const beforeKeyboard = await page.evaluate(() => window.__barRequests.length);
     await page.locator('.emoji-button[data-tag-index="2"]').focus();
     await page.keyboard.press('ArrowRight');
-    assert.equal(await page.evaluate(() => document.activeElement.dataset.tagIndex), '4', `${framework}: arrow moves focus without changing workspace`);
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.tagIndex), '3', `${framework}: arrow moves focus without changing workspace`);
     assert.deepEqual(await requestsSince(beforeKeyboard), []);
     await page.keyboard.press('Enter');
     await page.waitForFunction(before => window.__barRequests.length > before, beforeKeyboard);
-    assert.deepEqual(await requestsSince(beforeKeyboard), [{ action: 'view_tag_on', tag_index: 4, monitor_id: 3 }]);
+    assert.deepEqual(await requestsSince(beforeKeyboard), [{ action: 'view_tag_on', tag_index: 3, monitor_id: 3 }]);
     const beforeMetricKeys = await page.evaluate(() => window.__barRequests.length);
     await page.locator('.volume-pill').focus();
     for (const key of ['PageUp', 'PageDown', '+', '-']) await page.keyboard.press(key);
     await page.waitForFunction(before => window.__barRequests.length >= before + 4, beforeMetricKeys);
     assert.deepEqual(await requestsSince(beforeMetricKeys), [5, -5, 5, -5].map(delta => ({ action: 'adjust_volume', delta })), `${framework}: existing metric keyboard steps are preserved`);
     const projection = ids => ids.map(id => ({ id, number: id + 1, state: { selected: [4, 7].includes(id), occupied: [0, 2, 7].includes(id), filled: false, urgent: id === 7 } }));
-    await page.evaluate(tags => window.__barPublish({}, tags), projection([0, 2, 4, 7]));
+    await page.evaluate(tags => window.__barPublish({}, tags), projection(ids));
     await page.waitForFunction(() => document.querySelectorAll('.emoji-button[aria-pressed="true"]').length === 2);
     assert.deepEqual((await readTags()).filter(t => t.selected).map(t => t.id), [4, 7], `${framework}: multi-tag selection survives urgency`);
     await page.evaluate(() => window.__barPublish({ active_tag: 7 }));
     await page.waitForFunction(() => document.querySelector('.button-row').dataset.activeTag === '7');
-    await wheel(1, 0, { deltaMode: 1 });
-    await wheel(-1, 4, { deltaMode: 2 });
+    await wheel(1, 8, { deltaMode: 1 });
+    await wheel(-1, 6, { deltaMode: 2 });
     const layouts = [];
     for (const width of [1600, 1280, 480]) {
       await page.setViewportSize({ width, height: 42 });
-      await page.waitForTimeout(80);
+      await page.waitForFunction(width => window.__tagTargets?.width === width, width);
+      await page.evaluate(() => document.fonts.ready);
       const geometry = await page.evaluate(() => {
         const bar = document.querySelector('.button-row'), leading = bar.querySelector('.buttons-container'), status = bar.querySelector('.right-info-container');
-        const rect = node => { const r = node.getBoundingClientRect(); return { x: r.x, right: r.right, width: r.width, height: r.height }; };
+        const rect = node => { const r = node.getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, width: r.width, height: r.height }; };
         const tags = [...leading.querySelectorAll('.emoji-button')].map(node => ({ ...rect(node), selected: node.getAttribute('aria-pressed') === 'true', font: getComputedStyle(node).fontSize }));
         const statuses = [...status.querySelectorAll('.pill')].filter(node => node.getClientRects().length).map(node => ({ className: node.className, order: +getComputedStyle(node).order, ...rect(node), fill: getComputedStyle(node).backgroundColor })).sort((a,b) => a.x-b.x);
-        return { bar: rect(bar), leading: rect(leading), status: rect(status), tags, statuses,
+        return { bar: rect(bar), leading: rect(leading), status: rect(status), tags, statuses, targets: window.__tagTargets.tags,
           title: bar.querySelector('.client-title').textContent, launcher: bar.querySelector('.header-launcher-glyph').textContent,
           duplicates: [...bar.querySelectorAll('.minimized-dock,.brightness-pill,.layout-controls')].filter(node => node.getClientRects().length).length,
           clock: getComputedStyle(bar.querySelector('.time-pill'), '::after').content,
@@ -230,7 +240,14 @@ try {
       assert.equal(geometry.launcher, '▦', `${framework}: Tao launcher`);
       assert.equal(geometry.title, 'Browser header regression');
       assert.equal(geometry.duplicates, 0, `${framework}: no duplicate companion controls`);
-      for (const tag of geometry.tags) {
+      assert.equal(geometry.tags.length, 9);
+      assert.equal(geometry.targets.length, 9);
+      for (const [index, tag] of geometry.tags.entries()) {
+        assert(tag.x >= geometry.leading.x && tag.right <= geometry.leading.right + .5, `${framework}: tag ${index + 1} stays visible at ${width}`);
+        for (const key of ['x', 'y', 'width', 'height']) {
+          assert(Math.abs(tag[key] - geometry.targets[index][key]) < 1,
+            `${framework}: tag ${index + 1} drop ${key} matches its visible button at ${width}`);
+        }
         assert(tag.width >= 32 && tag.width <= 40, `${framework}: compact numeric tag ${tag.width}`);
         assert.equal(tag.font, '12px');
       }
@@ -242,8 +259,7 @@ try {
       layouts.push({ width, ...geometry });
       if (process.env.BAR_HEADER_SHOTS && width === 1280) { await mkdir(resolve(process.env.BAR_HEADER_SHOTS), { recursive: true }); await page.screenshot({ path: resolve(process.env.BAR_HEADER_SHOTS, `${framework}-1280-light.png`) }); }
     }
-    await page.evaluate(script => new Function('edge', 'thickness', 'configuredScroll', script)('top', 42,
-      { navigation_pixels: 60, adjustment_pixels: 16, idle_ms: 250 }), installer);
+    await installLayout({ navigation_pixels: 60, adjustment_pixels: 16, idle_ms: 250 });
     const customBefore = await page.evaluate(() => window.__barRequests.length);
     await page.locator('.emoji-button[data-tag-index="2"]').evaluate(node => {
       for (const deltaY of [20, 20]) node.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY }));
@@ -254,7 +270,7 @@ try {
     });
     await page.waitForFunction(before => window.__barRequests.length > before, customBefore);
     assert.deepEqual(await page.evaluate(before => window.__barRequests.slice(before), customBefore),
-      [{ action: 'view_tag_on', tag_index: 0, monitor_id: 3 }], `${framework}: configured 60px threshold fires once including momentum`);
+      [{ action: 'view_tag_on', tag_index: 8, monitor_id: 3 }], `${framework}: configured 60px threshold fires once including momentum`);
     const all = Array.from({ length: 18 }, (_, id) => ({ id, number: id + 1, state: { selected: id === 17, occupied: true, urgent: false, filled: false } }));
     await page.evaluate(tags => window.__barPublish({}, tags), all);
     await page.waitForFunction(() => document.querySelector('.emoji-button[data-tag-index="17"]')?.getAttribute('aria-pressed') === 'true');
@@ -274,7 +290,7 @@ try {
     assert.equal(await page.evaluate(() => window.__barRequests.filter(r => r.action === 'view_tag_on').at(-1).tag_index), 0, `${framework}: overflow tags remain keyboard accessible`);
     assert.deepEqual(errors, [], `${framework}: no browser exception`);
     results.push({ framework, layouts });
-    console.log(`PASS ${framework}: sparse and multi-selected tags, original actions, right click and eligible wheel, three viewport budgets, selected overflow, no top Dock IPC`);
+    console.log(`PASS ${framework}: nine slots and drop targets, multi-selection, right click and wheel, three viewport budgets, selected overflow, no top Dock IPC`);
     await page.close();
   }
 } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }

@@ -39,6 +39,7 @@ struct State {
     root: gtk4::Fixed,
     engine: LayoutEngine<Measure>,
     snapshot: Option<BarSnapshot>,
+    transport: Option<xbar_core::SharedTransport>,
     scene: Option<Scene>,
     interaction: InteractionState,
     buttons: Vec<(NodeId, gtk4::Button, Rc<Cell<Option<UserAction>>>)>,
@@ -77,6 +78,7 @@ impl HeaderSurface {
                 },
             ),
             snapshot: None,
+            transport: None,
             scene: None,
             interaction: InteractionState::default(),
             buttons: Vec::new(),
@@ -247,8 +249,9 @@ impl HeaderSurface {
     pub fn widget(&self) -> gtk4::Fixed {
         self.0.borrow().root.clone()
     }
-    pub fn sync(&self, snapshot: &BarSnapshot) {
+    pub fn sync(&self, snapshot: &BarSnapshot, transport: Option<&xbar_core::SharedTransport>) {
         let mut state = self.0.borrow_mut();
+        state.transport = transport.cloned();
         state.snapshot = Some(snapshot.clone());
         state.render();
     }
@@ -293,6 +296,9 @@ impl State {
             self.translucent,
         );
         scene.adapt_text_to_background(snapshot.theme, snapshot.wallpaper_luminance, opacity);
+        if let Some(transport) = &self.transport {
+            transport.report_header(snapshot.view(), &scene);
+        }
         if self.scene.as_ref() == Some(&scene) {
             return;
         }

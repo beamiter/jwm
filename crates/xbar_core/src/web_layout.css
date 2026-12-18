@@ -394,7 +394,7 @@ html:is([data-bar-edge="top"], [data-bar-edge="bottom"]) .button-row[data-deskto
 html:is([data-bar-edge="top"], [data-bar-edge="bottom"]) .button-row[data-desktop-header="true"] .buttons-container {
   flex: 0 1 var(--xbar-header-leading-width, 40%) !important;
   width: var(--xbar-header-leading-width, 40%);
-  max-width: 52%;
+  max-width: 100%;
   padding: 0 !important;
   margin: 0 !important;
   gap: 8px !important;

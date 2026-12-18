@@ -6,7 +6,7 @@ use gpui::{Context, MouseButton, SharedString, TextRun, Window, div, px};
 use xbar_core::presentation::{
     InteractionState, LayoutEngine, Rect, Rgba, SceneNode, Size, TextAlign, TextMeasurer,
 };
-use xbar_core::{BarSnapshot, UserAction};
+use xbar_core::{BarRuntime, UserAction};
 
 fn color(value: Rgba) -> gpui::Rgba {
     gpui::Rgba {
@@ -48,7 +48,7 @@ fn positioned(bounds: Rect) -> gpui::Div {
 }
 
 pub fn render<T: super::gpui_sidebar::ScrollOwner + 'static>(
-    snapshot: &BarSnapshot,
+    runtime: &BarRuntime,
     config: &xbar_core::presentation::PresentationConfig,
     background_alpha: f32,
     dispatch: fn(&mut T, UserAction),
@@ -74,10 +74,13 @@ pub fn render<T: super::gpui_sidebar::ScrollOwner + 'static>(
         })
         .clone();
     let scene = LayoutEngine::new(config.clone(), Metrics(window, family.clone())).build(
-        snapshot.view(),
+        runtime.view(),
         viewport,
         &InteractionState::default(),
     );
+    if let Some(transport) = runtime.transport() {
+        transport.report_header(runtime.view(), &scene);
+    }
     let image_nodes = scene
         .nodes
         .iter()

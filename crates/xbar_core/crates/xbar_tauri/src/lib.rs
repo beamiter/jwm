@@ -179,6 +179,7 @@ pub fn configure<R: Runtime>(
         .on_window_event(handle_window_event)
         .invoke_handler(tauri::generate_handler![
             dispatch_action,
+            report_header_targets,
             frontend_ready,
             frontend_diagnostic
         ]))
@@ -447,6 +448,33 @@ fn release_session_for_glass(
 }
 
 #[tauri::command]
+fn report_header_targets(
+    state: State<'_, BridgeState>,
+    targets: xbar_core::transport::HeaderTargets,
+) -> Result<(), String> {
+    let session = state
+        .inner
+        .session
+        .lock()
+        .map_err(|error| error.to_string())?;
+    let runtime = session.runtime();
+    if let Some(transport) = runtime.transport() {
+        transport.report_header_targets(runtime.view(), &targets);
+    }
+    Ok(())
+}
+
+fn project_workspaces(
+    inner: &BridgeInner,
+    mut envelope: xbar_core::FrontendEnvelope,
+) -> xbar_core::FrontendEnvelope {
+    if inner.presentation.desktop_header {
+        envelope.workspace_tags = envelope.snapshot.view().header_tags();
+    }
+    envelope
+}
+
+#[tauri::command]
 fn dispatch_action<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, BridgeState>,
@@ -484,8 +512,11 @@ fn frontend_ready<R: Runtime>(
         .map_err(|error| format!("xbar frontend session lock poisoned: {error}"))?;
     if let Some(envelope) = session.replay() {
         refresh_tag_palette(&app, &state.inner, &envelope.snapshot, true)?;
-        app.emit(&state.inner.config.state_event, envelope)
-            .map_err(|error| format!("failed to replay xbar state: {error}"))?;
+        app.emit(
+            &state.inner.config.state_event,
+            project_workspaces(&state.inner, envelope),
+        )
+        .map_err(|error| format!("failed to replay xbar state: {error}"))?;
         drop(session);
         return publish_frontend_ready(&app, &state.inner.config.window_label);
     }
@@ -673,7 +704,10 @@ fn deliver_output<R: Runtime>(
     }
 
     if let Some(envelope) = output.envelope
-        && let Err(error) = app.emit(&inner.config.state_event, envelope)
+        && let Err(error) = app.emit(
+            &inner.config.state_event,
+            project_workspaces(inner, envelope),
+        )
     {
         failures.push(format!("failed to emit xbar state: {error}"));
     }
@@ -768,7 +802,7 @@ fn install_bar_layout<R: Runtime>(app: &AppHandle<R>, inner: &BridgeInner) -> Re
     let css = json_string(xbar_core::web_layout::STYLESHEET);
     let script = xbar_core::web_layout::install_script(&inner.presentation, scale);
     window.eval(format!(
-        "(function(){{let style=document.getElementById('xbar-layout');if(!style){{style=document.createElement('style');style.id='xbar-layout';document.head.appendChild(style);}}style.textContent={css};}})();{script}"
+        "(function(){{let style=document.getElementById('xbar-layout');if(!style){{style=document.createElement('style');style.id='xbar-layout';document.head.appendChild(style);}}style.textContent={css};const reportHeaderTargets = targets => window.__TAURI_INTERNALS__.invoke('report_header_targets', {{ targets }});{script};}})()"
     )).map_err(|error| format!("failed to install bar layout: {error}"))
 }
 
@@ -953,6 +987,11 @@ fn refresh_tag_palette<R: Runtime>(
         snapshot.wallpaper_luminance,
         inner.tag_contrast,
     );
+    let palette = if inner.presentation.desktop_header {
+        palette.for_header()
+    } else {
+        palette
+    };
     let mut previous = inner
         .tag_palette
         .lock()

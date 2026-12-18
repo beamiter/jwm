@@ -126,6 +126,21 @@ impl TagPalette {
         }
     }
 
+    /// The header supplies a tinted backdrop. Leave it visible through vacant
+    /// cells and draw their boundary without dimming the digit or hit area.
+    #[must_use]
+    pub fn for_header(mut self) -> Self {
+        let mut rim = self.empty.foreground;
+        rim.alpha = 0.36;
+        self.empty.stroke = Some(Stroke {
+            color: rim,
+            width: 1.0,
+        });
+        self.empty.fill.alpha = 0.24;
+        self.empty.foreground.alpha = 0.78;
+        self
+    }
+
     /// Urgency wins over selection for both fill and text. Hover does not
     /// erase active-state identity.
     #[must_use]

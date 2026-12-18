@@ -1434,6 +1434,7 @@ mod scratchpad_reveal_tests {
                     monitor_id,
                 ),
                 last_strut: None,
+                tag_targets: Default::default(),
                 shmem: std::sync::Arc::new(producer),
                 command_notifier: None,
                 pid: child.id(),

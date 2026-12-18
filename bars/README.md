@@ -83,9 +83,12 @@ disabled edges stay disabled. Existing explicit per-edge preferences survive
 upgrades.
 
 Horizontal headers follow the `tao_glow_bar` layout while retaining each
-frontend's toolkit. Workspace buttons show this monitor's occupied and active
-tags in their original numeric order. An empty active tag remains visible:
-occupied 1, 3 and 8 with active 5 displays 1, 3, 5 and 8, highlighting 5.
+frontend's toolkit. The header reserves tags **1–9** in numeric order. Empty
+tags have a translucent outline, occupied tags have a solid tint, and selected
+tags stay highlighted. Hold **Alt** and drag a window with the left mouse button
+onto a tag to send it there without switching views. A tag on another unlocked
+output also moves the window to that output. Build the bar and JWM together so
+the bar can report its button positions to the window manager.
 See [shared desktop shell](../docs/shared-desktop-shell.md) for the protocol,
 configuration precedence, diagnostics and rollback, and the
 [frontend coverage record](../docs/shared-shell-coverage.json) for actual
@@ -280,18 +283,17 @@ back to the theme. `"theme"` ignores the wallpaper; `"dark"` and `"light"` pin t
 tag material. These options are read at startup, like the other bar config.
 Live WM wallpaper samples and runtime theme changes update the palette.
 
-The policy lives in `xbar_core::tag_contrast::TagPalette`. Empty and occupied tags
-use strongly separated near-opaque neutral surfaces. Occupied tags also carry a
-small, high-contrast bottom dash; empty tags have no dash. This cue stays visible
-when selected, urgent or hovered, so color is never the only occupancy signal.
-The cue follows actual occupancy, not the selected/filter `filled` flag.
+The horizontal header uses `TagPalette::for_header` to give empty tags a
+translucent fill, a thin outline and a readable number. On a clear Xilem
+surface the wallpaper determines the digit and outline colors. Occupied tags
+have a stronger fill and a small bottom dash. The dash follows actual
+occupancy and remains visible on selected, urgent and hovered tags.
 Scene renderers preserve the original icon box and use actual glyph metrics to
 show the dash only when the pill has 12px of vertical clearance beyond the
 measured glyph height. Oversized fonts or very short pills keep their original
 text placement and rely on the stronger occupied surface instead.
-Selected/filled tags retain the
-shared selected accent; urgent tags take precedence and retain the urgent
-accent. Text and borders come from that same policy. Wallpaper adaptation
+Selected tags keep the shared selection color. Urgent tags take
+precedence. Text and borders come from that same policy. Wallpaper adaptation
 controls tag paint; normal shared layout and input policy still determine
 geometry, hit targets and actions.
 
@@ -306,27 +308,19 @@ A partial repair never reads retained pixels: an initial/invalidated probe may
 request one full scene repair. EMA smoothing and a 38/54 hysteresis band around
 the 46/255 policy threshold prevent rapid light/dark flips.
 
-Neutral pills use 94% alpha to bound arbitrary local wallpaper variation. Shared
-numerical tests establish at least 4.5:1 foreground contrast across RGB extremes
-under both encoded-sRGB and linear-light alpha blending. This covers color
-contrast, not font rasterization quality or physical-display calibration.
+The base neutral palette uses 94% alpha. Numerical tests establish at least
+4.5:1 foreground contrast for that palette across RGB extremes under both
+encoded-sRGB and linear-light alpha blending. The translucent empty header
+buttons depend on the actual backdrop and are outside that guarantee.
 
 ### Frontend paths
 
 - Scene consumers (egui; tao/winit/x11rb/xcb pixel, softbuffer, Glow and WGPU
   variants) use the shared Scene palette through their existing renderers.
 - GTK and Relm use the shared `xbar_gtk` widget styling.
-- GPUI, Iced and Xilem convert shared palette colors into their
-  toolkit colors. Their old independent rainbow tag fills are no longer used.
-  GPUI and Iced apply complete hovered colors, including their matching borders.
-  Xilem makes only the inner workspace Button background/border transparent via
-  local properties (which outrank Masonry's hover/active theme defaults), leaving
-  the shared material on its fixed-size outer box visible in every state.
-- GPUI-component remains on its original, independent legacy palette and is
-  **not wallpaper-adaptive** in this change. Its pinned 0.8.1 Button transforms
-  custom fills and overrides interaction borders; adoption is deferred until
-  its native styling adapter is implemented and validated. No contrast-policy
-  guarantee is made for this example frontend.
+- GPUI, GPUI Component and GPUI Kit share `gpui_header.rs`. Iced and
+  Xilem paint the same Scene through their own toolkit adapters. Each reports
+  the actual tag hit boxes after layout, including visible empty buttons.
 - Dioxus emits tag-scoped CSS from the shared Rust palette on each snapshot.
 - Tauri React, Solid, Svelte, Vue, Leptos and Yew receive tag-scoped CSS from
   `xbar_tauri`. The bridge refreshes it when theme or monitor wallpaper palette
@@ -340,6 +334,25 @@ contrast colors, leaving the rest of the page and backdrop alone. A missing WM
 sample uses theme fallback, rather than guessing from the local display. Negative
 or off-canvas monitor coordinates and wallpaper sample rows above 16,384 pixels
 also use this fallback; their producer sampling path is not adaptive.
+
+### Checking tag placement and drag behavior
+
+Run `scripts/test-sparse-header.py` on a private Xvfb display. It opens windows
+on tags 1, 3 and 8, checks all nine buttons, tests clicks and wheel navigation,
+then drags a tiled window to empty tag 9 and a floating window to occupied tag
+8. It verifies that views stay put and the floating rectangle survives.
+
+```bash
+python3 scripts/test-sparse-header.py --backend xcb --bar gtk_bar \
+  --bin-dir /usr/local/bin --shell-bin /usr/local/bin/jwm-shell \
+  --bar-bin "$HOME/.cargo/bin/gtk_bar"
+```
+
+For a private WebKit launcher pass the launcher as `--bar-bin` and its binary
+under `$WEBKIT_INSTALL_PREFIX/libexec/jwm/` as `--bar-payload`. The test checks
+the hash of the running process. `scripts/test_bar_header_frontends.mjs` also
+checks each Tauri production bundle at three viewport widths. Set
+`BAR_FRONTENDS_DIR` to test a staged copy of the `bars/` directory.
 
 ### Validation limits
 
@@ -362,7 +375,7 @@ materials, native hover/press styling and WebKit rendering still depend on the
 desktop environment. The experimental Iced adapter has no explicit bar keyboard
 traversal, and Xilem's in-window tooltips can clip within a narrow sidebar.
 JWM's native minimized-window previews follow the inward-facing edge placement.
-The supported daily-drive target remains `tao_glow_bar`.
+The default is `relm_bar`.
 
 Fresh source installs create `~/.config/xbar/config.toml` with
 `ui_theme = "inherit"` only when no conventional config, explicit `XBAR_CONFIG`,

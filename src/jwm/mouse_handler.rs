@@ -20,6 +20,8 @@ use log::{debug, error};
 pub(crate) enum DragMode {
     /// Float the window (keeping its geometry) and move it with the pointer.
     MoveFloat,
+    /// Client-initiated title-bar move. Keep the original edge snap behavior.
+    ClientMove,
     /// Keep the window tiled; the drag only picks a new layout slot, shown
     /// as a snap preview and committed on release.
     Reorder,
@@ -321,6 +323,53 @@ impl Jwm {
         }
     }
 
+    /// A managed header wins over edge snapping only inside a real tag hit.
+    /// Resolve this again on release, even when the last motion hit a different tag.
+    pub(super) fn header_tag_drop(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> Option<(MonitorKey, u32, crate::core::types::Rect)> {
+        let ctl = self.drag_ctl?;
+        if !matches!(ctl.mode, DragMode::MoveFloat) || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if !ctl.activated
+            && (x - ctl.start_root.0).hypot(y - ctl.start_root.1)
+                < f64::from(crate::config::CONFIG.load().drag_threshold_px())
+        {
+            return None;
+        }
+        let (rx, ry) = (x.floor() as i32, y.floor() as i32);
+        self.secondary_bars.values().find_map(|bar| {
+            let panel = self.state.clients.get(bar.client_key?)?;
+            let g = &panel.geometry;
+            let (tag, rect) =
+                bar.tag_targets
+                    .hit(crate::core::types::Rect::new(g.x, g.y, g.w, g.h), rx, ry)?;
+            let target = panel.mon?;
+            let client = self.state.clients.get(ctl.client)?;
+            if bar.window != Some(panel.win)
+                || !panel.state.is_dock
+                || panel.state.is_hidden
+                || self.state.monitors.get(target)?.num != bar.monitor_id
+                || !self.monitor_shows_status_bar(target)
+                || self.monitor_key_is_locked(target)
+                || tag & crate::config::CONFIG.load().tagmask() == 0
+                || client.win != ctl.win
+                || client.mon != ctl.mon
+                || client.state.is_sticky
+                || client.state.is_fullscreen
+                || !self.is_application_focus_eligible(ctl.client)
+                || self.client_is_on_locked_monitor(ctl.client)
+                || !self.is_client_visible_by_key(ctl.client)
+            {
+                return None;
+            }
+            Some((target, tag, rect))
+        })
+    }
+
     /// 开始鼠标拖动窗口（Alt+左键拖动）
     ///
     /// - 越过拖拽死区后，平铺窗口自动切换为浮动
@@ -467,15 +516,23 @@ impl Jwm {
                 .position(|&k| k == client_key)
         });
         let orig_maximize = self.maximize_snapshot(client_key);
-        let start_root = backend
-            .input_ops()
-            .get_pointer_position()
-            .unwrap_or(self.last_mouse_root);
+        // A fast Alt-drag may already be over the target by the time the
+        // backend answers QueryPointer. Keep the actual press as its origin.
+        let start_root = if matches!(mode, DragMode::MoveFloat) {
+            self.last_mouse_root
+        } else {
+            backend
+                .input_ops()
+                .get_pointer_position()
+                .unwrap_or(self.last_mouse_root)
+        };
         let intent = match mode {
             DragMode::Resize(edge) | DragMode::ResizeTiled(edge, _) => {
                 InteractionAction::Resize(edge)
             }
-            DragMode::MoveFloat | DragMode::Reorder => InteractionAction::Move,
+            DragMode::MoveFloat | DragMode::ClientMove | DragMode::Reorder => {
+                InteractionAction::Move
+            }
         };
 
         if backend.begin_track(win, intent)? {
@@ -518,17 +575,19 @@ impl Jwm {
         // pointer takes it over: its rect becomes the plain floating rect the
         // drag moves or resizes, and the arrange refit no longer owns it.
         // `cancel_pointer_drag` reinstates the snapshot taken at arm time.
-        let unmaximize_first = matches!(mode, DragMode::MoveFloat | DragMode::Resize(_))
-            && self
-                .state
-                .clients
-                .get(client)
-                .is_some_and(|c| c.state.is_maximize_realized());
+        let unmaximize_first = matches!(
+            mode,
+            DragMode::MoveFloat | DragMode::ClientMove | DragMode::Resize(_)
+        ) && self
+            .state
+            .clients
+            .get(client)
+            .is_some_and(|c| c.state.is_maximize_realized());
         if unmaximize_first {
             self.unmaximize_in_place(backend, client)?;
         }
         match mode {
-            DragMode::MoveFloat => {
+            DragMode::MoveFloat | DragMode::ClientMove => {
                 self.enable_floating_keep_geometry(backend, client)?;
                 backend.begin_move(win)?;
                 // Notify compositor of window move start (for wobbly windows effect)
@@ -572,13 +631,15 @@ impl Jwm {
         if !ctl.activated {
             return;
         }
-        if matches!(ctl.mode, DragMode::MoveFloat) && backend.has_compositor() {
+        if matches!(ctl.mode, DragMode::MoveFloat | DragMode::ClientMove)
+            && backend.has_compositor()
+        {
             backend.compositor_notify_window_move_end(ctl.win);
         }
         match ctl.mode {
             // Tiled resize was restored above. Reorder never touched tiling.
             DragMode::ResizeTiled(_, _) | DragMode::Reorder => {}
-            DragMode::MoveFloat | DragMode::Resize(_) => {
+            DragMode::MoveFloat | DragMode::ClientMove | DragMode::Resize(_) => {
                 if ctl.was_floating {
                     let (x, y, w, h) = ctl.orig_geom;
                     self.resize_client(backend, ctl.client, x, y, w, h, false);

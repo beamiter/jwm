@@ -401,6 +401,11 @@ body {{ color: {text}; }}
         wallpaper_luminance,
         bar_presentation().tag_contrast,
     );
+    let tags = if bar_presentation().desktop_header {
+        tags.for_header()
+    } else {
+        tags
+    };
     for (class, colors) in [
         ("default", tags.empty),
         ("occupied", tags.occupied),
@@ -1136,12 +1141,33 @@ fn App() -> Element {
             xbar_core::config::BarConfig::default()
         })
     });
+    let runtime = use_signal(move || Arc::new(Mutex::new(RuntimeOwner::new(shared_path))));
     use_effect(move || {
         let script = xbar_core::web_layout::install_script(bar_presentation(), scale_factor());
-        let _ = document::eval(&script);
+        let owner = runtime.peek().clone();
+        // Keep the eval channel alive for resize/scroll reports. Reinstalling
+        // the adapter on a scale change disposes the old channel.
+        let mut eval = document::eval(&format!(
+            r#"
+            const reportHeaderTargets = targets => dioxus.send(targets);
+            {script};
+            await new Promise(resolve => {{
+                const layout = window.__xbarLayout, dispose = layout.dispose;
+                layout.dispose = () => {{ dispose(); resolve(); }};
+            }});
+        "#
+        ));
+        spawn(async move {
+            while let Ok(targets) = eval.recv::<xbar_core::transport::HeaderTargets>().await {
+                if let Ok(owner) = owner.lock()
+                    && let Some(transport) = owner.runtime.transport()
+                {
+                    transport.report_header_targets(owner.runtime.view(), &targets);
+                }
+            }
+        });
     });
     let mut pressed_button = use_signal(|| None::<usize>);
-    let runtime = use_signal(move || Arc::new(Mutex::new(RuntimeOwner::new(shared_path))));
     let dock_wake = use_hook(|| Arc::new(tokio::sync::Notify::new()));
     let initial_runtime = runtime.read().clone();
     let mut bar_snapshot = use_signal(move || {
@@ -1309,7 +1335,11 @@ fn App() -> Element {
     let state = bar_snapshot();
     let wm_available = state.wm_available;
     let monitor = state.monitor;
-    let workspace_tags = state.workspace_tags();
+    let workspace_tags = if bar_presentation().desktop_header {
+        state.view().header_tags()
+    } else {
+        state.workspace_tags()
+    };
     let header_network = xbar_core::controls::network_value(&state.network);
     let header_clock_compact = xbar_core::controls::compact_clock_value(&state.time);
     let client_title = if state.client_name.trim().is_empty() {

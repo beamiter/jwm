@@ -361,11 +361,19 @@ pub struct WorkspaceTag {
     pub state: TagState,
 }
 
-/// The single workspace-strip policy shared by native and web frontends.
+/// Compact sidebar policy. Horizontal headers also reserve the empty slots.
 /// Selection flags describe this monitor's complete tag set. The legacy
 /// single active index is only a fallback when that set was not supplied.
 #[must_use]
 pub fn workspace_tags(tags: &[TagState], active_tag: Option<TagId>) -> Vec<WorkspaceTag> {
+    project_tags(tags, active_tag, false)
+}
+
+fn project_tags(
+    tags: &[TagState],
+    active_tag: Option<TagId>,
+    reserve_empty: bool,
+) -> Vec<WorkspaceTag> {
     let tags = &tags[..tags.len().min(MAX_MODEL_TAGS)];
     if tags.is_empty() {
         let id = active_tag.unwrap_or_else(|| TagId::new(0).expect("first workspace exists"));
@@ -390,7 +398,7 @@ pub fn workspace_tags(tags: &[TagState], active_tag: Option<TagId>) -> Vec<Works
         .enumerate()
         .filter_map(|(index, mut state)| {
             state.selected |= fallback == Some(index);
-            (state.occupied || state.selected).then(|| WorkspaceTag {
+            (reserve_empty || state.occupied || state.selected).then(|| WorkspaceTag {
                 id: TagId::new(index).expect("bounded workspace index"),
                 number: index + 1,
                 state,
@@ -1348,6 +1356,13 @@ pub struct BarView<'a> {
 }
 
 impl BarView<'_> {
+    /// Use a stable numbered destination for each configured workspace,
+    /// including the empty ones. The JWM wire supplies nine of them.
+    #[must_use]
+    pub fn header_tags(&self) -> Vec<WorkspaceTag> {
+        project_tags(self.tags, self.active_tag, true)
+    }
+
     #[must_use]
     pub fn workspace_tags(&self) -> Vec<WorkspaceTag> {
         workspace_tags(self.tags, self.active_tag)

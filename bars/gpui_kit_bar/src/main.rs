@@ -223,7 +223,7 @@ impl Render for KitBar {
             .border_0()
             .bg(transparent_black())
             .child(gpui_header::render(
-                &snapshot,
+                &self.runtime,
                 &self.config,
                 alpha,
                 Self::dispatch,

@@ -752,7 +752,7 @@ impl Render for GpuiComponentBar {
         }
         if self.presentation.desktop_header {
             return gpui_header::render(
-                &self.runtime.snapshot(),
+                &self.runtime,
                 &self.presentation,
                 self.panel_background.a,
                 Self::dispatch,

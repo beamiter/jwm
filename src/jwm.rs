@@ -2405,6 +2405,15 @@ impl Jwm {
                         warn!("[process_commands] could not open the shell: {error}");
                     }
                 }
+                CommandType::SetTagGeometry => {
+                    if cmd.monitor_id == source_monitor
+                        && cmd.wm_session_id == wm_session_id()
+                        && let Some(bar) = self.secondary_bars.get_mut(&source_monitor)
+                        && !bar.launch_config.edge.is_vertical()
+                    {
+                        bar.tag_targets.update(&cmd);
+                    }
+                }
                 CommandType::SetMinimizedGeometry => {
                     let current_generation = dock_generation_for_batch(
                         &mut dock_generation_cache,
