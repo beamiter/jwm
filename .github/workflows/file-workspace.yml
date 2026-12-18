@@ -466,6 +466,30 @@ jobs:
               export JWM_FILE_SEARCH_PRIVATE_DISPLAY="$DISPLAY"
               cargo test --locked index_native_name_acceptance::native_search_preview_copies_only_selected_unicode_text -- --exact --ignored --nocapture
             '
+      - name: Verify command palette keeps real keyboard focus under private X11
+        working-directory: crates/jwm_files
+        timeout-minutes: 3
+        run: |
+          bash ../../scripts/ci-install-deps.sh openbox
+          fixture=$(mktemp -d)
+          trap 'rm -rf -- "$fixture"' EXIT
+          export XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data"
+          export XDG_STATE_HOME="$fixture/state" XDG_CACHE_HOME="$fixture/cache"
+          GDK_BACKEND=x11 GSK_RENDERER=cairo JWM_FILES_PALETTE_PRIVATE_X11=1 \
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1440x1000x24 -nolisten tcp -noreset' bash -ec '
+              openbox --sm-disable >"$XDG_CONFIG_HOME.openbox.log" 2>&1 &
+              wm=$!
+              trap "kill $wm 2>/dev/null || true" EXIT
+              for _ in $(seq 1 50); do
+                if xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id #"; then break; fi
+                kill -0 "$wm"
+                sleep 0.1
+              done
+              xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id #"
+              test_name=ui_upgrade_acceptance::native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane_and_task_center
+              cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
+              cargo test --locked "$test_name" -- --exact --ignored --nocapture
+            '
       - name: Verify Ctrl-wheel resizes actual grid icons under private X11
         working-directory: crates/jwm_files
         timeout-minutes: 2
