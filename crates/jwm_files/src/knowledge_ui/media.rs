@@ -80,10 +80,7 @@ impl Pane {
         video.set_widget_name("jwm-knowledge-media-inline-video");
         let controls = gtk::MediaControls::new(None::<&gtk::MediaStream>);
         controls.set_hexpand(true);
-        let inline_status = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .build();
+        let inline_status = gtk::Label::builder().xalign(0.0).wrap(true).build();
         inline_status.add_css_class("dim-label");
         inline_box.append(&video);
         inline_box.append(&controls);
@@ -224,8 +221,11 @@ impl Pane {
         if let Some(stream) = self.inline_stream.borrow().as_ref() {
             let playing = stream.is_playing();
             stream.set_playing(!playing);
-            self.inline_play
-                .set_label(if playing { "继续内嵌播放" } else { "暂停内嵌播放" });
+            self.inline_play.set_label(if playing {
+                "继续内嵌播放"
+            } else {
+                "暂停内嵌播放"
+            });
             return;
         }
         let path = match self.display.borrow().as_ref() {
@@ -245,7 +245,8 @@ impl Pane {
                 }
                 stream.set_playing(true);
                 self.inline_play.set_label("暂停内嵌播放");
-                self.inline_status.set_text("已启用阅读器内嵌播放，可随时点击「取当前为起点/终点」。");
+                self.inline_status
+                    .set_text("已启用阅读器内嵌播放，可随时点击「取当前为起点/终点」。");
                 self.inline_stream.replace(Some(stream));
             }
             Err(error) => {

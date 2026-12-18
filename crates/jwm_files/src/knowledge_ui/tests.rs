@@ -11,7 +11,10 @@ use std::{
 #[test]
 fn reading_stats_and_doc_icons_handle_cjk_latin_and_extensions() {
     assert_eq!(format_reading_stats("   \n\t  "), "");
-    assert_eq!(format_reading_stats("知识库升级 SOTA UI"), "7 字词 · 约 1 分钟");
+    assert_eq!(
+        format_reading_stats("知识库升级 SOTA UI"),
+        "7 字词 · 约 1 分钟"
+    );
     let long_cjk = "测".repeat(800);
     assert_eq!(format_reading_stats(&long_cjk), "800 字词 · 约 3 分钟");
     let long_en = "word ".repeat(440);

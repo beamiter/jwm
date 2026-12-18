@@ -260,7 +260,9 @@ impl View {
         tools_group.add_css_class("jwm-knowledge-toolbar-group");
         let graph_button = gtk::Button::from_icon_name("emblem-shared-symbolic");
         graph_button.set_widget_name("jwm-knowledge-graph-open");
-        graph_button.set_tooltip_text(Some("打开空间知识图谱（显式引用、[[标题双链]]与标签关系，Alt+G）"));
+        graph_button.set_tooltip_text(Some(
+            "打开空间知识图谱（显式引用、[[标题双链]]与标签关系，Alt+G）",
+        ));
         crate::browser_chrome::accessible_text(&graph_button, "知识图谱", None);
         graph_button.set_action_name(Some("win.knowledge-graph"));
         let ai_button = gtk::Button::from_icon_name("preferences-system-symbolic");
@@ -935,15 +937,17 @@ impl View {
             }
         });
         let view = Rc::downgrade(self);
-        self.reader.buffer().connect_has_selection_notify(move |buf| {
-            if let Some(view) = view.upgrade() {
-                if buf.has_selection() {
-                    view.excerpts_toggle.set_active(true);
-                    view.excerpts_revealer.set_reveal_child(true);
+        self.reader
+            .buffer()
+            .connect_has_selection_notify(move |buf| {
+                if let Some(view) = view.upgrade() {
+                    if buf.has_selection() {
+                        view.excerpts_toggle.set_active(true);
+                        view.excerpts_revealer.set_reveal_child(true);
+                    }
+                    view.sync_controls();
                 }
-                view.sync_controls();
-            }
-        });
+            });
     }
 
     pub(super) fn sync(self: &Rc<Self>, tabs: &Tabs) {
@@ -2393,7 +2397,8 @@ impl View {
             return;
         };
         let Ok(meta) = std::fs::metadata(&path) else {
-            self.status.set_text("无法读取该引用文件，可能已被移动或删除。");
+            self.status
+                .set_text("无法读取该引用文件，可能已被移动或删除。");
             return;
         };
         use std::os::unix::fs::MetadataExt;
@@ -2429,7 +2434,8 @@ impl View {
     }
 
     fn register_workspace_actions(self: &Rc<Self>, window: &gtk::ApplicationWindow) {
-        let bind = |name: &str, f: Box<dyn Fn(&Rc<Self>)>| {
+        type WorkspaceAction = Box<dyn Fn(&Rc<View>)>;
+        let bind = |name: &str, f: WorkspaceAction| {
             let action = gio::SimpleAction::new(name, None);
             let weak = Rc::downgrade(self);
             action.connect_activate(move |_, _| {
@@ -2499,7 +2505,7 @@ impl View {
                 }
             }),
         );
-        bind("knowledge-graph", Box::new(|view| graph::open(view)));
+        bind("knowledge-graph", Box::new(graph::open));
         bind(
             "knowledge-ai-settings",
             Box::new(|view| {
@@ -2764,7 +2770,10 @@ fn build_knowledge_view_menu() -> gtk::MenuButton {
         Some("本地 AI 与 Ollama 模型设置…"),
         Some("win.knowledge-ai-settings"),
     );
-    tools_section.append(Some("命令面板 / 快速跳转（Ctrl+K）"), Some("win.command-palette"));
+    tools_section.append(
+        Some("命令面板 / 快速跳转（Ctrl+K）"),
+        Some("win.command-palette"),
+    );
     tools_section.append(Some("快捷键一览（F1）"), Some("win.show-shortcuts"));
     menu.append_section(None, &tools_section);
 
@@ -2963,7 +2972,10 @@ fn doc_icon_and_class(path: &Path) -> (&'static str, Option<&'static str>) {
             "x-office-document-symbolic",
             Some("jwm-knowledge-file-icon-pdf"),
         ),
-        Some("rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "c" | "cc" | "cpp" | "h" | "go" | "java" | "sh" | "json" | "toml" | "yaml" | "yml") => (
+        Some(
+            "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "c" | "cc" | "cpp" | "h" | "go" | "java"
+            | "sh" | "json" | "toml" | "yaml" | "yml",
+        ) => (
             "text-x-script-symbolic",
             Some("jwm-knowledge-file-icon-code"),
         ),
@@ -3004,7 +3016,9 @@ fn format_reading_stats(text: &str) -> String {
         return String::new();
     }
     // ~380 CJK chars/min or ~220 English words/min
-    let minutes = ((cjk as f64 / 380.0) + (latin_words as f64 / 220.0)).ceil().max(1.0) as usize;
+    let minutes = ((cjk as f64 / 380.0) + (latin_words as f64 / 220.0))
+        .ceil()
+        .max(1.0) as usize;
     format!("{total} 字词 · 约 {minutes} 分钟")
 }
 
