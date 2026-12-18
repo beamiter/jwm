@@ -239,10 +239,7 @@ impl Pane {
             let chip = gtk::ToggleButton::with_label(label);
             chip.add_css_class("jwm-knowledge-facet-chip");
             chip.set_tooltip_text(Some(&format!("{tip}（{token}）")));
-            chip.set_widget_name(&format!(
-                "jwm-knowledge-facet-{}",
-                token.replace(':', "-")
-            ));
+            chip.set_widget_name(&format!("jwm-knowledge-facet-{}", token.replace(':', "-")));
             facet_bar.append(&chip);
             facet_chips.push((chip, token));
         }
@@ -1710,7 +1707,10 @@ fn query_has_facet(query: &str, token: &str) -> bool {
 
 fn toggle_facet_token(query: &str, token: &str) -> String {
     let mut parts: Vec<&str> = query.split_whitespace().collect();
-    if let Some(index) = parts.iter().position(|word| word.eq_ignore_ascii_case(token)) {
+    if let Some(index) = parts
+        .iter()
+        .position(|word| word.eq_ignore_ascii_case(token))
+    {
         parts.remove(index);
         return parts.join(" ");
     }

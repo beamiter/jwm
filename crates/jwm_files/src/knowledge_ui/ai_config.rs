@@ -223,10 +223,7 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
     root.append(&emb_title);
     let emb_combo = gtk::ComboBoxText::new();
     emb_combo.set_widget_name("jwm-knowledge-ai-emb-model");
-    emb_combo.append(
-        Some(""),
-        &format!("默认推荐：{OLLAMA_MODEL}（256 维）"),
-    );
+    emb_combo.append(Some(""), &format!("默认推荐：{OLLAMA_MODEL}（256 维）"));
     if let (Some(model), Some(digest)) = (&current.embedding_model, &current.embedding_digest) {
         emb_combo.append(
             Some(&format!("{model}\n{digest}")),
@@ -293,7 +290,13 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
             let Some(port_entry) = port_entry.upgrade() else {
                 return;
             };
-            let Some(port) = port_entry.text().trim().parse::<u16>().ok().filter(|&p| p != 0) else {
+            let Some(port) = port_entry
+                .text()
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p != 0)
+            else {
                 if let Some(status) = status.upgrade() {
                     status.set_text("请输入有效端口号（1–65535）。");
                 }
@@ -328,13 +331,11 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
                         gen_combo.remove_all();
                         gen_combo.append(Some(""), "未启用（仅使用确定性规则与证据核对）");
                         emb_combo.remove_all();
-                        emb_combo.append(
-                            Some(""),
-                            &format!("默认推荐：{OLLAMA_MODEL}（256 维）"),
-                        );
+                        emb_combo.append(Some(""), &format!("默认推荐：{OLLAMA_MODEL}（256 维）"));
                         for info in &models {
                             let id = format!("{}\n{}", info.model, info.digest);
-                            let label = format!("{} · {}", info.model, format_size(info.size_bytes));
+                            let label =
+                                format!("{} · {}", info.model, format_size(info.size_bytes));
                             gen_combo.append(Some(&id), &label);
                             emb_combo.append(Some(&id), &label);
                         }
@@ -481,15 +482,15 @@ mod tests {
             jwm_knowledge::markdown::new_id().unwrap()
         ));
         let path = dir.join("knowledge-ai.json");
-            let cfg = KnowledgeAiConfig {
-                port: 11435,
-                generation_model: Some("qwen3:8b".into()),
-                generation_digest: Some("a".repeat(64)),
-                embedding_model: Some(OLLAMA_MODEL.into()),
-                embedding_digest: Some(jwm_knowledge::semantic_index::OLLAMA_MODEL_DIGEST.into()),
-                embedding_dimensions: 256,
-                default_synthesis: true,
-            };
+        let cfg = KnowledgeAiConfig {
+            port: 11435,
+            generation_model: Some("qwen3:8b".into()),
+            generation_digest: Some("a".repeat(64)),
+            embedding_model: Some(OLLAMA_MODEL.into()),
+            embedding_digest: Some(jwm_knowledge::semantic_index::OLLAMA_MODEL_DIGEST.into()),
+            embedding_dimensions: 256,
+            default_synthesis: true,
+        };
         save_to(&path, &cfg).unwrap();
         assert_eq!(load_from(&path), cfg);
         let _ = fs::remove_dir_all(&dir);

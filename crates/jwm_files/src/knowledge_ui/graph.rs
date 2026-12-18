@@ -240,7 +240,8 @@ pub(super) fn open(view: &Rc<View>) {
                 cr.set_source_rgba(fg_r, fg_g, fg_b, 0.55);
                 cr.set_font_size(14.0);
                 cr.move_to(24.0, 40.0);
-                let _ = cr.show_text("当前空间暂无已收藏资料，收藏 Markdown / PDF 后即可生成关系图谱。");
+                let _ = cr
+                    .show_text("当前空间暂无已收藏资料，收藏 Markdown / PDF 后即可生成关系图谱。");
                 return;
             }
 
