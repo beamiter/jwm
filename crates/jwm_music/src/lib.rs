@@ -583,7 +583,7 @@ impl Library {
              DELETE FROM scan_prior;
              DELETE FROM scan_seen;",
         )?;
-        self.connection.execute(
+        let original_tracks = self.connection.execute(
             "INSERT INTO scan_prior SELECT path, identity FROM tracks WHERE root_id=?1",
             [root_id],
         )?;
@@ -626,18 +626,24 @@ impl Library {
         if current_root != Some(root_id) || scan_catalog_changed(&transaction, root_id)? {
             return Err("Music catalog changed during scan; retry".into());
         }
-        transaction.execute(
-            "INSERT INTO tracks(root_id,path,identity,title,artist,album,duration)
-              SELECT ?1,path,identity,title,artist,album,duration
-              FROM scan_seen WHERE title IS NOT NULL
-              ON CONFLICT(path) DO UPDATE SET identity=excluded.identity,title=excluded.title,
-                  artist=excluded.artist,album=excluded.album,duration=excluded.duration",
-            [root_id],
-        )?;
-        summary.removed = transaction.execute(
-            "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
-            [root_id],
-        )?;
+        if summary.indexed != 0 {
+            transaction.execute(
+                "INSERT INTO tracks(root_id,path,identity,title,artist,album,duration)
+                  SELECT ?1,path,identity,title,artist,album,duration
+                  FROM scan_seen WHERE title IS NOT NULL
+                  ON CONFLICT(path) DO UPDATE SET identity=excluded.identity,title=excluded.title,
+                      artist=excluded.artist,album=excluded.album,duration=excluded.duration",
+                [root_id],
+            )?;
+        }
+        // Each unchanged path matched an original identity exactly once.
+        // The conflict check proved those originals still describe the catalog.
+        if summary.unchanged != original_tracks {
+            summary.removed = transaction.execute(
+                "DELETE FROM tracks WHERE root_id=?1 AND path NOT IN (SELECT path FROM scan_seen)",
+                [root_id],
+            )?;
+        }
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
@@ -986,6 +992,144 @@ mod tests {
                 .success()
         );
     }
+    #[test]
+    fn no_change_add_remove_and_rejected_scan_preserve_the_other_queue() {
+        let fixture = std::env::temp_dir().join(format!("jwm-music-noop-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let music = fixture.join("music");
+        std::fs::create_dir(&music).unwrap();
+        let db = fixture.join("test.db");
+        let mut scanner = Library::open(&db).unwrap();
+        scanner.add_root(&music).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let extract = |path: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+            Ok(Track {
+                path: path.to_string_lossy().into_owned(),
+                title: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                artist: String::new(),
+                album: String::new(),
+                duration_seconds: Some(20.0),
+            })
+        };
+        let counts = |s: ScanSummary| (s.unchanged, s.indexed, s.removed, s.rejected);
+        let must_not_extract = |_: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+            panic!("unchanged tracks must not be extracted")
+        };
+        assert_eq!(
+            counts(
+                scanner
+                    .scan_with_probe(&music, &cancelled, || Ok(()), must_not_extract)
+                    .unwrap()
+            ),
+            (0, 0, 0, 0)
+        );
+        let stays = music.join("Stays.wav");
+        let removed = music.join("Removed.wav");
+        std::fs::write(&stays, b"stable").unwrap();
+        std::fs::write(&removed, b"removable").unwrap();
+        assert_eq!(
+            counts(
+                scanner
+                    .scan_with_probe(&music, &cancelled, || Ok(()), extract)
+                    .unwrap()
+            ),
+            (0, 2, 0, 0)
+        );
+
+        let mut other = Library::open(&db).unwrap();
+        other.connection.busy_timeout(Duration::ZERO).unwrap();
+        let first = other.enqueue(&stays).unwrap();
+        let second = other.enqueue(&stays).unwrap();
+        let source = other.open_queued_session(Some(second)).unwrap();
+        let playback = QueuePlayback {
+            queue_id: second,
+            session_epoch: source.session_epoch,
+            position_us: 1_400_000,
+            state: "Paused".into(),
+        };
+        assert_eq!(
+            counts(
+                scanner
+                    .scan_with_probe(&music, &cancelled, || Ok(()), must_not_extract)
+                    .unwrap()
+            ),
+            (2, 0, 0, 0)
+        );
+        std::fs::remove_file(&removed).unwrap();
+        assert_eq!(
+            counts(
+                scanner
+                    .scan_with_probe(&music, &cancelled, || Ok(()), must_not_extract)
+                    .unwrap()
+            ),
+            (1, 0, 1, 0)
+        );
+        assert!(other.search("Removed", 10).unwrap().is_empty());
+
+        let added = music.join("Added.wav");
+        std::fs::write(&added, b"new").unwrap();
+        assert_eq!(
+            counts(
+                scanner
+                    .scan_with_probe(
+                        &music,
+                        &cancelled,
+                        || Ok(()),
+                        |path, file, cancel| {
+                            assert_eq!(path, added);
+                            assert!(other.search("Added", 10).unwrap().is_empty());
+                            assert!(other.save_queue_playback(&playback).unwrap());
+                            extract(path, file, cancel)
+                        }
+                    )
+                    .unwrap()
+            ),
+            (1, 1, 0, 0)
+        );
+        assert_eq!(other.search("Added", 10).unwrap().len(), 1);
+
+        std::fs::write(&added, b"new version that rejects extraction").unwrap();
+        assert_eq!(
+            counts(
+                scanner
+                    .scan_with_probe(
+                        &music,
+                        &cancelled,
+                        || Ok(()),
+                        |path, _, _| {
+                            assert_eq!(path, added);
+                            Err("fixture extractor refused new version".into())
+                        }
+                    )
+                    .unwrap()
+            ),
+            (1, 0, 1, 1)
+        );
+        drop(other);
+        let other = Library::open(&db).unwrap();
+        assert!(other.search("Added", 10).unwrap().is_empty());
+        let rows: Vec<_> = other
+            .queue()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.id, row.current, row.unchanged))
+            .collect();
+        assert_eq!(rows, [(first, false, true), (second, true, true)]);
+        let (saved, path, pinned) = other.restore_queue_playback().unwrap().unwrap();
+        assert_eq!(
+            (saved.queue_id, saved.position_us, saved.state.as_str()),
+            (second, 1_400_000, "Paused")
+        );
+        assert_eq!(path, stays);
+        assert_eq!(
+            identity(&pinned.metadata().unwrap()),
+            identity(&source.file.metadata().unwrap())
+        );
+        drop(other);
+        drop(scanner);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
     #[test]
     fn scan_probes_without_blocking_queue_writes_and_publishes_only_at_end() {
         let fixture = std::env::temp_dir().join(format!("jwm-music-staged-{}", std::process::id()));
