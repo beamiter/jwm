@@ -345,6 +345,11 @@ impl Layout {
         } else {
             "阅读资料"
         });
+        if let Some(label) = self.switch.child().and_downcast::<gtk::Label>() {
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_max_width_chars(6);
+        }
+        self.switch.set_tooltip_text(self.switch.label().as_deref());
     }
 
     fn restore_reader_scroll(self: &Rc<Self>, generation: u64) {
