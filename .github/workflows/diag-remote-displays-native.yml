@@ -1,0 +1,44 @@
+name: Verify multi-monitor remote sharing on private X11 displays
+on:
+  push:
+    branches: [diag/remote-displays-native-dec18]
+    paths: ['.github/workflows/diag-remote-displays-native.yml']
+permissions:
+  contents: read
+jobs:
+  local:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install X11 build and private display dependencies
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev \
+            libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev \
+            libxrender-dev libgl1-mesa-dev libegl1-mesa-dev libasound2-dev libdbus-1-dev libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev libwayland-dev \
+            xvfb xauth xdotool x11-utils fonts-dejavu-core python3-xlib x11-xserver-utils
+      - name: Exercise native monitor permissions and switching with disposable identities
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = "aa1d9aa47acb5a9d7db85fbf6d412618f2b34717"
+          test "$(git diff --name-only HEAD^1 HEAD)" = ".github/workflows/diag-remote-backup-native.yml"
+          cargo build --locked --no-default-features --features backend-x11rb,remote-x11 --bin jwm --bin jwm-remote
+          umask 077
+          private="$(mktemp -d "$RUNNER_TEMP/display-fixtures.XXXXXX")"
+          trap 'rm -rf -- "$private"' EXIT
+          env -i PATH=/usr/bin:/bin HOME="$private" TMPDIR="$private" LANG=C.UTF-8 \
+            /usr/bin/python3 scripts/test-remote-displays.py "$PWD/target/debug/jwm-remote" \
+            --jwm "$PWD/target/debug/jwm" | tee "$RUNNER_TEMP/display-receipt.txt"
+          grep -Fx 'Two-screen relay, local clicks, drag cancellation, both shortcuts, restore and compact view passed.' "$RUNNER_TEMP/display-receipt.txt"
+          grep -Fx 'A restricted host overrides saved whole-desktop preferences and explains why.' "$RUNNER_TEMP/display-receipt.txt"
+          grep -Fx 'Host picker cancellation, rollback, confirmation and non-display settings passed.' "$RUNNER_TEMP/display-receipt.txt"
