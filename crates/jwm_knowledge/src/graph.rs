@@ -280,9 +280,7 @@ impl KnowledgeGraph {
         let k = (2.4 / (n as f64).sqrt()).clamp(0.18, 0.75);
         let mut disp = vec![(0.0f64, 0.0f64); n];
         for iter in 0..LAYOUT_ITERATIONS {
-            for d in &mut disp {
-                *d = (0.0, 0.0);
-            }
+            disp.fill((0.0, 0.0));
             // Repulsive forces between all pairs
             for i in 0..n {
                 for j in (i + 1)..n {
