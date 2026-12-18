@@ -49,6 +49,9 @@ Afterwards:
   jwm-remote host --relay ID --allow-input          # share now
   jwm-remote autostart install --allow-input        # share in every session";
 
+#[path = "jwm_remote_displays.rs"]
+pub(crate) mod displays;
+
 const UNIT_NAME: &str = "jwm-remote-host.service";
 const MAX_TOKEN_LINE: usize = 1024;
 
@@ -85,7 +88,7 @@ pub(super) enum AutostartAction {
     /// relay.toml (written by enroll) is used. --display auto is added unless
     /// --display is given, so the service follows the running JWM session.
     #[command(
-        after_help = "Example:\n  jwm-remote autostart install --allow-input\n  jwm-remote autostart install --replace -- --relay office-pc --allow-input --allow-clipboard"
+        after_help = "Example:\n  jwm-remote autostart install --allow-input\n  jwm-remote autostart install --allow-input --share-all-monitors\n  jwm-remote autostart install --replace -- --relay office-pc --allow-input --allow-clipboard"
     )]
     Install {
         /// Replace an existing service file.

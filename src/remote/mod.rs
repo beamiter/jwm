@@ -105,6 +105,7 @@ pub mod window_position;
 pub mod window_resize;
 mod window_resize_native;
 pub mod window_size;
+pub mod x11_canvas;
 pub mod x11_capture;
 pub mod x11_input;
 pub mod x11_keymap;

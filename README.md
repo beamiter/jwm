@@ -503,6 +503,9 @@ key) to release the local keyboard and pointer.
 Press **Alt+R** and open **Remote Control**. Set a computer’s **Image quality**
 with the row arrows, then press **Enter** to connect. The Shell Hub opens the same list of saved and recently seen
 computers with their TCP reachability. See [binding it to Super+R](docs/remote-control.md#remote-control-hub).
+For [multiple monitors](docs/remote-control.md#multiple-displays-over-a-relay),
+choose **Shared displays → All displays** on the host. In the viewer, use
+**Displays** at the top center or press **Super+Shift+R** to switch.
 
 Closing the SSH viewer stops its temporary host. Both machines need compatible
 `jwm-remote` versions.

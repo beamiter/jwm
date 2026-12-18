@@ -2765,6 +2765,21 @@ fn viewer_loop(
         .unwrap()
         .as_ref()
         .is_some_and(|catalog| catalog.entries.len() > 1);
+    // Only ordinary desktop connections use local preferences. A managed
+    // session, a toggle launcher and an SSH command own their initial selection.
+    let display_peer = (toggle.is_none() && matches!(viewer, Viewer::X11(_)))
+        .then(|| OUTBOUND_HISTORY_TARGET.with_borrow(Clone::clone))
+        .flatten()
+        .filter(|target| target.starts_with("relay:") || target.starts_with("lan:"));
+    let mut restore_display = display_peer
+        .as_deref()
+        .filter(|_| source_cycle_available)
+        .and_then(super::peer_history::last_display);
+    // On an older relay host a cycle request can explain the one-display
+    // grant. Leave all other single-source viewers untouched.
+    let relay_hint = display_peer
+        .as_deref()
+        .is_some_and(|peer| peer.starts_with("relay:"));
     let local_controller = toggle.filter(|toggle| !toggle.owns_shortcut());
     let fixed_control_geometry = viewer.managed_wayland_layout_generation().is_some();
     let managed_source_control =
@@ -3558,6 +3573,17 @@ fn viewer_loop(
             if external_cycle {
                 viewer.request_activation()?;
             }
+            // An explicit choice always wins, including on the first frame.
+            let explicit = selected_source.or_else(|| viewer.take_display_choice());
+            let saved = restore_display.take();
+            let selected_source = explicit.or_else(|| {
+                let name = saved.as_deref()?;
+                if external_cycle || events.contains(&ViewerEvent::CycleSource) {
+                    return None;
+                }
+                let catalog = state.catalog.lock().unwrap();
+                saved_display(catalog.as_ref()?, name)
+            });
             let next = deferred_selection.take().or_else(|| {
                 if selected_source.is_some()
                     || external_cycle
@@ -3943,6 +3969,28 @@ fn viewer_loop(
             }
             viewer.source_presented(presented_scope.1);
             viewer.enable_source_cycle(source_cycle_available);
+            if (source_cycle_available || relay_hint)
+                && local_controller.is_none()
+                && (!source_ready || switching)
+            {
+                let catalog = state.catalog.lock().unwrap().clone();
+                if let Some(catalog) = catalog.filter(|c| c.current.epoch == presented_scope.0) {
+                    viewer.update_display_menu(&catalog);
+                    // Store the confirmed label, never a transient source ID or
+                    // a request that failed before its first presentation.
+                    if switching
+                        && let Some(peer) = display_peer.as_deref()
+                        && let Some(entry) = catalog
+                            .entries
+                            .iter()
+                            .find(|e| e.id == catalog.current.source)
+                        && let Err(error) =
+                            super::peer_history::remember_display(peer, &entry.label)
+                    {
+                        eprintln!("jwm-remote: could not remember this display: {error}");
+                    }
+                }
+            }
             if (!source_ready || switching)
                 && let Some(toggle) = toggle
                 && !toggle.owns_shortcut()
@@ -4304,6 +4352,12 @@ fn write_input_batch(
     encode_input_batch_into(events, payload)?;
     writer.write_message(MessageKind::InputBatch, payload)?;
     Ok(())
+}
+
+fn saved_display(catalog: &SourceCatalog, label: &str) -> Option<super::source_session::SourceId> {
+    let mut matches = catalog.entries.iter().filter(|entry| entry.label == label);
+    let id = matches.next()?.id;
+    (matches.next().is_none() && id != catalog.current.source).then_some(id)
 }
 
 fn next_source(
@@ -9166,6 +9220,12 @@ pub(super) mod tests {
         };
         assert_eq!(next_source(&catalog, 3), Some((SourceId(42), "Two".into())));
         assert_eq!(next_source(&catalog, 2), None);
+        assert_eq!(saved_display(&catalog, "Two"), Some(SourceId(42)));
+        assert_eq!(saved_display(&catalog, "One"), None);
+        assert_eq!(saved_display(&catalog, "Unplugged"), None);
+        catalog.entries[0].label = "Two".into();
+        assert_eq!(saved_display(&catalog, "Two"), None);
+        catalog.entries[0].label = "One".into();
         catalog.current.source = SourceId(42);
         assert_eq!(next_source(&catalog, 3), Some((SourceId(9), "One".into())));
         catalog.entries.truncate(1);

@@ -275,6 +275,10 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
                 );
                 rows.len() - 1
             });
+        let displays = super::relay_cli::displays::available().then(|| {
+            rows.push("Shared displays…  |  Choose which screens this computer shares".to_owned());
+            rows.len() - 1
+        });
         let edit_quality = rows.len();
         if checked
             .iter()
@@ -321,6 +325,10 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             };
             if let Err(error) = result {
                 picker_ui::notice("Connection transfer failed", &error.to_string())?;
+            }
+        } else if Some(index) == displays {
+            if let Err(error) = super::relay_cli::displays::choose() {
+                picker_ui::notice("Could not change shared displays", &error.to_string())?;
             }
         } else if index == edit_quality {
             edit_saved_quality(&directory)?;

@@ -452,6 +452,22 @@ impl Viewer {
             Self::Wayland(v) => v.wayland_pointer_ready(sequence),
         }
     }
+    pub(super) fn update_display_menu(&mut self, catalog: &super::source_wire::SourceCatalog) {
+        match self {
+            Self::X11(viewer) => viewer.update_display_menu(catalog),
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(_) => {}
+        }
+    }
+
+    pub(super) fn take_display_choice(&mut self) -> Option<super::source_session::SourceId> {
+        match self {
+            Self::X11(viewer) => viewer.take_display_choice(),
+            #[cfg(feature = "remote-wayland")]
+            Self::Wayland(_) => None,
+        }
+    }
+
     pub(super) fn enable_source_cycle(&mut self, enabled: bool) {
         match self {
             Self::X11(v) => v.enable_source_cycle(enabled),

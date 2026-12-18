@@ -43,6 +43,9 @@ use super::usability::viewer_title;
 use super::viewer_backend::SeamlessInput;
 use super::{RemoteError, RemoteResult};
 
+#[path = "x11_display_menu.rs"]
+mod display_menu;
+
 const WM_CLASS: &[u8] = b"jwm-remote\0JwmRemote\0";
 /// Default base key of the Ctrl+Super grab-release shortcut.
 pub const DEFAULT_ESCAPE_KEY: &str = "F12";
@@ -759,6 +762,8 @@ pub struct Viewer {
     forward_input: bool,
     source_switching: bool,
     source_cycle_enabled: bool,
+    display_menu: Option<Box<display_menu::Menu>>,
+    display_choice: Option<super::source_session::SourceId>,
     clipboard_narrowing_enabled: bool,
     clipboard_shortcut: ViewerKeyboardState,
     switching_label: Option<String>,
@@ -1378,6 +1383,8 @@ impl Viewer {
             forward_input,
             source_switching: false,
             source_cycle_enabled: false,
+            display_menu: None,
+            display_choice: None,
             clipboard_narrowing_enabled: false,
             clipboard_shortcut: ViewerKeyboardState::default(),
             switching_label: None,
@@ -1504,6 +1511,7 @@ impl Viewer {
         self.disconnected = true;
         self.presented_geometry = None;
         self.source_cycle_enabled = false;
+        self.remove_display_menu();
         self.clipboard_enabled = false;
         self.clipboard_narrowing_enabled = false;
         self.clipboard_activity = None;
@@ -1898,6 +1906,9 @@ impl Viewer {
             self.keyboard
                 .flush_release(&mut result, self.forward_keyboard);
             self.clipboard_shortcut.flush_release(&mut result, false);
+            if self.display_menu_event(&event, &mut result)? {
+                continue;
+            }
             match event {
                 Event::Expose(event) if event.window == self.window => {
                     redraw |= event.count == 0;
@@ -2235,6 +2246,9 @@ impl Viewer {
                         .into());
                     }
                     self.escape_keycodes = escape_keycodes;
+                    if let Some(menu) = &mut self.display_menu {
+                        menu.refresh_keys(&self.conn)?;
+                    }
                     if self.toggle_keycodes.is_some() {
                         self.enable_toggle_shortcut()?;
                     }
@@ -2286,6 +2300,9 @@ impl Viewer {
             self.pending_resize = true;
         }
         self.pending_redraw |= redraw;
+        if !self.closed {
+            self.paint_display_menu();
+        }
         if self.closed {
             self.report_close(&mut result)?;
         }
@@ -2374,6 +2391,7 @@ impl Viewer {
             .chain(shortcut)
             .chain(presentation)
             .chain(self.click_edge_deadline)
+            .chain(self.display_menu.as_ref().and_then(|menu| menu.hide_at))
             .min()
     }
 
@@ -2442,6 +2460,10 @@ impl Viewer {
         self.seamless_suspended = true;
         self.keyboard = ViewerKeyboardState::default();
         self.held_buttons.clear();
+        if let Some(menu) = &mut self.display_menu {
+            menu.hide();
+            self.paint_display_menu();
+        }
         self.begin_source_switch(label);
         self.presented_geometry = None;
         // Never drop ownership of SHM slots or fences here. Obsolete copies

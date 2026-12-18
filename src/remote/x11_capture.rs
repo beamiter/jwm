@@ -5274,6 +5274,46 @@ pub(crate) fn open_display(display: Option<&str>) -> RemoteResult<(RustConnectio
     })
 }
 
+/// A snapshot for the host's local sharing controls. Never accept names or
+/// coordinates from the network to construct grants.
+#[derive(Debug, Clone)]
+pub struct ActiveMonitor {
+    pub name: String,
+    pub size: (u16, u16),
+    pub primary: bool,
+}
+
+pub fn active_monitors(display: Option<&str>) -> RemoteResult<Vec<ActiveMonitor>> {
+    let (conn, screen) = open_display(display)?;
+    let root = conn.setup().roots[screen].root;
+    let mut result = Vec::new();
+    for monitor in randr::get_monitors(&conn, root, true)?.reply()?.monitors {
+        if monitor.width == 0 || monitor.height == 0 {
+            continue;
+        }
+        let name = String::from_utf8(conn.get_atom_name(monitor.name)?.reply()?.name)?;
+        if name.is_empty()
+            || name.len() > super::source_wire::MAX_SOURCE_LABEL_LEN
+            || name.chars().any(char::is_control)
+            || result
+                .iter()
+                .any(|other: &ActiveMonitor| other.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(invalid_data("invalid or ambiguous RandR monitor name").into());
+        }
+        result.push(ActiveMonitor {
+            name,
+            size: (monitor.width, monitor.height),
+            primary: monitor.primary,
+        });
+    }
+    result.sort_by_key(|monitor| !monitor.primary);
+    if result.is_empty() {
+        return Err(invalid_data("no active RandR monitors to share").into());
+    }
+    Ok(result)
+}
+
 /// Check the display and the requested area, before the host starts listening.
 ///
 /// Capture is per-session, so without this a typo in `--monitor` -- or a

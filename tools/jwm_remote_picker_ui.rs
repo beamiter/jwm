@@ -1,13 +1,12 @@
 //! JWM's native Remote Control surface and OpenSSH prompts.
 
 use clap::ValueEnum as _;
-use jwm::backend::compositor_font::render_ui_text_to_rgba;
 use jwm::config::Config;
 use jwm::remote::RemoteResult;
 use jwm::remote::quality::StreamQuality;
+use jwm::remote::x11_canvas::Canvas;
 use std::io;
 use x11rb::connection::Connection;
-use x11rb::image::Image;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     AtomEnum, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, GrabMode, GrabStatus,
@@ -656,7 +655,7 @@ impl<'a> Dialog<'a> {
                         17,
                         146,
                         38,
-                        style.wash.unwrap_or(self.palette.field),
+                        Canvas::wash(self.palette.field, style.wash),
                     );
                     canvas.text(left + 12, 27, label, 15.0, style.ink, 132);
                 }
@@ -876,32 +875,7 @@ impl<'a> Dialog<'a> {
                 );
             }
         }
-        let mut image = Image::allocate_native(
-            self.width as u16,
-            self.height as u16,
-            self.depth,
-            self.conn.setup(),
-        )?;
-        let (pixels, _) = canvas.pixels.as_chunks::<3>();
-        for (index, pixel) in pixels.iter().enumerate() {
-            let color = self
-                .masks
-                .iter()
-                .zip(pixel)
-                .fold(0, |color, (mask, channel)| {
-                    let shift = mask.trailing_zeros();
-                    let max = mask >> shift;
-                    color | ((u32::from(*channel) * max / 255) << shift)
-                });
-            image.put_pixel(
-                (index % self.width) as u16,
-                (index / self.width) as u16,
-                color,
-            );
-        }
-        for cookie in image.put(&self.conn, self.window, self.gc, 0, 0)? {
-            cookie.check()?;
-        }
+        canvas.upload(&self.conn, self.window, self.gc, self.depth, self.masks)?;
         self.conn.flush()?;
         Ok(())
     }
@@ -1022,56 +996,6 @@ fn pop_secret(value: &mut String) {
                 .add(len)
                 .write_bytes(0, character.len_utf8())
         };
-    }
-}
-
-struct Canvas<'a> {
-    pixels: Vec<u8>,
-    width: usize,
-    height: usize,
-    font: &'a str,
-}
-impl<'a> Canvas<'a> {
-    fn new(width: usize, height: usize, color: [f32; 4], font: &'a str) -> Self {
-        let rgb = ShellPalette::ink8(color);
-        Self {
-            pixels: [rgb[0], rgb[1], rgb[2]].repeat(width * height),
-            width,
-            height,
-            font,
-        }
-    }
-    fn rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: [f32; 4]) {
-        let rgb = ShellPalette::ink8(color);
-        for row in y..(y + height).min(self.height) {
-            for column in x..(x + width).min(self.width) {
-                self.pixels[(row * self.width + column) * 3..][..3].copy_from_slice(&rgb[..3]);
-            }
-        }
-    }
-    fn text(
-        &mut self,
-        x: usize,
-        y: usize,
-        text: &str,
-        size: f32,
-        color: [f32; 4],
-        max_width: usize,
-    ) {
-        let (pixels, width, height) =
-            render_ui_text_to_rgba(text, self.font, size, ShellPalette::ink8(color));
-        let width = width as usize;
-        for row in 0..(height as usize).min(self.height.saturating_sub(y)) {
-            for column in 0..width.min(max_width).min(self.width.saturating_sub(x)) {
-                let source = &pixels[(row * width + column) * 4..][..4];
-                let target = &mut self.pixels[((y + row) * self.width + x + column) * 3..][..3];
-                for channel in 0..3 {
-                    target[channel] = ((u32::from(source[channel]) * u32::from(source[3])
-                        + u32::from(target[channel]) * (255 - u32::from(source[3])))
-                        / 255) as u8;
-                }
-            }
-        }
     }
 }
 

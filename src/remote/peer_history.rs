@@ -34,6 +34,9 @@ struct History {
 #[serde(deny_unknown_fields)]
 struct Entry {
     target: String,
+    // Used only in displays.json. Keep outbound.json readable by older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display: Option<String>,
     last_connected_unix: u64,
 }
 
@@ -133,6 +136,15 @@ impl Directory {
         let mut seen = std::collections::HashSet::new();
         for entry in &history.peers {
             validate_target(name, &entry.target)?;
+            if entry.display.is_some() != (name == "displays.json")
+                || entry.display.as_ref().is_some_and(|label| {
+                    label.is_empty()
+                        || label.len() > super::source_wire::MAX_SOURCE_LABEL_LEN
+                        || label.chars().any(char::is_control)
+                })
+            {
+                return Err(invalid("invalid display preference"));
+            }
             if !seen.insert(&entry.target) {
                 return Err(invalid("duplicate peer history target"));
             }
@@ -141,6 +153,16 @@ impl Directory {
     }
 
     fn record(&self, name: &str, target: String, timestamp: u64) -> io::Result<()> {
+        self.save_entry(name, target, timestamp, None)
+    }
+
+    fn save_entry(
+        &self,
+        name: &str,
+        target: String,
+        timestamp: u64,
+        display: Option<String>,
+    ) -> io::Result<()> {
         validate_target(name, &target)?;
         let mut peers = self.read(name)?;
         peers.retain(|entry| entry.target != target);
@@ -148,11 +170,17 @@ impl Directory {
             0,
             Entry {
                 target,
+                display,
                 last_connected_unix: timestamp,
             },
         );
         peers.truncate(MAX_PEERS);
-        let bytes = serde_json::to_vec(&History { version: 1, peers }).map_err(io::Error::other)?;
+        let mut history = History { version: 1, peers };
+        let mut bytes = serde_json::to_vec(&history).map_err(io::Error::other)?;
+        while name == "displays.json" && bytes.len() > MAX_BYTES && history.peers.len() > 1 {
+            history.peers.pop();
+            bytes = serde_json::to_vec(&history).map_err(io::Error::other)?;
+        }
         if bytes.len() > MAX_BYTES {
             return Err(invalid("peer history exceeds 64 KiB"));
         }
@@ -238,6 +266,26 @@ fn record(name: &str, target: String) -> io::Result<()> {
         .map_err(io::Error::other)?
         .as_secs();
     Directory::open(&history_path()?, true)?.record(name, target, timestamp)
+}
+
+pub(super) fn last_display(target: &str) -> Option<String> {
+    recent("displays.json")
+        .ok()?
+        .into_iter()
+        .find(|peer| peer.target == target)?
+        .display
+}
+
+pub(super) fn remember_display(target: &str, label: &str) -> io::Result<()> {
+    Directory::open(&history_path()?, true)?.save_entry(
+        "displays.json",
+        target.to_owned(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs(),
+        Some(label.to_owned()),
+    )
 }
 
 pub fn record_inbound(address: IpAddr) -> io::Result<()> {

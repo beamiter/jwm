@@ -29,7 +29,9 @@ use jwm::remote::usability::{
 use jwm::remote::viewer_backend::{SeamlessInput, ViewerBackend};
 use jwm::remote::window_position::WindowPosition;
 use jwm::remote::window_size::WindowSize;
-use jwm::remote::x11_capture::{CaptureArea, CaptureRegion, CaptureSource, ScalingPolicy};
+use jwm::remote::x11_capture::{
+    CaptureArea, CaptureRegion, CaptureSource, ScalingPolicy, active_monitors,
+};
 use jwm::remote::x11_viewer::DEFAULT_ESCAPE_KEY;
 use jwm::remote::{RemoteResult, messages::APPLICATION_VERSION, protocol::TRANSPORT_VERSION};
 use std::path::{Path, PathBuf};
@@ -449,6 +451,12 @@ enum Command {
         /// width. Re-resolved by name when the layout changes.
         #[arg(long, value_name = "NAME", conflicts_with = "region", value_parser = parse_monitor)]
         monitor: Option<String>,
+
+        /// Share every active X11 monitor separately and the combined desktop.
+        /// Starts on the primary display unless --monitor specifies another.
+        /// Discovers the displays each time the host starts.
+        #[arg(long, conflicts_with_all = ["window", "region", "share_monitor", "share_region", "share_root", "wayland_select"])]
+        share_all_monitors: bool,
 
         /// View one opaque X11 window instance; requires --once, without input or clipboard.
         #[arg(long, value_name = "XID", value_parser = parse_window_id, conflicts_with_all = ["monitor", "region", "share_monitor", "share_region", "share_root", "allow_input", "allow_clipboard"], requires = "once")]
@@ -1729,6 +1737,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             capture_source,
             scaling,
             monitor,
+            share_all_monitors,
             window,
             shares,
             region,
@@ -1784,13 +1793,23 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
                 && !fixed_jpeg_quality;
             let jpeg_quality = jpeg_quality.unwrap_or(85);
             let jpeg_quality_floor = resolve_quality_floor(jpeg_quality, jpeg_quality_floor)?;
-            let capture_area = match (window, monitor, region) {
+            let mut capture_area = match (window, monitor, region) {
                 (Some(id), _, _) => CaptureArea::Window(id),
                 (None, Some(name), _) => CaptureArea::Monitor(name),
                 (None, None, Some(region)) => CaptureArea::Region(region),
                 (None, None, None) => CaptureArea::Root,
             };
-            let shared_sources = shares.areas(&capture_area)?;
+            let shared_sources = if share_all_monitors {
+                let monitors = active_monitors(display.as_deref())?;
+                let (initial, others) = all_monitor_grants(
+                    &capture_area,
+                    monitors.into_iter().map(|m| m.name).collect(),
+                )?;
+                capture_area = initial;
+                others
+            } else {
+                shares.areas(&capture_area)?
+            };
             run_host_with_video_codecs(
                 HostOptions {
                     max_control_duration: max_wayland_control_duration.unwrap_or_default(),
@@ -1926,6 +1945,29 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             })
         }
     }
+}
+
+fn all_monitor_grants(
+    initial: &CaptureArea,
+    mut names: Vec<String>,
+) -> RemoteResult<(CaptureArea, Vec<CaptureArea>)> {
+    if names.is_empty() || names.len() >= jwm::remote::source_session::MAX_GRANTED_SOURCES {
+        return Err(profile_error("share all requires 1–31 active monitors").into());
+    }
+    let first = match initial {
+        CaptureArea::Root => 0,
+        CaptureArea::Monitor(name) => names
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(name))
+            .ok_or_else(|| profile_error(&format!("initial monitor {name:?} is unavailable")))?,
+        _ => return Err(profile_error("share all requires a desktop or monitor").into()),
+    };
+    let initial = CaptureArea::Monitor(names.remove(first));
+    let mut others: Vec<_> = names.into_iter().map(CaptureArea::Monitor).collect();
+    if !others.is_empty() {
+        others.push(CaptureArea::Root);
+    }
+    Ok((initial, others))
 }
 
 /// The display a host shares: as given, else DISPLAY, else -- and always for
@@ -3183,6 +3225,46 @@ mod tests {
         .unwrap()
         .command;
         assert!(run(command).is_err());
+    }
+
+    #[test]
+    fn all_monitors_requires_opt_in_and_respects_the_initial_display() {
+        let primary = CaptureArea::Monitor("eDP-1".into());
+        let external = CaptureArea::Monitor("DP-2".into());
+        let names = || vec!["eDP-1".to_string(), "DP-2".to_string()];
+        assert_eq!(
+            all_monitor_grants(&CaptureArea::Root, names()).unwrap(),
+            (primary.clone(), vec![external.clone(), CaptureArea::Root])
+        );
+        assert_eq!(
+            all_monitor_grants(&external, names()).unwrap(),
+            (external.clone(), vec![primary.clone(), CaptureArea::Root])
+        );
+        assert_eq!(
+            all_monitor_grants(&CaptureArea::Root, vec!["eDP-1".into()]).unwrap(),
+            (primary, vec![])
+        );
+        assert!(all_monitor_grants(&external, vec!["eDP-1".into()]).is_err());
+        assert!(all_monitor_grants(&CaptureArea::Root, vec![]).is_err());
+        assert!(all_monitor_grants(&CaptureArea::Root, vec!["DP".into(); 32]).is_err());
+        for option in [
+            "--share-root",
+            "--window=123",
+            "--region=800x600+0+0",
+            "--share-monitor=DP-2",
+            "--wayland-select",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "jwm-remote",
+                    "host",
+                    "--once",
+                    "--share-all-monitors",
+                    option
+                ])
+                .is_err()
+            );
+        }
     }
 
     #[test]

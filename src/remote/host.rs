@@ -2356,11 +2356,16 @@ fn host_source_grants(options: &HostOptions) -> RemoteResult<Vec<(SourceId, Capt
     Ok(grants)
 }
 
-fn source_label(area: &CaptureArea) -> String {
+fn source_label(area: &CaptureArea, monitors: &[super::x11_capture::ActiveMonitor]) -> String {
     match area {
         CaptureArea::Root => "Whole desktop".into(),
         CaptureArea::Window(_) => "Authorized application window".into(),
-        CaptureArea::Monitor(name) => name.clone(),
+        CaptureArea::Monitor(name) => monitors
+            .iter()
+            .find(|monitor| monitor.name.eq_ignore_ascii_case(name))
+            .map(|monitor| format!("{name} · {}×{}", monitor.size.0, monitor.size.1))
+            .filter(|label| label.len() <= super::source_wire::MAX_SOURCE_LABEL_LEN)
+            .unwrap_or_else(|| name.clone()),
         CaptureArea::Region(region) => format!(
             "{}x{}{:+}{:+}",
             region.width, region.height, region.x, region.y
@@ -4117,6 +4122,17 @@ fn serve_authenticated_with_video_policy(
                 .map(|(id, area)| (id, SourceGrant::X11(area)))
                 .collect::<Vec<_>>(),
         };
+        // Descriptive text only. Source selection still uses the immutable
+        // IDs, and input always uses the validated, live capture geometry.
+        let monitors = if grants.len() > 1
+            && grants
+                .iter()
+                .any(|(_, grant)| matches!(grant, SourceGrant::X11(CaptureArea::Monitor(_))))
+        {
+            super::x11_capture::active_monitors(options.display.as_deref()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let catalog = SourceCatalog {
             current: SourceVersion {
                 source: SourceId(1),
@@ -4131,7 +4147,7 @@ fn serve_authenticated_with_video_policy(
                             "Authorized Wayland surface".into()
                         }
                         SourceGrant::Wayland => format!("Authorized Wayland window {}", id.0),
-                        SourceGrant::X11(area) => source_label(area),
+                        SourceGrant::X11(area) => source_label(area, &monitors),
                     },
                 })
                 .collect(),

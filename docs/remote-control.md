@@ -1541,6 +1541,49 @@ belonging to no extension this connection selected cannot have cost a
 notification it depends on, so those are tolerated in a run of eight before the
 session distrusts its caches wholesale.
 
+### Multiple displays over a relay
+
+On the computer being shared, open **Remote Control → Shared displays**.
+This entry is available for the relay service created by `jwm-remote autostart
+install`. Choose **Only** for a single monitor, **Whole desktop** for one
+combined view, or **All displays** to switch between monitors and the combined
+view. Review the scope and the helper path, then choose **Apply**. This
+restarts a running host and disconnects its viewer. A stopped service stays
+stopped. The picker preserves relay, key, input and clipboard settings. It
+declines custom units, pinned X displays, regions and application grants.
+
+For a new enrolled X11 host, enable individual and combined views with
+
+```sh
+jwm-remote autostart install --allow-input --share-all-monitors
+```
+
+For a manually managed X11 host, add `--share-all-monitors` to the existing
+`jwm-remote host` command and restart the host. This explicitly shares **all**
+active RandR monitors, up to 31, plus the entire root when multiple monitors
+are present. The host starts with the primary or first monitor. An optional
+`--monitor NAME` chooses a different initial display and must be available.
+Do not combine automatic discovery with manual extra grants. The catalog is
+fixed at host startup. Restart the host after attaching or removing displays.
+Whole desktop includes every screen in the root. Use a single named grant
+to restrict access. No change to a relay server is needed.
+
+In a standalone X11 viewer, move to the **top center** edge and click
+**Displays**. Choose a row or use ↑ and ↓ followed by Enter. Esc dismisses
+the menu. **Super+Shift+R** cycles views in the focused window. Switching
+releases held input and waits for the selected image. Click the image to
+resume control. On a relay sharing only one view, the shortcut shows a hint.
+A host that already offers several sources works with the new menu even
+when it supplies names without resolutions.
+
+Ordinary LAN and relay viewers remember the last successfully presented
+choice per endpoint, including the relay routing ID. The private file is
+`displays.json` in the peer history directory. A new connection first
+presents the host default, then selects the remembered label only if it
+matches exactly one current grant. A missing or ambiguous label leaves the
+default in place. SSH, toggle and managed sessions retain their own selection
+policies. The menu and preferences never grant additional screens.
+
 ### Switching among explicitly granted sources
 
 Application protocol v11 adds a host-authored source catalog and in-session
@@ -2645,6 +2688,8 @@ still require separate acceptance evidence.
 
 ## Remote Control Hub
 
+See [Multiple displays](#multiple-displays-over-a-relay) to share or switch screens.
+
 Press **Alt+R**, type **Remote Control** and open the application. You can also
 open it from JWM's Shell Hub (`Alt+F10`, then `R`) or run
 `jwm-remote pick` in an X11 graphical session. Search or select a saved or recently
@@ -2758,8 +2803,8 @@ jwm-remote profile save office --replace -- ssh user@office --monitor DP-0 --fps
 jwm-remote profile run office --view-only --no-clipboard
 ```
 
-Run-time profile overrides can only reduce permissions. Direct and relayed connections cannot
-change a separately running host's monitor or quality. Profiles can reapply an
+Run-time profile overrides can only reduce permissions. Direct and relayed viewers can select only displays already shared by the host.
+They cannot edit the running host’s capture policy or encoder settings. Profiles can reapply an
 explicitly saved startup size and best-effort position; they do not reconnect
 automatically. Extra source grants are not
 stored: saving an SSH command with any `--share-monitor`, `--share-region`, or
@@ -2819,7 +2864,8 @@ is created. Only an accepted position receives a user-position WM hint; fallback
 does not force a saved position. No-position behavior and the existing size-only
 behavior remain unchanged. Position is saved only by explicit `profile save`,
 never observed or updated when the user moves a window. It is never sent to the
-SSH host. Last-source and automatic session-state restoration remain deferred.
+SSH host. [Remembered displays](#multiple-displays-over-a-relay) live outside the profile.
+A profile never restores a running session.
 
 The version-1 JSON schema rejects unknown fields and missing permission booleans.
 Names are 1–64 ASCII letters, digits, hyphens or underscores. The dedicated directory
