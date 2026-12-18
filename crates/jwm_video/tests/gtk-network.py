@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
    try:pending.extend(node[i] for i in range(min(node.childCount,100)))
    except Exception:pass
   return [node for node in found if node.get_process_id()==process.pid]
- def wait(predicate):
+ def wait(predicate, *, stage=None, watched=()):
   deadline=time.monotonic()+12
   while time.monotonic()<deadline:
    assert process.poll() is None,'Video exited early'
@@ -67,13 +67,35 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
     if result:return result
    except GLib.Error:pass
    time.sleep(.02)
-  log.flush();log.seek(0);raise AssertionError('Network UI timeout '+str([(n.getRoleName(),n.name) for n in nodes() if n.name][-25:])+'\n'+log.read())
+  receipt = {'stage': stage, 'controls': {name: [] for name in watched}}
+  try:
+   observed = nodes()
+  except Exception as error:
+   observed = []
+   receipt['tree_error'] = type(error).__name__
+  for node in observed:
+   try:
+    name=node.name
+    if name not in receipt['controls'] or len(receipt['controls'][name])>=8:continue
+    state=node.getState()
+    receipt['controls'][name].append({'role':node.getRoleName(),'sensitive':state.contains(pyatspi.STATE_SENSITIVE),'showing':state.contains(pyatspi.STATE_SHOWING),'enabled':state.contains(pyatspi.STATE_ENABLED)})
+   except Exception:
+    receipt['unreadable_nodes'] = receipt.get('unreadable_nodes', 0)+1
+  if stage is not None:
+   print('NETWORK_UI_TIMEOUT '+json.dumps(receipt,sort_keys=True),flush=True)
+  tail=[]
+  for node in observed:
+   try:
+    if node.name:tail.append((node.getRoleName(),node.name))
+   except Exception:pass
+  log.flush();log.seek(0);raise AssertionError('Network UI timeout '+str(tail[-25:])+'\n'+log.read())
  def button(name):return next((n for n in nodes() if n.getRoleName()=='push button' and n.name==name),None)
- def click(name):assert wait(lambda:button(name)).queryAction().doAction(0)
+ def click(name):assert wait(lambda:button(name),stage='find control for click',watched=(name,)).queryAction().doAction(0)
+ local_controls = ('Enqueue videos…', 'Restore queue', 'Load subtitles…')
  def local_controls_disabled():
   # A transport notification can precede GTK's next controls update.
   # Sample a single accessible tree and require all three controls together.
-  required = {'Enqueue videos…', 'Restore queue', 'Load subtitles…'}
+  required = set(local_controls)
   controls = {n.name: n for n in nodes() if n.getRoleName() == 'push button' and n.name in required}
   if controls.keys() != required:
    return False
@@ -95,7 +117,7 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   wait(lambda:button('Open URL…'));open_dialog(base+'/video.mp4');time.sleep(.2);assert not (root/'requests.jsonl').exists(),'typing caused a fetch';subprocess.run(['xdotool','key','Escape'],check=True);wait(lambda:not windows('^Open network video$'));assert not (root/'requests.jsonl').exists()
   open_dialog('file:///etc/passwd');subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:any('Use HTTP(S)' in n.name for n in nodes()));assert not (root/'requests.jsonl').exists();subprocess.run(['xdotool','key','Escape'],check=True)
   open_url(base+'/video.mp4');wait(lambda:value('PlaybackStatus')=='Playing' and value('CanSeek'));assert value('Metadata')['xesam:url']==base+'/video.mp4';call(interface,'Pause');wait(lambda:value('PlaybackStatus')=='Paused');wait(lambda:pixels('red')>20_000)
-  wait(local_controls_disabled)
+  wait(local_controls_disabled,stage='local controls disabled during HTTP playback',watched=local_controls)
   track=value('Metadata')['mpris:trackid'];call(interface,'SetPosition',GLib.Variant('(ox)',(track,8_000_000)));wait(lambda:abs(value('Position')-8_000_000)<100_000);wait(lambda:pixels('blue')>20_000)
   open_url(base+'/live.ts');wait(lambda:value('PlaybackStatus')=='Playing' and any('Length unavailable' in n.name and 'Not seekable' in n.name for n in nodes()));assert not value('CanSeek') and 'mpris:length' not in value('Metadata')
   click('Cancel network video');wait(lambda:value('PlaybackStatus')=='Stopped')
