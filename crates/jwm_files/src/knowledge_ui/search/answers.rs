@@ -277,7 +277,9 @@ fn open_with_mode(
             Request::Answer(hit) => hit,
             Request::Suggest(_) => None,
         };
-        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<StreamEvent>::new()));
+        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
+            StreamEvent,
+        >::new()));
         let live_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
         live_card.add_css_class("jwm-knowledge-answer-card");
         let live_text = paragraph("");
@@ -361,11 +363,7 @@ fn open_with_mode(
                             evidence.set_widget_name("jwm-knowledge-answer-checked-sources");
                             let entries = gtk::Box::new(gtk::Orientation::Vertical, 10);
                             append_numbered_passages(
-                                &entries,
-                                space,
-                                passages,
-                                &view_weak,
-                                &cancel_ui,
+                                &entries, space, passages, &view_weak, &cancel_ui,
                             );
                             evidence.set_child(Some(&entries));
                             body.append(&evidence);
@@ -384,11 +382,7 @@ fn open_with_mode(
                             && !passages.is_empty()
                         {
                             append_numbered_passages(
-                                &body,
-                                space,
-                                passages,
-                                &view_weak,
-                                &cancel_ui,
+                                &body, space, passages, &view_weak, &cancel_ui,
                             );
                         }
                         return glib::ControlFlow::Break;
@@ -747,8 +741,9 @@ fn run_streaming_synthesis(
         push_stream(
             queue,
             StreamEvent::Error {
-                message: "尚未配置本机生成模型，请点击右上角「AI 设置…」扫描并选择本地 Ollama 模型。"
-                    .into(),
+                message:
+                    "尚未配置本机生成模型，请点击右上角「AI 设置…」扫描并选择本地 Ollama 模型。"
+                        .into(),
                 passages,
             },
         );
@@ -1082,7 +1077,13 @@ fn append_claim(
     }
     card.append(&label);
     for citation in claim.citations() {
-        append_reference(&card, space, Reference::Quote(citation.clone()), view, cancel);
+        append_reference(
+            &card,
+            space,
+            Reference::Quote(citation.clone()),
+            view,
+            cancel,
+        );
     }
     body.append(&card);
 }

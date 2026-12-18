@@ -4,8 +4,7 @@ use super::scroll;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
-    code_workspace,
-    local_source,
+    code_workspace, local_source,
     store::{SpaceId, Store},
     text_workspace::{self, OpenText},
 };
@@ -412,10 +411,12 @@ impl Pane {
             2 => "128%",
             _ => "100%",
         };
-        self.prose_smaller
-            .set_tooltip_text(Some(&format!("缩小阅读字号（当前 {pct}，Ctrl+- / Ctrl+0 重置）")));
-        self.prose_larger
-            .set_tooltip_text(Some(&format!("放大阅读字号（当前 {pct}，Ctrl++ / Ctrl+0 重置）")));
+        self.prose_smaller.set_tooltip_text(Some(&format!(
+            "缩小阅读字号（当前 {pct}，Ctrl+- / Ctrl+0 重置）"
+        )));
+        self.prose_larger.set_tooltip_text(Some(&format!(
+            "放大阅读字号（当前 {pct}，Ctrl++ / Ctrl+0 重置）"
+        )));
     }
 
     pub(super) fn clear(&self) {
@@ -480,7 +481,8 @@ impl Pane {
         let Some((_, _, text)) = current.as_ref() else {
             return;
         };
-        if let Some(markup) = jwm_markdown::advanced_pango_markup(text, MAX_PREVIEW_BYTES, |_| false)
+        if let Some(markup) =
+            jwm_markdown::advanced_pango_markup(text, MAX_PREVIEW_BYTES, |_| false)
         {
             self.preview_label.set_markup(&markup);
         } else {
@@ -540,8 +542,7 @@ impl Pane {
                 let relative = path_for_save
                     .strip_prefix(&root.path)
                     .map_err(|_| "无法解析来源相对路径。".to_owned())?;
-                let root_id =
-                    local_source::root_identity(&root.path).map_err(|e| e.to_string())?;
+                let root_id = local_source::root_identity(&root.path).map_err(|e| e.to_string())?;
                 let live = local_source::read_text(
                     &root.path,
                     root_id,
@@ -586,7 +587,8 @@ impl Pane {
                     pane.heading_offsets.borrow_mut().clear();
                     super::clear_rows(&pane.headings);
                     pane.install_outline(next_outline);
-                    pane.editor_status.set_text("已原子保存并同步更新预览与目录。");
+                    pane.editor_status
+                        .set_text("已原子保存并同步更新预览与目录。");
                 }
                 Ok(Err(message)) => pane.editor_status.set_text(&message),
                 Err(_) => pane.editor_status.set_text("保存任务异常中断。"),
