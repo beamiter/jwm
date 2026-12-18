@@ -16,7 +16,10 @@ pub struct Labels {
     pub search: &'static str,
     pub placeholder: &'static str,
     pub empty: &'static str,
-    pub count: fn(usize) -> String,
+    pub clear: &'static str,
+    pub close: &'static str,
+    /// One-based selected position and filtered count, both zero when empty.
+    pub count: fn(usize, usize) -> String,
     pub hints: &'static [(&'static str, &'static str)],
 }
 
@@ -72,6 +75,7 @@ impl Palette {
         header.append(&title);
         let count = gtk::Label::new(None);
         count.add_css_class("jwm-palette-count");
+        count.set_widget_name("jwm-palette-position");
         header.append(&count);
         root.append(&header);
         root.append(&search);
@@ -80,8 +84,26 @@ impl Palette {
         list.add_css_class("jwm-palette-list");
         list.set_selection_mode(gtk::SelectionMode::Single);
         list.set_activate_on_single_click(true);
-        let empty = gtk::Label::new(Some(labels.empty));
+        let empty = gtk::Box::new(gtk::Orientation::Vertical, 10);
         empty.add_css_class("jwm-palette-empty");
+        empty.set_valign(gtk::Align::Center);
+        let message = gtk::Label::new(Some(labels.empty));
+        message.set_wrap(true);
+        message.set_justify(gtk::Justification::Center);
+        empty.append(&message);
+        let clear = gtk::Button::with_label(labels.clear);
+        clear.set_widget_name("jwm-palette-clear");
+        clear.add_css_class("jwm-palette-clear");
+        clear.set_halign(gtk::Align::Center);
+        clear.connect_clicked({
+            let search = search.downgrade();
+            move |_| {
+                if let Some(search) = search.upgrade() {
+                    clear_search(&search);
+                }
+            }
+        });
+        empty.append(&clear);
 
         let scroll = gtk::ScrolledWindow::builder()
             .vexpand(true)
@@ -91,12 +113,15 @@ impl Palette {
         root.append(&scroll);
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         footer.add_css_class("jwm-palette-footer");
+        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let recovery = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         for &(key, action) in labels.hints {
-            footer.append(&keycap(key));
-            let text = gtk::Label::new(Some(action));
-            text.set_margin_end(8);
-            footer.append(&text);
+            append_hint(&navigation, key, action);
         }
+        append_hint(&recovery, "Ctrl+U", labels.clear);
+        footer.append(&navigation);
+        footer.append(&recovery);
+        append_hint(&footer, "Esc", labels.close);
         root.append(&footer);
 
         let catalog = Rc::new(catalog);
@@ -108,7 +133,20 @@ impl Palette {
             .collect();
         let visible = Rc::new(RefCell::new(Vec::<usize>::new()));
         let adjustment = scroll.vadjustment();
+        list.connect_row_selected({
+            let count = count.clone();
+            let visible = visible.clone();
+            move |_, row| {
+                if let Some(index) = row.and_then(|row| usize::try_from(row.index()).ok()) {
+                    let total = visible.borrow().len();
+                    if index < total {
+                        count.set_text(&(labels.count)(index + 1, total));
+                    }
+                }
+            }
+        });
         let refresh = {
+            let clear = clear.clone();
             let visible = visible.clone();
             let list = list.downgrade();
             let catalog = catalog.clone();
@@ -131,9 +169,16 @@ impl Palette {
                 let total = visible.borrow().len();
                 // A permanently attached placeholder can appear in the AT-SPI
                 // tree even when the list contains matches.
+                let can_clear = total == 0 && !query.is_empty() && !catalog.is_empty();
+                navigation.set_visible(total != 0);
+                recovery.set_visible(can_clear);
+                clear.set_visible(can_clear);
                 list.set_placeholder((total == 0).then_some(&empty));
-                count.set_text(&(labels.count)(total));
-                list.select_row(list.row_at_index(0).as_ref());
+                if total == 0 {
+                    count.set_text(&(labels.count)(0, 0));
+                } else {
+                    list.select_row(list.row_at_index(0).as_ref());
+                }
                 adjustment.set_value(adjustment.lower());
             }
         };
@@ -169,15 +214,56 @@ impl Palette {
             }
         });
         list.connect_row_activated(move |_, row| activate(row));
-        bind_navigation(window, &search, &list, adjustment);
+        bind_navigation(window, &search, &list, &clear, adjustment);
         Self { root, search, list }
     }
+}
+
+fn clear_search(search: &gtk::SearchEntry) {
+    search.grab_focus();
+    search.set_text("");
+}
+
+/// Arm the clear button only while its own empty state has keyboard focus.
+fn bind_clear_release(
+    keys: &gtk::EventControllerKey,
+    window: &gtk::Window,
+    clear: &gtk::Button,
+) -> Rc<Cell<Option<u32>>> {
+    // Keep the empty result in place until release so repeated Enter
+    // cannot run the first command that a successful clear restores.
+    let pending_clear = Rc::new(Cell::new(None::<u32>));
+    keys.connect_key_released({
+        let pending = pending_clear.clone();
+        let clear = clear.downgrade();
+        move |_, _, code, _| {
+            if pending.get() == Some(code) {
+                pending.set(None);
+                if let Some(clear) = clear.upgrade()
+                    && clear.is_mapped()
+                    && clear.has_focus()
+                {
+                    clear.emit_clicked();
+                }
+            }
+        }
+    });
+    window.connect_is_active_notify({
+        let pending = pending_clear.clone();
+        move |window| {
+            if !window.is_active() {
+                pending.set(None);
+            }
+        }
+    });
+    pending_clear
 }
 
 fn bind_navigation(
     window: &gtk::Window,
     search: &gtk::SearchEntry,
     list: &gtk::ListBox,
+    clear: &gtk::Button,
     adjustment: gtk::Adjustment,
 ) {
     // The input method owns candidate navigation and confirmation.
@@ -210,11 +296,16 @@ fn bind_navigation(
     });
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let pending_clear = bind_clear_release(&keys, window, clear);
     keys.connect_key_pressed({
         let window = window.downgrade();
         let search = search.downgrade();
         let list = list.downgrade();
-        move |_, key, _, modifiers| {
+        let clear = clear.downgrade();
+        move |_, key, code, modifiers| {
+            if pending_clear.get() == Some(code) {
+                return glib::Propagation::Stop;
+            }
             let Some(search) = search.upgrade() else {
                 return glib::Propagation::Proceed;
             };
@@ -223,9 +314,31 @@ fn bind_navigation(
             }
             let mods = modifiers & gtk::accelerator_get_default_mod_mask();
             if key == gdk::Key::u && mods == gdk::ModifierType::CONTROL_MASK {
-                search.set_text("");
-                search.grab_focus();
+                clear_search(&search);
                 return glib::Propagation::Stop;
+            }
+            if let Some(clear) = clear.upgrade().filter(|button| button.is_mapped()) {
+                // Enter in the search field is deliberately inert with no
+                // matches. Only an explicitly focused recovery button acts.
+                if clear.has_focus()
+                    && mods.is_empty()
+                    && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                {
+                    pending_clear.set(Some(code));
+                    return glib::Propagation::Stop;
+                }
+                if key == gdk::Key::Tab && mods.is_empty() && search.focus_child().is_some() {
+                    clear.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab)
+                    && mods == gdk::ModifierType::SHIFT_MASK
+                    && clear.has_focus()
+                {
+                    search.grab_focus();
+                    search.set_position(-1);
+                    return glib::Propagation::Stop;
+                }
             }
             if !mods.is_empty() {
                 return glib::Propagation::Proceed;
@@ -239,6 +352,22 @@ fn bind_navigation(
             let delta = match key {
                 gdk::Key::Return | gdk::Key::KP_Enter => {
                     search.emit_activate();
+                    return glib::Propagation::Stop;
+                }
+                // Home and End remain native caret keys while editing text.
+                gdk::Key::Home | gdk::Key::End if search.text().is_empty() => {
+                    if let Some(list) = list.upgrade() {
+                        let row = if key == gdk::Key::Home {
+                            list.row_at_index(0)
+                        } else {
+                            list.last_child().and_downcast::<gtk::ListBoxRow>()
+                        };
+                        if let Some(row) = row {
+                            list.select_row(Some(&row));
+                            reveal(&row, &list, &adjustment);
+                            search.grab_focus();
+                        }
+                    }
                     return glib::Propagation::Stop;
                 }
                 gdk::Key::Up | gdk::Key::Page_Up => -1,
@@ -288,6 +417,13 @@ fn reveal(row: &gtk::ListBoxRow, list: &gtk::ListBox, adjustment: &gtk::Adjustme
         let top = f64::from(bounds.y());
         adjustment.clamp_page(top, top + f64::from(bounds.height()));
     }
+}
+
+fn append_hint(group: &gtk::Box, key: &str, action: &str) {
+    group.append(&keycap(key));
+    let label = gtk::Label::new(Some(action));
+    label.set_margin_end(8);
+    group.append(&label);
 }
 
 fn keycap(key: &str) -> gtk::Label {
@@ -397,14 +533,14 @@ pub fn present_with_icons<Id: Copy + 'static>(
             search: "Search commands",
             placeholder: "Type a command or shortcut…",
             empty: "No matching commands",
-            count: |n| {
-                if n == 1 {
-                    "1 result".into()
-                } else {
-                    format!("{n} results")
-                }
+            clear: "Clear search",
+            close: "Close",
+            count: |position, total| match total {
+                0 => "0 results".into(),
+                1 => "1 result".into(),
+                _ => format!("{position} of {total}"),
             },
-            hints: &[("↑ ↓", "Select"), ("Enter", "Run"), ("Esc", "Close")],
+            hints: &[("↑ ↓", "Select"), ("Enter", "Run")],
         },
         commands,
         matching,

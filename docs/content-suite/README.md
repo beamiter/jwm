@@ -10,7 +10,9 @@
 
 Files、Knowledge、Music 和 Video 使用同一套 [GTK 命令面板](../../crates/jwm_content_ui/src/lib.rs)。
 按 **Ctrl+K** 打开后，用方向键或 **Page Up / Page Down** 选择结果，继续输入即可缩小范围。
-**Ctrl+U** 清空搜索，**Esc** 关闭面板。单击和回车执行同一条命令，没有匹配项时回车保持面板打开。
+右上角显示当前选项和结果总数。搜索框为空时，按 **Home / End** 跳到列表首尾。有文字时，这两个键移动输入光标。
+没有匹配项时，按 **Ctrl+U** 或点击“清空搜索”恢复列表。也可以按 **Tab** 选中按钮，松开 **Enter** 后焦点回到搜索框。
+直接在无匹配项的搜索框按 **Enter** 会保持面板打开。按 **Esc** 关闭面板。
 
 Files 和 Knowledge 保留中英文模糊搜索、标签页、位置和资料跳转。Music 和 Video 只提供当前可用的操作，执行前再次检查控件状态。
 Notes 和 Image Viewer 继续使用 Cairo 控件。

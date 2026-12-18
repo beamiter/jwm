@@ -23,9 +23,16 @@ English term, or type a displayed shortcut such as `Alt+P` to find its action.
 An exact shortcut match comes first.
 
 Use **↑/↓** or **Page Up/Page Down** to select a result and keep typing to
-refine the query. **Ctrl+U** clears the search. Click a row or press **Enter**
-to run it. With no results, **Enter** leaves the palette open. **Esc** returns
-to the browser without executing a command.
+refine the query. The header tracks the selection and result count.
+With an empty search, **Home** and **End** jump to the first and last results.
+With text in the search field, they move the caret. Click a result or press
+**Enter** to run it.
+
+With no matches, **Enter** in the search field leaves the palette open.
+Click **清空搜索**, press **Ctrl+U**, or use **Tab** followed by **Enter** on
+the clear button. The full list returns with the first row selected and
+the search field ready to type. **Shift+Tab** returns from the button
+without clearing. **Esc** returns to the browser without running a command.
 
 ## Local names and confirmations
 

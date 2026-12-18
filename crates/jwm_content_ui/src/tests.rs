@@ -24,7 +24,9 @@ fn palette_preserves_typed_identity_after_reordering_and_empty_results() {
                 search: "Search commands",
                 placeholder: "Filter",
                 empty: "No matching commands",
-                count: |n| n.to_string(),
+                clear: "Clear search",
+                close: "Close",
+                count: |position, total| format!("{position}/{total}"),
                 hints: &[("Enter", "Run")],
             },
             vec![
@@ -61,20 +63,44 @@ fn palette_preserves_typed_identity_after_reordering_and_empty_results() {
         window.set_child(Some(&palette.root));
         window.present();
         let list = &palette.list;
+        let position = palette
+            .root
+            .first_child()
+            .unwrap()
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(position.text(), "1/2");
         let open = list.row_at_index(1).unwrap();
         for query in ["open", "打开", "Ctrl+O"] {
             palette.search.set_text(query);
             assert_eq!(list.selected_row().as_ref(), Some(&open));
             assert_eq!(open.index(), 0);
         }
+        assert_eq!(position.text(), "1/1");
         palette.search.set_text("no match");
+        assert_eq!(position.text(), "0/0");
         palette.search.emit_activate();
         assert!(calls.borrow().is_empty());
         assert!(window.is_visible());
-        palette.search.set_text("");
+        let clear = list
+            .first_child()
+            .unwrap()
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert_eq!(clear.label().as_deref(), Some("Clear search"));
+        clear.emit_clicked();
+        assert!(palette.search.text().is_empty());
+        assert!(calls.borrow().is_empty());
+        assert!(!clear.is_mapped());
+        assert_eq!(position.text(), "1/2");
         assert_eq!(open.index(), 1);
         assert_eq!(list.selected_row().unwrap().index(), 0);
         list.select_row(Some(&open));
+        assert_eq!(position.text(), "2/2");
         if keyboard {
             palette.search.emit_activate();
         } else {

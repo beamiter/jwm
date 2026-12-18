@@ -157,6 +157,28 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
             || palette.is_active() && search_focused(),
             "palette search focused",
         );
+        let last_index = palette_list.observe_children().n_items() as i32 - 1;
+        assert!(last_index > 1);
+        key(&["End"]);
+        until(
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() == last_index)
+            },
+            "End selects the final command",
+        );
+        assert!(search_focused());
+        key(&["Home"]);
+        until(
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() == 0)
+            },
+            "Home selects the first command",
+        );
+        assert!(search_focused());
         key(&["Page_Down"]);
         until(
             || {
@@ -348,6 +370,78 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
                         .is_some_and(|row| row.index() == 0)
             },
             "Ctrl+U restores commands after an empty result",
+        );
+        key(&["z", "z", "z", "z", "z", "z", "z", "z"]);
+        until(
+            || search.text() == "zzzzzzzz" && palette_list.row_at_index(0).is_none(),
+            "second unmatched query exposes explicit recovery",
+        );
+        key(&["Home"]);
+        until(|| search.position() == 0, "Home edits a nonempty query");
+        key(&["End"]);
+        until(|| search.position() == 8, "End edits a nonempty query");
+        assert_eq!(search.text(), "zzzzzzzz");
+        let clear: gtk::Button = named(palette.upcast_ref(), "jwm-palette-clear");
+        until(
+            || clear.is_mapped() && clear.is_sensitive(),
+            "clear action available",
+        );
+        key(&["Tab"]);
+        until(
+            || clear.has_focus(),
+            "Tab focuses the explicit clear action",
+        );
+        key(&["shift+Tab"]);
+        until(
+            || {
+                descendants(search.upcast_ref())
+                    .iter()
+                    .any(|w| w.has_focus())
+            },
+            "reverse traversal returns to search without clearing",
+        );
+        assert_eq!(search.text(), "zzzzzzzz");
+        key(&["Tab"]);
+        until(|| clear.has_focus(), "clear action refocused");
+        // Pump GTK while Return is down. Clearing on press could let repeat
+        // events run the newly restored first command.
+        let return_key = |event: &str| {
+            assert!(
+                std::process::Command::new("xdotool")
+                    .args([event, "Return"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        return_key("keydown");
+        let held = Instant::now() + Duration::from_millis(200);
+        until(|| Instant::now() >= held, "held Return processed");
+        let held_empty = clear.has_focus()
+            && search.text() == "zzzzzzzz"
+            && palette_list.row_at_index(0).is_none();
+        return_key("keyup");
+        assert!(held_empty, "clearing must wait for key release");
+        until(
+            || {
+                search.text().is_empty()
+                    && palette_list
+                        .selected_row()
+                        .is_some_and(|row| row.index() == 0)
+                    && descendants(search.upcast_ref())
+                        .iter()
+                        .any(|w| w.has_focus())
+            },
+            "clear action restores results and search focus",
+        );
+        assert!(
+            palette_win().is_some(),
+            "clear recovery keeps the palette open"
+        );
+        assert_eq!(
+            inspector.is_visible(),
+            inspector_was_visible,
+            "clear recovery does not execute a command",
         );
         key(&["i", "n", "s", "p", "e", "c", "t", "o", "r"]);
         until(|| search.text() == "inspector", "real query remains intact");

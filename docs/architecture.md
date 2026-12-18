@@ -109,6 +109,14 @@ hover. Verify the active revision and the last painted button geometry
 before dispatching a keyboard action. Changing focus reuses the same
 text textures and hit regions on both compositors.
 
+The GTK command palette owns result position, empty-state recovery and
+keyboard focus. Hosts supply localized labels and the command catalog.
+Keep the search field editable while browsing. Home and End navigate
+results only when the query is empty. An unmatched query exposes a
+clear button. Its Enter gesture completes on release so key repeat cannot
+run a newly restored command. Expose the button only for a recoverable
+query and let the input method handle composition first.
+
 For GTK forms, choose the response policy explicitly. A submit dialog can
 default to Accept. A confirmation or destructive dialog starts on Cancel.
 Feature code checks the input again on submission and retains the original

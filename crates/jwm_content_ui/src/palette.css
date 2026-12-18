@@ -90,6 +90,16 @@
     border-top: 1px solid alpha(@theme_fg_color, 0.12);
 }
 .jwm-command-palette .jwm-palette-empty {
-    margin: 32px 8px;
-    color: alpha(@theme_fg_color, 0.8);
+    margin: 16px 8px;
+    color: alpha(@theme_fg_color, 0.82);
+}
+.jwm-command-palette .jwm-palette-clear {
+    border-radius: 9px;
+    min-height: 30px;
+    padding: 2px 16px;
+    font-weight: 600;
+}
+.jwm-command-palette .jwm-palette-clear:focus {
+    outline: 2px solid @theme_selected_bg_color;
+    outline-offset: 2px;
 }
