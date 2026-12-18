@@ -52,11 +52,7 @@ impl KnowledgeGraph {
     /// Build a space-scoped knowledge graph from collected documents, reading
     /// Markdown sources safely up to a bounded size to extract `[[id:...]]`,
     /// excerpt links, and `[[Title]]` wikilinks.
-    pub fn build(
-        store: &Store,
-        space: SpaceId,
-        cancel: &Cancellation,
-    ) -> Result<Self, StoreError> {
+    pub fn build(store: &Store, space: SpaceId, cancel: &Cancellation) -> Result<Self, StoreError> {
         let docs = store.documents(space, None)?;
         let mut nodes = Vec::with_capacity(docs.len().min(MAX_GRAPH_NODES));
         let mut id_to_index = HashMap::<String, usize>::new();
@@ -113,10 +109,7 @@ impl KnowledgeGraph {
                 return Ok(Self::default());
             }
             for tag in &node.tags {
-                tag_groups
-                    .entry(normalize_key(tag))
-                    .or_default()
-                    .push(from);
+                tag_groups.entry(normalize_key(tag)).or_default().push(from);
             }
             if !is_markdown_path(&node.path) {
                 continue;
@@ -152,9 +145,7 @@ impl KnowledgeGraph {
                 {
                     let key = (from, to, EdgeKind::Wikilink);
                     direct_edges.insert(key);
-                    edge_labels
-                        .entry(key)
-                        .or_insert_with(|| wiki.alias.clone());
+                    edge_labels.entry(key).or_insert_with(|| wiki.alias.clone());
                 }
             }
             // Also index authored Markdown `#tags` from frontmatter/metadata when available.
@@ -451,9 +442,8 @@ fn derive_title(doc: &Document) -> String {
 }
 
 fn is_markdown_path(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
-    })
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
 fn read_bounded_utf8(path: &Path) -> Option<String> {
@@ -499,10 +489,8 @@ mod tests {
 
     #[test]
     fn builds_space_graph_with_explicit_wikilinks_shared_tags_and_local_neighborhood() {
-        let dir = std::env::temp_dir().join(format!(
-            "jwm-graph-test-{}",
-            markdown::new_id().unwrap()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("jwm-graph-test-{}", markdown::new_id().unwrap()));
         let root = dir.join("notes");
         fs::create_dir_all(&root).unwrap();
         let a_path = root.join("alpha.md");

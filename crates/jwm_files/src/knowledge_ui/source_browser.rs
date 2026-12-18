@@ -1726,7 +1726,7 @@ impl View {
             summary
         };
         pane.set_summary(&summary);
-        pane.sync_filter_badge(&settings);
+        pane.sync_filter_badge(settings);
         pane.filtered.replace(matches);
         drop(files);
         self.render_source_page(&state, offset, row, auto_preview);

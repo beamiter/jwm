@@ -635,7 +635,12 @@ impl<'a> SemanticIndex<'a> {
                             transaction.execute(
                                 "DELETE FROM next_pdf_witnesses
                                  WHERE root=? AND relative=? AND page=? AND start=?",
-                                params![ordinal as i64, relative, passage.page, passage.range.start as i64],
+                                params![
+                                    ordinal as i64,
+                                    relative,
+                                    passage.page,
+                                    passage.range.start as i64
+                                ],
                             )?;
                         }
                     } else if hit.kind() != Kind::Pdf

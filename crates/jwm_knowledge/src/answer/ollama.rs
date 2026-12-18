@@ -206,7 +206,9 @@ impl LocalOllamaGenerator {
         let passages: Vec<_> = sources.display_passages().collect();
         let max_id = passages.len() as u32;
         if max_id == 0 {
-            return Err(GenerationError::Unavailable("No verified passages available"));
+            return Err(GenerationError::Unavailable(
+                "No verified passages available",
+            ));
         }
 
         let mut prompt = String::new();

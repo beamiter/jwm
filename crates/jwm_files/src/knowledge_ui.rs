@@ -2434,7 +2434,8 @@ impl View {
     }
 
     fn register_workspace_actions(self: &Rc<Self>, window: &gtk::ApplicationWindow) {
-        let bind = |name: &str, f: Box<dyn Fn(&Rc<Self>)>| {
+        type WorkspaceAction = Box<dyn Fn(&Rc<View>)>;
+        let bind = |name: &str, f: WorkspaceAction| {
             let action = gio::SimpleAction::new(name, None);
             let weak = Rc::downgrade(self);
             action.connect_activate(move |_, _| {
@@ -2504,7 +2505,7 @@ impl View {
                 }
             }),
         );
-        bind("knowledge-graph", Box::new(|view| graph::open(view)));
+        bind("knowledge-graph", Box::new(graph::open));
         bind(
             "knowledge-ai-settings",
             Box::new(|view| {

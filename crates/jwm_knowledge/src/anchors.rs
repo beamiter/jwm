@@ -228,8 +228,7 @@ impl TextAnchor {
                 .iter()
                 .copied()
                 .filter(|&offset| {
-                    markdown_heading_path_at(text, scope.start + offset)
-                        .as_slice()
+                    markdown_heading_path_at(text, scope.start + offset).as_slice()
                         == target_path.as_slice()
                 })
                 .collect();
@@ -352,7 +351,10 @@ fn markdown_heading_path_at(text: &str, offset: usize) -> Vec<String> {
         if heading.offset > offset {
             break;
         }
-        while stack.last().is_some_and(|(level, _)| *level >= heading.level) {
+        while stack
+            .last()
+            .is_some_and(|(level, _)| *level >= heading.level)
+        {
             stack.pop();
         }
         stack.push((heading.level, heading.title));
@@ -518,7 +520,8 @@ mod tests {
 
     #[test]
     fn heading_path_disambiguates_repeated_quotes_across_sections() {
-        let original = "# Baseline\n\n92.4% accuracy.\n\n# Results\n\n## Ablation\n\n92.4% accuracy.\n";
+        let original =
+            "# Baseline\n\n92.4% accuracy.\n\n# Results\n\n## Ablation\n\n92.4% accuracy.\n";
         let start = original.rfind("92.4% accuracy").unwrap();
         let hint = MarkdownHint {
             block_id: None,

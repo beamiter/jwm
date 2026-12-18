@@ -360,7 +360,8 @@ fn dot_product(bytes: &[u8], query: &[f32]) -> f64 {
             acc[lane] += f64::from(f32::from_le_bytes(v[lane])) * f64::from(q[lane]);
         }
     }
-    let mut total = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    let mut total =
+        ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
     for (value, query) in pairs_v.remainder().iter().zip(pairs_q.remainder()) {
         total += f64::from(f32::from_le_bytes(*value)) * f64::from(*query);
     }
