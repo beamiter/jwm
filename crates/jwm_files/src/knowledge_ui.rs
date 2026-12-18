@@ -327,6 +327,15 @@ impl View {
         // Card 2: Sources & Index
         let sources_card = nav_card();
         let roots = combo("jwm-knowledge-roots", "来源目录");
+        for cell in roots.cells() {
+            if let Ok(text) = cell.downcast::<gtk::CellRendererText>() {
+                text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                text.set_max_width_chars(18);
+            }
+        }
+        roots.connect_changed(|roots| {
+            roots.set_tooltip_text(roots.active_text().as_deref());
+        });
         let locations = combo("jwm-knowledge-locations", "资料位置");
         locations.set_hexpand(true);
         sources_card.append(&section_heading("资料位置"));
