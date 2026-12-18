@@ -173,7 +173,10 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         }
     });
 
+    let page_size = adjustment.page_size();
     if nested {
+        assert!(page_size.is_finite() && page_size > 0.);
+        println!("files-native-wheel-viewport entries={entries} page_size={page_size}");
         let baseline = adjustment.value();
         let started = Instant::now();
         while started.elapsed() < Duration::from_millis(120) {
@@ -210,6 +213,14 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         let (received, dy) = event.get().expect("native scroll event");
         let (receipt, moved) = painted.get().unwrap();
         assert_eq!(press_count.get(), 1);
+        if nested {
+            assert_eq!(dy, 1., "expected one vertical detent");
+            assert_eq!(
+                adjustment.page_size(),
+                page_size,
+                "viewport changed during measurement"
+            );
+        }
         assert!(dy > 0.0 && requested <= received && received <= receipt);
         println!(
             "files-native-wheel step={step} entries={entries} request_to_paint_ms={:.3} event_to_paint_ms={:.3} request_to_event_ms={:.3} helper_spawn_ms={:.3} adjustment_delta={:.3}",

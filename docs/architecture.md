@@ -119,8 +119,21 @@ query and let the input method handle composition first.
 
 For GTK forms, choose the response policy explicitly. A submit dialog can
 default to Accept. A confirmation or destructive dialog starts on Cancel.
-Feature code checks the input again on submission and retains the original
-identity checks, cancellation and final write guards. Use the GTK menu model
+Use `forms::present_editor` to focus a field and validate its value before
+closing. Returning `None` from the reader keeps the editor open. Use
+`forms::present_confirmation` for a single decision. The completion callback
+runs once, including when the parent goes away or another owner destroys
+the dialog. It can set a new focus target. The previous control regains focus
+only when it is still available and nothing else has taken focus.
+
+`forms::set_field_feedback` updates the visible message, entry styling,
+accessible invalid state and descriptive relation together. The shared
+[accessibility adapter](../crates/jwm_content_ui/src/accessibility.rs) keeps
+these features available at the existing GTK 4.0 minimum. Use
+`GTK_A11Y=test` for the GTK state and relation checks.
+
+Feature code still owns operation identity checks, cancellation and final
+write guards. Use the GTK menu model
 adapter for existing action groups and the typed menu for row-specific actions.
 The [Files name editor](../crates/jwm_files/src/name_form.rs) and
 [bookmark menu](../crates/jwm_files/src/gtk_bookmarks/manage.rs) show both

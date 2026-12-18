@@ -6,11 +6,7 @@ use jwm_file_core::{
     ManagedRetiredCleanup, ManagedRetiredSelection, cleanup_managed_retired,
     retire_managed_copy_journal, select_managed_retired, select_matching_managed_copy_journal,
 };
-use std::{
-    cell::{Cell, RefCell},
-    io,
-    rc::Rc,
-};
+use std::{cell::Cell, io, rc::Rc};
 
 pub(super) const BUTTON: &str = "清理已移出的日志";
 const TITLE: &str = "JWM Files · 清理复制日志";
@@ -210,44 +206,22 @@ impl Controls {
                     Action::Cleanup => (TITLE, "确认清理"),
                     Action::Retire(_, _) => (RETIRE_TITLE, "确认移出"),
                 };
-                let dialog = gtk::Dialog::builder()
-                    .title(title)
-                    .transient_for(&window)
-                    .modal(true)
-                    .destroy_with_parent(true)
-                    .build();
+                use jwm_content_ui::forms::{self, Form};
+                let role = match action {
+                    Action::Cleanup => forms::Action::Destructive,
+                    Action::Retire(_, _) => forms::Action::Confirm,
+                };
+                let dialog = forms::dialog(&window, title, 480, "取消", accept, role);
                 dialog.set_application(window.application().as_ref());
-                let explanation = gtk::Label::new(Some(&action.explanation()));
-                explanation.set_wrap(true);
-                explanation.set_margin_top(14);
-                explanation.set_margin_bottom(14);
-                explanation.set_margin_start(16);
-                explanation.set_margin_end(16);
-                dialog.content_area().append(&explanation);
-                dialog.add_button("取消", gtk::ResponseType::Cancel);
-                dialog.add_button(accept, gtk::ResponseType::Accept);
-                dialog.set_default_response(gtk::ResponseType::Cancel);
-                if let Some(cancel) = dialog.widget_for_response(gtk::ResponseType::Cancel) {
-                    cancel.grab_focus();
-                }
-                let held = Rc::new(RefCell::new(Some((lease, selected))));
-                dialog.connect_destroy({
-                    let held = held.clone();
-                    move |_| {
-                        held.borrow_mut().take();
-                    }
-                });
+                let heading = title.strip_prefix("JWM Files · ").unwrap_or(title);
+                let form = Form::in_dialog(&dialog, "edit-clear-symbolic", heading, "");
+                form.details(&action.explanation());
                 let weak_window = window.downgrade();
-                dialog.connect_response(move |dialog, response| {
-                    let captured = held.borrow_mut().take();
-                    dialog.close();
-                    let Some((lease, selected)) = captured else {
-                        return;
-                    };
+                forms::present_confirmation(&dialog, move |accepted| {
                     let Some(label) = feedback.upgrade() else {
                         return;
                     };
-                    if response != gtk::ResponseType::Accept {
+                    if !accepted {
                         label.set_text("已取消，日志未改变。");
                         return;
                     }
@@ -289,7 +263,6 @@ impl Controls {
                         }
                     });
                 });
-                dialog.present();
             });
         });
     }

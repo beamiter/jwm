@@ -531,6 +531,7 @@ jobs:
             transfer_queue_acceptance::native_ordinary_copy_persists_history_and_reviews_the_exact_target \
             transfer_queue_acceptance::native_copy_kinds_and_duplicates_keep_typed_outputs_and_the_managed_journal \
             archive_ui::tests::native_archive_actions_journal_exact_outputs_and_preserve_conflicts \
+            remote_write_ui::tests::native_remote_name_forms_validate_and_cancel_without_remote_access \
             operation_history::tests::native_history_reviews_dynamic_checkpoint_without_final_receipt \
             operation_history::tests::native_history_recovery_requires_consent_and_rejects_duplicate_response \
             operation_history::tests::native_history_restores_retained_move_source_only_after_consent \

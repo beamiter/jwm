@@ -138,14 +138,7 @@ impl NameForm {
                     .map(|entry| entry.text());
                 let (valid, tone, message) = rules.check(&name.text(), target.as_deref());
                 dialog.set_response_sensitive(gtk::ResponseType::Accept, valid);
-                name.remove_css_class("warning");
-                name.remove_css_class("error");
-                match tone {
-                    Tone::Warning => name.add_css_class("warning"),
-                    Tone::Error => name.add_css_class("error"),
-                    Tone::Info => {}
-                }
-                forms::set_feedback(&hint, tone, message);
+                forms::set_field_feedback(&name, &hint, tone, message);
             }
         };
         update();
@@ -175,31 +168,24 @@ impl NameForm {
             selection_end,
             rules,
         } = self;
-        let callback = std::cell::Cell::new(Some(respond));
         let entry = name.clone();
-        dialog.connect_response(move |dialog, decision| {
-            let result = if decision == gtk::ResponseType::Accept {
+        forms::present_editor(
+            &dialog,
+            &name,
+            move || {
                 let text = entry.text();
                 let target = target.as_ref().map(|entry| entry.text());
-                // Programmatic responses can bypass a disabled GTK button.
                 if !rules.check(&text, target.as_deref()).0 {
-                    return;
+                    return None;
                 }
                 let mut action = mutation.clone();
                 if let (Mutation::NewSymlink(path), Some(target)) = (&mut action, target) {
                     *path = OsString::from(target.as_str());
                 }
                 Some((action, OsString::from(text.as_str())))
-            } else {
-                None
-            };
-            if let Some(respond) = callback.take() {
-                dialog.destroy();
-                respond(result);
-            }
-        });
-        dialog.present();
-        name.grab_focus();
+            },
+            respond,
+        );
         name.select_region(0, selection_end);
     }
 }

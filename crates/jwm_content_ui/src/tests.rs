@@ -196,3 +196,243 @@ fn menu_dispatches_once_per_open_and_skips_insensitive_actions() {
     }
     window.destroy();
 }
+
+#[gtk::test]
+#[ignore = "requires a private GTK display"]
+fn confirmation_resolves_once_even_with_a_retained_dialog_and_duplicate_input() {
+    use forms::{Action, Form};
+    for response in [
+        gtk::ResponseType::Accept,
+        gtk::ResponseType::Cancel,
+        gtk::ResponseType::DeleteEvent,
+    ] {
+        let parent = gtk::Window::new();
+        let trigger = gtk::Button::with_label("Details");
+        parent.set_child(Some(&trigger));
+        parent.present();
+        trigger.grab_focus();
+        let dialog = forms::dialog(&parent, "Review", 420, "Cancel", "Apply", Action::Confirm);
+        let form = Form::in_dialog(&dialog, "edit-undo-symbolic", "Review", "");
+        let body = "中文/".repeat(512);
+        let detail = form.details(&body);
+        assert_eq!(detail.text(), body);
+        let completed = Rc::new(RefCell::new(Vec::new()));
+        let outcome = completed.clone();
+        forms::present_confirmation(&dialog, move |applied| outcome.borrow_mut().push(applied));
+        let cancel = dialog
+            .widget_for_response(gtk::ResponseType::Cancel)
+            .unwrap();
+        assert_eq!(
+            gtk::prelude::GtkWindowExt::focus(&dialog),
+            Some(cancel.clone())
+        );
+        assert_eq!(dialog.default_widget(), Some(cancel));
+        gtk::prelude::GtkWindowExt::set_focus(&parent, None::<&gtk::Widget>);
+        dialog.response(response);
+        assert!(!dialog.is_visible());
+        assert_eq!(
+            gtk::prelude::GtkWindowExt::focus(&parent),
+            Some(trigger.upcast())
+        );
+        dialog.response(gtk::ResponseType::Accept);
+        dialog.destroy();
+        assert_eq!(*completed.borrow(), [response == gtk::ResponseType::Accept]);
+        parent.destroy();
+    }
+}
+
+#[gtk::test]
+#[ignore = "requires a private GTK display"]
+fn confirmation_cancels_on_teardown_or_missing_owner() {
+    use forms::Action;
+    for mode in ["destroy", "parent", "hidden", "disabled", "reparented"] {
+        let parent = gtk::Window::new();
+        parent.present();
+        let other = gtk::Window::new();
+        other.present();
+        let dialog = forms::dialog(
+            &parent,
+            "Review",
+            380,
+            "Cancel",
+            "Remove",
+            Action::Destructive,
+        );
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let calls = outcomes.clone();
+        forms::present_confirmation(&dialog, move |yes| calls.borrow_mut().push(yes));
+        match mode {
+            "destroy" => dialog.destroy(),
+            "parent" => parent.destroy(),
+            "hidden" => parent.set_visible(false),
+            "disabled" => dialog.set_response_sensitive(gtk::ResponseType::Accept, false),
+            _ => dialog.set_transient_for(Some(&other)),
+        }
+        if mode == "destroy" {
+            assert_eq!(
+                *outcomes.borrow(),
+                [false],
+                "retained dialog leaked its decision"
+            );
+        }
+        dialog.response(gtk::ResponseType::Accept);
+        if mode == "disabled" {
+            assert!(dialog.is_visible() && outcomes.borrow().is_empty());
+        }
+        dialog.response(gtk::ResponseType::Cancel);
+        assert_eq!(*outcomes.borrow(), [false], "{mode}");
+        parent.destroy();
+        other.destroy();
+    }
+}
+
+#[gtk::test]
+#[ignore = "requires a private GTK display"]
+fn editor_revalidates_before_commit_and_respects_the_next_focus_target() {
+    use forms::{Action, Tone};
+    let parent = gtk::Window::new();
+    let first = gtk::Button::with_label("New");
+    let second = gtk::Button::with_label("Go to result");
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    row.append(&first);
+    row.append(&second);
+    parent.set_child(Some(&row));
+    parent.present();
+    first.grab_focus();
+    let dialog = forms::dialog(&parent, "Edit", 380, "Cancel", "Save", Action::Submit);
+    let entry = gtk::Entry::new();
+    let message = forms::feedback();
+    dialog.content_area().append(&entry);
+    dialog.content_area().append(&message);
+    let outcomes = Rc::new(RefCell::new(Vec::new()));
+    let calls = outcomes.clone();
+    forms::present_editor(
+        &dialog,
+        &entry,
+        {
+            let entry = entry.clone();
+            move || (!entry.text().is_empty()).then(|| entry.text().to_string())
+        },
+        {
+            let second = second.clone();
+            move |value| {
+                calls.borrow_mut().push(value);
+                second.grab_focus();
+            }
+        },
+    );
+    let focus = gtk::prelude::GtkWindowExt::focus(&dialog).unwrap();
+    assert!(focus.is_ancestor(&entry) || focus == entry);
+    dialog.response(gtk::ResponseType::Accept);
+    assert!(outcomes.borrow().is_empty() && dialog.is_visible());
+    forms::set_field_feedback(&entry, &message, Tone::Error, "<invalid>");
+    assert!(entry.has_css_class("error") && message.is_visible());
+    assert_eq!(message.text(), "<invalid>");
+    forms::set_field_feedback(&entry, &message, Tone::Warning, "Review this");
+    assert!(entry.has_css_class("warning") && !entry.has_css_class("error"));
+    forms::set_field_feedback(&entry, &message, Tone::Info, "");
+    assert!(!entry.has_css_class("warning") && !message.is_visible());
+    entry.set_text("保存");
+    dialog.response(gtk::ResponseType::Accept);
+    dialog.response(gtk::ResponseType::Cancel);
+    assert_eq!(*outcomes.borrow(), [Some("保存".to_owned())]);
+    assert_eq!(
+        gtk::prelude::GtkWindowExt::focus(&parent),
+        Some(second.upcast())
+    );
+    parent.destroy();
+}
+
+#[gtk::test]
+#[ignore = "requires a private GTK display"]
+fn editor_never_applies_when_validation_closes_the_dialog() {
+    let parent = gtk::Window::new();
+    parent.present();
+    for candidate in [None, Some("stale")] {
+        let dialog = forms::dialog(
+            &parent,
+            "Name",
+            380,
+            "Cancel",
+            "Save",
+            forms::Action::Submit,
+        );
+        let entry = gtk::Entry::new();
+        dialog.content_area().append(&entry);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let outcomes = seen.clone();
+        forms::present_editor(
+            &dialog,
+            &entry,
+            {
+                let weak = dialog.downgrade();
+                move || {
+                    weak.upgrade().unwrap().destroy();
+                    candidate
+                }
+            },
+            move |value| outcomes.borrow_mut().push(value),
+        );
+        dialog.response(gtk::ResponseType::Accept);
+        dialog.response(gtk::ResponseType::Accept);
+        assert_eq!(*seen.borrow(), [None]);
+    }
+    parent.destroy();
+}
+
+#[gtk::test]
+#[ignore = "requires a private GTK display with GTK_A11Y=test"]
+fn validation_exposes_and_retires_the_accessible_description() {
+    assert_eq!(
+        std::env::var("GTK_A11Y").as_deref(),
+        Ok("test"),
+        "enable the GTK test accessibility backend"
+    );
+    use forms::Tone;
+    use gtk::ffi;
+    #[link(name = "gtk-4")]
+    unsafe extern "C" {
+        fn gtk_test_accessible_has_relation(
+            accessible: *mut ffi::GtkAccessible,
+            relation: ffi::GtkAccessibleRelation,
+        ) -> glib::ffi::gboolean;
+        fn gtk_test_accessible_check_state(
+            accessible: *mut ffi::GtkAccessible,
+            state: ffi::GtkAccessibleState,
+            ...
+        ) -> *mut std::ffi::c_char;
+    }
+    let entry = gtk::Entry::new();
+    let message = forms::feedback();
+    for (tone, text, invalid) in [
+        (
+            Tone::Error,
+            "Invalid path",
+            ffi::GTK_ACCESSIBLE_INVALID_TRUE,
+        ),
+        (
+            Tone::Warning,
+            "Name taken",
+            ffi::GTK_ACCESSIBLE_INVALID_FALSE,
+        ),
+        (Tone::Info, "", ffi::GTK_ACCESSIBLE_INVALID_FALSE),
+    ] {
+        forms::set_field_feedback(&entry, &message, tone, text);
+        let target = entry.as_ptr().cast();
+        // SAFETY: GTK expects one promoted integer for the invalid state.
+        // A diagnostic, if present, is an owned GTK string.
+        let (failure, linked): (Option<glib::GString>, bool) = unsafe {
+            (
+                glib::translate::from_glib_full(gtk_test_accessible_check_state(
+                    target,
+                    ffi::GTK_ACCESSIBLE_STATE_INVALID,
+                    invalid,
+                )),
+                gtk_test_accessible_has_relation(target, ffi::GTK_ACCESSIBLE_RELATION_DESCRIBED_BY)
+                    != 0,
+            )
+        };
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(linked, !text.is_empty());
+    }
+}

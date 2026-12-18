@@ -625,11 +625,9 @@ fn open_window(
                     if let Err(message) = result
                         && !text.is_empty()
                     {
-                        entry.add_css_class("error");
-                        forms::set_feedback(&feedback, Tone::Error, &message);
+                        forms::set_field_feedback(entry, &feedback, Tone::Error, &message);
                     } else {
-                        entry.remove_css_class("error");
-                        forms::set_feedback(&feedback, Tone::Info, "");
+                        forms::set_field_feedback(entry, &feedback, Tone::Info, "");
                     }
                 }
             });

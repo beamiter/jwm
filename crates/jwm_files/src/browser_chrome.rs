@@ -397,43 +397,7 @@ pub(super) fn show_place(list: &gtk::ListBox, locations: &[(&str, PathBuf)], pat
     }
 }
 
-pub(super) fn accessible_text(
-    widget: &impl IsA<gtk::Widget>,
-    label: &str,
-    description: Option<&str>,
-) {
-    use glib::translate::ToGlibPtr;
-    use gtk4::ffi;
-
-    // The high-level gtk-rs helper requires newer features than our GTK 4.0 floor.
-    #[link(name = "gtk-4")]
-    unsafe extern "C" {
-        fn gtk_accessible_update_property_value(
-            accessible: *mut ffi::GtkAccessible,
-            number: std::ffi::c_int,
-            properties: *mut ffi::GtkAccessibleProperty,
-            values: *const glib::gobject_ffi::GValue,
-        );
-    }
-
-    for (mut property, text) in [
-        (ffi::GTK_ACCESSIBLE_PROPERTY_LABEL, Some(label)),
-        (ffi::GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, description),
-    ] {
-        let Some(text) = text else { continue };
-        let value = text.to_value();
-        // SAFETY: widget implements GtkAccessible; GTK borrows exactly one
-        // typed string GValue and the matching property for the call.
-        unsafe {
-            gtk_accessible_update_property_value(
-                widget.as_ref().as_ptr().cast(),
-                1,
-                &mut property,
-                value.to_glib_none().0,
-            );
-        }
-    }
-}
+pub(super) use jwm_content_ui::accessibility::set_text as accessible_text;
 
 #[cfg(test)]
 mod tests {

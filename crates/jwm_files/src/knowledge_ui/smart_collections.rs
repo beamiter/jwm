@@ -1,5 +1,6 @@
 use super::{Job, TabState, View, combo, error_text, search::Query};
 use gtk4::{self as gtk, prelude::*};
+use jwm_content_ui::forms::{self, Action, Form};
 use jwm_knowledge::store::{SmartCollection, SpaceId};
 use std::{cell::Cell, rc::Rc};
 
@@ -166,58 +167,65 @@ impl View {
         let Some(parent) = self.reader.root().and_downcast::<gtk::Window>() else {
             return;
         };
-        let dialog = gtk::Dialog::builder()
-            .title("保存智能集合")
-            .transient_for(&parent)
-            .destroy_with_parent(true)
-            .modal(true)
-            .default_width(360)
-            .build();
+        let dialog = forms::dialog(
+            &parent,
+            "保存智能集合",
+            420,
+            "取消",
+            "保存智能集合",
+            Action::Submit,
+        );
         dialog.set_widget_name("jwm-knowledge-smart-dialog");
         crate::browser_chrome::style(&dialog);
+        let form = Form::in_dialog(&dialog, "document-save-symbolic", "保存智能集合", "");
+        form.details(&format!("搜索条件：{query}"));
         let name = gtk::Entry::builder()
             .placeholder_text("智能集合名称")
             .max_length(96)
             .activates_default(true)
-            .margin_top(12)
-            .margin_bottom(12)
-            .margin_start(12)
-            .margin_end(12)
             .build();
         name.set_widget_name("jwm-knowledge-smart-name");
         crate::browser_chrome::accessible_text(&name, "智能集合名称", None);
-        dialog.content_area().append(&name);
-        dialog.add_button("取消", gtk::ResponseType::Cancel);
-        let save = dialog.add_button("保存智能集合", gtk::ResponseType::Accept);
-        dialog.set_default_response(gtk::ResponseType::Accept);
+        form.field("智能集合名称", &name);
+        let save = dialog
+            .widget_for_response(gtk::ResponseType::Accept)
+            .unwrap();
         save.set_sensitive(false);
         name.connect_changed(move |entry| save.set_sensitive(!entry.text().trim().is_empty()));
         let weak = Rc::downgrade(self);
-        dialog.connect_response(move |dialog, response| {
-            let name = name.text().trim().to_owned();
-            dialog.destroy();
-            let Some(view) = weak.upgrade().filter(|view| {
-                response == gtk::ResponseType::Accept
-                    && view.pending.borrow().is_none()
-                    && view.current().and_then(|state| state.space) == Some(space)
-            }) else {
-                return;
-            };
-            let query = query.clone();
-            let selected = name.clone();
-            view.run(
-                Job::Write,
-                None,
-                move |store, _| {
-                    store
-                        .create_smart_collection(space, &name, &query)
-                        .map_err(error_text)?;
-                    store.smart_collections(space).map_err(error_text)
-                },
-                move |view, rows| view.update_smart_collections(rows, Some(&selected)),
-            );
-        });
-        dialog.present();
+        forms::present_editor(
+            &dialog,
+            &name,
+            {
+                let name = name.clone();
+                move || {
+                    let value = name.text().trim().to_owned();
+                    (!value.is_empty()).then_some(value)
+                }
+            },
+            move |name| {
+                let Some(name) = name else { return };
+                let Some(view) = weak.upgrade().filter(|view| {
+                    view.pending.borrow().is_none()
+                        && view.current().and_then(|state| state.space) == Some(space)
+                }) else {
+                    return;
+                };
+                let query = query.clone();
+                let selected = name.clone();
+                view.run(
+                    Job::Write,
+                    None,
+                    move |store, _| {
+                        store
+                            .create_smart_collection(space, &name, &query)
+                            .map_err(error_text)?;
+                        store.smart_collections(space).map_err(error_text)
+                    },
+                    move |view, rows| view.update_smart_collections(rows, Some(&selected)),
+                );
+            },
+        );
     }
 
     fn remove_smart_collection(self: &Rc<Self>) {

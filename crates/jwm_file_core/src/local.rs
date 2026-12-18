@@ -444,7 +444,7 @@ fn list_linux(
     publish: Option<&mut dyn FnMut(Vec<FileEntry>)>,
     order_by_name: bool,
 ) -> Result<DirectorySnapshot, ListError> {
-    use crate::{DirectoryHandle, DirectoryWatch};
+    use crate::DirectoryHandle;
     use rustix::fs::{self, Dir, FileType, Mode, OFlags};
     use std::sync::Arc;
 
@@ -465,12 +465,13 @@ fn list_linux(
         }
         _ => DirectoryHandle::open(path).map_err(open_error)?,
     };
+    let parent = Arc::new(parent);
     let tree = matches!(mode, ScanMode::Tree(_));
     let local_watch = matches!(
         mode,
         ScanMode::Watched | ScanMode::Indexed(_) | ScanMode::Observed(_)
     )
-    .then(|| DirectoryWatch::new(&parent).ok())
+    .then(|| crate::ListingWatch::new(&parent, path).ok())
     .flatten();
     let fd = fs::openat(
         &parent.fd,
@@ -530,7 +531,7 @@ fn list_linux(
         location: location.clone(),
         entries,
         skipped_entries,
-        local_parent: Some(Arc::new(parent)),
+        local_parent: Some(parent),
         local_watch,
         storage_space,
     })

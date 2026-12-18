@@ -45,7 +45,15 @@ still checks the destination and refuses to overwrite an existing item.
 
 Right-click a bookmark or press **Menu** or **Shift+F10** when it has focus.
 Removing a bookmark leaves the folder intact. Removal and Trash confirmations
-start with **Cancel** selected. Files and Knowledge use the same view controls
+start with **Cancel** selected. The same rule applies to Undo, Redo,
+operation recovery and copy journal cleanup. Review the source and destination,
+then select the action explicitly. **Esc** dismisses the dialog. A disabled
+action cannot be triggered by pressing **Enter**.
+
+The remote folder and rename dialogs check each proposed name locally before
+enabling submission. Opening a dialog or editing the name issues no remote
+write. Files rechecks the destination and the selected item on submission.
+Files and Knowledge use the same view controls
 for density and color scheme.
 
 ## SSH and Docker directories
@@ -2312,6 +2320,13 @@ that the displayed path still leads to the open directory. If that check fails,
 Files keeps the previous listing visible, clears the selection and prompts for
 an explicit refresh or reopening. Manual refresh is also available when a
 filesystem cannot supply notifications.
+
+If Linux runs out of inotify instances or watch slots, the scan worker
+checks the displayed directory's identity and metadata at most once every
+300 ms. It keeps the existing directory handle and rescans only after a
+change. This covers common additions, removals and renames. In-place writes
+to a child and changes sharing a filesystem timestamp can still require
+manual refresh. Indexing and Trash pagination keep their own watch rules.
 
 ### Folder tree
 

@@ -3,7 +3,7 @@ use crate::{
     ListOptions, Location,
 };
 #[cfg(target_os = "linux")]
-use crate::{DirectoryChange, DirectoryWatch};
+use crate::{DirectoryChange, ListingWatch};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
@@ -389,9 +389,9 @@ impl Drop for ScanWorker {
 fn run(shared: &Mailbox, provider: impl FileProvider, notify: impl Fn(), progressive: bool) {
     let (mailbox, wake) = shared;
     #[cfg(target_os = "linux")]
-    let mut watch = None::<(ScanId, DirectoryWatch)>;
+    let mut watch = None::<(ScanId, ListingWatch)>;
     #[cfg(target_os = "linux")]
-    let mut candidate_watch = None::<(ScanId, Option<DirectoryWatch>)>;
+    let mut candidate_watch = None::<(ScanId, Option<ListingWatch>)>;
     loop {
         #[cfg(target_os = "linux")]
         let watch_decision;
@@ -458,7 +458,7 @@ fn run(shared: &Mailbox, provider: impl FileProvider, notify: impl Fn(), progres
         }
         let Some(request) = request else {
             #[cfg(target_os = "linux")]
-            if let Some((id, directory_watch)) = &watch {
+            if let Some((id, directory_watch)) = &mut watch {
                 let change = directory_watch
                     .read_change()
                     .unwrap_or(DirectoryChange::Invalidated);

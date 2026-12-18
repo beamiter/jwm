@@ -26,6 +26,8 @@ mod directory_usage;
 mod index_walk;
 #[cfg(target_os = "linux")]
 mod intact_move_hold;
+#[cfg(target_os = "linux")]
+mod listing_watch;
 mod local;
 #[cfg(target_os = "linux")]
 mod mkdir;
@@ -128,6 +130,8 @@ pub use index_walk::{
     observe_index_child, validate_indexed_entry, validate_indexed_regular, visit_index_children,
     visit_local_index, visit_local_index_for_browse, visit_watched_local_index,
 };
+#[cfg(target_os = "linux")]
+pub use listing_watch::ListingWatch;
 pub use local::LocalProvider;
 #[cfg(target_os = "linux")]
 pub use local::{IndexedLocation, ListedDirectory, ObservedDirectory, ObservedListedDirectory};
@@ -313,7 +317,7 @@ pub struct DirectorySnapshot {
     pub local_parent: Option<Arc<DirectoryHandle>>,
     /// Optional worker-owned watch installed before enumerating the snapshot.
     #[cfg(target_os = "linux")]
-    pub local_watch: Option<DirectoryWatch>,
+    pub local_watch: Option<ListingWatch>,
     /// Available and total bytes on the filesystem containing this directory.
     #[cfg(target_os = "linux")]
     pub storage_space: Option<StorageSpace>,

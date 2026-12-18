@@ -2644,7 +2644,25 @@ fn native_inbox_filters_references_and_smart_collections_rerun_searches() {
         entry.widget_name() == "jwm-knowledge-smart-name"
     })
     .unwrap();
+    until(
+        || {
+            gtk::prelude::GtkWindowExt::focus(&dialog).is_some_and(|focus| {
+                focus == name.clone().upcast::<gtk::Widget>() || focus.is_ancestor(&name)
+            })
+        },
+        "smart collection editor focuses its name",
+    );
+    name.set_text("   ");
+    assert!(
+        !dialog
+            .widget_for_response(gtk::ResponseType::Accept)
+            .unwrap()
+            .is_sensitive()
+    );
+    dialog.response(gtk::ResponseType::Accept);
+    assert!(dialog.is_visible(), "blank names keep the editor open");
     name.set_text("已整理的资料");
+    dialog.response(gtk::ResponseType::Accept);
     dialog.response(gtk::ResponseType::Accept);
     until(
         || open.is_sensitive() && picker.active_id().as_deref() == Some("已整理的资料"),

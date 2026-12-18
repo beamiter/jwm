@@ -1,6 +1,7 @@
-//! Shared form layout and GTK response policy. The caller owns validation,
-//! any filesystem or network work, and the decision to close on response.
+//! Shared form layout and GTK response policy. The caller owns validation
+//! and any filesystem or network work.
 use gtk::prelude::*;
+use std::{cell::Cell, rc::Rc};
 
 /// Explicitly distinguish editing from confirmation. Return is safe when
 /// focus first enters a confirmation, even if a theme swaps button order.
@@ -49,6 +50,108 @@ pub fn dialog(
         gtk::prelude::GtkWindowExt::set_focus(&dialog, Some(&cancel));
     }
     dialog
+}
+
+/// A single decision. Return starts on Cancel, even with selectable details.
+/// The caller still verifies the exact target before carrying out the action.
+pub fn present_confirmation(dialog: &gtk::Dialog, finish: impl FnOnce(bool) + 'static) {
+    dialog.set_default_response(gtk::ResponseType::Cancel);
+    let cancel = dialog.widget_for_response(gtk::ResponseType::Cancel);
+    present_once(
+        dialog,
+        cancel.as_ref(),
+        || Some(()),
+        move |result| {
+            finish(result.is_some());
+        },
+    );
+}
+
+/// Submit a validated value or cancel. A disabled response or a failed read
+/// keeps the editor open. Initial focus belongs to the supplied field.
+pub fn present_editor<T: 'static>(
+    dialog: &gtk::Dialog,
+    field: &impl IsA<gtk::Widget>,
+    read: impl Fn() -> Option<T> + 'static,
+    finish: impl FnOnce(Option<T>) + 'static,
+) {
+    present_once(dialog, Some(field.as_ref()), read, finish);
+}
+
+fn present_once<T: 'static>(
+    dialog: &gtk::Dialog,
+    initial: Option<&gtk::Widget>,
+    read: impl Fn() -> Option<T> + 'static,
+    finish: impl FnOnce(Option<T>) + 'static,
+) {
+    let Some(parent) = dialog.transient_for().filter(|p| p.is_visible()) else {
+        dialog.destroy();
+        finish(None);
+        return;
+    };
+    let previous = gtk::prelude::GtkWindowExt::focus(&parent).map(|w| w.downgrade());
+    let parent = parent.downgrade();
+    let pending = Rc::new(Cell::new(Some(finish)));
+    dialog.connect_response({
+        let pending = pending.clone();
+        move |dialog, response| {
+            let Some(finish) = pending.take() else { return };
+            let owner = parent.upgrade();
+            let attached = || {
+                dialog.is_visible()
+                    && owner.as_ref().is_some_and(|parent| {
+                        parent.is_visible()
+                            && !parent.in_destruction()
+                            && dialog.transient_for().as_ref() == Some(parent)
+                    })
+            };
+            let mut value = None;
+            if response == gtk::ResponseType::Accept && attached() {
+                if dialog
+                    .widget_for_response(response)
+                    .is_some_and(|button| button.is_sensitive() && button.is_visible())
+                {
+                    value = read();
+                }
+                // Validation can emit signals. Never rearm a torn-down
+                // editor or commit a value for a replaced owner.
+                if !attached() {
+                    value = None;
+                } else if value.is_none() {
+                    pending.set(Some(finish));
+                    return;
+                }
+            }
+            // Release the dialog before invoking code that might open another
+            // one. Re-entrant GTK notifications already see an empty slot.
+            dialog.destroy();
+            finish(value.filter(|_| {
+                owner
+                    .as_ref()
+                    .is_some_and(|p| p.is_visible() && !p.in_destruction())
+            }));
+            if let Some(parent) = owner
+                && parent.is_visible()
+                && !parent.in_destruction()
+                && gtk::prelude::GtkWindowExt::focus(&parent).is_none()
+                && let Some(field) = previous.as_ref().and_then(|weak| weak.upgrade())
+                && field.is_ancestor(&parent)
+                && field.is_visible()
+                && field.is_sensitive()
+            {
+                field.grab_focus();
+            }
+        }
+    });
+    // A retained GtkWindow can outlive its native surface. Release a caller's
+    // busy guard on teardown, without waiting for the final object reference.
+    dialog.connect_unrealize(move |_| {
+        if let Some(finish) = pending.take() {
+            finish(None);
+        }
+    });
+    gtk::prelude::GtkWindowExt::set_focus(dialog, initial);
+    dialog.present();
 }
 
 pub struct Form {
@@ -112,7 +215,7 @@ impl Form {
     }
 
     /// Confirmation details must remain readable even with very long paths.
-    pub fn details(&self, text: &str) {
+    pub fn details(&self, text: &str) -> gtk::Label {
         let label = caption(text);
         label.set_selectable(true);
         let scroll = gtk::ScrolledWindow::builder()
@@ -122,6 +225,7 @@ impl Form {
             .child(&label)
             .build();
         self.root.append(&scroll);
+        label
     }
 
     /// Compact path for editors. The entire text is selectable and in the tooltip.
@@ -169,6 +273,21 @@ pub fn set_feedback(label: &gtk::Label, tone: Tone, message: &str) {
     }
     label.set_text(message);
     label.set_visible(!message.is_empty());
+}
+
+/// Keep the field, visible feedback and assistive technology in sync.
+/// The caller owns submission policy. A warning can still allow submission.
+pub fn set_field_feedback(entry: &gtk::Entry, label: &gtk::Label, tone: Tone, message: &str) {
+    set_feedback(label, tone, message);
+    let invalid = tone == Tone::Error && !message.is_empty();
+    entry.remove_css_class("error");
+    entry.remove_css_class("warning");
+    if invalid {
+        entry.add_css_class("error");
+    } else if tone == Tone::Warning && !message.is_empty() {
+        entry.add_css_class("warning");
+    }
+    crate::accessibility::field_feedback(entry, label, invalid);
 }
 
 /// The host chooses the initial active option before wiring callbacks.

@@ -2,6 +2,7 @@
 """Drive the real Files shortcut and foot PTY inside private nested Wayland."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -489,11 +490,20 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
                        f"files-native-wheel-control quiet_without_input entries={entries}",
                        f"files-native-wheel-result entries={entries} steps=12"):
             assert lines.count(marker) == 1, marker
+        # GTK 4.14.5 scales each wheel detent by the viewport height to
+        # the power 2/3. GtkListBase stores the positive offset as an int.
+        # Take the viewport from before injection, independent of the deltas.
+        prefix = f"files-native-wheel-viewport entries={entries} page_size="
+        viewport, = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+        page_size = float(viewport)
+        assert math.isfinite(page_size) and page_size > 0, viewport
+        expected = math.floor(math.pow(page_size, 2.0 / 3.0))
+        assert expected > 0
         steps = [line for line in lines if line.startswith("files-native-wheel step=")]
         assert len(steps) == 12
         for index, line in enumerate(steps, 1):
             assert line.startswith(f"files-native-wheel step={index} entries={entries} ")
-            assert float(line.rsplit("adjustment_delta=", 1)[1]) == 93.0, line
+            assert float(line.rsplit("adjustment_delta=", 1)[1]) == expected, (line, page_size, expected)
         for line in lines:
             if line.startswith(("files-native-wheel", "JWM_FILES_")):
                 print(line, flush=True)

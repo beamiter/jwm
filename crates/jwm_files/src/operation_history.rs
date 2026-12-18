@@ -1032,44 +1032,31 @@ fn confirm_plan(
     finish: impl FnOnce(Option<HistoryAction>) + 'static,
 ) {
     let (title, _, description_name) = plan.widgets();
-    let dialog = gtk::Dialog::builder()
-        .title(title)
-        .transient_for(parent)
-        .modal(true)
-        .destroy_with_parent(true)
-        .build();
-    let cancel = dialog.add_button("取消", gtk::ResponseType::Cancel);
-    dialog.add_button(plan.button_title(), gtk::ResponseType::Accept);
-    dialog.set_default_response(gtk::ResponseType::Cancel);
-    let description = label(&plan.description());
-    description.set_widget_name(description_name);
-    description.set_margin_top(12);
-    description.set_margin_bottom(12);
-    description.set_margin_start(12);
-    description.set_margin_end(12);
-    dialog.content_area().append(&description);
-
-    let pending = Rc::new(RefCell::new(Some((plan, finish))));
-    dialog.connect_response({
-        let (parent, pending) = (parent.downgrade(), pending.clone());
-        move |dialog, response| {
-            let Some((plan, finish)) = pending.borrow_mut().take() else {
-                return;
-            };
-            let accepted = response == gtk::ResponseType::Accept
-                && parent.upgrade().is_some_and(|parent| parent.is_visible());
-            dialog.destroy();
-            finish(accepted.then_some(plan));
+    use jwm_content_ui::forms::{self, Action, Form};
+    let dialog = forms::dialog(
+        parent,
+        title,
+        480,
+        "取消",
+        plan.button_title(),
+        Action::Confirm,
+    );
+    let icon = match &plan {
+        HistoryAction::Reversal(plan) if plan.direction() == ReversalDirection::Redo => {
+            "edit-redo-symbolic"
         }
-    });
-    dialog.connect_destroy(move |_| {
-        let result = pending.borrow_mut().take();
-        if let Some((_, finish)) = result {
-            finish(None);
+        HistoryAction::BatchReversal(plan) if plan.direction() == ReversalDirection::Redo => {
+            "edit-redo-symbolic"
         }
+        HistoryAction::Reversal(_) | HistoryAction::BatchReversal(_) => "edit-undo-symbolic",
+        _ => "document-revert-symbolic",
+    };
+    let form = Form::in_dialog(&dialog, icon, &format!("确认{}", plan.operation()), "");
+    form.details(&plan.description())
+        .set_widget_name(description_name);
+    forms::present_confirmation(&dialog, move |accepted| {
+        finish(accepted.then_some(plan));
     });
-    dialog.present();
-    cancel.grab_focus();
 }
 
 fn label(text: &str) -> gtk::Label {

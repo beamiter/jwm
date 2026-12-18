@@ -1,5 +1,6 @@
 //! GTK controls shared by the content applications. Each host retains its
 //! command catalog, action guards and ownership of work in progress.
+pub mod accessibility;
 pub mod forms;
 pub mod menu;
 

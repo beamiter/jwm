@@ -40,7 +40,7 @@ private display. The Files, Music and Video workflows also exercise their
 own keyboard paths, confirmation dialogs and media actions.
 
 ```bash
-GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none dbus-run-session -- xvfb-run -a \
+GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test dbus-run-session -- xvfb-run -a \
   scripts/test.sh --manifest-path crates/jwm_content_ui/Cargo.toml --lib -- --include-ignored --test-threads=1
 ```
 

@@ -14,9 +14,8 @@ use jwm_file_core::{
     trash_item_at_with_undo,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     io::ErrorKind,
-    rc::Rc,
     sync::{Arc, mpsc},
     thread,
 };
@@ -82,40 +81,17 @@ pub(super) fn install(
             .collect::<Vec<_>>()
             .join("\n");
         form.details(&paths);
-        // A response ends the operation even when a caller still holds a
-        // widget reference. A later destroy signal must not clear a newer dialog.
-        let released = Rc::new(Cell::new(false));
-        let release = {
-            let state = state.clone();
-            move || {
-                if released.replace(true) {
-                    return false;
-                }
+        let (state, status) = (state.clone(), status.clone());
+        forms::present_confirmation(&dialog, move |accepted| {
+            {
                 let mut browser = state.borrow_mut();
                 browser.dialog_open = false;
                 browser.wake.signal();
-                true
             }
-        };
-        dialog.connect_destroy({
-            let release = release.clone();
-            move |_| {
-                release();
+            if accepted {
+                dispatch(&state, &status, &picked);
             }
         });
-        dialog.connect_response({
-            let (state, status) = (state.clone(), status.clone());
-            move |dialog, response| {
-                if !release() {
-                    return;
-                }
-                dialog.destroy();
-                if response == gtk::ResponseType::Accept {
-                    dispatch(&state, &status, &picked);
-                }
-            }
-        });
-        dialog.present();
     });
     window.add_action(&action);
 }

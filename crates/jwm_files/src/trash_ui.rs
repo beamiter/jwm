@@ -272,36 +272,18 @@ impl View {
         form.details(&format!(
             "项目：{slot}\n恢复位置：{original}\n保留回收站原件，且不会覆盖现有文件。"
         ));
-        let released = Rc::new(Cell::new(false));
-        dialog.connect_destroy({
-            let (view, released) = (self.clone(), released.clone());
-            move |_| {
-                if !released.replace(true) {
-                    view.confirming.set(false);
-                    view.update_controls();
-                }
+        let view = self.clone();
+        forms::present_confirmation(&dialog, move |accepted| {
+            view.confirming.set(false);
+            if accepted
+                && view
+                    .selected()
+                    .is_some_and(|current| Arc::ptr_eq(&entry, &current))
+            {
+                view.recover_copy(entry);
             }
+            view.update_controls();
         });
-        dialog.connect_response({
-            let (view, panel) = (self.clone(), panel.downgrade());
-            move |dialog, response| {
-                if released.replace(true) {
-                    return;
-                }
-                view.confirming.set(false);
-                dialog.destroy();
-                if response == gtk::ResponseType::Accept
-                    && panel.upgrade().is_some_and(|panel| panel.is_visible())
-                    && view
-                        .selected()
-                        .is_some_and(|current| Arc::ptr_eq(&entry, &current))
-                {
-                    view.recover_copy(entry.clone());
-                }
-                view.update_controls();
-            }
-        });
-        dialog.present();
     }
 
     fn recover_copy(self: &Rc<Self>, entry: Arc<HomeTrashEntry>) {
@@ -462,38 +444,18 @@ impl View {
         form.details(&format!(
             "项目：{slot}\n原位置：{original}\n原件将移出回收站，不会覆盖现有文件。"
         ));
-        let plan = Rc::new(RefCell::new(Some(plan)));
         self.confirming.set(true);
         self.update_controls();
-        dialog.connect_destroy({
-            let (view, plan) = (self.clone(), plan.clone());
-            move |_| {
-                if plan.take().is_some() {
-                    view.confirming.set(false);
-                    view.update_controls();
-                }
+        let view = self.clone();
+        forms::present_confirmation(&dialog, move |accepted| {
+            view.confirming.set(false);
+            if accepted && view.selected().is_some_and(|row| Arc::ptr_eq(&row, &entry)) {
+                view.restore_original(plan);
+            } else if let Some(status) = view.status.upgrade() {
+                status.set_text("未恢复，回收站原件未变。");
             }
+            view.update_controls();
         });
-        dialog.connect_response({
-            let (view, panel) = (self.clone(), panel.downgrade());
-            move |dialog, response| {
-                let Some(plan) = plan.take() else {
-                    return;
-                };
-                view.confirming.set(false);
-                dialog.destroy();
-                if response == gtk::ResponseType::Accept
-                    && panel.upgrade().is_some_and(|panel| panel.is_visible())
-                    && view.selected().is_some_and(|row| Arc::ptr_eq(&row, &entry))
-                {
-                    view.restore_original(plan);
-                } else if let Some(status) = view.status.upgrade() {
-                    status.set_text("未恢复，回收站原件未变。");
-                }
-                view.update_controls();
-            }
-        });
-        dialog.present();
     }
 
     fn restore_original(self: &Rc<Self>, plan: HomeTrashRestorePlan) {

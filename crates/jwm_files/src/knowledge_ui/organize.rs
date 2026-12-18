@@ -3,7 +3,7 @@
 use super::{Job, TabId, View, error_text};
 use gtk4::{self as gtk, prelude::*};
 use jwm_knowledge::store::{CollectionId, SpaceId, VersionId};
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct DocumentTarget {
@@ -246,15 +246,9 @@ fn confirm(
     crate::browser_chrome::style(&dialog);
     let form = Form::in_dialog(&dialog, "dialog-warning-symbolic", title, "");
     form.details(detail);
-    let accept = Cell::new(Some(accept));
-    dialog.connect_response(move |dialog, response| {
-        let accept = accept.take();
-        dialog.destroy();
-        if response == gtk::ResponseType::Accept
-            && let Some(accept) = accept
-        {
+    forms::present_confirmation(&dialog, move |accepted| {
+        if accepted {
             accept();
         }
     });
-    dialog.present();
 }

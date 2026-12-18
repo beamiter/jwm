@@ -11,6 +11,7 @@ use crate::{
     system_transfer, transfer_progress,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_content_ui::forms::{self, Form, Tone};
 use std::{
     cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
@@ -433,26 +434,22 @@ impl Writer {
             "文件夹名称",
             "jwm-files-remote-directory-name",
         );
-        dialog.connect_response({
-            let weak = Rc::downgrade(self);
-            let entry = entry.clone();
-            move |dialog, response| {
-                if response == gtk::ResponseType::Accept
+        bind_name_validation(&dialog, &entry, &feedback, parent.clone(), None);
+        let weak = Rc::downgrade(self);
+        let read_entry = entry.clone();
+        let read_parent = parent.clone();
+        forms::present_editor(
+            &dialog,
+            &entry,
+            move || read_parent.child(OsStr::new(read_entry.text().as_str())),
+            move |target| {
+                if let Some(target) = target
                     && let Some(writer) = weak.upgrade()
                 {
-                    let name = entry.text();
-                    let Some(target) = parent.child(OsStr::new(name.as_str())) else {
-                        feedback.set_text("请输入有效的文件夹名称。");
-                        feedback.set_visible(true);
-                        return;
-                    };
-                    writer.submit(parent.clone(), Write::CreateDirectory(target));
+                    writer.submit(parent, Write::CreateDirectory(target));
                 }
-                dialog.destroy();
-            }
-        });
-        dialog.present();
-        entry.grab_focus();
+            },
+        );
     }
 
     pub(super) fn rename_selection(self: &Rc<Self>) {
@@ -497,32 +494,36 @@ impl Writer {
             panel.insert_child_after(&original, panel.first_child().as_ref());
             -1
         };
-        dialog.connect_response({
-            let weak = Rc::downgrade(self);
-            let entry = entry.clone();
-            move |dialog, response| {
-                if response == gtk::ResponseType::Accept
+        bind_name_validation(
+            &dialog,
+            &entry,
+            &feedback,
+            selection.parent().clone(),
+            Some(selection.entry.name.clone()),
+        );
+        let weak = Rc::downgrade(self);
+        let read_entry = entry.clone();
+        let read_selection = selection.clone();
+        forms::present_editor(
+            &dialog,
+            &entry,
+            move || {
+                let name = OsString::from(read_entry.text().as_str());
+                (name != read_selection.entry.name
+                    && read_selection.parent().child(&name).is_some())
+                .then_some(name)
+            },
+            move |name| {
+                if let Some(name) = name
                     && let Some(writer) = weak.upgrade()
                 {
-                    let name = OsString::from(entry.text().as_str());
-                    if name == selection.entry.name || selection.parent().child(&name).is_none() {
-                        feedback.set_text("请输入不同的有效新名称。名称不能包含 /。");
-                        feedback.set_visible(true);
-                        return;
-                    }
                     writer.submit(
                         selection.parent().clone(),
-                        Write::Rename(Rename {
-                            selection: selection.clone(),
-                            name,
-                        }),
+                        Write::Rename(Rename { selection, name }),
                     );
                 }
-                dialog.destroy();
-            }
-        });
-        dialog.present();
-        entry.grab_focus();
+            },
+        );
         entry.select_region(0, end);
     }
 
@@ -726,40 +727,118 @@ fn name_prompt(
     placeholder: &str,
     widget_name: &str,
 ) -> (gtk::Dialog, gtk::Entry, gtk::Label) {
-    let dialog = gtk::Dialog::builder()
-        .transient_for(window)
-        .title(title)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(450)
-        .build();
-    dialog.add_button("取消", gtk::ResponseType::Cancel);
-    dialog.add_button(accept, gtk::ResponseType::Accept);
-    dialog.set_default_response(gtk::ResponseType::Accept);
-    let panel = dialog.content_area();
-    panel.set_spacing(8);
-    panel.set_margin_start(12);
-    panel.set_margin_end(12);
-    panel.set_margin_top(12);
-    panel.set_margin_bottom(12);
-    let destination = gtk::Label::builder()
-        .label(location)
-        .tooltip_text(location)
-        .xalign(0.0)
-        .ellipsize(gtk::pango::EllipsizeMode::Middle)
-        .build();
+    let dialog = forms::dialog(window, title, 450, "取消", accept, forms::Action::Submit);
+    let form = Form::in_dialog(&dialog, "document-edit-symbolic", title, "");
+    form.location(location);
     let entry = gtk::Entry::builder()
         .placeholder_text(placeholder)
         .activates_default(true)
         .build();
     entry.set_widget_name(widget_name);
-    let feedback = gtk::Label::builder()
-        .xalign(0.0)
-        .wrap(true)
-        .visible(false)
-        .build();
-    panel.append(&destination);
-    panel.append(&entry);
-    panel.append(&feedback);
+    form.field(placeholder, &entry);
+    let feedback = forms::feedback();
+    form.root.append(&feedback);
     (dialog, entry, feedback)
+}
+
+fn bind_name_validation(
+    dialog: &gtk::Dialog,
+    entry: &gtk::Entry,
+    feedback: &gtk::Label,
+    parent: RemoteLocation,
+    original: Option<OsString>,
+) {
+    let update = {
+        let dialog = dialog.downgrade();
+        let feedback = feedback.downgrade();
+        move |entry: &gtk::Entry| {
+            let Some((dialog, feedback)) = dialog.upgrade().zip(feedback.upgrade()) else {
+                return;
+            };
+            let name = entry.text();
+            let component = OsStr::new(name.as_str());
+            let unchanged = original.as_deref() == Some(component);
+            let valid = !unchanged && parent.child(component).is_some();
+            dialog.set_response_sensitive(gtk::ResponseType::Accept, valid);
+            // An untouched field is neutral, just like a local name editor.
+            if valid || unchanged || name.is_empty() {
+                forms::set_field_feedback(entry, &feedback, Tone::Info, "");
+            } else {
+                forms::set_field_feedback(
+                    entry,
+                    &feedback,
+                    Tone::Error,
+                    "请输入有效的名称，不能包含 /，也不能为 . 或 ..",
+                );
+            }
+        }
+    };
+    update(entry);
+    entry.connect_changed(update);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gtk::test]
+    #[ignore = "requires an isolated GTK display"]
+    fn native_remote_name_forms_validate_and_cancel_without_remote_access() {
+        let app = gtk::Application::new(
+            Some("org.jwm.Files.RemoteNameFixture"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(gio::Cancellable::NONE).unwrap();
+        let parent = gtk::ApplicationWindow::new(&app);
+        parent.present();
+        let location = RemoteLocation::parse("sftp://example.invalid/folder")
+            .unwrap()
+            .unwrap();
+        for original in [None, Some(OsString::from("original.txt"))] {
+            let (dialog, entry, feedback) = name_prompt(
+                &parent,
+                "Remote name fixture",
+                "Save",
+                &location.uri(),
+                "Name",
+                "remote-name-fixture",
+            );
+            bind_name_validation(
+                &dialog,
+                &entry,
+                &feedback,
+                location.clone(),
+                original.clone(),
+            );
+            let accept = dialog
+                .widget_for_response(gtk::ResponseType::Accept)
+                .unwrap();
+            for text in ["", ".", "..", "a/b"] {
+                entry.set_text(text);
+                assert!(!accept.is_sensitive(), "{text:?}");
+                assert_eq!(entry.has_css_class("error"), !text.is_empty());
+            }
+            entry.set_text("original.txt");
+            assert_eq!(accept.is_sensitive(), original.is_none());
+            assert!(!entry.has_css_class("error"));
+            entry.set_text("renamed.txt");
+            assert!(accept.is_sensitive());
+            assert!(!feedback.is_visible());
+            let calls = Rc::new(Cell::new(0));
+            let count = calls.clone();
+            forms::present_editor(
+                &dialog,
+                &entry,
+                || Some(()),
+                move |value| {
+                    assert!(value.is_none());
+                    count.set(count.get() + 1);
+                },
+            );
+            dialog.response(gtk::ResponseType::Cancel);
+            dialog.response(gtk::ResponseType::Accept);
+            assert_eq!(calls.get(), 1);
+        }
+        parent.destroy();
+    }
 }
