@@ -101,3 +101,91 @@ fn wrong_version_and_symlink_are_rejected_without_taking_the_lock() {
     assert_eq!(valid.receive(), b'L');
     assert!(valid.0.wait().unwrap().success());
 }
+
+fn acquire(root: &Path) -> Result<Session, u8> {
+    let mut session = Session::start(root);
+    session.write(b"JWMNS\x01L");
+    assert_eq!(session.receive(), b'R');
+    match session.receive() {
+        b'L' => Ok(session),
+        b'B' => {
+            assert!(session.0.wait().unwrap().success());
+            Err(b'B')
+        }
+        other => panic!("unexpected lock reply: {other}"),
+    }
+}
+
+#[test]
+fn ordered_pairs_exclude_reverse_and_overlap_across_helper_processes() {
+    use jwm_knowledge::notes_sync::{PairLockError, Side, try_lock_pair};
+
+    let a = Sandbox::new();
+    let b = Sandbox::new();
+    let c = Sandbox::new();
+    let id_a = [1; 16];
+    let id_b = [2; 16];
+    let id_c = [3; 16];
+
+    // C→A must take A first, then roll it back when C is already busy.
+    let held_c = acquire(&c.0).unwrap();
+    let mut order = Vec::new();
+    let attempt = try_lock_pair(id_c, id_a, |side| {
+        order.push(side);
+        match side {
+            Side::Local => acquire(&c.0),
+            Side::Peer => acquire(&a.0),
+        }
+    });
+    assert!(matches!(
+        attempt,
+        Err(PairLockError::Acquire(Side::Local, b'B'))
+    ));
+    assert_eq!(order, [Side::Peer, Side::Local]);
+    drop(acquire(&a.0).expect("A must be released after C refused the pair"));
+    drop(held_c);
+
+    let pair = try_lock_pair(id_a, id_b, |side| match side {
+        Side::Local => acquire(&a.0),
+        Side::Peer => acquire(&b.0),
+    })
+    .unwrap();
+
+    let mut order = Vec::new();
+    let reverse = try_lock_pair(id_b, id_a, |side| {
+        order.push(side);
+        match side {
+            Side::Local => acquire(&b.0),
+            Side::Peer => acquire(&a.0.join(".")),
+        }
+    });
+    assert!(matches!(
+        reverse,
+        Err(PairLockError::Acquire(Side::Peer, b'B'))
+    ));
+    assert_eq!(order, [Side::Peer]);
+
+    let mut order = Vec::new();
+    let overlap = try_lock_pair(id_a, id_c, |side| {
+        order.push(side);
+        match side {
+            Side::Local => acquire(&a.0),
+            Side::Peer => acquire(&c.0),
+        }
+    });
+    assert!(matches!(
+        overlap,
+        Err(PairLockError::Acquire(Side::Local, b'B'))
+    ));
+    assert_eq!(order, [Side::Local]);
+    drop(acquire(&c.0).expect("unrelated C remains available"));
+
+    drop(pair);
+    let free_a = acquire(&a.0).unwrap();
+    let free_b = acquire(&b.0).unwrap();
+    let free_c = acquire(&c.0).unwrap();
+    for root in [&a.0, &b.0, &c.0] {
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+    drop((free_a, free_b, free_c));
+}
