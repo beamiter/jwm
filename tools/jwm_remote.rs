@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "jwm_remote_askpass.rs"]
 mod askpass;
+#[path = "jwm_remote_backup.rs"]
+mod backup;
 #[path = "jwm_remote_session.rs"]
 mod managed_session;
 #[path = "jwm_remote_picker.rs"]
@@ -185,6 +187,11 @@ impl ShareArgs {
     after_help = r#"When SSH login is available, start a temporary loopback host with a fresh key.
   jwm-remote ssh [USER@]HOST --grab-input
 
+Moving to a new controller? Back up saved relay connections once, then restore
+on any JWM machine. Both actions are also available in 'jwm-remote pick'.
+  jwm-remote backup desktops.jwmremote
+  jwm-remote restore desktops.jwmremote
+
 Behind NAT, run a private Internet relay. Generate two different keys with
 'jwm-remote keygen --output PATH'. Copy relay.key securely to all three machines.
 Keep desktop.key on the two desktops only. Start the server, host and viewer in order.
@@ -304,6 +311,22 @@ enum Command {
     /// Join a relay with an invite from 'jwm-remote invite', read from standard input.
     #[command(after_help = relay_cli::ENROLL_HELP)]
     Enroll(relay_cli::EnrollArgs),
+    /// Save a relay's desktop connections and keys in one passphrase-protected file.
+    Backup {
+        /// New file. Defaults to a timestamped .jwmremote file in Downloads.
+        file: Option<PathBuf>,
+        /// Choose a relay when more than one has saved connections.
+        #[arg(long, value_name = "HOST[:PORT]")]
+        relay: Option<String>,
+    },
+    /// Restore saved desktops on this controller. Never enables incoming access.
+    Restore {
+        /// Encrypted .jwmremote file from a trusted controller.
+        file: PathBuf,
+        /// Skip the post-restore relay check.
+        #[arg(long)]
+        offline: bool,
+    },
     /// Share this desktop through the relay automatically in the graphical session.
     Autostart {
         #[command(subcommand)]
@@ -912,6 +935,8 @@ fn diagnostic_command(command: &Command) -> &'static str {
         Command::Keygen { .. } => "keygen",
         Command::Invite(_) => "invite",
         Command::Enroll(_) => "enroll",
+        Command::Backup { .. } => "backup",
+        Command::Restore { .. } => "restore",
         Command::Autostart { .. } => "autostart",
         Command::Doctor { .. } => "doctor",
         Command::ReplayBenchmark { .. } => "replay_benchmark",
@@ -1367,6 +1392,19 @@ fn profile_directory(directory: Option<PathBuf>) -> RemoteResult<PathBuf> {
     })
 }
 
+fn load_profiles(directory: &Path) -> RemoteResult<Vec<(String, Profile)>> {
+    let store = match Store::open(directory) {
+        Ok(store) => store,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    store
+        .list()?
+        .into_iter()
+        .map(|name| Ok((name.clone(), validated_profile(store.load(&name)?)?)))
+        .collect()
+}
+
 fn run_profile(directory: Option<PathBuf>, action: ProfileAction) -> RemoteResult<()> {
     let directory = profile_directory(directory)?;
     if matches!(action, ProfileAction::Init) {
@@ -1652,6 +1690,8 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
         }
         Command::Invite(args) => relay_cli::run_invite(args),
         Command::Enroll(args) => relay_cli::run_enroll(args),
+        Command::Backup { file, relay } => backup::run_backup(file, relay),
+        Command::Restore { file, offline } => backup::run_restore(&file, offline),
         Command::Autostart { action } => relay_cli::run_autostart(action),
         Command::Doctor {
             relay_check: Some(route),

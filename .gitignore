@@ -21,3 +21,6 @@ gpu.log
 
 # Native acceptance outputs are archived by CI, not checked-in build inputs.
 /artifacts/
+
+# Encrypted controller backups contain desktop credentials.
+*.jwmremote

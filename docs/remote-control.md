@@ -153,6 +153,56 @@ On `connect` and [managed sessions](../adapters/remote-session/README.md)
 host address. Existing backend, source selection, input and reconnect
 restrictions apply. The helpers never fall back to a direct connection.
 
+### Move to another controller
+
+Use **Remote Control** (`jwm-remote pick`) on two machines with the backup
+feature. The relay and the computers being controlled can keep running their
+existing versions. You can reuse the same file for subsequent moves until a
+key, address or saved connection changes.
+
+1. On the controller with the saved connections, choose **Back up** (Ctrl+B).
+   If there are multiple relays, choose one. Review the desktops and enter a
+   unique passphrase of at least 12 characters twice. Save the passphrase
+   separately. There is no password reset for this file.
+2. Copy the resulting `JWM-Remote-*.jwmremote` file from Downloads to the new
+   controller's Downloads folder. Keep the file private. Anyone with the file
+   and passphrase can use its keys, even when a profile defaults to view-only.
+3. On the new machine, choose **Restore** (Ctrl+R), select the file and enter
+   the passphrase. The hub also looks in the desktop and home directories.
+   Review the relay, names, IDs and input preferences. Select **Restore** with
+   the mouse or Tab then Enter. Cancel is selected initially.
+4. The summary checks relay authentication and registration without taking a
+   desktop session. If the relay is unreachable, the local settings remain
+   installed. Open a saved connection to verify its desktop key.
+
+The same workflow is available in a terminal, including on a headless machine.
+Only restore files from a trusted controller. The commands read a hidden
+passphrase from the terminal or one line on stdin when piped. The passphrase
+is never a command-line option.
+
+```bash
+# Old controller. Omit the path to use a timestamped file in Downloads.
+jwm-remote backup desktops.jwmremote
+# New controller. Add --offline to skip contacting the relay.
+jwm-remote restore desktops.jwmremote
+jwm-remote pick
+```
+
+With multiple relays use `backup --relay HOST[:PORT] FILE`. Each file contains
+one relay's address, access key, saved relay profiles and their desktop keys.
+The file uses a random salt, Argon2id (64 MiB, three passes, four lanes,
+[RFC 9106 section 7.4](https://www.rfc-editor.org/rfc/rfc9106.html#section-7.4))
+and authenticated XChaCha20-Poly1305 encryption. Export refuses to overwrite a file.
+
+Restore rebuilds local paths under `$XDG_CONFIG_HOME/jwm/remote` and creates
+private profiles. A fresh controller can now use `jwm-remote connect --relay ID
+--grab-input`. Display selection resets to automatic. Clipboard sharing is off
+for new connections. Existing preferences for matching profiles are preserved.
+A conflicting default relay, different key or profile name pointing elsewhere
+blocks the import. SSH, LAN, recent-only targets, host identity and autostart
+are excluded. Restoring never starts a host. To share a new desktop, use
+`invite` and `enroll` separately.
+
 ### Relay behavior and troubleshooting
 
 - Both sides authenticate to the relay with a separate Noise handshake
@@ -2598,7 +2648,8 @@ still require separate acceptance evidence.
 Press **Alt+R**, type **Remote Control** and open the application. You can also
 open it from JWM's Shell Hub (`Alt+F10`, then `R`) or run
 `jwm-remote pick` in an X11 graphical session. Search or select a saved or recently
-seen destination. Choose **Add connection…** to save a LAN endpoint, Internet relay or SSH
+seen destination. Use [Back up or Restore](#move-to-another-controller)
+to move existing relay connections. Choose **Add connection…** to save a LAN endpoint, Internet relay or SSH
 destination, and use `jwm-remote profile remove NAME` to remove a saved profile.
 For LAN, the selected host must already be listening and you need its shared key.
 For **Internet relay**, enter `ID@HOST[:PORT]`, then the absolute paths to the

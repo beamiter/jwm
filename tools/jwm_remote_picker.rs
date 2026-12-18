@@ -1,6 +1,7 @@
 use super::{
-    Cli, Command, SeamlessInput, StreamQuality, command_from_profile, picker_ui, profile_directory,
-    profile_error, profile_from_command, run, run_with_ssh_prompt, validated_profile,
+    Cli, Command, SeamlessInput, StreamQuality, command_from_profile, load_profiles, picker_ui,
+    profile_directory, profile_error, profile_from_command, run, run_with_ssh_prompt,
+    validated_profile,
 };
 use clap::{Args, Parser, ValueEnum};
 use jwm::remote::RemoteResult;
@@ -197,19 +198,6 @@ fn candidates(
     entries
 }
 
-fn load_profiles(directory: &Path) -> RemoteResult<Vec<(String, Profile)>> {
-    let store = match Store::open(directory) {
-        Ok(store) => store,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    store
-        .list()?
-        .into_iter()
-        .map(|name| Ok((name.clone(), validated_profile(store.load(&name)?)?)))
-        .collect()
-}
-
 fn history_or_empty<T>(result: io::Result<Vec<T>>) -> Vec<T> {
     result.unwrap_or_else(|error| {
         eprintln!("jwm-remote: could not load peer history: {error}");
@@ -271,6 +259,22 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             "Add connection…".to_owned(),
             "Refresh reachability".to_owned(),
         ]);
+        let restore = rows.len();
+        rows.push(
+            "Restore connections…  |  Set up this computer from an encrypted backup".to_owned(),
+        );
+        let backup = checked
+            .iter()
+            .any(|(candidate, _)| {
+                candidate.saved.is_some() && matches!(candidate.target, Target::Relay(_))
+            })
+            .then(|| {
+                rows.push(
+                    "Back up connections…  |  Take your relay desktops to another computer"
+                        .to_owned(),
+                );
+                rows.len() - 1
+            });
         let edit_quality = rows.len();
         if checked
             .iter()
@@ -289,20 +293,35 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
                     .unwrap_or(StreamQuality::High)
             })
             .collect();
-        let Some(index) = picker_ui::choose_computer(&rows, &mut qualities, |index, quality| {
-            let candidate = &mut checked[index].0;
-            if let Some((name, profile)) = &mut candidate.saved {
-                *profile = save_quality(&directory, name, profile, quality)?;
-            } else {
-                recent_settings.insert(candidate.target.clone(), quality);
-            }
-            Ok(())
-        })?
+        let Some(index) = picker_ui::choose_computer(
+            &rows,
+            &mut qualities,
+            restore,
+            backup,
+            |index, quality| {
+                let candidate = &mut checked[index].0;
+                if let Some((name, profile)) = &mut candidate.saved {
+                    *profile = save_quality(&directory, name, profile, quality)?;
+                } else {
+                    recent_settings.insert(candidate.target.clone(), quality);
+                }
+                Ok(())
+            },
+        )?
         else {
             return Ok(());
         };
         if index == add {
             add_connection(&directory)?;
+        } else if index == restore || Some(index) == backup {
+            let result = if index == restore {
+                super::backup::restore_dialog(&directory)
+            } else {
+                super::backup::backup_dialog(&directory)
+            };
+            if let Err(error) = result {
+                picker_ui::notice("Connection transfer failed", &error.to_string())?;
+            }
         } else if index == edit_quality {
             edit_saved_quality(&directory)?;
         } else if index < add {

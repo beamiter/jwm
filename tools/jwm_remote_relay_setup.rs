@@ -20,7 +20,7 @@ use jwm::remote::relay_setup::{
     relay_key_path, save_config, validate_id,
 };
 use std::ffi::OsString;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
@@ -302,24 +302,40 @@ pub(super) fn run_enroll(args: EnrollArgs) -> RemoteResult<()> {
 
 /// One token line from stdin; hidden while typing on a terminal.
 fn read_token() -> io::Result<Zeroizing<String>> {
+    let line = read_secret_line("Paste the jwmr1- invite line: ")?;
+    if line.trim().is_empty() {
+        return Err(invalid_input("no invite was given on standard input"));
+    }
+    Ok(line)
+}
+
+/// Keep credentials out of argv and fail closed if terminal echo cannot be disabled.
+pub(super) fn read_secret_line(prompt: &str) -> io::Result<Zeroizing<String>> {
     let stdin = io::stdin();
-    let _echo = if stdin.is_terminal() {
-        eprint!("Paste the jwmr1- invite line: ");
-        io::stderr().flush()?;
-        EchoGuard::disable()
+    let echo = if stdin.is_terminal() {
+        let guard =
+            EchoGuard::disable().ok_or_else(|| io::Error::other("cannot hide terminal input"))?;
+        eprint!("{prompt}");
+        Some(guard)
     } else {
         None
     };
-    let mut line = Zeroizing::new(String::new());
+    let mut line = Zeroizing::new(String::with_capacity(MAX_TOKEN_LINE + 2));
     stdin
         .lock()
-        .take(MAX_TOKEN_LINE as u64)
+        .take((MAX_TOKEN_LINE + 2) as u64)
         .read_line(&mut line)?;
-    if _echo.is_some() {
+    if echo.is_some() {
         eprintln!();
     }
-    if line.trim().is_empty() {
-        return Err(invalid_input("no invite was given on standard input"));
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    if line.len() > MAX_TOKEN_LINE {
+        return Err(invalid_input("secret input exceeds 1024 bytes"));
     }
     Ok(line)
 }

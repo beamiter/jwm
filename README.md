@@ -507,6 +507,12 @@ computers with their TCP reachability. See [binding it to Super+R](docs/remote-c
 Closing the SSH viewer stops its temporary host. Both machines need compatible
 `jwm-remote` versions.
 
+**Moving to a new controller?** In Remote Control, choose **Back up** (Ctrl+B)
+on the old machine. Copy the encrypted `.jwmremote` file to Downloads on the new
+machine and choose **Restore** (Ctrl+R). One passphrase restores all saved
+desktops for that relay. [Controller migration](docs/remote-control.md#move-to-another-controller) ·
+[换机指南](docs/remote-relay-server.zh-CN.md#控制端换机)
+
 **On different networks, including behind NAT**, run a private relay on a
 server both desktops can reach. Both desktops connect outbound. Generate two
 different keys with `jwm-remote keygen --output PATH`. Share `relay.key` with

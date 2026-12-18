@@ -15,6 +15,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+use xbar_core::components::Interaction;
 use xbar_core::shell_palette::ShellPalette;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -56,9 +57,15 @@ fn choices<'a>(title: &'a str, rows: &'a [String], selected: usize) -> RemoteRes
 pub fn choose_computer(
     rows: &[String],
     qualities: &mut [StreamQuality],
+    restore: usize,
+    backup: Option<usize>,
     mut save: impl FnMut(usize, StreamQuality) -> RemoteResult<()>,
 ) -> RemoteResult<Option<usize>> {
     let mut dialog = choices("Remote Control", rows, 0)?;
+    dialog.shortcuts.push((restore, b'r', "Restore   Ctrl+R"));
+    if let Some(backup) = backup {
+        dialog.shortcuts.push((backup, b'b', "Back up   Ctrl+B"));
+    }
     loop {
         match dialog.run(qualities)? {
             Answer::Quality(index, step) => {
@@ -116,10 +123,19 @@ pub fn secret_prompt(title: &str, message: &str) -> RemoteResult<Option<Zeroizin
 }
 
 pub fn confirm(title: &str, message: &str) -> RemoteResult<bool> {
+    confirm_action(title, message, "Trust and continue")
+}
+
+pub fn confirm_action(title: &str, message: &str, action: &str) -> RemoteResult<bool> {
     Ok(matches!(
-        Dialog::new(title, Mode::Confirm(message))?.run(&[])?,
+        Dialog::new(title, Mode::Confirm(message, action))?.run(&[])?,
         Answer::Confirmed
     ))
+}
+
+pub fn notice(title: &str, message: &str) -> RemoteResult<()> {
+    Dialog::new(title, Mode::Notice(message))?.run(&[])?;
+    Ok(())
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -139,7 +155,8 @@ enum Mode<'a> {
         secret: bool,
         initial: &'a str,
     },
-    Confirm(&'a str),
+    Confirm(&'a str, &'a str),
+    Notice(&'a str),
 }
 enum Answer {
     Cancelled,
@@ -175,17 +192,22 @@ struct Dialog<'a> {
     palette: ShellPalette,
     keyboard_grab: bool,
     quality_error: Option<String>,
+    // Pinned actions target the same searchable rows as keyboard navigation.
+    shortcuts: Vec<(usize, u8, &'static str)>,
+    pressed: Option<usize>,
 }
 
 impl<'a> Dialog<'a> {
     fn new(title: &'a str, mode: Mode<'a>) -> RemoteResult<Self> {
         validate_line(title)?;
         let message = match &mode {
-            Mode::Confirm(message) | Mode::Input { message, .. } => *message,
+            Mode::Confirm(message, _) | Mode::Notice(message) | Mode::Input { message, .. } => {
+                *message
+            }
             _ => "",
         };
-        if message.len() > 16384 {
-            return Err(invalid("SSH prompt exceeds 16 KiB").into());
+        if message.len() > 24 * 1024 {
+            return Err(invalid("Remote prompt exceeds 24 KiB").into());
         }
         let (conn, screen_index) = x11rb::connect(None)?;
         let screen = &conn.setup().roots[screen_index];
@@ -207,7 +229,9 @@ impl<'a> Dialog<'a> {
             Mode::Input { message, .. } => {
                 (280 + message.lines().count().min(12) * 25).clamp(330, 600)
             }
-            Mode::Confirm(message) => (200 + message.lines().count().min(16) * 25).clamp(300, 690),
+            Mode::Confirm(message, _) | Mode::Notice(message) => {
+                (200 + message.lines().count().min(16) * 25).clamp(300, 690)
+            }
         };
         let height = usize::from(monitor.3)
             .saturating_sub(64)
@@ -244,6 +268,7 @@ impl<'a> Dialog<'a> {
                 EventMask::EXPOSURE
                     | EventMask::KEY_PRESS
                     | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
                     | EventMask::STRUCTURE_NOTIFY,
             ),
         )?
@@ -358,6 +383,8 @@ impl<'a> Dialog<'a> {
             palette,
             keyboard_grab,
             quality_error: None,
+            shortcuts: Vec::new(),
+            pressed: None,
         })
     }
 
@@ -391,6 +418,23 @@ impl<'a> Dialog<'a> {
             self.first = self.selected + 1 - self.visible();
         }
     }
+    fn shortcut_buttons(&self) -> impl Iterator<Item = (usize, &'static str, usize)> + '_ {
+        self.shortcuts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(index, _, label))| {
+                let left = self.width.checked_sub(PAD + 148 + i * 156)?;
+                (left >= 246).then_some((index, label, left))
+            })
+    }
+
+    fn shortcut_at(&self, x: i16, y: i16) -> Option<usize> {
+        let x = usize::try_from(x).ok()?;
+        self.shortcut_buttons().find_map(|(index, _, left)| {
+            ((16..56).contains(&y) && (left..left + 148).contains(&x)).then_some(index)
+        })
+    }
+
     fn run(&mut self, qualities: &[StreamQuality]) -> RemoteResult<Answer> {
         self.draw(qualities)?;
         loop {
@@ -401,7 +445,18 @@ impl<'a> Dialog<'a> {
                     return Ok(Answer::Cancelled);
                 }
                 Event::DestroyNotify(_) => return Ok(Answer::Cancelled),
+                Event::ButtonRelease(event) if event.detail == 1 => {
+                    if let Some(index) = self.pressed.take() {
+                        if self.shortcut_at(event.event_x, event.event_y) == Some(index) {
+                            return Ok(Answer::Choice(index));
+                        }
+                        self.draw(qualities)?;
+                    }
+                }
                 Event::ButtonPress(event) => {
+                    if event.detail == 1 {
+                        self.pressed = self.shortcut_at(event.event_x, event.event_y);
+                    }
                     let y = usize::try_from(event.event_y).unwrap_or(0);
                     if matches!(self.mode, Mode::Choose(_)) {
                         match event.detail {
@@ -430,10 +485,13 @@ impl<'a> Dialog<'a> {
                             _ => {}
                         }
                     } else if event.detail == 1 && y >= self.height - FOOT {
+                        if matches!(self.mode, Mode::Notice(_)) {
+                            return Ok(Answer::Confirmed);
+                        }
                         if usize::try_from(event.event_x).unwrap_or(0) < self.width / 2 {
                             return Ok(Answer::Cancelled);
                         }
-                        if matches!(self.mode, Mode::Confirm(_)) {
+                        if matches!(self.mode, Mode::Confirm(..)) {
                             return Ok(Answer::Confirmed);
                         }
                         return Ok(Answer::Text(std::mem::replace(
@@ -481,8 +539,17 @@ impl<'a> Dialog<'a> {
                             (base as u8).to_ascii_uppercase() as u32
                         };
                     }
+                    if event.state.contains(KeyButMask::CONTROL)
+                        && !event.state.intersects(KeyButMask::MOD1 | KeyButMask::MOD4)
+                        && let Some(&(index, _, _)) = self
+                            .shortcuts
+                            .iter()
+                            .find(|(_, key, _)| base == u32::from(*key))
+                    {
+                        return Ok(Answer::Choice(index));
+                    }
                     let shortcuts = KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
-                    let accepts_text = !matches!(self.mode, Mode::Confirm(_))
+                    let accepts_text = !matches!(self.mode, Mode::Confirm(..) | Mode::Notice(_))
                         && !event.state.intersects(shortcuts);
                     match symbol {
                         0xff1b => return Ok(Answer::Cancelled),
@@ -492,8 +559,9 @@ impl<'a> Dialog<'a> {
                                     return Ok(Answer::Choice(*choice));
                                 }
                             }
-                            Mode::Confirm(_) if self.accept => return Ok(Answer::Confirmed),
-                            Mode::Confirm(_) => return Ok(Answer::Cancelled),
+                            Mode::Notice(_) => return Ok(Answer::Confirmed),
+                            Mode::Confirm(..) if self.accept => return Ok(Answer::Confirmed),
+                            Mode::Confirm(..) => return Ok(Answer::Cancelled),
                             Mode::Input { .. } => {
                                 return Ok(Answer::Text(std::mem::replace(
                                     &mut self.typed,
@@ -519,15 +587,21 @@ impl<'a> Dialog<'a> {
                         0xff56 if matches!(self.mode, Mode::Choose(_)) => {
                             self.move_selection(self.visible() as isize)
                         }
-                        0xff55 => self.message_offset = self.message_offset.saturating_sub(5),
-                        0xff56 => self.message_offset = self.message_offset.saturating_add(5),
+                        0xff55 => {
+                            self.message_offset =
+                                self.message_offset.saturating_sub(self.message_layout().2)
+                        }
+                        0xff56 => {
+                            self.message_offset =
+                                self.message_offset.saturating_add(self.message_layout().2)
+                        }
                         0xff50 if matches!(self.mode, Mode::Choose(_)) => {
                             self.move_selection(-(self.matches.len() as isize))
                         }
                         0xff57 if matches!(self.mode, Mode::Choose(_)) => {
                             self.move_selection(self.matches.len() as isize)
                         }
-                        0xff09 | 0xff51 | 0xff53 if matches!(self.mode, Mode::Confirm(_)) => {
+                        0xff09 | 0xff51 | 0xff53 if matches!(self.mode, Mode::Confirm(..)) => {
                             self.accept = !self.accept
                         }
                         0xff08 => {
@@ -571,6 +645,21 @@ impl<'a> Dialog<'a> {
         );
         match self.mode {
             Mode::Choose(rows) => {
+                for (index, label, left) in self.shortcut_buttons() {
+                    let style = self.palette.button(
+                        false,
+                        Interaction::resolve(true, false, self.pressed == Some(index)),
+                    );
+                    canvas.rect(left, 16, 148, 40, style.rim);
+                    canvas.rect(
+                        left + 1,
+                        17,
+                        146,
+                        38,
+                        style.wash.unwrap_or(self.palette.field),
+                    );
+                    canvas.text(left + 12, 27, label, 15.0, style.ink, 132);
+                }
                 canvas.rect(PAD, 76, self.width - PAD * 2, 40, self.palette.field);
                 let query = if self.typed.is_empty() {
                     "Search"
@@ -717,7 +806,25 @@ impl<'a> Dialog<'a> {
                     self.width / 2 - PAD,
                 );
             }
-            Mode::Confirm(message) => {
+            Mode::Notice(message) => {
+                self.draw_message(&mut canvas, message);
+                canvas.rect(
+                    PAD,
+                    self.height - FOOT + 4,
+                    self.width - PAD * 2,
+                    38,
+                    self.palette.selection,
+                );
+                canvas.text(
+                    PAD + 12,
+                    self.height - FOOT + 14,
+                    "Enter  Done",
+                    16.0,
+                    [1.0; 4],
+                    self.width - PAD * 2 - 24,
+                );
+            }
+            Mode::Confirm(message, action) => {
                 self.draw_message(&mut canvas, message);
                 let left = if self.accept {
                     self.palette.field
@@ -758,7 +865,7 @@ impl<'a> Dialog<'a> {
                 canvas.text(
                     self.width / 2 + 20,
                     self.height - FOOT + 14,
-                    "Trust and continue",
+                    action,
                     16.0,
                     if self.accept {
                         [1.0; 4]
@@ -799,8 +906,20 @@ impl<'a> Dialog<'a> {
         Ok(())
     }
 
+    fn message_layout(&self) -> (usize, usize, usize) {
+        let y = if self.height < 270 { 62 } else { 82 };
+        let field = if matches!(self.mode, Mode::Input { .. }) {
+            65
+        } else {
+            0
+        };
+        let bottom = self.height - FOOT - field;
+        let count = (bottom.saturating_sub(y + 22) / 25).max(1);
+        (y, bottom, count)
+    }
+
     fn draw_message(&self, canvas: &mut Canvas<'_>, message: &str) {
-        let mut y = 82;
+        let (mut y, bottom, count) = self.message_layout();
         let available = self.width - PAD * 2;
         let max_chars = (available / 9).max(16);
         let lines: Vec<String> = message
@@ -810,24 +929,30 @@ impl<'a> Dialog<'a> {
                 if chars.is_empty() {
                     return vec![String::new()];
                 }
-                chars
-                    .chunks(max_chars)
-                    .map(|chunk| chunk.iter().collect())
-                    .collect()
+                let mut lines = Vec::new();
+                let mut rest = chars.as_slice();
+                while rest.len() > max_chars {
+                    let end = rest[..max_chars]
+                        .iter()
+                        .rposition(|ch| ch.is_whitespace())
+                        .filter(|&n| n > 0)
+                        .map_or(max_chars, |n| n + 1);
+                    lines.push(rest[..end].iter().collect());
+                    rest = &rest[end..];
+                }
+                lines.push(rest.iter().collect());
+                lines
             })
             .collect();
-        let count = self.height.saturating_sub(FOOT + 80 + y + 28) / 25;
-        let offset = self
-            .message_offset
-            .min(lines.len().saturating_sub(count.max(1)));
+        let offset = self.message_offset.min(lines.len().saturating_sub(count));
         for line in lines.iter().skip(offset).take(count) {
             canvas.text(PAD, y, line, 15.0, self.palette.ink, available);
             y += 25;
         }
-        if lines.len() > count {
+        if lines.len() > count && bottom >= y + 18 {
             canvas.text(
                 PAD,
-                self.height - FOOT - 85,
+                bottom - 20,
                 "Page Up / Page Down  Scroll message",
                 12.0,
                 self.palette.muted_ink,

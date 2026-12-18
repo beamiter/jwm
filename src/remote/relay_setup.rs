@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use zeroize::Zeroizing;
@@ -224,23 +224,31 @@ pub fn load_config(dir: &Path) -> io::Result<Option<RelayConfig>> {
 
 /// Atomically replace `relay.toml` inside an existing private directory.
 pub fn save_config(dir: &Path, config: &RelayConfig) -> io::Result<()> {
+    write_config(dir, config, true)
+}
+
+/// Set a default only on a fresh machine, without racing a concurrent enrollment.
+pub fn create_config(dir: &Path, config: &RelayConfig) -> io::Result<()> {
+    write_config(dir, config, false)
+}
+
+fn write_config(dir: &Path, config: &RelayConfig, replace: bool) -> io::Result<()> {
     config.validate().map_err(invalid_data)?;
     let text = toml::to_string(config).map_err(io::Error::other)?;
-    let temporary = dir.join(format!(".{CONFIG_FILE}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, dir.join(CONFIG_FILE))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    write_private(&dir.join(CONFIG_FILE), text.as_bytes(), replace)
+}
+
+fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    if replace {
+        temporary.persist(path)
+    } else {
+        temporary.persist_noclobber(path)
     }
-    result
+    .map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Create `path` (and missing parents) as a private directory, or check an
@@ -312,26 +320,7 @@ pub fn install_key(path: &Path, key: &[u8], replace: bool) -> RemoteResult<KeyIn
     }
     let mut printable = Zeroizing::new(printable_key(key));
     printable.push('\n');
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| invalid_data("key path has no file name"))?
-        .to_string_lossy()
-        .into_owned();
-    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(printable.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error.into());
-    }
+    write_private(path, printable.as_bytes(), replace)?;
     Ok(if existing.is_some() {
         KeyInstall::Replaced
     } else {
