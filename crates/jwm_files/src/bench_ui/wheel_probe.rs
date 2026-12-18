@@ -192,6 +192,7 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         assert_eq!(xdotool(&display, &["getwindowfocus"]), xwin);
         assert!(window.is_active());
         let baseline = adjustment.value();
+        let page_size = adjustment.page_size();
         old_adjustment.set(baseline);
         event.set(None);
         press_count.set(0);
@@ -211,6 +212,12 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         let (receipt, moved) = painted.get().unwrap();
         assert_eq!(press_count.get(), 1);
         assert!(dy > 0.0 && requested <= received && received <= receipt);
+        if nested {
+            assert_eq!(adjustment.page_size(), page_size);
+            println!(
+                "files-native-wheel-geometry step={step} entries={entries} page_size={page_size} detents={dy}"
+            );
+        }
         println!(
             "files-native-wheel step={step} entries={entries} request_to_paint_ms={:.3} event_to_paint_ms={:.3} request_to_event_ms={:.3} helper_spawn_ms={:.3} adjustment_delta={:.3}",
             display_ms(receipt - requested),
