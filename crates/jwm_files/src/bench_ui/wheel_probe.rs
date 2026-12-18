@@ -212,6 +212,13 @@ pub(super) fn measure(window: &gtk::Window, list: &gtk::ListView, entries: u32) 
         assert_eq!(press_count.get(), 1);
         assert!(dy > 0.0 && requested <= received && received <= receipt);
         println!(
+            "WHEEL_VIEWPORT step={step} viewport_height={} page_size={:.4} dy={dy:.4} baseline={baseline:.4} moved={moved:.4} step_increment={:.4} gtk_detent_prediction={:.4}",
+            list.height(),
+            adjustment.page_size(),
+            adjustment.step_increment(),
+            dy * adjustment.page_size().powf(2.0 / 3.0),
+        );
+        println!(
             "files-native-wheel step={step} entries={entries} request_to_paint_ms={:.3} event_to_paint_ms={:.3} request_to_event_ms={:.3} helper_spawn_ms={:.3} adjustment_delta={:.3}",
             display_ms(receipt - requested),
             display_ms(receipt - received),
