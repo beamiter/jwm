@@ -66,10 +66,7 @@ impl LocalOllama {
     }
 
     fn verify_cached(&mut self, cancel: &Cancellation) -> Result<(), EmbeddingError> {
-        if self
-            .verified_at
-            .is_some_and(|at| at.elapsed() < VERIFY_TTL)
-        {
+        if self.verified_at.is_some_and(|at| at.elapsed() < VERIFY_TTL) {
             return Ok(());
         }
         self.verify_local_model(cancel)?;
