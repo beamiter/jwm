@@ -925,10 +925,20 @@ fn show(
         }
     });
 
+    // Navigate results without moving keyboard focus away from the search entry.
+    let adjustment = scroll.vadjustment();
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
         let (dialog, list, execute) = (dialog.downgrade(), list.clone(), execute.clone());
+        let reveal_list = list.clone();
+        let select_and_reveal = move |row: &gtk::ListBoxRow| {
+            reveal_list.select_row(Some(row));
+            if let Some(bounds) = row.compute_bounds(&reveal_list) {
+                let top = f64::from(bounds.y());
+                adjustment.clamp_page(top, top + f64::from(bounds.height()));
+            }
+        };
         move |_, key, _, _| match key {
             gdk::Key::Escape => {
                 if let Some(dialog) = dialog.upgrade() {
@@ -939,8 +949,7 @@ fn show(
             gdk::Key::Down => {
                 let current = list.selected_row().map_or(-1, |r| r.index());
                 if let Some(next) = list.row_at_index(current + 1) {
-                    list.select_row(Some(&next));
-                    next.grab_focus();
+                    select_and_reveal(&next);
                 }
                 glib::Propagation::Stop
             }
@@ -949,8 +958,7 @@ fn show(
                 if current > 0
                     && let Some(prev) = list.row_at_index(current - 1)
                 {
-                    list.select_row(Some(&prev));
-                    prev.grab_focus();
+                    select_and_reveal(&prev);
                 }
                 glib::Propagation::Stop
             }
