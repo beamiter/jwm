@@ -491,9 +491,20 @@ def run_wheel(args, root, log, native, host_display, outer, jwm_pid, spawn):
             assert lines.count(marker) == 1, marker
         steps = [line for line in lines if line.startswith("files-native-wheel step=")]
         assert len(steps) == 12
-        for index, line in enumerate(steps, 1):
+        geometry = [line for line in lines if line.startswith("files-native-wheel-geometry ")]
+        assert len(geometry) == len(steps), geometry
+        for index, (line, dimensions) in enumerate(zip(steps, geometry), 1):
             assert line.startswith(f"files-native-wheel step={index} entries={entries} ")
-            assert float(line.rsplit("adjustment_delta=", 1)[1]) == 93.0, line
+            prefix = f"files-native-wheel-geometry step={index} entries={entries} "
+            assert dimensions.startswith(prefix), dimensions
+            page, detents = dimensions[len(prefix):].split()
+            page = float(page.removeprefix("page_size="))
+            detents = float(detents.removeprefix("detents="))
+            assert 0 < page < float("inf") and detents == 1.0, dimensions
+            moved = float(line.rsplit("adjustment_delta=", 1)[1])
+            # GTK scales one discrete vertical wheel detent by page_size^(2/3).
+            # The list adjustment can quantize to an integer logical pixel.
+            assert moved > 0 and abs(moved - page ** (2 / 3)) < 1.0, (line, dimensions)
         for line in lines:
             if line.startswith(("files-native-wheel", "JWM_FILES_")):
                 print(line, flush=True)
