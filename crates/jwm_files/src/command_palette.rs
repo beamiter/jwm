@@ -630,7 +630,7 @@ fn build_catalog(
 ) -> Vec<CommandEntry> {
     let mut entries = Vec::with_capacity(STATIC_COMMANDS.len() + places.len() + 32);
     if state.borrow().in_knowledge() {
-        for (doc_id, path) in knowledge.quick_open_documents().into_iter().take(64) {
+        for (doc_id, path) in knowledge.quick_open_documents(64) {
             let display = jwm_file_core::display_native_name(path.as_os_str());
             let name = path
                 .file_name()

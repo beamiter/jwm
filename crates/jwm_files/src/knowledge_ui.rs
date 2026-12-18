@@ -2366,11 +2366,12 @@ impl View {
             .map(|candidate| candidate.path.clone())
     }
 
-    pub(super) fn quick_open_documents(&self) -> Vec<(String, PathBuf)> {
+    pub(super) fn quick_open_documents(&self, limit: usize) -> Vec<(String, PathBuf)> {
         self.catalog
             .borrow()
             .documents
             .iter()
+            .take(limit)
             .map(|doc| (doc.id.clone(), doc.path.clone()))
             .collect()
     }
