@@ -5674,15 +5674,35 @@ mod wayland_acceptance {
                 .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
         };
         let drag_source = drag_controller(&handle).expect("native drag source on the handle");
+        let drag_sequence = std::cell::Cell::new(0_u32);
         let start_drag = |label: &gtk::Label, drag_source: &gtk::DragSource| {
+            let seq = drag_sequence.get() + 1;
+            drag_sequence.set(seq);
             let (sx, sy) = widget_center(&from, label);
+            let begin = drag_source.connect_drag_begin(move |_, _| {
+                eprintln!("X11_DRAG_TRACE stage=gtk_begin seq={seq}");
+            });
+            eprintln!(
+                "X11_DRAG_TRACE stage=before_press seq={seq} label={:?} state={:?} active={} at=({sx},{sy})",
+                label.label(),
+                label.state_flags(),
+                from.is_active()
+            );
             move_in("source", sx, sy);
             pump_for(60);
             xd(&["mousedown", "1"]);
             // GTK 4.14 requires 100 ms after press before threshold motion starts a drag.
             pump_for(180);
             move_in("source", sx + 32, sy);
+            eprintln!(
+                "X11_DRAG_TRACE stage=after_motion seq={seq} mapped={} state={:?} active={} intended=({},{sy})",
+                label.is_mapped(),
+                label.state_flags(),
+                from.is_active(),
+                sx + 32
+            );
             until(|| drag_source.drag().is_some(), "XTEST started a GTK drag");
+            drag_source.disconnect(begin);
         };
         let finish_hover_at =
             |destination: &gtk::Label, highlight: &gtk::Widget, drag_source: &gtk::DragSource| {
