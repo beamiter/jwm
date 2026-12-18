@@ -122,8 +122,10 @@ impl View {
             .default_width(580)
             .build();
         dialog.set_widget_name("jwm-knowledge-recent-dialog");
+        crate::browser_chrome::style(&dialog);
         let list = gtk::ListBox::new();
         list.set_widget_name("jwm-knowledge-recent-list");
+        list.add_css_class("jwm-knowledge-list");
         list.set_activate_on_single_click(false);
         for item in &items {
             let (name, path) = match item {

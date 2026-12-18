@@ -567,6 +567,7 @@ fn window(view: &Rc<View>, title: &str, slots: Vec<Rc<Slot>>) -> Option<gtk::Win
         .default_width(1100)
         .default_height(720)
         .build();
+    crate::browser_chrome::style(&window);
     let keys = gtk::EventControllerKey::new();
     let weak = window.downgrade();
     keys.connect_key_pressed(move |_, key, _, _| {

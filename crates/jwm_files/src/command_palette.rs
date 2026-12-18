@@ -308,6 +308,102 @@ const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.files-mode",
     },
     StaticCommand {
+        title: "知识库：切换专注阅读模式（Zen）",
+        category: "知识库",
+        icon: "view-fullscreen-symbolic",
+        shortcut: Some("Alt+Z"),
+        keywords: "knowledge zen focus reader fullscreen 知识库 专注 全屏 阅读",
+        action: "win.knowledge-zen",
+    },
+    StaticCommand {
+        title: "知识库：显示 / 隐藏左侧导航栏",
+        category: "知识库",
+        icon: "sidebar-show-symbolic",
+        shortcut: Some("F9"),
+        keywords: "knowledge sidebar nav panel 知识库 侧栏 导航",
+        action: "win.knowledge-sidebar",
+    },
+    StaticCommand {
+        title: "知识库：聚焦搜索与筛选",
+        category: "知识库",
+        icon: "edit-find-symbolic",
+        shortcut: Some("Ctrl+F"),
+        keywords: "knowledge search query facet 知识库 搜索 查找 筛选",
+        action: "win.knowledge-focus-search",
+    },
+    StaticCommand {
+        title: "知识库：切换已收藏 / 来源文件视图",
+        category: "知识库",
+        icon: "view-dual-symbolic",
+        shortcut: Some("Alt+M"),
+        keywords: "knowledge collected browse source toggle 知识库 收藏 来源 文件 切换",
+        action: "win.knowledge-toggle-browse",
+    },
+    StaticCommand {
+        title: "知识库：上一份资料",
+        category: "知识库",
+        icon: "go-previous-symbolic",
+        shortcut: Some("Alt+["),
+        keywords: "knowledge previous prev doc file 知识库 上一份 资料",
+        action: "win.knowledge-prev-doc",
+    },
+    StaticCommand {
+        title: "知识库：下一份资料",
+        category: "知识库",
+        icon: "go-next-symbolic",
+        shortcut: Some("Alt+]"),
+        keywords: "knowledge next doc file 知识库 下一份 资料",
+        action: "win.knowledge-next-doc",
+    },
+    StaticCommand {
+        title: "知识库：保存当前选区摘录",
+        category: "知识库",
+        icon: "bookmark-new-symbolic",
+        shortcut: Some("Ctrl+Shift+E"),
+        keywords: "knowledge excerpt highlight quote capture 知识库 摘录 高亮 引用",
+        action: "win.knowledge-capture-excerpt",
+    },
+    StaticCommand {
+        title: "知识库：从资料问答（AI 核对引用）",
+        category: "知识库",
+        icon: "system-search-symbolic",
+        shortcut: None,
+        keywords: "knowledge ai qa answer rag citation 知识库 问答 回答 引用",
+        action: "win.knowledge-ask-ai",
+    },
+    StaticCommand {
+        title: "知识库：更新当前来源正文索引",
+        category: "知识库",
+        icon: "view-refresh-symbolic",
+        shortcut: None,
+        keywords: "knowledge index rebuild refresh 知识库 索引 重建 更新",
+        action: "win.knowledge-rebuild-index",
+    },
+    StaticCommand {
+        title: "知识库：查看全文历史记录",
+        category: "知识库",
+        icon: "document-open-recent-symbolic",
+        shortcut: None,
+        keywords: "knowledge history timeline 知识库 历史 记录",
+        action: "win.knowledge-history",
+    },
+    StaticCommand {
+        title: "知识库：打开知识图谱（双链与标签关系）",
+        category: "知识库",
+        icon: "network-workgroup-symbolic",
+        shortcut: Some("Alt+G"),
+        keywords: "knowledge graph wikilink backlink network 知识库 图谱 双链 关系 网络",
+        action: "win.knowledge-graph",
+    },
+    StaticCommand {
+        title: "知识库：本地 AI 与 Ollama 模型设置",
+        category: "知识库",
+        icon: "preferences-system-symbolic",
+        shortcut: None,
+        keywords: "knowledge ai ollama model embedding llm settings 知识库 模型 设置 语义 向量",
+        action: "win.knowledge-ai-settings",
+    },
+    StaticCommand {
         title: "在当前目录打开终端",
         category: "工具",
         icon: "utilities-terminal-symbolic",
@@ -527,8 +623,35 @@ fn subsequence_penalty(needle: &str, haystack: &str) -> Option<u32> {
     None
 }
 
-fn build_catalog(state: &Shared, places: &[(&'static str, PathBuf)]) -> Vec<CommandEntry> {
-    let mut entries = Vec::with_capacity(STATIC_COMMANDS.len() + places.len() + 8);
+fn build_catalog(
+    state: &Shared,
+    places: &[(&'static str, PathBuf)],
+    knowledge: &Rc<crate::knowledge_ui::View>,
+) -> Vec<CommandEntry> {
+    let mut entries = Vec::with_capacity(STATIC_COMMANDS.len() + places.len() + 32);
+    if state.borrow().in_knowledge() {
+        for (doc_id, path) in knowledge.quick_open_documents().into_iter().take(64) {
+            let display = jwm_file_core::display_native_name(path.as_os_str());
+            let name = path
+                .file_name()
+                .map(jwm_file_core::display_native_name)
+                .unwrap_or_else(|| display.clone());
+            entries.push(CommandEntry {
+                title: format!("打开资料：{name}"),
+                subtitle: Some(display.clone()),
+                category: "知识库",
+                icon: "text-x-generic-symbolic",
+                shortcut: None,
+                keywords: format!(
+                    "knowledge open quick switch doc note pdf 知识库 打开 资料 {name} {display}"
+                ),
+                target: CommandTarget::Action {
+                    name: "win.knowledge-open-doc",
+                    parameter: Some(doc_id.to_variant()),
+                },
+            });
+        }
+    }
     for cmd in STATIC_COMMANDS {
         entries.push(CommandEntry {
             title: cmd.title.to_string(),
@@ -727,7 +850,7 @@ fn build_catalog(state: &Shared, places: &[(&'static str, PathBuf)]) -> Vec<Comm
 
 fn category_css_class(category: &str) -> &'static str {
     match category {
-        "工具" => "jwm-cat-tools",
+        "工具" | "知识库" => "jwm-cat-tools",
         "视图" => "jwm-cat-view",
         "查找" => "jwm-cat-find",
         "文件" => "jwm-cat-file",
@@ -785,6 +908,7 @@ fn show(
     parent: &gtk::ApplicationWindow,
     state: &Shared,
     places: &Rc<Vec<(&'static str, PathBuf)>>,
+    knowledge: &Rc<crate::knowledge_ui::View>,
     navigate: &Rc<dyn Fn(PathBuf)>,
 ) -> gtk::Window {
     let dialog = gtk::Window::builder()
@@ -806,8 +930,13 @@ fn show(
     root.set_margin_top(12);
     root.set_margin_bottom(12);
 
+    let placeholder = if state.borrow().in_knowledge() {
+        "搜索知识库资料、命令或操作…（Ctrl+K / Ctrl+P）"
+    } else {
+        "输入命令、操作、标签页或位置名称…（支持中英文模糊搜索）"
+    };
     let search = gtk::SearchEntry::builder()
-        .placeholder_text("输入命令、操作、标签页或位置名称…（支持中英文模糊搜索）")
+        .placeholder_text(placeholder)
         .hexpand(true)
         .build();
     search.set_widget_name("jwm-files-palette-search");
@@ -842,7 +971,7 @@ fn show(
 
     dialog.set_child(Some(&root));
 
-    let catalog = Rc::new(build_catalog(state, places));
+    let catalog = Rc::new(build_catalog(state, places, knowledge));
     let filtered: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
 
     let execute = Rc::new({
@@ -1001,6 +1130,7 @@ pub(super) fn install(
     window: &gtk::ApplicationWindow,
     state: &Shared,
     places: Rc<Vec<(&'static str, PathBuf)>>,
+    knowledge: Rc<crate::knowledge_ui::View>,
     navigate: impl Fn(PathBuf) + 'static,
 ) {
     let action = gio::SimpleAction::new("command-palette", None);
@@ -1016,7 +1146,7 @@ pub(super) fn install(
             return;
         }
         if let Some(window) = weak_window.upgrade() {
-            let panel = show(&window, &state, &places, &navigate);
+            let panel = show(&window, &state, &places, &knowledge, &navigate);
             active.set(Some(&panel));
         }
     });

@@ -1,4 +1,4 @@
-use super::{Job, TabState, View, combo, error_text, heading, search::Query};
+use super::{Job, TabState, View, combo, error_text, search::Query};
 use gtk4::{self as gtk, prelude::*};
 use jwm_knowledge::store::{SmartCollection, SpaceId};
 use std::{cell::Cell, rc::Rc};
@@ -17,7 +17,7 @@ impl Pane {
         let inbox = gtk::ToggleButton::with_label("收件箱");
         inbox.set_widget_name("jwm-knowledge-inbox");
         navigation.append(&inbox);
-        navigation.append(&heading("智能集合"));
+        navigation.append(&super::section_heading("智能集合"));
 
         let picker = combo("jwm-knowledge-smart-collections", "智能集合");
         picker.set_hexpand(true);
@@ -174,6 +174,7 @@ impl View {
             .default_width(360)
             .build();
         dialog.set_widget_name("jwm-knowledge-smart-dialog");
+        crate::browser_chrome::style(&dialog);
         let name = gtk::Entry::builder()
             .placeholder_text("智能集合名称")
             .max_length(96)

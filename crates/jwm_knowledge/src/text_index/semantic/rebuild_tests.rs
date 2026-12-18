@@ -327,15 +327,21 @@ fn added_source_types_cannot_evict_notes_and_pdfs_at_document_or_chunk_capacity(
             .unwrap();
         assert_eq!(coverage.embedded_documents, 2);
         assert!(coverage.partial);
-        assert_eq!(provider.batches.len(), 1);
-        assert_eq!(provider.batches[0].len(), coverage.chunks - run);
-        assert_eq!(
-            provider.batches[0]
-                .iter()
-                .any(|text| text.contains("Original research evidence")),
-            run == 0,
-            "the unchanged note was already embedded after the first publication"
-        );
+        if run == 0 {
+            assert_eq!(provider.batches.len(), 1);
+            assert_eq!(provider.batches[0].len(), coverage.chunks);
+            assert!(
+                provider.batches[0]
+                    .iter()
+                    .any(|text| text.contains("Original research evidence")),
+                "first publication embeds the note and PDF pages"
+            );
+        } else {
+            assert!(
+                provider.batches.is_empty(),
+                "unchanged note and witness-verified PDF pages reuse cached vectors"
+            );
+        }
         assert_eq!(
             fixture.paths(),
             [PathBuf::from("900-note.md"), PathBuf::from("999-paper.pdf")]
@@ -379,7 +385,8 @@ fn added_source_types_cannot_evict_notes_and_pdfs_at_document_or_chunk_capacity(
         .unwrap();
     assert_eq!(coverage.embedded_documents, SEARCH_RESULT_LIMIT + 4);
     assert!(!coverage.partial);
-    assert_eq!(provider.passages, coverage.chunks - 1);
+    // Note + 2 witness-verified PDF pages were already embedded in the previous publication.
+    assert_eq!(provider.passages, coverage.chunks - 3);
     assert_eq!(
         provider.batches.len(),
         provider.passages.div_ceil(EMBEDDING_BATCH)
@@ -391,11 +398,6 @@ fn added_source_types_cannot_evict_notes_and_pdfs_at_document_or_chunk_capacity(
             .all(|batch| batch.len() <= EMBEDDING_BATCH)
     );
     assert_eq!(provider.batches[0].len(), EMBEDDING_BATCH);
-    assert!(
-        provider.batches[0]
-            .iter()
-            .any(|text| text.contains("Rotated evidence"))
-    );
     assert!(
         provider.batches[0]
             .iter()
@@ -415,14 +417,57 @@ fn added_source_types_cannot_evict_notes_and_pdfs_at_document_or_chunk_capacity(
         .unwrap();
     assert_eq!(
         provider.passages - before,
-        2,
-        "only the two PDF pages require embedding again"
+        0,
+        "unchanged sources and witness-verified PDF pages require zero re-embedding"
     );
+    assert_eq!(provider.batches.len() - batches, 0);
+
+    // Mutating canonical PDF text without changing the PDF file bytes must
+    // invalidate the SHA-256 witness and trigger re-embedding for both pages.
+    let mut catalog = rusqlite::Connection::open(
+        fixture
+            .index
+            .catalog_directory(&fixture.roots[0])
+            .join("content.sqlite"),
+    )
+    .unwrap();
+    let changed = catalog.transaction().unwrap();
     assert_eq!(
-        provider.batches.len() - batches,
-        1,
-        "remaining PDF pages share the final short batch"
+        changed
+            .execute(
+                "UPDATE research_pdf_pages SET plain=replace(plain,'evidence','evidencx')",
+                []
+            )
+            .unwrap(),
+        2
     );
+    changed
+        .execute("UPDATE roots SET generation=generation+1", [])
+        .unwrap();
+    changed.commit().unwrap();
+    index
+        .rebuild(
+            &fixture.store,
+            fixture.space,
+            &fixture.roots,
+            &mut provider,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        provider.passages - before,
+        2,
+        "changed PDF extracted text invalidates witnesses and re-embeds both pages"
+    );
+    fs::write(
+        fixture.roots[0].path.join("900-note.md"),
+        "# Updated note\nModified evidence requiring fresh embeddings.\n",
+    )
+    .unwrap();
+    fixture
+        .index
+        .rebuild(&fixture.store, fixture.space, &fixture.roots[0], &cancel)
+        .unwrap();
     provider.fail = true;
     assert!(
         index
@@ -458,4 +503,21 @@ fn added_source_types_cannot_evict_notes_and_pdfs_at_document_or_chunk_capacity(
         paths,
         "cancelled batches preserve the previous publication"
     );
+}
+
+#[test]
+fn structure_aware_chunking_prefers_headings_and_preserves_exact_byte_offsets() {
+    let intro = "Alpha ".repeat(140); // ~840 bytes (in [60%, 100%] of CHUNK_BYTES=1200)
+    let section_two = "# Section Two\n\nSecond paragraph with complete sentences. ".repeat(15);
+    let content = format!("# Section One\n\n{intro}\n{section_two}");
+    let mut passages = Vec::new();
+    collect_passages(&mut passages, 0, &content);
+    assert!(passages.len() >= 2);
+    // First chunk should break cleanly right before `# Section Two` rather than mid-heading.
+    assert!(!passages[0].text.contains("# Section Two"));
+    assert!(passages[1].text.contains("# Section Two"));
+    // Every passage range must map verbatim back to the exact slice of `content`.
+    for passage in &passages {
+        assert_eq!(&content[passage.range.clone()], passage.text);
+    }
 }

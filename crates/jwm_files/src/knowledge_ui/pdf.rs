@@ -21,15 +21,24 @@ use std::{
 };
 
 pub(super) const RENDER_DIMENSION: u32 = 1200;
+const PDF_ZOOM_MIN: f64 = 1.0;
+const PDF_ZOOM_MAX: f64 = 2.5;
+const PDF_ZOOM_STEP: f64 = 0.25;
 
 pub(super) struct Pane {
     previous: gtk::Button,
     next: gtk::Button,
+    jump: gtk::Entry,
+    zoom_out: gtk::Button,
+    zoom_reset: gtk::Button,
+    zoom_in: gtk::Button,
     reload: gtk::Button,
     page_label: gtk::Label,
+    image_box: gtk::Overlay,
     picture: gtk::Picture,
     overlay: gtk::DrawingArea,
     highlight_boxes: Rc<RefCell<Option<Highlight>>>,
+    zoom: Cell<f64>,
     text: gtk::TextView,
     no_text: gtk::Label,
     find: gtk::Entry,
@@ -49,6 +58,7 @@ impl Pane {
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
         panel.set_widget_name("jwm-knowledge-pdf");
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        toolbar.add_css_class("jwm-knowledge-pdf-toolbar");
         let previous = gtk::Button::with_label("上一页");
         previous.set_widget_name("jwm-knowledge-pdf-previous");
         let next = gtk::Button::with_label("下一页");
@@ -57,6 +67,32 @@ impl Pane {
         page_label.set_widget_name("jwm-knowledge-pdf-page");
         page_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         page_label.set_max_width_chars(36);
+        let jump = gtk::Entry::builder()
+            .placeholder_text("跳页")
+            .width_chars(4)
+            .max_width_chars(6)
+            .tooltip_text("输入页码后按 Enter 跳转")
+            .build();
+        jump.set_widget_name("jwm-knowledge-pdf-jump");
+        crate::browser_chrome::accessible_text(&jump, "跳转到 PDF 页码", None);
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        let zoom_out = gtk::Button::from_icon_name("zoom-out-symbolic");
+        zoom_out.set_widget_name("jwm-knowledge-pdf-zoom-out");
+        zoom_out.set_tooltip_text(Some("缩小页面"));
+        crate::browser_chrome::accessible_text(&zoom_out, "缩小 PDF 页面", None);
+        let zoom_reset = gtk::Button::with_label("适应");
+        zoom_reset.set_widget_name("jwm-knowledge-pdf-zoom-reset");
+        zoom_reset.set_tooltip_text(Some("重置页面缩放到适应窗口"));
+        let zoom_in = gtk::Button::from_icon_name("zoom-in-symbolic");
+        zoom_in.set_widget_name("jwm-knowledge-pdf-zoom-in");
+        zoom_in.set_tooltip_text(Some("放大页面"));
+        crate::browser_chrome::accessible_text(&zoom_in, "放大 PDF 页面", None);
+        let zoom_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        zoom_group.add_css_class("jwm-knowledge-toolbar-group");
+        zoom_group.append(&zoom_out);
+        zoom_group.append(&zoom_reset);
+        zoom_group.append(&zoom_in);
         let reload = gtk::Button::from_icon_name("view-refresh-symbolic");
         reload.set_widget_name("jwm-knowledge-pdf-reload");
         reload.set_tooltip_text(Some("重新打开 PDF 当前页"));
@@ -64,6 +100,9 @@ impl Pane {
         toolbar.append(&previous);
         toolbar.append(&page_label);
         toolbar.append(&next);
+        toolbar.append(&jump);
+        toolbar.append(&spacer);
+        toolbar.append(&zoom_group);
         toolbar.append(&reload);
         panel.append(&toolbar);
 
@@ -81,11 +120,16 @@ impl Pane {
                 }
             }
         });
-        let image = gtk::Overlay::builder()
+        let image_box = gtk::Overlay::builder()
             .child(&picture)
             .vexpand(true)
+            .hexpand(true)
             .build();
-        image.add_overlay(&overlay);
+        image_box.add_overlay(&overlay);
+        let image = gtk::ScrolledWindow::builder()
+            .child(&image_box)
+            .vexpand(true)
+            .build();
 
         let extracted = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let find = gtk::Entry::builder()
@@ -109,10 +153,13 @@ impl Pane {
         let text = gtk::TextView::builder()
             .editable(false)
             .wrap_mode(gtk::WrapMode::WordChar)
-            .left_margin(6)
-            .right_margin(6)
+            .left_margin(10)
+            .right_margin(10)
+            .top_margin(6)
+            .bottom_margin(6)
             .build();
         text.set_widget_name("jwm-knowledge-pdf-text");
+        text.add_css_class("jwm-knowledge-reader-surface");
         crate::browser_chrome::accessible_text(&text, "PDF 当前页可选择文本", None);
         add_quote_tag(&text.buffer());
         let text_scroll = gtk::ScrolledWindow::builder()
@@ -134,11 +181,17 @@ impl Pane {
         Self {
             previous,
             next,
+            jump,
+            zoom_out,
+            zoom_reset,
+            zoom_in,
             reload,
             page_label,
+            image_box,
             picture,
             overlay,
             highlight_boxes,
+            zoom: Cell::new(PDF_ZOOM_MIN),
             text,
             no_text,
             find,
@@ -157,6 +210,35 @@ impl Pane {
                 }
             });
         }
+        let weak = Rc::downgrade(view);
+        self.jump.connect_activate(move |entry| {
+            let Some(view) = weak.upgrade() else { return };
+            let raw = entry.text();
+            let trimmed = raw.trim();
+            if let Ok(target) = trimmed.parse::<u32>() {
+                view.jump_pdf_page(target);
+            } else if !trimmed.is_empty() {
+                view.status.set_text("请输入有效的 PDF 页码数字。");
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.zoom_out.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.pdf.adjust_zoom(-PDF_ZOOM_STEP);
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.zoom_reset.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.pdf.set_zoom(PDF_ZOOM_MIN);
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.zoom_in.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.pdf.adjust_zoom(PDF_ZOOM_STEP);
+            }
+        });
         let weak = Rc::downgrade(view);
         self.reload.connect_clicked(move |_| {
             if let Some(view) = weak
@@ -204,6 +286,19 @@ impl Pane {
                     .as_ref()
                     .is_some_and(|page| page.page_number() < page.document().page_count()),
         );
+        let multi_page = ready
+            && shown
+                .as_ref()
+                .is_some_and(|page| page.document().page_count() > 1);
+        self.jump.set_sensitive(multi_page);
+        let has_page = ready && shown.is_some();
+        let zoom = self.zoom.get();
+        self.zoom_out
+            .set_sensitive(has_page && zoom > PDF_ZOOM_MIN + f64::EPSILON);
+        self.zoom_reset
+            .set_sensitive(has_page && zoom > PDF_ZOOM_MIN + f64::EPSILON);
+        self.zoom_in
+            .set_sensitive(has_page && zoom < PDF_ZOOM_MAX - f64::EPSILON);
         self.reload.set_sensitive(ready);
         let has_text = ready
             && shown
@@ -228,6 +323,46 @@ impl Pane {
     pub(super) fn clear(&self) {
         self.clear_page();
         self.find.set_text("");
+        self.jump.set_text("");
+        self.set_zoom(PDF_ZOOM_MIN);
+    }
+
+    fn adjust_zoom(&self, delta: f64) {
+        let next = (self.zoom.get() + delta).clamp(PDF_ZOOM_MIN, PDF_ZOOM_MAX);
+        self.set_zoom(next);
+    }
+
+    fn set_zoom(&self, zoom: f64) {
+        let zoom = zoom.clamp(PDF_ZOOM_MIN, PDF_ZOOM_MAX);
+        self.zoom.set(zoom);
+        if zoom <= PDF_ZOOM_MIN + f64::EPSILON {
+            self.zoom_reset.set_label("适应");
+        } else {
+            self.zoom_reset
+                .set_label(&format!("{}%", (zoom * 100.0).round() as i32));
+        }
+        self.apply_zoom_size();
+        let has_page = self.shown.borrow().is_some();
+        self.zoom_out
+            .set_sensitive(has_page && zoom > PDF_ZOOM_MIN + f64::EPSILON);
+        self.zoom_reset
+            .set_sensitive(has_page && zoom > PDF_ZOOM_MIN + f64::EPSILON);
+        self.zoom_in
+            .set_sensitive(has_page && zoom < PDF_ZOOM_MAX - f64::EPSILON);
+    }
+
+    fn apply_zoom_size(&self) {
+        let zoom = self.zoom.get();
+        if zoom <= PDF_ZOOM_MIN + f64::EPSILON {
+            self.image_box.set_size_request(-1, -1);
+            return;
+        }
+        if let Some(page) = self.shown.borrow().as_ref() {
+            let rendered = page.rendered();
+            let width = ((f64::from(rendered.width) * 0.65 * zoom).round() as i32).max(240);
+            let height = ((f64::from(rendered.height) * 0.65 * zoom).round() as i32).max(240);
+            self.image_box.set_size_request(width, height);
+        }
     }
 
     fn clear_page(&self) {
@@ -267,7 +402,9 @@ impl Pane {
         self.page_label.set_text(&position);
         self.page_label
             .set_tooltip_text(page.display_label().map(|_| position.as_str()));
+        self.jump.set_text("");
         self.shown.replace(Some(Arc::new(page)));
+        self.apply_zoom_size();
         Ok(())
     }
 
@@ -367,9 +504,6 @@ impl View {
     }
 
     fn turn_pdf_page(self: &Rc<Self>, advance: bool) {
-        if self.pending.borrow().is_some() || !self.is_pdf() || self.current().is_none() {
-            return;
-        }
         let Some(page) = self.pdf.shown.borrow().clone() else {
             return;
         };
@@ -378,8 +512,25 @@ impl View {
         } else {
             page.page_number().saturating_sub(1)
         };
+        self.jump_pdf_page(requested);
+    }
+
+    fn jump_pdf_page(self: &Rc<Self>, requested: u32) {
+        if self.pending.borrow().is_some() || !self.is_pdf() || self.current().is_none() {
+            return;
+        }
+        let Some(page) = self.pdf.shown.borrow().clone() else {
+            return;
+        };
         let opened = page.document().clone();
         if requested == 0 || requested > opened.page_count() {
+            self.status.set_text(&format!(
+                "页码超出范围（有效范围 1–{}）。",
+                opened.page_count()
+            ));
+            return;
+        }
+        if requested == page.page_number() {
             return;
         }
         let Some(hold) = self.hold(opened.path()) else {

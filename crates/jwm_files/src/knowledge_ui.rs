@@ -22,6 +22,7 @@ use std::{
     sync::Arc,
 };
 
+mod ai_config;
 mod asset_marks;
 mod auto_attach;
 mod backlinks;
@@ -31,6 +32,7 @@ mod content_passage;
 mod draft;
 mod excerpt_clipboard;
 mod federated_sources;
+mod graph;
 mod history;
 mod history_search;
 mod image;
@@ -180,6 +182,10 @@ pub(super) struct View {
     metadata: gtk::Button,
     backlinks: backlinks::Pane,
     title: gtk::Label,
+    reading_stats: gtk::Label,
+    excerpts_toggle: gtk::ToggleButton,
+    excerpts_revealer: gtk::Revealer,
+    excerpts_count_badge: gtk::Label,
     comment: gtk::Entry,
     capture: gtk::Button,
     excerpts: gtk::ListBox,
@@ -208,7 +214,10 @@ impl View {
         panel.add_css_class("jwm-knowledge");
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         toolbar.add_css_class("jwm-knowledge-toolbar");
-        let back = gtk::Button::with_label("文件");
+        let back_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        back_box.append(&gtk::Image::from_icon_name("go-previous-symbolic"));
+        back_box.append(&gtk::Label::new(Some("文件")));
+        let back = gtk::Button::builder().child(&back_box).build();
         back.set_action_name(Some("win.files-mode"));
         back.set_tooltip_text(Some("返回文件视图（Alt+K）"));
         toolbar.append(&back);
@@ -219,20 +228,75 @@ impl View {
         refresh.set_tooltip_text(Some("刷新知识库（F5）"));
         refresh.set_action_name(Some("win.knowledge-refresh"));
         toolbar.append(&refresh);
+
+        // Centered floating Quick-Switcher Omnibox trigger (Ctrl+K / Ctrl+P)
+        let omnibox_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let omnibox_icon = gtk::Image::from_icon_name("system-search-symbolic");
+        omnibox_icon.add_css_class("dim-label");
+        let omnibox_label = gtk::Label::builder()
+            .label("快速跳转资料、图谱或命令…")
+            .xalign(0.0)
+            .hexpand(true)
+            .width_chars(0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        omnibox_label.add_css_class("dim-label");
+        let omnibox_key = gtk::Label::new(Some("Ctrl+K"));
+        omnibox_key.add_css_class("jwm-keycap");
+        omnibox_box.append(&omnibox_icon);
+        omnibox_box.append(&omnibox_label);
+        omnibox_box.append(&omnibox_key);
+        let omnibox = gtk::Button::builder()
+            .child(&omnibox_box)
+            .hexpand(true)
+            .tooltip_text("打开命令面板并模糊快跳当前空间资料（Ctrl+K / Ctrl+P）")
+            .build();
+        omnibox.set_widget_name("jwm-knowledge-omnibox-trigger");
+        omnibox.add_css_class("jwm-knowledge-omnibox");
+        omnibox.set_action_name(Some("win.command-palette"));
+        toolbar.append(&omnibox);
+
+        let tools_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        tools_group.add_css_class("jwm-knowledge-toolbar-group");
+        let graph_button = gtk::Button::from_icon_name("emblem-shared-symbolic");
+        graph_button.set_widget_name("jwm-knowledge-graph-open");
+        graph_button.set_tooltip_text(Some("打开空间知识图谱（显式引用、[[标题双链]]与标签关系，Alt+G）"));
+        crate::browser_chrome::accessible_text(&graph_button, "知识图谱", None);
+        graph_button.set_action_name(Some("win.knowledge-graph"));
+        let ai_button = gtk::Button::from_icon_name("preferences-system-symbolic");
+        ai_button.set_widget_name("jwm-knowledge-ai-settings-open");
+        ai_button.set_tooltip_text(Some("扫描并配置本机 Ollama 生成模型与语义向量模型"));
+        crate::browser_chrome::accessible_text(&ai_button, "AI 模型设置", None);
+        ai_button.set_action_name(Some("win.knowledge-ai-settings"));
         let web_links = web_links::button();
-        toolbar.append(&web_links);
         let history = history::button();
-        toolbar.append(&history);
+        tools_group.append(&graph_button);
+        tools_group.append(&ai_button);
+        tools_group.append(&history);
+        tools_group.append(&web_links);
+        toolbar.append(&tools_group);
+        let view_menu = build_knowledge_view_menu();
+        toolbar.append(&view_menu);
         panel.append(&toolbar);
 
-        let navigation = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let navigation = gtk::Box::new(gtk::Orientation::Vertical, 10);
         navigation.add_css_class("jwm-knowledge-nav");
+
+        // Card 1: Workspace (Spaces & Collections with progressive disclosure)
+        let workspace_card = nav_card();
         let spaces = combo("jwm-knowledge-spaces", "知识空间");
-        navigation.append(&section_heading("空间"));
-        navigation.append(&spaces);
-        let (space_name, create_space) = name_field(&navigation, "新空间名称", "新建空间");
+        let (space_header, space_add_toggle) =
+            section_header_with_toggle("空间", "list-add-symbolic", "新建知识空间");
+        space_add_toggle.set_widget_name("jwm-knowledge-space-add-toggle");
+        workspace_card.append(&space_header);
+        workspace_card.append(&spaces);
+        let space_form_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let (space_name, create_space) = name_field(&space_form_box, "新空间名称", "新建空间");
         space_name.set_widget_name("jwm-knowledge-space-name");
         create_space.set_widget_name("jwm-knowledge-create-space");
+        let space_revealer = reveal_drawer(&space_form_box, false);
+        bind_revealer(&space_add_toggle, &space_revealer);
+        workspace_card.append(&space_revealer);
         let setup_hint = gtk::Label::builder()
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -240,19 +304,31 @@ impl View {
             .build();
         setup_hint.set_widget_name("jwm-knowledge-setup-hint");
         setup_hint.add_css_class("jwm-knowledge-setup-hint");
-        navigation.append(&setup_hint);
+        workspace_card.append(&setup_hint);
+
         let collections = combo("jwm-knowledge-collections", "集合");
-        navigation.append(&section_heading("集合"));
-        navigation.append(&collections);
+        let (coll_header, coll_add_toggle) =
+            section_header_with_toggle("集合", "list-add-symbolic", "新建集合");
+        coll_add_toggle.set_widget_name("jwm-knowledge-collection-add-toggle");
+        workspace_card.append(&coll_header);
+        workspace_card.append(&collections);
+        let coll_form_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let (collection_name, create_collection) =
-            name_field(&navigation, "新集合名称", "新建集合");
+            name_field(&coll_form_box, "新集合名称", "新建集合");
         collection_name.set_widget_name("jwm-knowledge-collection-name");
         create_collection.set_widget_name("jwm-knowledge-create-collection");
+        let coll_revealer = reveal_drawer(&coll_form_box, false);
+        bind_revealer(&coll_add_toggle, &coll_revealer);
+        workspace_card.append(&coll_revealer);
+        navigation.append(&workspace_card);
+
+        // Card 2: Sources & Index
+        let sources_card = nav_card();
         let roots = combo("jwm-knowledge-roots", "来源目录");
         let locations = combo("jwm-knowledge-locations", "资料位置");
         locations.set_hexpand(true);
-        navigation.append(&section_heading("资料位置"));
-        navigation.append(&locations);
+        sources_card.append(&section_heading("资料位置"));
+        sources_card.append(&locations);
         roots.set_hexpand(true);
         let remove_root = gtk::Button::from_icon_name("list-remove-symbolic");
         remove_root.set_widget_name("jwm-knowledge-remove-root");
@@ -263,17 +339,25 @@ impl View {
         roots_row.add_css_class("linked");
         roots_row.append(&roots);
         roots_row.append(&remove_root);
-        navigation.append(&section_heading("来源目录"));
-        navigation.append(&roots_row);
+        let (roots_header, sources_add_toggle) =
+            section_header_with_toggle("来源目录", "folder-new-symbolic", "添加本地或批量来源目录");
+        sources_add_toggle.set_widget_name("jwm-knowledge-sources-add-toggle");
+        sources_card.append(&roots_header);
+        sources_card.append(&roots_row);
+
+        let add_sources_box = gtk::Box::new(gtk::Orientation::Vertical, 5);
         let pick_folder = gtk::Button::with_label("选择本地目录…");
         pick_folder.set_widget_name("jwm-knowledge-pick-folder");
         pick_folder.set_tooltip_text(Some("浏览并选择本地文件夹作为当前空间的来源目录"));
-        navigation.append(&pick_folder);
+        add_sources_box.append(&pick_folder);
         let batch_sources = batch_sources::button();
-        navigation.append(&batch_sources);
+        add_sources_box.append(&batch_sources);
         let use_current_folder = gtk::Button::with_label("选择当前目录作为来源…");
         use_current_folder.set_widget_name("jwm-knowledge-use-current-folder");
-        navigation.append(&use_current_folder);
+        add_sources_box.append(&use_current_folder);
+        let sources_add_revealer = reveal_drawer(&add_sources_box, false);
+        bind_revealer(&sources_add_toggle, &sources_add_revealer);
+        sources_card.append(&sources_add_revealer);
 
         let intake_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
         intake_card.set_widget_name("jwm-knowledge-intake-card");
@@ -301,18 +385,38 @@ impl View {
         intake_secondary.append(&add);
         intake_secondary.append(&cancel_intake);
         intake_card.append(&intake_secondary);
-        navigation.append(&intake_card);
-        let draft = draft::Action::new(&navigation);
+        sources_card.append(&intake_card);
+        navigation.append(&sources_card);
+
+        // Card 3: Quick Draft Creation (collapsible)
+        let draft_card = nav_card();
+        let (draft_header, draft_toggle) = section_header_with_toggle(
+            "新建笔记 / Canvas",
+            "document-new-symbolic",
+            "展开或收起快速新建笔记面板",
+        );
+        draft_toggle.set_widget_name("jwm-knowledge-draft-toggle");
+        draft_card.append(&draft_header);
+        let draft_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let draft = draft::Action::new(&draft_box);
+        let draft_revealer = reveal_drawer(&draft_box, false);
+        bind_revealer(&draft_toggle, &draft_revealer);
+        draft_card.append(&draft_revealer);
+        navigation.append(&draft_card);
 
         let documents = gtk::ListBox::new();
         documents.set_widget_name("jwm-knowledge-documents");
         documents.add_css_class("jwm-knowledge-list");
         documents.set_activate_on_single_click(false);
-        let empty_docs = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let empty_docs = gtk::Box::new(gtk::Orientation::Vertical, 10);
         empty_docs.add_css_class("jwm-knowledge-empty");
+        empty_docs.add_css_class("jwm-knowledge-empty-card");
         empty_docs.set_valign(gtk::Align::Center);
+        let empty_icon = gtk::Image::from_icon_name("accessories-dictionary-symbolic");
+        empty_icon.set_pixel_size(42);
+        empty_icon.add_css_class("dim-label");
         let empty_docs_label = gtk::Label::builder()
-            .label("尚无已收藏资料。")
+            .label("尚无已收藏资料。\n可从来源目录挑选文档，或使用上方搜索栏快速检索。")
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
             .justify(gtk::Justification::Center)
@@ -320,8 +424,10 @@ impl View {
         empty_docs_label.add_css_class("dim-label");
         let empty_docs_browse = gtk::Button::with_label("浏览来源目录文件");
         empty_docs_browse.set_widget_name("jwm-knowledge-empty-browse");
+        empty_docs_browse.add_css_class("suggested-action");
         empty_docs_browse.set_halign(gtk::Align::Center);
         empty_docs_browse.set_visible(false);
+        empty_docs.append(&empty_icon);
         empty_docs.append(&empty_docs_label);
         empty_docs.append(&empty_docs_browse);
         documents.set_placeholder(Some(&empty_docs));
@@ -332,31 +438,37 @@ impl View {
         document_column.append(&section_heading("资料"));
         let search = search::Pane::new(
             &document_column,
-            &navigation,
+            &sources_card,
             &documents,
             source_browser.widget(),
         );
-        let smart_collections = smart_collections::Pane::new(&navigation);
+        // Card 4: Views, Inbox & Remote
+        let views_card = nav_card();
+        let smart_collections = smart_collections::Pane::new(&views_card);
         let source_views = gtk::Button::with_label("资料智能视图…");
         source_views.set_widget_name("jwm-knowledge-source-views");
         source_views.set_sensitive(false);
-        navigation.append(&source_views);
+        views_card.append(&source_views);
         let recent_sources = recent_sources::button();
         recent_sources.set_sensitive(false);
-        navigation.append(&recent_sources);
+        views_card.append(&recent_sources);
         let remote_sources = remote_sources::button();
-        navigation.append(&remote_sources);
+        views_card.append(&remote_sources);
+        navigation.append(&views_card);
 
         let reader = gtk::TextView::builder()
             .editable(false)
             .monospace(true)
             .wrap_mode(gtk::WrapMode::WordChar)
-            .left_margin(10)
-            .right_margin(10)
-            .top_margin(8)
-            .bottom_margin(8)
+            .pixels_above_lines(2)
+            .pixels_below_lines(2)
+            .left_margin(16)
+            .right_margin(16)
+            .top_margin(12)
+            .bottom_margin(12)
             .build();
         reader.set_widget_name("jwm-knowledge-reader");
+        reader.add_css_class("jwm-knowledge-reader-surface");
         add_quote_tag(&reader.buffer());
         let title = gtk::Label::builder()
             .hexpand(true)
@@ -364,14 +476,21 @@ impl View {
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
         title.add_css_class("heading");
+        let reading_stats = gtk::Label::builder().visible(false).build();
+        reading_stats.set_widget_name("jwm-knowledge-reading-stats");
+        reading_stats.add_css_class("jwm-knowledge-reading-stats");
         let reader_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
         reader_column.add_css_class("jwm-knowledge-reader-column");
         let reader_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         reader_toolbar.add_css_class("jwm-knowledge-reader-header");
         reader_toolbar.append(&title);
-        let backlinks = backlinks::Pane::new(&reader_toolbar);
+        reader_toolbar.append(&reading_stats);
+        let reader_actions_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        reader_actions_group.add_css_class("jwm-knowledge-toolbar-group");
+        let backlinks = backlinks::Pane::new(&reader_actions_group);
         let metadata = metadata::button();
-        reader_toolbar.append(&metadata);
+        reader_actions_group.append(&metadata);
+        reader_toolbar.append(&reader_actions_group);
         reader_column.append(&reader_toolbar);
         let editors = notes::Editors::new(&reader_column);
         let reader_stack = gtk::Stack::builder()
@@ -384,9 +503,32 @@ impl View {
         let image = image::Pane::new(&reader_stack);
         let media = media::Pane::new(&reader_stack);
         reader_column.append(&reader_stack);
-        let (comment, capture) = name_field(&reader_column, "摘录评论（可选）", "保存选区摘录");
+
+        // Smart Collapsible Excerpts & Annotations Drawer
+        let drawer_label_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let drawer_icon = gtk::Image::from_icon_name("bookmark-new-symbolic");
+        let drawer_title = gtk::Label::builder()
+            .label("摘录与批注")
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        drawer_title.add_css_class("jwm-section-title");
+        let excerpts_count_badge = gtk::Label::new(Some("0"));
+        excerpts_count_badge.add_css_class("jwm-knowledge-badge");
+        drawer_label_box.append(&drawer_icon);
+        drawer_label_box.append(&drawer_title);
+        drawer_label_box.append(&excerpts_count_badge);
+        let excerpts_toggle = gtk::ToggleButton::builder()
+            .child(&drawer_label_box)
+            .tooltip_text("展开或收起当前资料的摘录与批注抽屉（有摘录或选中文本时自动展开）")
+            .build();
+        excerpts_toggle.set_widget_name("jwm-knowledge-excerpts-toggle");
+        excerpts_toggle.add_css_class("jwm-knowledge-drawer-header");
+        reader_column.append(&excerpts_toggle);
+
+        let drawer_body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let (comment, capture) = name_field(&drawer_body, "摘录评论（可选）", "保存选区摘录");
         capture.set_widget_name("jwm-knowledge-capture");
-        reader_column.append(&section_heading("摘录"));
         let excerpts = gtk::ListBox::new();
         excerpts.set_widget_name("jwm-knowledge-excerpts");
         excerpts.add_css_class("jwm-knowledge-list");
@@ -395,8 +537,16 @@ impl View {
             .min_content_height(82)
             .child(&excerpts)
             .build();
-        reader_column.append(&excerpt_scroll);
-        let excerpt_clipboard = excerpt_clipboard::Actions::new(&reader_column);
+        drawer_body.append(&excerpt_scroll);
+        let excerpt_clipboard = excerpt_clipboard::Actions::new(&drawer_body);
+        let excerpts_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideUp)
+            .transition_duration(160)
+            .reveal_child(false)
+            .child(&drawer_body)
+            .build();
+        bind_revealer(&excerpts_toggle, &excerpts_revealer);
+        reader_column.append(&excerpts_revealer);
         backlinks.mount(&reader_column);
 
         let source_pages = gtk::Stack::builder()
@@ -465,6 +615,10 @@ impl View {
             metadata,
             backlinks,
             title,
+            reading_stats,
+            excerpts_toggle,
+            excerpts_revealer,
+            excerpts_count_badge,
             comment,
             capture,
             excerpts,
@@ -526,15 +680,67 @@ impl View {
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
-            if key == gtk::gdk::Key::f
-                && modifiers == gtk::gdk::ModifierType::CONTROL_MASK
-                && let Some(view) = weak.upgrade()
+            let Some(view) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if key == gtk::gdk::Key::Escape && view.layout.exit_zen_mode() {
+                return glib::Propagation::Stop;
+            }
+            if key == gtk::gdk::Key::F9 && modifiers.is_empty() {
+                view.layout.toggle_nav_sidebar();
+                return glib::Propagation::Stop;
+            }
+            if modifiers == gtk::gdk::ModifierType::CONTROL_MASK {
+                match key {
+                    gtk::gdk::Key::f | gtk::gdk::Key::F => {
+                        if !view
+                            .unified_sources
+                            .focus_query(view.layout.sources_page().as_deref())
+                        {
+                            view.search.focus_query();
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    gtk::gdk::Key::p | gtk::gdk::Key::P => {
+                        if let Some(root) = view.reader.root() {
+                            let _ = root.activate_action("win.command-palette", None);
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+            if modifiers == gtk::gdk::ModifierType::ALT_MASK {
+                match key {
+                    gtk::gdk::Key::z | gtk::gdk::Key::Z => {
+                        view.layout.toggle_zen_mode();
+                        return glib::Propagation::Stop;
+                    }
+                    gtk::gdk::Key::m | gtk::gdk::Key::M => {
+                        view.set_browse_mode(!view.search.is_browse_active());
+                        return glib::Propagation::Stop;
+                    }
+                    gtk::gdk::Key::g | gtk::gdk::Key::G => {
+                        graph::open(&view);
+                        return glib::Propagation::Stop;
+                    }
+                    gtk::gdk::Key::bracketleft => {
+                        view.step_knowledge_document(false);
+                        return glib::Propagation::Stop;
+                    }
+                    gtk::gdk::Key::bracketright => {
+                        view.step_knowledge_document(true);
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+            if modifiers
+                == (gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK)
+                && matches!(key, gtk::gdk::Key::e | gtk::gdk::Key::E)
             {
-                if !view
-                    .unified_sources
-                    .focus_query(view.layout.sources_page().as_deref())
-                {
-                    view.search.focus_query();
+                if view.capture.is_sensitive() {
+                    view.capture.emit_clicked();
                 }
                 return glib::Propagation::Stop;
             }
@@ -565,6 +771,7 @@ impl View {
             });
             window.add_action(&toggle);
         }
+        self.register_workspace_actions(window);
         for name in [
             "knowledge-add-root",
             "knowledge-add-folder",
@@ -728,8 +935,12 @@ impl View {
             }
         });
         let view = Rc::downgrade(self);
-        self.reader.buffer().connect_has_selection_notify(move |_| {
+        self.reader.buffer().connect_has_selection_notify(move |buf| {
             if let Some(view) = view.upgrade() {
+                if buf.has_selection() {
+                    view.excerpts_toggle.set_active(true);
+                    view.excerpts_revealer.set_reveal_child(true);
+                }
                 view.sync_controls();
             }
         });
@@ -1786,6 +1997,11 @@ impl View {
         self.layout.reset_reader_scroll();
         self.backlinks.clear();
         self.open.take();
+        self.reading_stats.set_visible(false);
+        self.reading_stats.set_text("");
+        self.excerpts_count_badge.set_text("0");
+        self.excerpts_toggle.set_active(false);
+        self.excerpts_revealer.set_reveal_child(false);
         self.text_reader.clear();
         self.editors.sync_controls(false, false, false);
         self.pdf.clear();
@@ -1875,6 +2091,9 @@ impl View {
     fn show_text_source(&self, source: Arc<OpenText>) {
         self.reader_stack.set_visible_child_name("text");
         self.title.set_text(&display_path(source.path()));
+        let stats = format_reading_stats(source.text());
+        self.reading_stats.set_text(&stats);
+        self.reading_stats.set_visible(!stats.is_empty());
         self.reader.buffer().set_text(source.text());
         self.open.replace(Some(source.clone()));
         self.capture
@@ -1883,7 +2102,8 @@ impl View {
             } else {
                 "保存选区摘录"
             });
-        self.text_reader.show(source);
+        self.text_reader
+            .show(self.current().and_then(|state| state.space), source);
     }
 
     fn show_excerpts(&self, excerpts: Vec<Excerpt>) {
@@ -1949,6 +2169,12 @@ impl View {
                 None => caption,
             };
             self.excerpts.append(&list_row(&caption));
+        }
+        let count = excerpts.len();
+        self.excerpts_count_badge.set_text(&count.to_string());
+        if count > 0 {
+            self.excerpts_toggle.set_active(true);
+            self.excerpts_revealer.set_reveal_child(true);
         }
         self.saved_excerpts.replace(excerpts);
         self.excerpt_clipboard
@@ -2127,6 +2353,180 @@ impl View {
             .map(|candidate| candidate.path.clone())
     }
 
+    pub(super) fn quick_open_documents(&self) -> Vec<(String, PathBuf)> {
+        self.catalog
+            .borrow()
+            .documents
+            .iter()
+            .map(|doc| (doc.id.clone(), doc.path.clone()))
+            .collect()
+    }
+
+    pub(super) fn open_local_path_in_reader(
+        self: &Rc<Self>,
+        root_hint: Option<PathBuf>,
+        path: PathBuf,
+    ) {
+        let collected = self
+            .catalog
+            .borrow()
+            .documents
+            .iter()
+            .find(|doc| doc.path == path)
+            .map(|doc| doc.id.clone());
+        if let Some(document_id) = collected {
+            self.set_browse_mode(false);
+            self.open_document(Some(document_id), false);
+            return;
+        }
+        let root = root_hint.or_else(|| {
+            self.catalog
+                .borrow()
+                .roots
+                .iter()
+                .filter(|grant| path.starts_with(&grant.path))
+                .max_by_key(|grant| grant.path.as_os_str().len())
+                .map(|grant| grant.path.clone())
+        });
+        let Some(root) = root else {
+            self.status.set_text("该文件不在当前知识空间的来源目录中。");
+            return;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            self.status.set_text("无法读取该引用文件，可能已被移动或删除。");
+            return;
+        };
+        use std::os::unix::fs::MetadataExt;
+        let identity = jwm_file_core::FileIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
+        self.reveal_source_path(root, path, identity);
+    }
+
+    fn step_knowledge_document(self: &Rc<Self>, forward: bool) {
+        if self.search.is_browse_active() {
+            self.step_source_preview(forward);
+            return;
+        }
+        let docs: Vec<String> = self
+            .catalog
+            .borrow()
+            .documents
+            .iter()
+            .map(|doc| doc.id.clone())
+            .collect();
+        if docs.is_empty() {
+            return;
+        }
+        let current = self.current().and_then(|state| state.document);
+        let next_index = match current.and_then(|id| docs.iter().position(|d| d == &id)) {
+            Some(index) if forward => (index + 1).min(docs.len() - 1),
+            Some(index) => index.saturating_sub(1),
+            None => 0,
+        };
+        self.open_document(Some(docs[next_index].clone()), false);
+    }
+
+    fn register_workspace_actions(self: &Rc<Self>, window: &gtk::ApplicationWindow) {
+        let bind = |name: &str, f: Box<dyn Fn(&Rc<Self>)>| {
+            let action = gio::SimpleAction::new(name, None);
+            let weak = Rc::downgrade(self);
+            action.connect_activate(move |_, _| {
+                if let Some(view) = weak.upgrade() {
+                    if let Some(browser) = view.browser.upgrade()
+                        && !browser.borrow().in_knowledge()
+                    {
+                        view.show(true, None);
+                    }
+                    f(&view);
+                }
+            });
+            window.add_action(&action);
+        };
+        bind(
+            "knowledge-zen",
+            Box::new(|view| view.layout.toggle_zen_mode()),
+        );
+        bind(
+            "knowledge-sidebar",
+            Box::new(|view| view.layout.toggle_nav_sidebar()),
+        );
+        bind(
+            "knowledge-focus-search",
+            Box::new(|view| {
+                if !view
+                    .unified_sources
+                    .focus_query(view.layout.sources_page().as_deref())
+                {
+                    view.search.focus_query();
+                }
+            }),
+        );
+        bind(
+            "knowledge-toggle-browse",
+            Box::new(|view| view.set_browse_mode(!view.search.is_browse_active())),
+        );
+        bind(
+            "knowledge-prev-doc",
+            Box::new(|view| view.step_knowledge_document(false)),
+        );
+        bind(
+            "knowledge-next-doc",
+            Box::new(|view| view.step_knowledge_document(true)),
+        );
+        bind(
+            "knowledge-capture-excerpt",
+            Box::new(|view| {
+                if view.capture.is_sensitive() {
+                    view.capture.emit_clicked();
+                }
+            }),
+        );
+        bind(
+            "knowledge-ask-ai",
+            Box::new(|view| view.search.trigger_answer()),
+        );
+        bind(
+            "knowledge-rebuild-index",
+            Box::new(|view| view.rebuild_search_index()),
+        );
+        bind(
+            "knowledge-history",
+            Box::new(|view| {
+                if view.history.is_sensitive() {
+                    view.history.emit_clicked();
+                }
+            }),
+        );
+        bind("knowledge-graph", Box::new(|view| graph::open(view)));
+        bind(
+            "knowledge-ai-settings",
+            Box::new(|view| {
+                if let Some(parent) = view.reader.root().and_downcast::<gtk::Window>() {
+                    ai_config::open_dialog(&parent);
+                }
+            }),
+        );
+        let open_doc = gio::SimpleAction::new("knowledge-open-doc", Some(glib::VariantTy::STRING));
+        let weak = Rc::downgrade(self);
+        open_doc.connect_activate(move |_, param| {
+            let Some(doc_id) = param.and_then(glib::Variant::str) else {
+                return;
+            };
+            if let Some(view) = weak.upgrade() {
+                if let Some(browser) = view.browser.upgrade()
+                    && !browser.borrow().in_knowledge()
+                {
+                    view.show(true, None);
+                }
+                view.set_browse_mode(false);
+                view.open_document(Some(doc_id.to_owned()), false);
+            }
+        });
+        window.add_action(&open_doc);
+    }
+
     fn is_pdf(&self) -> bool {
         self.reader_stack.visible_child_name().as_deref() == Some("pdf")
     }
@@ -2268,12 +2668,116 @@ fn selected_range(buffer: &gtk::TextBuffer, text: &str) -> Option<std::ops::Rang
 }
 
 fn add_quote_tag(buffer: &gtk::TextBuffer) {
+    let highlight = gtk::gdk::RGBA::new(0.95, 0.72, 0.10, 0.26);
     let quote_tag = gtk::TextTag::builder()
         .name(QUOTE_TAG)
+        .background_rgba(&highlight)
         .underline(gtk::pango::Underline::Single)
         .weight(700)
         .build();
     buffer.tag_table().add(&quote_tag);
+}
+
+fn build_knowledge_view_menu() -> gtk::MenuButton {
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    container.set_margin_top(6);
+    container.set_margin_bottom(6);
+    container.set_margin_start(6);
+    container.set_margin_end(6);
+
+    let density_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    density_row.add_css_class("jwm-view-popover-section");
+    let density_label = gtk::Label::new(Some("界面密度"));
+    density_label.add_css_class("dim-label");
+    density_label.set_xalign(0.0);
+    density_label.set_hexpand(true);
+    let density_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    density_group.add_css_class("jwm-segmented-control");
+    let mut density_leader: Option<gtk::ToggleButton> = None;
+    let active_density = crate::browser_chrome::current_density();
+    for (variant, key, title) in crate::browser_chrome::UiDensity::ALL {
+        let btn = gtk::ToggleButton::with_label(title);
+        btn.set_action_name(Some("win.ui-density"));
+        btn.set_action_target_value(Some(&key.to_variant()));
+        if let Some(leader) = &density_leader {
+            btn.set_group(Some(leader));
+        } else {
+            density_leader = Some(btn.clone());
+        }
+        if variant == active_density {
+            btn.set_active(true);
+        }
+        density_group.append(&btn);
+    }
+    density_row.append(&density_label);
+    density_row.append(&density_group);
+    container.append(&density_row);
+
+    let scheme_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    scheme_row.add_css_class("jwm-view-popover-section");
+    let scheme_label = gtk::Label::new(Some("外观主题"));
+    scheme_label.add_css_class("dim-label");
+    scheme_label.set_xalign(0.0);
+    scheme_label.set_hexpand(true);
+    let scheme_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    scheme_group.add_css_class("jwm-segmented-control");
+    let mut scheme_leader: Option<gtk::ToggleButton> = None;
+    let active_scheme = crate::browser_chrome::current_color_scheme();
+    for (variant, key, title) in crate::browser_chrome::ColorScheme::ALL {
+        let btn = gtk::ToggleButton::with_label(title);
+        btn.set_action_name(Some("win.color-scheme"));
+        btn.set_action_target_value(Some(&key.to_variant()));
+        if let Some(leader) = &scheme_leader {
+            btn.set_group(Some(leader));
+        } else {
+            scheme_leader = Some(btn.clone());
+        }
+        if variant == active_scheme {
+            btn.set_active(true);
+        }
+        scheme_group.append(&btn);
+    }
+    scheme_row.append(&scheme_label);
+    scheme_row.append(&scheme_group);
+    container.append(&scheme_row);
+
+    let menu = gio::Menu::new();
+    let custom = gio::MenuItem::new(None, None);
+    custom.set_attribute_value("custom", Some(&"kb-appearance".to_variant()));
+    menu.append_item(&custom);
+
+    let layout_section = gio::Menu::new();
+    layout_section.append(Some("专注阅读模式（Alt+Z）"), Some("win.knowledge-zen"));
+    layout_section.append(
+        Some("显示 / 隐藏左侧导航栏（F9）"),
+        Some("win.knowledge-sidebar"),
+    );
+    layout_section.append(
+        Some("切换已收藏 / 来源文件（Alt+M）"),
+        Some("win.knowledge-toggle-browse"),
+    );
+    menu.append_section(None, &layout_section);
+
+    let tools_section = gio::Menu::new();
+    tools_section.append(Some("知识图谱（Alt+G）"), Some("win.knowledge-graph"));
+    tools_section.append(
+        Some("本地 AI 与 Ollama 模型设置…"),
+        Some("win.knowledge-ai-settings"),
+    );
+    tools_section.append(Some("命令面板 / 快速跳转（Ctrl+K）"), Some("win.command-palette"));
+    tools_section.append(Some("快捷键一览（F1）"), Some("win.show-shortcuts"));
+    menu.append_section(None, &tools_section);
+
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    assert!(popover.add_child(&container, "kb-appearance"));
+    let button = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("知识库视图、外观主题与密度")
+        .popover(&popover)
+        .build();
+    button.set_widget_name("jwm-knowledge-view-menu");
+    crate::browser_chrome::accessible_text(&button, "知识库视图与外观菜单", None);
+    button
 }
 
 fn heading(caption: &str) -> gtk::Label {
@@ -2328,22 +2832,26 @@ fn clear_rows(rows: &gtk::ListBox) {
 
 fn document_row(doc: &Document) -> gtk::ListBoxRow {
     let full = display_path(&doc.path);
+    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+    outer.set_margin_top(6);
+    outer.set_margin_bottom(6);
+    outer.set_margin_start(8);
+    outer.set_margin_end(8);
+
+    let (icon_name, icon_class) = doc_icon_and_class(&doc.path);
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(16);
+    icon.add_css_class("jwm-knowledge-file-icon");
+    if let Some(cls) = icon_class {
+        icon.add_css_class(cls);
+    }
+    icon.set_valign(gtk::Align::Center);
+    outer.append(&icon);
+
     let body = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    body.set_margin_top(5);
-    body.set_margin_bottom(5);
-    body.set_margin_start(8);
-    body.set_margin_end(8);
+    body.set_hexpand(true);
 
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let kind = doc
-        .path
-        .file_name()
-        .map(source_browser::file_kind_badge)
-        .unwrap_or("文档");
-    let kind_badge = gtk::Label::new(Some(kind));
-    kind_badge.add_css_class("jwm-knowledge-badge");
-    top.append(&kind_badge);
-
     let name = doc
         .path
         .file_name()
@@ -2369,21 +2877,135 @@ fn document_row(doc: &Document) -> gtk::ListBoxRow {
     top.append(&state_badge);
     body.append(&top);
 
+    let meta = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let kind = doc
+        .path
+        .file_name()
+        .map(source_browser::file_kind_badge)
+        .unwrap_or("文档");
+    let kind_badge = gtk::Label::new(Some(kind));
+    kind_badge.add_css_class("jwm-knowledge-badge");
+    meta.append(&kind_badge);
     if let Some(parent) = doc.path.parent() {
         let route = gtk::Label::builder()
             .label(display_path(parent))
             .xalign(0.0)
+            .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
         route.add_css_class("dim-label");
         route.add_css_class("jwm-knowledge-row-path");
-        body.append(&route);
+        meta.append(&route);
     }
+    body.append(&meta);
+    outer.append(&body);
 
     gtk::ListBoxRow::builder()
-        .child(&body)
+        .child(&outer)
         .tooltip_text(&full)
         .build()
+}
+
+fn nav_card() -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    card.add_css_class("jwm-knowledge-nav-card");
+    card
+}
+
+fn section_header_with_toggle(
+    caption: &str,
+    icon_name: &str,
+    tooltip: &str,
+) -> (gtk::Box, gtk::ToggleButton) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let label = section_heading(caption);
+    label.set_hexpand(true);
+    let toggle = gtk::ToggleButton::builder()
+        .icon_name(icon_name)
+        .tooltip_text(tooltip)
+        .build();
+    toggle.add_css_class("jwm-knowledge-nav-icon-btn");
+    crate::browser_chrome::accessible_text(&toggle, tooltip, None);
+    row.append(&label);
+    row.append(&toggle);
+    (row, toggle)
+}
+
+fn reveal_drawer(child: &impl IsA<gtk::Widget>, open: bool) -> gtk::Revealer {
+    gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .transition_duration(160)
+        .reveal_child(open)
+        .child(child)
+        .build()
+}
+
+fn bind_revealer(toggle: &gtk::ToggleButton, revealer: &gtk::Revealer) {
+    let rev = revealer.downgrade();
+    toggle.connect_toggled(move |btn| {
+        if let Some(rev) = rev.upgrade() {
+            rev.set_reveal_child(btn.is_active());
+        }
+    });
+}
+
+fn doc_icon_and_class(path: &Path) -> (&'static str, Option<&'static str>) {
+    let ext = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("md" | "markdown") => (
+            "text-x-generic-symbolic",
+            Some("jwm-knowledge-file-icon-md"),
+        ),
+        Some("pdf") => (
+            "x-office-document-symbolic",
+            Some("jwm-knowledge-file-icon-pdf"),
+        ),
+        Some("rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "c" | "cc" | "cpp" | "h" | "go" | "java" | "sh" | "json" | "toml" | "yaml" | "yml") => (
+            "text-x-script-symbolic",
+            Some("jwm-knowledge-file-icon-code"),
+        ),
+        Some("png" | "jpg" | "jpeg" | "webp" | "svg" | "gif") => (
+            "image-x-generic-symbolic",
+            Some("jwm-knowledge-file-icon-image"),
+        ),
+        Some("mp4" | "mkv" | "webm" | "mov" | "mp3" | "wav" | "flac" | "ogg") => (
+            "video-x-generic-symbolic",
+            Some("jwm-knowledge-file-icon-media"),
+        ),
+        _ => ("text-x-generic-symbolic", None),
+    }
+}
+
+fn format_reading_stats(text: &str) -> String {
+    let mut cjk = 0usize;
+    let mut latin_words = 0usize;
+    let mut in_latin = false;
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+            || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+            || ('\u{3040}'..='\u{30FF}').contains(&ch)
+        {
+            cjk += 1;
+            in_latin = false;
+        } else if ch.is_alphanumeric() {
+            if !in_latin {
+                latin_words += 1;
+                in_latin = true;
+            }
+        } else {
+            in_latin = false;
+        }
+    }
+    let total = cjk + latin_words;
+    if total == 0 {
+        return String::new();
+    }
+    // ~380 CJK chars/min or ~220 English words/min
+    let minutes = ((cjk as f64 / 380.0) + (latin_words as f64 / 220.0)).ceil().max(1.0) as usize;
+    format!("{total} 字词 · 约 {minutes} 分钟")
 }
 
 fn list_row(text: &str) -> gtk::ListBoxRow {

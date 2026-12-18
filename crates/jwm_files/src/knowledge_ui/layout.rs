@@ -20,7 +20,13 @@ pub(super) struct Layout {
     reader: gtk::Box,
     switch: gtk::Button,
     source_sidebar: gtk::ToggleButton,
+    view_group: gtk::Box,
+    nav_toggle: gtk::ToggleButton,
+    zen_toggle: gtk::ToggleButton,
     source_sidebar_open: Cell<bool>,
+    nav_hidden: Cell<bool>,
+    zen_mode: Cell<bool>,
+    syncing_toggles: Cell<bool>,
     compact: Cell<bool>,
     reading: Cell<bool>,
     has_document: Cell<bool>,
@@ -76,6 +82,25 @@ impl Layout {
         source_sidebar.set_visible(false);
         toolbar.append(&source_sidebar);
 
+        let nav_toggle = gtk::ToggleButton::builder()
+            .icon_name("sidebar-show-symbolic")
+            .active(true)
+            .tooltip_text("显示 / 隐藏左侧导航栏（F9）")
+            .build();
+        nav_toggle.set_widget_name("jwm-knowledge-nav-toggle");
+        crate::browser_chrome::accessible_text(&nav_toggle, "显示或隐藏知识库左侧导航栏", None);
+        let zen_toggle = gtk::ToggleButton::builder()
+            .label("专注")
+            .tooltip_text("专注阅读模式：隐藏侧栏与列表，全宽阅读（Alt+Z）")
+            .build();
+        zen_toggle.set_widget_name("jwm-knowledge-zen-toggle");
+        crate::browser_chrome::accessible_text(&zen_toggle, "切换知识库专注阅读模式", None);
+        let view_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        view_group.add_css_class("jwm-knowledge-toolbar-group");
+        view_group.append(&nav_toggle);
+        view_group.append(&zen_toggle);
+        toolbar.append(&view_group);
+
         let layout = Rc::new(Self {
             viewport,
             split,
@@ -85,7 +110,13 @@ impl Layout {
             reader,
             switch,
             source_sidebar,
+            view_group,
+            nav_toggle,
+            zen_toggle,
             source_sidebar_open: Cell::new(false),
+            nav_hidden: Cell::new(false),
+            zen_mode: Cell::new(false),
+            syncing_toggles: Cell::new(false),
             compact: Cell::new(false),
             reading: Cell::new(false),
             has_document: Cell::new(false),
@@ -124,6 +155,23 @@ impl Layout {
         layout.source_sidebar.connect_toggled(move |button| {
             if let Some(layout) = weak.upgrade() {
                 layout.source_sidebar_open.set(button.is_active());
+                layout.render();
+            }
+        });
+        let weak = Rc::downgrade(&layout);
+        layout.nav_toggle.connect_toggled(move |button| {
+            if let Some(layout) = weak.upgrade().filter(|layout| !layout.syncing_toggles.get()) {
+                layout.nav_hidden.set(!button.is_active());
+                if button.is_active() {
+                    layout.zen_mode.set(false);
+                }
+                layout.render();
+            }
+        });
+        let weak = Rc::downgrade(&layout);
+        layout.zen_toggle.connect_toggled(move |button| {
+            if let Some(layout) = weak.upgrade().filter(|layout| !layout.syncing_toggles.get()) {
+                layout.zen_mode.set(button.is_active());
                 layout.render();
             }
         });
@@ -184,17 +232,67 @@ impl Layout {
         self.render();
     }
 
+    pub fn toggle_nav_sidebar(self: &Rc<Self>) {
+        if self.compact.get() && self.sources_page().as_deref() != Some("local") {
+            let next = !self.source_sidebar_open.get();
+            self.source_sidebar_open.set(next);
+            self.source_sidebar.set_active(next);
+            self.render();
+            return;
+        }
+        if self.zen_mode.get() {
+            self.zen_mode.set(false);
+            self.nav_hidden.set(false);
+        } else {
+            self.nav_hidden.set(!self.nav_hidden.get());
+        }
+        self.render();
+    }
+
+    pub fn toggle_zen_mode(self: &Rc<Self>) {
+        self.zen_mode.set(!self.zen_mode.get());
+        self.render();
+    }
+
+    pub fn exit_zen_mode(self: &Rc<Self>) -> bool {
+        if self.zen_mode.replace(false) {
+            self.render();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn reset_reader_scroll(&self) {
         self.reader_scroll.borrow_mut().clear();
         self.reader_generation
             .set(self.reader_generation.get().wrapping_add(1));
     }
 
+    fn sync_view_toggles(&self) {
+        self.syncing_toggles.set(true);
+        let compact = self.compact.get();
+        let local = self.sources_page().as_deref() == Some("local");
+        let zen = self.zen_mode.get() && local && !compact;
+        self.view_group.set_visible(!compact);
+        self.nav_toggle.set_visible(!compact);
+        self.nav_toggle.set_active(!self.nav_hidden.get() && !zen);
+        self.zen_toggle.set_visible(!compact && local);
+        self.zen_toggle.set_active(zen);
+        self.syncing_toggles.set(false);
+    }
+
     fn render(self: &Rc<Self>) {
+        self.sync_view_toggles();
         if self.sources_page().as_deref() != Some("local") {
             let compact = self.compact.get();
             let showing_sidebar = compact && self.source_sidebar_open.get();
-            self.navigation.set_visible(!compact || showing_sidebar);
+            let nav_visible = if compact {
+                showing_sidebar
+            } else {
+                !self.nav_hidden.get()
+            };
+            self.navigation.set_visible(nav_visible);
             self.pages.set_visible(!showing_sidebar);
             self.source_sidebar.set_visible(compact);
             self.source_sidebar.set_label(if showing_sidebar {
@@ -208,12 +306,17 @@ impl Layout {
         self.pages.set_visible(true);
         self.source_sidebar.set_visible(false);
         let compact = self.compact.get();
+        let zen = !compact && self.zen_mode.get();
         let reading = self.reading.get() && self.has_document.get();
         if compact && !reading && self.split.position() > COMPACT_NAV_WIDTH {
             self.split.set_position(COMPACT_NAV_WIDTH);
         }
-        self.navigation.set_visible(!compact || !reading);
-        self.documents.set_visible(!compact || !reading);
+        self.navigation.set_visible(if compact {
+            !reading
+        } else {
+            !zen && !self.nav_hidden.get()
+        });
+        self.documents.set_visible(if compact { !reading } else { !zen });
         let show_reader = !compact || reading;
         if self.reader.is_visible() != show_reader {
             let generation = self.reader_generation.get().wrapping_add(1);

@@ -47,6 +47,7 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
         .default_height(760)
         .build();
     window.set_widget_name("jwm-knowledge-unified-comparison");
+    crate::browser_chrome::style(&window);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let label = gtk::Label::new(Some("并排预览 · 两份资料独立加载"));

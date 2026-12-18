@@ -248,6 +248,7 @@ fn confirm(
         .default_width(430)
         .build();
     dialog.set_widget_name(name);
+    crate::browser_chrome::style(&dialog);
     let message = gtk::Label::builder()
         .label(detail)
         .xalign(0.0)

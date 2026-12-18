@@ -335,6 +335,7 @@ impl Pane {
                 .modal(true)
                 .destroy_with_parent(true)
                 .build();
+            crate::browser_chrome::style(&dialog);
             dialog.content_area().append(&gtk::Label::new(Some(
                 "重新读取会放弃此文件当前的未保存草稿。",
             )));

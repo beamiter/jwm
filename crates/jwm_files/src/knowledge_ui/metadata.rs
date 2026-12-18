@@ -97,6 +97,7 @@ fn present(view: &Rc<View>, data: Rc<DocumentMetadata>) {
         .default_width(430)
         .build();
     dialog.set_widget_name("jwm-knowledge-metadata-dialog");
+    crate::browser_chrome::style(&dialog);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     body.set_margin_top(14);
     body.set_margin_bottom(14);

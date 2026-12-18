@@ -29,11 +29,14 @@ pub(super) struct Pane {
     summary: gtk::Label,
     list: gtk::ListBox,
     list_scroll: gtk::ScrolledWindow,
+    detail_row: gtk::Box,
     detail: gtk::Label,
+    jump_source: gtk::Button,
     context: gtk::TextView,
     context_scroll: gtk::ScrolledWindow,
     scope: RefCell<Option<Scope>>,
     hits: RefCell<Vec<Backlink>>,
+    selected_path: RefCell<Option<std::path::PathBuf>>,
     epoch: Cell<u64>,
     pending: RefCell<Option<Cancellation>>,
 }
@@ -47,6 +50,7 @@ impl Pane {
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
         body.set_widget_name("jwm-knowledge-backlinks");
+        body.add_css_class("jwm-knowledge-backlinks-card");
         body.set_visible(false);
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let summary = gtk::Label::builder()
@@ -63,6 +67,7 @@ impl Pane {
 
         let list = gtk::ListBox::new();
         list.set_widget_name("jwm-knowledge-backlinks-results");
+        list.add_css_class("jwm-knowledge-list");
         list.set_activate_on_single_click(true);
         let list_scroll = gtk::ScrolledWindow::builder()
             .min_content_height(44)
@@ -72,25 +77,37 @@ impl Pane {
             .visible(false)
             .build();
         body.append(&list_scroll);
+        let detail_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        detail_row.set_visible(false);
         let detail = gtk::Label::builder()
+            .hexpand(true)
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
         detail.set_widget_name("jwm-knowledge-backlinks-location");
         detail.set_visible(false);
-        body.append(&detail);
+        let jump_source = gtk::Button::with_label("打开引用来源");
+        jump_source.set_widget_name("jwm-knowledge-backlinks-open-source");
+        jump_source.set_tooltip_text(Some("在主阅读器中直接打开该引用笔记"));
+        jump_source.set_visible(false);
+        detail_row.append(&detail);
+        detail_row.append(&jump_source);
+        body.append(&detail_row);
         let context = gtk::TextView::builder()
             .editable(false)
             .monospace(true)
             .wrap_mode(gtk::WrapMode::WordChar)
-            .left_margin(6)
-            .right_margin(6)
+            .left_margin(8)
+            .right_margin(8)
+            .top_margin(6)
+            .bottom_margin(6)
             .build();
         context.set_widget_name("jwm-knowledge-backlinks-context");
+        context.add_css_class("jwm-knowledge-reader-surface");
         add_quote_tag(&context.buffer());
         let context_scroll = gtk::ScrolledWindow::builder()
             .min_content_height(62)
-            .max_content_height(128)
+            .max_content_height(140)
             .propagate_natural_height(true)
             .child(&context)
             .visible(false)
@@ -103,11 +120,14 @@ impl Pane {
             summary,
             list,
             list_scroll,
+            detail_row,
             detail,
+            jump_source,
             context,
             context_scroll,
             scope: RefCell::default(),
             hits: RefCell::default(),
+            selected_path: RefCell::default(),
             epoch: Cell::new(0),
             pending: RefCell::default(),
         }
@@ -135,6 +155,14 @@ impl Pane {
         self.list.connect_row_activated(move |_, row| {
             if let Some(view) = weak.upgrade() {
                 view.request_backlink_context(row.index());
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.jump_source.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade()
+                && let Some(path) = view.backlinks.selected_path.borrow().clone()
+            {
+                view.open_local_path_in_reader(None, path);
             }
         });
     }
@@ -173,9 +201,12 @@ impl Pane {
     }
 
     fn clear_context(&self) {
+        self.selected_path.take();
+        self.detail_row.set_visible(false);
         self.detail.set_visible(false);
         self.detail.set_tooltip_text(None);
         self.detail.set_text("");
+        self.jump_source.set_visible(false);
         self.context.buffer().set_text("");
         self.context_scroll.set_visible(false);
     }
@@ -205,12 +236,19 @@ impl Pane {
     }
 
     fn detail(&self, message: &str) {
+        self.detail_row.set_visible(true);
         self.detail.set_text(message);
         self.detail.set_tooltip_text(Some(message));
         self.detail.set_visible(true);
     }
 
-    fn show_context(&self, title: &str, path: &str, context: BacklinkContext) {
+    fn show_context(
+        &self,
+        title: &str,
+        path: &str,
+        source_path: std::path::PathBuf,
+        context: BacklinkContext,
+    ) {
         let range = context.selection;
         let Some((before, quote)) = context
             .text
@@ -229,6 +267,8 @@ impl Pane {
             self.detail("无法定位引用文本。");
             return;
         };
+        self.selected_path.replace(Some(source_path));
+        self.jump_source.set_visible(true);
         self.detail(&format!("{title} · {path} · 第 {} 行", context.line));
         let buffer = self.context.buffer();
         buffer.set_text(&context.text);
@@ -342,7 +382,7 @@ impl View {
                     .map_err(index_error)
             },
             move |pane, result| match result {
-                Ok(context) => pane.show_context(&title, &name, context),
+                Ok(context) => pane.show_context(&title, &name, path, context),
                 Err(message) => pane.detail(&message),
             },
         );

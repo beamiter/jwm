@@ -256,6 +256,7 @@ impl Pane {
             .default_height(360)
             .build();
         dialog.set_widget_name("jwm-knowledge-asset-note-dialog");
+        crate::browser_chrome::style(&dialog);
         dialog.add_button("取消", gtk::ResponseType::Cancel);
         dialog.add_button("保存备注", gtk::ResponseType::Accept);
         let title = gtk::Label::builder()

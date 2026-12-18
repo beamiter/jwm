@@ -41,7 +41,10 @@ use crate::{
 
 pub use category_inventory::{InventoryEntry, TableInventory};
 pub use measurement::{MeasurementComparison, MeasurementOperand, MeasurementRelation};
-pub use ollama::LocalOllamaGenerator;
+pub use ollama::{
+    LocalOllamaGenerator, LocalOllamaModelInfo, SynthesisOutcome, SynthesisTurn,
+    discover_local_models,
+};
 pub use rerank::LocalReranker;
 
 const MAX_SOURCES: usize = 6;

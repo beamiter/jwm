@@ -2,17 +2,26 @@
 
 use super::scroll;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-use jwm_knowledge::{code_workspace, text_workspace::OpenText};
+use jwm_file_core::Cancellation;
+use jwm_knowledge::{
+    code_workspace,
+    local_source,
+    store::{SpaceId, Store},
+    text_workspace::{self, OpenText},
+};
 use jwm_markdown::source_outline;
 use std::{
     cell::{Cell, RefCell},
     ffi::OsStr,
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
 
 const CODE_TAG: &str = "jwm-knowledge-markdown-code";
+const MAX_INLINE_EDIT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 
 struct Outline {
     headings: Vec<(source_outline::Heading, i32)>,
@@ -22,7 +31,19 @@ struct Outline {
 
 pub(super) struct Pane {
     reader: gtk::TextView,
+    content_stack: gtk::Stack,
+    preview_label: gtk::Label,
+    editor_view: gtk::TextView,
+    editor_save: gtk::Button,
+    editor_status: gtk::Label,
+    mode_group: gtk::Box,
+    mode_raw: gtk::ToggleButton,
+    mode_preview: gtk::ToggleButton,
+    mode_edit: gtk::ToggleButton,
     toolbar: gtk::Box,
+    prose_smaller: gtk::Button,
+    prose_larger: gtk::Button,
+    prose_scale: Cell<i8>,
     query: gtk::Entry,
     previous: gtk::Button,
     next: gtk::Button,
@@ -30,6 +51,8 @@ pub(super) struct Pane {
     menu: gtk::MenuButton,
     headings: gtk::ListBox,
     heading_offsets: RefCell<Vec<i32>>,
+    current_source: RefCell<Option<(Option<SpaceId>, PathBuf, String)>>,
+    saving: Cell<bool>,
     generation: Cell<u64>,
     code: Cell<bool>,
 }
@@ -38,6 +61,7 @@ impl Pane {
     pub(super) fn new(stack: &gtk::Stack, reader: &gtk::TextView) -> Rc<Self> {
         let page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        toolbar.add_css_class("jwm-knowledge-pdf-toolbar");
         toolbar.set_visible(false);
         let menu = gtk::MenuButton::builder().label("目录").build();
         menu.set_widget_name("jwm-knowledge-text-outline");
@@ -78,8 +102,100 @@ impl Pane {
         result.set_widget_name("jwm-knowledge-text-find-status");
         toolbar.append(&result);
 
+        let mode_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        mode_group.add_css_class("jwm-segmented-control");
+        mode_group.set_widget_name("jwm-knowledge-markdown-modes");
+        mode_group.set_visible(false);
+        let mode_raw = gtk::ToggleButton::with_label("原文");
+        mode_raw.set_widget_name("jwm-knowledge-md-mode-raw");
+        mode_raw.set_tooltip_text(Some("原文视图（支持选区摘录与高亮）"));
+        mode_raw.set_active(true);
+        let mode_preview = gtk::ToggleButton::with_label("渲染");
+        mode_preview.set_widget_name("jwm-knowledge-md-mode-preview");
+        mode_preview.set_tooltip_text(Some("Markdown 富文本排版预览"));
+        mode_preview.set_group(Some(&mode_raw));
+        let mode_edit = gtk::ToggleButton::with_label("编辑");
+        mode_edit.set_widget_name("jwm-knowledge-md-mode-edit");
+        mode_edit.set_tooltip_text(Some("在知识库内联编辑 Markdown（Ctrl+S 原子保存）"));
+        mode_edit.set_group(Some(&mode_raw));
+        mode_group.append(&mode_raw);
+        mode_group.append(&mode_preview);
+        mode_group.append(&mode_edit);
+        toolbar.append(&mode_group);
+
+        let prose_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        prose_group.add_css_class("jwm-segmented-control");
+        let prose_smaller = gtk::Button::with_label("A-");
+        prose_smaller.set_widget_name("jwm-knowledge-prose-smaller");
+        prose_smaller.set_tooltip_text(Some("缩小阅读字号（Ctrl+-）"));
+        crate::browser_chrome::accessible_text(&prose_smaller, "缩小阅读字号", None);
+        let prose_larger = gtk::Button::with_label("A+");
+        prose_larger.set_widget_name("jwm-knowledge-prose-larger");
+        prose_larger.set_tooltip_text(Some("放大阅读字号（Ctrl++）"));
+        crate::browser_chrome::accessible_text(&prose_larger, "放大阅读字号", None);
+        prose_group.append(&prose_smaller);
+        prose_group.append(&prose_larger);
+        toolbar.append(&prose_group);
+
+        let preview_label = gtk::Label::builder()
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .xalign(0.0)
+            .yalign(0.0)
+            .margin_top(14)
+            .margin_bottom(14)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+        preview_label.set_widget_name("jwm-knowledge-md-preview-label");
+        let preview_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&preview_label)
+            .build();
+        preview_scroll.add_css_class("jwm-knowledge-reader-surface");
+
+        let editor_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let editor_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let editor_save = gtk::Button::with_label("保存（Ctrl+S）");
+        editor_save.set_widget_name("jwm-knowledge-text-save");
+        editor_save.add_css_class("suggested-action");
+        let editor_status = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        editor_status.set_widget_name("jwm-knowledge-text-save-status");
+        editor_status.add_css_class("dim-label");
+        editor_bar.append(&editor_save);
+        editor_bar.append(&editor_status);
+        let editor_view = gtk::TextView::builder()
+            .editable(true)
+            .monospace(true)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .left_margin(12)
+            .right_margin(12)
+            .top_margin(10)
+            .bottom_margin(10)
+            .build();
+        editor_view.set_widget_name("jwm-knowledge-text-editor");
+        editor_view.add_css_class("jwm-knowledge-reader-surface");
+        editor_box.append(&editor_bar);
+        editor_box.append(&scroll(&editor_view));
+
+        let content_stack = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .vhomogeneous(false)
+            .vexpand(true)
+            .build();
+        content_stack.add_named(&scroll(reader), Some("raw"));
+        content_stack.add_named(&preview_scroll, Some("preview"));
+        content_stack.add_named(&editor_box, Some("edit"));
+        content_stack.set_visible_child_name("raw");
+
         page.append(&toolbar);
-        page.append(&scroll(reader));
+        page.append(&content_stack);
         stack.add_named(&page, Some("text"));
         let code = gtk::TextTag::builder()
             .name(CODE_TAG)
@@ -88,7 +204,19 @@ impl Pane {
         reader.buffer().tag_table().add(&code);
         let pane = Rc::new(Self {
             reader: reader.clone(),
+            content_stack,
+            preview_label,
+            editor_view,
+            editor_save,
+            editor_status,
+            mode_group,
+            mode_raw,
+            mode_preview,
+            mode_edit,
             toolbar,
+            prose_smaller,
+            prose_larger,
+            prose_scale: Cell::new(0),
             query,
             previous,
             next,
@@ -96,6 +224,8 @@ impl Pane {
             menu,
             headings,
             heading_offsets: RefCell::default(),
+            current_source: RefCell::default(),
+            saving: Cell::new(false),
             generation: Cell::new(0),
             code: Cell::new(false),
         });
@@ -146,23 +276,160 @@ impl Pane {
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
-            if key == gdk::Key::f
-                && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
-                && let Some(pane) = weak.upgrade().filter(|pane| pane.toolbar.is_visible())
-            {
-                pane.query.grab_focus();
-                return glib::Propagation::Stop;
+            let Some(pane) = weak.upgrade().filter(|pane| pane.toolbar.is_visible()) else {
+                return glib::Propagation::Proceed;
+            };
+            if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
+                if matches!(key, gdk::Key::f | gdk::Key::F) {
+                    pane.query.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, gdk::Key::s | gdk::Key::S)
+                    && pane.content_stack.visible_child_name().as_deref() == Some("edit")
+                {
+                    pane.save_inline_edit();
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add) {
+                    pane.step_prose_scale(1);
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, gdk::Key::minus | gdk::Key::KP_Subtract) {
+                    pane.step_prose_scale(-1);
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, gdk::Key::_0 | gdk::Key::KP_0) {
+                    pane.set_prose_scale(0);
+                    return glib::Propagation::Stop;
+                }
             }
             glib::Propagation::Proceed
         });
         page.add_controller(keys);
+
+        {
+            let weak = Rc::downgrade(self);
+            self.prose_smaller.connect_clicked(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.step_prose_scale(-1);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.prose_larger.connect_clicked(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.step_prose_scale(1);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(self);
+            self.mode_raw.connect_toggled(move |btn| {
+                if btn.is_active()
+                    && let Some(pane) = weak.upgrade()
+                {
+                    pane.content_stack.set_visible_child_name("raw");
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.mode_preview.connect_toggled(move |btn| {
+                if btn.is_active()
+                    && let Some(pane) = weak.upgrade()
+                {
+                    pane.render_markdown_preview();
+                    pane.content_stack.set_visible_child_name("preview");
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.mode_edit.connect_toggled(move |btn| {
+                if btn.is_active()
+                    && let Some(pane) = weak.upgrade()
+                {
+                    pane.prepare_inline_editor();
+                    pane.content_stack.set_visible_child_name("edit");
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.editor_save.connect_clicked(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.save_inline_edit();
+                }
+            });
+        }
         self.update_controls();
+        self.apply_prose_scale();
+    }
+
+    fn step_prose_scale(&self, delta: i8) {
+        let next = self.prose_scale.get().saturating_add(delta).clamp(-1, 2);
+        self.set_prose_scale(next);
+    }
+
+    fn set_prose_scale(&self, scale: i8) {
+        self.prose_scale.set(scale.clamp(-1, 2));
+        self.apply_prose_scale();
+    }
+
+    fn apply_prose_scale(&self) {
+        let scale = self.prose_scale.get();
+        let active_class = match scale {
+            -1 => Some("jwm-knowledge-prose-sm"),
+            1 => Some("jwm-knowledge-prose-lg"),
+            2 => Some("jwm-knowledge-prose-xl"),
+            _ => None,
+        };
+        let all_classes = [
+            "jwm-knowledge-prose-sm",
+            "jwm-knowledge-prose-lg",
+            "jwm-knowledge-prose-xl",
+        ];
+        let targets: [gtk::Widget; 3] = [
+            self.reader.clone().upcast(),
+            self.preview_label.clone().upcast(),
+            self.editor_view.clone().upcast(),
+        ];
+        for target in &targets {
+            for class in all_classes {
+                target.remove_css_class(class);
+            }
+            if let Some(class) = active_class {
+                target.add_css_class(class);
+            }
+        }
+        self.prose_smaller.set_sensitive(scale > -1);
+        self.prose_larger.set_sensitive(scale < 2);
+        let pct = match scale {
+            -1 => "92%",
+            1 => "114%",
+            2 => "128%",
+            _ => "100%",
+        };
+        self.prose_smaller
+            .set_tooltip_text(Some(&format!("缩小阅读字号（当前 {pct}，Ctrl+- / Ctrl+0 重置）")));
+        self.prose_larger
+            .set_tooltip_text(Some(&format!("放大阅读字号（当前 {pct}，Ctrl++ / Ctrl+0 重置）")));
     }
 
     pub(super) fn clear(&self) {
         self.code.set(false);
+        self.saving.set(false);
+        self.current_source.take();
         self.generation.set(self.generation.get().wrapping_add(1));
         self.toolbar.set_visible(false);
+        self.mode_group.set_visible(false);
+        self.mode_raw.set_active(true);
+        self.content_stack.set_visible_child_name("raw");
+        self.preview_label.set_text("");
+        self.editor_view.buffer().set_text("");
+        self.editor_status.set_text("");
         self.query.set_text("");
         self.result.set_text("");
         self.menu.set_visible(false);
@@ -174,7 +441,7 @@ impl Pane {
         self.update_controls();
     }
 
-    pub(super) fn show(self: &Rc<Self>, source: Arc<OpenText>) {
+    pub(super) fn show(self: &Rc<Self>, space: Option<SpaceId>, source: Arc<OpenText>) {
         self.clear();
         self.code.set(code_workspace::supports_code(source.path()));
         self.toolbar.set_visible(true);
@@ -187,6 +454,13 @@ impl Pane {
         if !markdown {
             return;
         }
+        self.current_source.replace(Some((
+            space,
+            source.path().to_path_buf(),
+            source.text().to_owned(),
+        )));
+        self.mode_edit.set_visible(space.is_some());
+        self.mode_group.set_visible(true);
         let generation = self.generation.get();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -197,6 +471,125 @@ impl Pane {
                 && let Ok(outline) = outline
             {
                 pane.install_outline(outline);
+            }
+        });
+    }
+
+    fn render_markdown_preview(&self) {
+        let current = self.current_source.borrow();
+        let Some((_, _, text)) = current.as_ref() else {
+            return;
+        };
+        if let Some(markup) = jwm_markdown::advanced_pango_markup(text, MAX_PREVIEW_BYTES, |_| false)
+        {
+            self.preview_label.set_markup(&markup);
+        } else {
+            self.preview_label.set_text(text);
+        }
+    }
+
+    fn prepare_inline_editor(&self) {
+        let current = self.current_source.borrow();
+        let Some((_, _, text)) = current.as_ref() else {
+            return;
+        };
+        let buf = self.editor_view.buffer();
+        if buf.char_count() == 0 {
+            buf.set_text(text);
+        }
+        self.editor_status
+            .set_text("修改后按 Ctrl+S 或点击「保存」以乐观版本校验写回源文件。");
+    }
+
+    fn save_inline_edit(self: &Rc<Self>) {
+        if self.saving.get() {
+            return;
+        }
+        let Some((Some(space), path, original)) = self.current_source.borrow().clone() else {
+            return;
+        };
+        let buf = self.editor_view.buffer();
+        let edited = buf
+            .text(&buf.start_iter(), &buf.end_iter(), true)
+            .to_string();
+        if edited == original {
+            self.editor_status.set_text("内容未发生变化。");
+            return;
+        }
+        if edited.len() > MAX_INLINE_EDIT_BYTES {
+            self.editor_status.set_text("文件超过内联编辑 2 MiB 上限。");
+            return;
+        }
+        self.saving.set(true);
+        self.editor_save.set_sensitive(false);
+        self.editor_status.set_text("正在核对源文件版本并原子保存…");
+        let generation = self.generation.get();
+        let weak = Rc::downgrade(self);
+        let edited_copy = edited.clone();
+        let path_for_save = path.clone();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                let cancel = Cancellation::default();
+                let mut store = Store::from_environment().map_err(|e| e.to_string())?;
+                let roots = store.roots(space).map_err(|e| e.to_string())?;
+                let root = roots
+                    .into_iter()
+                    .filter(|r| path_for_save.starts_with(&r.path))
+                    .max_by_key(|r| r.path.as_os_str().len())
+                    .ok_or_else(|| "源文件不再属于当前空间的已授权来源目录。".to_owned())?;
+                let relative = path_for_save
+                    .strip_prefix(&root.path)
+                    .map_err(|_| "无法解析来源相对路径。".to_owned())?;
+                let root_id =
+                    local_source::root_identity(&root.path).map_err(|e| e.to_string())?;
+                let live = local_source::read_text(
+                    &root.path,
+                    root_id,
+                    relative,
+                    MAX_INLINE_EDIT_BYTES,
+                    &cancel,
+                )
+                .map_err(|e| e.to_string())?;
+                if live.text != original {
+                    return Err("外部程序已修改该文件，已中止保存以避免覆盖。请刷新后重试。".into());
+                }
+                text_workspace::save_edited_text(
+                    &mut store,
+                    space,
+                    &root,
+                    relative,
+                    live.version,
+                    &original,
+                    &edited_copy,
+                    MAX_INLINE_EDIT_BYTES,
+                    &cancel,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok::<(), String>(())
+            })
+            .await;
+            let Some(pane) = weak
+                .upgrade()
+                .filter(|pane| pane.generation.get() == generation)
+            else {
+                return;
+            };
+            pane.saving.set(false);
+            pane.editor_save.set_sensitive(true);
+            match result {
+                Ok(Ok(())) => {
+                    pane.current_source
+                        .replace(Some((Some(space), path, edited.clone())));
+                    pane.reader.buffer().set_text(&edited);
+                    pane.render_markdown_preview();
+                    let next_outline = outline(&edited);
+                    pane.heading_offsets.borrow_mut().clear();
+                    super::clear_rows(&pane.headings);
+                    pane.install_outline(next_outline);
+                    pane.editor_status.set_text("已原子保存并同步更新预览与目录。");
+                }
+                Ok(Err(message)) => pane.editor_status.set_text(&message),
+                Err(_) => pane.editor_status.set_text("保存任务异常中断。"),
             }
         });
     }

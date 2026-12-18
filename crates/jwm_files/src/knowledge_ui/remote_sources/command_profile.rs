@@ -30,6 +30,7 @@ pub(super) fn present(session: &Rc<Session>) {
         .default_width(600)
         .build();
     dialog.set_widget_name("jwm-knowledge-ssh-command-dialog");
+    crate::browser_chrome::style(&dialog);
     let form = gtk::Box::new(gtk::Orientation::Vertical, 8);
     form.set_margin_start(12);
     form.set_margin_end(12);

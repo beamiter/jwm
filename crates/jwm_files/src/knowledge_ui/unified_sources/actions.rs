@@ -122,6 +122,7 @@ impl Actions {
                         .default_height(680)
                         .build();
                     window.set_widget_name("jwm-knowledge-unified-separate-preview");
+                    crate::browser_chrome::style(&window);
                     window.set_application(parent.application().as_ref());
                     let preview = remote_sources::Embedded::new(&view);
                     window.set_child(Some(preview.widget()));

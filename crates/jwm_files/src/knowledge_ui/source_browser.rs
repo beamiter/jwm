@@ -86,6 +86,16 @@ impl Preferences {
         self.scope.folder = folder;
     }
 
+    pub(super) fn active_filter_count(&self) -> usize {
+        usize::from(self.kind != FileCategory::All)
+            + usize::from(self.order != SortOrder::RecentlyAdded)
+            + usize::from(self.scope.project.is_some())
+            + usize::from(self.scope.direct_only)
+            + usize::from(self.scope.age_days != 0)
+            + usize::from(!self.mark_filter.is_empty())
+            + usize::from(self.layout != "list")
+    }
+
     pub(super) fn to_json(&self) -> serde_json::Value {
         let encode = |path: &Option<PathBuf>| {
             path.as_deref().map(|path| {
@@ -207,6 +217,7 @@ pub(super) struct Pane {
     layout: gtk::ComboBoxText,
     gallery_large: gtk::CheckButton,
     filter: gtk::Entry,
+    filter_drawer_toggle: gtk::ToggleButton,
     filter_timer: RefCell<Option<glib::SourceId>>,
     summary: gtk::Label,
     tracked: tracked::Pane,
@@ -268,7 +279,6 @@ impl Pane {
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         controls.append(&kind);
         controls.append(&sort);
-        page.append(&controls);
 
         let project = gtk::ComboBoxText::new();
         project.set_widget_name("jwm-knowledge-source-project");
@@ -280,7 +290,6 @@ impl Pane {
         let project_controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         project_controls.append(&project);
         project_controls.append(&project_picker);
-        page.append(&project_controls);
 
         let folder = gtk::ComboBoxText::new();
         folder.set_widget_name("jwm-knowledge-source-folder");
@@ -298,7 +307,7 @@ impl Pane {
         folders.append(&up);
         folders.append(&folder);
         folders.append(&folder_mark);
-        page.append(&folders);
+
         let folder_path = gtk::Entry::builder()
             .placeholder_text("输入目录路径，按 Enter 打开…")
             .width_chars(6)
@@ -315,7 +324,6 @@ impl Pane {
             .popup_completion(true)
             .build();
         folder_path.set_completion(Some(&completion));
-        page.append(&folder_path);
 
         let direct_only = gtk::CheckButton::with_label("仅当前目录");
         direct_only.set_widget_name("jwm-knowledge-source-direct-only");
@@ -335,7 +343,7 @@ impl Pane {
         let filters = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         filters.append(&direct_only);
         filters.append(&time);
-        page.append(&filters);
+
         let mark_filter = gtk::ComboBoxText::new();
         mark_filter.set_widget_name("jwm-knowledge-source-mark");
         crate::browser_chrome::accessible_text(&mark_filter, "收藏与标记筛选", None);
@@ -371,7 +379,6 @@ impl Pane {
         gallery_large.set_widget_name("jwm-knowledge-gallery-large");
         gallery_large.set_visible(false);
         view_controls.append(&gallery_large);
-        page.append(&view_controls);
 
         let filter = gtk::Entry::builder()
             .placeholder_text("搜索文件名或路径，可用 dir:reports…")
@@ -380,7 +387,39 @@ impl Pane {
             .build();
         filter.set_widget_name("jwm-knowledge-source-filter");
         crate::browser_chrome::accessible_text(&filter, "按文件名筛选来源目录中的文件", None);
-        page.append(&filter);
+
+        let filter_drawer_toggle = gtk::ToggleButton::with_label("筛选");
+        filter_drawer_toggle.set_widget_name("jwm-knowledge-source-filters-toggle");
+        filter_drawer_toggle.set_tooltip_text(Some("展开或收起类型、排序、项目、时间与标记筛选"));
+        crate::browser_chrome::accessible_text(&filter_drawer_toggle, "展开或收起高级筛选", None);
+
+        let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        search_row.append(&filter);
+        search_row.append(&filter_drawer_toggle);
+        page.append(&search_row);
+        page.append(&folders);
+
+        let filter_drawer = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        filter_drawer.add_css_class("jwm-knowledge-filter-drawer");
+        filter_drawer.append(&controls);
+        filter_drawer.append(&project_controls);
+        filter_drawer.append(&folder_path);
+        filter_drawer.append(&filters);
+        filter_drawer.append(&view_controls);
+
+        let filter_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(160)
+            .reveal_child(false)
+            .child(&filter_drawer)
+            .build();
+        {
+            let revealer = filter_revealer.clone();
+            filter_drawer_toggle.connect_toggled(move |btn| {
+                revealer.set_reveal_child(btn.is_active());
+            });
+        }
+        page.append(&filter_revealer);
 
         let summary = gtk::Label::builder()
             .single_line_mode(true)
@@ -464,6 +503,7 @@ impl Pane {
             layout,
             gallery_large,
             filter,
+            filter_drawer_toggle,
             filter_timer: RefCell::default(),
             summary,
             tracked,
@@ -744,6 +784,7 @@ impl Pane {
                 .modal(true)
                 .default_width(450)
                 .build();
+            crate::browser_chrome::style(&dialog);
             let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
             body.set_margin_top(12);
             body.set_margin_bottom(12);
@@ -897,6 +938,21 @@ impl Pane {
         self.gallery.set_large(settings.gallery_large);
         self.tracked.toggle.set_active(settings.git_tracked);
         self.updating.set(false);
+        self.sync_filter_badge(settings);
+    }
+
+    pub(super) fn sync_filter_badge(&self, settings: &Preferences) {
+        let active = settings.active_filter_count();
+        if active == 0 {
+            self.filter_drawer_toggle.set_label("筛选");
+            self.filter_drawer_toggle
+                .remove_css_class("jwm-knowledge-filter-active");
+        } else {
+            self.filter_drawer_toggle
+                .set_label(&format!("筛选 · {active}"));
+            self.filter_drawer_toggle
+                .add_css_class("jwm-knowledge-filter-active");
+        }
     }
 
     fn cancel_filter(&self) {
@@ -1670,6 +1726,7 @@ impl View {
             summary
         };
         pane.set_summary(&summary);
+        pane.sync_filter_badge(&settings);
         pane.filtered.replace(matches);
         drop(files);
         self.render_source_page(&state, offset, row, auto_preview);
@@ -1937,6 +1994,20 @@ pub(super) fn file_kind_badge(name: &OsStr) -> &'static str {
     }
 }
 
+fn file_category_icon(category: FileCategory) -> (&'static str, &'static str) {
+    match category {
+        FileCategory::Markdown => ("text-x-generic-symbolic", "jwm-knowledge-file-icon-md"),
+        FileCategory::Pdf => ("x-office-document-symbolic", "jwm-knowledge-file-icon-pdf"),
+        FileCategory::Code => ("utilities-terminal-symbolic", "jwm-knowledge-file-icon-code"),
+        FileCategory::Image => ("image-x-generic-symbolic", "jwm-knowledge-file-icon-image"),
+        FileCategory::Audio | FileCategory::Video => (
+            "media-playback-start-symbolic",
+            "jwm-knowledge-file-icon-media",
+        ),
+        _ => ("text-x-generic-symbolic", "jwm-knowledge-file-icon-md"),
+    }
+}
+
 fn file_row(file: &SourceFile, rel_text: &str, details: bool) -> gtk::ListBoxRow {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 2);
     body.set_margin_top(5);
@@ -1945,6 +2016,13 @@ fn file_row(file: &SourceFile, rel_text: &str, details: bool) -> gtk::ListBoxRow
     body.set_margin_end(8);
 
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let (icon_name, icon_tint) = file_category_icon(file.category);
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(14);
+    icon.add_css_class("jwm-knowledge-file-icon");
+    icon.add_css_class(icon_tint);
+    icon.set_valign(gtk::Align::Center);
+    top.append(&icon);
     let badge = gtk::Label::new(Some(file.category.label()));
     badge.add_css_class("jwm-knowledge-badge");
     top.append(&badge);
@@ -2038,6 +2116,25 @@ mod tests {
         fs,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn active_filter_count_tracks_drawer_filters_only() {
+        let mut settings = Preferences::default();
+        assert_eq!(settings.active_filter_count(), 0);
+        // Filter text and folder are outside the drawer, so they do not inflate the drawer badge.
+        settings.filter = "notes".into();
+        settings.scope.folder = Some(PathBuf::from("/tmp/docs"));
+        assert_eq!(settings.active_filter_count(), 0);
+
+        settings.kind = FileCategory::Pdf;
+        settings.order = SortOrder::Size;
+        settings.scope.project = Some(PathBuf::from("/tmp/project"));
+        settings.scope.direct_only = true;
+        settings.scope.age_days = 7;
+        settings.mark_filter = "starred".into();
+        settings.layout = "gallery".into();
+        assert_eq!(settings.active_filter_count(), 7);
+    }
 
     #[test]
     fn saved_browse_preferences_keep_raw_folders_and_clear_selection() {

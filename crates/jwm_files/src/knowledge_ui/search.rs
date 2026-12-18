@@ -168,9 +168,19 @@ impl Session {
     }
 }
 
+const SEARCH_FACETS: &[(&str, &str, &str)] = &[
+    ("笔记", "type:note", "仅搜索 Markdown / 笔记"),
+    ("PDF", "type:pdf", "仅搜索 PDF 文档"),
+    ("代码", "type:code", "仅搜索源代码文件"),
+    ("未读", "status:unread", "仅搜索未读 / 收件箱资料"),
+    ("有摘录", "has:annotation", "仅搜索含摘录批注的资料"),
+];
+
 pub(super) struct Pane {
     entry: gtk::Entry,
     submit: gtk::Button,
+    facet_chips: Vec<(gtk::ToggleButton, &'static str)>,
+    syncing_facets: std::cell::Cell<bool>,
     mode_collected: gtk::ToggleButton,
     mode_browse: gtk::ToggleButton,
     display: gtk::Stack,
@@ -221,6 +231,28 @@ impl Pane {
         form.append(&entry);
         form.append(&submit);
         document_column.append(&form);
+        let facet_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        facet_bar.set_widget_name("jwm-knowledge-search-facets");
+        facet_bar.add_css_class("jwm-knowledge-facet-bar");
+        let mut facet_chips = Vec::with_capacity(SEARCH_FACETS.len());
+        for &(label, token, tip) in SEARCH_FACETS {
+            let chip = gtk::ToggleButton::with_label(label);
+            chip.add_css_class("jwm-knowledge-facet-chip");
+            chip.set_tooltip_text(Some(&format!("{tip}（{token}）")));
+            chip.set_widget_name(&format!(
+                "jwm-knowledge-facet-{}",
+                token.replace(':', "-")
+            ));
+            facet_bar.append(&chip);
+            facet_chips.push((chip, token));
+        }
+        let facet_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .child(&facet_bar)
+            .build();
+        document_column.append(&facet_scroll);
         let semantic = semantic::Controls::new();
         document_column.append(semantic.widget());
 
@@ -326,6 +358,8 @@ impl Pane {
         Self {
             entry,
             submit,
+            facet_chips,
+            syncing_facets: std::cell::Cell::new(false),
             mode_collected,
             mode_browse,
             display,
@@ -357,27 +391,49 @@ impl Pane {
         self.semantic.connect(view);
         let weak = Rc::downgrade(view);
         self.entry.connect_changed(move |entry| {
-            let has_text = !entry.text().is_empty();
+            let text = entry.text();
+            let has_text = !text.is_empty();
             entry.set_icon_from_icon_name(
                 gtk::EntryIconPosition::Secondary,
                 has_text.then_some("edit-clear-symbolic"),
             );
-            if let Some(view) = weak.upgrade().filter(|view| !view.rebuilding.get())
-                && let Some(state) = view.update(|state| {
-                    state.query.draft = entry.text().to_string();
-                    state.query.submitted = false;
-                    state.query.session = None;
-                })
-            {
-                let searching = matches!(*view.pending.borrow(), Some(Pending::Search(_)));
-                if searching {
-                    view.cancel();
+            if let Some(view) = weak.upgrade() {
+                view.search.sync_facet_chips(&text);
+                if !view.rebuilding.get()
+                    && let Some(state) = view.update(|state| {
+                        state.query.draft = text.to_string();
+                        state.query.submitted = false;
+                        state.query.session = None;
+                    })
+                {
+                    let searching = matches!(*view.pending.borrow(), Some(Pending::Search(_)));
+                    if searching {
+                        view.cancel();
+                    }
+                    view.search.prepare(&state.query);
+                    view.resume_source_preview(&state);
+                    view.sync_controls();
                 }
-                view.search.prepare(&state.query);
-                view.resume_source_preview(&state);
-                view.sync_controls();
             }
         });
+        for (chip, token) in &self.facet_chips {
+            let weak = Rc::downgrade(view);
+            let token = *token;
+            chip.connect_toggled(move |_| {
+                let Some(view) = weak
+                    .upgrade()
+                    .filter(|view| !view.search.syncing_facets.get())
+                else {
+                    return;
+                };
+                let next = toggle_facet_token(&view.search.entry.text(), token);
+                view.search.entry.set_text(&next);
+                view.search.entry.set_position(-1);
+                if !next.trim().is_empty() && view.search.submit.is_sensitive() {
+                    view.submit_search();
+                }
+            });
+        }
         self.entry.connect_icon_release(|entry, pos| {
             if pos == gtk::EntryIconPosition::Secondary {
                 entry.set_text("");
@@ -513,8 +569,29 @@ impl Pane {
             gtk::EntryIconPosition::Secondary,
             (!query.draft.is_empty()).then_some("edit-clear-symbolic"),
         );
+        self.sync_facet_chips(&query.draft);
         self.index_status.set_text("");
         self.prepare(query);
+    }
+
+    fn sync_facet_chips(&self, query: &str) {
+        self.syncing_facets.set(true);
+        for (chip, token) in &self.facet_chips {
+            chip.set_active(query_has_facet(query, token));
+        }
+        self.syncing_facets.set(false);
+    }
+
+    pub(super) fn is_browse_active(&self) -> bool {
+        self.mode_browse.is_active()
+    }
+
+    pub(super) fn trigger_answer(&self) {
+        if self.answer.is_sensitive() {
+            self.answer.emit_clicked();
+        } else {
+            self.focus_query();
+        }
     }
 
     pub(super) fn prepare(&self, query: &Query) {
@@ -565,6 +642,9 @@ impl Pane {
     pub(super) fn sync_controls(&self, space: bool, has_roots: bool, selected_root: bool) {
         self.mode_collected.set_sensitive(space);
         self.mode_browse.set_sensitive(space);
+        for (chip, _) in &self.facet_chips {
+            chip.set_sensitive(space);
+        }
         self.submit
             .set_sensitive(space && !self.entry.text().trim().is_empty());
         let selected = self.results.selected_row();
@@ -1622,6 +1702,29 @@ fn hit_row(hit: &TextHit, evidence: Option<&SemanticEvidence>) -> gtk::ListBoxRo
         .build()
 }
 
+fn query_has_facet(query: &str, token: &str) -> bool {
+    query
+        .split_whitespace()
+        .any(|word| word.eq_ignore_ascii_case(token))
+}
+
+fn toggle_facet_token(query: &str, token: &str) -> String {
+    let mut parts: Vec<&str> = query.split_whitespace().collect();
+    if let Some(index) = parts.iter().position(|word| word.eq_ignore_ascii_case(token)) {
+        parts.remove(index);
+        return parts.join(" ");
+    }
+    if token.starts_with("type:") {
+        parts.retain(|word| {
+            !word
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("type:"))
+        });
+    }
+    parts.insert(0, token);
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2241,5 +2344,28 @@ mod tests {
         assert!(buffer.end_iter().ends_tag(Some(&tag)));
         assert_eq!(store.documents(space, None).unwrap().len(), 1);
         window.destroy();
+    }
+
+    #[test]
+    fn facet_chip_toggles_preserve_user_query_and_swap_mutually_exclusive_types() {
+        assert_eq!(toggle_facet_token("", "type:pdf"), "type:pdf");
+        assert_eq!(
+            toggle_facet_token("latency budget", "type:pdf"),
+            "type:pdf latency budget"
+        );
+        assert_eq!(
+            toggle_facet_token("type:pdf latency budget", "type:code"),
+            "type:code latency budget"
+        );
+        assert_eq!(
+            toggle_facet_token("type:code latency budget", "type:code"),
+            "latency budget"
+        );
+        assert_eq!(
+            toggle_facet_token("type:note latency", "has:annotation"),
+            "has:annotation type:note latency"
+        );
+        assert!(query_has_facet("type:PDF latency", "type:pdf"));
+        assert!(!query_has_facet("type:note latency", "type:pdf"));
     }
 }

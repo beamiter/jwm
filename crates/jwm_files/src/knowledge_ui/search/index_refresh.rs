@@ -168,7 +168,7 @@ impl View {
         );
     }
 
-    pub(super) fn rebuild_search_index(self: &Rc<Self>) {
+    pub(in crate::knowledge_ui) fn rebuild_search_index(self: &Rc<Self>) {
         if !self.search.index_refreshes.idle() || self.pending.borrow().is_some() {
             return;
         }

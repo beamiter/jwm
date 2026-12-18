@@ -29,6 +29,7 @@ pub(super) struct Editors {
 impl Editors {
     pub(super) fn new(column: &gtk::Box) -> Self {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.add_css_class("jwm-knowledge-editors-strip");
         let notes = gtk::Button::with_label("在 Notes 中编辑");
         notes.set_widget_name("jwm-knowledge-edit-notes");
         let vim = gtk::Button::with_label("在 Vim 中编辑");

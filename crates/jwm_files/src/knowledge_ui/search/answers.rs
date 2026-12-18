@@ -7,7 +7,8 @@ use jwm_file_core::Cancellation;
 use jwm_knowledge::{
     answer::{
         AnswerError, Citation, Claim, Generation, GenerationError, LocalOllamaGenerator,
-        LocalReranker, PreparedSources, Suggestions, VerifiedPassage,
+        LocalReranker, PreparedSources, Suggestions, SynthesisOutcome, SynthesisTurn,
+        VerifiedPassage,
     },
     semantic_index::{EvidenceLocator, SemanticIndex},
     store::{SpaceId, Store},
@@ -52,6 +53,20 @@ struct SourceRetry {
 }
 
 pub(super) fn open(view: &Rc<View>, session: Arc<Session>, question: String, request: Request) {
+    let synthesis = matches!(request, Request::Answer(_))
+        && std::env::var_os("JWM_ANSWER_OLLAMA_MODEL").is_none()
+        && super::super::ai_config::load().default_synthesis;
+    open_with_mode(view, session, question, request, Vec::new(), synthesis);
+}
+
+fn open_with_mode(
+    view: &Rc<View>,
+    session: Arc<Session>,
+    question: String,
+    request: Request,
+    history: Vec<SynthesisTurn>,
+    synthesis_mode: bool,
+) {
     let Some(parent) = view.reader.root().and_downcast::<gtk::Window>() else {
         return;
     };
@@ -68,6 +83,8 @@ pub(super) fn open(view: &Rc<View>, session: Arc<Session>, question: String, req
         }
     };
     let title = match &request {
+        Request::Answer(None) if synthesis_mode => "从资料综合回答 · 流式",
+        Request::Answer(Some(_)) if synthesis_mode => "仅从所选资料综合回答 · 流式",
         Request::Answer(None) => "从资料回答",
         Request::Answer(Some(_)) => "仅从所选资料回答",
         Request::Suggest(_) => "拟用标签与摘要",
@@ -76,18 +93,51 @@ pub(super) fn open(view: &Rc<View>, session: Arc<Session>, question: String, req
         .title(title)
         .transient_for(&parent)
         .destroy_with_parent(true)
-        .default_width(620)
-        .default_height(440)
+        .default_width(700)
+        .default_height(520)
         .build();
     dialog.set_widget_name("jwm-knowledge-answer");
+    crate::browser_chrome::style(&dialog);
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.set_margin_top(16);
     content.set_margin_bottom(16);
     content.set_margin_start(16);
     content.set_margin_end(16);
-    let status = paragraph("正在核对来源…");
+    let header_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let status = paragraph(if synthesis_mode {
+        "正在核对来源并启动流式综合回答…"
+    } else {
+        "正在核对来源…"
+    });
     status.set_widget_name("jwm-knowledge-answer-status");
-    content.append(&status);
+    status.set_hexpand(true);
+    let is_answer_request = matches!(request, Request::Answer(_));
+    let followup_scope = match &request {
+        Request::Answer(hit) => hit.clone(),
+        Request::Suggest(_) => None,
+    };
+    let mode_switch = gtk::Button::with_label(if synthesis_mode {
+        "切换严格原文"
+    } else {
+        "切换流式综合"
+    });
+    mode_switch.set_widget_name("jwm-knowledge-answer-mode-switch");
+    mode_switch.set_tooltip_text(Some(
+        "在「严格原文引文」与「流式综合问答（支持多轮上下文）」之间切换",
+    ));
+    mode_switch.set_visible(is_answer_request);
+    let ai_settings = gtk::Button::with_label("AI 设置…");
+    ai_settings.set_widget_name("jwm-knowledge-answer-ai-settings");
+    ai_settings.set_tooltip_text(Some("配置本机 Ollama 端口、生成模型与向量模型"));
+    let copy_markdown = gtk::Button::with_label("复制 Markdown");
+    copy_markdown.set_widget_name("jwm-knowledge-answer-copy-md");
+    copy_markdown.set_tooltip_text(Some("将带引用的回答复制为 Markdown 文本"));
+    copy_markdown.set_visible(false);
+    header_bar.append(&status);
+    header_bar.append(&mode_switch);
+    header_bar.append(&ai_settings);
+    header_bar.append(&copy_markdown);
+    content.append(&header_bar);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -95,6 +145,23 @@ pub(super) fn open(view: &Rc<View>, session: Arc<Session>, question: String, req
         .child(&body)
         .build();
     content.append(&scroll);
+    let followup_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let followup_entry = gtk::Entry::builder()
+        .placeholder_text(if synthesis_mode {
+            "继续多轮追问（保留本会话上下文）…"
+        } else {
+            "基于当前范围继续追问…"
+        })
+        .hexpand(true)
+        .build();
+    followup_entry.set_widget_name("jwm-knowledge-answer-followup");
+    let followup_submit = gtk::Button::with_label("继续追问");
+    followup_submit.set_widget_name("jwm-knowledge-answer-followup-submit");
+    followup_submit.set_sensitive(false);
+    followup_bar.append(&followup_entry);
+    followup_bar.append(&followup_submit);
+    followup_bar.set_visible(is_answer_request);
+    content.append(&followup_bar);
     let close = gtk::Button::with_label("取消");
     close.set_halign(gtk::Align::End);
     content.append(&close);
@@ -114,12 +181,239 @@ pub(super) fn open(view: &Rc<View>, session: Arc<Session>, question: String, req
             dialog.close();
         }
     });
+    let weak_dialog_settings = dialog.downgrade();
+    ai_settings.connect_clicked(move |_| {
+        if let Some(dialog) = weak_dialog_settings.upgrade() {
+            super::super::ai_config::open_dialog(&dialog);
+        }
+    });
+    let conversation = Rc::new(std::cell::RefCell::new(history));
+    let markdown_export = Rc::new(std::cell::RefCell::new(String::new()));
+    let export_ref = markdown_export.clone();
+    let status_copy = status.downgrade();
+    copy_markdown.connect_clicked(move |button| {
+        let text = export_ref.borrow().clone();
+        if text.is_empty() {
+            return;
+        }
+        button.clipboard().set_text(&text);
+        if let Some(status) = status_copy.upgrade() {
+            let current = status.text();
+            if !current.contains("已复制") {
+                status.set_text(&format!("{current}（已复制 Markdown）"));
+            }
+        }
+    });
+    {
+        let view = Rc::downgrade(view);
+        let dialog = dialog.downgrade();
+        let session = session.clone();
+        let question_switch = question.clone();
+        let scope_switch = followup_scope.clone();
+        let history_switch = conversation.clone();
+        mode_switch.connect_clicked(move |_| {
+            let Some(view) = view.upgrade() else { return };
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+            open_with_mode(
+                &view,
+                session.clone(),
+                question_switch.clone(),
+                Request::Answer(scope_switch.clone()),
+                history_switch.borrow().clone(),
+                !synthesis_mode,
+            );
+        });
+    }
+    let submit_weak = followup_submit.downgrade();
+    followup_entry.connect_changed(move |entry| {
+        if let Some(button) = submit_weak.upgrade() {
+            button.set_sensitive(!entry.text().trim().is_empty());
+        }
+    });
+    let launch_followup = {
+        let view = Rc::downgrade(view);
+        let dialog = dialog.downgrade();
+        let session = session.clone();
+        let entry = followup_entry.downgrade();
+        let history_next = conversation.clone();
+        move || {
+            let Some(entry) = entry.upgrade() else { return };
+            let next_question = entry.text().trim().to_owned();
+            if next_question.is_empty() {
+                return;
+            }
+            let Some(view) = view.upgrade() else { return };
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+            open_with_mode(
+                &view,
+                session.clone(),
+                next_question,
+                Request::Answer(followup_scope.clone()),
+                history_next.borrow().clone(),
+                synthesis_mode,
+            );
+        }
+    };
+    let launch_enter = launch_followup.clone();
+    followup_entry.connect_activate(move |_| launch_enter());
+    followup_submit.connect_clicked(move |_| launch_followup());
     dialog.present();
 
     let body = body.downgrade();
     let status = status.downgrade();
     let close = close.downgrade();
+    let copy_button = copy_markdown.downgrade();
     let space = session.space;
+    let view_weak = Rc::downgrade(view);
+    let question_for_md = question.clone();
+
+    if synthesis_mode && matches!(request, Request::Answer(_)) {
+        let prior_turns = conversation.borrow().clone();
+        let scope_hit = match request {
+            Request::Answer(hit) => hit,
+            Request::Suggest(_) => None,
+        };
+        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<StreamEvent>::new()));
+        let live_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        live_card.add_css_class("jwm-knowledge-answer-card");
+        let live_text = paragraph("");
+        live_text.set_widget_name("jwm-knowledge-answer-stream-text");
+        live_card.append(&live_text);
+        if let Some(body_box) = body.upgrade() {
+            body_box.append(&live_card);
+        }
+        let live_label = live_text.downgrade();
+        let conv_ref = conversation.clone();
+        let streamed = Rc::new(std::cell::RefCell::new(String::new()));
+        let hold_cell = Rc::new(std::cell::RefCell::new(Some(hold)));
+        let drain_queue = queue.clone();
+        let cancel_ui = cancel.clone();
+        let source_id = glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            if cancel_ui.check().is_err() {
+                hold_cell.take();
+                return glib::ControlFlow::Break;
+            }
+            let events: Vec<StreamEvent> = {
+                let mut guard = drain_queue.lock().unwrap_or_else(|e| e.into_inner());
+                guard.drain(..).collect()
+            };
+            for event in events {
+                match event {
+                    StreamEvent::Status(msg) => {
+                        if let Some(status) = status.upgrade() {
+                            status.set_text(&msg);
+                        }
+                    }
+                    StreamEvent::Token(tok) => {
+                        let mut text = streamed.borrow_mut();
+                        text.push_str(&tok);
+                        if let Some(label) = live_label.upgrade() {
+                            label.set_text(&text);
+                        }
+                    }
+                    StreamEvent::Done { outcome, passages } => {
+                        hold_cell.take();
+                        if let Some(close) = close.upgrade() {
+                            close.set_label("关闭");
+                        }
+                        if let Some(label) = live_label.upgrade() {
+                            label.set_text(&outcome.text);
+                        }
+                        let mut turns = conv_ref.borrow_mut();
+                        turns.push(SynthesisTurn {
+                            role: "user".into(),
+                            content: question_for_md.clone(),
+                        });
+                        turns.push(SynthesisTurn {
+                            role: "assistant".into(),
+                            content: outcome.text.clone(),
+                        });
+                        let md = format_synthesis_markdown(&question_for_md, &outcome, &passages);
+                        markdown_export.replace(md);
+                        if let Some(copy) = copy_button.upgrade() {
+                            copy.set_visible(true);
+                        }
+                        if let Some(status) = status.upgrade() {
+                            let badge = if outcome.unverified_citations.is_empty() {
+                                format!(
+                                    "流式综合回答完成 · 已核对 {} 处内联引用",
+                                    outcome.cited_sources.len()
+                                )
+                            } else {
+                                format!(
+                                    "流式综合回答完成 · {} 处已核对引用（{} 处编号超界，请核对下方原文）",
+                                    outcome.cited_sources.len(),
+                                    outcome.unverified_citations.len()
+                                )
+                            };
+                            status.set_text(&badge);
+                        }
+                        if let Some(body) = body.upgrade() {
+                            let label = format!("参考来源与核对（{} 段）", passages.len());
+                            let evidence = gtk::Expander::builder()
+                                .label(&label)
+                                .expanded(true)
+                                .build();
+                            evidence.set_widget_name("jwm-knowledge-answer-checked-sources");
+                            let entries = gtk::Box::new(gtk::Orientation::Vertical, 10);
+                            append_numbered_passages(
+                                &entries,
+                                space,
+                                passages,
+                                &view_weak,
+                                &cancel_ui,
+                            );
+                            evidence.set_child(Some(&entries));
+                            body.append(&evidence);
+                        }
+                        return glib::ControlFlow::Break;
+                    }
+                    StreamEvent::Error { message, passages } => {
+                        hold_cell.take();
+                        if let Some(close) = close.upgrade() {
+                            close.set_label("关闭");
+                        }
+                        if let Some(status) = status.upgrade() {
+                            status.set_text(&message);
+                        }
+                        if let Some(body) = body.upgrade()
+                            && !passages.is_empty()
+                        {
+                            append_numbered_passages(
+                                &body,
+                                space,
+                                passages,
+                                &view_weak,
+                                &cancel_ui,
+                            );
+                        }
+                        return glib::ControlFlow::Break;
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        let _ = source_id;
+        let worker_cancel = cancel.clone();
+        let worker_question = question.clone();
+        let worker_session = session.clone();
+        gio::spawn_blocking(move || {
+            run_streaming_synthesis(
+                worker_session,
+                &worker_question,
+                scope_hit,
+                &prior_turns,
+                &worker_cancel,
+                &queue,
+            );
+        });
+        return;
+    }
+
     let retry = SourceRetry {
         view: Rc::downgrade(view),
         dialog: dialog.downgrade(),
@@ -142,10 +436,17 @@ pub(super) fn open(view: &Rc<View>, session: Arc<Session>, question: String, req
         close.set_label("关闭");
         match result {
             Ok(Ok(mut reply)) => {
+                let md = format_reply_markdown(&question_for_md, &reply);
+                if !md.is_empty() {
+                    markdown_export.replace(md);
+                    if let Some(copy) = copy_button.upgrade() {
+                        copy.set_visible(true);
+                    }
+                }
                 if let Reply::Sources { choices, .. } = &mut reply {
                     append_source_choices(&body, &status, std::mem::take(choices), retry, &cancel);
                 }
-                show(&body, &status, space, reply, &cancel);
+                show(&body, &status, space, reply, &view_weak, &cancel);
             }
             Ok(Err(message)) => status.set_text(&message),
             Err(_) => status.set_text("无法完成本次来源核对。"),
@@ -351,13 +652,185 @@ fn run(
 }
 
 fn generator() -> Option<LocalOllamaGenerator> {
-    let model = std::env::var("JWM_ANSWER_OLLAMA_MODEL").ok()?;
-    let digest = std::env::var("JWM_ANSWER_OLLAMA_DIGEST").ok()?;
-    let port = match std::env::var_os("JWM_ANSWER_OLLAMA_PORT") {
-        None => 11434,
-        Some(value) => value.to_str()?.parse().ok()?,
+    super::super::ai_config::effective_generator()
+}
+
+enum StreamEvent {
+    Status(String),
+    Token(String),
+    Done {
+        outcome: SynthesisOutcome,
+        passages: Vec<VerifiedPassage>,
+    },
+    Error {
+        message: String,
+        passages: Vec<VerifiedPassage>,
+    },
+}
+
+fn push_stream(
+    queue: &std::sync::Mutex<std::collections::VecDeque<StreamEvent>>,
+    event: StreamEvent,
+) {
+    queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(event);
+}
+
+fn run_streaming_synthesis(
+    session: Arc<Session>,
+    question: &str,
+    scope: Option<Box<TextHit>>,
+    history: &[SynthesisTurn],
+    cancel: &Cancellation,
+    queue: &std::sync::Mutex<std::collections::VecDeque<StreamEvent>>,
+) {
+    let store = match Store::from_environment() {
+        Ok(store) => store,
+        Err(error) => {
+            push_stream(
+                queue,
+                StreamEvent::Error {
+                    message: error_text(error),
+                    passages: Vec::new(),
+                },
+            );
+            return;
+        }
     };
-    LocalOllamaGenerator::new(port, &model, &digest)
+    let index = match TextIndex::from_environment() {
+        Ok(index) => index,
+        Err(error) => {
+            push_stream(
+                queue,
+                StreamEvent::Error {
+                    message: error_text(error),
+                    passages: Vec::new(),
+                },
+            );
+            return;
+        }
+    };
+    let semantic = SemanticIndex::new(&index);
+    let hits = match &scope {
+        None => session.page.search.hits.as_slice(),
+        Some(hit) => std::slice::from_ref(hit.as_ref()),
+    };
+    let evidence = session
+        .semantic
+        .as_ref()
+        .map_or(&[][..], |info| info.evidence.as_slice());
+    let sources = match PreparedSources::from_hits(
+        &semantic,
+        &store,
+        session.space,
+        question,
+        hits,
+        evidence,
+        cancel,
+    ) {
+        Ok(sources) => sources,
+        Err(error) => {
+            push_stream(
+                queue,
+                StreamEvent::Error {
+                    message: error_text(error),
+                    passages: Vec::new(),
+                },
+            );
+            return;
+        }
+    };
+    let passages: Vec<VerifiedPassage> = sources.display_passages().cloned().collect();
+    let Some(mut model) = generator() else {
+        push_stream(
+            queue,
+            StreamEvent::Error {
+                message: "尚未配置本机生成模型，请点击右上角「AI 设置…」扫描并选择本地 Ollama 模型。"
+                    .into(),
+                passages,
+            },
+        );
+        return;
+    };
+    push_stream(
+        queue,
+        StreamEvent::Status(format!(
+            "已核对 {} 段来源，正在流式生成综合回答…",
+            passages.len()
+        )),
+    );
+    match model.stream_grounded_synthesis(question, history, &sources, cancel, |token| {
+        push_stream(queue, StreamEvent::Token(token.to_owned()));
+    }) {
+        Ok(outcome) => {
+            push_stream(queue, StreamEvent::Done { outcome, passages });
+        }
+        Err(error) => {
+            push_stream(
+                queue,
+                StreamEvent::Error {
+                    message: format!("本机模型流式生成失败：{error}（下方仍可核对已验证来源）"),
+                    passages,
+                },
+            );
+        }
+    }
+}
+
+fn append_numbered_passages(
+    body: &gtk::Box,
+    space: SpaceId,
+    passages: Vec<VerifiedPassage>,
+    view: &Weak<View>,
+    cancel: &Cancellation,
+) {
+    for (index, passage) in passages.into_iter().enumerate() {
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        card.add_css_class("jwm-knowledge-answer-card");
+        let badge = gtk::Label::new(Some(&format!("[{}]", index + 1)));
+        badge.add_css_class("jwm-knowledge-citation-pill");
+        badge.set_halign(gtk::Align::Start);
+        card.append(&badge);
+        card.append(&paragraph(passage.text()));
+        append_reference(
+            &card,
+            space,
+            Reference::Passage(passage.location().clone()),
+            view,
+            cancel,
+        );
+        body.append(&card);
+    }
+}
+
+fn format_synthesis_markdown(
+    question: &str,
+    outcome: &SynthesisOutcome,
+    passages: &[VerifiedPassage],
+) -> String {
+    let mut lines = Vec::new();
+    let trimmed = question.trim();
+    if !trimmed.is_empty() {
+        lines.push(format!("## {trimmed}"));
+        lines.push(String::new());
+    }
+    lines.push(outcome.text.trim().to_owned());
+    if !passages.is_empty() {
+        lines.push(String::new());
+        lines.push("### 参考来源".into());
+        for (index, passage) in passages.iter().enumerate() {
+            let loc = passage.location();
+            let full = loc.root_path().join(loc.relative_path());
+            let page = loc
+                .part()
+                .page()
+                .map_or_else(String::new, |p| format!(" (PDF 第 {p} 页)"));
+            lines.push(format!("- [{}] `{}`{page}", index + 1, display_path(&full)));
+        }
+    }
+    lines.join("\n")
 }
 
 fn finish<T>(
@@ -392,7 +865,14 @@ fn finish<T>(
     })
 }
 
-fn show(body: &gtk::Box, status: &gtk::Label, space: SpaceId, reply: Reply, cancel: &Cancellation) {
+fn show(
+    body: &gtk::Box,
+    status: &gtk::Label,
+    space: SpaceId,
+    reply: Reply,
+    view: &Weak<View>,
+    cancel: &Cancellation,
+) {
     match reply {
         Reply::Answer {
             status: message,
@@ -433,26 +913,29 @@ fn show(body: &gtk::Box, status: &gtk::Label, space: SpaceId, reply: Reply, canc
                 heading.set_widget_name("jwm-knowledge-answer-table-selection");
                 body.append(&heading);
             }
-            for claim in claims {
-                append_claim(body, space, claim, cancel);
+            for (index, claim) in claims.into_iter().enumerate() {
+                append_claim(body, space, index + 1, claim, view, cancel);
             }
             let label = format!("查看本次核对的资料（{} 段）", passages.len());
             let evidence = gtk::Expander::builder().label(&label).build();
             evidence.set_widget_name("jwm-knowledge-answer-checked-sources");
             let entries = gtk::Box::new(gtk::Orientation::Vertical, 12);
-            append_passages(&entries, space, passages, supplement, cancel);
+            append_passages(&entries, space, passages, supplement, view, cancel);
             evidence.set_child(Some(&entries));
             body.append(&evidence);
         }
         Reply::Suggestions(suggestions) => {
             status.set_text("已生成草稿。可从下方核对来源。");
-            for claim in suggestions.summary {
-                append_claim(body, space, claim, cancel);
+            for (index, claim) in suggestions.summary.into_iter().enumerate() {
+                append_claim(body, space, index + 1, claim, view, cancel);
             }
             for tag in suggestions.tags {
+                let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                card.add_css_class("jwm-knowledge-answer-card");
                 let label = paragraph(&tag.tag);
-                body.append(&label);
-                append_reference(body, space, Reference::Quote(tag.citation), cancel);
+                card.append(&label);
+                append_reference(&card, space, Reference::Quote(tag.citation), view, cancel);
+                body.append(&card);
             }
         }
         Reply::Sources {
@@ -462,7 +945,7 @@ fn show(body: &gtk::Box, status: &gtk::Label, space: SpaceId, reply: Reply, canc
             ..
         } => {
             status.set_text(message);
-            append_passages(body, space, passages, supplement, cancel);
+            append_passages(body, space, passages, supplement, view, cancel);
         }
     }
 }
@@ -472,6 +955,7 @@ fn append_passages(
     space: SpaceId,
     passages: Vec<VerifiedPassage>,
     supplement: Option<u32>,
+    view: &Weak<View>,
     cancel: &Cancellation,
 ) {
     for (index, passage) in passages.into_iter().enumerate() {
@@ -480,17 +964,28 @@ fn append_passages(
             label.add_css_class("heading");
             body.append(&label);
         }
-        body.append(&paragraph(passage.text()));
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        card.add_css_class("jwm-knowledge-answer-card");
+        card.append(&paragraph(passage.text()));
         append_reference(
-            body,
+            &card,
             space,
             Reference::Passage(passage.location().clone()),
+            view,
             cancel,
         );
+        body.append(&card);
     }
 }
 
-fn append_claim(body: &gtk::Box, space: SpaceId, claim: Claim, cancel: &Cancellation) {
+fn append_claim(
+    body: &gtk::Box,
+    space: SpaceId,
+    ordinal: usize,
+    claim: Claim,
+    view: &Weak<View>,
+    cancel: &Cancellation,
+) {
     let value = if let Some(inventory) = claim.table_inventory() {
         let pages = if inventory.pages.len() > 1 {
             format!(" · 跨 {} 页", inventory.pages.len())
@@ -570,6 +1065,14 @@ fn append_claim(body: &gtk::Box, space: SpaceId, claim: Claim, cancel: &Cancella
             .unwrap_or_else(|| claim.text())
             .to_owned()
     };
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    card.add_css_class("jwm-knowledge-answer-card");
+    let badge_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let badge = gtk::Label::new(Some(&format!("[{ordinal}]")));
+    badge.add_css_class("jwm-knowledge-citation-pill");
+    badge.set_halign(gtk::Align::Start);
+    badge_row.append(&badge);
+    card.append(&badge_row);
     let label = paragraph(&value);
     if claim.measurement_comparison().is_some() {
         label.set_widget_name("jwm-knowledge-answer-measurement-comparison");
@@ -577,10 +1080,11 @@ fn append_claim(body: &gtk::Box, space: SpaceId, claim: Claim, cancel: &Cancella
     if claim.table_inventory().is_some() {
         label.set_widget_name("jwm-knowledge-answer-table-inventory");
     }
-    body.append(&label);
+    card.append(&label);
     for citation in claim.citations() {
-        append_reference(body, space, Reference::Quote(citation.clone()), cancel);
+        append_reference(&card, space, Reference::Quote(citation.clone()), view, cancel);
     }
+    body.append(&card);
 }
 
 #[derive(Clone)]
@@ -628,9 +1132,17 @@ impl Reference {
     }
 }
 
-fn append_reference(body: &gtk::Box, space: SpaceId, reference: Reference, cancel: &Cancellation) {
+fn append_reference(
+    body: &gtk::Box,
+    space: SpaceId,
+    reference: Reference,
+    view: &Weak<View>,
+    cancel: &Cancellation,
+) {
     let location = reference.location();
-    let path = display_path(&location.root_path().join(location.relative_path()));
+    let root_path = location.root_path().to_path_buf();
+    let full_path = location.root_path().join(location.relative_path());
+    let path = display_path(&full_path);
     let range = match &reference {
         Reference::Quote(citation) => citation
             .byte_range()
@@ -675,7 +1187,13 @@ fn append_reference(body: &gtk::Box, space: SpaceId, reference: Reference, cance
         "jwm-knowledge-answer-open-source"
     });
     open.set_halign(gtk::Align::Start);
-    body.append(&open);
+    let open_in_reader = gtk::Button::with_label("在主阅读器中定位");
+    open_in_reader.set_widget_name("jwm-knowledge-answer-jump-reader");
+    open_in_reader.set_tooltip_text(Some("在知识库主阅读器中直接打开该来源文件"));
+    let open_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    open_row.append(&open);
+    open_row.append(&open_in_reader);
+    body.append(&open_row);
     let original = reference.clone();
     let lifetime = cancel.clone();
     open.connect_clicked(move |button| {
@@ -683,6 +1201,15 @@ fn append_reference(body: &gtk::Box, space: SpaceId, reference: Reference, cance
             && let Some(parent) = button.root().and_downcast::<gtk::Window>()
         {
             open_source(&parent, space, original.clone());
+        }
+    });
+    let view_jump = view.clone();
+    let lifetime_jump = cancel.clone();
+    open_in_reader.connect_clicked(move |_| {
+        if lifetime_jump.check().is_ok()
+            && let Some(view) = view_jump.upgrade()
+        {
+            view.open_local_path_in_reader(Some(root_path.clone()), full_path.clone());
         }
     });
     let weak_passage = passage.downgrade();
@@ -848,6 +1375,7 @@ fn open_source(parent: &gtk::Window, space: SpaceId, reference: Reference) {
         .build();
     window.set_application(parent.application().as_ref());
     window.set_widget_name("jwm-knowledge-answer-source");
+    crate::browser_chrome::style(&window);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
     body.set_margin_top(12);
     body.set_margin_bottom(12);
@@ -976,4 +1504,57 @@ fn paragraph(text: &str) -> gtk::Label {
         .selectable(true)
         .xalign(0.0)
         .build()
+}
+
+fn format_reply_markdown(question: &str, reply: &Reply) -> String {
+    let mut lines = Vec::new();
+    let trimmed = question.trim();
+    if !trimmed.is_empty() {
+        lines.push(format!("## {trimmed}"));
+        lines.push(String::new());
+    }
+    match reply {
+        Reply::Answer { claims, .. } => {
+            if claims.is_empty() {
+                return String::new();
+            }
+            for (index, claim) in claims.iter().enumerate() {
+                let text = claim.focused_text().unwrap_or_else(|| claim.text());
+                lines.push(format!("### [{}] 证据结论", index + 1));
+                lines.push(format!("> {}", text.replace('\n', "\n> ")));
+                for citation in claim.citations() {
+                    let loc = citation.location();
+                    let full = loc.root_path().join(loc.relative_path());
+                    let page = loc
+                        .part()
+                        .page()
+                        .map_or_else(String::new, |p| format!(" (PDF 第 {p} 页)"));
+                    lines.push(format!("- 来源：`{}`{page}", display_path(&full)));
+                }
+                lines.push(String::new());
+            }
+        }
+        Reply::Suggestions(suggestions) => {
+            for (index, claim) in suggestions.summary.iter().enumerate() {
+                lines.push(format!("- [{}] {}", index + 1, claim.text()));
+            }
+            if !suggestions.tags.is_empty() {
+                let tags: Vec<&str> = suggestions.tags.iter().map(|t| t.tag.as_str()).collect();
+                lines.push(format!("\n标签建议：{}", tags.join(", ")));
+            }
+        }
+        Reply::Sources { passages, .. } => {
+            if passages.is_empty() {
+                return String::new();
+            }
+            for (index, passage) in passages.iter().enumerate() {
+                let loc = passage.location();
+                let full = loc.root_path().join(loc.relative_path());
+                lines.push(format!("### [{}] `{}`", index + 1, display_path(&full)));
+                lines.push(format!("> {}", passage.text().replace('\n', "\n> ")));
+                lines.push(String::new());
+            }
+        }
+    }
+    lines.join("\n").trim().to_owned()
 }

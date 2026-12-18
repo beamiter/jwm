@@ -68,6 +68,7 @@ fn present(view: &Rc<View>, title: String, query: Query, row: i32, pages: Vec<Pd
         .default_height(420)
         .build();
     dialog.set_widget_name("jwm-knowledge-search-pdf-matches-dialog");
+    crate::browser_chrome::style(&dialog);
     let body = dialog.content_area();
     body.append(
         &gtk::Label::builder()
@@ -78,6 +79,7 @@ fn present(view: &Rc<View>, title: String, query: Query, row: i32, pages: Vec<Pd
     );
     let list = gtk::ListBox::new();
     list.set_widget_name("jwm-knowledge-search-pdf-matching-pages");
+    list.add_css_class("jwm-knowledge-list");
     list.set_activate_on_single_click(false);
     for page in &pages {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 4);

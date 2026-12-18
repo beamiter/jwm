@@ -1578,3 +1578,282 @@
     border-top: 1px solid @jwm_hairline;
     background-color: @jwm_chrome;
 }
+
+/* Tactile Spatial SOTA upgrades for Knowledge Workspace */
+.jwm-browser .jwm-knowledge-toolbar-group {
+    background-color: alpha(@theme_fg_color, 0.045);
+    border-radius: 10px;
+    padding: 2px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
+}
+.jwm-browser .jwm-knowledge-toolbar-group button,
+.jwm-browser .jwm-knowledge-toolbar-group togglebutton,
+.jwm-browser .jwm-knowledge-toolbar-group menubutton > button {
+    border-radius: 8px;
+    min-height: 28px;
+    padding: 2px 9px;
+}
+.jwm-browser .jwm-knowledge-toolbar togglebutton:checked {
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
+    font-weight: 600;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
+}
+.jwm-browser .jwm-knowledge-reader-surface {
+    background-color: @jwm_surface_card;
+    border-radius: 12px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong;
+}
+.jwm-browser .jwm-knowledge-reader-surface text {
+    background-color: transparent;
+}
+.jwm-browser .jwm-knowledge-facet-bar {
+    padding: 2px 0;
+}
+.jwm-browser .jwm-knowledge-facet-chip {
+    min-height: 24px;
+    padding: 1px 9px;
+    border-radius: 99px;
+    font-size: 0.82em;
+    font-weight: 500;
+    background-color: alpha(@theme_fg_color, 0.055);
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 130ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-knowledge-facet-chip:hover {
+    background-color: @jwm_hover;
+}
+.jwm-browser .jwm-knowledge-facet-chip:checked {
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
+    font-weight: 600;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
+}
+.jwm-browser .jwm-knowledge-backlinks-card {
+    background-color: @jwm_surface_card;
+    border-radius: 12px;
+    padding: 10px 12px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 4px alpha(black, 0.04);
+}
+.jwm-browser .jwm-knowledge-pdf-toolbar {
+    background-color: alpha(@theme_fg_color, 0.035);
+    border-radius: 10px;
+    padding: 4px 8px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
+}
+.jwm-browser .jwm-knowledge-answer-card {
+    background-color: @jwm_surface_card;
+    border-radius: 12px;
+    padding: 12px 14px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 5px alpha(black, 0.045);
+}
+.jwm-browser .jwm-knowledge-citation-pill {
+    font-size: 0.8em;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
+}
+.jwm-browser .jwm-knowledge-assessment-pill {
+    font-size: 0.82em;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 99px;
+    background-color: alpha(@theme_fg_color, 0.07);
+}
+.jwm-browser .jwm-knowledge-assessment-supported {
+    background-color: alpha(#38a86b, 0.18);
+    box-shadow: inset 0 0 0 1px alpha(#38a86b, 0.35);
+}
+.jwm-browser .jwm-knowledge-assessment-insufficient {
+    background-color: alpha(#d98f26, 0.18);
+    box-shadow: inset 0 0 0 1px alpha(#d98f26, 0.35);
+}
+.jwm-browser .jwm-knowledge-assessment-conflicting {
+    background-color: alpha(#d94b4b, 0.18);
+    box-shadow: inset 0 0 0 1px alpha(#d94b4b, 0.35);
+}
+
+/* Knowledge Density Presets (Compact / Spacious) */
+.jwm-browser.jwm-density-compact .jwm-knowledge-toolbar {
+    padding: 4px 8px;
+}
+.jwm-browser.jwm-density-compact .jwm-knowledge-nav {
+    padding: 8px 8px 10px;
+}
+.jwm-browser.jwm-density-compact .jwm-knowledge-doc-column {
+    padding: 8px 8px 6px;
+}
+.jwm-browser.jwm-density-compact .jwm-knowledge-reader-column {
+    padding: 8px 12px 6px;
+}
+.jwm-browser.jwm-density-compact .jwm-knowledge-list > row {
+    margin: 1px 4px;
+    border-radius: 7px;
+}
+.jwm-browser.jwm-density-compact .jwm-knowledge-gallery-card {
+    padding: 5px;
+    border-radius: 9px;
+}
+.jwm-browser.jwm-density-compact .jwm-knowledge-facet-chip {
+    min-height: 20px;
+    padding: 0 7px;
+}
+
+.jwm-browser.jwm-density-spacious .jwm-knowledge-toolbar {
+    padding: 10px 16px;
+}
+.jwm-browser.jwm-density-spacious .jwm-knowledge-nav {
+    padding: 16px 14px 18px;
+}
+.jwm-browser.jwm-density-spacious .jwm-knowledge-doc-column {
+    padding: 16px 16px 14px;
+}
+.jwm-browser.jwm-density-spacious .jwm-knowledge-reader-column {
+    padding: 16px 22px 14px;
+}
+.jwm-browser.jwm-density-spacious .jwm-knowledge-list > row {
+    margin: 5px 7px;
+    border-radius: 12px;
+}
+.jwm-browser.jwm-density-spacious .jwm-knowledge-gallery-card {
+    padding: 11px;
+    border-radius: 14px;
+}
+.jwm-browser.jwm-density-spacious .jwm-knowledge-facet-chip {
+    min-height: 28px;
+    padding: 3px 11px;
+}
+
+/* ============================================================================
+ * 16. Knowledge SOTA UI/UX Evolution (Spatial Omnibox, Nav Cards, Drawers, Prose)
+ * ============================================================================ */
+.jwm-browser .jwm-knowledge-omnibox {
+    background-color: @jwm_surface_card;
+    border-radius: 10px;
+    padding: 4px 12px;
+    min-height: 30px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 1px 3px alpha(black, 0.04);
+    transition: background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+                box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+.jwm-browser .jwm-knowledge-omnibox:hover {
+    background-color: @jwm_surface_elevated;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring,
+                0 2px 6px alpha(black, 0.06);
+}
+.jwm-browser .jwm-knowledge-nav-card {
+    background-color: @jwm_surface_card;
+    border-radius: 12px;
+    padding: 10px 10px 10px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline,
+                0 1px 3px alpha(black, 0.03);
+}
+.jwm-browser .jwm-knowledge-nav-icon-btn {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px;
+    border-radius: 7px;
+    background-color: transparent;
+    box-shadow: none;
+}
+.jwm-browser .jwm-knowledge-nav-icon-btn:hover {
+    background-color: @jwm_hover;
+}
+.jwm-browser .jwm-knowledge-nav-icon-btn:checked {
+    background-color: @jwm_accent_soft;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
+}
+.jwm-browser .jwm-knowledge-filter-drawer {
+    background-color: @jwm_surface_card;
+    border-radius: 11px;
+    padding: 8px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong;
+}
+.jwm-browser .jwm-knowledge-filter-active {
+    background-color: @jwm_accent_soft;
+    color: @theme_text_color;
+    font-weight: 600;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
+}
+.jwm-browser .jwm-knowledge-empty-card {
+    background-color: @jwm_surface_card;
+    border-radius: 16px;
+    padding: 24px 20px;
+    margin: 14px 8px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
+                0 2px 10px alpha(black, 0.045);
+}
+.jwm-browser .jwm-knowledge-file-icon {
+    min-width: 26px;
+    min-height: 26px;
+    border-radius: 8px;
+    padding: 4px;
+    background-color: alpha(@theme_fg_color, 0.06);
+}
+.jwm-browser .jwm-knowledge-file-icon-md {
+    background-color: alpha(#3b82f6, 0.16);
+    color: #3b82f6;
+}
+.jwm-browser .jwm-knowledge-file-icon-pdf {
+    background-color: alpha(#ef4444, 0.16);
+    color: #ef4444;
+}
+.jwm-browser .jwm-knowledge-file-icon-code {
+    background-color: alpha(#8b5cf6, 0.16);
+    color: #8b5cf6;
+}
+.jwm-browser .jwm-knowledge-file-icon-image {
+    background-color: alpha(#10b981, 0.16);
+    color: #10b981;
+}
+.jwm-browser .jwm-knowledge-file-icon-media {
+    background-color: alpha(#f59e0b, 0.16);
+    color: #d97706;
+}
+.jwm-browser .jwm-knowledge-reading-stats {
+    font-size: 0.8em;
+    font-weight: 500;
+    padding: 2px 9px;
+    border-radius: 99px;
+    background-color: alpha(@theme_fg_color, 0.06);
+    opacity: 0.82;
+}
+.jwm-browser .jwm-knowledge-drawer-header {
+    background-color: alpha(@theme_fg_color, 0.04);
+    border-radius: 10px;
+    padding: 4px 10px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
+}
+.jwm-browser .jwm-knowledge-drawer-header:hover {
+    background-color: @jwm_hover;
+}
+.jwm-browser .jwm-knowledge-prose-sm {
+    font-size: 0.92em;
+}
+.jwm-browser .jwm-knowledge-prose-lg {
+    font-size: 1.14em;
+}
+.jwm-browser .jwm-knowledge-prose-xl {
+    font-size: 1.28em;
+}
+.jwm-browser .jwm-knowledge-editors-strip {
+    background-color: alpha(@theme_fg_color, 0.03);
+    border-radius: 9px;
+    padding: 3px 6px;
+    box-shadow: inset 0 0 0 1px @jwm_hairline;
+}
+.jwm-browser.jwm-density-compact .jwm-knowledge-nav-card {
+    padding: 7px 7px 7px;
+    border-radius: 9px;
+}
+.jwm-browser.jwm-density-spacious .jwm-knowledge-nav-card {
+    padding: 13px 13px 13px;
+    border-radius: 14px;
+}

@@ -90,7 +90,7 @@ pub(super) fn open(
         db.execute_batch(&format!(
             "PRAGMA journal_mode=WAL;
              PRAGMA temp_store=FILE;
-             PRAGMA max_page_count=131072;
+             PRAGMA max_page_count=524288;
              CREATE TABLE IF NOT EXISTS chunks {CHUNKS};
              CREATE TEMP TABLE next_chunks {CHUNKS};
              CREATE TABLE IF NOT EXISTS pdf_witnesses {PDF_WITNESSES};
@@ -199,6 +199,59 @@ fn keep_best(
     Ok(())
 }
 
+const MULTI_CHUNK_FLOOR: f64 = 0.35;
+const SECOND_CHUNK_WEIGHT: f64 = 0.05;
+const THIRD_CHUNK_WEIGHT: f64 = 0.025;
+
+struct DocumentBest {
+    candidate: Candidate,
+    top_sims: [f64; 3],
+}
+
+impl DocumentBest {
+    fn new(candidate: Candidate) -> Self {
+        let sim = candidate.similarity;
+        Self {
+            candidate,
+            top_sims: [sim, f64::NEG_INFINITY, f64::NEG_INFINITY],
+        }
+    }
+
+    fn record_similarity(&mut self, similarity: f64) -> bool {
+        if similarity > self.top_sims[0] {
+            self.top_sims[2] = self.top_sims[1];
+            self.top_sims[1] = self.top_sims[0];
+            self.top_sims[0] = similarity;
+            true
+        } else if similarity > self.top_sims[1] {
+            self.top_sims[2] = self.top_sims[1];
+            self.top_sims[1] = similarity;
+            false
+        } else if similarity > self.top_sims[2] {
+            self.top_sims[2] = similarity;
+            false
+        } else {
+            false
+        }
+    }
+
+    fn into_candidate(mut self) -> Candidate {
+        self.candidate.similarity = aggregate_doc_similarity(self.top_sims);
+        self.candidate
+    }
+}
+
+fn aggregate_doc_similarity(top_sims: [f64; 3]) -> f64 {
+    let mut score = top_sims[0];
+    if top_sims[1] > MULTI_CHUNK_FLOOR {
+        score += SECOND_CHUNK_WEIGHT * top_sims[1];
+    }
+    if top_sims[2] > MULTI_CHUNK_FLOOR {
+        score += THIRD_CHUNK_WEIGHT * top_sims[2];
+    }
+    score
+}
+
 pub(super) fn nearest(
     db: &Connection,
     query: &[f32],
@@ -225,7 +278,7 @@ pub(super) fn nearest(
     let mut statement = db.prepare(sql)?;
     let mut rows = statement.query([])?;
     let mut candidates = Vec::new();
-    let mut best: Option<Candidate> = None;
+    let mut best: Option<DocumentBest> = None;
     let mut document: Option<(DocumentKey, [u8; 56], bool)> = None;
     while let Some(row) = rows.next()? {
         check_active(cancel)?;
@@ -238,7 +291,7 @@ pub(super) fn nearest(
             key.root != root || key.relative.as_os_str().as_bytes() != relative
         }) {
             if let Some(previous) = best.take() {
-                keep_best(&mut candidates, previous, &mut admit)?;
+                keep_best(&mut candidates, previous.into_candidate(), &mut admit)?;
             }
             let key = DocumentKey {
                 root,
@@ -259,25 +312,21 @@ pub(super) fn nearest(
         if bytes.len() != size_of_val(query) {
             return Err(SemanticError::InvalidCache);
         }
-        let (values, _) = bytes.as_chunks();
-        let similarity = values
-            .iter()
-            .zip(query)
-            .map(|(value, query)| f64::from(f32::from_le_bytes(*value)) * f64::from(*query))
-            .sum::<f64>();
+        let similarity = dot_product(bytes, query);
         if !similarity.is_finite() {
             return Err(SemanticError::InvalidCache);
         }
-        if best
-            .as_ref()
-            .is_none_or(|previous| similarity > previous.similarity)
-        {
+        let is_new_best = match best.as_mut() {
+            Some(existing) => existing.record_similarity(similarity),
+            None => true,
+        };
+        if is_new_best {
             if row.get::<_, [u8; 56]>(2)? != *version {
                 return Err(SemanticError::InvalidCache);
             }
             let page: u32 = row.get(3)?;
             let byte_range = row.get::<_, u32>(4)? as usize..row.get::<_, u32>(5)? as usize;
-            best = Some(Candidate {
+            let candidate = Candidate {
                 key: key.clone(),
                 version: *version,
                 part: if page == 0 {
@@ -287,11 +336,66 @@ pub(super) fn nearest(
                 },
                 pdf_digest: row.get(7)?,
                 similarity,
-            });
+            };
+            match best.as_mut() {
+                Some(existing) => existing.candidate = candidate,
+                None => best = Some(DocumentBest::new(candidate)),
+            }
         }
     }
     if let Some(last) = best {
-        keep_best(&mut candidates, last, &mut admit)?;
+        keep_best(&mut candidates, last.into_candidate(), &mut admit)?;
     }
     Ok(candidates)
+}
+
+#[inline]
+fn dot_product(bytes: &[u8], query: &[f32]) -> f64 {
+    let (values, _) = bytes.as_chunks::<4>();
+    let mut acc = [0.0f64; 8];
+    let mut pairs_v = values.chunks_exact(8);
+    let mut pairs_q = query.chunks_exact(8);
+    for (v, q) in pairs_v.by_ref().zip(pairs_q.by_ref()) {
+        for lane in 0..8 {
+            acc[lane] += f64::from(f32::from_le_bytes(v[lane])) * f64::from(q[lane]);
+        }
+    }
+    let mut total = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (value, query) in pairs_v.remainder().iter().zip(pairs_q.remainder()) {
+        total += f64::from(f32::from_le_bytes(*value)) * f64::from(*query);
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrolled_dot_product_matches_scalar_reference() {
+        for dims in [2usize, 7, 8, 13, 256] {
+            let lhs: Vec<f32> = (0..dims).map(|i| ((i as f32) * 0.137).sin()).collect();
+            let rhs: Vec<f32> = (0..dims).map(|i| ((i as f32) * 0.293).cos()).collect();
+            let bytes: Vec<u8> = lhs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let expected: f64 = lhs
+                .iter()
+                .zip(&rhs)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum();
+            let actual = dot_product(&bytes, &rhs);
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "dims={dims}: actual={actual} expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_chunk_aggregation_boosts_multi_section_matches_above_noise_floor() {
+        let single = aggregate_doc_similarity([0.75, 0.20, 0.10]);
+        let multi = aggregate_doc_similarity([0.75, 0.70, 0.60]);
+        assert!((single - 0.75).abs() < 1e-12);
+        assert!(multi > single);
+        assert!((multi - (0.75 + 0.05 * 0.70 + 0.025 * 0.60)).abs() < 1e-12);
+    }
 }

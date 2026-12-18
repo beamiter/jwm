@@ -5,6 +5,8 @@ use std::ops::Range;
 
 const CONTEXT_BYTES: usize = 64;
 const MAX_CANDIDATES: usize = 16;
+const MIN_PARTIAL_CONTEXT_BYTES: usize = 8;
+const MIN_PARTIAL_CONTEXT_MARGIN: usize = 4;
 
 /// A half-open range in UTF-8 bytes from the start of the source text.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -211,6 +213,36 @@ impl TextAnchor {
             return AnchorResolution::Updated((start..start + self.quote.len()).into());
         }
 
+        // Narrow repeated quotes by their recorded Markdown heading path when
+        // no explicit block ID is pinned.
+        let mut narrowed = quotes;
+        let mut narrowed_more = has_more_quotes;
+        if self
+            .markdown
+            .as_ref()
+            .is_some_and(|hint| hint.block_id.is_none() && !hint.heading_path.is_empty())
+            && !narrowed_more
+        {
+            let target_path = &self.markdown.as_ref().unwrap().heading_path;
+            let in_heading: Vec<usize> = narrowed
+                .iter()
+                .copied()
+                .filter(|&offset| {
+                    markdown_heading_path_at(text, scope.start + offset)
+                        .as_slice()
+                        == target_path.as_slice()
+                })
+                .collect();
+            if in_heading.len() == 1 {
+                let start = scope.start + in_heading[0];
+                return AnchorResolution::Updated((start..start + self.quote.len()).into());
+            }
+            if !in_heading.is_empty() {
+                narrowed = in_heading;
+                narrowed_more = false;
+            }
+        }
+
         // Full surrounding context can distinguish otherwise identical quotes.
         // The captured byte offset is never evidence of a match in a new version.
         if !self.prefix.is_empty() || !self.suffix.is_empty() {
@@ -232,8 +264,54 @@ impl TextAnchor {
             if !matches.is_empty() {
                 return self.ambiguous(matches, starts_at, has_more);
             }
+
+            // Tolerate minor adjacent edits by comparing shared boundary context
+            // immediately around each candidate when the candidate set is complete.
+            if !narrowed_more
+                && let Some(unique) =
+                    self.disambiguate_by_partial_context(text, scope.start, &narrowed)
+            {
+                let start = scope.start + unique;
+                return AnchorResolution::Updated((start..start + self.quote.len()).into());
+            }
         }
-        self.ambiguous(quotes, scope.start, has_more_quotes)
+        self.ambiguous(narrowed, scope.start, narrowed_more)
+    }
+
+    fn disambiguate_by_partial_context(
+        &self,
+        text: &str,
+        scope_start: usize,
+        offsets: &[usize],
+    ) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        let mut second_score = 0usize;
+        for &offset in offsets {
+            let start = scope_start + offset;
+            let end = start + self.quote.len();
+            let before = text.get(..start).unwrap_or("");
+            let after = text.get(end..).unwrap_or("");
+            let score = common_suffix_bytes(before, &self.prefix)
+                + common_prefix_bytes(after, &self.suffix);
+            match best {
+                Some((_, best_score)) if score > best_score => {
+                    second_score = best_score;
+                    best = Some((offset, score));
+                }
+                Some(_) => {
+                    second_score = second_score.max(score);
+                }
+                None => best = Some((offset, score)),
+            }
+        }
+        let (offset, score) = best?;
+        if score >= MIN_PARTIAL_CONTEXT_BYTES
+            && score >= second_score.saturating_add(MIN_PARTIAL_CONTEXT_MARGIN)
+        {
+            Some(offset)
+        } else {
+            None
+        }
     }
 
     fn ambiguous(&self, offsets: Vec<usize>, start: usize, has_more: bool) -> AnchorResolution {
@@ -265,6 +343,43 @@ fn occurrences(text: &str, query: &str) -> (Vec<usize>, bool) {
         offset = start + step;
     }
     (starts, false)
+}
+
+fn markdown_heading_path_at(text: &str, offset: usize) -> Vec<String> {
+    let outline = jwm_markdown::source_outline::from_markdown(text);
+    let mut stack: Vec<(u8, String)> = Vec::new();
+    for heading in outline.headings {
+        if heading.offset > offset {
+            break;
+        }
+        while stack.last().is_some_and(|(level, _)| *level >= heading.level) {
+            stack.pop();
+        }
+        stack.push((heading.level, heading.title));
+    }
+    stack.into_iter().map(|(_, title)| title).collect()
+}
+
+fn common_prefix_bytes(left: &str, right: &str) -> usize {
+    let mut matched = 0;
+    for (a, b) in left.chars().zip(right.chars()) {
+        if a != b {
+            break;
+        }
+        matched += a.len_utf8();
+    }
+    matched
+}
+
+fn common_suffix_bytes(left: &str, right: &str) -> usize {
+    let mut matched = 0;
+    for (a, b) in left.chars().rev().zip(right.chars().rev()) {
+        if a != b {
+            break;
+        }
+        matched += a.len_utf8();
+    }
+    matched
 }
 
 #[cfg(test)]
@@ -398,6 +513,38 @@ mod tests {
                 source.replace("selected quote", "replacement text")
             ))),
             AnchorResolution::Unavailable(AnchorUnavailable::QuoteNotFound)
+        );
+    }
+
+    #[test]
+    fn heading_path_disambiguates_repeated_quotes_across_sections() {
+        let original = "# Baseline\n\n92.4% accuracy.\n\n# Results\n\n## Ablation\n\n92.4% accuracy.\n";
+        let start = original.rfind("92.4% accuracy").unwrap();
+        let hint = MarkdownHint {
+            block_id: None,
+            heading_path: vec!["Results".into(), "Ablation".into()],
+        };
+        let anchor =
+            TextAnchor::capture_markdown(original, start..start + "92.4% accuracy".len(), hint)
+                .unwrap();
+        let updated = "# Intro\n\n# Baseline\n\n92.4% accuracy.\n\n# Results\n\n## Ablation\n\nUpdated note before 92.4% accuracy.\n";
+        let expected = updated.rfind("92.4% accuracy").unwrap();
+        assert_eq!(
+            anchor.resolve(SourceText::Updated(updated)),
+            AnchorResolution::Updated((expected..expected + "92.4% accuracy".len()).into())
+        );
+    }
+
+    #[test]
+    fn partial_context_relocates_after_adjacent_edit_without_guessing_ties() {
+        let original = "Section A discusses the baseline latency budget: 14.2 ms under load.";
+        let start = original.find("14.2 ms").unwrap();
+        let anchor = TextAnchor::capture(original, start..start + "14.2 ms".len()).unwrap();
+        let updated = "Unrelated table mentions 14.2 ms.\n\nSection A now discusses the revised latency budget: 14.2 ms under heavy load.";
+        let expected = updated.rfind("14.2 ms").unwrap();
+        assert_eq!(
+            anchor.resolve(SourceText::Updated(updated)),
+            AnchorResolution::Updated((expected..expected + "14.2 ms".len()).into())
         );
     }
 }

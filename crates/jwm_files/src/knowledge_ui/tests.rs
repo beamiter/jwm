@@ -9,6 +9,38 @@ use std::{
 };
 
 #[test]
+fn reading_stats_and_doc_icons_handle_cjk_latin_and_extensions() {
+    assert_eq!(format_reading_stats("   \n\t  "), "");
+    assert_eq!(format_reading_stats("知识库升级 SOTA UI"), "7 字词 · 约 1 分钟");
+    let long_cjk = "测".repeat(800);
+    assert_eq!(format_reading_stats(&long_cjk), "800 字词 · 约 3 分钟");
+    let long_en = "word ".repeat(440);
+    assert_eq!(format_reading_stats(&long_en), "440 字词 · 约 2 分钟");
+
+    assert_eq!(
+        doc_icon_and_class(Path::new("/docs/note.md")).1,
+        Some("jwm-knowledge-file-icon-md")
+    );
+    assert_eq!(
+        doc_icon_and_class(Path::new("/docs/paper.PDF")).1,
+        Some("jwm-knowledge-file-icon-pdf")
+    );
+    assert_eq!(
+        doc_icon_and_class(Path::new("/src/main.rs")).1,
+        Some("jwm-knowledge-file-icon-code")
+    );
+    assert_eq!(
+        doc_icon_and_class(Path::new("/assets/diagram.png")).1,
+        Some("jwm-knowledge-file-icon-image")
+    );
+    assert_eq!(
+        doc_icon_and_class(Path::new("/media/talk.mp4")).1,
+        Some("jwm-knowledge-file-icon-media")
+    );
+    assert_eq!(doc_icon_and_class(Path::new("/docs/plain.txt")).1, None);
+}
+
+#[test]
 #[ignore = "requires an isolated native display, XDG profile, and default browser handler"]
 fn native_web_links_save_in_current_space_and_open_only_on_request() {
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());

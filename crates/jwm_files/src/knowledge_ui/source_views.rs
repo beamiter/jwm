@@ -97,6 +97,7 @@ impl View {
             .default_width(440)
             .build();
         dialog.set_widget_name("jwm-knowledge-source-saved-views");
+        crate::browser_chrome::style(&dialog);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
         body.set_margin_top(12);
         body.set_margin_bottom(12);

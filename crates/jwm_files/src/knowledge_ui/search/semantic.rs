@@ -15,14 +15,14 @@ use std::{
 };
 
 pub(super) fn provider() -> LocalOllama {
-    let port = match std::env::var_os("JWM_KNOWLEDGE_OLLAMA_PORT") {
-        None => 11434,
-        Some(configured) => configured
+    if let Some(configured) = std::env::var_os("JWM_KNOWLEDGE_OLLAMA_PORT") {
+        let port = configured
             .to_str()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(0),
-    };
-    LocalOllama::new(port)
+            .unwrap_or(0);
+        return LocalOllama::new(port);
+    }
+    super::super::ai_config::effective_embedding_provider()
 }
 
 struct Build {

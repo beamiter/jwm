@@ -29,6 +29,8 @@ mod enumeration;
 mod evaluation_criterion;
 #[cfg(all(target_os = "linux", feature = "semantic-index"))]
 mod fact_evidence;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub mod graph;
 #[cfg(all(target_os = "linux", feature = "image-reader"))]
 pub mod image_workspace;
 #[cfg(all(target_os = "linux", feature = "local"))]

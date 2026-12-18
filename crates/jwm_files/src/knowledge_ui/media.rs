@@ -35,11 +35,19 @@ struct Display {
 pub(super) struct Pane {
     start: gtk::Entry,
     end: gtk::Entry,
+    mark_start: gtk::Button,
+    mark_end: gtk::Button,
     audio: gtk::ComboBoxText,
     subtitles: gtk::ComboBoxText,
     duration: gtk::Label,
     play: gtk::Button,
+    inline_play: gtk::Button,
     reload: gtk::Button,
+    inline_box: gtk::Box,
+    video: gtk::Video,
+    controls: gtk::MediaControls,
+    inline_status: gtk::Label,
+    inline_stream: RefCell<Option<super::media_stream::Stream>>,
     display: RefCell<Option<Display>>,
 }
 
@@ -47,13 +55,41 @@ impl Pane {
     pub(super) fn new(stack: &gtk::Stack) -> Self {
         let page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         page.set_widget_name("jwm-knowledge-media");
+        let inline_play = gtk::Button::with_label("内嵌播放");
+        inline_play.set_widget_name("jwm-knowledge-media-inline-play");
+        inline_play.add_css_class("suggested-action");
+        inline_play.set_tooltip_text(Some("在知识库阅读器内直接播放媒体并实时截取时间戳"));
         let play = gtk::Button::with_label("在播放器中打开");
         play.set_widget_name("jwm-knowledge-media-play");
         let reload = gtk::Button::with_label("重新读取媒体");
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.append(&inline_play);
         actions.append(&play);
         actions.append(&reload);
         page.append(&actions);
+
+        let inline_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        inline_box.set_visible(false);
+        inline_box.set_vexpand(true);
+        let video = gtk::Video::builder()
+            .autoplay(false)
+            .loop_(false)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        video.set_widget_name("jwm-knowledge-media-inline-video");
+        let controls = gtk::MediaControls::new(None::<&gtk::MediaStream>);
+        controls.set_hexpand(true);
+        let inline_status = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        inline_status.add_css_class("dim-label");
+        inline_box.append(&video);
+        inline_box.append(&controls);
+        inline_box.append(&inline_status);
+        page.append(&inline_box);
+
         let duration = gtk::Label::new(None);
         duration.set_xalign(0.0);
         page.append(&duration);
@@ -69,7 +105,15 @@ impl Pane {
             entry
         };
         let start = entry("jwm-knowledge-media-start", "起点（秒）");
+        let mark_start = gtk::Button::with_label("取当前为起点");
+        mark_start.set_widget_name("jwm-knowledge-media-mark-start");
+        mark_start.set_visible(false);
+        times.append(&mark_start);
         let end = entry("jwm-knowledge-media-end", "终点（可选）");
+        let mark_end = gtk::Button::with_label("取当前为终点");
+        mark_end.set_widget_name("jwm-knowledge-media-mark-end");
+        mark_end.set_visible(false);
+        times.append(&mark_end);
         page.append(&times);
         let tracks = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let audio = gtk::ComboBoxText::new();
@@ -83,11 +127,19 @@ impl Pane {
         Self {
             start,
             end,
+            mark_start,
+            mark_end,
             audio,
             subtitles,
             duration,
             play,
+            inline_play,
             reload,
+            inline_box,
+            video,
+            controls,
+            inline_status,
+            inline_stream: RefCell::new(None),
             display: RefCell::new(None),
         }
     }
@@ -110,6 +162,24 @@ impl Pane {
             });
         }
         let weak = Rc::downgrade(view);
+        self.inline_play.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.media.toggle_inline_playback();
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.mark_start.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.media.capture_inline_position(true);
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.mark_end.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.media.capture_inline_position(false);
+            }
+        });
+        let weak = Rc::downgrade(view);
         self.play.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.play_media();
@@ -128,12 +198,76 @@ impl Pane {
     }
 
     pub(super) fn clear(&self) {
+        self.stop_inline_playback();
         self.display.take();
         self.start.set_text("");
         self.end.set_text("");
         self.duration.set_text("");
         self.audio.remove_all();
         self.subtitles.remove_all();
+    }
+
+    fn stop_inline_playback(&self) {
+        if let Some(stream) = self.inline_stream.take() {
+            stream.set_playing(false);
+        }
+        self.video.set_media_stream(None::<&gtk::MediaStream>);
+        self.controls.set_media_stream(None::<&gtk::MediaStream>);
+        self.inline_box.set_visible(false);
+        self.mark_start.set_visible(false);
+        self.mark_end.set_visible(false);
+        self.inline_play.set_label("内嵌播放");
+        self.inline_status.set_text("");
+    }
+
+    fn toggle_inline_playback(&self) {
+        if let Some(stream) = self.inline_stream.borrow().as_ref() {
+            let playing = stream.is_playing();
+            stream.set_playing(!playing);
+            self.inline_play
+                .set_label(if playing { "继续内嵌播放" } else { "暂停内嵌播放" });
+            return;
+        }
+        let path = match self.display.borrow().as_ref() {
+            Some(display) => display.source.path().to_path_buf(),
+            None => return,
+        };
+        let uri = gio::File::for_path(&path).uri();
+        match super::media_stream::Stream::for_uri(uri.as_str()) {
+            Ok(stream) => {
+                self.video.set_media_stream(Some(&stream));
+                self.controls.set_media_stream(Some(&stream));
+                self.inline_box.set_visible(true);
+                self.mark_start.set_visible(true);
+                self.mark_end.set_visible(true);
+                if let Some(start_ns) = nanoseconds(&self.start.text()) {
+                    stream.seek((start_ns / 1_000) as i64);
+                }
+                stream.set_playing(true);
+                self.inline_play.set_label("暂停内嵌播放");
+                self.inline_status.set_text("已启用阅读器内嵌播放，可随时点击「取当前为起点/终点」。");
+                self.inline_stream.replace(Some(stream));
+            }
+            Err(error) => {
+                self.inline_box.set_visible(true);
+                self.inline_status.set_text(&format!(
+                    "内嵌解码不可用（{error}），请点击「在播放器中打开」。"
+                ));
+            }
+        }
+    }
+
+    fn capture_inline_position(&self, is_start: bool) {
+        let Some(stream) = self.inline_stream.borrow().as_ref().cloned() else {
+            return;
+        };
+        let micros = stream.timestamp().max(0) as u64;
+        let formatted = seconds(micros.saturating_mul(1_000));
+        if is_start {
+            self.start.set_text(&formatted);
+        } else {
+            self.end.set_text(&formatted);
+        }
     }
 
     fn show(&self, source: OpenMedia, timeline: MediaTimeline, anchor: Option<MediaAnchor>) {
@@ -173,7 +307,10 @@ impl Pane {
         let enabled = ready && self.display.borrow().is_some();
         self.start.set_sensitive(enabled);
         self.end.set_sensitive(enabled);
+        self.mark_start.set_sensitive(enabled);
+        self.mark_end.set_sensitive(enabled);
         self.play.set_sensitive(enabled);
+        self.inline_play.set_sensitive(enabled);
         self.reload.set_sensitive(ready);
         self.audio.set_sensitive(enabled);
         self.subtitles.set_sensitive(enabled);

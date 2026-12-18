@@ -116,6 +116,7 @@ fn present(view: &Rc<View>) {
         .default_height(560)
         .build();
     dialog.set_widget_name("jwm-knowledge-project-dialog");
+    crate::browser_chrome::style(&dialog);
     let area = dialog.content_area();
     area.set_spacing(6);
     area.set_margin_start(10);

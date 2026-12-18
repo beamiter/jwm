@@ -26,6 +26,7 @@ use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsStr,
     fmt, io,
@@ -39,8 +40,8 @@ use std::{
 pub use ollama::{LocalOllama, OLLAMA_MODEL, OLLAMA_MODEL_DIGEST};
 pub(crate) use pdf_rerank::RerankCandidate;
 
-const MAX_DOCUMENTS: usize = 20_000;
-const MAX_CHUNKS: usize = 32_000;
+const MAX_DOCUMENTS: usize = 50_000;
+const MAX_CHUNKS: usize = 128_000;
 const MAX_CANDIDATES: usize = SEARCH_RESULT_LIMIT * 2;
 const CHUNK_BYTES: usize = 1200;
 const TABLE_WITNESS_BYTES: usize = 24 * 1024;
@@ -50,7 +51,7 @@ const SEMANTIC_PREFIX_BYTES: usize = 64 * 1024;
 const EMBEDDING_BATCH: usize = 16;
 // Changes to source selection or passage offsets invalidate both publication
 // reads and reuse of vectors from a previous build.
-const SOURCE_PLAN_REVISION: u8 = 5;
+const SOURCE_PLAN_REVISION: u8 = 6;
 
 #[derive(Clone, Copy)]
 struct RebuildCapacity {
@@ -541,6 +542,14 @@ impl<'a> SemanticIndex<'a> {
             "INSERT INTO next_chunks SELECT * FROM chunks
              WHERE root=? AND relative=? AND version=? AND page=? AND start=? AND end=?",
         )?;
+        let mut copy_pdf_witness = transaction.prepare(
+            "INSERT INTO next_pdf_witnesses SELECT * FROM pdf_witnesses
+             WHERE root=? AND relative=? AND version=? AND page=? AND start=? AND end=? AND digest=?",
+        )?;
+        let mut insert_chunk =
+            transaction.prepare("INSERT INTO next_chunks VALUES (?,?,?,?,?,?,?)")?;
+        let mut insert_pdf_witness =
+            transaction.prepare("INSERT INTO next_pdf_witnesses VALUES (?,?,?,?,?,?,?)")?;
         let mut pending = Vec::<QueuedPassage>::with_capacity(EMBEDDING_BATCH);
         let mut flush = |pending: &mut Vec<QueuedPassage>| -> Result<(), SemanticError> {
             if pending.is_empty() {
@@ -567,13 +576,9 @@ impl<'a> SemanticIndex<'a> {
                 .map(|passage| passage.text.as_str())
                 .collect();
             let vectors = encode(provider, &model, EmbeddingInput::Passage, &inputs, cancel)?;
-            let mut insert =
-                transaction.prepare("INSERT INTO next_chunks VALUES (?,?,?,?,?,?,?)")?;
-            let mut record_pdf =
-                transaction.prepare("INSERT INTO next_pdf_witnesses VALUES (?,?,?,?,?,?,?)")?;
             for (passage, vector) in pending.iter().zip(vectors) {
                 let bytes: Vec<_> = vector.into_iter().flat_map(f32::to_le_bytes).collect();
-                insert.execute(params![
+                insert_chunk.execute(params![
                     passage.root as i64,
                     passage.hit.relative_path().as_os_str().as_bytes(),
                     passage.hit.hit.version_key(),
@@ -584,7 +589,7 @@ impl<'a> SemanticIndex<'a> {
                 ])?;
                 if passage.page != 0 {
                     let digest: [u8; 32] = Sha256::digest(passage.text.as_bytes()).into();
-                    record_pdf.execute(params![
+                    insert_pdf_witness.execute(params![
                         passage.root as i64,
                         passage.hit.relative_path().as_os_str().as_bytes(),
                         passage.hit.hit.version_key(),
@@ -603,18 +608,48 @@ impl<'a> SemanticIndex<'a> {
             let version = hit.hit.version_key();
             for passage in passages {
                 check_active(cancel)?;
-                if reuse
-                    && hit.kind() != Kind::Pdf
-                    && copy_passage.execute(params![
-                        ordinal as i64,
-                        relative,
-                        version,
-                        passage.page,
-                        passage.range.start as i64,
-                        passage.range.end as i64,
-                    ])? != 0
-                {
-                    continue;
+                if reuse {
+                    if hit.kind() == Kind::Pdf && passage.page != 0 {
+                        let digest: [u8; 32] = Sha256::digest(passage.text.as_bytes()).into();
+                        if copy_pdf_witness.execute(params![
+                            ordinal as i64,
+                            relative,
+                            version,
+                            passage.page,
+                            passage.range.start as i64,
+                            passage.range.end as i64,
+                            digest,
+                        ])? != 0
+                        {
+                            if copy_passage.execute(params![
+                                ordinal as i64,
+                                relative,
+                                version,
+                                passage.page,
+                                passage.range.start as i64,
+                                passage.range.end as i64,
+                            ])? != 0
+                            {
+                                continue;
+                            }
+                            transaction.execute(
+                                "DELETE FROM next_pdf_witnesses
+                                 WHERE root=? AND relative=? AND page=? AND start=?",
+                                params![ordinal as i64, relative, passage.page, passage.range.start as i64],
+                            )?;
+                        }
+                    } else if hit.kind() != Kind::Pdf
+                        && copy_passage.execute(params![
+                            ordinal as i64,
+                            relative,
+                            version,
+                            passage.page,
+                            passage.range.start as i64,
+                            passage.range.end as i64,
+                        ])? != 0
+                    {
+                        continue;
+                    }
                 }
                 pending.push(QueuedPassage {
                     root: ordinal,
@@ -751,8 +786,13 @@ impl<'a> SemanticIndex<'a> {
                 usize::from(!embedded && !passages.is_empty());
             queue(ordinal, &hit, passages)?;
         }
+        drop(queue);
         flush(&mut pending)?;
+        drop(flush);
         drop(copy_passage);
+        drop(copy_pdf_witness);
+        drop(insert_chunk);
+        drop(insert_pdf_witness);
         snapshot.verify(self.0, store, space, roots, cancel)?;
         publication.publish(&transaction)?;
         snapshot.verify(self.0, store, space, roots, cancel)?;
@@ -818,6 +858,7 @@ impl<'a> SemanticIndex<'a> {
             snapshot: &snapshot,
             kind: parsed.kind,
             cancel,
+            catalogs: RefCell::new((0..roots.len()).map(|_| None).collect()),
         };
         let mut facets = Facets::new(store, space, &parsed, &phrases, roots.len())?;
         let model = provider.model();
@@ -2204,7 +2245,12 @@ fn collect_passages_from<'a>(
 ) {
     let mut start = 0;
     while start < content.len() {
-        let end = content.floor_char_boundary(start + CHUNK_BYTES);
+        let hard_end = content.floor_char_boundary(start + CHUNK_BYTES);
+        let end = if hard_end == content.len() {
+            hard_end
+        } else {
+            choose_semantic_split(content, start, hard_end)
+        };
         let chunk = &content[start..end];
         let text = chunk.trim();
         if !text.is_empty() {
@@ -2222,8 +2268,85 @@ fn collect_passages_from<'a>(
         if end == content.len() {
             break;
         }
-        start = content.ceil_char_boundary(end - OVERLAP_BYTES);
+        let target_next = content.ceil_char_boundary(end.saturating_sub(OVERLAP_BYTES));
+        let next = choose_overlap_start(content, start, target_next);
+        start = if next > start {
+            next
+        } else {
+            content.ceil_char_boundary((start + 1).min(content.len()))
+        };
     }
+}
+
+/// Prefer natural structural boundaries (headings, paragraphs, lines, sentences,
+/// whitespace) in the upper 40% of the chunk window so passages stay semantically
+/// coherent while preserving verbatim source UTF-8 byte offsets.
+fn choose_semantic_split(content: &str, start: usize, hard_end: usize) -> usize {
+    let min_end = content.ceil_char_boundary(start + (CHUNK_BYTES * 3) / 5);
+    if min_end >= hard_end {
+        return hard_end;
+    }
+    let window = &content[min_end..hard_end];
+    // 1. Markdown heading boundary (`\n#`)
+    if let Some(pos) = window.rfind("\n#") {
+        return min_end + pos + 1;
+    }
+    // 2. Paragraph break (`\n\n`)
+    if let Some(pos) = window.rfind("\n\n") {
+        return min_end + pos + 2;
+    }
+    // 3. Single line break (`\n`)
+    if let Some(pos) = window.rfind('\n') {
+        return min_end + pos + 1;
+    }
+    // 4. Sentence terminator (CJK or ASCII followed by whitespace)
+    for (idx, ch) in window.char_indices().rev() {
+        let after = idx + ch.len_utf8();
+        if matches!(ch, '。' | '！' | '？') {
+            return min_end + after;
+        }
+        if matches!(ch, '.' | '!' | '?')
+            && window[after..]
+                .chars()
+                .next()
+                .is_none_or(|next| next.is_whitespace())
+        {
+            return min_end + after;
+        }
+    }
+    // 5. Whitespace boundary
+    if let Some(pos) = window.rfind(|ch: char| ch.is_whitespace()) {
+        return min_end + pos + 1;
+    }
+    hard_end
+}
+
+fn choose_overlap_start(content: &str, previous_start: usize, target: usize) -> usize {
+    let min_back = content.ceil_char_boundary(
+        target
+            .saturating_sub(OVERLAP_BYTES / 3)
+            .max(previous_start.saturating_add(1)),
+    );
+    if min_back >= target {
+        return target;
+    }
+    let lookback = &content[min_back..target];
+    if let Some(pos) = lookback.rfind('\n') {
+        let candidate = min_back + pos + 1;
+        if candidate > previous_start && candidate < target {
+            return candidate;
+        }
+    }
+    if target > 0
+        && !content[..target].ends_with(|ch: char| ch.is_whitespace())
+        && let Some(pos) = lookback.rfind(|ch: char| ch.is_whitespace())
+    {
+        let candidate = min_back + pos + 1;
+        if candidate > previous_start && candidate < target {
+            return candidate;
+        }
+    }
+    target
 }
 
 fn prefix_passages(parts: &[(u32, String)]) -> Vec<Passage<'_>> {
@@ -2407,6 +2530,7 @@ struct SearchContext<'a> {
     snapshot: &'a Snapshot,
     kind: Option<Kind>,
     cancel: &'a Cancellation,
+    catalogs: RefCell<Vec<Option<Catalog>>>,
 }
 
 #[derive(Default)]
@@ -2451,8 +2575,9 @@ impl SearchContext<'_> {
             Err(error) => return Err(error),
         }
         if let Some(page) = candidate.part.page() {
-            let catalog = self.open_catalog(generation)?;
-            let text = read_pdf_range(&catalog, &hit, page, candidate.part.byte_range())?;
+            let text = self.with_catalog(candidate.key.root, generation, |catalog| {
+                read_pdf_range(catalog, &hit, page, candidate.part.byte_range())
+            })?;
             return Ok(text.is_some_and(|text| {
                 let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
                 candidate.pdf_digest == Some(digest)
@@ -2585,10 +2710,27 @@ impl SearchContext<'_> {
 
     fn hit_at(&self, key: &DocumentKey) -> Result<Option<TextHit>, TextIndexError> {
         let (generation, scope) = self.catalog_scope(key)?;
-        Ok(self
-            .open_catalog(generation)?
-            .research_hit_at(scope, &key.relative)?
-            .map(|hit| TextHit::from_catalog(self.space, generation.root.clone(), hit)))
+        self.with_catalog(key.root, generation, |catalog| {
+            Ok(catalog
+                .research_hit_at(scope, &key.relative)?
+                .map(|hit| TextHit::from_catalog(self.space, generation.root.clone(), hit)))
+        })
+    }
+
+    fn with_catalog<T>(
+        &self,
+        root: usize,
+        generation: &RootGeneration,
+        run: impl FnOnce(&Catalog) -> Result<T, TextIndexError>,
+    ) -> Result<T, TextIndexError> {
+        let mut catalogs = self.catalogs.borrow_mut();
+        let slot = catalogs
+            .get_mut(root)
+            .ok_or(TextIndexError::CursorExpired)?;
+        if slot.is_none() {
+            *slot = Some(self.open_catalog(generation)?);
+        }
+        run(slot.as_ref().expect("catalog just opened"))
     }
 
     fn catalog_scope(

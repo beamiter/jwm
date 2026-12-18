@@ -152,10 +152,11 @@ impl Pane {
         let mut pending = VecDeque::new();
         for (index, file) in files.into_iter().enumerate() {
             let body = gtk::Box::new(gtk::Orientation::Vertical, 5);
-            body.set_margin_top(7);
-            body.set_margin_bottom(7);
-            body.set_margin_start(7);
-            body.set_margin_end(7);
+            body.add_css_class("jwm-knowledge-gallery-card");
+            body.set_margin_top(4);
+            body.set_margin_bottom(4);
+            body.set_margin_start(4);
+            body.set_margin_end(4);
             body.append(&batch.check(&file));
             let visual = gtk::Stack::builder()
                 .height_request(if self.large.get() { 220 } else { 105 })

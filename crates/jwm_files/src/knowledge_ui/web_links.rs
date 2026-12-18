@@ -53,6 +53,7 @@ fn present(view: &Rc<View>, space: SpaceId) {
         .default_width(520)
         .build();
     dialog.set_widget_name("jwm-knowledge-web-links-dialog");
+    crate::browser_chrome::style(&dialog);
 
     let content = dialog.content_area();
     content.set_spacing(8);
@@ -67,6 +68,7 @@ fn present(view: &Rc<View>, space: SpaceId) {
 
     let list = gtk::ListBox::new();
     list.set_widget_name("jwm-knowledge-web-link-list");
+    list.add_css_class("jwm-knowledge-list");
     list.set_activate_on_single_click(false);
     let scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)

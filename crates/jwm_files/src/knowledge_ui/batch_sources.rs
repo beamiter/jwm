@@ -62,6 +62,7 @@ fn present(view: &Rc<View>, space: SpaceId, revision: i64) {
         .default_height(360)
         .build();
     dialog.set_widget_name("jwm-knowledge-batch-sources-dialog");
+    crate::browser_chrome::style(&dialog);
     dialog.add_button("取消", gtk::ResponseType::Cancel);
     let save = dialog.add_button("核对并全部加入", gtk::ResponseType::Accept);
     save.set_widget_name("jwm-knowledge-batch-source-save");
