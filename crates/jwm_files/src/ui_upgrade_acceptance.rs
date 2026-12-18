@@ -209,7 +209,10 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
                     })
                 })
         };
-        until(|| hidden_row().is_some(), "new off-screen command allocated");
+        until(
+            || hidden_row().is_some(),
+            "new off-screen command allocated",
+        );
         let target = hidden_row().unwrap();
         let start = adjustment.value();
         let page = adjustment.page_size();
