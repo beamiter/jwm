@@ -353,16 +353,16 @@ pub(super) fn nearest(
 fn dot_product(bytes: &[u8], query: &[f32]) -> f64 {
     let (values, _) = bytes.as_chunks::<4>();
     let mut acc = [0.0f64; 8];
-    let mut pairs_v = values.chunks_exact(8);
-    let mut pairs_q = query.chunks_exact(8);
-    for (v, q) in pairs_v.by_ref().zip(pairs_q.by_ref()) {
+    let (pairs_v, tail_v) = values.as_chunks::<8>();
+    let (pairs_q, tail_q) = query.as_chunks::<8>();
+    for (v, q) in pairs_v.iter().zip(pairs_q) {
         for lane in 0..8 {
             acc[lane] += f64::from(f32::from_le_bytes(v[lane])) * f64::from(q[lane]);
         }
     }
     let mut total =
         ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-    for (value, query) in pairs_v.remainder().iter().zip(pairs_q.remainder()) {
+    for (value, query) in tail_v.iter().zip(tail_q) {
         total += f64::from(f32::from_le_bytes(*value)) * f64::from(*query);
     }
     total
