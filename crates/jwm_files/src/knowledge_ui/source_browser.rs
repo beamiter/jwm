@@ -1998,7 +1998,10 @@ fn file_category_icon(category: FileCategory) -> (&'static str, &'static str) {
     match category {
         FileCategory::Markdown => ("text-x-generic-symbolic", "jwm-knowledge-file-icon-md"),
         FileCategory::Pdf => ("x-office-document-symbolic", "jwm-knowledge-file-icon-pdf"),
-        FileCategory::Code => ("utilities-terminal-symbolic", "jwm-knowledge-file-icon-code"),
+        FileCategory::Code => (
+            "utilities-terminal-symbolic",
+            "jwm-knowledge-file-icon-code",
+        ),
         FileCategory::Image => ("image-x-generic-symbolic", "jwm-knowledge-file-icon-image"),
         FileCategory::Audio | FileCategory::Video => (
             "media-playback-start-symbolic",

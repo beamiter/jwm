@@ -160,7 +160,10 @@ impl Layout {
         });
         let weak = Rc::downgrade(&layout);
         layout.nav_toggle.connect_toggled(move |button| {
-            if let Some(layout) = weak.upgrade().filter(|layout| !layout.syncing_toggles.get()) {
+            if let Some(layout) = weak
+                .upgrade()
+                .filter(|layout| !layout.syncing_toggles.get())
+            {
                 layout.nav_hidden.set(!button.is_active());
                 if button.is_active() {
                     layout.zen_mode.set(false);
@@ -170,7 +173,10 @@ impl Layout {
         });
         let weak = Rc::downgrade(&layout);
         layout.zen_toggle.connect_toggled(move |button| {
-            if let Some(layout) = weak.upgrade().filter(|layout| !layout.syncing_toggles.get()) {
+            if let Some(layout) = weak
+                .upgrade()
+                .filter(|layout| !layout.syncing_toggles.get())
+            {
                 layout.zen_mode.set(button.is_active());
                 layout.render();
             }
@@ -316,7 +322,8 @@ impl Layout {
         } else {
             !zen && !self.nav_hidden.get()
         });
-        self.documents.set_visible(if compact { !reading } else { !zen });
+        self.documents
+            .set_visible(if compact { !reading } else { !zen });
         let show_reader = !compact || reading;
         if self.reader.is_visible() != show_reader {
             let generation = self.reader_generation.get().wrapping_add(1);
