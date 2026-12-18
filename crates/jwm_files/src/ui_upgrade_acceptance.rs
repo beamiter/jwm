@@ -194,6 +194,17 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
             row.set_size_request(-1, 64);
         }
         adjustment.set_value(adjustment.lower());
+        // Snapshot the viewport after pumping GTK; these are diagnostic readings only.
+        for _ in 0..30 {
+            while glib::MainContext::default().iteration(false) {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for index in [0, 6, 16, 24, 32] {
+            if let Some(row) = palette_list.row_at_index(index) {
+                eprintln!("PALETTE_GEOMETRY row={index} actual_height={} bounds={:?}",row.height(),row.compute_bounds(&palette_list));
+            }
+        }
+        eprintln!("PALETTE_VIEWPORT active={} window_height={} list_height={} scroller_height={} value={} lower={} upper={} page={}",palette.is_active(),palette.height(),palette_list.height(),scroller.height(),adjustment.value(),adjustment.lower(),adjustment.upper(),adjustment.page_size());
         // Clearing the query rebuilds the list synchronously, but GTK sizes it on the next frame.
         // Start the physical key sequence only when the new rows and viewport are laid out.
         until(
