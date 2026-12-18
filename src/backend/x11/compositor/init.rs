@@ -1109,6 +1109,7 @@ impl<C: CompositorConnection> Compositor<C> {
             system_ui_identity: String::new(),
             system_ui_hit_geometry: None,
             system_ui_hovered: None,
+            system_ui_buttons: Default::default(),
             system_ui_preview: None,
             system_ui_preview_path: String::new(),
             pending_system_ui_preview: None,

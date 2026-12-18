@@ -799,6 +799,12 @@ macro_rules! delegate_compositor_capabilities {
                 }
             }
 
+            fn compositor_set_system_ui_buttons(&mut self, state: crate::backend::api::SystemUiButtonState) {
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.set_system_ui_buttons(state);
+                }
+            }
+
             fn compositor_set_system_ui_hover(&mut self, row: Option<usize>) {
                 if let Some(compositor) = self.compositor.as_mut() {
                     let _ = compositor.set_system_ui_hover(row);

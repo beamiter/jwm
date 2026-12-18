@@ -2731,7 +2731,7 @@ impl Jwm {
         self.prepare_system_ui(
             backend,
             "keybinding viewer",
-            crate::jwm::features::toggles::SystemUiPointerGrab::Buttons,
+            crate::jwm::features::toggles::SystemUiPointerGrab::ButtonsAndMotion,
         )?;
         self.features.system_ui =
             crate::jwm::features::SystemUiState::info("JWM KEYBINDINGS", lines);

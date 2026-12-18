@@ -548,6 +548,11 @@ impl Jwm {
         self.close_system_ui(backend);
     }
 
+    pub(crate) fn reset_system_ui_buttons(&mut self, backend: &mut dyn Backend) {
+        self.features.system_ui_button_down = None;
+        backend.compositor_set_system_ui_buttons(Default::default());
+    }
+
     pub(crate) fn arm_system_ui_query_replace(&mut self) {
         self.system_ui_query_replace = self.features.system_ui.has_search_query();
     }
@@ -2536,6 +2541,7 @@ impl Jwm {
         shift: bool,
     ) {
         backend.compositor_set_system_ui_hover(None);
+        self.reset_system_ui_buttons(backend);
         // A prompt owns the list until it is answered. Pointer scrolling
         // must preserve its subject just as keyboard navigation does.
         if self.features.system_ui.is_prompting() {
@@ -2994,6 +3000,7 @@ impl Jwm {
             // keyboard moves again, a stationary pointer must not keep the
             // pill pinned to its old row.
             backend.compositor_set_system_ui_hover(None);
+            self.reset_system_ui_buttons(backend);
             let locked = self.features.system_ui.is_locked();
             // `clean_mask` strips Mods::CAPS from `clean_state`, which keeps
             // caps lock out of every binding and type-to-filter — but the

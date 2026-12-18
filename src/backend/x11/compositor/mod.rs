@@ -596,6 +596,7 @@ where
     system_ui_hit_geometry: Option<crate::backend::compositor_common::system_ui_panel::HitGeometry>,
     /// Visible row under the pointer; it only affects the quiet hover cue.
     system_ui_hovered: Option<usize>,
+    system_ui_buttons: crate::backend::api::SystemUiButtonState,
     /// The wallpaper picker's side preview: `(path, texture, w, h)`. The path
     /// is the payload's, so a texture never draws for a highlight it was not
     /// decoded from.

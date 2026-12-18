@@ -228,6 +228,8 @@ pub struct FeatureStates {
     pub notifications: NotificationCenter,
     /// Built-in lock screen, application launcher, and display layout UI.
     pub system_ui: SystemUiState,
+    /// Left-button capture is tied to the current panel, never to a row index.
+    pub(crate) system_ui_button_down: Option<crate::backend::api::SystemUiButton>,
     pub(crate) workscene_preview: Option<workscenes::WorkscenePlan>,
     /// Temporary Theme-page publication. Closing or replacing the page rolls
     /// it back only while it still owns the live configuration revision.
@@ -320,6 +322,7 @@ impl FeatureStates {
         self.scroll_capture = None;
         self.capture = CaptureInteractionState::default();
         self.system_ui.cancel();
+        self.system_ui_button_down = None;
         self.system_ui_return_to_hub = false;
         self.overview.deactivate();
         self.recording_start = None;

@@ -5577,6 +5577,19 @@ impl CompositorWorkspaceEffects for UdevBackend {
         self.request_render();
     }
 
+    fn compositor_set_system_ui_buttons(
+        &mut self,
+        state: crate::backend::api::SystemUiButtonState,
+    ) {
+        if self
+            .compositor
+            .as_mut()
+            .is_some_and(|compositor| compositor.set_system_ui_buttons(state))
+        {
+            self.request_render();
+        }
+    }
+
     fn compositor_set_system_ui_hover(&mut self, row: Option<usize>) {
         if self
             .compositor

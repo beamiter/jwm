@@ -1778,6 +1778,7 @@ pub(crate) struct WaylandCompositor {
     system_ui_hit_geometry: Option<crate::backend::compositor_common::system_ui_panel::HitGeometry>,
     /// Visible row under the pointer; it only affects the quiet hover cue.
     system_ui_hovered: Option<usize>,
+    system_ui_buttons: crate::backend::api::SystemUiButtonState,
     /// The wallpaper picker's side preview: `(path, texture, w, h)`. The path
     /// is the payload's, so a texture never draws for a highlight it was not
     /// decoded from. `set_system_ui` runs without a GL context, so a texture
@@ -3233,6 +3234,7 @@ impl WaylandCompositor {
                 system_ui_identity: String::new(),
                 system_ui_hit_geometry: None,
                 system_ui_hovered: None,
+                system_ui_buttons: Default::default(),
                 system_ui_preview: None,
                 system_ui_preview_path: String::new(),
                 pending_system_ui_preview: None,

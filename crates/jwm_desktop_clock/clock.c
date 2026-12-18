@@ -280,11 +280,13 @@ static ClockControl hit(ClockView *view,double x,double y) {
     return face_hit(gtk_widget_get_width(view->canvas),gtk_widget_get_height(view->canvas),x,y);
 }
 static gboolean tooltip(GtkWidget *widget,int x,int y,gboolean keyboard,GtkTooltip *tip,gpointer data) {
-    (void)widget;(void)keyboard;
+    (void)widget;
     ClockView *view=data;
     Clock *s=view->clock;
     ClockControl control=hit(view,x,y);
-    if(control==CONTROL_NONE) return FALSE;
+    /* GTK can query a position beneath a grabbed shell panel before this
+     * canvas receives motion. A tooltip opened then can miss its leave. */
+    if(control==CONTROL_NONE || (!keyboard && view->hover!=control)) return FALSE;
     const char *text=NULL;
     char buf[180];
     if(control==CONTROL_LOCATION) {

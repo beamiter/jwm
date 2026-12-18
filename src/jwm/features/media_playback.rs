@@ -111,7 +111,11 @@ impl Jwm {
         if self.toggle_off_system_ui(backend, mine) {
             return Ok(());
         }
-        self.prepare_system_ui(backend, "the media library", SystemUiPointerGrab::Buttons)?;
+        self.prepare_system_ui(
+            backend,
+            "the media library",
+            SystemUiPointerGrab::ButtonsAndMotion,
+        )?;
         self.features.system_ui_return_to_hub = false;
         self.features.system_ui = self.media_library_state(kind, false);
         self.sync_system_ui(backend);

@@ -74,6 +74,18 @@ pub(crate) struct SearchField {
 }
 
 impl SearchField {
+    pub(crate) fn clear_control(
+        &self,
+        layout: &PanelContents,
+        style: &panel::ControlStyle<'_>,
+        interaction: xbar_core::components::Interaction,
+    ) -> Option<panel::Control> {
+        if !self.clear {
+            return None;
+        }
+        style.query_clear(layout.query_field?, interaction)
+    }
+
     pub(crate) fn new(
         layout: &PanelContents,
         overlay: &SystemUiOverlay,

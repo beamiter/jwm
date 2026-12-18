@@ -267,7 +267,10 @@ impl Jwm {
         y: f64,
         packet: PointerScroll,
     ) {
-        if packet.owner_epoch != backend.compositor_scroll_epoch() || !packet.is_valid() {
+        if self.features.system_ui_button_down.is_some()
+            || packet.owner_epoch != backend.compositor_scroll_epoch()
+            || !packet.is_valid()
+        {
             return;
         }
         if packet.phase == ScrollPhase::Cancelled {

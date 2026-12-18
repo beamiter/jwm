@@ -5,7 +5,8 @@
 
 use crate::backend::api::{
     Backend, BackendEvent, EventHandler, ExposeNavDirection, HitTarget, InteractionAction,
-    MaximizeAxes, NetWmAction, NetWmState, PropertyKind, ResizeEdge, WindowChanges,
+    MaximizeAxes, NetWmAction, NetWmState, PropertyKind, ResizeEdge, SystemUiButton,
+    SystemUiButtonState, WindowChanges,
 };
 use crate::backend::common_define::{KeySym, Mods, OutputId, WindowId};
 use crate::backend::error::BackendError;
@@ -713,6 +714,29 @@ impl WMController for Jwm {
             return;
         }
         if self.features.system_ui.is_active() {
+            if detail == 1
+                && let Some(origin) = self.features.system_ui_button_down.take()
+            {
+                // Use the release event's endpoint. A synchronous pointer query
+                // can already be looking at the user's next gesture.
+                let (x, y) = self.last_mouse_root;
+                let end = backend.compositor_system_ui_hit_test(x, y).button();
+                backend.compositor_set_system_ui_buttons(Default::default());
+                if end == Some(origin) {
+                    match origin {
+                        SystemUiButton::Preview(action) => {
+                            self.finish_appearance_preview(backend, action)
+                        }
+                        SystemUiButton::QueryClear
+                            if self.features.system_ui.has_search_query() =>
+                        {
+                            self.clear_system_ui_query();
+                            self.sync_system_ui(backend);
+                        }
+                        SystemUiButton::QueryClear => {}
+                    }
+                }
+            }
             return;
         }
         // Annotation mode: a button release lifts the pen (ends the current stroke).
@@ -1092,6 +1116,15 @@ impl WMController for Jwm {
                             self.sync_system_ui(backend);
                         }
                     }
+                    return;
+                }
+                let pressed = self.features.system_ui_button_down;
+                backend.compositor_set_system_ui_buttons(SystemUiButtonState {
+                    hovered: hit.button(),
+                    pressed,
+                });
+                if pressed.is_some() {
+                    // Dragging off a button never selects an adjacent row.
                     return;
                 }
                 // The hover wants the row and, for the notification action
@@ -1864,10 +1897,12 @@ impl Jwm {
             return PointerPressDisposition::Consumed;
         }
         if self.features.system_ui.is_active() {
-            let (x, y) = backend
-                .input_ops()
-                .get_pointer_position()
-                .unwrap_or(self.last_mouse_root);
+            // Another button or a wheel tick cannot steal a held decision.
+            if self.features.system_ui_button_down.is_some() {
+                return PointerPressDisposition::Consumed;
+            }
+            // The dispatched press and release both carry ordered coordinates.
+            let (x, y) = self.last_mouse_root;
             let hit = backend.compositor_system_ui_hit_test(x, y);
             use crate::backend::api::SystemUiHitTarget;
             let wheel_row = if let SystemUiHitTarget::Item(row, _) = hit {
@@ -1937,12 +1972,15 @@ impl Jwm {
                         let _ = self.features.system_ui.seek_scroll(t);
                         self.sync_system_ui(backend);
                     }
-                    SystemUiHitTarget::PreviewAction(action) => {
-                        self.finish_appearance_preview(backend, action);
-                    }
-                    SystemUiHitTarget::QueryClear => {
-                        self.clear_system_ui_query();
-                        self.sync_system_ui(backend);
+                    SystemUiHitTarget::PreviewAction(_) | SystemUiHitTarget::QueryClear => {
+                        let pressed = hit.button();
+                        self.cancel_pointer_scroll(backend);
+                        self.features.system_ui_button_down = pressed;
+                        backend.compositor_set_system_ui_hover(None);
+                        backend.compositor_set_system_ui_buttons(SystemUiButtonState {
+                            hovered: pressed,
+                            pressed,
+                        });
                     }
                     SystemUiHitTarget::Query => {
                         self.arm_system_ui_query_replace();
@@ -3076,6 +3114,7 @@ mod tests {
         scroll_epoch: u64,
         system_ui_scroll_t: Option<f32>,
         system_ui_hover_updates: Vec<Option<usize>>,
+        system_ui_buttons: crate::backend::api::SystemUiButtonState,
         system_ui_updates: Vec<Option<crate::backend::api::SystemUiOverlay>>,
         system_ui_scale: Option<f32>,
         /// Every lock-shade payload pushed, newest last.
@@ -3150,6 +3189,7 @@ mod tests {
                 scroll_epoch: 0,
                 system_ui_scroll_t: None,
                 system_ui_hover_updates: Vec::new(),
+                system_ui_buttons: Default::default(),
                 system_ui_updates: Vec::new(),
                 system_ui_scale: None,
                 monitor_shade_pushes: Vec::new(),
@@ -3352,6 +3392,13 @@ mod tests {
 
         fn compositor_set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
             self.snap_previews.push(preview);
+        }
+
+        fn compositor_set_system_ui_buttons(
+            &mut self,
+            state: crate::backend::api::SystemUiButtonState,
+        ) {
+            self.system_ui_buttons = state;
         }
 
         fn compositor_set_system_ui_hover(&mut self, row: Option<usize>) {
@@ -4194,6 +4241,89 @@ mod tests {
             jwm.features.system_ui.selected_appearance_choice(),
             Some(selected.as_str())
         );
+    }
+
+    #[test]
+    fn system_ui_buttons_keep_capture_on_the_original_action_and_cancel_on_exit() {
+        use crate::backend::api::PreviewAction::{Revert, Save};
+        use xbar_core::components::Interaction::{Hover, Press, Rest};
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.system_ui = crate::jwm::features::SystemUiState::appearance_picker(
+            &crate::config::Config::default(),
+        );
+        jwm.features.system_ui.prefill_appearance_query("motion");
+        let selected = jwm
+            .features
+            .system_ui
+            .selected_appearance_choice()
+            .unwrap()
+            .to_string();
+        let target = HitTarget::Background { output: None };
+        let button = SystemUiButton::Preview(Save);
+        backend.system_ui_hit = SystemUiHitTarget::PreviewAction(Save);
+        jwm.on_motion_notify(&mut backend, target, 40., 30., 0);
+        assert_eq!(backend.system_ui_buttons.interaction(button), Hover);
+        capture_press(&mut jwm, &mut backend, 40., 30.);
+        assert_eq!(backend.system_ui_buttons.interaction(button), Press);
+        // A second press and release must neither execute the original action
+        // nor transfer capture to the new button.
+        backend.system_ui_hit = SystemUiHitTarget::PreviewAction(Revert);
+        jwm.on_motion_notify(&mut backend, target, 80., 30., 1);
+        assert_eq!(backend.system_ui_buttons.interaction(button), Rest);
+        assert_eq!(
+            backend
+                .system_ui_buttons
+                .interaction(SystemUiButton::Preview(Revert)),
+            Rest
+        );
+        jwm.on_button_press(&mut backend, target, 0, 2, 2);
+        jwm.on_button_release(&mut backend, target, 2, 3);
+        assert_eq!(jwm.features.system_ui_button_down, Some(button));
+        backend.system_ui_hit = SystemUiHitTarget::Item(1, 0.);
+        jwm.on_motion_notify(&mut backend, target, 80., 50., 4);
+        assert_eq!(backend.system_ui_hover_updates.last(), Some(&None));
+        backend.system_ui_hit = SystemUiHitTarget::PreviewAction(Revert);
+        capture_release(&mut jwm, &mut backend, 80., 30.);
+        assert_eq!(backend.system_ui_buttons, SystemUiButtonState::default());
+        assert!(jwm.features.system_ui_button_down.is_none());
+        assert!(jwm.features.system_ui.is_appearance_picker());
+        assert_eq!(
+            jwm.features.system_ui.selected_appearance_choice(),
+            Some(selected.as_str())
+        );
+        assert!(backend.system_ui_updates.is_empty());
+    }
+
+    #[test]
+    fn system_ui_clear_cannot_cross_a_repaint_or_a_panel_handover() {
+        use crate::jwm::features::SystemUiState;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.system_ui = SystemUiState::info("First", vec!["Alpha".into()]);
+        jwm.features.system_ui.push_char('a');
+        for end in [
+            SystemUiHitTarget::Unavailable,
+            SystemUiHitTarget::Outside,
+            SystemUiHitTarget::Panel,
+        ] {
+            backend.system_ui_hit = SystemUiHitTarget::QueryClear;
+            capture_press(&mut jwm, &mut backend, 10., 10.);
+            backend.system_ui_hit = end;
+            capture_release(&mut jwm, &mut backend, 40., 30.);
+            assert_eq!(jwm.features.system_ui.search_query(), Some("a"));
+            assert_eq!(backend.system_ui_buttons, SystemUiButtonState::default());
+        }
+        backend.system_ui_hit = SystemUiHitTarget::QueryClear;
+        capture_press(&mut jwm, &mut backend, 10., 10.);
+        jwm.app_launcher(&mut backend, &WMArgEnum::Int(0)).unwrap();
+        jwm.features.system_ui.push_char('b');
+        capture_release(&mut jwm, &mut backend, 10., 10.);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("b"));
+        assert_eq!(backend.system_ui_buttons, SystemUiButtonState::default());
+        capture_press(&mut jwm, &mut backend, 10., 10.);
+        capture_release(&mut jwm, &mut backend, 10., 10.);
+        assert_eq!(jwm.features.system_ui.search_query(), Some(""));
     }
 
     #[test]
@@ -5106,6 +5236,14 @@ mod tests {
             &mut backend,
             HitTarget::Background { output: None },
             0,
+            1,
+            0,
+        );
+        assert!(jwm.features.system_ui.has_search_query());
+        <Jwm as WMController>::on_button_release(
+            &mut jwm,
+            &mut backend,
+            HitTarget::Background { output: None },
             1,
             0,
         );

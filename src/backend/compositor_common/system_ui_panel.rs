@@ -1268,6 +1268,22 @@ pub(crate) struct Control {
     pub(crate) stroke: Option<[f32; 4]>,
 }
 
+/// Source-over for straight-alpha authored colors before the panel fade.
+fn over(source: [f32; 4], destination: [f32; 4]) -> [f32; 4] {
+    let alpha = source[3] + destination[3] * (1.0 - source[3]);
+    if alpha <= 0.0 {
+        return [0.0; 4];
+    }
+    let mut result = [0.0; 4];
+    for channel in 0..3 {
+        result[channel] = (source[channel] * source[3]
+            + destination[channel] * destination[3] * (1.0 - source[3]))
+            / alpha;
+    }
+    result[3] = alpha;
+    result
+}
+
 pub(crate) struct ControlStyle<'a> {
     pub(crate) ui: &'a ui_theme::UiPalette,
     pub(crate) accent: [f32; 4],
@@ -1275,21 +1291,68 @@ pub(crate) struct ControlStyle<'a> {
 }
 
 impl ControlStyle<'_> {
-    pub(crate) fn preview_button(&self, rect: Rect, action: PreviewAction) -> Control {
+    pub(crate) fn preview_button(
+        &self,
+        rect: Rect,
+        action: PreviewAction,
+        interaction: xbar_core::components::Interaction,
+    ) -> Control {
         let primary = action == PreviewAction::Save;
+        let fill = query_field_fill(self.ui.field, self.accent, self.ui.selection_alpha, primary);
+        let wash = self.interaction_wash(interaction);
         Control {
             rect,
             radius: selection_radius(rect[3]),
             fill: ui_theme::UiPalette::faded(
-                query_field_fill(self.ui.field, self.accent, self.ui.selection_alpha, primary),
+                wash.map_or(fill, |wash| over(wash, fill)),
                 self.opacity,
             ),
-            stroke: Some(if primary {
-                ui_theme::UiPalette::faded(self.accent, self.opacity * 0.60)
-            } else {
-                ui_theme::UiPalette::ink(self.ui.hint_ink, self.opacity * 0.24)
-            }),
+            stroke: Some(
+                if interaction == xbar_core::components::Interaction::Press {
+                    ui_theme::UiPalette::faded(self.accent, self.opacity)
+                } else if interaction == xbar_core::components::Interaction::Hover {
+                    ui_theme::UiPalette::faded(self.accent, self.opacity * 0.80)
+                } else if primary {
+                    ui_theme::UiPalette::faded(self.accent, self.opacity * 0.60)
+                } else {
+                    ui_theme::UiPalette::ink(self.ui.hint_ink, self.opacity * 0.24)
+                },
+            ),
         }
+    }
+
+    fn interaction_wash(
+        &self,
+        interaction: xbar_core::components::Interaction,
+    ) -> Option<[f32; 4]> {
+        let ink = self.ui.item_ink;
+        let dark = u32::from(ink[0]) + u32::from(ink[1]) + u32::from(ink[2]) > 384;
+        xbar_core::shell_palette::ShellPalette::for_dark(dark)
+            .button(false, interaction)
+            .wash
+    }
+
+    pub(crate) fn query_clear(
+        &self,
+        field: Rect,
+        interaction: xbar_core::components::Interaction,
+    ) -> Option<Control> {
+        let fill = self.interaction_wash(interaction)?;
+        let rect = query_clear_rect(field)?;
+        Some(Control {
+            rect,
+            radius: selection_radius(rect[3]),
+            fill: ui_theme::UiPalette::faded(fill, self.opacity),
+            stroke: Some(ui_theme::UiPalette::ink(
+                self.ui.hint_ink,
+                self.opacity
+                    * if interaction == xbar_core::components::Interaction::Press {
+                        0.32
+                    } else {
+                        0.16
+                    },
+            )),
+        })
     }
 
     pub(crate) fn field(&self, rect: Rect, selected: bool) -> Control {
@@ -2740,5 +2803,71 @@ mod preview_button_tests {
         assert!(PreviewButtons::size([(0., 0.), labels[1], labels[2]]).is_none());
         let geometry = HitGeometry::new([0., 0., 480., 160.], &layout, 0);
         assert_eq!(geometry.hit_test(430., 120.), Hit::Panel);
+    }
+}
+
+#[cfg(test)]
+mod button_feedback_tests {
+    use super::*;
+    use xbar_core::components::Interaction::{Hover, Press, Rest};
+
+    #[test]
+    fn preview_feedback_changes_material_without_moving_any_action() {
+        for theme in [
+            ui_theme::UiTheme::Glass,
+            ui_theme::UiTheme::GlassDark,
+            ui_theme::UiTheme::Paper,
+            ui_theme::UiTheme::Nord,
+        ] {
+            let style = ControlStyle {
+                ui: theme.palette(),
+                accent: [0.08, 0.43, 0.94, 1.0],
+                opacity: 0.7,
+            };
+            let rect = [-100.0, 20.0, 130.0, 36.0];
+            for action in PreviewButtons::ACTIONS {
+                let rest = style.preview_button(rect, action, Rest);
+                let hover = style.preview_button(rect, action, Hover);
+                let press = style.preview_button(rect, action, Press);
+                for control in [&rest, &hover, &press] {
+                    assert_eq!(control.rect, rect);
+                    assert_eq!(control.radius, rest.radius);
+                    assert!(
+                        control
+                            .fill
+                            .iter()
+                            .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                    );
+                    assert!(control.fill[3] <= style.opacity);
+                }
+                assert_ne!(rest.fill, hover.fill);
+                assert_ne!(hover.fill, press.fill);
+                assert_ne!(rest.stroke, hover.stroke);
+                assert_ne!(hover.stroke, press.stroke);
+            }
+        }
+    }
+
+    #[test]
+    fn clear_hover_uses_the_existing_target_and_fades_with_the_field() {
+        for theme in [ui_theme::UiTheme::Glass, ui_theme::UiTheme::GlassDark] {
+            let style = ControlStyle {
+                ui: theme.palette(),
+                accent: [0.08, 0.43, 0.94, 1.0],
+                opacity: 0.5,
+            };
+            let field = [20.0, 30.0, 400.0, 40.0];
+            assert!(style.query_clear(field, Rest).is_none());
+            let hover = style.query_clear(field, Hover).unwrap();
+            let press = style.query_clear(field, Press).unwrap();
+            assert_eq!(Some(hover.rect), query_clear_rect(field));
+            assert_eq!(hover.rect, press.rect);
+            assert_eq!(hover.radius, press.radius);
+            assert!(hover.radius > 0.0);
+            assert!(hover.fill[3] > 0.0 && press.fill[3] > hover.fill[3]);
+            assert!(press.fill[3] <= style.opacity);
+            assert_ne!(hover.stroke, press.stroke);
+            assert!(style.query_clear([0.0, 0.0, 20.0, 40.0], Hover).is_none());
+        }
     }
 }

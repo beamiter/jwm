@@ -94,6 +94,13 @@ rectangles for painting and hit testing. The [preview state](../src/jwm/features
 tracks the configuration revision and original values. Save and Keep operate
 on this state independently of the highlighted result.
 
+Use `SystemUiButton` for fixed panel controls that activate on release.
+The WM tracks the pressed control and compares it with the hit at the
+release event's coordinates. Both renderers use `SystemUiButtonState` to
+resolve hover and press independently of row selection. These changes
+reuse text textures. Test cancellation across drag, typing and panel
+replacement, including the scaled hit map.
+
 For GTK forms, choose the response policy explicitly. A submit dialog can
 default to Accept. A confirmation or destructive dialog starts on Cancel.
 Feature code checks the input again on submission and retains the original

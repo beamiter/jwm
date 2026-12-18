@@ -9957,7 +9957,8 @@ fn wayland_debug_hud_rides_the_deferred_linear_route() {
 #[test]
 fn wayland_appearance_actions_have_visible_labels_and_retire_their_targets() {
     use crate::backend::api::{
-        PreviewAction, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport,
+        PreviewAction, SystemUiButton, SystemUiButtonState, SystemUiHitTarget as Hit,
+        SystemUiOverlay, SystemUiViewport,
     };
     use crate::backend::compositor_common::{panel_text, system_ui_panel as panel};
     let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
@@ -10049,6 +10050,105 @@ fn wayland_appearance_actions_have_visible_labels_and_retire_their_targets() {
             if action == PreviewAction::Save {
                 save = Some((x as f64, ys[ys.len() / 2] as f64));
             }
+        }
+        // Pointer affordances change delivery pixels while every text texture
+        // remains owned by the same upload. Exercise fractional output scaling
+        // through the actual physical hit map, including the query accessory.
+        let cached_textures = compositor.sysui_textures;
+        for (target, button) in [
+            (Hit::QueryClear, SystemUiButton::QueryClear),
+            (
+                Hit::PreviewAction(PreviewAction::Revert),
+                SystemUiButton::Preview(PreviewAction::Revert),
+            ),
+            (
+                Hit::PreviewAction(PreviewAction::Keep),
+                SystemUiButton::Preview(PreviewAction::Keep),
+            ),
+            (
+                Hit::PreviewAction(PreviewAction::Save),
+                SystemUiButton::Preview(PreviewAction::Save),
+            ),
+        ] {
+            let mut bounds = (W, H, -1, -1);
+            for py in 0..H {
+                for px in 0..W {
+                    if compositor.system_ui_hit_test(px as f64, py as f64) == target {
+                        bounds.0 = bounds.0.min(px);
+                        bounds.1 = bounds.1.min(py);
+                        bounds.2 = bounds.2.max(px);
+                        bounds.3 = bounds.3.max(py);
+                    }
+                }
+            }
+            assert!(
+                bounds.0 < bounds.2 && bounds.1 < bounds.3,
+                "missing {button:?} target at 150%"
+            );
+            let differences = |left: &[u8], right: &[u8]| {
+                let mut changed = 0;
+                for py in bounds.1..=bounds.3 {
+                    for px in bounds.0..=bounds.2 {
+                        let before =
+                            frame_pixel(left, W as usize, H as usize, px as usize, py as usize);
+                        let after =
+                            frame_pixel(right, W as usize, H as usize, px as usize, py as usize);
+                        changed += usize::from(before != after);
+                    }
+                }
+                changed
+            };
+            let rest = read_fbo_frame(&gl, compositor.output_fbo, W, H);
+            let hovered = SystemUiButtonState {
+                hovered: Some(button),
+                pressed: None,
+            };
+            assert!(compositor.set_system_ui_buttons(hovered));
+            assert!(
+                !compositor.sysui_text_dirty,
+                "hover rerasterized {button:?}"
+            );
+            render(&mut compositor);
+            let hover = read_fbo_frame(&gl, compositor.output_fbo, W, H);
+            assert!(
+                differences(&rest, &hover) > 20,
+                "hover is invisible for {button:?}"
+            );
+            assert_eq!(compositor.sysui_textures, cached_textures);
+            assert!(
+                !compositor.set_system_ui_buttons(hovered),
+                "identical hover requested another redraw"
+            );
+            let pressed = SystemUiButtonState {
+                hovered: Some(button),
+                pressed: Some(button),
+            };
+            assert!(compositor.set_system_ui_buttons(pressed));
+            assert!(
+                !compositor.sysui_text_dirty,
+                "press rerasterized {button:?}"
+            );
+            render(&mut compositor);
+            let press = read_fbo_frame(&gl, compositor.output_fbo, W, H);
+            assert!(
+                differences(&hover, &press) > 20,
+                "press is indistinguishable for {button:?}"
+            );
+            assert_eq!(compositor.sysui_textures, cached_textures);
+            assert!(compositor.set_system_ui_buttons(SystemUiButtonState::default()));
+            assert!(
+                !compositor.sysui_text_dirty,
+                "pointer exit rerasterized {button:?}"
+            );
+            render(&mut compositor);
+            let returned = read_fbo_frame(&gl, compositor.output_fbo, W, H);
+            assert_eq!(
+                differences(&rest, &returned),
+                0,
+                "{button:?} did not return to rest"
+            );
+            assert_eq!(compositor.sysui_textures, cached_textures);
+            assert!(!compositor.set_system_ui_buttons(SystemUiButtonState::default()));
         }
         let (x, y) = save.unwrap();
         overlay.preview_actions = false;

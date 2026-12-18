@@ -1548,6 +1548,7 @@ impl Jwm {
             }
         }
         self.system_ui_query_replace = false;
+        self.reset_system_ui_buttons(backend);
         self.features.system_ui_return_to_hub = return_to_hub;
         self.features.system_ui = next;
         self.sync_system_ui(backend);
@@ -1638,6 +1639,7 @@ impl Jwm {
     /// Rebuild the shell home page after leaving a child page. This path does
     /// not reacquire grabs or toggle the compositor.
     pub(crate) fn return_to_shell_hub(&mut self, backend: &mut dyn Backend) {
+        self.reset_system_ui_buttons(backend);
         self.cancel_theme_preview(backend);
         // Leaving the Bluetooth picker for the hub abandons any live pairing,
         // the same as closing the panel would.
@@ -1894,7 +1896,7 @@ impl Jwm {
         self.prepare_system_ui(
             backend,
             "the wallpaper picker",
-            SystemUiPointerGrab::Buttons,
+            SystemUiPointerGrab::ButtonsAndMotion,
         )?;
         // Built once the grabs are held, so a picker that cannot open never
         // starts a directory scan.
@@ -2403,7 +2405,7 @@ impl Jwm {
         self.prepare_system_ui(
             backend,
             "the clipboard picker",
-            SystemUiPointerGrab::Buttons,
+            SystemUiPointerGrab::ButtonsAndMotion,
         )?;
         self.features.system_ui =
             crate::jwm::features::SystemUiState::clipboard_picker(&self.features.clipboard);
@@ -3408,6 +3410,7 @@ impl Jwm {
         self.system_ui_scroll_drag_x = None;
         self.system_ui_scroll_drag_t = None;
         self.system_ui_query_replace = false;
+        self.reset_system_ui_buttons(backend);
         // A Bluetooth pairing session belongs to the Bluetooth picker; the
         // picker going away cancels the pairing before the panel drops.
         self.cancel_bluetooth_pairing();
@@ -3483,6 +3486,7 @@ impl Jwm {
         self.system_ui_scroll_drag_x = None;
         self.system_ui_scroll_drag_t = None;
         self.system_ui_query_replace = false;
+        self.reset_system_ui_buttons(backend);
         // A Bluetooth pairing session belongs to the outgoing Bluetooth
         // picker; it is cancelled before the panel state drops.
         self.cancel_bluetooth_pairing();
@@ -3540,7 +3544,7 @@ impl Jwm {
         self.prepare_system_ui(
             backend,
             "application launcher",
-            SystemUiPointerGrab::Buttons,
+            SystemUiPointerGrab::ButtonsAndMotion,
         )?;
         self.features.system_ui = self.cached_launcher_state();
         self.sync_system_ui(backend);
@@ -3554,7 +3558,11 @@ impl Jwm {
         backend: &mut dyn Backend,
         _arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.prepare_system_ui(backend, "restore preview", SystemUiPointerGrab::Buttons)?;
+        self.prepare_system_ui(
+            backend,
+            "restore preview",
+            SystemUiPointerGrab::ButtonsAndMotion,
+        )?;
         let windows: Vec<_> = self
             .launcher_window_snapshot()
             .into_iter()

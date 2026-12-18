@@ -267,8 +267,12 @@ such as `glass dark`, every word must match the same choice. Clear with
 | `Ctrl+Enter` on a choice | Include the highlighted choice and keep the result for this session. |
 | **Revert** or `Esc` | Restore the settings from before the preview. A page opened from the Hub returns there. |
 
-The preview buttons stay below the scrolling list. The same decisions are
-available at the end of the unfiltered list. Clicking outside, replacing
+The preview buttons stay below the scrolling list. Press and release on
+the same button to confirm. Dragging off and releasing elsewhere cancels
+the click, even over a different button. The preview stays open. The same
+decisions are available at the end of the unfiltered list.
+
+Clicking outside, replacing
 the page or locking also cancels a preview. A newer live configuration
 from IPC or reload takes priority over an older preview, even if the values
 happen to match.
@@ -289,6 +293,12 @@ for workspace controls, edge shortcuts and Dock tasks. Press takes precedence
 over hover. A selected button keeps its foreground during interaction, and
 disabled controls ignore hover and press. Keyboard selection in a menu keeps
 its outline when the pointer previews another row.
+
+The clear button in a search field and the preview buttons in Appearance
+share hover, press and release behavior. Pressing a button leaves the
+keyboard selection alone. Moving outside its bounds removes the pressed
+feedback. Release there to cancel or return to the original button before
+releasing to activate it. Typing or switching panels cancels a pending press.
 
 Search fields show a contextual prompt until typing begins. Clicking the
 trailing × clears the query in place. The icon and its 32-pixel target appear

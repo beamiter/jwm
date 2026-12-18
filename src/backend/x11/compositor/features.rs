@@ -296,6 +296,7 @@ impl<C: CompositorConnection> Compositor<C> {
         if text_changed {
             self.system_ui_hit_geometry = None;
             self.system_ui_hovered = None;
+            self.system_ui_buttons = Default::default();
         }
         // Opening a panel springs it out of the bar; closing one forgets its
         // geometry so the next open springs again rather than resuming.
@@ -391,6 +392,18 @@ impl<C: CompositorConnection> Compositor<C> {
         self.system_ui = overlay.map(Arc::new);
         self.needs_render = true;
         log::debug!(target:"ui_frame_trace","set frame={} theme={} dirty={} pending={}",self.frame_stats.frame_count,self.system_ui.as_ref().is_some_and(|ui|matches!(ui.title.as_str(), "THEME" | "APPEARANCE")),self.sysui_text_dirty,self.needs_render);
+    }
+
+    pub(crate) fn set_system_ui_buttons(
+        &mut self,
+        state: crate::backend::api::SystemUiButtonState,
+    ) -> bool {
+        if self.system_ui_buttons == state {
+            return false;
+        }
+        self.system_ui_buttons = state;
+        self.needs_render = true;
+        true
     }
 
     pub(crate) fn set_system_ui_hover(&mut self, row: Option<usize>) -> bool {

@@ -1386,6 +1386,33 @@ pub enum PreviewAction {
     Save,
 }
 
+/// Buttons live outside the scrolling rows. Their identities are stable
+/// across scaling and independent of the keyboard selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemUiButton {
+    QueryClear,
+    Preview(PreviewAction),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemUiButtonState {
+    pub hovered: Option<SystemUiButton>,
+    pub pressed: Option<SystemUiButton>,
+}
+
+impl SystemUiButtonState {
+    pub fn interaction(self, button: SystemUiButton) -> xbar_core::components::Interaction {
+        use xbar_core::components::Interaction;
+        // During a drag only the button that began it can look pressed.
+        // Passing over another button must not advertise a transfer.
+        match (self.hovered, self.pressed) {
+            (Some(h), Some(p)) if h == button && p == button => Interaction::Press,
+            (Some(h), None) if h == button => Interaction::Hover,
+            _ => Interaction::Rest,
+        }
+    }
+}
+
 /// What is under the pointer on the compositor-drawn system-UI card.
 ///
 /// The compositor owns the final animated geometry (including the docked
@@ -1418,6 +1445,16 @@ pub enum SystemUiHitTarget {
     PreviewAction(PreviewAction),
     /// The windowed-list scroll track. `t` is `0.0..=1.0` along its height.
     Scrollbar(f32),
+}
+
+impl SystemUiHitTarget {
+    pub(crate) fn button(self) -> Option<SystemUiButton> {
+        match self {
+            Self::QueryClear => Some(SystemUiButton::QueryClear),
+            Self::PreviewAction(action) => Some(SystemUiButton::Preview(action)),
+            _ => None,
+        }
+    }
 }
 
 impl SystemUiOverlay {
@@ -3982,6 +4019,9 @@ pub trait CompositorWorkspaceEffects: Send {
     /// Show a quiet hover cue on an interactive visible row. `None` clears it;
     /// the keyboard selection remains independently visible.
     fn compositor_set_system_ui_hover(&mut self, _row: Option<usize>) {}
+
+    /// Refresh only the button material, retaining the panel's font textures.
+    fn compositor_set_system_ui_buttons(&mut self, _state: SystemUiButtonState) {}
 
     /// Hit-test the last system-UI frame at global screen coordinates.
     fn compositor_system_ui_hit_test(&self, _x: f64, _y: f64) -> SystemUiHitTarget {

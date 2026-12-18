@@ -8070,8 +8070,17 @@ impl WaylandCompositor {
             );
 
             // Paint the caret before switching from the border to the text program.
+            let clear_control = field.clear_control(
+                &layout,
+                &style,
+                self.system_ui_buttons
+                    .interaction(crate::backend::api::SystemUiButton::QueryClear),
+            );
             if let Some(background) = field.background {
                 self.paint_panel_control(gl, background);
+            }
+            if let Some(clear) = clear_control {
+                self.paint_panel_control(gl, clear);
             }
             if let Some(caret) = field.caret {
                 self.paint_panel_control(gl, caret);
@@ -8126,7 +8135,15 @@ impl WaylandCompositor {
                     .into_iter()
                     .zip(panel::PreviewButtons::ACTIONS)
                 {
-                    self.paint_panel_control(gl, style.preview_button(rect, action));
+                    self.paint_panel_control(
+                        gl,
+                        style.preview_button(
+                            rect,
+                            action,
+                            self.system_ui_buttons
+                                .interaction(crate::backend::api::SystemUiButton::Preview(action)),
+                        ),
+                    );
                 }
             }
             if let Some([dx, dy, dw, dh]) = layout.divider {
