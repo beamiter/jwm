@@ -455,6 +455,23 @@ impl AppIconResolver {
                 }
             }
         }
+        // A desktop may ship only scalable hicolor artwork plus PNGs in
+        // its system theme. Respect explicit choices and every existing
+        // match first. Probe exact paths only, without another directory walk.
+        if self.paths.preferred_themes.is_empty() {
+            let size = format!("{0}x{0}", self.preferred_size);
+            let name = format!("{icon}.png");
+            for root in &self.paths.themes {
+                for theme in ["Adwaita", "Yaru"] {
+                    for category in ["apps", "categories"] {
+                        let path = root.join(theme).join(&size).join(category).join(&name);
+                        if is_supported_raster(&path) {
+                            return Some(AppIcon::new(path));
+                        }
+                    }
+                }
+            }
+        }
         None
     }
 
@@ -743,6 +760,25 @@ Icon=vscode-new-window
         assert!(size_rank(24, 24) < size_rank(32, 24));
         assert!(size_rank(32, 24) < size_rank(16, 24));
         assert!(size_rank(16, 24) < size_rank(8, 24));
+    }
+
+    #[test]
+    fn exact_size_system_icons_fill_only_unconfigured_raster_gaps() {
+        let tree = Tree::new("system_fallback");
+        let png = tree.file("icons/Yaru/24x24/apps/editor.png", "small");
+        tree.file("icons/hicolor/scalable/apps/editor.svg", "vector");
+        let mut resolver = AppIconResolver::with_paths(tree.paths(), 24);
+        assert_eq!(resolver.resolve("editor").unwrap().path, png);
+        let mut custom = tree.paths();
+        custom.preferred_themes.push("custom".to_owned());
+        assert!(
+            AppIconResolver::with_paths(custom, 24)
+                .resolve("editor")
+                .is_none()
+        );
+        let base = tree.file("icons/hicolor/32x32/apps/editor.png", "base");
+        resolver.clear();
+        assert_eq!(resolver.resolve("editor").unwrap().path, base);
     }
 
     #[test]

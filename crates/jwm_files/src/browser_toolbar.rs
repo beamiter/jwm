@@ -74,67 +74,7 @@ fn view_menu(
     zoom_row.append(&zoom_controls);
     container.append(&zoom_row);
 
-    // Interface Density segmented control
-    let density_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    density_row.add_css_class("jwm-view-popover-section");
-    let density_label = gtk::Label::new(Some("界面密度"));
-    density_label.add_css_class("dim-label");
-    density_label.set_xalign(0.0);
-    density_label.set_hexpand(true);
-    let density_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    density_group.set_widget_name("jwm-files-density-controls");
-    density_group.add_css_class("jwm-segmented-control");
-    let mut density_leader: Option<gtk::ToggleButton> = None;
-    let active_density = crate::browser_chrome::current_density();
-    for (variant, key, title) in crate::browser_chrome::UiDensity::ALL {
-        let btn = gtk::ToggleButton::with_label(title);
-        btn.set_widget_name(&format!("jwm-files-density-{key}"));
-        btn.set_action_name(Some("win.ui-density"));
-        btn.set_action_target_value(Some(&key.to_variant()));
-        if let Some(leader) = &density_leader {
-            btn.set_group(Some(leader));
-        } else {
-            density_leader = Some(btn.clone());
-        }
-        if variant == active_density {
-            btn.set_active(true);
-        }
-        density_group.append(&btn);
-    }
-    density_row.append(&density_label);
-    density_row.append(&density_group);
-    container.append(&density_row);
-
-    // Theme Mode segmented control
-    let scheme_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    scheme_row.add_css_class("jwm-view-popover-section");
-    let scheme_label = gtk::Label::new(Some("外观主题"));
-    scheme_label.add_css_class("dim-label");
-    scheme_label.set_xalign(0.0);
-    scheme_label.set_hexpand(true);
-    let scheme_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    scheme_group.set_widget_name("jwm-files-scheme-controls");
-    scheme_group.add_css_class("jwm-segmented-control");
-    let mut scheme_leader: Option<gtk::ToggleButton> = None;
-    let active_scheme = crate::browser_chrome::current_color_scheme();
-    for (variant, key, title) in crate::browser_chrome::ColorScheme::ALL {
-        let btn = gtk::ToggleButton::with_label(title);
-        btn.set_widget_name(&format!("jwm-files-scheme-{key}"));
-        btn.set_action_name(Some("win.color-scheme"));
-        btn.set_action_target_value(Some(&key.to_variant()));
-        if let Some(leader) = &scheme_leader {
-            btn.set_group(Some(leader));
-        } else {
-            scheme_leader = Some(btn.clone());
-        }
-        if variant == active_scheme {
-            btn.set_active(true);
-        }
-        scheme_group.append(&btn);
-    }
-    scheme_row.append(&scheme_label);
-    scheme_row.append(&scheme_group);
-    container.append(&scheme_row);
+    crate::browser_chrome::append_appearance_controls(&container, "jwm-files");
 
     let menu = gio::Menu::new();
     let item = gio::MenuItem::new(None, None);
@@ -155,7 +95,7 @@ fn view_menu(
     layout.append(Some("显示侧栏（F9）"), Some("win.show-sidebar"));
     menu.append_section(None, &layout);
 
-    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    let popover = jwm_content_ui::menu::from_model(Some(&menu));
     assert!(popover.add_child(&container, "view-switches"));
     for toggle in [&list, icons] {
         let weak = popover.downgrade();

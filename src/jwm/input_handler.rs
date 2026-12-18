@@ -558,7 +558,7 @@ impl Jwm {
         }
     }
 
-    fn clear_system_ui_query(&mut self) {
+    pub(crate) fn clear_system_ui_query(&mut self) {
         self.system_ui_query_replace = false;
         if self.features.system_ui.is_clipboard_picker() {
             self.features
@@ -586,13 +586,18 @@ impl Jwm {
         } else {
             None
         };
-        if self.features.system_ui.shell_hub_uses_output_scale() {
+        if self.features.system_ui.shell_hub_uses_output_scale()
+            || self.features.system_ui.is_appearance_picker()
+        {
             let font_px =
                 crate::backend::compositor_font::ui_font_pixel_size(CONFIG.load().system_ui_font());
-            self.features.system_ui.set_shell_hub_height_budget(
-                content_scale.map(|scale| viewport.height as f32 / scale),
-                font_px,
-            );
+            let logical_height = viewport.height as f32 / content_scale.unwrap_or(1.0);
+            self.features
+                .system_ui
+                .set_shell_hub_height_budget(Some(logical_height), font_px);
+            self.features
+                .system_ui
+                .set_appearance_height_budget(logical_height, font_px);
         }
         let window_preview = self
             .features
@@ -622,7 +627,9 @@ impl Jwm {
             backend.compositor_ensure_minimized_window_visual(window);
         }
         backend.compositor_set_system_ui(active.then(|| {
-            let mut parts = if content_scale.is_some() {
+            // Route shortcuts already live on their rows. Keep the same
+            // compact footer on physical and scaled displays.
+            let mut parts = if self.features.system_ui.shell_hub_uses_output_scale() {
                 self.features
                     .system_ui
                     .overlay_parts_with_compact_shell_hub(true)
@@ -703,6 +710,13 @@ impl Jwm {
             SystemUiOverlay {
                 title: parts.title,
                 query: parts.query,
+                query_prompt: self.features.system_ui.search_prompt(),
+                preview_actions: self.features.system_ui.is_appearance_picker()
+                    && self
+                        .features
+                        .theme_preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.owns(&config)),
                 items: parts.items,
                 selected: parts.selected,
                 hint: parts.hint,
@@ -3508,29 +3522,49 @@ impl Jwm {
                 return Ok(());
             }
             if self.features.system_ui.is_theme_picker() {
-                if keysym == keys::KEY_Return && !repeat {
-                    if clean_state.contains(Mods::CONTROL) {
+                let search = self.features.system_ui.has_search_query();
+                match keysym {
+                    keys::KEY_s if clean_state == Mods::CONTROL && !repeat => {
+                        self.finish_appearance_preview(
+                            backend,
+                            crate::backend::api::PreviewAction::Save,
+                        );
+                    }
+                    keys::KEY_Return if !repeat && clean_state == Mods::CONTROL => {
                         self.keep_selected_theme_for_session(backend);
-                    } else {
+                    }
+                    keys::KEY_Return if !repeat && clean_state.is_empty() => {
                         self.apply_selected_theme(backend);
                     }
-                } else if keysym == keys::KEY_space && !repeat {
-                    self.preview_selected_theme(backend);
-                } else {
-                    if keysym == keys::KEY_Home {
-                        self.features.system_ui.jump_selection(false);
-                    } else if keysym == keys::KEY_End {
-                        self.features.system_ui.jump_selection(true);
-                    } else if keysym == keys::KEY_Page_Up {
-                        self.features.system_ui.page_selection(-1);
-                    } else if keysym == keys::KEY_Page_Down {
-                        self.features.system_ui.page_selection(1);
-                    } else if keysym == keys::KEY_Up {
-                        self.features.system_ui.move_selection(-1);
-                    } else if keysym == keys::KEY_Down || keysym == keys::KEY_Tab {
-                        self.features.system_ui.move_selection(1);
+                    keys::KEY_space if !search || clean_state == Mods::SHIFT => {
+                        if !repeat && (clean_state - Mods::SHIFT).is_empty() {
+                            self.preview_selected_theme(backend);
+                        }
                     }
-                    self.sync_system_ui(backend);
+                    _ => {
+                        // Shared list handling above already consumed Home/End,
+                        // page keys, Shift+Tab and the query editing shortcuts.
+                        match keysym {
+                            keys::KEY_Up => self.features.system_ui.move_selection(-1),
+                            keys::KEY_Down | keys::KEY_Tab => {
+                                self.features.system_ui.move_selection(1)
+                            }
+                            keys::KEY_BackSpace if clean_state.is_empty() => {
+                                self.consume_system_ui_query_replace();
+                                self.features.system_ui.backspace();
+                            }
+                            _ if (clean_state - Mods::SHIFT).is_empty() => {
+                                if let Some(ch) = Self::system_ui_char(keysym, clean_state)
+                                    && !ch.is_control()
+                                {
+                                    self.consume_system_ui_query_replace();
+                                    self.features.system_ui.push_char(ch);
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.sync_system_ui(backend);
+                    }
                 }
                 return Ok(());
             }

@@ -1,6 +1,7 @@
 use super::{Action, Hit, Panel};
 use anyhow::Result;
 use cairo::{Context, LinearGradient};
+use xbar_core::components::Interaction;
 use xbar_core::model::{BarSnapshot, ShellRoute, TagId, UserAction};
 use xbar_core::shell_palette::{Color, ShellPalette};
 thread_local! {
@@ -167,7 +168,15 @@ impl Painter<'_> {
     }
 
     fn ink(&self) {
-        color(self.ctx, self.palette().tokens().text);
+        color(self.ctx, self.palette().ink);
+    }
+
+    fn button_radius(&self) -> f64 {
+        f64::from(
+            self.tokens
+                .unwrap_or_else(|| self.palette().tokens())
+                .button_radius(),
+        )
     }
 
     fn control_surface(
@@ -176,41 +185,25 @@ impl Painter<'_> {
         selected: bool,
         hovered: bool,
         pressed: bool,
-    ) -> Result<()> {
+    ) -> Result<Color> {
         let [x, y, w, h] = rect;
-        let palette = self.palette();
-        rounded(self.ctx, x, y, w, h, f64::from(palette.tokens().radius));
+        let style = self
+            .palette()
+            .button(selected, Interaction::resolve(true, hovered, pressed));
+        rounded(self.ctx, x, y, w, h, self.button_radius());
         let gradient = LinearGradient::new(x, y, x, y + h);
-        let (top, bottom) = if selected {
-            (palette.accent, palette.selection)
-        } else {
-            (palette.control_top, palette.control_bottom)
-        };
-        gradient_stop(&gradient, 0.0, top);
-        gradient_stop(&gradient, 1.0, bottom);
+        gradient_stop(&gradient, 0.0, style.top);
+        gradient_stop(&gradient, 1.0, style.bottom);
         self.ctx.set_source(&gradient)?;
         self.ctx.fill_preserve()?;
-        // A wash changes luminance without moving the painted or input bounds.
-        // Press wins over hover in both appearances, including selected cells.
-        if pressed || hovered {
-            color(
-                self.ctx,
-                if pressed {
-                    palette.pressed
-                } else if selected {
-                    // Selected cells carry white ink: hover deepens the blue
-                    // rather than bleaching the foreground's contrast away.
-                    [0.02, 0.08, 0.18, 0.14]
-                } else {
-                    palette.hover
-                },
-            );
+        if let Some(wash) = style.wash {
+            color(self.ctx, wash);
             self.ctx.fill_preserve()?;
         }
-        color(self.ctx, palette.rim);
+        color(self.ctx, style.rim);
         self.ctx.set_line_width(0.8);
         self.ctx.stroke()?;
-        Ok(())
+        Ok(style.ink)
     }
     fn button(
         &mut self,
@@ -226,26 +219,24 @@ impl Painter<'_> {
             .pressed
             .as_ref()
             .is_some_and(|hit| hit.action == action && hit.rect == rect);
-        // A layered soft shadow gives each glass control lift without moving
-        // either its painted bounds or its input target during hover.
-        for (spread, alpha) in [(2.0, 0.025), (1.0, 0.045)] {
-            rounded(
-                self.ctx,
-                x - spread / 2.0,
-                y + 1.5,
-                w + spread,
-                h + spread,
-                14.0,
-            );
-            self.ctx.set_source_rgba(0.12, 0.34, 0.58, alpha);
-            self.ctx.fill()?;
-        }
-        self.control_surface(rect, selected, hovered, pressed)?;
+        // Elevation marks the selected control. Resting controls stay on
+        // the shared sheet, with stable bounds throughout pointer interaction.
         if selected {
-            self.ctx.set_source_rgb(1.0, 1.0, 1.0);
-        } else {
-            self.ink();
+            for (spread, alpha) in [(2.0, 0.035), (1.0, 0.06)] {
+                rounded(
+                    self.ctx,
+                    x - spread / 2.0,
+                    y + 1.5,
+                    w + spread,
+                    h + spread,
+                    self.button_radius(),
+                );
+                self.ctx.set_source_rgba(0.06, 0.26, 0.60, alpha);
+                self.ctx.fill()?;
+            }
         }
+        let ink = self.control_surface(rect, selected, hovered, pressed)?;
+        color(self.ctx, ink);
         if !symbol(self.ctx, label, rect)? {
             text(
                 self.ctx,
@@ -284,24 +275,20 @@ impl Painter<'_> {
             .pressed
             .as_ref()
             .is_some_and(|hit| hit.action == action && hit.rect == rect);
-        if enabled && (pressed || self.panel.hovered == Some(self.panel.hits.len())) {
-            let palette = self.palette();
-            rounded(self.ctx, x, y, w, h, 12.0);
-            color(
-                self.ctx,
-                if pressed {
-                    palette.pressed
-                } else {
-                    palette.hover
-                },
-            );
+        let style = self.palette().button(
+            false,
+            Interaction::resolve(
+                enabled,
+                self.panel.hovered == Some(self.panel.hits.len()),
+                pressed,
+            ),
+        );
+        if let Some(wash) = style.wash {
+            rounded(self.ctx, x, y, w, h, self.button_radius());
+            color(self.ctx, wash);
             self.ctx.fill()?;
         }
-        if enabled {
-            self.ink();
-        } else {
-            color(self.ctx, self.palette().muted_ink);
-        }
+        color(self.ctx, style.ink);
         if !symbol(self.ctx, label, rect)? {
             text(self.ctx, label, x, y + (h - 20.0) / 2.0, w, 14.0, true)?;
         }
@@ -834,11 +821,12 @@ impl Painter<'_> {
             [ix, iy, icon_size, icon_size],
             task.is_focused,
         )?;
-        if task.is_focused {
-            self.ctx.set_source_rgb(1.0, 1.0, 1.0);
-        } else {
-            self.ink();
-        }
+        color(
+            self.ctx,
+            self.palette()
+                .button(task.is_focused, Interaction::Rest)
+                .ink,
+        );
         if !compact {
             text(
                 self.ctx,

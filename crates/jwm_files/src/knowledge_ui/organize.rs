@@ -240,29 +240,12 @@ fn confirm(
     action: &str,
     accept: impl FnOnce() + 'static,
 ) {
-    let dialog = gtk::Dialog::builder()
-        .title(title)
-        .transient_for(parent)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(430)
-        .build();
+    use jwm_content_ui::forms::{self, Action, Form};
+    let dialog = forms::dialog(parent, title, 460, "取消", action, Action::Destructive);
     dialog.set_widget_name(name);
     crate::browser_chrome::style(&dialog);
-    let message = gtk::Label::builder()
-        .label(detail)
-        .xalign(0.0)
-        .wrap(true)
-        .margin_top(14)
-        .margin_bottom(14)
-        .margin_start(14)
-        .margin_end(14)
-        .build();
-    dialog.content_area().append(&message);
-    dialog.add_button("取消", gtk::ResponseType::Cancel);
-    let confirm = dialog.add_button(action, gtk::ResponseType::Accept);
-    confirm.add_css_class("destructive-action");
-    dialog.set_default_response(gtk::ResponseType::Cancel);
+    let form = Form::in_dialog(&dialog, "dialog-warning-symbolic", title, "");
+    form.details(detail);
     let accept = Cell::new(Some(accept));
     dialog.connect_response(move |dialog, response| {
         let accept = accept.take();

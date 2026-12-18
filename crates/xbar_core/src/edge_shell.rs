@@ -167,6 +167,10 @@ pub fn contains_pointer(rect: BarPlacement, x: i32, y: i32) -> bool {
         && i64::from(y) < i64::from(rect.y) + i64::from(rect.height)
 }
 
+/// Combined clearance for the header and Dock on a full-height desktop.
+/// Shared by the vertical panels and the compositor's list sizing.
+pub const VERTICAL_CLEARANCE: u32 = 144;
+
 /// A panel includes the transparent passage from the physical edge to its
 /// floating capsule. The sensor spans the same long axis, keeping corners free.
 pub fn panel_geometry(
@@ -180,7 +184,7 @@ pub fn panel_geometry(
     let vertical = edge.is_vertical();
     let long = if vertical {
         height
-            .saturating_sub(144)
+            .saturating_sub(VERTICAL_CLEARANCE)
             .clamp(1, if edge == BarEdge::Right { 720 } else { 680 })
     } else {
         (width * 4 / 5).clamp(1, 1_344)
@@ -198,11 +202,13 @@ pub fn panel_geometry(
     let (x, y) = match edge {
         BarEdge::Left => (
             0,
-            ((height - height.saturating_sub(144).clamp(1, 680)) / 2).saturating_sub(10),
+            ((height - height.saturating_sub(VERTICAL_CLEARANCE).clamp(1, 680)) / 2)
+                .saturating_sub(10),
         ),
         BarEdge::Right => (
             width - w,
-            ((height - height.saturating_sub(144).clamp(1, 680)) / 2).saturating_sub(10),
+            ((height - height.saturating_sub(VERTICAL_CLEARANCE).clamp(1, 680)) / 2)
+                .saturating_sub(10),
         ),
         BarEdge::Bottom => ((width - w) / 2, height - h),
         BarEdge::Top => ((width - w) / 2, 0),

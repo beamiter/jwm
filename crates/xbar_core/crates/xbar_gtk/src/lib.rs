@@ -43,6 +43,8 @@ pub struct BarTheme {
     pub stylesheet: String,
     background_opacity: Option<f64>,
     translucent: bool,
+    theme_override: Option<String>,
+    inherited_font_base: Option<(PresentationConfig, String)>,
     provider: RefCell<Option<(gdk4::Display, gtk4::CssProvider)>>,
 }
 
@@ -72,23 +74,10 @@ impl BarTheme {
         // units; dividing before constructing metrics prevents HiDPI bars
         // from asking for the reserved area a second time.
         presentation.bar_height = presentation.logical_thickness(scale) as f32;
+        let inherited_font_base = (config.font == BarConfig::default().font)
+            .then(|| (presentation.clone(), config.font.clone()));
         if !presentation.edge.is_vertical() {
-            // GTK includes the font's full ascent/descent in its minimum
-            // request. A thin physical strip on a HiDPI output must fit the
-            // actual font metrics, including configured icon fallbacks, or
-            // GTK can enlarge the native window after a scale transition.
-            let (font_size, font_height) = fit_font_height(
-                &config.font,
-                &presentation,
-                (presentation.bar_height - 2.0).max(1.0),
-            );
-            // Keep the configured type size whenever it fits. Reduce spare
-            // cross-axis padding before making thin-strip text smaller.
-            presentation.font_size = font_size;
-            presentation.vertical_padding = presentation
-                .vertical_padding
-                .max(0.0)
-                .min(((presentation.bar_height - font_height - 2.0) * 0.5).max(0.0));
+            fit_header_font(&config.font, &mut presentation);
         }
         let metrics = Metrics::from_config(&presentation);
         let background_opacity = config
@@ -136,6 +125,10 @@ impl BarTheme {
             stylesheet,
             background_opacity,
             translucent,
+            inherited_font_base,
+            theme_override: std::env::var("JWM_BAR_THEME")
+                .ok()
+                .or_else(|| config.ui_theme.clone()),
             provider: RefCell::new(None),
         }
     }
@@ -184,6 +177,24 @@ fn pill_font(font: &str, font_size: f32) -> gtk4::pango::FontDescription {
     let mut description = gtk4::pango::FontDescription::from_string(font);
     description.set_absolute_size(f64::from(font_size.max(1.0)) * f64::from(gtk4::pango::SCALE));
     description
+}
+
+/// Initial layout and live updates use the same Pango metrics. Always
+/// start from the pre-fit presentation to avoid cumulative shrinkage.
+fn fit_header_font(font: &str, presentation: &mut PresentationConfig) {
+    // GTK includes the font's full ascent/descent in its minimum
+    // request. A thin physical strip on a HiDPI output must fit the
+    // actual font metrics, including configured icon fallbacks, or
+    // GTK can enlarge the native window after a scale transition.
+    let (font_size, font_height) =
+        fit_font_height(font, presentation, (presentation.bar_height - 2.0).max(1.0));
+    // Keep the configured type size whenever it fits. Reduce spare
+    // cross-axis padding before making thin-strip text smaller.
+    presentation.font_size = font_size;
+    presentation.vertical_padding = presentation
+        .vertical_padding
+        .max(0.0)
+        .min(((presentation.bar_height - font_height - 2.0) * 0.5).max(0.0));
 }
 
 fn fit_font_height(font: &str, config: &PresentationConfig, available: f32) -> (f32, f32) {

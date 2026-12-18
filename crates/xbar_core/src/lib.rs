@@ -25,6 +25,7 @@ pub mod battery;
 pub mod brightness;
 #[cfg(feature = "render-cairo")]
 mod cairo_renderer;
+pub mod components;
 #[cfg(feature = "config-toml")]
 pub mod config;
 pub mod controls;

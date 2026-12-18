@@ -588,34 +588,51 @@ fn open_window(
         let weak = window.downgrade();
         open_url.connect_clicked(move |_| {
             let Some(parent) = weak.upgrade() else { return };
-            let dialog = gtk::Dialog::builder()
-                .title("Open network video")
-                .transient_for(&parent)
-                .modal(true)
-                .destroy_with_parent(true)
-                .default_width(540)
-                .build();
-            dialog.add_button("_Cancel", gtk::ResponseType::Cancel);
-            dialog.add_button("_Open", gtk::ResponseType::Accept);
-            dialog.set_default_response(gtk::ResponseType::Accept);
+            use jwm_content_ui::forms::{self, Action, Form, Tone};
+            let dialog = forms::dialog(
+                &parent,
+                "Open network video",
+                510,
+                "_Cancel",
+                "_Open",
+                Action::Submit,
+            );
+            let form = Form::in_dialog(
+                &dialog,
+                "network-server-symbolic",
+                "Open network video",
+                "The player connects only after you choose Open.",
+            );
             let entry = gtk::Entry::builder()
                 .placeholder_text("https://example.org/video.mp4")
                 .max_length(8192)
                 .activates_default(true)
                 .build();
-            let label = gtk::Label::with_mnemonic("HTTP(S) media _URL");
-            label.set_mnemonic_widget(Some(&entry));
-            let feedback = gtk::Label::new(None);
-            feedback.set_wrap(true);
-            let content = dialog.content_area();
-            content.set_spacing(8);
-            content.set_margin_start(12);
-            content.set_margin_end(12);
-            content.set_margin_top(12);
-            content.set_margin_bottom(12);
-            content.append(&label);
-            content.append(&entry);
-            content.append(&feedback);
+            form.field("HTTP(S) media _URL", &entry);
+            let feedback = forms::feedback();
+            form.root.append(&feedback);
+            dialog.set_response_sensitive(gtk::ResponseType::Accept, false);
+            entry.connect_changed({
+                let dialog = dialog.downgrade();
+                let feedback = feedback.clone();
+                move |entry| {
+                    let Some(dialog) = dialog.upgrade() else {
+                        return;
+                    };
+                    let text = entry.text();
+                    let result = jwm_video::network::validated_url(&text);
+                    dialog.set_response_sensitive(gtk::ResponseType::Accept, result.is_ok());
+                    if let Err(message) = result
+                        && !text.is_empty()
+                    {
+                        entry.add_css_class("error");
+                        forms::set_feedback(&feedback, Tone::Error, &message);
+                    } else {
+                        entry.remove_css_class("error");
+                        forms::set_feedback(&feedback, Tone::Info, "");
+                    }
+                }
+            });
             gtk::prelude::GtkWindowExt::set_focus(&dialog, Some(&entry));
             let engine = engine.clone();
             let status = status.clone();
@@ -626,7 +643,10 @@ fn open_window(
                             status.set_text("Opening network video…");
                             dialog.destroy();
                         }
-                        Err(error) => feedback.set_text(&error),
+                        Err(error) => {
+                            forms::set_feedback(&feedback, Tone::Error, &error);
+                            entry.grab_focus();
+                        }
                     }
                 } else {
                     dialog.destroy();

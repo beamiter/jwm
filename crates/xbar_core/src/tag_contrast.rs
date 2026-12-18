@@ -45,9 +45,17 @@ impl TagPalette {
     pub fn for_wallpaper(theme: ThemeMode, luminance: Option<u8>, mode: TagContrastMode) -> Self {
         if mode == TagContrastMode::Glass {
             let dark = theme == ThemeMode::Dark;
+            let shell = crate::shell_palette::ShellPalette::for_dark(dark);
+            let active = shell.button(true, crate::components::Interaction::Rest);
             let neutral = |hovered: bool, occupied: bool| {
                 let mut fill = if dark {
-                    Rgba::rgb8(30, 46, 66)
+                    if hovered {
+                        Rgba::rgb8(50, 74, 102)
+                    } else if occupied {
+                        Rgba::rgb8(37, 58, 82)
+                    } else {
+                        Rgba::rgb8(30, 46, 66)
+                    }
                 } else if hovered {
                     Rgba::rgb8(240, 248, 255)
                 } else if occupied {
@@ -58,11 +66,7 @@ impl TagPalette {
                 fill.alpha = 0.94;
                 TagColors {
                     fill,
-                    foreground: if dark {
-                        Rgba::rgb8(255, 255, 255)
-                    } else {
-                        Rgba::rgb8(18, 43, 73)
-                    },
+                    foreground: Rgba::from_color(shell.ink),
                     stroke: None,
                 }
             };
@@ -75,7 +79,11 @@ impl TagPalette {
                 empty: neutral(false, false),
                 occupied: neutral(false, true),
                 hovered: neutral(true, true),
-                selected: accent(Rgba::rgb8(10, 103, 227)),
+                selected: TagColors {
+                    fill: Rgba::from_color(active.top),
+                    foreground: Rgba::from_color(active.ink),
+                    stroke: None,
+                },
                 urgent: accent(Rgba::rgb8(185, 35, 45)),
             };
         }

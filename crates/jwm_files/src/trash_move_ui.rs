@@ -67,44 +67,21 @@ pub(super) fn install(
             browser.dialog_open = true;
             picked
         };
-        let dialog = gtk::Dialog::builder()
-            .title(TITLE)
-            .transient_for(&window)
-            .modal(true)
-            .destroy_with_parent(true)
-            .build();
-        let cancel = dialog.add_button("取消", gtk::ResponseType::Cancel);
-        dialog.add_button(OPERATION, gtk::ResponseType::Accept);
-        dialog.set_default_response(gtk::ResponseType::Cancel);
-        let title = gtk::Label::new(Some(&format!(
-            "将 {} 个项目移入来源所在卷的回收站。",
-            picked.rows.len()
-        )));
-        title.set_wrap(true);
-        title.set_margin_top(12);
-        dialog.content_area().append(&title);
+        use jwm_content_ui::forms::{self, Action, Form};
+        let dialog = forms::dialog(&window, TITLE, 480, "取消", OPERATION, Action::Destructive);
+        let form = Form::in_dialog(
+            &dialog,
+            "user-trash-symbolic",
+            OPERATION,
+            &format!("将 {} 个项目移入来源所在卷的回收站。", picked.rows.len()),
+        );
         let paths = picked
             .rows
             .iter()
             .map(|row| trash_ui::display_path(picked.path.join(&row.name).as_os_str()))
             .collect::<Vec<_>>()
             .join("\n");
-        let text = gtk::Label::new(Some(&paths));
-        text.set_selectable(true);
-        text.set_wrap(true);
-        text.set_xalign(0.0);
-        text.set_margin_start(16);
-        text.set_margin_end(16);
-        text.set_margin_top(12);
-        text.set_margin_bottom(12);
-        dialog.content_area().append(
-            &gtk::ScrolledWindow::builder()
-                .min_content_width(400)
-                .max_content_height(250)
-                .propagate_natural_height(true)
-                .child(&text)
-                .build(),
-        );
+        form.details(&paths);
         // A response ends the operation even when a caller still holds a
         // widget reference. A later destroy signal must not clear a newer dialog.
         let released = Rc::new(Cell::new(false));
@@ -139,7 +116,6 @@ pub(super) fn install(
             }
         });
         dialog.present();
-        cancel.grab_focus();
     });
     window.add_action(&action);
 }

@@ -519,8 +519,9 @@ where
     annotation_line_uniforms: LineUniforms,
     /// Material HUD text sections: title, state chip, stat labels, stat values.
     hud_textures: [Option<(glow::Texture, u32, u32)>; 4],
-    /// Styled system-UI panel text sections: title, query, items, hint.
-    sysui_textures: [Option<(glow::Texture, u32, u32)>; 4],
+    /// Styled system-UI panel sections: title, query, items, hint, field accessory.
+    sysui_textures:
+        [Option<(glow::Texture, u32, u32)>; crate::backend::compositor_common::panel_text::SLOTS],
     /// Text/font/theme or screen-width changes require a new raster. Geometry
     /// changes such as selection motion deliberately do not.
     sysui_text_dirty: bool,

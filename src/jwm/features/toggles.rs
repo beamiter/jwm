@@ -1391,19 +1391,7 @@ impl Jwm {
     }
 
     fn theme_picker_state() -> crate::jwm::features::SystemUiState {
-        let config = CONFIG.load();
-        let mut state = crate::jwm::features::SystemUiState::appearance_picker(&config);
-        state.set_theme_status(
-            config.ui_theme(),
-            &format!(
-                "{} · {} · density {:.0}% · surface {:.0}% · frontend overrides retained",
-                config.appearance_persistence_label(),
-                config.system_ui_font(),
-                config.ui_density() * 100.0,
-                config.ui_surface_opacity() * 100.0
-            ),
-        );
-        state
+        crate::jwm::features::SystemUiState::appearance_picker(&CONFIG.load())
     }
 
     /// Adopt a completed application scan into the long-lived cache. If the
@@ -1545,10 +1533,21 @@ impl Jwm {
                 .media_library_state(crate::jwm::features::media_library::MediaKind::Video, false),
         };
 
+        let replacing_preview = self.features.theme_preview.is_some();
         self.cancel_theme_preview(backend);
         if route == ShellHubRoute::Theme {
-            next = Self::theme_picker_state();
+            if replacing_preview {
+                next = Self::theme_picker_state();
+            }
+            if let Some(query) = self.features.system_ui.search_query()
+                && self.features.system_ui.selected_setting() == Some(route)
+                && let super::launcher::QueryMode::Settings(needle) =
+                    super::launcher::parse_query(query)
+            {
+                next.prefill_appearance_query(&needle);
+            }
         }
+        self.system_ui_query_replace = false;
         self.features.system_ui_return_to_hub = return_to_hub;
         self.features.system_ui = next;
         self.sync_system_ui(backend);
@@ -2196,6 +2195,9 @@ impl Jwm {
         else {
             return false;
         };
+        if matches!(choice.as_str(), "@save" | "@keep" | "@cancel") {
+            return false;
+        }
         let changes = match crate::jwm::features::theme_preview::changes_for_choice(&choice) {
             Ok(changes) => changes,
             Err(error) => {
@@ -2219,7 +2221,7 @@ impl Jwm {
         } else {
             None
         };
-        let previous = self.features.theme_preview.take();
+        let previous = self.features.theme_preview.as_ref();
         let (applied, preview) = match crate::jwm::features::theme_preview::ThemePreview::stage(
             previous, current, &changes, disk,
         ) {
@@ -2229,14 +2231,18 @@ impl Jwm {
                 return false;
             }
         };
-        let theme = applied.ui_theme().to_owned();
+        let count = preview.changed_group_count();
+        let status = match count {
+            0 => "Preview · same as opening settings".to_owned(),
+            1 => "Preview · 1 setting changed".to_owned(),
+            _ => format!("Preview · {count} settings changed"),
+        };
+        self.features
+            .system_ui
+            .refresh_appearance(&applied, &status);
         CONFIG.store(applied);
         self.features.theme_preview = Some(preview);
         self.apply_config_changes(backend);
-        self.features.system_ui.set_theme_status(
-            &theme,
-            "Preview · Global defaults · Save all / Keep session / Cancel",
-        );
         self.broadcast_ipc_event("config/changed",serde_json::json!({"keys":changes.iter().map(|(key,_)|key).collect::<Vec<_>>(),"scope":"preview","atomic":true}));
         self.sync_system_ui(backend);
         true
@@ -2267,54 +2273,27 @@ impl Jwm {
     }
 
     pub(crate) fn keep_selected_theme_for_session(&mut self, backend: &mut dyn Backend) {
-        let choice = self
-            .features
-            .system_ui
-            .selected_appearance_choice()
-            .unwrap_or("")
-            .to_owned();
-        if choice == "@cancel" {
-            self.cancel_theme_preview(backend);
-            self.close_system_ui(backend);
+        let Some(choice) = self.features.system_ui.selected_appearance_choice() else {
             return;
-        }
-        if choice == "@save" {
+        };
+        if matches!(choice, "@save" | "@cancel" | "@keep") {
             self.apply_selected_theme(backend);
-            return;
-        }
-        if choice == "@keep" || self.preview_selected_theme(backend) {
-            self.features.theme_preview = None;
-            self.broadcast_ipc_event(
-                "config/changed",
-                serde_json::json!({"scope":"session","appearance":true}),
-            );
-            self.close_system_ui(backend);
+        } else if self.preview_selected_theme(backend) {
+            self.finish_appearance_preview(backend, crate::backend::api::PreviewAction::Keep);
         }
     }
 
     /// Presets are staged, while a named theme retains the legacy Enter-to-save
     /// behavior. The explicit Save row commits all owned preview keys together.
     pub(crate) fn apply_selected_theme(&mut self, backend: &mut dyn Backend) {
-        let Some(choice) = self
-            .features
-            .system_ui
-            .selected_appearance_choice()
-            .map(str::to_owned)
-        else {
+        use crate::backend::api::PreviewAction;
+        let Some(choice) = self.features.system_ui.selected_appearance_choice() else {
             return;
         };
-        match choice.as_str() {
-            "@cancel" => {
-                self.cancel_theme_preview(backend);
-                self.close_system_ui(backend);
-                return;
-            }
-            "@keep" => {
-                self.features.theme_preview = None;
-                self.close_system_ui(backend);
-                return;
-            }
-            "@save" => {}
+        let action = match choice {
+            "@cancel" => PreviewAction::Revert,
+            "@keep" => PreviewAction::Keep,
+            "@save" => PreviewAction::Save,
             key if key.starts_with('@') => {
                 self.preview_selected_theme(backend);
                 return;
@@ -2323,17 +2302,52 @@ impl Jwm {
                 if !self.preview_selected_theme(backend) {
                     return;
                 }
+                PreviewAction::Save
             }
+        };
+        self.finish_appearance_preview(backend, action);
+    }
+
+    /// The pinned actions and Ctrl+S act on the staged configuration only.
+    /// They must never implicitly apply the highlighted search result.
+    pub(crate) fn finish_appearance_preview(
+        &mut self,
+        backend: &mut dyn Backend,
+        action: crate::backend::api::PreviewAction,
+    ) {
+        use crate::backend::api::PreviewAction;
+        if !self.features.system_ui.is_appearance_picker() {
+            return;
+        }
+        if action == PreviewAction::Revert {
+            self.dismiss_system_ui_from_pointer(backend);
+            return;
         }
         let current = CONFIG.load_full();
         let Some(preview) = self.features.theme_preview.as_ref() else {
-            self.features.system_ui.set_theme_status(
-                current.ui_theme(),
-                "No unsaved preview · global defaults unchanged",
-            );
+            self.features
+                .system_ui
+                .refresh_appearance(&current, "No preview · choose a setting first");
             self.mark_system_ui_dirty();
             return;
         };
+        if action == PreviewAction::Keep {
+            if !preview.owns(&current) {
+                self.report_theme_failure(
+                    backend,
+                    "Appearance changed elsewhere",
+                    "Newer settings were retained".into(),
+                );
+                return;
+            }
+            self.features.theme_preview = None;
+            self.broadcast_ipc_event(
+                "config/changed",
+                serde_json::json!({"scope":"session","appearance":true}),
+            );
+            self.close_system_ui(backend);
+            return;
+        }
         let changes = match preview.staged_changes(&current) {
             Ok(changes) => changes,
             Err(error) => {

@@ -1262,6 +1262,10 @@ pub struct SystemUiOverlay {
     pub title: String,
     /// Search-field content; `Some` renders a query bar with a caret.
     pub query: Option<String>,
+    /// A writable search field. Suppressed for secrets and confirmation prompts.
+    pub query_prompt: Option<&'static str>,
+    /// A live, owned settings preview can be committed independently of its list.
+    pub preview_actions: bool,
     pub items: Vec<String>,
     /// Row in `items` the renderer highlights with a selection pill.
     pub selected: Option<usize>,
@@ -1374,6 +1378,14 @@ pub struct SystemUiListViewport {
     pub fraction: f32,
 }
 
+/// Explicit decisions about an already staged appearance change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewAction {
+    Revert,
+    Keep,
+    Save,
+}
+
 /// What is under the pointer on the compositor-drawn system-UI card.
 ///
 /// The compositor owns the final animated geometry (including the docked
@@ -1401,6 +1413,9 @@ pub enum SystemUiHitTarget {
     Item(usize, f32),
     /// The search field. Not a row and not a dismiss: keep the caret there.
     Query,
+    /// Clear the search while retaining the active panel and keyboard focus.
+    QueryClear,
+    PreviewAction(PreviewAction),
     /// The windowed-list scroll track. `t` is `0.0..=1.0` along its height.
     Scrollbar(f32),
 }

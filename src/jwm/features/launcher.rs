@@ -459,6 +459,8 @@ pub struct AppCandidate<'a> {
     pub sort_key: &'a str,
     /// This entry's frecency, looked up by the caller.
     pub usage: u32,
+    /// A visible desktop entry, rather than an executable discovered on PATH.
+    pub desktop: bool,
 }
 
 /// An explicitly registered terminal session. Status comes from the provider,
@@ -858,7 +860,8 @@ fn sort_best<K: Ord>(rows: &mut Vec<(usize, MatchScore)>, tie_breaker: impl Fn(u
 ///    an IDE may not be.
 /// 3. Windows keep the order they were given, which the caller makes
 ///    most-recently-focused first.
-/// 4. Applications keep their frecency then their name, exactly as before.
+/// 4. Applications sort by frecency then name. In the default empty view,
+///    desktop entries precede PATH tools with the same frecency.
 ///
 /// An empty query lists applications only. The launcher's promise is that the
 /// top row is one Enter from the application you use most, and a list of
@@ -904,7 +907,11 @@ pub fn rank_rows(
         Vec::new()
     };
     sort_best(&mut ranked_apps, |index| {
-        (Reverse(apps[index].usage), apps[index].sort_key)
+        (
+            Reverse(apps[index].usage),
+            needle.is_empty() && matches!(mode, QueryMode::Search(_)) && !apps[index].desktop,
+            apps[index].sort_key,
+        )
     });
 
     let mut rows = Vec::with_capacity((ranked_windows.len() + ranked_apps.len()).min(MAX_RESULTS));
@@ -937,6 +944,12 @@ pub fn rank_rows(
             .into_iter()
             .filter(|route| *route != super::shell_hub::ShellHubRoute::Applications)
             .filter_map(|route| {
+                if route == super::shell_hub::ShellHubRoute::Theme
+                    && matches!(mode, QueryMode::Settings(_))
+                    && super::system_ui::SystemUiState::matches_appearance_query(needle)
+                {
+                    return Some((route, MatchScore::Alias(usize::MAX - 1)));
+                }
                 let keywords = match route {
                     super::shell_hub::ShellHubRoute::Theme => {
                         "theme appearance font color 主题 外观 字体 颜色"
@@ -1480,6 +1493,18 @@ mod tests {
             rank_rows(&parse_query("settings: 主题"), &[], &[]),
             vec![LauncherRow::Setting(ShellHubRoute::Theme)]
         );
+        for query in [
+            "settings: motion",
+            "设置：字体 18",
+            "settings: compact",
+            "settings: glass dark",
+        ] {
+            assert_eq!(
+                rank_rows(&parse_query(query), &[], &[]).first(),
+                Some(&LauncherRow::Setting(ShellHubRoute::Theme)),
+                "{query}"
+            );
+        }
         assert_eq!(
             rank_rows(&parse_query("settings: 远控"), &[], &[]),
             vec![LauncherRow::Setting(ShellHubRoute::RemoteControl)]
@@ -1961,7 +1986,43 @@ mod tests {
             aliases: &[],
             sort_key,
             usage,
+            desktop: true,
         }
+    }
+
+    #[test]
+    fn empty_search_prefers_desktop_apps_after_usage_but_keeps_path_searchable() {
+        let apps = [
+            AppCandidate {
+                desktop: false,
+                ..app("aaa-tool", "aaa-tool", 0)
+            },
+            app("browser", "browser", 0),
+            AppCandidate {
+                desktop: false,
+                ..app("used-tool", "used-tool", 10)
+            },
+        ];
+        assert_eq!(
+            rank_rows(&parse_query(""), &apps, &[]),
+            [
+                LauncherRow::App(2),
+                LauncherRow::App(1),
+                LauncherRow::App(0)
+            ]
+        );
+        assert_eq!(
+            rank_rows(&parse_query("aaa"), &apps, &[]).first(),
+            Some(&LauncherRow::App(0))
+        );
+        assert_eq!(
+            rank_rows(&parse_query("apps:"), &apps, &[]),
+            [
+                LauncherRow::App(2),
+                LauncherRow::App(0),
+                LauncherRow::App(1)
+            ]
+        );
     }
 
     #[test]

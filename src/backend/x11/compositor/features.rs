@@ -283,6 +283,8 @@ impl<C: CompositorConnection> Compositor<C> {
             (Some(old), Some(new)) => {
                 old.title != new.title
                     || old.query != new.query
+                    || old.query_prompt != new.query_prompt
+                    || old.preview_actions != new.preview_actions
                     || old.items != new.items
                     || old.hint != new.hint
                     || viewport_changed
@@ -388,7 +390,7 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         self.system_ui = overlay.map(Arc::new);
         self.needs_render = true;
-        log::debug!(target:"ui_frame_trace","set frame={} theme={} dirty={} pending={}",self.frame_stats.frame_count,self.system_ui.as_ref().is_some_and(|ui|ui.title.contains("THEME")),self.sysui_text_dirty,self.needs_render);
+        log::debug!(target:"ui_frame_trace","set frame={} theme={} dirty={} pending={}",self.frame_stats.frame_count,self.system_ui.as_ref().is_some_and(|ui|matches!(ui.title.as_str(), "THEME" | "APPEARANCE")),self.sysui_text_dirty,self.needs_render);
     }
 
     pub(crate) fn set_system_ui_hover(&mut self, row: Option<usize>) -> bool {
@@ -414,6 +416,8 @@ impl<C: CompositorConnection> Compositor<C> {
         {
             Some(Hit::Panel) => SystemUiHitTarget::Panel,
             Some(Hit::Query) => SystemUiHitTarget::Query,
+            Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
+            Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
             Some(Hit::Scrollbar(t)) => SystemUiHitTarget::Scrollbar(t),
             Some(Hit::Preview) => SystemUiHitTarget::Preview,
             Some(Hit::Item(row, text_x)) => SystemUiHitTarget::Item(row, text_x),

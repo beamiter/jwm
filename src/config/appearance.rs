@@ -5,7 +5,7 @@ use super::{
     resolve_write_destination, verify_config_snapshot,
 };
 use serde_json::Value;
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::Io(std::io::Error::new(
@@ -23,6 +23,22 @@ fn lookup<'a>(document: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
     })
 }
 impl Config {
+    /// Snapshot the bounded appearance keys with one serialization.
+    pub(crate) fn appearance_values(&self) -> BTreeMap<String, Value> {
+        let Ok(document) = serde_json::to_value(&self.inner) else {
+            return BTreeMap::new();
+        };
+        crate::jwm::features::theme_preview::OWNED_KEYS
+            .iter()
+            .filter_map(|key| {
+                let value = key
+                    .split('.')
+                    .try_fold(&document, |value, part| value.get(part))?;
+                Some(((*key).to_owned(), value.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn appearance_persistence_label(&self) -> &'static str {
         // Ordinary unit-test UI helpers must not inspect the user's files.
         #[cfg(test)]
@@ -48,10 +64,7 @@ impl Config {
         if disk.diagnostics().has_errors() {
             return "Session · saved state unavailable";
         }
-        if crate::jwm::features::theme_preview::OWNED_KEYS
-            .iter()
-            .all(|key| self.value_at(key) == disk.value_at(key))
-        {
+        if self.appearance_values() == disk.appearance_values() {
             "Saved · global defaults"
         } else {
             "Session overrides · not saved"

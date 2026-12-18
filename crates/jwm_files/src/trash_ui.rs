@@ -259,25 +259,19 @@ impl View {
         let slot = display_path(&entry.name);
         self.confirming.set(true);
         self.update_controls();
-        let dialog = gtk::Dialog::builder()
-            .title("JWM Files · Recover Copy")
-            .transient_for(panel)
-            .modal(true)
-            .destroy_with_parent(true)
-            .build();
-        let cancel = dialog.add_button("取消", gtk::ResponseType::Cancel);
-        dialog.add_button("恢复副本", gtk::ResponseType::Accept);
-        dialog.set_default_response(gtk::ResponseType::Cancel);
-        let label = gtk::Label::new(Some(&format!(
+        use jwm_content_ui::forms::{self, Action, Form};
+        let dialog = forms::dialog(
+            panel,
+            "JWM Files · Recover Copy",
+            480,
+            "取消",
+            "恢复副本",
+            Action::Confirm,
+        );
+        let form = Form::in_dialog(&dialog, "edit-undo-symbolic", "恢复副本", "");
+        form.details(&format!(
             "项目：{slot}\n恢复位置：{original}\n保留回收站原件，且不会覆盖现有文件。"
-        )));
-        label.set_margin_start(12);
-        label.set_margin_end(12);
-        label.set_margin_top(12);
-        label.set_margin_bottom(12);
-        label.set_wrap(true);
-        label.set_selectable(true);
-        dialog.content_area().append(&label);
+        ));
         let released = Rc::new(Cell::new(false));
         dialog.connect_destroy({
             let (view, released) = (self.clone(), released.clone());
@@ -308,7 +302,6 @@ impl View {
             }
         });
         dialog.present();
-        cancel.grab_focus();
     }
 
     fn recover_copy(self: &Rc<Self>, entry: Arc<HomeTrashEntry>) {
@@ -456,25 +449,19 @@ impl View {
     ) {
         let slot = display_path(plan.storage_key());
         let original = display_path(plan.original_path().as_os_str());
-        let dialog = gtk::Dialog::builder()
-            .title(RESTORE_TITLE)
-            .transient_for(panel)
-            .modal(true)
-            .destroy_with_parent(true)
-            .build();
-        let cancel = dialog.add_button("取消", gtk::ResponseType::Cancel);
-        dialog.add_button(RESTORE_LABEL, gtk::ResponseType::Accept);
-        dialog.set_default_response(gtk::ResponseType::Cancel);
-        let label = gtk::Label::new(Some(&format!(
+        use jwm_content_ui::forms::{self, Action, Form};
+        let dialog = forms::dialog(
+            panel,
+            RESTORE_TITLE,
+            480,
+            "取消",
+            RESTORE_LABEL,
+            Action::Confirm,
+        );
+        let form = Form::in_dialog(&dialog, "edit-undo-symbolic", RESTORE_LABEL, "");
+        form.details(&format!(
             "项目：{slot}\n原位置：{original}\n原件将移出回收站，不会覆盖现有文件。"
-        )));
-        label.set_margin_start(12);
-        label.set_margin_end(12);
-        label.set_margin_top(12);
-        label.set_margin_bottom(12);
-        label.set_wrap(true);
-        label.set_selectable(true);
-        dialog.content_area().append(&label);
+        ));
         let plan = Rc::new(RefCell::new(Some(plan)));
         self.confirming.set(true);
         self.update_controls();
@@ -507,7 +494,6 @@ impl View {
             }
         });
         dialog.present();
-        cancel.grab_focus();
     }
 
     fn restore_original(self: &Rc<Self>, plan: HomeTrashRestorePlan) {

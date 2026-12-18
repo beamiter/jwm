@@ -171,6 +171,26 @@ def main():
         assert query("get_config")["gap_px"]==baseline["gap_px"] and config.read_text()==disk
         assert query("get_ui_theme")["control_center_solid"] is False
         key("Escape");report["steps"].append("multiple preset preview and Escape restore owned values without writing")
+        key("alt+r")
+        wait(lambda:query("get_system_ui")["kind"]=="launcher", "settings launcher")
+        subprocess.run(["xdotool","type","--clearmodifiers","--delay","35","settings: motion"],
+                       env=env,check=True,timeout=5)
+        key("Return")
+        wait(lambda:query("get_ui_theme")["appearance_selection"]=="@motion:reduced",
+             "launcher forwards the motion filter")
+        key("Down")
+        assert query("get_ui_theme")["appearance_selection"]=="@motion:normal"
+        key("Down")
+        assert query("get_ui_theme")["appearance_selection"]=="@motion:reduced"
+        key("shift+space")
+        wait(lambda:query("get_ui_theme")["scope"]=="preview","filtered keyboard preview")
+        assert not query("get_config")["animation_enabled"] and config.read_text()==disk
+        key("Escape")
+        wait(lambda:query("get_system_ui")["kind"]=="control_center","return from search to Hub")
+        key("Escape")
+        wait(lambda:not query("get_system_ui")["active"],"close after launcher route")
+        assert query("get_config")==baseline and config.read_text()==disk
+        report["steps"].append("launcher forwards the motion filter, Shift+Space previews and Escape rolls back")
         open_theme();choose("@density:spacious");choose("@font:18");choose("@motion:reduced")
         choose("@control-center:solid");choose("@save")
         wait(lambda:not query("get_system_ui")["active"],"explicit Save")
@@ -204,6 +224,59 @@ def main():
         key("Escape")
         wait(lambda:not query("get_system_ui")["active"],"exit Hub after rollback")
         report["steps"].append("theme-background preview cancels back to saved solid material without writing")
+        search_baseline=query("get_config")
+        search_disk=config.read_text()
+        search_toml=tomllib.loads(search_disk)
+        open_theme()
+        key(*"motion")
+        wait(lambda:query("get_ui_theme")["appearance_selection"]=="@motion:reduced",
+             "motion query selects reduced motion")
+        key("Down")
+        wait(lambda:query("get_ui_theme")["appearance_selection"]=="@motion:normal",
+             "filtered Down selects normal motion")
+        key("ctrl+u")
+        assert query("get_ui_theme")["appearance_selection"]=="@motion:normal", "clear lost current selection"
+        # Moving past the motion provider proves the complete catalog is back.
+        key("Down")
+        assert query("get_ui_theme")["appearance_selection"]=="@effects:low"
+        key(*"zzzznomatchingappearance")
+        key("Return")
+        assert query("get_system_ui")["kind"]=="theme_picker", "empty result Enter dismissed settings"
+        assert query("get_config")==search_baseline, "empty result Enter changed configuration"
+        assert config.read_text()==search_disk
+        key("ctrl+u")
+        key(*"compact")
+        wait(lambda:query("get_ui_theme")["appearance_selection"]=="@density:compact",
+             "compact query selects compact density")
+        key("Return")
+        wait(lambda:query("get_config")["gap_px"]==4, "filtered compact density preview")
+        preview_config=query("get_config")
+        assert config.read_text()==search_disk, "filtered preview persisted early"
+        # Leave an unapplied font candidate under the cursor when saving.
+        key("ctrl+u")
+        key(*"font")
+        key("Home")
+        assert query("get_ui_theme")["appearance_selection"]=="@font:11"
+        capture("filtered-preview")
+        key("ctrl+s")
+        wait(lambda:not query("get_system_ui")["active"], "Ctrl+S saves filtered preview")
+        after_search=query("get_config")
+        assert after_search==preview_config, "Ctrl+S applied an unpreviewed cursor candidate"
+        assert after_search["system_ui_font"]==search_baseline["system_ui_font"]
+        allowed={"gap_px","status_bar_height","status_bar_padding","ui_density"}
+        assert {k:v for k,v in after_search.items() if k not in allowed}=={
+            k:v for k,v in search_baseline.items() if k not in allowed
+        }, "density search/save changed unrelated live settings"
+        search_written=tomllib.loads(config.read_text())
+        def unrelated_density_fields(document):
+            return {section:({k:v for k,v in values.items() if k not in allowed}
+                             if section=="appearance" else values)
+                    for section,values in document.items()}
+        assert unrelated_density_fields(search_written)==unrelated_density_fields(search_toml), "filtered Save changed unrelated persisted settings"
+        assert inactive.read_bytes()==inactive_baseline, "filtered Save changed Wayland configuration"
+        capture("filtered-density-saved")
+        report["steps"].append("real keyboard filtering retains selection on clear, ignores empty Enter and Ctrl+S saves only the preview")
+        written=config.read_text()
         open_theme();choose("@font:14")
         fixture.command(path,"set_config",{"key":"appearance.gap_px","value":31})
         key("Escape");wait(lambda:query("get_config")["gap_px"]==31,"newer revision retained")

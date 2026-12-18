@@ -21,6 +21,28 @@ pub enum Id {
     Information,
     ResetSubtitleDelay,
 }
+impl Id {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Open => "document-open-symbolic",
+            Self::OpenUrl => "network-server-symbolic",
+            Self::CancelNetwork => "process-stop-symbolic",
+            Self::Enqueue => "list-add-symbolic",
+            Self::Next => "media-skip-forward-symbolic",
+            Self::RestoreQueue => "edit-undo-symbolic",
+            Self::History => "document-open-recent-symbolic",
+            Self::PlayPause | Self::Resume => "media-playback-start-symbolic",
+            Self::Step => "media-seek-forward-symbolic",
+            Self::Screenshot => "camera-photo-symbolic",
+            Self::Subtitles => "media-view-subtitles-symbolic",
+            Self::MarkA => "go-first-symbolic",
+            Self::MarkB => "go-last-symbolic",
+            Self::ClearRepeat => "edit-clear-symbolic",
+            Self::Information => "dialog-information-symbolic",
+            Self::ResetSubtitleDelay => "view-refresh-symbolic",
+        }
+    }
+}
 fn command(id: Id) -> Command<Id> {
     let (title, keywords): (&'static str, &'static [&'static str]) = match id {
         Id::OpenUrl => (
@@ -106,7 +128,7 @@ pub fn install(parent: &impl IsA<gtk::Window>, bindings: Vec<(Id, gtk::Button)>)
                 .collect();
             let execute = bindings.clone();
             let parent_weak = parent.downgrade();
-            jwm_content_ui::present(&parent, commands, move |id| {
+            jwm_content_ui::present_with_icons(&parent, commands, Id::icon, move |id| {
                 if parent_weak.upgrade().is_none() {
                     return;
                 }

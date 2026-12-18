@@ -176,6 +176,10 @@ pub struct Rgba {
 }
 
 impl Rgba {
+    pub(crate) const fn from_color([r, g, b, a]: crate::shell_palette::Color) -> Self {
+        Self::new(r, g, b, a)
+    }
+
     #[must_use]
     pub const fn new(red: f32, green: f32, blue: f32, alpha: f32) -> Self {
         Self {
@@ -473,7 +477,11 @@ impl Scene {
         tokens: crate::shell_palette::SemanticTokens,
     ) {
         let original = Palette::for_theme(theme);
-        let rgba = |value: [f32; 4]| Rgba::new(value[0], value[1], value[2], value[3]);
+        let rgba = Rgba::from_color;
+        let shell = crate::shell_palette::ShellPalette::for_dark(theme == ThemeMode::Dark);
+        let mut inherited = shell.with_tokens(tokens);
+        inherited.accent = tokens.focus;
+        let active = inherited.button(true, crate::components::Interaction::Rest);
         let remap = |color: Rgba| {
             if color == original.background {
                 rgba(tokens.surface)
@@ -502,8 +510,15 @@ impl Scene {
                     ..
                 } => {
                     *radius = radius.min(tokens.radius);
+                    // Urgent fill and ink are a contrast-tested pair. Hover
+                    // and selection must never erase the warning.
+                    if state.urgent {
+                        continue;
+                    }
                     *fill = if state.selected {
-                        rgba(tokens.focus)
+                        rgba(active.top)
+                    } else if *fill == rgba(shell.hover) {
+                        rgba(inherited.hover)
                     } else {
                         remap(*fill)
                     };
@@ -514,16 +529,12 @@ impl Scene {
                 SceneNode::Text {
                     id, color, state, ..
                 } => {
-                    if matches!(id, NodeId::Tag(_) | NodeId::MinimizedWindow(_))
-                        && !state.selected
-                        && !state.urgent
-                    {
-                        *color = rgba(if state.occupied {
-                            tokens.text
-                        } else {
-                            tokens.muted
-                        });
-                    } else {
+                    if state.urgent {
+                        continue;
+                    }
+                    if state.selected {
+                        *color = rgba(active.ink);
+                    } else if !matches!(id, NodeId::Tag(_) | NodeId::MinimizedWindow(_)) {
                         *color = remap(*color);
                     }
                 }
@@ -3277,11 +3288,11 @@ impl Palette {
         palette
     }
 
-    // macOS menu-bar material. Overlay colors are translucent white/black so
-    // they read correctly over any frosted background a frontend composites
-    // beneath the scene; selection is the system accent blue.
+    // Shell ink and accents are shared. Wallpaper-adaptive workspace
+    // contrast keeps its own verified fill/foreground pairs.
     #[must_use]
     pub const fn for_theme(theme: ThemeMode) -> Self {
+        let shell = crate::shell_palette::ShellPalette::for_dark(matches!(theme, ThemeMode::Dark));
         match theme {
             ThemeMode::Dark => Self {
                 background: Rgba::rgb8(28, 28, 30),
@@ -3291,10 +3302,10 @@ impl Palette {
                 selected: Rgba::rgb8(10, 132, 255),
                 urgent: Rgba::rgb8(255, 69, 58),
                 urgent_stroke: Rgba::new(1.0, 1.0, 1.0, 0.35),
-                text: Rgba::new(1.0, 1.0, 1.0, 0.88),
+                text: Rgba::from_color(shell.ink),
                 selected_text: Rgba::rgb8(255, 255, 255),
                 muted_text: Rgba::new(1.0, 1.0, 1.0, 0.55),
-                accent: Rgba::rgb8(10, 132, 255),
+                accent: Rgba::from_color(shell.accent),
             },
             ThemeMode::Light => Self {
                 background: Rgba::rgb8(204, 231, 255),
@@ -3304,10 +3315,10 @@ impl Palette {
                 selected: Rgba::rgb8(0, 122, 255),
                 urgent: Rgba::rgb8(255, 59, 48),
                 urgent_stroke: Rgba::new(0.0, 0.0, 0.0, 0.25),
-                text: Rgba::rgb8(18, 43, 73),
+                text: Rgba::from_color(shell.ink),
                 selected_text: Rgba::rgb8(255, 255, 255),
                 muted_text: Rgba::new(0.24, 0.24, 0.26, 0.60),
-                accent: Rgba::rgb8(0, 122, 255),
+                accent: Rgba::from_color(shell.accent),
             },
         }
     }

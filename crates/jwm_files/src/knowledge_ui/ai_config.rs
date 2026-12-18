@@ -1,14 +1,15 @@
 //! Local-only AI model configuration, Ollama loopback discovery, and settings UI.
 
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_content_ui::forms::{self, Tone};
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
-    answer::{LocalOllamaGenerator, LocalOllamaModelInfo, discover_local_models},
+    answer::{LocalOllamaGenerator, discover_local_models},
     semantic_index::{LocalOllama, OLLAMA_MODEL},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::Cell,
     fs,
     io::Write,
     os::unix::fs::OpenOptionsExt,
@@ -149,57 +150,41 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
     crate::browser_chrome::style(&dialog);
 
     let current = load();
-    let discovered = Rc::new(RefCell::new(Vec::<LocalOllamaModelInfo>::new()));
 
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    root.set_margin_top(16);
-    root.set_margin_bottom(16);
-    root.set_margin_start(16);
-    root.set_margin_end(16);
-
-    let intro = gtk::Label::builder()
-        .label("仅连接本机回环地址（127.0.0.1）且禁用云端的本地 Ollama 实例，不会上传任何本地文件路径或正文到云端。")
-        .wrap(true)
-        .xalign(0.0)
-        .build();
-    intro.add_css_class("dim-label");
-    root.append(&intro);
+    let form = forms::Form::new(
+        &dialog,
+        "preferences-system-symbolic",
+        "本地 AI 与模型",
+        "仅连接本机 127.0.0.1 上已关闭云端处理的 Ollama。文件路径和正文均保留在本机。",
+    );
+    let root = &form.root;
+    let scan_revision = Rc::new(Cell::new(0u64));
+    let scanning = Rc::new(Cell::new(false));
 
     // Port & discover row
     let port_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let port_label = gtk::Label::new(Some("本地 Ollama 端口"));
-    port_label.set_xalign(0.0);
     let port_entry = gtk::Entry::builder()
         .text(current.port.to_string())
         .width_chars(7)
-        .max_length(5)
+        // Keep an out-of-range paste visible instead of silently truncating
+        // six digits to a different, valid endpoint.
+        .input_purpose(gtk::InputPurpose::Digits)
+        .max_length(16)
         .build();
     port_entry.set_widget_name("jwm-knowledge-ai-port");
-    let scan_button = gtk::Button::with_label("扫描本地 Ollama 模型");
+    let scan_button = gtk::Button::with_label("扫描本地模型");
     scan_button.set_widget_name("jwm-knowledge-ai-scan");
-    scan_button.add_css_class("suggested-action");
-    scan_button.set_hexpand(true);
-    port_row.append(&port_label);
+    port_entry.set_hexpand(true);
     port_row.append(&port_entry);
     port_row.append(&scan_button);
-    root.append(&port_row);
+    form.field_row("本地 Ollama 端口（1–65535）", &port_row, &port_entry);
 
-    let status = gtk::Label::builder()
-        .xalign(0.0)
-        .wrap(true)
-        .label("点击「扫描本地 Ollama 模型」以自动读取已安装模型与校验摘要。")
-        .build();
+    let status = forms::feedback();
     status.set_widget_name("jwm-knowledge-ai-status");
-    status.add_css_class("dim-label");
+    forms::set_feedback(&status, Tone::Info, "扫描后可选择已安装的模型。");
     root.append(&status);
 
     // Generation model selector
-    let gen_title = gtk::Label::builder()
-        .label("问答 / 综合生成模型")
-        .xalign(0.0)
-        .build();
-    gen_title.add_css_class("jwm-section-title");
-    root.append(&gen_title);
     let gen_combo = gtk::ComboBoxText::new();
     gen_combo.set_widget_name("jwm-knowledge-ai-gen-model");
     gen_combo.append(Some(""), "未启用（仅使用确定性规则与证据核对）");
@@ -212,15 +197,9 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
     } else {
         gen_combo.set_active_id(Some(""));
     }
-    root.append(&gen_combo);
+    form.field("问答 / 综合生成模型", &gen_combo);
 
     // Embedding model selector
-    let emb_title = gtk::Label::builder()
-        .label("语义检索向量模型")
-        .xalign(0.0)
-        .build();
-    emb_title.add_css_class("jwm-section-title");
-    root.append(&emb_title);
     let emb_combo = gtk::ComboBoxText::new();
     emb_combo.set_widget_name("jwm-knowledge-ai-emb-model");
     emb_combo.append(Some(""), &format!("默认推荐：{OLLAMA_MODEL}（256 维）"));
@@ -233,50 +212,74 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
     } else {
         emb_combo.set_active_id(Some(""));
     }
-    root.append(&emb_combo);
+    form.field("语义检索向量模型", &emb_combo);
 
     // Default Answer Mode switch
-    let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let mode_label = gtk::Label::builder()
-        .label("默认问答模式")
-        .xalign(0.0)
-        .hexpand(true)
-        .build();
-    let mode_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    mode_group.add_css_class("jwm-segmented-control");
     let strict_btn = gtk::ToggleButton::with_label("严格原文引文");
     strict_btn.set_widget_name("jwm-knowledge-ai-mode-strict");
     let synth_btn = gtk::ToggleButton::with_label("流式综合问答");
     synth_btn.set_widget_name("jwm-knowledge-ai-mode-synthesis");
-    synth_btn.set_group(Some(&strict_btn));
+    let mode_group = forms::segments(&[&strict_btn, &synth_btn]);
     if current.default_synthesis {
         synth_btn.set_active(true);
     } else {
         strict_btn.set_active(true);
     }
-    mode_group.append(&strict_btn);
-    mode_group.append(&synth_btn);
-    mode_row.append(&mode_label);
-    mode_row.append(&mode_group);
-    root.append(&mode_row);
+    form.field_row("默认问答模式", &mode_group, &strict_btn);
 
-    // Footer buttons
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    actions.set_halign(gtk::Align::End);
     let reset = gtk::Button::with_label("恢复默认");
     let cancel_btn = gtk::Button::with_label("取消");
     let save_btn = gtk::Button::with_label("保存设置");
     save_btn.set_widget_name("jwm-knowledge-ai-save");
     save_btn.add_css_class("suggested-action");
-    actions.append(&reset);
-    actions.append(&cancel_btn);
-    actions.append(&save_btn);
-    root.append(&actions);
-    dialog.set_child(Some(&root));
+    root.append(&forms::actions(&[&reset, &cancel_btn, &save_btn]));
+    dialog.set_child(Some(root));
 
     let cancel = Cancellation::default();
     let abort = cancel.clone();
     dialog.connect_destroy(move |_| abort.cancel());
+
+    {
+        let revision = scan_revision.clone();
+        let scanning = scanning.clone();
+        let scan = scan_button.downgrade();
+        let save = save_btn.downgrade();
+        let status = status.downgrade();
+        let gen_combo = gen_combo.downgrade();
+        let emb_combo = emb_combo.downgrade();
+        port_entry.connect_changed(move |entry| {
+            revision.set(revision.get().wrapping_add(1));
+            if let Some(combo) = gen_combo.upgrade() {
+                reset_models(&combo, false);
+            }
+            if let Some(combo) = emb_combo.upgrade() {
+                reset_models(&combo, true);
+            }
+            let valid = valid_port(&entry.text()).is_some();
+            if valid {
+                entry.remove_css_class("error");
+            } else {
+                entry.add_css_class("error");
+            }
+            if let Some(scan) = scan.upgrade() {
+                scan.set_sensitive(valid && !scanning.get());
+            }
+            if let Some(save) = save.upgrade() {
+                save.set_sensitive(valid);
+            }
+            if let Some(status) = status.upgrade() {
+                forms::set_feedback(
+                    &status,
+                    if valid { Tone::Warning } else { Tone::Error },
+                    if valid {
+                        "端口已更改，请重新扫描以选择此端口的模型。"
+                    } else {
+                        "请输入有效端口号（1–65535）。"
+                    },
+                );
+            }
+        });
+    }
 
     // Scan local Ollama models
     {
@@ -284,39 +287,57 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
         let status = status.downgrade();
         let gen_combo = gen_combo.downgrade();
         let emb_combo = emb_combo.downgrade();
-        let discovered = discovered.clone();
         let cancel = cancel.clone();
+        let revision = scan_revision.clone();
+        let scanning = scanning.clone();
         scan_button.connect_clicked(move |button| {
             let Some(port_entry) = port_entry.upgrade() else {
                 return;
             };
-            let Some(port) = port_entry
-                .text()
-                .trim()
-                .parse::<u16>()
-                .ok()
-                .filter(|&p| p != 0)
-            else {
+            let Some(port) = valid_port(&port_entry.text()) else {
                 if let Some(status) = status.upgrade() {
-                    status.set_text("请输入有效端口号（1–65535）。");
+                    forms::set_feedback(&status, Tone::Error, "请输入有效端口号（1–65535）。");
                 }
+                port_entry.grab_focus();
                 return;
             };
+            if scanning.replace(true) {
+                return;
+            }
+            let started_revision = revision.get();
             button.set_sensitive(false);
             if let Some(status) = status.upgrade() {
-                status.set_text(&format!("正在连接 127.0.0.1:{port} 扫描本地模型…"));
+                forms::set_feedback(
+                    &status,
+                    Tone::Info,
+                    &format!("正在连接 127.0.0.1:{port} 扫描本地模型…"),
+                );
             }
             let btn = button.downgrade();
             let status = status.clone();
             let gen_combo = gen_combo.clone();
             let emb_combo = emb_combo.clone();
-            let discovered = discovered.clone();
             let worker_cancel = cancel.clone();
+            let revision = revision.clone();
+            let scanning = scanning.clone();
+            let port_entry = port_entry.downgrade();
+            let completion_cancel = cancel.clone();
             glib::spawn_future_local(async move {
                 let result =
                     gio::spawn_blocking(move || discover_local_models(port, &worker_cancel)).await;
+                scanning.set(false);
+                if completion_cancel.check().is_err() {
+                    return;
+                }
                 if let Some(btn) = btn.upgrade() {
-                    btn.set_sensitive(true);
+                    btn.set_sensitive(
+                        port_entry
+                            .upgrade()
+                            .is_some_and(|entry| valid_port(&entry.text()).is_some()),
+                    );
+                }
+                if !scan_is_current(started_revision, revision.get()) {
+                    return;
                 }
                 let (Some(status), Some(gen_combo), Some(emb_combo)) =
                     (status.upgrade(), gen_combo.upgrade(), emb_combo.upgrade())
@@ -328,10 +349,8 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
                         let count = models.len();
                         let prev_gen = gen_combo.active_id().map(|s| s.to_string());
                         let prev_emb = emb_combo.active_id().map(|s| s.to_string());
-                        gen_combo.remove_all();
-                        gen_combo.append(Some(""), "未启用（仅使用确定性规则与证据核对）");
-                        emb_combo.remove_all();
-                        emb_combo.append(Some(""), &format!("默认推荐：{OLLAMA_MODEL}（256 维）"));
+                        reset_models(&gen_combo, false);
+                        reset_models(&emb_combo, true);
                         for info in &models {
                             let id = format!("{}\n{}", info.model, info.digest);
                             let label =
@@ -339,28 +358,27 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
                             gen_combo.append(Some(&id), &label);
                             emb_combo.append(Some(&id), &label);
                         }
-                        if let Some(id) = prev_gen.as_deref()
-                            && gen_combo.set_active_id(Some(id))
-                        {
-                        } else {
-                            gen_combo.set_active_id(Some(""));
+                        if let Some(id) = prev_gen.as_deref() {
+                            gen_combo.set_active_id(Some(id));
                         }
-                        if let Some(id) = prev_emb.as_deref()
-                            && emb_combo.set_active_id(Some(id))
-                        {
-                        } else {
-                            emb_combo.set_active_id(Some(""));
+                        if let Some(id) = prev_emb.as_deref() {
+                            emb_combo.set_active_id(Some(id));
                         }
-                        discovered.replace(models);
-                        status.set_text(&format!(
-                            "已发现 {count} 个本机 Ollama 模型（已核验禁用云端处理）。"
-                        ));
+                        forms::set_feedback(
+                            &status,
+                            Tone::Info,
+                            &format!("已发现 {count} 个本机 Ollama 模型（已核验禁用云端处理）。"),
+                        );
                     }
                     Ok(Err(error)) => {
-                        status.set_text(&format!("未能连接到本地 Ollama：{error}"));
+                        forms::set_feedback(
+                            &status,
+                            Tone::Error,
+                            &format!("未能连接到本地 Ollama：{error}"),
+                        );
                     }
                     Err(_) => {
-                        status.set_text("扫描本地模型失败。");
+                        forms::set_feedback(&status, Tone::Error, "扫描本地模型失败。");
                     }
                 }
             });
@@ -381,7 +399,9 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
         let emb_combo = emb_combo.downgrade();
         let strict_btn = strict_btn.downgrade();
         let status = status.downgrade();
+        let revision = scan_revision.clone();
         reset.connect_clicked(move |_| {
+            revision.set(revision.get().wrapping_add(1));
             if let Some(port) = port_entry.upgrade() {
                 port.set_text(&DEFAULT_PORT.to_string());
             }
@@ -395,7 +415,11 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
                 btn.set_active(true);
             }
             if let Some(status) = status.upgrade() {
-                status.set_text("已恢复为默认设置（点击「保存设置」生效）。");
+                forms::set_feedback(
+                    &status,
+                    Tone::Info,
+                    "已恢复为默认设置（点击「保存设置」生效）。",
+                );
             }
         });
     }
@@ -416,8 +440,9 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
             ) else {
                 return;
             };
-            let Some(port) = port_entry.text().trim().parse::<u16>().ok().filter(|&p| p != 0) else {
-                status.set_text("请输入有效端口号（1–65535）。");
+            let Some(port) = valid_port(&port_entry.text()) else {
+                forms::set_feedback(&status, Tone::Error, "请输入有效端口号（1–65535）。");
+                port_entry.grab_focus();
                 return;
             };
             let (generation_model, generation_digest) =
@@ -439,12 +464,49 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
                         dialog.close();
                     }
                 }
-                Err(message) => status.set_text(&message),
+                Err(message) => forms::set_feedback(&status, Tone::Error, &message),
             }
         });
     }
 
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Bubble);
+    let weak_dialog = dialog.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            if let Some(dialog) = weak_dialog.upgrade() {
+                dialog.close();
+            }
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(keys);
     dialog.present();
+    port_entry.grab_focus();
+}
+
+fn valid_port(text: &str) -> Option<u16> {
+    let value = text.trim();
+    if value.len() > 5 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
+fn scan_is_current(started: u64, current: u64) -> bool {
+    started == current
+}
+
+fn reset_models(combo: &gtk::ComboBoxText, embedding: bool) {
+    combo.remove_all();
+    if embedding {
+        combo.append(Some(""), &format!("默认推荐：{OLLAMA_MODEL}（256 维）"));
+    } else {
+        combo.append(Some(""), "未启用（仅使用确定性规则与证据核对）");
+    }
+    combo.set_active_id(Some(""));
 }
 
 fn split_model_id(id: Option<&str>) -> (Option<String>, Option<String>) {
@@ -472,8 +534,23 @@ fn format_size(bytes: u64) -> String {
 }
 
 #[cfg(test)]
+mod native_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_validation_and_scan_revisions_reject_stale_results() {
+        assert_eq!(valid_port(" 11434 "), Some(11434));
+        assert_eq!(valid_port("65535"), Some(65535));
+        for invalid in ["", "0", "65536", "114340", "-1", "+42", "local", "11.4"] {
+            assert_eq!(valid_port(invalid), None);
+        }
+        assert!(scan_is_current(4, 4));
+        assert!(!scan_is_current(4, 5));
+        assert!(!scan_is_current(4, 6)); // Changing away and back still invalidates.
+    }
 
     #[test]
     fn ai_config_persists_atomically_and_roundtrips() {

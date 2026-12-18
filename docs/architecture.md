@@ -62,6 +62,56 @@ tools/jwm_remote.rs         separate trusted-LAN X11 helper
    being read. Network messages must remain a closed screen/input protocol and
    must never forward arbitrary `jwm-tool` commands into the compositor.
 
+## Shared UI components
+
+JWM treats the component system as long-term infrastructure across the desktop
+shell and built-in applications. Start with the smallest shared layer that
+serves the affected surfaces. Features own content, permissions and command
+execution. Components own reusable interaction and presentation rules.
+
+| Change | Where it belongs |
+| --- | --- |
+| Shell colors, spacing, button states and contrast | [Semantic tokens](../crates/xbar_core/src/shell_palette.rs) and [control styles](../crates/xbar_core/src/components.rs) |
+| Bar actions, accessible labels and geometry | [Control descriptions](../crates/xbar_core/src/controls.rs) and the [shared scene](../crates/xbar_core/src/presentation.rs) |
+| Compositor menus, search fields and scrolling | [Panel geometry](../src/backend/compositor_common/system_ui_panel.rs) and [text layout](../src/backend/compositor_common/panel_text.rs) for X11 and Wayland |
+| GTK form fields, response buttons, feedback and segmented controls | [Forms](../crates/jwm_content_ui/src/forms.rs) and [form styles](../crates/jwm_content_ui/src/forms.css) |
+| GTK context menus | [Menus](../crates/jwm_content_ui/src/menu.rs) and [menu styles](../crates/jwm_content_ui/src/menu.css) |
+| GTK command search | [Shared command palette](../crates/jwm_content_ui/src/lib.rs) used by Files, Knowledge, Music and Video. The media apps share [command matching](../crates/jwm_content_core/src/commands.rs). |
+| Files and Knowledge | [Files chrome](../crates/jwm_files/src/browser_chrome.rs), [stylesheet](../crates/jwm_files/src/browser.css) and [Knowledge UI](../crates/jwm_files/src/knowledge_ui.rs). Keep the knowledge engine independent of GTK. |
+| Native Notes and Image Viewer | [Cairo/Pango controls](../crates/jwm_apps/src/ui.rs) and the [native theme adapter](../crates/jwm_apps/src/theme.rs) |
+
+Share behavior across toolkits while keeping their rendering dependencies
+separate. For example, a search field can share the rule that clearing the
+query keeps keyboard focus. GTK can use an entry, while a compositor draws
+the field and derives its pointer target from the same layout. Each feature
+still decides which results to show and what Enter does.
+
+The [Appearance page](../src/jwm/features/system_ui/appearance.rs) and
+launcher settings search share one filter. A selection is identified by its
+stable preset key across filtering, scrolling and font changes. Both
+compositors use the same list height calculation and the same button
+rectangles for painting and hit testing. The [preview state](../src/jwm/features/theme_preview.rs)
+tracks the configuration revision and original values. Save and Keep operate
+on this state independently of the highlighted result.
+
+For GTK forms, choose the response policy explicitly. A submit dialog can
+default to Accept. A confirmation or destructive dialog starts on Cancel.
+Feature code checks the input again on submission and retains the original
+identity checks, cancellation and final write guards. Use the GTK menu model
+adapter for existing action groups and the typed menu for row-specific actions.
+The [Files name editor](../crates/jwm_files/src/name_form.rs) and
+[bookmark menu](../crates/jwm_files/src/gtk_bookmarks/manage.rs) show both
+patterns.
+
+The [Files and Knowledge catalog](../crates/jwm_files/src/command_palette.rs)
+provides dynamic titles, navigation targets and bilingual fuzzy ranking.
+The shared GTK palette renders borrowed row descriptions, maintains selection
+and dispatches a typed item once. The host chooses the window type and
+checks the action at execution time. Keep common visual rules in
+[palette.css](../crates/jwm_content_ui/src/palette.css) and application-specific
+category colors with the host. See the [shared controls](ui-theme.md#shared-controls)
+and [validation guidance](../CONTRIBUTING.md#ui-changes).
+
 ## Current hotspots
 
 - `backend/api.rs` is a broad interface. Split it by capability (windowing,

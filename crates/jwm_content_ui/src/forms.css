@@ -1,0 +1,107 @@
+/* GTK owns the palette, focus rings and text scaling. */
+window.jwm-form {
+    background-color: mix(@theme_bg_color, @theme_base_color, 0.32);
+}
+.jwm-form .jwm-form-body {
+    padding: 18px;
+}
+.jwm-form .jwm-form-icon {
+    padding: 10px;
+    border-radius: 13px;
+    color: mix(@theme_fg_color, @theme_selected_bg_color, 0.66);
+    background-color: alpha(@theme_selected_bg_color, 0.14);
+}
+.jwm-form .jwm-form-heading {
+    font-size: 1.18em;
+    font-weight: 700;
+}
+.jwm-form .jwm-form-caption {
+    font-weight: 600;
+}
+.jwm-form .jwm-form-detail, .jwm-form .jwm-form-location {
+    color: alpha(@theme_fg_color, 0.78);
+    font-size: 0.94em;
+}
+.jwm-form .jwm-form-location {
+    padding: 7px 10px;
+    background-color: alpha(@theme_fg_color, 0.055);
+    border-radius: 8px;
+}
+.jwm-form .jwm-form-body entry {
+    background-color: @theme_base_color;
+    min-height: 34px;
+    padding: 2px 10px;
+    border-radius: 10px;
+    border: 1px solid alpha(@theme_fg_color, 0.19);
+}
+.jwm-form .jwm-form-body entry:focus-within {
+    border-color: @theme_selected_bg_color;
+    box-shadow: 0 0 0 3px alpha(@theme_selected_bg_color, 0.14);
+}
+.jwm-form .jwm-form-body entry.warning {
+    color: @theme_text_color;
+    border-color: @warning_color;
+    box-shadow: 0 0 0 2px alpha(@warning_color, 0.14);
+}
+.jwm-form .jwm-form-body entry.error text {
+    color: @theme_text_color;
+}
+.jwm-form .jwm-form-body entry.error {
+    color: @theme_text_color;
+    border-color: mix(@theme_fg_color, @error_color, 0.72);
+    box-shadow: 0 0 0 2px alpha(@error_color, 0.13);
+}
+.jwm-form button {
+    border-radius: 9px;
+    min-height: 28px;
+}
+.jwm-form .jwm-form-feedback {
+    font-size: 0.93em;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background-color: alpha(@theme_selected_bg_color, 0.08);
+    color: @theme_fg_color;
+}
+.jwm-form .jwm-form-feedback.jwm-hint-warning {
+    background-color: alpha(@warning_color, 0.12);
+    color: mix(@theme_fg_color, @warning_color, 0.22);
+}
+.jwm-form .jwm-form-feedback.jwm-hint-error {
+    background-color: alpha(@error_color, 0.10);
+    color: mix(@theme_fg_color, @error_color, 0.35);
+}
+.jwm-form-segments {
+    background-color: alpha(@theme_fg_color, 0.08);
+    border-radius: 11px;
+    padding: 3px;
+}
+.jwm-form-segments button {
+    border-radius: 8px;
+    min-height: 26px;
+    padding: 3px 10px;
+    background: none;
+    border: 1px solid transparent;
+    box-shadow: none;
+    color: @theme_fg_color;
+}
+.jwm-form-segments button:hover {
+    background-color: alpha(@theme_fg_color, 0.06);
+}
+.jwm-form-segments button:checked {
+    background-color: @theme_base_color;
+    border-color: alpha(@theme_fg_color, 0.14);
+    box-shadow: 0 1px 3px alpha(black, 0.10);
+    font-weight: 600;
+}
+.jwm-form .jwm-form-actions {
+    margin-top: 4px;
+}
+.jwm-form.jwm-density-compact .jwm-form-body {
+    padding: 12px;
+}
+.jwm-form.jwm-density-compact .jwm-form-body entry {
+    min-height: 28px;
+}
+.jwm-form.jwm-density-spacious .jwm-form-body entry {
+    min-height: 40px;
+}

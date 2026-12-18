@@ -2,7 +2,10 @@
 //! saving; owned keys never restore an unrelated setting or frontend override.
 use crate::config::Config;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub(crate) const OWNED_KEYS: &[&str] = &[
     "appearance.ui_theme",
@@ -55,12 +58,9 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
         "Effects · Balanced (blur 2 / shadow / glow)",
     ),
     ("@effects:rich", "Effects · Rich (blur 4 / shadow / glow)"),
-    (
-        "@save",
-        "Save preview · global defaults · preserve frontend overrides",
-    ),
-    ("@keep", "Keep preview for this session"),
-    ("@cancel", "Cancel preview and return"),
+    ("@save", "Save all previewed settings · Ctrl+S"),
+    ("@keep", "Keep preview · this session only"),
+    ("@cancel", "Revert preview · Esc"),
 ];
 
 pub(crate) fn changes_for_choice(choice: &str) -> Result<Vec<(String, Value)>, String> {
@@ -121,10 +121,25 @@ pub(crate) fn changes_for_choice(choice: &str) -> Result<Vec<(String, Value)>, S
         .collect())
 }
 
+/// Composite presets match only when every required setting matches.
+/// Configuration floats round through f32, so compare numeric values at that precision.
+pub(crate) fn matches_choice(values: &BTreeMap<String, Value>, key: &str) -> bool {
+    changes_for_choice(key).is_ok_and(|changes| {
+        changes.iter().all(|(key, expected)| {
+            values
+                .get(key)
+                .is_some_and(|actual| match (actual.as_f64(), expected.as_f64()) {
+                    (Some(actual), Some(expected)) => actual as f32 == expected as f32,
+                    _ => actual == expected,
+                })
+        })
+    })
+}
+
 pub(crate) struct ThemePreview {
     originals: BTreeMap<String, Value>,
     applied: Arc<Config>,
-    disk_baseline: Option<String>,
+    disk_baseline: Option<Arc<str>>,
 }
 impl std::fmt::Debug for ThemePreview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -143,17 +158,28 @@ impl ThemePreview {
             disk_baseline: None,
         }
     }
+    /// Prepare a replacement without consuming the active preview. Callers publish
+    /// both returned values only on success, preserving cancellation after errors.
     pub(crate) fn stage(
-        previous: Option<Self>,
+        previous: Option<&Self>,
         current: Arc<Config>,
         changes: &[(String, Value)],
         disk_baseline: Option<String>,
     ) -> Result<(Arc<Config>, Self), String> {
-        let mut preview=match previous{
-            Some(preview)if preview.owns(&current)=>preview,
-            Some(_)=>return Err("Appearance changed elsewhere; close this preview and reopen settings before editing".into()),
-            None=>Self{originals:BTreeMap::new(),applied:current.clone(),disk_baseline},
+        let mut preview = match previous {
+            Some(preview) if preview.owns(&current) => Self {
+                originals: preview.originals.clone(),
+                applied: current.clone(),
+                disk_baseline: preview.disk_baseline.clone(),
+            },
+            Some(_) => return Err("Appearance changed elsewhere; close this preview and reopen settings before editing".into()),
+            None => Self {
+                originals: BTreeMap::new(),
+                applied: current.clone(),
+                disk_baseline: disk_baseline.map(Arc::from),
+            },
         };
+        let values = current.appearance_values();
         for (key, _) in changes {
             if !OWNED_KEYS.contains(&key.as_str()) {
                 return Err(format!("Appearance preview does not own {key}"));
@@ -161,8 +187,9 @@ impl ThemePreview {
             if !preview.originals.contains_key(key) {
                 preview.originals.insert(
                     key.clone(),
-                    current
-                        .value_at(key)
+                    values
+                        .get(key)
+                        .cloned()
                         .ok_or_else(|| format!("Unknown appearance key {key}"))?,
                 );
             }
@@ -173,6 +200,32 @@ impl ThemePreview {
         preview.applied = applied.clone();
         Ok((applied, preview))
     }
+    /// Count edited setting groups, ignoring keys returned to their original value.
+    pub(crate) fn changed_group_count(&self) -> usize {
+        let values = self.applied.appearance_values();
+        self.originals
+            .iter()
+            .filter(|(key, original)| values.get(*key) != Some(*original))
+            .filter_map(|(key, _)| match key.as_str() {
+                "appearance.ui_theme" => Some("theme"),
+                "appearance.ui_density"
+                | "appearance.gap_px"
+                | "appearance.status_bar_height"
+                | "appearance.status_bar_padding" => Some("density"),
+                "appearance.system_ui_font" => Some("font"),
+                "appearance.ui_surface_opacity" => Some("opacity"),
+                "appearance.control_center_solid" => Some("control-center"),
+                "animation.enabled" => Some("motion"),
+                "behavior.blur_enabled"
+                | "behavior.blur_strength"
+                | "behavior.shadow_enabled"
+                | "behavior.border_glow_enabled" => Some("effects"),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
     pub(crate) fn owns(&self, current: &Arc<Config>) -> bool {
         Arc::ptr_eq(&self.applied, current)
     }
@@ -191,11 +244,13 @@ impl ThemePreview {
         if !self.owns(current) {
             return Err("Appearance changed elsewhere; newer settings were retained".into());
         }
+        let values = current.appearance_values();
         self.originals
             .keys()
             .map(|key| {
-                current
-                    .value_at(key)
+                values
+                    .get(key)
+                    .cloned()
                     .map(|v| (key.clone(), v))
                     .ok_or_else(|| format!("Appearance key disappeared: {key}"))
             })
@@ -218,6 +273,169 @@ impl ThemePreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn appearance_snapshot_preserves_values_and_matches_complete_presets() {
+        let mut config = Config::default();
+        config
+            .set_values(&changes_for_choice("@density:compact").unwrap())
+            .unwrap();
+        let values = config.appearance_values();
+        assert_eq!(values.len(), OWNED_KEYS.len());
+        for key in OWNED_KEYS {
+            assert_eq!(values.get(*key), config.value_at(key).as_ref());
+        }
+        assert!(matches_choice(&values, "@density:compact"));
+        assert!(!matches_choice(&values, "@density:comfortable"));
+        assert!(!matches_choice(&values, "@save"));
+        let mut partial = values.clone();
+        partial.remove("appearance.status_bar_padding");
+        assert!(!matches_choice(&partial, "@density:compact"));
+        let mut mixed = values;
+        mixed.insert("appearance.gap_px".into(), json!(8));
+        assert!(!matches_choice(&mixed, "@density:compact"));
+        config
+            .set_values(&changes_for_choice("@effects:rich").unwrap())
+            .unwrap();
+        let mut effects = config.appearance_values();
+        assert!(matches_choice(&effects, "@effects:rich"));
+        effects.insert("behavior.shadow_enabled".into(), json!(false));
+        assert!(!matches_choice(&effects, "@effects:rich"));
+        config
+            .set_values(&changes_for_choice("@surface:0.85").unwrap())
+            .unwrap();
+        assert!(matches_choice(&config.appearance_values(), "@surface:0.85"));
+    }
+
+    #[test]
+    fn failed_updates_preserve_preview_ownership_baseline_and_rollback() {
+        let baseline = Arc::new(Config::default());
+        let (current, preview) = ThemePreview::stage(
+            None,
+            baseline.clone(),
+            &changes_for_choice("@font:18").unwrap(),
+            Some("original disk content".into()),
+        )
+        .unwrap();
+        let rollback = preview.rollback_changes(&current).unwrap();
+        for changes in [
+            vec![
+                ("appearance.gap_px".into(), json!(3)),
+                ("behavior.wallpaper".into(), json!("bad")),
+            ],
+            vec![
+                ("appearance.gap_px".into(), json!(3)),
+                ("appearance.ui_density".into(), json!(-1)),
+            ],
+        ] {
+            assert!(
+                ThemePreview::stage(
+                    Some(&preview),
+                    current.clone(),
+                    &changes,
+                    Some("replacement".into())
+                )
+                .is_err()
+            );
+            assert!(preview.owns(&current));
+            assert_eq!(preview.disk_baseline(), Some("original disk content"));
+            assert_eq!(preview.rollback_changes(&current), Some(rollback.clone()));
+            assert_eq!(preview.changed_group_count(), 1);
+            assert_eq!(current.gap_px(), baseline.gap_px());
+        }
+        let newer = Arc::new((*current).clone());
+        assert!(ThemePreview::stage(Some(&preview), newer.clone(), &[], None).is_err());
+        assert!(preview.owns(&current));
+        assert!(!preview.owns(&newer));
+        let (next, next_preview) = ThemePreview::stage(
+            Some(&preview),
+            current,
+            &changes_for_choice("@surface:0.85").unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut restored = (*next).clone();
+        restored
+            .set_values(&next_preview.rollback_changes(&next).unwrap())
+            .unwrap();
+        assert_eq!(restored.system_ui_font(), baseline.system_ui_font());
+        assert_eq!(restored.ui_surface_opacity(), baseline.ui_surface_opacity());
+        assert_eq!(next_preview.disk_baseline(), Some("original disk content"));
+    }
+
+    #[test]
+    fn edited_groups_deduplicate_density_and_effects_and_disappear_when_reverted() {
+        let baseline = Arc::new(Config::default());
+        let boolean_flip = |key: &str| json!(!baseline.value_at(key).unwrap().as_bool().unwrap());
+        let changes = vec![
+            (
+                "appearance.ui_theme".into(),
+                json!(if baseline.ui_theme() == "paper" {
+                    "nord"
+                } else {
+                    "paper"
+                }),
+            ),
+            (
+                "appearance.ui_density".into(),
+                json!(
+                    if baseline.value_at("appearance.ui_density") == Some(json!(0.8)) {
+                        1.2
+                    } else {
+                        0.8
+                    }
+                ),
+            ),
+            ("appearance.gap_px".into(), json!(baseline.gap_px() + 1)),
+            ("appearance.status_bar_height".into(), json!(44)),
+            ("appearance.status_bar_padding".into(), json!(6)),
+            (
+                "appearance.system_ui_font".into(),
+                json!(if baseline.system_ui_font() == "Sans 14" {
+                    "Sans 18"
+                } else {
+                    "Sans 14"
+                }),
+            ),
+            (
+                "appearance.ui_surface_opacity".into(),
+                json!(if baseline.ui_surface_opacity() == 0.85 {
+                    0.95
+                } else {
+                    0.85
+                }),
+            ),
+            (
+                "appearance.control_center_solid".into(),
+                boolean_flip("appearance.control_center_solid"),
+            ),
+            (
+                "animation.enabled".into(),
+                boolean_flip("animation.enabled"),
+            ),
+            (
+                "behavior.blur_enabled".into(),
+                boolean_flip("behavior.blur_enabled"),
+            ),
+            (
+                "behavior.shadow_enabled".into(),
+                boolean_flip("behavior.shadow_enabled"),
+            ),
+            (
+                "behavior.border_glow_enabled".into(),
+                boolean_flip("behavior.border_glow_enabled"),
+            ),
+        ];
+        let (current, preview) =
+            ThemePreview::stage(None, baseline.clone(), &changes, None).unwrap();
+        assert_eq!(preview.changed_group_count(), 7);
+        let restore = preview.rollback_changes(&current).unwrap();
+        let (restored, reverted) =
+            ThemePreview::stage(Some(&preview), current, &restore, None).unwrap();
+        assert_eq!(reverted.changed_group_count(), 0);
+        assert!(reverted.owns(&restored));
+        assert!(!reverted.rollback_changes(&restored).unwrap().is_empty());
+    }
+
     #[test]
     fn extra_large_font_preset_reaches_the_supported_rendering_limit() {
         let changes = changes_for_choice("@font:20").unwrap();
@@ -280,7 +498,7 @@ mod tests {
         )
         .unwrap();
         let (second, preview) = ThemePreview::stage(
-            Some(preview),
+            Some(&preview),
             first,
             &changes_for_choice("@font:18").unwrap(),
             None,

@@ -821,6 +821,20 @@ pub(crate) fn render_ui_text_to_rgba_at_scale(
     output_scale: f32,
     fg: [u8; 4],
 ) -> (Vec<u8>, u32, u32) {
+    render_ui_rows(text, font_description, pixel_size, output_scale, fg, 0.0)
+}
+
+/// Increase the line box without scaling glyphs or changing horizontal
+/// metrics. The compositor recovers this same pitch from the bitmap for
+/// pointer targets, icons, sliders and fractional scrolling.
+pub(crate) fn render_ui_rows(
+    text: &str,
+    font_description: &str,
+    pixel_size: f32,
+    output_scale: f32,
+    fg: [u8; 4],
+    min_pitch: f32,
+) -> (Vec<u8>, u32, u32) {
     if !output_scale.is_finite() || !(1.0..=4.0).contains(&output_scale) {
         return (Vec::new(), 0, 0);
     }
@@ -838,10 +852,17 @@ pub(crate) fn render_ui_text_to_rgba_at_scale(
     // glyph, so rows stay on the same baseline whatever script they mix.
     let scaled = font.as_scaled(pixel_size);
     let ascent = scaled.ascent();
-    let line_height = (ascent - scaled.descent() + scaled.line_gap())
+    let natural = (ascent - scaled.descent() + scaled.line_gap())
         .ceil()
         .max(1.0);
-    let lines: Vec<&str> = text.lines().collect();
+    let line_height = natural.max(min_pitch.round());
+    let leading = ((line_height - natural) * 0.5).floor();
+    // A trailing empty list entry still occupies a complete hit target.
+    let lines: Vec<&str> = if min_pitch > 0.0 {
+        text.split('\n').collect()
+    } else {
+        text.lines().collect()
+    };
     let mut fonts: Vec<FontArc> = Vec::with_capacity(2);
     let mut sources: Vec<GlyphSource> = Vec::with_capacity(2);
     let mut budget = FontLookupBudget::new();
@@ -881,7 +902,7 @@ pub(crate) fn render_ui_text_to_rgba_at_scale(
     };
     let mut pixels = vec![0u8; texture_len];
     for (line_index, line) in resolved.iter().enumerate() {
-        let baseline = 2.0 + ascent + line_index as f32 * line_height;
+        let baseline = 2.0 + leading + ascent + line_index as f32 * line_height;
         let mut x = 2.0;
         let mut previous = None;
         for &(font_index, id) in &line.glyphs {

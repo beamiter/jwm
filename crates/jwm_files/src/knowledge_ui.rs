@@ -2444,8 +2444,7 @@ impl View {
     }
 
     fn register_workspace_actions(self: &Rc<Self>, window: &gtk::ApplicationWindow) {
-        type WorkspaceAction = Box<dyn Fn(&Rc<View>)>;
-        let bind = |name: &str, f: WorkspaceAction| {
+        let bind = |name: &str, f: fn(&Rc<Self>)| {
             let action = gio::SimpleAction::new(name, None);
             let weak = Rc::downgrade(self);
             action.connect_activate(move |_, _| {
@@ -2460,70 +2459,43 @@ impl View {
             });
             window.add_action(&action);
         };
-        bind(
-            "knowledge-zen",
-            Box::new(|view| view.layout.toggle_zen_mode()),
-        );
-        bind(
-            "knowledge-sidebar",
-            Box::new(|view| view.layout.toggle_nav_sidebar()),
-        );
-        bind(
-            "knowledge-focus-search",
-            Box::new(|view| {
-                if !view
-                    .unified_sources
-                    .focus_query(view.layout.sources_page().as_deref())
-                {
-                    view.search.focus_query();
-                }
-            }),
-        );
-        bind(
-            "knowledge-toggle-browse",
-            Box::new(|view| view.set_browse_mode(!view.search.is_browse_active())),
-        );
-        bind(
-            "knowledge-prev-doc",
-            Box::new(|view| view.step_knowledge_document(false)),
-        );
-        bind(
-            "knowledge-next-doc",
-            Box::new(|view| view.step_knowledge_document(true)),
-        );
-        bind(
-            "knowledge-capture-excerpt",
-            Box::new(|view| {
-                if view.capture.is_sensitive() {
-                    view.capture.emit_clicked();
-                }
-            }),
-        );
-        bind(
-            "knowledge-ask-ai",
-            Box::new(|view| view.search.trigger_answer()),
-        );
-        bind(
-            "knowledge-rebuild-index",
-            Box::new(|view| view.rebuild_search_index()),
-        );
-        bind(
-            "knowledge-history",
-            Box::new(|view| {
-                if view.history.is_sensitive() {
-                    view.history.emit_clicked();
-                }
-            }),
-        );
-        bind("knowledge-graph", Box::new(graph::open));
-        bind(
-            "knowledge-ai-settings",
-            Box::new(|view| {
-                if let Some(parent) = view.reader.root().and_downcast::<gtk::Window>() {
-                    ai_config::open_dialog(&parent);
-                }
-            }),
-        );
+        bind("knowledge-zen", |view| view.layout.toggle_zen_mode());
+        bind("knowledge-sidebar", |view| view.layout.toggle_nav_sidebar());
+        bind("knowledge-focus-search", |view| {
+            if !view
+                .unified_sources
+                .focus_query(view.layout.sources_page().as_deref())
+            {
+                view.search.focus_query();
+            }
+        });
+        bind("knowledge-toggle-browse", |view| {
+            view.set_browse_mode(!view.search.is_browse_active())
+        });
+        bind("knowledge-prev-doc", |view| {
+            view.step_knowledge_document(false)
+        });
+        bind("knowledge-next-doc", |view| {
+            view.step_knowledge_document(true)
+        });
+        bind("knowledge-capture-excerpt", |view| {
+            if view.capture.is_sensitive() {
+                view.capture.emit_clicked();
+            }
+        });
+        bind("knowledge-ask-ai", |view| view.search.trigger_answer());
+        bind("knowledge-rebuild-index", Self::rebuild_search_index);
+        bind("knowledge-history", |view| {
+            if view.history.is_sensitive() {
+                view.history.emit_clicked();
+            }
+        });
+        bind("knowledge-graph", graph::open);
+        bind("knowledge-ai-settings", |view| {
+            if let Some(parent) = view.reader.root().and_downcast::<gtk::Window>() {
+                ai_config::open_dialog(&parent);
+            }
+        });
         let open_doc = gio::SimpleAction::new("knowledge-open-doc", Some(glib::VariantTy::STRING));
         let weak = Rc::downgrade(self);
         open_doc.connect_activate(move |_, param| {
@@ -2701,61 +2673,7 @@ fn build_knowledge_view_menu() -> gtk::MenuButton {
     container.set_margin_start(6);
     container.set_margin_end(6);
 
-    let density_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    density_row.add_css_class("jwm-view-popover-section");
-    let density_label = gtk::Label::new(Some("界面密度"));
-    density_label.add_css_class("dim-label");
-    density_label.set_xalign(0.0);
-    density_label.set_hexpand(true);
-    let density_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    density_group.add_css_class("jwm-segmented-control");
-    let mut density_leader: Option<gtk::ToggleButton> = None;
-    let active_density = crate::browser_chrome::current_density();
-    for (variant, key, title) in crate::browser_chrome::UiDensity::ALL {
-        let btn = gtk::ToggleButton::with_label(title);
-        btn.set_action_name(Some("win.ui-density"));
-        btn.set_action_target_value(Some(&key.to_variant()));
-        if let Some(leader) = &density_leader {
-            btn.set_group(Some(leader));
-        } else {
-            density_leader = Some(btn.clone());
-        }
-        if variant == active_density {
-            btn.set_active(true);
-        }
-        density_group.append(&btn);
-    }
-    density_row.append(&density_label);
-    density_row.append(&density_group);
-    container.append(&density_row);
-
-    let scheme_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    scheme_row.add_css_class("jwm-view-popover-section");
-    let scheme_label = gtk::Label::new(Some("外观主题"));
-    scheme_label.add_css_class("dim-label");
-    scheme_label.set_xalign(0.0);
-    scheme_label.set_hexpand(true);
-    let scheme_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    scheme_group.add_css_class("jwm-segmented-control");
-    let mut scheme_leader: Option<gtk::ToggleButton> = None;
-    let active_scheme = crate::browser_chrome::current_color_scheme();
-    for (variant, key, title) in crate::browser_chrome::ColorScheme::ALL {
-        let btn = gtk::ToggleButton::with_label(title);
-        btn.set_action_name(Some("win.color-scheme"));
-        btn.set_action_target_value(Some(&key.to_variant()));
-        if let Some(leader) = &scheme_leader {
-            btn.set_group(Some(leader));
-        } else {
-            scheme_leader = Some(btn.clone());
-        }
-        if variant == active_scheme {
-            btn.set_active(true);
-        }
-        scheme_group.append(&btn);
-    }
-    scheme_row.append(&scheme_label);
-    scheme_row.append(&scheme_group);
-    container.append(&scheme_row);
+    crate::browser_chrome::append_appearance_controls(&container, "jwm-knowledge");
 
     let menu = gio::Menu::new();
     let custom = gio::MenuItem::new(None, None);
@@ -2787,7 +2705,7 @@ fn build_knowledge_view_menu() -> gtk::MenuButton {
     tools_section.append(Some("快捷键一览（F1）"), Some("win.show-shortcuts"));
     menu.append_section(None, &tools_section);
 
-    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    let popover = jwm_content_ui::menu::from_model(Some(&menu));
     assert!(popover.add_child(&container, "kb-appearance"));
     let button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")

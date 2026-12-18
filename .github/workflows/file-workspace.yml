@@ -18,6 +18,7 @@ on:
       - '.cargo/config.toml'
       - 'scripts/ci-install-deps.sh'
       - 'crates/jwm_content_core/**'
+      - 'crates/jwm_content_ui/**'
       - 'crates/jwm_content_image/**'
       - 'crates/jwm_content_index/**'
       - 'crates/jwm_apps/src/viewer.rs'
@@ -489,6 +490,19 @@ jobs:
               test_name=ui_upgrade_acceptance::native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane_and_task_center
               cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
               cargo test --locked "$test_name" -- --exact --ignored --nocapture
+            '
+      - name: Verify local model settings without contacting a model service
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GSETTINGS_BACKEND=memory \
+            dbus-run-session -- xvfb-run -a bash -euc '
+              export JWM_AI_SETTINGS_TEST_DISPLAY="$DISPLAY"
+              export JWM_AI_SETTINGS_TEST_ROOT="${TMPDIR:-/tmp}/jwm-ai-settings-$$"
+              export XDG_CONFIG_HOME="$JWM_AI_SETTINGS_TEST_ROOT"
+              test_name=knowledge_ui::ai_config::native_tests::native_ai_settings_validate_reset_cancel_and_save_without_scanning
+              cargo test --locked --bin jwm-files -- --list --ignored | grep -Fx "$test_name: test"
+              cargo test --locked --bin jwm-files "$test_name" -- --exact --ignored --nocapture
             '
       - name: Verify Ctrl-wheel resizes actual grid icons under private X11
         working-directory: crates/jwm_files

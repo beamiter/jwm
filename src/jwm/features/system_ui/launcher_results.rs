@@ -189,6 +189,7 @@ impl SystemUiState {
                     aliases: &entry.aliases,
                     sort_key: &entry.sort_key,
                     usage: usage.score(&entry.name, now),
+                    desktop: entry.desktop_id.is_some(),
                 })
                 .collect::<Vec<_>>()
         } else {

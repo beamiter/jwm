@@ -128,7 +128,7 @@ impl Context {
         let popup = current
             .borrow_mut()
             .get_or_insert_with(|| {
-                let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+                let popup = jwm_content_ui::menu::from_model(None::<&gio::Menu>);
                 popup.set_widget_name("jwm-files-tab-menu");
                 popup.set_parent(button);
                 self.popups.borrow_mut().push(popup.downgrade());

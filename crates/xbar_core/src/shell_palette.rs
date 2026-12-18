@@ -116,7 +116,7 @@ impl ShellPalette {
             accent: self.accent,
             focus: self.selection,
             warning: [0.98, 0.75, 0.29, 1.0],
-            radius: 14.0,
+            radius: crate::components::BUTTON_RADIUS,
             spacing: 12.0,
             density: 1.0,
             motion_ms: 160,

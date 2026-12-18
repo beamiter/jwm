@@ -42,6 +42,8 @@ pub(crate) mod eva_overlay;
 pub(crate) mod minimized_thumbnail;
 pub(crate) mod osd;
 pub mod page_curl;
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+pub(crate) mod panel_text;
 #[cfg(feature = "x11-backends")]
 pub(crate) mod panorama;
 pub(crate) mod prism;

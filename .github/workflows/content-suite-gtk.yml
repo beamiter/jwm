@@ -84,6 +84,7 @@ jobs:
           cargo fmt --manifest-path crates/jwm_video/Cargo.toml -- --check
           cargo fmt --manifest-path crates/jwm_content_recent/Cargo.toml -- --check
           cargo fmt --manifest-path crates/jwm_content_ui/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path crates/jwm_content_ui/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path crates/jwm_music/Cargo.toml --all-targets --features gtk-app -- -D warnings
           cargo clippy --locked --manifest-path crates/jwm_mpris/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path crates/jwm_video/Cargo.toml --all-targets -- -D warnings
@@ -99,6 +100,11 @@ jobs:
           gst-inspect-1.0 glsinkbin >/dev/null
           cargo test --locked --manifest-path crates/jwm_mpris/Cargo.toml
           cargo test --locked --manifest-path crates/jwm_content_core/Cargo.toml
+      - name: Check shared GTK menus, forms and command palette on private X11
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none G_DEBUG=fatal-criticals \
+            dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_content_ui/Cargo.toml \
+            --lib -- --include-ignored --test-threads=1
       - name: Build Video GTK binary
         id: video-build
         run: cargo build --locked --manifest-path crates/jwm_video/Cargo.toml --bin jwm-video

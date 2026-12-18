@@ -5,6 +5,7 @@
 ## Design
 
 <!-- Explain the chosen approach, important alternatives, and compatibility implications. -->
+<!-- For UI changes, name the shared component you reused or extended and any behavior specific to this surface. -->
 
 ## Validation
 

@@ -17,4 +17,5 @@ xbar_core = { path = "../..", default-features = false, features = [
     "config-toml",
     "transport-shared",
     "glass",
+    "theme-ipc",
 ] }

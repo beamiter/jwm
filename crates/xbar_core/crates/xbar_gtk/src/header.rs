@@ -3,7 +3,7 @@
 //! Pictures; no Cairo screenshot replaces the GTK frontend.
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use xbar_core::presentation::{
@@ -50,6 +50,10 @@ struct State {
     font: gtk4::pango::FontDescription,
     opacity: Option<f64>,
     translucent: bool,
+    theme_watcher: xbar_core::theme_inheritance::ThemeWatcher,
+    semantic_theme: Option<xbar_core::theme_inheritance::ThemeUpdate>,
+    last_theme_refresh: Instant,
+    inherited_font_base: Option<(xbar_core::presentation::PresentationConfig, String)>,
 }
 
 pub(crate) struct HeaderSurface(Rc<RefCell<State>>);
@@ -89,6 +93,12 @@ impl HeaderSurface {
             font: theme.pill_style.font.clone(),
             opacity: theme.background_opacity,
             translucent: theme.translucent,
+            theme_watcher: xbar_core::theme_inheritance::ThemeWatcher::start(
+                theme.theme_override.clone(),
+            ),
+            semantic_theme: None,
+            last_theme_refresh: Instant::now(),
+            inherited_font_base: theme.inherited_font_base.clone(),
         }));
         let motion = gtk4::EventControllerMotion::new();
         motion.connect_motion({
@@ -233,11 +243,13 @@ impl HeaderSurface {
                     return gtk4::glib::ControlFlow::Break;
                 };
                 let mut state = state.borrow_mut();
+                let theme_changed = state.refresh_theme();
                 let size = state.size();
-                if state
-                    .scene
-                    .as_ref()
-                    .is_none_or(|scene| scene.viewport != size)
+                if theme_changed
+                    || state
+                        .scene
+                        .as_ref()
+                        .is_none_or(|scene| scene.viewport != size)
                 {
                     state.render();
                 }
@@ -272,6 +284,45 @@ impl HeaderSurface {
 }
 
 impl State {
+    fn refresh_theme(&mut self) -> bool {
+        if self.last_theme_refresh.elapsed() >= Duration::from_secs(1) {
+            self.theme_watcher.request_refresh();
+            self.last_theme_refresh = Instant::now();
+        }
+        if let Some(update) = self.theme_watcher.take() {
+            let previous = self
+                .semantic_theme
+                .as_ref()
+                .and_then(|theme| theme.font.as_deref());
+            if let Some((base, original)) = &self.inherited_font_base
+                && previous != update.font.as_deref()
+            {
+                let mut presentation = base.clone();
+                let description = update.font.as_deref().unwrap_or(original);
+                if update.font.is_some() {
+                    let (_, points) = xbar_core::theme_inheritance::font_spec(description);
+                    presentation.font_size *= points / 11.0;
+                }
+                super::fit_header_font(description, &mut presentation);
+                let font = super::pill_font(description, presentation.font_size);
+                self.font = font.clone();
+                self.engine = LayoutEngine::new(
+                    presentation,
+                    Measure {
+                        probe: gtk4::Label::new(None),
+                        font,
+                    },
+                );
+                self.scene = None;
+            }
+            log::info!("inherited appearance: {}", update.name);
+            self.semantic_theme = Some(update);
+            true
+        } else {
+            false
+        }
+    }
+
     fn size(&self) -> Size {
         Size::new(
             self.root.width().max(1) as f32,
@@ -287,15 +338,29 @@ impl State {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return;
         };
-        let mut scene = self
-            .engine
-            .build(snapshot.view(), self.size(), &self.interaction);
         let opacity = xbar_core::background::bar_background_opacity(
             snapshot.blur_status_bar,
             self.opacity,
             self.translucent,
         );
-        scene.adapt_text_to_background(snapshot.theme, snapshot.wallpaper_luminance, opacity);
+        let semantic = self.semantic_theme.as_ref().filter(|_| opacity >= 0.1);
+        let mut view = snapshot.view();
+        if let Some(theme) = semantic {
+            let surface = theme.tokens.surface;
+            let text = theme.tokens.text;
+            let luminance = |rgb: [f32; 4]| rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+            view.theme = if luminance(surface) < luminance(text) {
+                xbar_core::ThemeMode::Dark
+            } else {
+                xbar_core::ThemeMode::Light
+            };
+        }
+        let mut scene = self.engine.build(view, self.size(), &self.interaction);
+        if let Some(theme) = semantic {
+            scene.adapt_semantic_tokens(view.theme, theme.tokens);
+        } else {
+            scene.adapt_text_to_background(view.theme, snapshot.wallpaper_luminance, opacity);
+        }
         if let Some(transport) = &self.transport {
             transport.report_header(snapshot.view(), &scene);
         }
@@ -413,6 +478,8 @@ impl State {
             );
             self.root.put(&widget, bounds.x as f64, bounds.y as f64);
         }
+        let presentation =
+            xbar_core::controls::PresentationProjector::project(view, self.engine.config());
         for hit in &scene.hits {
             let (button, binding) =
                 if let Some(index) = retained.iter().position(|(id, _, _)| *id == hit.id) {
@@ -432,6 +499,7 @@ impl State {
                 };
             binding.set(hit.primary);
             button.set_can_focus(hit.primary.is_some());
+            button.set_cursor_from_name(hit.primary.is_some().then_some("pointer"));
             let label = scene
                 .nodes_for(hit.id)
                 .filter_map(|node| {
@@ -443,8 +511,19 @@ impl State {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            button.set_tooltip_text(Some(&label));
-            button.update_property(&[gtk4::accessible::Property::Label(&label)]);
+            let control = presentation
+                .tags
+                .iter()
+                .chain(std::iter::once(&presentation.layout_button))
+                .chain(presentation.layout_choices.iter())
+                .chain(presentation.client_name.iter())
+                .chain(presentation.status.iter())
+                .find(|control| control.id == hit.id);
+            let tooltip = control.map_or_else(|| label.clone(), |control| control.tooltip_text());
+            let accessible_label =
+                control.map_or_else(|| label.clone(), |control| control.accessible_label());
+            button.set_tooltip_text(Some(&tooltip));
+            button.update_property(&[gtk4::accessible::Property::Label(&accessible_label)]);
             button.set_size_request(
                 hit.bounds.width.ceil() as i32,
                 hit.bounds.height.ceil() as i32,

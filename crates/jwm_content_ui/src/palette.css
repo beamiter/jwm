@@ -1,0 +1,95 @@
+/* Local to the command palette. Use the active GTK theme in every host. */
+.jwm-command-palette {
+    background-color: mix(@theme_bg_color, @theme_base_color, 0.32);
+}
+.jwm-command-palette .jwm-palette-body {
+    padding: 14px 16px 12px;
+}
+.jwm-command-palette .jwm-palette-title {
+    font-weight: 600;
+    margin-left: 4px;
+}
+.jwm-command-palette .jwm-palette-count,
+.jwm-command-palette .jwm-palette-subtitle,
+.jwm-command-palette .jwm-palette-footer {
+    font-size: 0.9em;
+    color: alpha(@theme_fg_color, 0.78);
+}
+.jwm-command-palette .jwm-palette-count {
+    margin-right: 4px;
+}
+.jwm-command-palette .jwm-palette-search {
+    min-height: 38px;
+    font-size: 1.08em;
+    border-radius: 12px;
+    padding: 3px 12px;
+    background-color: @theme_base_color;
+    border: 1px solid alpha(@theme_fg_color, 0.16);
+    box-shadow: 0 2px 5px alpha(black, 0.04);
+    transition: box-shadow 130ms ease-out, border-color 130ms ease-out;
+}
+.jwm-command-palette .jwm-palette-search:focus-within {
+    border-color: @theme_selected_bg_color;
+    box-shadow: 0 0 0 3px alpha(@theme_selected_bg_color, 0.14);
+}
+.jwm-command-palette .jwm-palette-list {
+    background-color: transparent;
+    color: @theme_fg_color;
+}
+.jwm-command-palette .jwm-palette-list > row {
+    min-height: 24px;
+    border-radius: 9px;
+    padding: 8px 12px;
+    margin: 1px 0;
+    transition: background-color 100ms ease-out;
+}
+.jwm-command-palette.jwm-density-compact .jwm-palette-list > row {
+    min-height: 20px;
+    padding: 5px 10px;
+}
+.jwm-command-palette.jwm-density-spacious .jwm-palette-list > row {
+    padding: 11px 14px;
+}
+.jwm-command-palette .jwm-palette-list > row:hover {
+    background-color: alpha(@theme_fg_color, 0.07);
+}
+.jwm-command-palette .jwm-palette-list > row:selected {
+    background-color: alpha(@theme_selected_bg_color, 0.15);
+    color: @theme_fg_color;
+    box-shadow: inset 3px 0 0 @theme_selected_bg_color,
+                inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.22);
+}
+.jwm-command-palette .jwm-palette-list > row:active {
+    background-color: alpha(@theme_selected_bg_color, 0.24);
+}
+.jwm-command-palette .jwm-palette-icon {
+    color: alpha(@theme_fg_color, 0.75);
+}
+.jwm-command-palette row:selected .jwm-palette-icon {
+    color: mix(@theme_fg_color, @theme_selected_bg_color, 0.62);
+}
+.jwm-command-palette .jwm-palette-badge {
+    font-size: 0.82em;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 99px;
+}
+.jwm-command-palette .jwm-keycap {
+    font-family: monospace;
+    font-size: 0.9em;
+    font-weight: 600;
+    padding: 2px 7px 3px;
+    border-radius: 6px;
+    background-color: @theme_base_color;
+    color: alpha(@theme_fg_color, 0.88);
+    box-shadow: inset 0 0 0 1px alpha(@theme_fg_color, 0.15),
+                inset 0 -2px 0 alpha(@theme_fg_color, 0.09);
+}
+.jwm-command-palette .jwm-palette-footer {
+    padding: 10px 4px 0;
+    border-top: 1px solid alpha(@theme_fg_color, 0.12);
+}
+.jwm-command-palette .jwm-palette-empty {
+    margin: 32px 8px;
+    color: alpha(@theme_fg_color, 0.8);
+}

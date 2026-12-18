@@ -1937,6 +1937,13 @@ impl Jwm {
                         let _ = self.features.system_ui.seek_scroll(t);
                         self.sync_system_ui(backend);
                     }
+                    SystemUiHitTarget::PreviewAction(action) => {
+                        self.finish_appearance_preview(backend, action);
+                    }
+                    SystemUiHitTarget::QueryClear => {
+                        self.clear_system_ui_query();
+                        self.sync_system_ui(backend);
+                    }
                     SystemUiHitTarget::Query => {
                         self.arm_system_ui_query_replace();
                         if self.system_ui_query_replace {
@@ -5092,6 +5099,19 @@ mod tests {
             jwm.features.system_ui.is_clipboard_picker(),
             "the search field does not dismiss the picker"
         );
+
+        backend.system_ui_hit = SystemUiHitTarget::QueryClear;
+        <Jwm as WMController>::on_button_press(
+            &mut jwm,
+            &mut backend,
+            HitTarget::Background { output: None },
+            0,
+            1,
+            0,
+        );
+        assert!(!jwm.features.system_ui.has_search_query());
+        assert!(!jwm.system_ui_query_replace);
+        assert!(jwm.features.system_ui.is_clipboard_picker());
     }
 
     fn wifi_row(ssid: &str) -> crate::jwm::features::WifiNetwork {

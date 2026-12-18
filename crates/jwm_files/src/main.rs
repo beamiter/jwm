@@ -56,6 +56,7 @@ mod inspector_ui;
 mod knowledge_ui;
 mod listing_preview;
 mod move_intent_ui;
+mod name_form;
 mod native_path;
 mod navigation;
 mod navigation_history;
@@ -557,6 +558,7 @@ enum MutationOutcome {
 enum Mutation {
     NewFolder,
     NewFile,
+    NewSymlink(OsString),
     Rename {
         source: OsString,
         identity: FileIdentity,
@@ -751,6 +753,7 @@ impl Mutation {
         match self {
             Self::NewFolder => "创建文件夹",
             Self::NewFile => "创建文件",
+            Self::NewSymlink(_) => "创建符号链接",
             Self::Rename { .. } => "重命名",
         }
     }
@@ -759,6 +762,7 @@ impl Mutation {
         match self {
             Self::NewFolder => "JWM Files · New Folder",
             Self::NewFile => "JWM Files · New File",
+            Self::NewSymlink(_) => "JWM Files · New Symlink",
             Self::Rename { .. } => "JWM Files · Rename",
         }
     }
@@ -767,6 +771,7 @@ impl Mutation {
         match self {
             Self::NewFolder => "输入新文件夹名称",
             Self::NewFile => "输入新文件名称（例如 notes.txt）",
+            Self::NewSymlink(_) => "输入新符号链接名称",
             Self::Rename { .. } => "输入新名称",
         }
     }
@@ -783,6 +788,13 @@ impl Mutation {
                 create_node(operations, parent, path, name, CreatedNodeKind::Directory)
             }
             Self::NewFile => create_node(operations, parent, path, name, CreatedNodeKind::File),
+            Self::NewSymlink(target) => create_node(
+                operations,
+                parent,
+                path,
+                name,
+                CreatedNodeKind::Symlink(target),
+            ),
             Self::Rename {
                 source,
                 identity,
@@ -934,111 +946,17 @@ fn show_name_dialog(
             browser.show_hidden,
         )
     };
-    let dialog = gtk::Dialog::builder()
-        .title(mutation.title())
-        .transient_for(window)
-        .modal(true)
-        .default_width(420)
-        .build();
-    dialog.add_css_class("jwm-browser");
-    dialog.add_button("取消", gtk::ResponseType::Cancel);
-    let accept = dialog.add_button(mutation.operation(), gtk::ResponseType::Accept);
-    accept.add_css_class("suggested-action");
-    dialog.set_default_response(gtk::ResponseType::Accept);
-    let content = dialog.content_area();
-    content.set_margin_start(18);
-    content.set_margin_end(18);
-    content.set_margin_top(14);
-    content.set_margin_bottom(14);
-    content.set_spacing(10);
-    let where_label = gtk::Label::new(Some(&format!(
-        "位置：{}",
-        jwm_file_core::display_native_name(path.as_os_str())
-    )));
-    where_label.add_css_class("dim-label");
-    where_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    where_label.set_xalign(0.0);
-    content.append(&where_label);
-    let name = gtk::Entry::builder()
-        .placeholder_text(mutation.placeholder())
-        .activates_default(true)
-        .build();
-    let mut selection_end = -1;
-    let rename_source = if let Mutation::Rename { source, kind, .. } = &mutation {
-        if let Some(initial) = source.to_str() {
-            name.set_text(initial);
-            selection_end = rename_selection_end(initial, *kind);
-        } else {
-            let original = gtk::Label::new(Some(&format!(
-                "原名：{}",
-                jwm_file_core::display_native_name(source)
-            )));
-            original.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            original.set_xalign(0.0);
-            content.append(&original);
-        }
-        Some(source.clone())
-    } else {
-        None
-    };
-    content.append(&name);
-    let hint = gtk::Label::new(None);
-    hint.set_widget_name("jwm-files-name-hint");
-    hint.set_xalign(0.0);
-    hint.set_wrap(true);
-    hint.add_css_class("jwm-dialog-hint");
-    hint.set_visible(false);
-    content.append(&hint);
-    {
-        let hint = hint.downgrade();
-        let existing_names = Rc::new(existing_names);
-        name.connect_changed(move |entry| {
-            let Some(hint) = hint.upgrade() else { return };
-            let text = entry.text();
-            let raw = text.as_str();
-            let os = std::ffi::OsStr::new(raw);
-            let (message, class) = if raw.is_empty() {
-                (None, None)
-            } else if raw == "." || raw == ".." || raw.contains('/') || raw.contains('\0') {
-                (
-                    Some("名称不能包含 /，也不能为 . 或 .."),
-                    Some("jwm-hint-error"),
-                )
-            } else if existing_names.contains(os) && rename_source.as_deref() != Some(os) {
-                (
-                    Some("当前目录已有同名项目，提交不会覆盖。"),
-                    Some("jwm-hint-warning"),
-                )
-            } else if raw.starts_with('.') && !show_hidden {
-                (
-                    Some("以 . 开头的名称为隐藏项目，创建后会自动显示隐藏项。"),
-                    None,
-                )
-            } else {
-                (None, None)
-            };
-            hint.remove_css_class("jwm-hint-error");
-            hint.remove_css_class("jwm-hint-warning");
-            if let Some(class) = class {
-                hint.add_css_class(class);
-            }
-            hint.set_text(message.unwrap_or(""));
-            hint.set_visible(message.is_some());
-        });
-    }
+    let form = name_form::NameForm::new(window, &mutation, &path, existing_names, show_hidden);
     let (state, status) = (state.clone(), status.clone());
-    let name_for_response = name.clone();
-    dialog.connect_response(move |dialog, decision| {
-        let value = OsString::from(name_for_response.text().as_str());
-        dialog.destroy();
+    form.present(mutation, move |result| {
         {
             let mut browser = state.borrow_mut();
             browser.dialog_open = false;
             browser.wake.signal();
         }
-        if decision != gtk::ResponseType::Accept {
+        let Some((mutation, value)) = result else {
             return;
-        }
+        };
         let mut browser = state.borrow_mut();
         if browser.mutation.is_some()
             || browser.pending.is_some()
@@ -1054,7 +972,6 @@ fn show_name_dialog(
         let (send, reply) = mpsc::sync_channel(1);
         let target = parent.clone();
         let original_path = path.clone();
-        let action = mutation.clone();
         let operation = mutation.operation();
         let operations = browser.copy_operations.clone();
         let wake = browser.wake.clone();
@@ -1063,7 +980,7 @@ fn show_name_dialog(
             .spawn(move || {
                 let _notify = SignalOnDrop(wake);
                 let send = send;
-                let _ = send.send(action.apply(&operations, &target, &original_path, &value));
+                let _ = send.send(mutation.apply(&operations, &target, &original_path, &value));
             }) {
             Ok(_) => {
                 browser.mutation = Some(MutationWork {
@@ -1078,205 +995,6 @@ fn show_name_dialog(
             Err(error) => status.set_text(&format!("无法启动{operation}：{error}")),
         }
     });
-    dialog.present();
-    name.grab_focus();
-    name.select_region(0, selection_end);
-}
-
-fn show_symlink_dialog(
-    window: &gtk::ApplicationWindow,
-    state: &Shared,
-    status: &gtk::Label,
-    prefill_target: Option<OsString>,
-) {
-    let (path, parent, existing_names, show_hidden) = {
-        let mut browser = state.borrow_mut();
-        if browser.mutation.is_some() || browser.dialog_open {
-            status.set_text("正在处理文件，请稍候。");
-            return;
-        }
-        let Some(parent) = browser.parent.clone().filter(|_| browser.pending.is_none()) else {
-            status.set_text("请先打开一个可读目录。");
-            return;
-        };
-        if let Some(activation) = browser.activation.take() {
-            activation.cancel.cancel();
-        }
-        browser.dialog_open = true;
-        let existing: std::collections::HashSet<OsString> = browser
-            .full_entries()
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect();
-        (
-            browser.path().clone(),
-            parent,
-            existing,
-            browser.show_hidden,
-        )
-    };
-    let dialog = gtk::Dialog::builder()
-        .title("JWM Files · New Symlink")
-        .transient_for(window)
-        .modal(true)
-        .default_width(460)
-        .build();
-    dialog.add_css_class("jwm-browser");
-    dialog.add_button("取消", gtk::ResponseType::Cancel);
-    let accept = dialog.add_button("创建符号链接", gtk::ResponseType::Accept);
-    accept.add_css_class("suggested-action");
-    dialog.set_default_response(gtk::ResponseType::Accept);
-    let content = dialog.content_area();
-    content.set_margin_start(18);
-    content.set_margin_end(18);
-    content.set_margin_top(14);
-    content.set_margin_bottom(14);
-    content.set_spacing(10);
-
-    let where_label = gtk::Label::new(Some(&format!(
-        "位置：{}",
-        jwm_file_core::display_native_name(path.as_os_str())
-    )));
-    where_label.add_css_class("dim-label");
-    where_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    where_label.set_xalign(0.0);
-    content.append(&where_label);
-
-    let name_caption = gtk::Label::new(Some("链接名称"));
-    name_caption.set_xalign(0.0);
-    name_caption.add_css_class("heading");
-    content.append(&name_caption);
-    let name = gtk::Entry::builder()
-        .placeholder_text("输入新符号链接名称")
-        .activates_default(true)
-        .build();
-    name.set_widget_name("jwm-files-symlink-name");
-    content.append(&name);
-
-    let target_caption = gtk::Label::new(Some("指向目标（相对路径或绝对路径）"));
-    target_caption.set_xalign(0.0);
-    target_caption.add_css_class("heading");
-    content.append(&target_caption);
-    let target_entry = gtk::Entry::builder()
-        .placeholder_text("例如：../config.toml 或 /usr/bin/env")
-        .activates_default(true)
-        .build();
-    target_entry.set_widget_name("jwm-files-symlink-target");
-    if let Some(ref prefill) = prefill_target
-        && let Some(text) = prefill.to_str()
-    {
-        target_entry.set_text(text);
-        let suggested = format!("{text} (link)");
-        name.set_text(&suggested);
-    }
-    content.append(&target_entry);
-
-    let hint = gtk::Label::new(None);
-    hint.set_widget_name("jwm-files-name-hint");
-    hint.set_xalign(0.0);
-    hint.set_wrap(true);
-    hint.add_css_class("jwm-dialog-hint");
-    hint.set_visible(false);
-    content.append(&hint);
-    {
-        let hint = hint.downgrade();
-        let existing_names = Rc::new(existing_names);
-        name.connect_changed(move |entry| {
-            let Some(hint) = hint.upgrade() else { return };
-            let text = entry.text();
-            let raw = text.as_str();
-            let os = std::ffi::OsStr::new(raw);
-            let (message, class) = if raw.is_empty() {
-                (None, None)
-            } else if raw == "." || raw == ".." || raw.contains('/') || raw.contains('\0') {
-                (
-                    Some("链接名称不能包含 /，也不能为 . 或 .."),
-                    Some("jwm-hint-error"),
-                )
-            } else if existing_names.contains(os) {
-                (
-                    Some("当前目录已有同名项目，提交不会覆盖。"),
-                    Some("jwm-hint-warning"),
-                )
-            } else if raw.starts_with('.') && !show_hidden {
-                (
-                    Some("以 . 开头的名称为隐藏项目，创建后会自动显示隐藏项。"),
-                    None,
-                )
-            } else {
-                (None, None)
-            };
-            hint.remove_css_class("jwm-hint-error");
-            hint.remove_css_class("jwm-hint-warning");
-            if let Some(class) = class {
-                hint.add_css_class(class);
-            }
-            hint.set_text(message.unwrap_or(""));
-            hint.set_visible(message.is_some());
-        });
-    }
-
-    let (state, status) = (state.clone(), status.clone());
-    let (name_for_response, target_for_response) = (name.clone(), target_entry.clone());
-    dialog.connect_response(move |dialog, decision| {
-        let link_name = OsString::from(name_for_response.text().as_str());
-        let link_target = OsString::from(target_for_response.text().as_str());
-        dialog.destroy();
-        {
-            let mut browser = state.borrow_mut();
-            browser.dialog_open = false;
-            browser.wake.signal();
-        }
-        if decision != gtk::ResponseType::Accept {
-            return;
-        }
-        let mut browser = state.borrow_mut();
-        if browser.mutation.is_some()
-            || browser.pending.is_some()
-            || browser.path() != &path
-            || browser
-                .parent
-                .as_ref()
-                .is_none_or(|current| !Arc::ptr_eq(current, &parent))
-        {
-            status.set_text("目录已变化，未执行文件操作。");
-            return;
-        }
-        let (send, reply) = mpsc::sync_channel(1);
-        let dir = parent.clone();
-        let original_path = path.clone();
-        let operations = browser.copy_operations.clone();
-        let operation = "创建符号链接";
-        let wake = browser.wake.clone();
-        match thread::Builder::new()
-            .name("jwm-file-symlink".into())
-            .spawn(move || {
-                let _notify = SignalOnDrop(wake);
-                let result = create_node(
-                    &operations,
-                    &dir,
-                    &original_path,
-                    &link_name,
-                    CreatedNodeKind::Symlink(&link_target),
-                );
-                let _ = send.send(result);
-            }) {
-            Ok(_) => {
-                browser.mutation = Some(MutationWork {
-                    directory_identity: parent.identity(),
-                    path: path.clone(),
-                    operation,
-                    reply,
-                    copy: None,
-                });
-                status.set_text("正在创建符号链接…");
-            }
-            Err(error) => status.set_text(&format!("无法启动{operation}：{error}")),
-        }
-    });
-    dialog.present();
-    name.grab_focus();
-    name.select_region(0, -1);
 }
 
 fn start_scan(state: &Shared, path: PathBuf, address: &gtk::Entry, status: &gtk::Label) {
@@ -3095,7 +2813,12 @@ fn open_window_for_tabs(
                 } else {
                     None
                 };
-                show_symlink_dialog(&window, &state, &status, prefill);
+                show_name_dialog(
+                    &window,
+                    &state,
+                    &status,
+                    Mutation::NewSymlink(prefill.unwrap_or_default()),
+                );
             }
         });
     }

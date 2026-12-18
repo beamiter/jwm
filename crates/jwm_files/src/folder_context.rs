@@ -17,7 +17,7 @@ fn create_menu(
 ) -> gtk::PopoverMenu {
     let menu = gio::Menu::new();
     let actions = gio::SimpleActionGroup::new();
-    let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+    let popup = jwm_content_ui::menu::from_model(None::<&gio::Menu>);
     popup.set_widget_name("jwm-files-folder-menu");
     popup.set_parent(view);
     let create_section = gio::Menu::new();

@@ -1075,7 +1075,7 @@ impl<C: CompositorConnection> Compositor<C> {
             annotation_line_program,
             annotation_line_uniforms,
             hud_textures: [None; 4],
-            sysui_textures: [None; 4],
+            sysui_textures: [None; crate::backend::compositor_common::panel_text::SLOTS],
             sysui_text_dirty: true,
             toast_stack: Default::default(),
             toast_textures: HashMap::new(),

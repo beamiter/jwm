@@ -1,0 +1,37 @@
+popover.jwm-context-menu > contents {
+  border-radius: 14px;
+  padding: 0;
+}
+.jwm-context-menu button {
+  border-radius: 8px;
+  min-height: 30px;
+  padding: 5px 10px;
+}
+.jwm-context-menu button image {
+  -gtk-icon-size: 16px;
+}
+
+popover.jwm-model-menu > contents {
+  border-radius: 13px;
+  padding: 5px;
+}
+.jwm-model-menu modelbutton {
+  min-height: 26px;
+  padding: 4px 10px;
+  border-radius: 8px;
+}
+.jwm-model-menu modelbutton:hover,
+.jwm-model-menu modelbutton:focus-visible {
+  background-color: alpha(@theme_selected_bg_color, 0.15);
+  color: @theme_fg_color;
+}
+.jwm-model-menu modelbutton:active {
+  background-color: alpha(@theme_selected_bg_color, 0.24);
+}
+.jwm-model-menu modelbutton accelerator {
+  color: alpha(@theme_fg_color, 0.75);
+}
+.jwm-model-menu separator {
+  background-color: alpha(@theme_fg_color, 0.14);
+  margin: 4px 8px;
+}

@@ -20,7 +20,7 @@ fn popup_for(child: &gtk::Widget, current: &RefCell<Option<gtk::PopoverMenu>>) -
     if let Some(popup) = current.borrow().as_ref() {
         return popup.clone();
     }
-    let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+    let popup = jwm_content_ui::menu::from_model(None::<&gio::Menu>);
     popup.set_parent(child);
     popup.set_widget_name("jwm-files-row-menu");
     popup.connect_closed(|popup| {
@@ -614,7 +614,7 @@ pub(crate) fn install_grid(
             let popup = if let Some(popup) = existing {
                 popup
             } else {
-                let popup = gtk::PopoverMenu::from_model(None::<&gio::Menu>);
+                let popup = jwm_content_ui::menu::from_model(None::<&gio::Menu>);
                 popup.set_parent(&host);
                 popup.set_widget_name("jwm-files-row-menu");
                 popup.connect_closed({

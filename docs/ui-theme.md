@@ -243,40 +243,71 @@ config setter:
 jwm-tool msg set_config --args '{"key": "appearance.ui_theme", "value": "glass"}'
 ```
 
-The Shell Hub also has a **Theme** page (`T` from the Hub, or bar parameter
-`6`): it lists the seven known values from `KNOWN_UI_THEMES`, marks the
-current one, and applies the selection — `Enter` / left-click / middle click —
-through the same in-memory `set_config` / `apply_config_changes` path
-Wallpaper uses, then surgically persists `appearance.ui_theme` to the live
-TOML file (comments and other keys are preserved; a missing `[appearance]`
-section or key is inserted).
-The `[appearance]` header is found by name, so a trailing comment, spaces
-inside the brackets or a quoted `["appearance"]` are edited in place. The
-edited text is checked before it is written: if the file uses a shape the
-line edit cannot handle safely — an inline `appearance = { ... }` table or
-dotted `appearance.*` keys — the theme still applies for the session, the
-file is left untouched, and a `Theme: failed to persist` error is logged.
-IPC `set_config` for the same key stays session-only. The Theme page labels
-its global appearance scope and offers three explicit ways to try a choice:
+## Appearance settings
 
-- **Space** previews the selected theme across live consumers without editing
-  the file. The page stays open and shows a Preview badge. Browse and press
-  Space again to compare another theme.
-- **Enter / click** applies and saves the selected theme using the existing
-  surgical edit. A failed save still reports that the choice is session-only.
-- **Ctrl+Enter** keeps the selected theme for this session without writing the
-  file. The next configuration reload or login follows the saved setting.
+Open **Theme** in the Shell Hub with `Alt+F10`, then `T` (bar parameter
+`6`). The Appearance page includes the seven named themes, density, font
+size, surface opacity, Control Center background, motion and effects.
+The Low cost effects preset also switches the theme to Paper. A
+`[current]` badge means every value in that preset matches the live session.
 
-Escape, clicking outside, replacing the page or locking abandons a preview and
-restores its opening theme. A later configuration publication (file reload or
-IPC edit) retires the preview's ownership instead: cancellation never overwrites
-that newer choice, even if it happens to contain the same theme. Unrelated
-configuration values are never restored from an old full snapshot. There are
-no motion/blur rows on this page yet.
+Type to filter, or press `Alt+R` and enter `settings: motion` or
+`设置：字体 18` to open the matching choices directly. For a multiword query
+such as `glass dark`, every word must match the same choice. Clear with
+`Ctrl+U` or the clear button to return to the same choice in the full list.
+`Page Up` and `Page Down` move by the number of visible results.
+
+| Action | Effect |
+| --- | --- |
+| `Space` in an empty field or `Shift+Space` while filtering | Preview the highlighted choice. A plain space between search terms keeps editing the query. |
+| `Enter` or click a named theme | Apply the theme and save it together with any pending previews. |
+| `Enter` or click another preset | Preview that preset. Try several groups together before saving. |
+| **Save all** or `Ctrl+S` | Save only the previewed settings. Moving the highlight alone never adds a setting. |
+| **Keep session** | Keep only the previewed settings until reload or logout. The file stays unchanged. |
+| `Ctrl+Enter` on a choice | Include the highlighted choice and keep the result for this session. |
+| **Revert** or `Esc` | Restore the settings from before the preview. A page opened from the Hub returns there. |
+
+The preview buttons stay below the scrolling list. The same decisions are
+available at the end of the unfiltered list. Clicking outside, replacing
+the page or locking also cancels a preview. A newer live configuration
+from IPC or reload takes priority over an older preview, even if the values
+happen to match.
+
+Saving updates the active backend's global defaults. JWM checks for edits
+to the same keys before writing and preserves unrelated changes, comments
+and explicit frontend overrides in an existing file. A conflict leaves
+the newer file intact and shows an error. IPC `set_config` stays session-only.
 
 Both compositors rebuild the blur chain if the switch needs one, and
 re-rasterize the panel text so the new theme's inks take effect immediately —
 no restart, no relaunch of the overlays.
+
+## Shared controls
+
+The [desktop shell](shared-desktop-shell.md) uses the same button states
+for workspace controls, edge shortcuts and Dock tasks. Press takes precedence
+over hover. A selected button keeps its foreground during interaction, and
+disabled controls ignore hover and press. Keyboard selection in a menu keeps
+its outline when the pointer previews another row.
+
+Search fields show a contextual prompt until typing begins. Clicking the
+trailing × clears the query in place. The icon and its 32-pixel target appear
+together when the field has space. A confirmation prompt takes ownership of
+input and disables this control. Lock and password screens have separate
+input handling.
+
+| Shared implementation | Responsibility |
+| --- | --- |
+| [Shell palette](../crates/xbar_core/src/shell_palette.rs) | Semantic colors, density and appearance snapshots |
+| [Controls](../crates/xbar_core/src/components.rs) | Button states, label contrast, spacing and radii |
+| [Panel text](../src/backend/compositor_common/panel_text.rs) | Title, query, rows, footer and search accessory at the output scale |
+| [Panel geometry](../src/backend/compositor_common/system_ui_panel.rs) | Hit targets, highlights, scrolling, slider and toggle geometry |
+
+At normal density an 18 px font gets a 34 px list row when space allows.
+On short outputs the list reduces extra space around the text first. Icon
+positions and hit testing follow the resulting line height. The extra row
+used for smooth scrolling stays outside the height budget. Changes to
+selection and fractional scrolling reuse the text textures.
 
 ## Where it lives
 

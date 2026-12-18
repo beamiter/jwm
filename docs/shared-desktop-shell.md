@@ -61,11 +61,14 @@ translucent blue wash so their text remains readable. Edge controls distinguish
 hover and press without moving their click targets, and sliders keep a visible
 handle even at zero.
 
-Managed left/right/bottom panels follow the live `appearance.ui_theme` light/dark
-choice, including Theme menu changes, on the existing refresh cycle (within
-about one second). They no longer override it with the standalone `XBAR_CONFIG`
-theme. The selected primary bar retains its own toolkit/theme configuration.
-Alternate compositor themes retain their configured accent colors.
+The default Relm header, GTK header and shared edge panels follow live
+`appearance.ui_theme` changes, including Theme menu previews. Updates normally
+arrive within a second. Explicit local overrides are described under
+[semantic appearance](#semantic-appearance-and-agent-activity). Transparent
+headers still choose readable text against the wallpaper. Changing the
+global font remeasures the header inside its reserved height and updates the
+reported workspace targets. The control labels expose their actions and
+workspace state to tooltips and accessibility clients.
 
 Top bars share the `tao_glow_bar` header profile with a launcher, nine numbered
 workspaces, a centered client title and compact status indicators. The numbers
@@ -227,7 +230,7 @@ pointer interaction and does not advertise this native keyboard capability.
 
 ### Semantic appearance and Agent activity
 
-The optional Xilem header and shared sidebars inherit all seven named desktop
+The Relm, GTK and Xilem headers and shared sidebars inherit all seven named desktop
 palettes through bounded `get_ui_theme` snapshots. Socket work runs on a worker;
 render/input threads take the latest validated snapshot without waiting. Missing
 or incompatible replies retain the last valid appearance. Font family/size and

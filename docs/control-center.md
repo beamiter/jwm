@@ -31,13 +31,13 @@ The first section routes to the shell's pages:
 | `R` | [Remote Control](remote-control.md#remote-control-hub) | saved and recently seen computers |
 
 Shell section order is Applications → Notifications → Clipboard (optional) →
-Calendar → Wallpaper → Theme → Remote Control. Theme lists the seven known
-`appearance.ui_theme` values; `Enter` / left-click / middle click applies
-through the same in-memory `set_config` path Wallpaper uses, then surgically
-writes `appearance.ui_theme` into the live TOML (comments and other keys
-preserved). IPC `set_config` for the same key remains session-only. There is
-no standalone Theme keybind. The other Shell rows open their pages the same
-way: `Enter` / left-click / middle click.
+Calendar → Wallpaper → Theme → Remote Control. Theme opens the searchable
+[Appearance settings](ui-theme.md#appearance-settings). Try `motion`,
+`font 18` or `密度`. Press `Space` to preview a choice, or `Shift+Space`
+when filtering. `Enter` on a named theme saves it immediately. Other presets
+can be previewed together, then saved with `Ctrl+S`, kept for the session
+or reverted with `Esc`. The other Shell rows open with `Enter`, left-click
+or middle-click.
 
 Remote Control opens its own JWM panel on the active X11 monitor. It is also
 available from launcher settings search (`settings: remote` or `settings: 远控`).

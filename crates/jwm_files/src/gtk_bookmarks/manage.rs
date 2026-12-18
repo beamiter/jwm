@@ -1,6 +1,7 @@
 //! Bookmark actions run filesystem work outside GTK's event loop.
 use super::{BookmarkTarget, edit};
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_content_ui::forms::{self, Action, Form};
 use std::{path::PathBuf, rc::Rc};
 
 fn show_result(parent: &gtk::Window, message: &str) {
@@ -9,40 +10,37 @@ fn show_result(parent: &gtk::Window, message: &str) {
         .transient_for(parent)
         .modal(true)
         .build();
-    let text = gtk::Label::new(Some(message));
-    text.set_wrap(true);
-    text.set_margin_top(16);
-    text.set_margin_bottom(16);
-    text.set_margin_start(16);
-    text.set_margin_end(16);
-    dialog.content_area().append(&text);
+    dialog.set_default_width(400);
+    let form = Form::in_dialog(&dialog, "dialog-warning-symbolic", "书签操作未完成", "");
+    form.details(message);
     dialog.add_button("关闭", gtk::ResponseType::Close);
     dialog.connect_response(|dialog, _| dialog.destroy());
     dialog.present();
 }
 
 pub(super) fn install_row(button: &gtk::Button, config: PathBuf, target: BookmarkTarget) {
-    let menu = gtk::Popover::new();
-    menu.set_parent(button);
-    let actions = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    for (label, rename) in [("重命名书签…", true), ("移除书签…", false)] {
-        let action = gtk::Button::with_label(label);
-        action.set_widget_name(if rename {
-            "jwm-files-bookmark-rename"
-        } else {
-            "jwm-files-bookmark-remove"
-        });
-        let (config, target, button, menu) = (
-            config.clone(),
-            target.clone(),
-            button.downgrade(),
-            menu.downgrade(),
-        );
-        action.connect_clicked(move |_| {
-            if let Some(menu) = menu.upgrade() {
-                menu.popdown();
-            }
-            let Some(parent) = button
+    use jwm_content_ui::menu::{self, Item};
+    let weak_button = button.downgrade();
+    menu::attach(
+        button,
+        [
+            Item {
+                action: true,
+                label: "重命名书签…",
+                icon: "document-edit-symbolic",
+                widget_name: "jwm-files-bookmark-rename",
+                destructive: false,
+            },
+            Item {
+                action: false,
+                label: "移除书签…",
+                icon: "user-trash-symbolic",
+                widget_name: "jwm-files-bookmark-remove",
+                destructive: true,
+            },
+        ],
+        move |rename| {
+            let Some(parent) = weak_button
                 .upgrade()
                 .and_then(|button| button.root())
                 .and_downcast::<gtk::Window>()
@@ -66,35 +64,8 @@ pub(super) fn install_row(button: &gtk::Button, config: PathBuf, target: Bookmar
                     Err(_) => show_result(&parent, "无法读取书签，请重新操作。"),
                 }
             });
-        });
-        actions.append(&action);
-    }
-    menu.set_child(Some(&actions));
-    let right = gtk::GestureClick::new();
-    right.set_button(3);
-    let weak_menu = menu.downgrade();
-    right.connect_pressed(move |_, _, _, _| {
-        if let Some(menu) = weak_menu.upgrade() {
-            menu.popup();
-        }
-    });
-    button.add_controller(right);
-    let keys = gtk::EventControllerKey::new();
-    let weak_menu = menu.downgrade();
-    keys.connect_key_pressed(move |_, key, _, modifiers| {
-        if key == gtk::gdk::Key::Menu
-            || (key == gtk::gdk::Key::F10 && modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK))
-        {
-            if let Some(menu) = weak_menu.upgrade() {
-                menu.popup();
-            }
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    button.add_controller(keys);
-    button.connect_destroy(move |_| menu.unparent());
+        },
+    );
 }
 
 fn confirm(
@@ -104,34 +75,30 @@ fn confirm(
     line: Vec<u8>,
     rename: bool,
 ) {
-    let dialog = gtk::Dialog::builder()
-        .title(if rename {
-            "重命名书签"
-        } else {
-            "移除书签"
-        })
-        .transient_for(parent)
-        .modal(true)
-        .build();
-    let cancel = dialog.add_button("取消", gtk::ResponseType::Cancel);
-    dialog.add_button(
-        if rename { "保存" } else { "移除书签" },
-        gtk::ResponseType::Accept,
-    );
-    dialog.set_default_response(gtk::ResponseType::Cancel);
-    let box_ = dialog.content_area();
+    let (title, icon, action, role, description) = if rename {
+        (
+            "重命名书签",
+            "document-edit-symbolic",
+            "保存",
+            Action::Confirm,
+            "仅修改书签显示的名称。",
+        )
+    } else {
+        (
+            "移除书签",
+            "user-trash-symbolic",
+            "移除书签",
+            Action::Destructive,
+            "仅移除侧栏中的书签，文件夹和内容均会保留。",
+        )
+    };
+    let dialog = forms::dialog(parent, title, 420, "取消", action, role);
+    let form = Form::in_dialog(&dialog, icon, title, description);
     let address = match &target {
         BookmarkTarget::Native(path) => crate::native_path::path_text(path).0,
         BookmarkTarget::Remote(location) => location.uri(),
     };
-    let label = gtk::Label::new(Some(&address));
-    label.set_wrap(true);
-    label.set_selectable(true);
-    label.set_margin_top(12);
-    label.set_margin_bottom(12);
-    label.set_margin_start(16);
-    label.set_margin_end(16);
-    box_.append(&label);
+    form.details(&address);
     let entry = gtk::Entry::new();
     entry.set_widget_name("jwm-files-bookmark-name");
     if rename {
@@ -141,10 +108,7 @@ fn confirm(
             .map_or("", |(_, label)| label.trim_end_matches('\r'));
         entry.set_text(label);
         entry.set_max_length(super::LABEL_LIMIT as i32);
-        entry.set_margin_start(16);
-        entry.set_margin_end(16);
-        entry.set_margin_bottom(12);
-        box_.append(&entry);
+        form.field("书签名称", &entry);
     }
     let busy = Rc::new(std::cell::Cell::new(false));
     let response_entry = entry.clone();
@@ -194,8 +158,7 @@ fn confirm(
     dialog.present();
     if rename {
         entry.grab_focus();
-    } else {
-        cancel.grab_focus();
+        entry.select_region(0, -1);
     }
 }
 

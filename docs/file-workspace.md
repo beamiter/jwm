@@ -15,6 +15,32 @@ FileManager1 service joins that same process on the matching display, so it
 can reuse a window opened from the menu or terminal. A launcher on a different
 display sharing the same session bus opens a separate instance on that display.
 
+## Command palette
+
+Press **Ctrl+K** to find commands, open tabs, bookmarks and locations.
+Knowledge mode also lists documents for quick opening. Enter a Chinese or
+English term, or type a displayed shortcut such as `Alt+P` to find its action.
+An exact shortcut match comes first.
+
+Use **↑/↓** or **Page Up/Page Down** to select a result and keep typing to
+refine the query. **Ctrl+U** clears the search. Click a row or press **Enter**
+to run it. With no results, **Enter** leaves the palette open. **Esc** returns
+to the browser without executing a command.
+
+## Local names and confirmations
+
+When creating a file, folder or symbolic link, enter a single name. The dialog
+stays open for an empty name, `.`, `..`, a name containing `/`, or a collision
+with an entry in the directory snapshot. A symbolic link also needs a target,
+which may be relative or absolute. Renaming starts with the stem selected
+and keeps the button disabled until the name changes. The filesystem operation
+still checks the destination and refuses to overwrite an existing item.
+
+Right-click a bookmark or press **Menu** or **Shift+F10** when it has focus.
+Removing a bookmark leaves the folder intact. Removal and Trash confirmations
+start with **Cancel** selected. Files and Knowledge use the same view controls
+for density and color scheme.
+
 ## SSH and Docker directories
 
 Choose **连接远程目录…** in the sidebar, or enter an address with **Ctrl+L**.

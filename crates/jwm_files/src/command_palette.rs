@@ -1,7 +1,7 @@
 //! Unified Ctrl+K command palette for actions, places, bookmarks, and open tabs.
 use crate::{Shared, browser_chrome, tab_strip};
-use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use gtk4::{self as gtk, gio, glib, prelude::*};
+use std::{path::PathBuf, rc::Rc};
 
 const TITLE: &str = "JWM Files · 命令面板";
 
@@ -861,47 +861,24 @@ fn category_css_class(category: &str) -> &'static str {
     }
 }
 
-fn build_row(entry: &CommandEntry) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    hbox.set_margin_start(4);
-    hbox.set_margin_end(4);
-
-    let icon = gtk::Image::from_icon_name(entry.icon);
-    icon.set_pixel_size(16);
-    icon.add_css_class("dim-label");
-    hbox.append(&icon);
-
-    let texts = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    texts.set_hexpand(true);
-    let title = gtk::Label::new(Some(&entry.title));
-    title.set_xalign(0.0);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    texts.append(&title);
-    if let Some(sub) = &entry.subtitle {
-        let subtitle = gtk::Label::new(Some(sub));
-        subtitle.add_css_class("dim-label");
-        subtitle.set_xalign(0.0);
-        subtitle.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        texts.append(&subtitle);
-    }
-    hbox.append(&texts);
-
-    let category = gtk::Label::new(Some(entry.category));
-    category.add_css_class("jwm-palette-badge");
-    category.add_css_class(category_css_class(entry.category));
-    category.set_valign(gtk::Align::Center);
-    hbox.append(&category);
-
-    if let Some(shortcut) = entry.shortcut {
-        let keycap = gtk::Label::new(Some(shortcut));
-        keycap.add_css_class("jwm-keycap");
-        keycap.set_valign(gtk::Align::Center);
-        hbox.append(&keycap);
-    }
-
-    row.set_child(Some(&hbox));
-    row
+fn matching_entries(catalog: &[CommandEntry], query: &str) -> Vec<usize> {
+    let mut scored: Vec<_> = catalog
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let score = if entry
+                .shortcut
+                .is_some_and(|shortcut| shortcut.eq_ignore_ascii_case(query.trim()))
+            {
+                u32::MAX
+            } else {
+                score_match(query, &entry.title, &entry.keywords)?
+            };
+            Some((std::cmp::Reverse(score), index))
+        })
+        .collect();
+    scored.sort_unstable();
+    scored.into_iter().map(|(_, index)| index).collect()
 }
 
 fn show(
@@ -921,207 +898,50 @@ fn show(
         .build();
     dialog.set_application(parent.application().as_ref());
     browser_chrome::style(&dialog);
-    dialog.add_css_class("jwm-command-palette");
     dialog.set_widget_name("jwm-files-command-palette");
-
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    root.set_margin_start(14);
-    root.set_margin_end(14);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
 
     let placeholder = if state.borrow().in_knowledge() {
         "搜索知识库资料、命令或操作…（Ctrl+K / Ctrl+P）"
     } else {
         "输入命令、操作、标签页或位置名称…（支持中英文模糊搜索）"
     };
-    let search = gtk::SearchEntry::builder()
-        .placeholder_text(placeholder)
-        .hexpand(true)
-        .build();
-    search.set_widget_name("jwm-files-palette-search");
-    search.add_css_class("jwm-palette-search");
-    root.append(&search);
-
-    let count_label = gtk::Label::new(None);
-    count_label.add_css_class("dim-label");
-    count_label.set_xalign(0.0);
-    count_label.set_margin_start(4);
-    root.append(&count_label);
-
-    let list = gtk::ListBox::new();
-    list.set_widget_name("jwm-files-palette-list");
-    list.add_css_class("jwm-palette-list");
-    list.set_selection_mode(gtk::SelectionMode::Single);
-    list.set_activate_on_single_click(true);
-
-    let scroll = gtk::ScrolledWindow::builder()
-        .vexpand(true)
-        .hexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&list)
-        .build();
-    root.append(&scroll);
-
-    let footer = gtk::Label::new(Some("↑/↓ 选择 · Enter 执行 · Esc 关闭"));
-    footer.add_css_class("dim-label");
-    footer.set_xalign(0.0);
-    footer.set_margin_start(4);
-    root.append(&footer);
-
-    dialog.set_child(Some(&root));
-
-    let catalog = Rc::new(build_catalog(state, places, knowledge));
-    let filtered: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
-
-    let execute = Rc::new({
-        let (parent, dialog, catalog, filtered, navigate) = (
-            parent.downgrade(),
-            dialog.downgrade(),
-            catalog.clone(),
-            filtered.clone(),
-            navigate.clone(),
-        );
-        move |row_index: i32| {
-            let Some(&catalog_index) = filtered.borrow().get(row_index as usize) else {
+    let parent = parent.downgrade();
+    let navigate = navigate.clone();
+    let palette = jwm_content_ui::Palette::new(
+        &dialog,
+        jwm_content_ui::Labels {
+            search: "搜索命令与位置",
+            placeholder,
+            empty: "没有匹配的命令或位置",
+            count: |n| format!("匹配 {n} 项"),
+            hints: &[("↑ ↓", "选择"), ("Enter", "执行"), ("Esc", "关闭")],
+        },
+        build_catalog(state, places, knowledge),
+        matching_entries,
+        |entry| jwm_content_ui::Row {
+            title: &entry.title,
+            subtitle: entry.subtitle.as_deref(),
+            icon: Some(entry.icon),
+            badge: Some((entry.category, category_css_class(entry.category))),
+            shortcut: entry.shortcut,
+        },
+        move |entry| {
+            let Some(parent) = parent.upgrade() else {
                 return;
             };
-            let target = catalog[catalog_index].target.clone();
-            if let Some(dialog) = dialog.upgrade() {
-                dialog.close();
-            }
-            match target {
+            match &entry.target {
                 CommandTarget::Action { name, parameter } => {
-                    if let Some(parent) = parent.upgrade() {
-                        let _ = WidgetExt::activate_action(&parent, name, parameter.as_ref());
-                    }
+                    let _ = WidgetExt::activate_action(&parent, name, parameter.as_ref());
                 }
-                CommandTarget::Navigate(path) => {
-                    navigate(path);
-                }
+                CommandTarget::Navigate(path) => navigate(path.clone()),
             }
-        }
-    });
-
-    let refresh = Rc::new({
-        let (list, count_label, catalog, filtered) = (
-            list.clone(),
-            count_label.clone(),
-            catalog.clone(),
-            filtered.clone(),
-        );
-        move |query: &str| {
-            let mut scored: Vec<(u32, usize)> = catalog
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, entry)| {
-                    score_match(query, &entry.title, &entry.keywords).map(|score| (score, idx))
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            while let Some(child) = list.first_child() {
-                list.remove(&child);
-            }
-            let indices: Vec<usize> = scored.into_iter().map(|(_, idx)| idx).collect();
-            for &idx in &indices {
-                list.append(&build_row(&catalog[idx]));
-            }
-            if indices.is_empty() {
-                count_label.set_text("没有匹配的命令或位置");
-            } else {
-                count_label.set_text(&format!("匹配 {} 项", indices.len()));
-                if let Some(first) = list.row_at_index(0) {
-                    list.select_row(Some(&first));
-                }
-            }
-            filtered.replace(indices);
-        }
-    });
-
-    refresh("");
-
-    search.connect_changed({
-        let refresh = refresh.clone();
-        move |entry| {
-            refresh(entry.text().as_str());
-        }
-    });
-
-    list.connect_row_activated({
-        let execute = execute.clone();
-        move |_, row| {
-            execute(row.index());
-        }
-    });
-
-    // Navigate results without moving keyboard focus away from the search entry.
-    let adjustment = scroll.vadjustment();
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
-        let (dialog, list, execute) = (dialog.downgrade(), list.clone(), execute.clone());
-        let reveal_list = list.clone();
-        let select_and_reveal = move |row: &gtk::ListBoxRow| {
-            reveal_list.select_row(Some(row));
-            if let Some(bounds) = row.compute_bounds(&reveal_list) {
-                let top = f64::from(bounds.y());
-                adjustment.clamp_page(top, top + f64::from(bounds.height()));
-            }
-        };
-        move |_, key, _, _| match key {
-            gdk::Key::Escape => {
-                if let Some(dialog) = dialog.upgrade() {
-                    dialog.close();
-                }
-                glib::Propagation::Stop
-            }
-            gdk::Key::Down => {
-                let current = list.selected_row().map_or(-1, |r| r.index());
-                if let Some(next) = list.row_at_index(current + 1) {
-                    select_and_reveal(&next);
-                }
-                glib::Propagation::Stop
-            }
-            gdk::Key::Up => {
-                let current = list.selected_row().map_or(0, |r| r.index());
-                if current > 0
-                    && let Some(prev) = list.row_at_index(current - 1)
-                {
-                    select_and_reveal(&prev);
-                }
-                glib::Propagation::Stop
-            }
-            gdk::Key::Return | gdk::Key::KP_Enter => {
-                if let Some(selected) = list.selected_row() {
-                    execute(selected.index());
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            }
-            _ => glib::Propagation::Proceed,
-        }
-    });
-    dialog.add_controller(keys);
-
-    // Keep typing routed to the search entry even after Up/Down focus movement.
-    let list_keys = gtk::EventControllerKey::new();
-    list_keys.connect_key_pressed({
-        let search = search.downgrade();
-        move |_, key, _, modifiers| {
-            if modifiers.is_empty()
-                && key.to_unicode().is_some_and(|ch| !ch.is_control())
-                && let Some(search) = search.upgrade()
-            {
-                search.grab_focus();
-                search.set_position(-1);
-            }
-            glib::Propagation::Proceed
-        }
-    });
-    list.add_controller(list_keys);
-
+        },
+    );
+    palette.search.set_widget_name("jwm-files-palette-search");
+    palette.list.set_widget_name("jwm-files-palette-list");
+    dialog.set_child(Some(&palette.root));
     dialog.present();
-    search.grab_focus();
+    palette.search.grab_focus();
     dialog
 }
 
@@ -1168,6 +988,24 @@ mod tests {
         assert!(substring > keyword);
         assert!(keyword > subseq);
         assert!(score_match("不存在命令", "批量重命名", "batch rename").is_none());
+    }
+
+    #[test]
+    fn exact_shortcut_finds_the_same_target_as_the_localized_title() {
+        let entries = [("Alt+P shortcuts", None), ("预览与详情侧栏", Some("Alt+P"))].map(
+            |(title, shortcut)| CommandEntry {
+                title: title.into(),
+                subtitle: None,
+                category: "视图",
+                icon: "document-properties-symbolic",
+                shortcut,
+                keywords: "view".into(),
+                target: CommandTarget::Navigate(PathBuf::from("test")),
+            },
+        );
+        assert_eq!(matching_entries(&entries, "  alt+p "), [1, 0]);
+        assert_eq!(matching_entries(&entries, "侧栏"), [1]);
+        assert_eq!(matching_entries(&entries, ""), [0, 1]);
     }
 
     #[test]

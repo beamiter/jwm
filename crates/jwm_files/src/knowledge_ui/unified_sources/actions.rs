@@ -26,6 +26,15 @@ impl Actions {
         for action in [&copy, &locate, &separate, &system] {
             contents.append(action);
         }
+        jwm_content_ui::menu::style_existing(
+            &popover,
+            &[
+                (&copy, "edit-copy-symbolic"),
+                (&locate, "find-location-symbolic"),
+                (&separate, "window-new-symbolic"),
+                (&system, "document-open-symbolic"),
+            ],
+        );
         popover.set_child(Some(&contents));
         menu.set_popover(Some(&popover));
         Self {

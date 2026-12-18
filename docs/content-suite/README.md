@@ -6,6 +6,24 @@
 
 [验收矩阵](acceptance-matrix.json)保留方案的 P0–P5、16 个交付边界和各应用指标。实现状态按源码记录。兼容性、性能和发布门禁需检查运行环境及原始证据。
 
+## 共享命令面板
+
+Files、Knowledge、Music 和 Video 使用同一套 [GTK 命令面板](../../crates/jwm_content_ui/src/lib.rs)。
+按 **Ctrl+K** 打开后，用方向键或 **Page Up / Page Down** 选择结果，继续输入即可缩小范围。
+**Ctrl+U** 清空搜索，**Esc** 关闭面板。单击和回车执行同一条命令，没有匹配项时回车保持面板打开。
+
+Files 和 Knowledge 保留中英文模糊搜索、标签页、位置和资料跳转。Music 和 Video 只提供当前可用的操作，执行前再次检查控件状态。
+Notes 和 Image Viewer 继续使用 Cairo 控件。
+
+## 表单和设置
+
+Files、Knowledge、Music 和 Video 共用 [GTK 表单与反馈组件](../../crates/jwm_content_ui/src/forms.rs)。
+新建文件、重命名和创建符号链接会在窗口内提示无效输入。移除书签、移除知识库资料和回收站操作默认聚焦“取消”。
+Music 的音效面板显示各频段的增益值。Video 在输入时检查网址格式，选择“打开”后才发起连接。
+
+在知识库中按 **Ctrl+K** 搜索 `ollama` 可进入本地模型设置。修改端口会清空表单中原端口的模型选择，并丢弃过期的扫描结果。
+仅点击“扫描本地模型”才会查询本机服务。恢复默认值后需要保存才会写入配置，取消会放弃本次编辑。
+
 ## Master 基线
 
 审计以 `c71033bbca5a648967f834fab51853a44ff1baac` 为基线。

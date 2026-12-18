@@ -513,7 +513,9 @@ impl DirectoryHandle {
     }
 }
 
-pub(crate) fn single_name(name: &OsStr) -> bool {
+/// Whether a native name is one normal component. No filesystem access.
+#[must_use]
+pub fn single_name(name: &OsStr) -> bool {
     matches!(Path::new(name).components().next(), Some(Component::Normal(part)) if part == name)
         && !name.as_encoded_bytes().contains(&0)
 }

@@ -52,7 +52,11 @@ impl PresentationConfig {
             (&mut self.font_size, stock.font_size, 12.0),
             (&mut self.horizontal_padding, stock.horizontal_padding, 12.0),
             (&mut self.vertical_padding, stock.vertical_padding, 7.0),
-            (&mut self.item_gap, stock.item_gap, 8.0),
+            (
+                &mut self.item_gap,
+                stock.item_gap,
+                crate::components::CONTROL_GAP,
+            ),
             (
                 &mut self.pill_horizontal_padding,
                 stock.pill_horizontal_padding,

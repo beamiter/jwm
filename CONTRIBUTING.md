@@ -14,6 +14,40 @@ much easier to review and backport than broad rewrites.
 
 Security-sensitive findings must follow `SECURITY.md` rather than a public issue.
 
+## UI changes
+
+Use the [component ownership guide](docs/architecture.md#shared-ui-components)
+to find the existing implementation. Extend it when the behavior is shared.
+If a control needs a local implementation, explain the specific interaction
+or toolkit constraint in the change description.
+
+Test shared behavior once at its source, then check the affected consumers.
+For example, after changing a search field, verify that clearing it keeps
+focus and that the visible clear icon and its click target move together.
+For appearance changes, check light and dark themes, a compact or scaled
+layout, and explicit user overrides. Exercise keyboard and pointer paths
+where supported.
+
+Focused checks for shell changes can start with the following commands.
+
+```bash
+scripts/test.sh -p xbar_core --lib -- components:: presentation:: tag_contrast::
+scripts/test.sh --lib -- system_ui_panel:: panel_text::
+```
+
+For shared GTK controls, run the palette, menu and form regressions on a
+private display. The Files, Music and Video workflows also exercise their
+own keyboard paths, confirmation dialogs and media actions.
+
+```bash
+GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none dbus-run-session -- xvfb-run -a \
+  scripts/test.sh --manifest-path crates/jwm_content_ui/Cargo.toml --lib -- --include-ignored --test-threads=1
+```
+
+For runtime checks, see [shared shell validation](docs/shared-desktop-shell.md#acceptance-gates)
+and [native app validation](docs/native-apps.md). Report the backends exercised
+and any untested hardware separately.
+
 ## Build environment
 
 JWM targets Linux and requires the normal X11, Wayland, DRM/GBM, libinput,

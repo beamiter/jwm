@@ -1,5 +1,6 @@
 //! Backend-independent modal system UI state.
 
+mod appearance;
 mod launcher_results;
 pub use launcher_results::LauncherInline;
 use launcher_results::RefreshSource;
@@ -368,7 +369,7 @@ pub enum SystemUiState {
         list_scroll: Option<f64>,
         kind: ListKind,
         rows: Vec<ListRow>,
-        /// Immutable wallpaper or media catalog; `rows` is its filtered view.
+        /// Immutable wallpaper, appearance or media catalog; `rows` is its filtered view.
         /// Other lists source their rows from live feature state and leave it
         /// empty. Sharing the catalog keeps render snapshots inexpensive.
         source_rows: Option<Arc<[ListRow]>>,
@@ -384,7 +385,7 @@ pub enum SystemUiState {
         message: String,
         /// What the panel is currently asking for, if anything.
         prompt: Option<PromptKind>,
-        /// Clipboard, wallpaper and media type-to-filter query. Their rows are the
+        /// Clipboard, appearance, wallpaper and media type-to-filter query. Their rows are the
         /// filtered view, so refreshes reapply it. Other list kinds leave this
         /// empty and render no query bar.
         query: String,
@@ -506,6 +507,10 @@ pub enum ListKind {
     Bluetooth,
     Wallpaper,
     Theme,
+    /// Full settings page. Its page size is also used for scrolling and hit tests.
+    Appearance {
+        visible_rows: usize,
+    },
     Workscene,
     AudioOutput,
     AudioInput,
@@ -529,6 +534,7 @@ impl ListKind {
             Self::Bluetooth => "\u{f293}  BLUETOOTH",
             Self::Wallpaper => "\u{f03e}  WALLPAPER",
             Self::Theme => "THEME",
+            Self::Appearance { .. } => "APPEARANCE",
             Self::Workscene => "WORK SCENE · PREVIEW",
             Self::AudioOutput => "\u{f028}  AUDIO OUTPUT",
             Self::AudioInput => "\u{f130}  AUDIO INPUT",
@@ -572,6 +578,9 @@ impl ListKind {
             Self::Wallpaper => {
                 "type  filter    Click/Enter  apply    F5  refresh    PgUp/PgDn  page    Esc  close"
             }
+            Self::Appearance { .. } => {
+                "Space preview   Enter choose   Ctrl+Enter session   Esc back"
+            }
             Self::Theme => {
                 "Space preview · Enter choose · Home/End/Pg jump · Ctrl+Enter  session only · Esc"
             }
@@ -582,9 +591,7 @@ impl ListKind {
                 "Click/Enter  use    \u{f062}/\u{f063}  select    Esc  close"
             }
             Self::Workscene => "Enter/click  perform selected action    ↑/↓  choose    Esc  cancel",
-            Self::WindowSwitcher => {
-                "Tab/arrows  move    Home/End  ends    PgUp/PgDn  page    Enter / release Alt  switch    Del  close    Esc  cancel"
-            }
+            Self::WindowSwitcher => "Tab  next    Release Alt  switch    Del  close    Esc  cancel",
         }
     }
 
@@ -593,6 +600,7 @@ impl ListKind {
     fn window(self) -> usize {
         match self {
             Self::Notifications | Self::Clipboard => 14,
+            Self::Appearance { visible_rows } => visible_rows.max(1),
             Self::Theme => {
                 let cfg = crate::config::CONFIG.load();
                 let pixels =
@@ -1560,7 +1568,7 @@ impl SystemUiState {
                 ListKind::Wifi => "wifi_picker",
                 ListKind::Bluetooth => "bluetooth_picker",
                 ListKind::Wallpaper => "wallpaper_picker",
-                ListKind::Theme => "theme_picker",
+                ListKind::Theme | ListKind::Appearance { .. } => "theme_picker",
                 ListKind::Workscene => "workscene_preview",
                 ListKind::AudioOutput => "audio_output_picker",
                 ListKind::AudioInput => "audio_input_picker",
@@ -2660,13 +2668,50 @@ impl SystemUiState {
             Self::Launcher { query, .. }
             | Self::Info { query, .. }
             | Self::ListPanel {
-                kind: ListKind::Clipboard | ListKind::Wallpaper | ListKind::Music | ListKind::Video,
+                kind:
+                    ListKind::Appearance { .. }
+                    | ListKind::Clipboard
+                    | ListKind::Wallpaper
+                    | ListKind::Music
+                    | ListKind::Video,
                 query,
                 prompt: None,
                 ..
             } => Some(query),
             _ => None,
         }
+    }
+
+    pub(crate) fn search_prompt(&self) -> Option<&'static str> {
+        self.search_query()?;
+        Some(match self {
+            Self::ListPanel {
+                kind: ListKind::Appearance { .. },
+                ..
+            } => "Find themes, density, fonts or motion",
+            Self::Launcher {
+                restore_targets: Some(_),
+                ..
+            } => "Find a minimized window",
+            Self::Launcher { .. } => "Search apps, windows and settings",
+            Self::ListPanel {
+                kind: ListKind::Clipboard,
+                ..
+            } => "Search clipboard history",
+            Self::ListPanel {
+                kind: ListKind::Wallpaper,
+                ..
+            } => "Search wallpapers",
+            Self::ListPanel {
+                kind: ListKind::Music,
+                ..
+            } => "Search music",
+            Self::ListPanel {
+                kind: ListKind::Video,
+                ..
+            } => "Search videos",
+            _ => "Type to filter",
+        })
     }
 
     /// Whether a click in the search field can select text for replacement.
@@ -2703,7 +2748,13 @@ impl SystemUiState {
     /// Passphrases and the lock password are left alone.
     pub fn clear_search_query(&mut self) {
         match self {
-            Self::Launcher { query, .. }
+            Self::ListPanel {
+                kind: ListKind::Appearance { .. },
+                query,
+                prompt: None,
+                ..
+            }
+            | Self::Launcher { query, .. }
             | Self::Info { query, .. }
             | Self::ListPanel {
                 kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
@@ -3491,57 +3542,22 @@ impl SystemUiState {
         }
     }
 
-    pub(crate) fn appearance_picker(config: &crate::config::Config) -> Self {
-        let mut panel = Self::theme_picker(config.ui_theme());
-        if let Self::ListPanel { rows, message, .. } = &mut panel {
-            rows.extend(
-                crate::jwm::features::theme_preview::PRESETS
-                    .iter()
-                    .map(|(key, label)| ListRow {
-                        key: (*key).into(),
-                        text: (*label).into(),
-                        data: RowData::Theme,
-                    }),
-            );
-            *message = format!(
-                "Global defaults · {} · surface {:.0}% · frontend overrides retained",
-                config.system_ui_font(),
-                config.ui_surface_opacity() * 100.0
-            );
-        }
-        panel
-    }
     pub(crate) fn selected_appearance_choice(&self) -> Option<&str> {
-        Some(self.selected_row(ListKind::Theme)?.key.as_str())
+        let (ListKind::Theme | ListKind::Appearance { .. }, rows, selected) = self.list_panel()?
+        else {
+            return None;
+        };
+        rows.get(selected).map(|row| row.key.as_str())
     }
 
     pub fn is_theme_picker(&self) -> bool {
-        self.is_list(ListKind::Theme)
+        self.is_list(ListKind::Theme) || self.is_appearance_picker()
     }
 
     /// The theme id the selection rests on — what Enter would apply.
     pub fn selected_theme(&self) -> Option<&str> {
-        self.selected_row(ListKind::Theme)
-            .map(|row| row.key.as_str())
+        self.selected_appearance_choice()
             .filter(|theme| crate::config::KNOWN_UI_THEMES.contains(theme))
-    }
-
-    /// Refresh the current-theme badge without moving keyboard selection.
-    pub(crate) fn set_theme_status(&mut self, current: &str, status: &str) {
-        if let Self::ListPanel {
-            kind: ListKind::Theme,
-            rows,
-            message,
-            ..
-        } = self
-        {
-            for row in rows {
-                if crate::config::KNOWN_UI_THEMES.contains(&row.key.as_str()) {
-                    row.text = crate::jwm::features::shell_hub::theme_picker_row(&row.key, current);
-                }
-            }
-            *message = status.to_owned();
-        }
     }
 
     // --- Audio device pickers ---
@@ -3878,7 +3894,7 @@ impl SystemUiState {
         pixel_size: f32,
     ) -> Vec<crate::backend::api::SystemUiThemeSwatch> {
         let Self::ListPanel {
-            kind: ListKind::Theme,
+            kind: ListKind::Theme | ListKind::Appearance { .. },
             rows,
             ..
         } = self
@@ -4492,11 +4508,22 @@ impl SystemUiState {
     }
 
     pub fn push_char(&mut self, ch: char) {
-        if (self.is_wallpaper_picker() || self.media_library_kind().is_some()) && ch.is_control() {
+        if (self.is_wallpaper_picker()
+            || self.media_library_kind().is_some()
+            || self.is_theme_picker())
+            && ch.is_control()
+        {
             return;
         }
         match self {
-            Self::Launcher { query, .. } | Self::Info { query, .. } => {
+            Self::ListPanel {
+                kind: ListKind::Appearance { .. },
+                query,
+                prompt: None,
+                ..
+            }
+            | Self::Launcher { query, .. }
+            | Self::Info { query, .. } => {
                 if !push_shell_query(query, ch) {
                     return;
                 }
@@ -4560,7 +4587,13 @@ impl SystemUiState {
 
     pub fn backspace(&mut self) {
         match self {
-            Self::Launcher { query, .. }
+            Self::ListPanel {
+                kind: ListKind::Appearance { .. },
+                query,
+                prompt: None,
+                ..
+            }
+            | Self::Launcher { query, .. }
             | Self::Info { query, .. }
             | Self::ListPanel {
                 kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
@@ -5762,7 +5795,11 @@ impl SystemUiState {
                             }
                             LauncherRow::Setting(route) => {
                                 row_icons.push(None);
-                                format!("{}  [Setting] {} · open controls", route.icon(), route.label())
+                                if *route == ShellHubRoute::Theme {
+                                    "[Setting] Theme · Appearance".into()
+                                } else {
+                                    format!("{}  [Setting] {} · open controls", route.icon(), route.label())
+                                }
                             }
                             LauncherRow::Window(index) => {
                                 let entry = &windows[*index];
@@ -5807,7 +5844,7 @@ impl SystemUiState {
                     hint: if restore_targets.is_some() {
                         "Click/Enter  restore    ↑/↓  select    Esc  cancel".into()
                     } else {
-                        "Enter open   / windows   apps:   settings:   sessions:   scenes:   Ctrl+U clear"
+                        "Enter  open    /  windows    >  command    Esc  close"
                             .into()
                     },
                     scroll,
@@ -5937,7 +5974,9 @@ impl SystemUiState {
                 let mut items: Vec<String> = if rows.is_empty() {
                     // A filter matching nothing differs from an empty source.
                     // Wallpaper scan status remains visible below that result.
-                    let fallback: &str = if !query.is_empty() && *kind == ListKind::Wallpaper {
+                    let fallback: &str = if self.is_appearance_picker() {
+                        empty
+                    } else if !query.is_empty() && *kind == ListKind::Wallpaper {
                         "No matching wallpapers"
                     } else if !query.is_empty() && matches!(kind, ListKind::Music | ListKind::Video) {
                         "No matching media files"
@@ -6039,13 +6078,14 @@ impl SystemUiState {
                         icons.push(None);
                     }
                 } else if !message.is_empty()
-                    && (!rows.is_empty() || (matches!(kind, ListKind::Wallpaper | ListKind::Music | ListKind::Video) && !query.is_empty()))
+                    && (!rows.is_empty() || self.is_appearance_picker() || (matches!(kind, ListKind::Wallpaper | ListKind::Music | ListKind::Video) && !query.is_empty()))
                 {
-                    items.push(String::new());
+                    if !self.is_appearance_picker() {
+                        items.push(String::new());
+                    }
                     items.push(format!("  {message}"));
                     if let Some(icons) = &mut icons {
-                        icons.push(None);
-                        icons.push(None);
+                        icons.resize(items.len(), None);
                     }
                 }
                 let icons = icons.and_then(|icons| row_icon_payload(icons, items.len()));
@@ -6063,12 +6103,20 @@ impl SystemUiState {
                     },
                     // Searchable pickers share the launcher's query bar and
                     // caret. Other kinds never collect a query.
-                    query: matches!(kind, ListKind::Clipboard | ListKind::Wallpaper | ListKind::Music | ListKind::Video)
+                    query: (self.is_appearance_picker() || matches!(kind, ListKind::Clipboard | ListKind::Wallpaper | ListKind::Music | ListKind::Video))
                         .then(|| query.clone()),
                     selected: if prompt.is_none() { slice.selected(*selected) } else { None },
                     items,
                     icons,
-                    hint: if forget_armed {
+                    hint: if self.is_appearance_picker() && self.selected_theme().is_some() {
+                        if query.is_empty() {
+                            "Space preview   Enter saves   Ctrl+Enter session   Esc back"
+                        } else {
+                            "Shift+Space preview   Enter saves   Ctrl+U clear"
+                        }.into()
+                    } else if self.is_appearance_picker() && !query.is_empty() {
+                        "Shift+Space preview   Enter choose   Ctrl+U clear".into()
+                    } else if forget_armed {
                         "d / middle-click  confirm forget    Esc  close".to_string()
                     } else if matches!(kind, ListKind::Music | ListKind::Video)
                         && prompt.is_none()
@@ -6215,6 +6263,10 @@ impl SystemUiState {
         self.resume_keyboard_viewport();
         match self {
             Self::Launcher { .. } => self.refresh_launcher_matches(RefreshSource::Edit),
+            Self::ListPanel {
+                kind: ListKind::Appearance { .. },
+                ..
+            } => self.filter_appearance(),
             Self::Info {
                 query,
                 lines,
@@ -6547,7 +6599,11 @@ fn scan_path_applications(
             }
             examined += 1;
             let name = item.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || seen.contains(&name) {
+            if name.starts_with('.')
+                || name.trim().is_empty()
+                || name.chars().any(char::is_control)
+                || seen.contains(&name)
+            {
                 continue;
             }
             let Ok(meta) = item.metadata() else { continue };
@@ -6690,10 +6746,29 @@ fn scan_desktop_dir(
             let (Some(name), Some(exec)) = (name, exec) else {
                 continue;
             };
-            if hidden || seen.contains(&name) {
+            if hidden {
+                continue;
+            }
+            // Some desktop files supply only a localized name and an empty
+            // Name=. Never make Enter launch an unlabeled first result.
+            let name = if decode_desktop_string_escapes(&name).trim().is_empty() {
+                let Some(id) = desktop_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+                else {
+                    continue;
+                };
+                id.to_owned()
+            } else {
+                name
+            };
+            if seen.contains(&name) {
                 continue;
             }
             let (label, aliases) = labels.resolve(&name);
+            if label.trim().is_empty() {
+                continue;
+            }
             let command = expand_desktop_exec(&exec, &label, icon.as_deref(), Some(&path));
             if command.first().is_none_or(|program| program.is_empty()) {
                 continue;
@@ -9433,15 +9508,17 @@ mod tests {
 
     #[test]
     fn theme_scope_and_preview_badges_do_not_move_the_selected_action() {
-        let mut panel = SystemUiState::theme_picker("nord");
-        assert!(
-            panel
-                .overlay_parts()
-                .hint
-                .contains("Ctrl+Enter  session only")
-        );
+        let mut config = crate::config::Config::default();
+        config
+            .set_values(&[("appearance.ui_theme".into(), serde_json::json!("nord"))])
+            .unwrap();
+        let mut panel = SystemUiState::appearance_picker(&config);
+        assert!(panel.overlay_parts().hint.contains("Ctrl+Enter"));
         panel.move_selection(1);
-        panel.set_theme_status("paper", "Preview · configuration file unchanged");
+        config
+            .set_values(&[("appearance.ui_theme".into(), serde_json::json!("paper"))])
+            .unwrap();
+        panel.refresh_appearance(&config, "Preview · configuration file unchanged");
         assert_eq!(panel.selected_theme(), Some("tokyo-night"));
         let SystemUiState::ListPanel { rows, message, .. } = &panel else {
             panic!("theme picker is a list panel");
@@ -9449,7 +9526,7 @@ mod tests {
         assert_eq!(message, "Preview · configuration file unchanged");
         let marked: Vec<_> = rows
             .iter()
-            .filter(|row| row.text.ends_with(" [current]"))
+            .filter(|row| !row.key.starts_with('@') && row.text.ends_with(" [current]"))
             .map(|row| row.key.as_str())
             .collect();
         assert_eq!(marked, ["paper"]);
@@ -10719,6 +10796,40 @@ mod tests {
             &aliases[..4],
             ["image viewer", "图像查看器", "照片", "相册;图库"]
         );
+    }
+
+    #[test]
+    fn blank_desktop_names_keep_localized_labels_and_use_stable_ids() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-blank-name-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        for (file, name) in [("cloud", ""), ("cloud-beta", r"\s")] {
+            fs::write(
+                root.join(format!("{file}.desktop")),
+                format!("[Desktop Entry]\nName={name}\nName[zh_CN]=云朵\nExec=cloud %c\n"),
+            )
+            .unwrap();
+        }
+        for locale in ["C", "zh_CN.UTF-8"] {
+            let mut entries = Vec::new();
+            scan_desktop_dir(
+                &root,
+                &mut entries,
+                &mut HashSet::new(),
+                &mut ApplicationScanBudget::default(),
+                &desktop_locale_order(locale),
+            );
+            assert_eq!(entries.len(), 2);
+            for entry in entries {
+                assert_eq!(entry.desktop_id.as_deref(), Some(entry.name.as_str()));
+                assert_eq!(
+                    entry.label(),
+                    if locale == "C" { &entry.name } else { "云朵" }
+                );
+                assert_eq!(entry.command[1], entry.label());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

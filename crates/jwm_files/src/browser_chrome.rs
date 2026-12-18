@@ -205,6 +205,53 @@ pub(super) fn set_color_scheme_global(app: &gtk::Application, scheme: ColorSchem
     }
 }
 
+/// The browser and Knowledge menus bind to the same stateful window
+/// actions. Distinct widget names let each menu be inspected independently.
+pub(super) fn append_appearance_controls(container: &gtk::Box, prefix: &str) {
+    container.append(&appearance_row(
+        &format!("{prefix}-density"),
+        "界面密度",
+        "win.ui-density",
+        current_density(),
+        UiDensity::ALL,
+    ));
+    container.append(&appearance_row(
+        &format!("{prefix}-scheme"),
+        "外观主题",
+        "win.color-scheme",
+        current_color_scheme(),
+        ColorScheme::ALL,
+    ));
+}
+
+fn appearance_row<T: Eq, const N: usize>(
+    id: &str,
+    label: &str,
+    action: &str,
+    current: T,
+    options: [(T, &str, &str); N],
+) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.add_css_class("jwm-view-popover-section");
+    let caption = gtk::Label::new(Some(label));
+    caption.set_xalign(0.);
+    caption.set_hexpand(true);
+    let buttons = options.map(|(variant, key, text)| {
+        let button = gtk::ToggleButton::with_label(text);
+        button.set_widget_name(&format!("{id}-{key}"));
+        button.set_action_target_value(Some(&key.to_variant()));
+        button.set_action_name(Some(action));
+        button.set_active(variant == current);
+        button
+    });
+    let group = jwm_content_ui::forms::segments(&buttons.iter().collect::<Vec<_>>());
+    group.set_widget_name(&format!("{id}-controls"));
+    caption.set_mnemonic_widget(buttons.first());
+    row.append(&caption);
+    row.append(&group);
+    row
+}
+
 pub(super) fn install_appearance_actions(window: &gtk::ApplicationWindow) {
     let density = gio::SimpleAction::new_stateful(
         "ui-density",

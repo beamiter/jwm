@@ -1,0 +1,353 @@
+//! One raster plan for the X11 and Wayland system panels. Backends own
+//! texture lifetime and upload; fitting, typography and field affordances
+//! are shared. Positions and text budgets always use logical pixels.
+
+mod search;
+
+use super::{row_icons, system_ui_panel as panel, ui_theme};
+use crate::backend::{api::SystemUiOverlay, compositor_font as font};
+use panel::{PanelContents, Size};
+
+pub(crate) const TRAILING: usize = 4;
+pub(crate) const BUTTON_START: usize = TRAILING + 1;
+pub(crate) const SLOTS: usize = BUTTON_START + 3;
+type Bitmap = (Vec<u8>, u32, u32);
+
+fn has_clear(overlay: &SystemUiOverlay) -> bool {
+    !overlay.locked
+        && overlay.query_prompt.is_some()
+        && overlay.query.as_deref().is_some_and(|q| !q.is_empty())
+}
+
+/// The fifth texture holds either the empty-field prompt or the clear
+/// button. Neither contributes to the caret position.
+pub(crate) fn field_width(overlay: &SystemUiOverlay, query: f32, trailing: f32) -> f32 {
+    let accessory = if trailing <= 0.0 {
+        0.0
+    } else if has_clear(overlay) {
+        panel::QUERY_CLEAR_SLOT
+    } else {
+        6.0 + trailing
+    };
+    // Keep a stable field when the same input changes providers (for
+    // example search -> calculator). The panel still caps this to the output.
+    let minimum = if overlay.query_prompt.is_some() {
+        400.0
+    } else {
+        0.0
+    };
+    (query + accessory).max(minimum)
+}
+
+fn trailing_position(
+    layout: &PanelContents,
+    query: Size,
+    trailing: Size,
+    clear: bool,
+) -> Option<(f32, f32)> {
+    let [x, y, w, h] = layout.query_field?;
+    let (tw, th) = trailing;
+    if tw <= 0.0 || th <= 0.0 || th > h {
+        return None;
+    }
+    let left = if clear {
+        let [bx, _, bw, _] = panel::query_clear_rect([x, y, w, h])?;
+        if layout.query_text?[0] + query.0 + 2.0 > bx {
+            return None;
+        }
+        bx + (bw - tw) * 0.5
+    } else {
+        layout.query_text?[0] + query.0 + 6.0
+    };
+    (left + tw <= x + w).then_some((left.round(), (y + (h - th) * 0.5).round()))
+}
+
+/// Visible decoration and input ownership are resolved together. When a
+/// spring has not made enough room for the clear button, it cannot be hit.
+#[derive(Default)]
+pub(crate) struct SearchField {
+    pub(crate) background: Option<panel::Control>,
+    pub(crate) caret: Option<panel::Control>,
+    pub(crate) blink: bool,
+    pub(crate) clear: bool,
+    pub(crate) trailing_pos: Option<(f32, f32)>,
+}
+
+impl SearchField {
+    pub(crate) fn new(
+        layout: &PanelContents,
+        overlay: &SystemUiOverlay,
+        style: &panel::ControlStyle<'_>,
+        query: Size,
+        trailing: Size,
+    ) -> Self {
+        let Some(rect) = layout.query_field else {
+            return Self::default();
+        };
+        let clear = has_clear(overlay);
+        let trailing_pos = trailing_position(layout, query, trailing, clear);
+        let editable = !overlay.locked && overlay.query_prompt.is_some();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let caret = layout
+            .query_text
+            .filter(|_| editable && panel::query_caret_visible(now_ms, overlay.query_selected))
+            .map(|origin| panel::Control {
+                rect: panel::query_caret_rect(rect, origin, query.0, query.1),
+                radius: 1.0,
+                fill: ui_theme::UiPalette::faded(style.accent, style.opacity),
+                stroke: None,
+            });
+        Self {
+            background: Some(style.field(rect, overlay.query_selected)),
+            caret,
+            blink: editable && !overlay.query_selected,
+            clear: clear && trailing_pos.is_some(),
+            trailing_pos,
+        }
+    }
+}
+
+/// Small alpha mask with a knockout cross. It stays legible without an icon
+/// font and does not require a separate shader or backdrop sample.
+fn clear_icon(ink: [u8; 4], scale: f32) -> Bitmap {
+    let side = (18.0 * scale.clamp(1.0, 4.0)).round() as u32;
+    let mut pixels = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let distance = |v: u32| ((v as f32 + 0.5) - side as f32 * 0.5).abs() / scale;
+            let (u, v) = (distance(x), distance(y));
+            let circle = 8.5 - u.hypot(v);
+            let cross = (u - v).abs().max(u + v - 6.0) * std::f32::consts::FRAC_1_SQRT_2 - 0.85;
+            let alpha = (circle.min(cross) * scale + 0.5).clamp(0.0, 1.0);
+            pixels.extend_from_slice(&[
+                ink[0],
+                ink[1],
+                ink[2],
+                (alpha * 0.78 * ink[3] as f32).round() as u8,
+            ]);
+        }
+    }
+    (pixels, side, side)
+}
+
+fn row_pitch(overlay: &SystemUiOverlay, height: f32, size: f32, ui: &ui_theme::UiPalette) -> f32 {
+    if overlay.locked || overlay.tags_grid.is_some() || overlay.filmstrip.is_some() {
+        return 0.0;
+    }
+    // The scrolling guard line consumes texture memory, not screen space.
+    let guard = overlay
+        .list_viewport
+        .map_or(0, |view| view.rows.saturating_sub(view.visible_rows));
+    let rows = overlay.items.len().saturating_sub(guard);
+    let available = panel::ListBands {
+        title: !overlay.title.is_empty(),
+        query: overlay.query.is_some(),
+        preview_actions: overlay.preview_actions,
+        hint: !overlay.hint.is_empty(),
+    }
+    .available_height(height, size, ui);
+    ui.semantic_tokens()
+        .list_row_height(size, available, rows)
+        .max(1.0)
+}
+
+/// Upload one bitmap at a time. Large lists keep the rasterizer's allocation
+/// limit, and selection/scroll-only frames never reach this path.
+pub(crate) fn rasterize<F: Fn(&str) -> bool>(
+    overlay: &SystemUiOverlay,
+    viewport: panel::Rect,
+    scale: f32,
+    icons: Option<&[Option<String>]>,
+    uploaded: F,
+) -> impl Iterator<Item = Bitmap> + use<F> {
+    let config = crate::config::CONFIG.load();
+    let description = config.system_ui_font().to_owned();
+    let size = font::ui_font_pixel_size(&description);
+    let ui = ui_theme::palette();
+    let card = !overlay.locked && overlay.tags_grid.is_none() && overlay.filmstrip.is_none();
+    let (title_size, query_size, hint_size) = if card {
+        (
+            (size * 1.22).round(),
+            (size * 1.1).round(),
+            (size * 0.9).round().max(14.0),
+        )
+    } else {
+        (size, size, size)
+    };
+    let content_width = panel::max_content_width(viewport[2]);
+    let mut query_width = panel::max_query_text_width(viewport[2]);
+    let clear = has_clear(overlay) && content_width >= 2 * panel::QUERY_CLEAR_SLOT as u32;
+    if clear {
+        query_width = query_width.saturating_sub(panel::QUERY_CLEAR_SLOT as u32);
+    }
+    let items_width = content_width.saturating_sub(if icons.is_some() {
+        panel::ROW_ICON_SLOT as u32
+    } else {
+        0
+    });
+    let fit = |s: &str, px: f32, width: u32| font::fit_ui_text_lines(s, &description, px, width);
+    let title = fit(&overlay.title, title_size, content_width);
+    let query = overlay.query.clone();
+    let trailing = if query.as_deref() == Some("")
+        && !overlay.locked
+        && let Some(prompt) = overlay.query_prompt
+    {
+        let used = search::icon_slot(query_size, query_width);
+        fit(prompt, size, query_width.saturating_sub(used + 6))
+    } else {
+        String::new()
+    };
+    let items = row_icons::items_text(&overlay.items, icons, uploaded);
+    let items = fit(&items, size, items_width);
+    // The footer uses a full-text fallback on extremely narrow displays.
+    // Never abbreviate a destructive decision to an ambiguous ellipsis.
+    let labels = [
+        ("Revert  Esc", "Revert"),
+        ("Keep session", "Keep"),
+        ("Save all  Ctrl+S", "Save"),
+    ];
+    let available = content_width.saturating_sub(2 * panel::PreviewButtons::GAP as u32) / 3;
+    let budget = available.saturating_sub(18);
+    let buttons = labels.map(|(long, short)| {
+        let label = if !overlay.preview_actions || !card {
+            ""
+        } else if font::measure_ui_text_width(long, &description, hint_size) <= budget {
+            long
+        } else if font::measure_ui_text_width(short, &description, hint_size) <= budget {
+            short
+        } else {
+            ""
+        };
+        (label.to_owned(), hint_size, ui.item_ink, 0.)
+    });
+    let hint = fit(&overlay.hint, hint_size, content_width);
+    let pitch = row_pitch(overlay, viewport[3], size, ui);
+    let has_query = overlay.query.is_some();
+    [
+        (title, title_size, ui.panel_title_ink, 0.0),
+        (query.unwrap_or_default(), query_size, ui.query_ink, 0.0),
+        (items, size, ui.item_ink, pitch),
+        (hint, hint_size, ui.hint_ink, 0.0),
+        (trailing, size, ui.hint_ink, 0.0),
+    ]
+    .into_iter()
+    .chain(buttons)
+    .enumerate()
+    .map(move |(slot, (text, px, ink, pitch))| {
+        if slot == 1 && has_query {
+            search::raster(&text, &description, px, scale, query_width, ink)
+        } else if slot == TRAILING && clear {
+            clear_icon(ink, scale)
+        } else if text.is_empty() {
+            (Vec::new(), 0, 0)
+        } else {
+            font::render_ui_rows(&text, &description, px, scale, ink, pitch)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::api::SystemUiListViewport;
+
+    #[test]
+    fn field_hit_follows_the_visible_icon_including_during_opening() {
+        let ui = ui_theme::palette();
+        let style = panel::ControlStyle {
+            ui,
+            accent: [0.1, 0.4, 0.9, 1.0],
+            opacity: 1.0,
+        };
+        let mut overlay = SystemUiOverlay {
+            query_prompt: Some("Search"),
+            query: Some("typed".into()),
+            query_selected: true,
+            ..Default::default()
+        };
+        let layout = PanelContents {
+            query_field: Some([20.0, 20.0, 220.0, 40.0]),
+            query_text: Some([32.0, 28.0]),
+            ..Default::default()
+        };
+        let field = |overlay: &SystemUiOverlay, width, trailing| {
+            SearchField::new(&layout, overlay, &style, (width, 24.0), trailing)
+        };
+        let filled = field(&overlay, 140.0, (18.0, 18.0));
+        assert!(filled.clear);
+        assert!(!filled.blink);
+        assert_eq!(filled.trailing_pos, Some((215.0, 31.0)));
+        assert_eq!(filled.caret.unwrap().rect[0], 172.0);
+        assert!(!field(&overlay, 140.0, (0.0, 0.0)).clear);
+        assert!(!field(&overlay, 180.0, (18.0, 18.0)).clear);
+        overlay.query = Some(String::new());
+        let empty = field(&overlay, 16.0, (50.0, 20.0));
+        assert!(!empty.clear);
+        assert_eq!(empty.trailing_pos, Some((54.0, 30.0)));
+        overlay.query = Some("not editable".into());
+        overlay.query_prompt = None;
+        let readonly = field(&overlay, 80.0, (0.0, 0.0));
+        assert!(!readonly.clear && !readonly.blink && readonly.caret.is_none());
+    }
+
+    #[test]
+    fn row_leading_tracks_available_space_and_ignores_the_scroll_guard() {
+        let ui = ui_theme::palette();
+        let mut overlay = SystemUiOverlay {
+            items: vec!["Example".to_owned(); 12],
+            title: "List".into(),
+            query: Some(String::new()),
+            hint: "Enter".into(),
+            ..Default::default()
+        };
+        let roomy = row_pitch(&overlay, 900.0, 18.0, ui);
+        let compact = row_pitch(&overlay, 520.0, 18.0, ui);
+        assert!(roomy > compact && compact > 0.0);
+        overlay.items.push("guard".into());
+        overlay.list_viewport = Some(SystemUiListViewport {
+            rows: 13,
+            visible_rows: 12,
+            fraction: 0.3,
+        });
+        assert_eq!(row_pitch(&overlay, 520.0, 18.0, ui), compact);
+        overlay.locked = true;
+        assert_eq!(row_pitch(&overlay, 900.0, 18.0, ui), 0.0);
+    }
+
+    #[test]
+    fn field_icon_scales_without_reserving_space_in_an_empty_query() {
+        let mut overlay = SystemUiOverlay {
+            query: Some("fire".into()),
+            query_prompt: Some("Find apps"),
+            ..Default::default()
+        };
+        for scale in [1.0, 1.5, 2.0] {
+            let sections: Vec<_> =
+                rasterize(&overlay, [0.0, 0.0, 800.0, 600.0], scale, None, |_| false).collect();
+            assert_eq!(sections.len(), SLOTS);
+            let (rgba, width, height) = &sections[TRAILING];
+            assert_eq!(*width, (18.0 * scale) as u32);
+            assert_eq!(width, height);
+            assert!(rgba.chunks_exact(4).any(|p| p[3] > 0));
+            assert_eq!(rgba[3], 0);
+        }
+        let typed = field_width(&overlay, 65.0, 18.0);
+        assert_eq!(
+            field_width(&overlay, 480.0, 18.0),
+            480.0 + panel::QUERY_CLEAR_SLOT
+        );
+        overlay.query = Some(String::new());
+        assert_eq!(field_width(&overlay, 15.0, 60.0), typed);
+        assert_eq!(field_width(&overlay, 420.0, 60.0), 486.0);
+        overlay.locked = true;
+        assert_eq!(
+            rasterize(&overlay, [0.0, 0.0, 800.0, 600.0], 1.0, None, |_| false)
+                .nth(TRAILING)
+                .unwrap()
+                .1,
+            0
+        );
+    }
+}

@@ -27,10 +27,29 @@
 /// A rectangle in screen pixels: `[x, y, w, h]`.
 pub(crate) type Rect = [f32; 4];
 
+/// Trailing search-field space reserved for the clear control.
+pub(crate) const QUERY_CLEAR_SLOT: f32 = 32.0;
+
+/// Keep the clear target inside the field and leave room for query text.
+pub(crate) fn query_clear_rect(field: Rect) -> Option<Rect> {
+    let [x, y, w, h] = field;
+    if !field.iter().all(|v| v.is_finite()) || w < QUERY_CLEAR_SLOT * 2.0 || h <= 0.0 {
+        return None;
+    }
+    let size = QUERY_CLEAR_SLOT.min(h);
+    Some([
+        x + w - QUERY_CLEAR_SLOT + (QUERY_CLEAR_SLOT - size) * 0.5,
+        y + (h - size) * 0.5,
+        size,
+        size,
+    ])
+}
+
 /// A rasterized section's `(width, height)` in pixels. `(0.0, 0.0)` means the
 /// section is absent.
 pub(crate) type Size = (f32, f32);
 
+use crate::backend::api::PreviewAction;
 use crate::backend::compositor_common::ui_theme;
 
 /// Padding between the card edge and its contents.
@@ -72,7 +91,7 @@ const QUERY_LEAD: f32 = 16.0;
 /// Baseline offset of the query text inside its field.
 const QUERY_TEXT_LEAD: f32 = 8.0;
 /// Corner radius of the query field.
-pub(crate) const QUERY_RADIUS: f32 = 10.0;
+pub(crate) const QUERY_RADIUS: f32 = xbar_core::components::FIELD_RADIUS;
 #[must_use]
 pub(crate) fn query_radius(field_h: f32) -> f32 {
     if field_h.is_finite() && field_h > 0.0 && field_h < 2.0 * QUERY_RADIUS {
@@ -82,7 +101,7 @@ pub(crate) fn query_radius(field_h: f32) -> f32 {
     }
 }
 /// Corner radius of the selection pill.
-pub(crate) const SELECTION_RADIUS: f32 = 8.0;
+pub(crate) const SELECTION_RADIUS: f32 = xbar_core::components::ROW_RADIUS;
 #[must_use]
 pub(crate) fn selection_radius(row_h: f32) -> f32 {
     if row_h.is_finite() && row_h > 0.0 && row_h < 2.0 * SELECTION_RADIUS {
@@ -98,6 +117,52 @@ const SELECTION_BLEED: f32 = 8.0;
 /// (`compositor_font::TEXT_PAD`), which has to come back out of the item block
 /// before it can be divided into rows.
 const TEXT_PAD: f32 = 2.0;
+/// Reserve the same space for the card bands when paging and rasterizing.
+/// The available height includes the list's non-selectable status row.
+pub(crate) struct ListBands {
+    pub(crate) title: bool,
+    pub(crate) query: bool,
+    pub(crate) preview_actions: bool,
+    pub(crate) hint: bool,
+}
+
+impl ListBands {
+    pub(crate) fn available_height(&self, height: f32, size: f32, ui: &ui_theme::UiPalette) -> f32 {
+        // Keep the header and Dock clear on a desktop. Short outputs can
+        // give back part of this space before squeezing the row targets.
+        let clearance = xbar_core::edge_shell::VERTICAL_CLEARANCE as f32;
+        let edges = (height * 0.2).clamp(clearance * 0.5, clearance);
+        let mut reserved = edges + 2.0 * ui.effective_pad() + ui.effective_gap() + 2.0 * TEXT_PAD;
+        if self.title {
+            reserved += (size * 1.25).ceil() + 2.0 * TEXT_PAD;
+        }
+        if self.query {
+            reserved += ui.effective_gap() + (size * 1.5).ceil() + QUERY_LEAD;
+        }
+        if self.preview_actions {
+            reserved += ui.effective_gap() + size.ceil() + 18.0;
+        } else if self.hint {
+            reserved += ui.effective_gap() + size.ceil() + 2.0 * TEXT_PAD;
+        }
+        (height - reserved).max(0.0)
+    }
+
+    pub(crate) fn preview_capacity(height: f32, size: f32) -> usize {
+        let bands = Self {
+            title: true,
+            query: true,
+            preview_actions: true,
+            hint: false,
+        };
+        let available = bands.available_height(height, size, ui_theme::palette());
+        // Leave one line for status and keep the normal twelve-row extent
+        // at the default 18px font when the user magnifies their text.
+        let lines = (available / (size * 1.2).ceil()).floor() as usize;
+        let limit = (12.0 * 18.0 / size).floor() as usize;
+        lines.saturating_sub(1).min(limit).clamp(1, 12)
+    }
+}
+
 /// Narrowest content column. Below this a one-word panel would be a stub.
 const MIN_CONTENT_W: f32 = 360.0;
 /// Closest the card may come to the screen edges.
@@ -945,6 +1010,8 @@ pub(crate) struct HitGeometry {
     /// than picking a list row or dismissing like a scrim click.
     side_preview: Option<Rect>,
     query_field: Option<Rect>,
+    query_clear: bool,
+    preview_buttons: Option<PreviewButtons>,
     scroll_track: Option<Rect>,
     list_viewport: Option<crate::backend::api::SystemUiListViewport>,
     list_clip: Option<Rect>,
@@ -964,6 +1031,8 @@ pub(crate) enum Hit {
     Item(usize, f32),
     /// The search field — not a row and not a dismiss.
     Query,
+    QueryClear,
+    PreviewAction(PreviewAction),
     /// The windowed-list scroll track; `t` is 0..=1 along its height.
     Scrollbar(f32),
 }
@@ -995,10 +1064,24 @@ impl HitGeometry {
             row_icons: contents.row_icons,
             side_preview: None,
             query_field: contents.query_field,
+            query_clear: false,
+            preview_buttons: None,
             scroll_track: contents.scroll_track,
             list_viewport: contents.list_viewport,
             list_clip: contents.list_clip,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_query_clear(mut self, visible: bool) -> Self {
+        self.query_clear = visible;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_preview_buttons(mut self, buttons: Option<PreviewButtons>) -> Self {
+        self.preview_buttons = buttons;
+        self
     }
 
     /// Attach the side preview's painted frame as a dead zone. Called with
@@ -1019,6 +1102,19 @@ impl HitGeometry {
                 Some(frame) if contains(frame, x, y) => Hit::Preview,
                 _ => Hit::Outside,
             };
+        }
+        if let Some(buttons) = self.preview_buttons
+            && let Some(action) = buttons.hit(x, y)
+        {
+            return Hit::PreviewAction(action);
+        }
+        if self.query_clear
+            && self
+                .query_field
+                .and_then(query_clear_rect)
+                .is_some_and(|rect| contains(rect, x, y))
+        {
+            return Hit::QueryClear;
         }
         let Some(items) = self.items else {
             if let Some(query) = self.query_field {
@@ -1091,6 +1187,150 @@ fn contains(rect: Rect, x: f32, y: f32) -> bool {
         && y >= rect[1]
         && x < rect[0] + rect[2]
         && y < rect[1] + rect[3]
+}
+
+/// Fixed decisions share the footer band with the ordinary keyboard hint.
+/// Each rectangle is used for both painting and pointer dispatch. The band
+/// never participates in row selection or fractional list scrolling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PreviewButtons {
+    pub(crate) rects: [Rect; 3],
+}
+
+impl PreviewButtons {
+    pub(crate) const GAP: f32 = xbar_core::components::CONTROL_GAP;
+    pub(crate) const ACTIONS: [PreviewAction; 3] = [
+        PreviewAction::Revert,
+        PreviewAction::Keep,
+        PreviewAction::Save,
+    ];
+
+    pub(crate) fn size(labels: [Size; 3]) -> Option<Size> {
+        if labels
+            .iter()
+            .any(|&(w, h)| !(w > 0. && h > 0. && w.is_finite() && h.is_finite()))
+        {
+            return None;
+        }
+        let w = labels.iter().map(|s| s.0).fold(0.0, f32::max);
+        let h = labels.iter().map(|s| s.1).fold(0.0, f32::max);
+        Some((
+            (3.0 * (w + 16.0) + 2.0 * Self::GAP).max(480.0),
+            (h + 14.).max(34.),
+        ))
+    }
+
+    pub(crate) fn layout(card: Rect, layout: &PanelContents, labels: [Size; 3]) -> Option<Self> {
+        let (_, height) = Self::size(labels)?;
+        let [left, top] = layout.hint?;
+        let pad = left - card[0];
+        let width = (card[2] - 2.0 * pad - 2.0 * Self::GAP) / 3.0;
+        // During the opening spring a missing or clipped label never
+        // leaves a live, invisible Save target behind.
+        if !width.is_finite()
+            || width < 40.0
+            || top + height > card[1] + card[3]
+            || labels.iter().any(|s| s.0 + 6.0 > width)
+        {
+            return None;
+        }
+        Some(Self {
+            rects: std::array::from_fn(|i| {
+                [left + i as f32 * (width + Self::GAP), top, width, height]
+            }),
+        })
+    }
+
+    pub(crate) fn positions(self, labels: [Size; 3]) -> [Option<(f32, f32)>; 3] {
+        std::array::from_fn(|i| {
+            let [x, y, w, h] = self.rects[i];
+            Some((
+                (x + (w - labels[i].0) * 0.5).round(),
+                (y + (h - labels[i].1) * 0.5).round(),
+            ))
+        })
+    }
+
+    fn hit(self, x: f32, y: f32) -> Option<PreviewAction> {
+        self.rects
+            .iter()
+            .position(|&rect| contains(rect, x, y))
+            .map(|i| Self::ACTIONS[i])
+    }
+}
+
+/// A control's material is independent of the backend's GL binding.
+/// A stroke is an inset one-pixel edge, never an extra input region.
+pub(crate) struct Control {
+    pub(crate) rect: Rect,
+    pub(crate) radius: f32,
+    pub(crate) fill: [f32; 4],
+    pub(crate) stroke: Option<[f32; 4]>,
+}
+
+pub(crate) struct ControlStyle<'a> {
+    pub(crate) ui: &'a ui_theme::UiPalette,
+    pub(crate) accent: [f32; 4],
+    pub(crate) opacity: f32,
+}
+
+impl ControlStyle<'_> {
+    pub(crate) fn preview_button(&self, rect: Rect, action: PreviewAction) -> Control {
+        let primary = action == PreviewAction::Save;
+        Control {
+            rect,
+            radius: selection_radius(rect[3]),
+            fill: ui_theme::UiPalette::faded(
+                query_field_fill(self.ui.field, self.accent, self.ui.selection_alpha, primary),
+                self.opacity,
+            ),
+            stroke: Some(if primary {
+                ui_theme::UiPalette::faded(self.accent, self.opacity * 0.60)
+            } else {
+                ui_theme::UiPalette::ink(self.ui.hint_ink, self.opacity * 0.24)
+            }),
+        }
+    }
+
+    pub(crate) fn field(&self, rect: Rect, selected: bool) -> Control {
+        let fill = query_field_fill(
+            self.ui.field,
+            self.accent,
+            self.ui.selection_alpha,
+            selected,
+        );
+        let stroke = if selected {
+            ui_theme::UiPalette::faded(self.accent, 0.65 * self.opacity)
+        } else {
+            ui_theme::UiPalette::ink(self.ui.hint_ink, 0.25 * self.opacity)
+        };
+        Control {
+            rect,
+            radius: query_radius(rect[3]),
+            fill: ui_theme::UiPalette::faded(fill, self.opacity),
+            stroke: Some(stroke),
+        }
+    }
+
+    /// A hover preview never takes the keyboard selection's outline. Restore
+    /// the text padding on roomy rows so adjacent states do not overlap.
+    pub(crate) fn row(&self, mut rect: Rect, hover: Option<f32>) -> Control {
+        if rect[3] >= 28.0 {
+            rect[1] += TEXT_PAD;
+            rect[3] -= 2.0 * TEXT_PAD;
+        }
+        let intensity = self.ui.selection_alpha;
+        let tint = |a| {
+            let [r, g, b, _] = self.accent;
+            [r, g, b, self.opacity * a]
+        };
+        Control {
+            rect,
+            radius: selection_radius(rect[3]),
+            fill: tint(intensity * hover.map_or(1.0, |p| 0.38 * p)),
+            stroke: hover.is_none().then(|| tint((intensity * 1.45).min(0.62))),
+        }
+    }
 }
 
 /// Fill for the search field. A selected field (click-to-replace) wears the
@@ -2371,5 +2611,134 @@ mod tests {
             "bands should pack on a short card"
         );
         assert!(squat.query_field.unwrap()[1] < tall.query_field.unwrap()[1]);
+    }
+}
+
+#[cfg(test)]
+mod query_clear_tests {
+    use super::*;
+
+    #[test]
+    fn clear_target_stays_inside_field_and_rejects_narrow_or_invalid_fields() {
+        assert_eq!(
+            query_clear_rect([10.0, 20.0, 100.0, 40.0]),
+            Some([78.0, 24.0, 32.0, 32.0])
+        );
+        assert_eq!(
+            query_clear_rect([10.0, 20.0, 100.0, 20.0]),
+            Some([84.0, 20.0, 20.0, 20.0])
+        );
+        for field in [
+            [0.0, 0.0, 63.0, 30.0],
+            [0.0, 0.0, 90.0, 0.0],
+            [f32::NAN, 0.0, 100.0, 32.0],
+        ] {
+            assert!(query_clear_rect(field).is_none());
+        }
+    }
+
+    #[test]
+    fn clear_target_is_opt_in_and_works_without_results() {
+        let geometry = HitGeometry {
+            panel: [0.0, 0.0, 200.0, 100.0],
+            items: None,
+            row_height: 0.0,
+            rows: 0,
+            row_icons: 0.0,
+            side_preview: None,
+            query_field: Some([10.0, 10.0, 180.0, 32.0]),
+            query_clear: false,
+            preview_buttons: None,
+            scroll_track: None,
+            list_viewport: None,
+            list_clip: None,
+        };
+        assert_eq!(geometry.hit_test(175.0, 25.0), Hit::Query);
+        assert_eq!(
+            geometry.with_query_clear(true).hit_test(175.0, 25.0),
+            Hit::QueryClear
+        );
+        assert_eq!(
+            geometry.with_query_clear(true).hit_test(25.0, 25.0),
+            Hit::Query
+        );
+        assert_eq!(
+            geometry.with_query_clear(true).hit_test(220.0, 25.0),
+            Hit::Outside
+        );
+    }
+}
+
+#[cfg(test)]
+mod preview_button_tests {
+    use super::*;
+    use crate::backend::api::SystemUiListViewport;
+
+    #[test]
+    fn preview_actions_are_fixed_across_fractional_scroll_and_use_painted_bounds() {
+        let labels = [(94., 22.), (100., 22.), (120., 22.)];
+        let footer = PreviewButtons::size(labels).unwrap();
+        let raw = SectionSizes {
+            title: (130., 22.),
+            query: (240., 24.),
+            items: (200., 6. * 32. + 4.),
+            hint: footer,
+            row_icons: 0.,
+        };
+        let card = [-830., 40., 570., 480.];
+        let mut previous = None;
+        for fraction in [0., 0.45, 0.95] {
+            let view = SystemUiListViewport {
+                rows: 5,
+                visible_rows: 4,
+                fraction,
+            };
+            let layout = contents_scrolled(
+                card,
+                &raw,
+                6,
+                Some(1),
+                Some(Scroll {
+                    first: 3,
+                    visible: 4,
+                    total: 18,
+                }),
+                Some(view),
+            );
+            let buttons = PreviewButtons::layout(card, &layout, labels).unwrap();
+            if let Some(previous) = previous {
+                assert_eq!(buttons, previous);
+            }
+            previous = Some(buttons);
+            let geometry = HitGeometry::new(card, &layout, 6).with_preview_buttons(Some(buttons));
+            let track = layout.scroll_track.unwrap();
+            assert!(track[1] + track[3] < buttons.rects[0][1]);
+            for (rect, action) in buttons.rects.into_iter().zip(PreviewButtons::ACTIONS) {
+                let [x, y, w, h] = rect;
+                assert_eq!(
+                    geometry.hit_test((x + w / 2.).into(), (y + h / 2.).into()),
+                    Hit::PreviewAction(action)
+                );
+                assert_eq!(
+                    geometry.hit_test((x + w).into(), (y + h / 2.).into()),
+                    Hit::Panel
+                );
+                assert_eq!(geometry.hit_test(x.into(), (y + h).into()), Hit::Panel);
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_footer_cannot_leave_live_buttons_behind() {
+        let layout = PanelContents {
+            hint: Some([18., 110.]),
+            ..Default::default()
+        };
+        let labels = [(62., 18.); 3];
+        assert!(PreviewButtons::layout([0., 0., 480., 120.], &layout, labels).is_none());
+        assert!(PreviewButtons::layout([0., 0., 140., 160.], &layout, labels).is_none());
+        assert!(PreviewButtons::size([(0., 0.), labels[1], labels[2]]).is_none());
+        let geometry = HitGeometry::new([0., 0., 480., 160.], &layout, 0);
+        assert_eq!(geometry.hit_test(430., 120.), Hit::Panel);
     }
 }

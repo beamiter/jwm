@@ -953,17 +953,6 @@
     border-radius: 12px;
     padding: 7px 12px;
 }
-.jwm-browser .jwm-dialog-hint {
-    font-size: 0.9em;
-    color: alpha(@theme_fg_color, 0.72);
-}
-.jwm-browser .jwm-hint-warning {
-    color: mix(@theme_fg_color, #c47a1a, 0.84);
-}
-.jwm-browser .jwm-hint-error {
-    color: mix(@theme_fg_color, #cf4638, 0.84);
-}
-
 /* ============================================================================
  * 8. Dual-Pane Comparison View
  * ============================================================================ */
@@ -1132,97 +1121,39 @@
 }
 
 /* ============================================================================
- * 10. Spotlight-Grade Command Palette (Ctrl+K)
+ * 10. Files and Knowledge command categories. The shared palette owns layout.
  * ============================================================================ */
-.jwm-command-palette {
-    background-color: @jwm_chrome;
-}
-.jwm-command-palette .jwm-palette-search {
-    min-height: 44px;
-    font-size: 1.08em;
-    border-radius: 13px;
-    padding: 4px 14px;
-    background-color: @jwm_canvas;
-    border: none;
-    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
-                0 2px 8px alpha(black, 0.06);
-    transition: box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
-}
-.jwm-command-palette .jwm-palette-search:focus-within {
-    box-shadow: inset 0 0 0 1.5px @jwm_accent_strong,
-                0 0 0 3px alpha(@theme_selected_bg_color, 0.14),
-                0 3px 10px alpha(black, 0.08);
-}
-.jwm-command-palette .jwm-palette-list {
-    background-color: transparent;
-}
-.jwm-command-palette .jwm-palette-list > row {
-    border-radius: 10px;
-    padding: 8px 12px;
-    margin: 2px 0;
-    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1),
-                box-shadow 130ms cubic-bezier(0.2, 0, 0, 1);
-}
-.jwm-command-palette .jwm-palette-list > row:hover {
-    background-color: @jwm_hover;
-}
-.jwm-command-palette .jwm-palette-list > row:selected {
-    background-color: @jwm_accent_soft;
-    color: @theme_text_color;
-    box-shadow: inset 3px 0 0 @jwm_accent,
-                inset 0 0 0 1px alpha(@theme_selected_bg_color, 0.24);
-}
-.jwm-command-palette .jwm-palette-badge {
-    font-size: 0.78em;
-    font-weight: 600;
-    padding: 2px 9px;
-    border-radius: 99px;
-    background-color: alpha(@theme_fg_color, 0.075);
-    color: alpha(@theme_fg_color, 0.8);
-}
 .jwm-command-palette .jwm-cat-tools {
     background-color: alpha(#d48926, 0.15);
-    color: mix(@theme_fg_color, #b56f14, 0.85);
+    color: mix(@theme_fg_color, #b56f14, 0.48);
 }
 .jwm-command-palette .jwm-cat-view {
     background-color: alpha(#6366d6, 0.15);
-    color: mix(@theme_fg_color, #5256c4, 0.85);
+    color: mix(@theme_fg_color, #5256c4, 0.48);
 }
 .jwm-command-palette .jwm-cat-find {
     background-color: alpha(#23989e, 0.15);
-    color: mix(@theme_fg_color, #1a8187, 0.85);
+    color: mix(@theme_fg_color, #1a8187, 0.48);
 }
 .jwm-command-palette .jwm-cat-file {
     background-color: alpha(#3b82d6, 0.15);
-    color: mix(@theme_fg_color, #2c71c4, 0.85);
+    color: mix(@theme_fg_color, #2c71c4, 0.48);
 }
 .jwm-command-palette .jwm-cat-action {
     background-color: alpha(#d9567c, 0.15);
-    color: mix(@theme_fg_color, #c43f66, 0.85);
+    color: mix(@theme_fg_color, #c43f66, 0.48);
 }
 .jwm-command-palette .jwm-cat-appearance {
     background-color: alpha(#9564d1, 0.16);
-    color: mix(@theme_fg_color, #814fc0, 0.85);
+    color: mix(@theme_fg_color, #814fc0, 0.48);
 }
 .jwm-command-palette .jwm-cat-tag {
     background-color: alpha(#cf5448, 0.15);
-    color: mix(@theme_fg_color, #ba3f33, 0.85);
+    color: mix(@theme_fg_color, #ba3f33, 0.48);
 }
 .jwm-command-palette .jwm-cat-nav {
     background-color: alpha(#2f9e66, 0.15);
-    color: mix(@theme_fg_color, #248554, 0.85);
-}
-.jwm-command-palette .jwm-keycap {
-    font-family: monospace;
-    font-size: 0.82em;
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: 6px;
-    background-color: @jwm_canvas;
-    color: alpha(@theme_fg_color, 0.84);
-    box-shadow: inset 0 0 0 1px @jwm_hairline_strong,
-                inset 0 -2px 0 alpha(@theme_fg_color, 0.12),
-                0 1px 1px alpha(black, 0.05);
+    color: mix(@theme_fg_color, #248554, 0.48);
 }
 
 /* ============================================================================

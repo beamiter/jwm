@@ -33,6 +33,23 @@ enum MusicCommand {
     ResetEffects,
 }
 impl MusicCommand {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::PlayPause | Self::PlayQueue => "media-playback-start-symbolic",
+            Self::Stop => "media-playback-stop-symbolic",
+            Self::Next => "media-skip-forward-symbolic",
+            Self::Previous => "media-skip-backward-symbolic",
+            Self::Enqueue => "list-add-symbolic",
+            Self::RemoveQueued | Self::RemoveFolder => "list-remove-symbolic",
+            Self::ClearQueue => "edit-clear-all-symbolic",
+            Self::AddFolder => "folder-new-symbolic",
+            Self::ScanFolder => "view-refresh-symbolic",
+            Self::Search => "system-search-symbolic",
+            Self::Effects => "preferences-system-symbolic",
+            Self::ResetEffects => "edit-undo-symbolic",
+        }
+    }
+
     fn descriptor(self) -> jwm_content_ui::Command<Self> {
         use MusicCommand::*;
         let (title, keywords, shortcut): (
@@ -756,30 +773,21 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let effects_button = gtk::MenuButton::new();
     effects_button.set_label("Audio effects");
     let effects_popover = gtk::Popover::new();
-    let effects_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    effects_box.set_margin_top(12);
-    effects_box.set_margin_bottom(12);
-    effects_box.set_margin_start(12);
-    effects_box.set_margin_end(12);
-    let rg_label = gtk::Label::new(Some("_ReplayGain"));
-    rg_label.set_use_underline(true);
-    rg_label.set_xalign(0.);
+    use jwm_content_ui::forms::{self, Form, Tone};
+    let effects = Form::new(
+        &effects_popover,
+        "audio-volume-high-symbolic",
+        "Audio effects",
+        "Set loudness normalization and equalization.",
+    );
     let rg_modes = [
         gtk::ToggleButton::with_label("Off"),
         gtk::ToggleButton::with_label("Track"),
         gtk::ToggleButton::with_label("Album"),
     ];
-    rg_modes[1].set_group(Some(&rg_modes[0]));
-    rg_modes[2].set_group(Some(&rg_modes[0]));
+    let rg_row = forms::segments(&[&rg_modes[0], &rg_modes[1], &rg_modes[2]]);
     rg_modes[0].set_active(true);
-    rg_label.set_mnemonic_widget(Some(&rg_modes[0]));
-    effects_box.append(&rg_label);
-    let rg_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    rg_row.add_css_class("linked");
-    for mode in &rg_modes {
-        rg_row.append(mode);
-    }
-    effects_box.append(&rg_row);
+    effects.field_row("_ReplayGain", &rg_row, &rg_modes[0]);
     let mut eq_sliders = Vec::new();
     for name in ["Bass (100 Hz)", "Mid (1.1 kHz)", "Treble (11 kHz)"] {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -789,21 +797,23 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, -24., 12., 0.5);
         slider.set_width_request(220);
         slider.set_value(0.);
+        slider.set_draw_value(true);
+        slider.set_value_pos(gtk::PositionType::Right);
         slider.set_tooltip_text(Some(name));
+        label.set_mnemonic_widget(Some(&slider));
         slider.set_format_value_func(|_, value| format!("{value:+.1} dB"));
         row.append(&label);
         row.append(&slider);
-        effects_box.append(&row);
+        effects.root.append(&row);
         eq_sliders.push(slider);
     }
-    let effects_status = gtk::Label::new(Some("Neutral"));
-    effects_status.set_xalign(0.);
-    effects_status.set_wrap(true);
+    let effects_status = forms::feedback();
+    forms::set_feedback(&effects_status, Tone::Info, "Neutral");
     effects_status.set_max_width_chars(48);
     let effects_reset = gtk::Button::with_label("Reset audio effects");
-    effects_box.append(&effects_reset);
-    effects_box.append(&effects_status);
-    effects_popover.set_child(Some(&effects_box));
+    effects.root.append(&effects_status);
+    effects.root.append(&forms::actions(&[&effects_reset]));
+    effects_popover.set_child(Some(&effects.root));
     effects_button.set_popover(Some(&effects_popover));
     controls.append(&effects_button);
     let effects_updating = Rc::new(Cell::new(false));
@@ -821,7 +831,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             next.bands_db[index] = slider.value();
             match engine.set_effects(next) {
                 Ok(()) => settings.set(next),
-                Err(error) => status.set_text(&error),
+                Err(error) => forms::set_feedback(&status, Tone::Error, &error),
             }
         });
     }
@@ -845,7 +855,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             };
             match engine.set_effects(next) {
                 Ok(()) => settings.set(next),
-                Err(error) => status.set_text(&error),
+                Err(error) => forms::set_feedback(&status, Tone::Error, &error),
             }
         });
     }
@@ -858,7 +868,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let updating = Rc::clone(&effects_updating);
         effects_reset.connect_clicked(move |_| {
             if let Err(error) = engine.set_effects(EffectSettings::default()) {
-                status.set_text(&error);
+                forms::set_feedback(&status, Tone::Error, &error);
                 return;
             }
             settings.set(EffectSettings::default());
@@ -1416,16 +1426,19 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             }
             let search = search.clone();
             let effects = effects.clone();
-            jwm_content_ui::present(&window, commands, move |id| match id {
-                Search => {
-                    search.grab_focus();
-                }
-                Effects if effects.is_sensitive() => effects.popup(),
-                _ => {
-                    if let Some((_, button)) = available.iter().find(|(action, _)| *action == id)
-                        && button.is_sensitive()
-                    {
-                        button.emit_clicked();
+            jwm_content_ui::present_with_icons(&window, commands, MusicCommand::icon, move |id| {
+                match id {
+                    Search => {
+                        search.grab_focus();
+                    }
+                    Effects if effects.is_sensitive() => effects.popup(),
+                    _ => {
+                        if let Some((_, button)) =
+                            available.iter().find(|(action, _)| *action == id)
+                            && button.is_sensitive()
+                        {
+                            button.emit_clicked();
+                        }
                     }
                 }
             });
@@ -1986,7 +1999,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 },
             };
             if effects_status.text().as_str() != text {
-                effects_status.set_text(&text);
+                forms::set_feedback(&effects_status, Tone::Info, &text);
             }
         }
         if (volume.value() - engine.current_volume()).abs() > 0.0001 {

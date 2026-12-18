@@ -367,6 +367,8 @@ impl WaylandCompositor {
             (Some(old), Some(new)) => {
                 old.title != new.title
                     || old.query != new.query
+                    || old.query_prompt != new.query_prompt
+                    || old.preview_actions != new.preview_actions
                     || old.items != new.items
                     || old.hint != new.hint
                     || viewport_changed
@@ -526,6 +528,8 @@ impl WaylandCompositor {
         {
             Some(Hit::Panel) => SystemUiHitTarget::Panel,
             Some(Hit::Query) => SystemUiHitTarget::Query,
+            Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
+            Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
             Some(Hit::Scrollbar(t)) => SystemUiHitTarget::Scrollbar(t),
             Some(Hit::Preview) => SystemUiHitTarget::Preview,
             Some(Hit::Item(row, text_x)) => SystemUiHitTarget::Item(row, text_x),

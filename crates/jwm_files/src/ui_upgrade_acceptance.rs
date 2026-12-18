@@ -157,6 +157,44 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
             || palette.is_active() && search_focused(),
             "palette search focused",
         );
+        key(&["Page_Down"]);
+        until(
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() > 1)
+            },
+            "Page Down advances several commands",
+        );
+        assert!(search_focused());
+        let page_down_index = palette_list.selected_row().unwrap().index();
+        key(&["Page_Up"]);
+        until(
+            || {
+                palette_list
+                    .selected_row()
+                    .is_some_and(|row| row.index() < page_down_index)
+            },
+            "Page Up moves back toward the first command",
+        );
+        assert!(search_focused());
+        // A query edit resets navigation, including after a page movement.
+        key(&["a"]);
+        until(
+            || search.text() == "a",
+            "typing after page navigation reaches search",
+        );
+        key(&["ctrl+u"]);
+        until(
+            || {
+                search.text().is_empty()
+                    && palette_list
+                        .selected_row()
+                        .is_some_and(|row| row.index() == 0)
+            },
+            "Ctrl+U clears search and resets command selection",
+        );
+        assert!(search_focused());
         key(&["Down"]);
         until(
             || {
@@ -274,6 +312,42 @@ fn native_files_ui_upgrade_covers_palette_inspector_live_filter_zoom200_dualpane
                         .any(|w| w.has_focus())
             },
             "reopened palette search focused",
+        );
+        let palette_list: gtk::ListBox = named(palette.upcast_ref(), "jwm-files-palette-list");
+        let inspector: gtk::Box = named(window.upcast_ref(), "jwm-files-inspector");
+        let inspector_was_visible = inspector.is_visible();
+        key(&["z", "z", "z", "z", "z", "z", "z", "z"]);
+        until(
+            || search.text() == "zzzzzzzz" && palette_list.row_at_index(0).is_none(),
+            "unmatched query has no commands",
+        );
+        key(&["Return"]);
+        // Pump GTK long enough to observe the key event and a possible close.
+        let settle = Instant::now() + Duration::from_millis(150);
+        until(|| Instant::now() >= settle, "empty-result Enter processed");
+        assert!(
+            palette_win().is_some(),
+            "empty-result Enter keeps palette open"
+        );
+        assert_eq!(
+            inspector.is_visible(),
+            inspector_was_visible,
+            "empty-result Enter does not execute inspector"
+        );
+        assert!(
+            descendants(search.upcast_ref())
+                .iter()
+                .any(|w| w.has_focus())
+        );
+        key(&["ctrl+u"]);
+        until(
+            || {
+                search.text().is_empty()
+                    && palette_list
+                        .selected_row()
+                        .is_some_and(|row| row.index() == 0)
+            },
+            "Ctrl+U restores commands after an empty result",
         );
         key(&["i", "n", "s", "p", "e", "c", "t", "o", "r"]);
         until(|| search.text() == "inspector", "real query remains intact");

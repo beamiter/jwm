@@ -9952,6 +9952,125 @@ fn wayland_debug_hud_rides_the_deferred_linear_route() {
     }
 }
 
+/// Resolve physical input against the actual 150% GLES frame, including
+/// the transition back to a plain hint when preview ownership ends.
+#[test]
+fn wayland_appearance_actions_have_visible_labels_and_retire_their_targets() {
+    use crate::backend::api::{
+        PreviewAction, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport,
+    };
+    use crate::backend::compositor_common::{panel_text, system_ui_panel as panel};
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const W: i32 = 960;
+    const H: i32 = 720;
+    const SCALE: f32 = 1.5;
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        let mut overlay = SystemUiOverlay {
+            viewport: SystemUiViewport::fullscreen(W, H),
+            content_scale: Some(SCALE),
+            title: "APPEARANCE".into(),
+            query: Some("motion".into()),
+            query_prompt: Some("Search"),
+            items: vec![
+                "Motion · Reduced".into(),
+                "Motion · Normal".into(),
+                "Preview".into(),
+            ],
+            hint: "Enter choose".into(),
+            preview_actions: true,
+            ..Default::default()
+        };
+        let render = |compositor: &mut super::WaylandCompositor| {
+            compositor.force_full_redraw();
+            assert!(compositor.render_frame(&gl, &[], None, false, false, false, None, false));
+        };
+        compositor.set_system_ui(Some(overlay.clone()));
+        render(&mut compositor);
+        let dims = |slot: usize| {
+            let (_, w, h) = compositor.sysui_textures[slot].expect("missing panel label");
+            (w as f32 / SCALE, h as f32 / SCALE)
+        };
+        let labels = std::array::from_fn(|i| dims(panel_text::BUTTON_START + i));
+        let sizes = panel::SectionSizes {
+            title: dims(0),
+            query: (
+                panel_text::field_width(&overlay, dims(1).0, dims(panel_text::TRAILING).0),
+                dims(1).1,
+            ),
+            items: dims(2),
+            hint: panel::PreviewButtons::size(labels).unwrap(),
+            row_icons: 0.0,
+        };
+        let (width, height) = panel::target_size(&sizes, W as f32 / SCALE, 0.);
+        compositor.system_ui_island.advance_with_motion(
+            std::time::Instant::now(),
+            width,
+            height,
+            false,
+        );
+        render(&mut compositor);
+        let frame = read_fbo_frame(&gl, compositor.output_fbo, W, H);
+        // Find each button through the public hit map, independent of theme
+        // padding. A text-free rectangle has no contrast in its interior.
+        let mut save = None;
+        for (x, action) in [
+            (230, PreviewAction::Revert),
+            (480, PreviewAction::Keep),
+            (730, PreviewAction::Save),
+        ] {
+            let ys: Vec<_> = (0..H)
+                .filter(|&y| {
+                    compositor.system_ui_hit_test(x as f64, y as f64) == Hit::PreviewAction(action)
+                })
+                .collect();
+            assert!(
+                ys.len() >= 40,
+                "{action:?} has no full-size physical target"
+            );
+            let mut range = (u8::MAX, u8::MIN);
+            for &y in &ys[8..ys.len() - 8] {
+                for px in x - 72..x + 72 {
+                    let [r, g, b, _] =
+                        frame_pixel(&frame, W as usize, H as usize, px as usize, y as usize);
+                    let light = ((r as u16 + g as u16 + b as u16) / 3) as u8;
+                    range = (range.0.min(light), range.1.max(light));
+                }
+            }
+            assert!(
+                range.1 - range.0 > 40,
+                "{action:?} label absent from its target"
+            );
+            if action == PreviewAction::Save {
+                save = Some((x as f64, ys[ys.len() / 2] as f64));
+            }
+        }
+        let (x, y) = save.unwrap();
+        overlay.preview_actions = false;
+        compositor.set_system_ui(Some(overlay));
+        assert_eq!(compositor.system_ui_hit_test(x, y), Hit::Unavailable);
+        render(&mut compositor);
+        assert!(
+            compositor.sysui_textures[panel_text::BUTTON_START..]
+                .iter()
+                .all(Option::is_none)
+        );
+        assert!(!matches!(
+            compositor.system_ui_hit_test(x, y),
+            Hit::PreviewAction(_)
+        ));
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
 /// Fractional list motion reuses the text bitmap, clips the moving rows, and
 /// leaves the query, status row and footer at exactly the same screen pixels.
 #[test]

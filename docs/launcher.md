@@ -10,9 +10,14 @@ Search and command input accept up to 256 Unicode characters. Further typing
 is ignored until characters are removed; multibyte characters count as one.
 
 Use `Ctrl+Backspace` or `Ctrl+W` to delete the last word and trailing
-whitespace. `Ctrl+U` clears the field. These edits also work in keybinding
-help, clipboard history, wallpaper, music and video searches. Configured
+whitespace. Press `Ctrl+U` or click the × at the right of a nonempty field to
+clear the search and keep typing. Search fields in keybinding help, clipboard
+history, wallpaper, music and video use the same editing controls. Configured
 panel shortcuts retain priority. A word ends at Unicode whitespace.
+
+With an empty search, launch history takes priority. Applications with desktop
+entries appear before PATH commands at the same history score. Typing
+searches the complete catalog, and `apps:` lists both sources.
 
 ## Search scopes
 
@@ -21,6 +26,7 @@ panel shortcuts retain priority. A word ends at Unicode whitespace.
 | `apps: studio visual` or `应用：studio visual` | Applications only, even if the first word names an executable |
 | `/github firefox` | Windows with both terms, for example a GitHub title and Firefox class |
 | `settings: remote desktop` or `设置：远控` | Shell Hub controls |
+| `settings: motion` or `设置：字体 18` | [Appearance](ui-theme.md#appearance-settings) with the filter already applied |
 | `sessions: project` or `会话：project` | Registered agent sessions |
 | `scenes: work` or `场景：work` | Saved work scenes |
 | `> xterm` | Run a program directly |
@@ -55,7 +61,9 @@ The launcher chooses a translated desktop name using the first nonempty
 `LC_ALL`, `LC_MESSAGES` or `LANG`. For example, `zh_CN.UTF-8` tries
 `Name[zh_CN]`, then `Name[zh]`, then `Name`. The displayed name also supplies
 `%c` and the alphabetical sort key. The original name remains searchable
-and continues to identify launch history. Localized names, generic names
+and continues to identify launch history. When a file supplies a blank
+`Name=`, its desktop ID supplies the history key and the fallback label.
+A matching translation still takes precedence. Localized names, generic names
 and keywords share a limit of 64 search aliases per entry, with priority
 for the current locale.
 
@@ -90,9 +98,10 @@ after a valid executable are preserved.
 
 Rows show the application's icon beside its name: icons come from the
 entry's `Icon=` key, resolved through the icon theme by the same cached
-resolver the status bars use, and decode on a worker thread — a missing icon
-leaves the plain text row, and an in-flight decode pops in without moving
-the text. A window row leads with the generic window glyph until its icon
+resolver the status bars use, and decode on a worker thread. When no explicit
+icon theme is configured, a miss in `hicolor` and the pixmaps directories also
+checks for an exact-size Adwaita or Yaru PNG. Unresolved icons leave the text
+visible, and an in-flight decode can finish without moving the text. A window row leads with the generic window glyph until its icon
 is on screen; the glyph disappears in the same frame the real icon draws —
 the two never sit side by side — and a row whose icon is still decoding or
 resolves to nothing keeps the glyph, so there is never an empty hole.

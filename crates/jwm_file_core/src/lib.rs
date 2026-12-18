@@ -134,7 +134,7 @@ pub use local::{IndexedLocation, ListedDirectory, ObservedDirectory, ObservedLis
 #[cfg(target_os = "linux")]
 pub use mkdir::{
     DirectoryHandle, MakeDirectoryError, MakeDirectoryOutcome, PinnedDocument,
-    ResolvedSymlinkTarget,
+    ResolvedSymlinkTarget, single_name as is_single_name,
 };
 #[cfg(target_os = "linux")]
 pub use move_file::{

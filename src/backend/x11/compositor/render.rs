@@ -17,6 +17,7 @@ use crate::backend::compositor_common::genie::{
     GenieDirection, dock_item_preview_target, output_bounds_for_anchor, preview_rect_at_edge,
 };
 use crate::backend::compositor_common::minimized_thumbnail::{ThumbnailPurpose, ThumbnailSource};
+use crate::backend::compositor_common::panel_text;
 use crate::backend::compositor_common::system_ui_panel as panel;
 use crate::backend::compositor_common::ui_theme::{self, UiPalette};
 use crate::backend::compositor_common::window_glow::{
@@ -1514,82 +1515,25 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
-    /// Rasterize the four text sections of the system-UI panel (title, query
-    /// line, list items, footer hint), each with its own tone so the styled
-    /// card reads with clear hierarchy.
+    /// Upload the shared system-panel sections when their contents change.
     fn update_system_ui_textures(&mut self, overlay: &crate::backend::api::SystemUiOverlay) {
         if !self.sysui_text_dirty {
             return;
         }
-        let config = crate::config::CONFIG.load();
-        let description = config.system_ui_font();
-        let size = crate::backend::compositor_font::ui_font_pixel_size(description);
-        let ui = ui_theme::palette();
         let viewport = overlay.effective_viewport(self.screen_w as i32, self.screen_h as i32);
-        let content_width = panel::max_content_width(viewport[2]);
-        let query_width = panel::max_query_text_width(viewport[2]);
-        // A list with an icon column fits its text into what the column
-        // leaves; every other panel rasterizes against the full budget.
-        let items_width = if self.system_ui_row_icons.is_some() {
-            content_width.saturating_sub(panel::ROW_ICON_SLOT as u32)
-        } else {
-            content_width
-        };
-        let title_text = crate::backend::compositor_font::fit_ui_text_lines(
-            &overlay.title,
-            description,
-            size,
-            content_width,
-        );
-        let query_text = overlay.query.as_ref().map(|q| {
-            crate::backend::compositor_font::fit_ui_text_tail(
-                &format!("\u{f002}  {q}"),
-                description,
-                size,
-                query_width,
-            )
-        });
-        // A row whose real icon is uploaded loses its generic glyph from the
-        // rasterized text — the icon draws in the slot where the glyph stood;
-        // rows still decoding or without an answer keep the placeholder.
-        let items_joined = crate::backend::compositor_common::row_icons::items_text(
-            &overlay.items,
+        let sections = panel_text::rasterize(
+            overlay,
+            viewport,
+            1.0,
             self.system_ui_row_icons.as_deref(),
             |path| self.system_ui_row_icon_cache.get(path).is_some(),
         );
-        let items_text = crate::backend::compositor_font::fit_ui_text_lines(
-            &items_joined,
-            description,
-            size,
-            items_width,
-        );
-        let hint_text = crate::backend::compositor_font::fit_ui_text_lines(
-            &overlay.hint,
-            description,
-            size,
-            content_width,
-        );
-        // Title, query, list body, footer hint — brightest first.
-        let colors: [[u8; 4]; 4] = [ui.panel_title_ink, ui.query_ink, ui.item_ink, ui.hint_ink];
-        let texts: [Option<&str>; 4] = [
-            (!title_text.is_empty()).then_some(title_text.as_str()),
-            query_text.as_deref(),
-            (!items_text.is_empty()).then_some(items_text.as_str()),
-            (!hint_text.is_empty()).then_some(hint_text.as_str()),
-        ];
-        for (slot, text) in texts.into_iter().enumerate() {
+        for (slot, (pixels, w, h)) in sections.enumerate() {
             unsafe {
                 if let Some((old, _, _)) = self.sysui_textures[slot].take() {
                     self.gl.delete_texture(old);
                 }
             }
-            let Some(text) = text else { continue };
-            let (pixels, w, h) = crate::backend::compositor_font::render_ui_text_to_rgba(
-                text,
-                description,
-                size,
-                colors[slot],
-            );
             if w == 0 || h == 0 {
                 continue;
             }
@@ -1932,6 +1876,17 @@ impl<C: CompositorConnection> Compositor<C> {
                 } else {
                     self.gl.disable(glow::SCISSOR_TEST);
                 }
+            }
+        }
+    }
+
+    /// The border program and panel projection must already be bound.
+    unsafe fn paint_panel_control(&self, control: panel::Control) {
+        unsafe {
+            let [x, y, w, h] = control.rect;
+            self.sysui_fill_rounded(x, y, w, h, control.radius, control.fill);
+            if let Some(stroke) = control.stroke {
+                self.sysui_stroke_rounded(x, y, w, h, control.radius, 1.0, stroke);
             }
         }
     }
@@ -2971,7 +2926,7 @@ impl<C: CompositorConnection> Compositor<C> {
         };
         let trace_start = log::log_enabled!(target:"ui_frame_trace",log::Level::Debug)
             .then(std::time::Instant::now);
-        log::debug!(target:"ui_frame_trace","draw_begin frame={} theme={} dirty={} pending={} size={:?}",self.frame_stats.frame_count,overlay.title.contains("THEME"),self.sysui_text_dirty,self.needs_render,self.system_ui_island.size());
+        log::debug!(target:"ui_frame_trace","draw_begin frame={} theme={} dirty={} pending={} size={:?}",self.frame_stats.frame_count,matches!(overlay.title.as_str(), "THEME" | "APPEARANCE"),self.sysui_text_dirty,self.needs_render,self.system_ui_island.size());
         self.system_ui_hit_geometry = None;
         self.update_system_ui_textures(&overlay);
         let viewport = overlay.effective_viewport(self.screen_w as i32, self.screen_h as i32);
@@ -2982,7 +2937,7 @@ impl<C: CompositorConnection> Compositor<C> {
         } else {
             self.render_system_ui_panel(proj, &overlay, viewport);
         }
-        log::debug!(target:"ui_frame_trace","draw_end frame={} theme={} dirty={} pending={} size={:?} cpu_ms={}",self.frame_stats.frame_count,overlay.title.contains("THEME"),self.sysui_text_dirty,self.needs_render,self.system_ui_island.size(),trace_start.map_or(0,|start|start.elapsed().as_millis()));
+        log::debug!(target:"ui_frame_trace","draw_end frame={} theme={} dirty={} pending={} size={:?} cpu_ms={}",self.frame_stats.frame_count,matches!(overlay.title.as_str(), "THEME" | "APPEARANCE"),self.sysui_text_dirty,self.needs_render,self.system_ui_island.size(),trace_start.map_or(0,|start|start.elapsed().as_millis()));
         self.system_ui = Some(overlay);
     }
 
@@ -3002,9 +2957,12 @@ impl<C: CompositorConnection> Compositor<C> {
                 .unwrap_or((0.0, 0.0))
         };
         let (title_w, title_h) = dims(0);
-        let (query_w, query_h) = dims(1);
+        let query = dims(1);
+        let trailing = dims(panel_text::TRAILING);
+        let query_w = panel_text::field_width(overlay, query.0, trailing.0);
         let (items_w, items_h) = dims(2);
-        let (hint_w, hint_h) = dims(3);
+        let button_sizes = std::array::from_fn(|i| dims(panel_text::BUTTON_START + i));
+        let footer = panel::PreviewButtons::size(button_sizes).unwrap_or_else(|| dims(3));
 
         let ui = ui_theme::palette();
         let solid =
@@ -3014,9 +2972,9 @@ impl<C: CompositorConnection> Compositor<C> {
 
         let raw_sizes = panel::SectionSizes {
             title: (title_w, title_h),
-            query: (query_w, query_h),
+            query: (query_w, query.1),
             items: (items_w, items_h),
-            hint: (hint_w, hint_h),
+            hint: footer,
             // The column is reserved from the payload's first frame, so an
             // icon arriving later never moves the text.
             row_icons: if self.system_ui_row_icons.is_some() {
@@ -3249,36 +3207,29 @@ impl<C: CompositorConnection> Compositor<C> {
                 content_a,
                 ui,
             );
+            let style = panel::ControlStyle {
+                ui,
+                accent,
+                opacity: content_a,
+            };
+            let field = panel_text::SearchField::new(&layout, overlay, &style, query, trailing);
+            let buttons =
+                panel::PreviewButtons::layout([x, y, panel_w, panel_h], &layout, button_sizes);
             self.system_ui_hit_geometry = Some(
                 panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
+                    .with_query_clear(field.clear)
+                    .with_preview_buttons(buttons)
                     .with_side_preview(preview_frame),
             );
 
-            if let Some([fx, fy, fw, fh]) = layout.query_field {
-                let q_radius = panel::query_radius(fh);
-                self.sysui_fill_rounded(
-                    fx,
-                    fy,
-                    fw,
-                    fh,
-                    q_radius,
-                    UiPalette::faded(
-                        panel::query_field_fill(
-                            ui.field,
-                            accent,
-                            ui.selection_alpha,
-                            overlay.query_selected,
-                        ),
-                        content_a,
-                    ),
-                );
-                let field_border = if overlay.query_selected {
-                    [accent[0], accent[1], accent[2], 0.55 * content_a]
-                } else {
-                    UiPalette::ink(ui.hint_ink, 0.25 * content_a)
-                };
-                self.sysui_stroke_rounded(fx, fy, fw, fh, q_radius, 1.0, field_border);
+            // Paint the caret before switching from the border to the text program.
+            if let Some(background) = field.background {
+                self.paint_panel_control(background);
             }
+            if let Some(caret) = field.caret {
+                self.paint_panel_control(caret);
+            }
+            self.needs_render |= field.blink;
             // A spring may cross the viewport edge between two clipped row
             // targets. Clip the actual highlight draw as well as its target.
             let highlight_scissor_enabled = self.gl.is_enabled(glow::SCISSOR_TEST);
@@ -3302,22 +3253,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.needs_render = true;
             }
             if let Some(hover) = hover_selection.filter(|_| hover_p > 0.0) {
-                // Hover is a quiet preview, distinct from the keyboard's
-                // persistent selection below. Keeping both visible avoids a
-                // stationary pointer stealing focus from arrow-key input.
-                self.sysui_fill_rounded(
-                    hover[0],
-                    hover[1],
-                    hover[2],
-                    hover[3],
-                    panel::selection_radius(hover[3]),
-                    [
-                        accent[0],
-                        accent[1],
-                        accent[2],
-                        ui.selection_alpha * 0.32 * content_a * hover_p,
-                    ],
-                );
+                self.paint_panel_control(style.row(hover, Some(hover_p)));
             }
             if let Some(target) = layout.selection {
                 // The pill slides between rows rather than teleporting, so the
@@ -3334,36 +3270,18 @@ impl<C: CompositorConnection> Compositor<C> {
                 if self.system_ui_highlight.animating(target) {
                     self.needs_render = true;
                 }
-                let pill_radius = panel::selection_radius(pill[3]);
-                self.sysui_fill_rounded(
-                    pill[0],
-                    pill[1],
-                    pill[2],
-                    pill[3],
-                    pill_radius,
-                    [
-                        accent[0],
-                        accent[1],
-                        accent[2],
-                        ui.selection_alpha * content_a,
-                    ],
-                );
-                self.sysui_stroke_rounded(
-                    pill[0],
-                    pill[1],
-                    pill[2],
-                    pill[3],
-                    pill_radius,
-                    1.0,
-                    [
-                        accent[0],
-                        accent[1],
-                        accent[2],
-                        (ui.selection_alpha * 1.45).min(0.62) * content_a,
-                    ],
-                );
+                self.paint_panel_control(style.row(pill, None));
             }
             self.sysui_apply_list_clip(None, highlight_scissor, highlight_scissor_enabled);
+            if let Some(buttons) = buttons {
+                for (rect, action) in buttons
+                    .rects
+                    .into_iter()
+                    .zip(panel::PreviewButtons::ACTIONS)
+                {
+                    self.paint_panel_control(style.preview_button(rect, action));
+                }
+            }
             if let Some([dx, dy, dw, dh]) = layout.divider {
                 // A hairline is all the footer needs to stop reading as one
                 // more row of the list.
@@ -3566,7 +3484,11 @@ impl<C: CompositorConnection> Compositor<C> {
             }
             let query_text_pos = layout.query_text.map(|[qx, qy]| (qx, qy));
             let items_pos = layout.items.map(|[ix, iy]| (ix, iy));
-            let hint_pos = layout.hint.map(|[hx, hy]| (hx, hy));
+            let hint_pos = layout
+                .hint
+                .filter(|_| buttons.is_none())
+                .map(|[hx, hy]| (hx, hy));
+            let button_positions = buttons.map_or([None; 3], |b| b.positions(button_sizes));
 
             // The ring is a circular rounded rect, so a theme whose surfaces are
             // squircles asks for none of it and relies on the shader's own rim.
@@ -3736,8 +3658,9 @@ impl<C: CompositorConnection> Compositor<C> {
                 query_text_pos,
                 items_pos,
                 hint_pos,
+                field.trailing_pos,
             ];
-            for (slot, pos) in positions.into_iter().enumerate() {
+            for (slot, pos) in positions.into_iter().chain(button_positions).enumerate() {
                 let (Some((tex, w, h)), Some((tx, ty))) = (self.sysui_textures[slot], pos) else {
                     continue;
                 };
@@ -3817,33 +3740,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 }
             }
             self.sysui_apply_list_clip(None, previous_scissor, previous_scissor_enabled);
-            if overlay.query.is_some() {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                if panel::query_caret_visible(now_ms, overlay.query_selected)
-                    && let (Some(field), Some(origin), Some((_, w, h))) = (
-                        layout.query_field,
-                        layout.query_text,
-                        self.sysui_textures[1],
-                    )
-                {
-                    let [cx, cy, cw, ch] =
-                        panel::query_caret_rect(field, origin, w as f32, h as f32);
-                    self.sysui_fill_rounded(
-                        cx,
-                        cy,
-                        cw,
-                        ch,
-                        0.0,
-                        UiPalette::ink(ui.query_ink, content_a),
-                    );
-                }
-                if !overlay.query_selected {
-                    self.needs_render = true;
-                }
-            }
+
             self.gl.bind_vertex_array(None);
             self.gl.use_program(None);
         }

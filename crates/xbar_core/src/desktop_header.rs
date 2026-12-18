@@ -13,7 +13,14 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
         let viewport = viewport.normalized();
         let axis = BarAxis::new(self.config.edge, viewport, self.config.bar_height);
         let bar = axis.bounds;
-        let palette = Palette::for_theme(projected.theme);
+        let mut palette = Palette::for_theme(projected.theme);
+        let shell =
+            crate::shell_palette::ShellPalette::for_dark(projected.theme == ThemeMode::Dark);
+        let button = shell.button(false, crate::components::Interaction::Rest);
+        palette.pill = Rgba::from_color(button.top);
+        palette.hovered = Rgba::from_color(shell.hover);
+        palette.background =
+            Rgba::from_color([shell.panel[0], shell.panel[1], shell.panel[2], 1.0]);
         let mut scene = Scene {
             viewport,
             clip: Rect::from_size(viewport),

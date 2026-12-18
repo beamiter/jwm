@@ -195,11 +195,29 @@ fn native_files_evolution_covers_new_file_rename_states_archive_preview_sha256_a
         .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
         .unwrap();
     let hint: gtk::Label = named(dialog.upcast_ref(), "jwm-files-name-hint");
+    let accept = dialog
+        .widget_for_response(gtk::ResponseType::Accept)
+        .unwrap();
+    for invalid in ["", ".", "..", "nested/name", "payload.txt"] {
+        entry.set_text(invalid);
+        assert!(
+            !accept.is_sensitive(),
+            "invalid name {invalid:?} disables creation"
+        );
+        if !invalid.is_empty() {
+            assert!(hint.is_visible(), "invalid name {invalid:?} has a hint");
+        }
+        dialog.response(gtk::ResponseType::Accept);
+        assert!(dialog.is_mapped(), "invalid response keeps creation open");
+        assert_eq!(fs::read_dir(&source).unwrap().count(), 4);
+        assert_eq!(fs::read(source.join("payload.txt")).unwrap(), b"abc");
+    }
     entry.set_text("payload.txt");
     assert!(hint.is_visible());
     assert!(hint.text().contains("已有同名项目"));
     entry.set_text("notes.md");
     assert!(!hint.is_visible());
+    assert!(accept.is_sensitive());
     dialog.response(gtk::ResponseType::Accept);
     until(
         || {
@@ -230,8 +248,22 @@ fn native_files_evolution_covers_new_file_rename_states_archive_preview_sha256_a
         .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
         .unwrap();
     assert_eq!(rentry.selection_bounds(), Some((0, 11))); // "report.2026"
+    let rename_accept = rdialog
+        .widget_for_response(gtk::ResponseType::Accept)
+        .unwrap();
+    assert!(
+        !rename_accept.is_sensitive(),
+        "unchanged name disables rename"
+    );
+    rdialog.response(gtk::ResponseType::Accept);
+    assert!(rdialog.is_mapped());
+    assert!(source.join("report.2026.tar.gz").is_file());
+    rentry.set_text("renamed-report.tar.gz");
+    assert!(rename_accept.is_sensitive());
+    // Keep the original archive for the next preview and verify cancellation.
     rdialog.response(gtk::ResponseType::Cancel);
     until(|| rename_dialog().is_none(), "rename dialog closed");
+    assert!(!source.join("renamed-report.tar.gz").exists());
 
     // 6. Archive Quick Preview lists entries and shows Extract button.
     selection.select_item(rank("report.2026.tar.gz"), true);
@@ -465,7 +497,22 @@ fn native_files_round2_covers_zip_symlink_permissions_preview_tools_zoom_and_tab
     let link_name: gtk::Entry = named(dialog.upcast_ref(), "jwm-files-symlink-name");
     let link_target: gtk::Entry = named(dialog.upcast_ref(), "jwm-files-symlink-target");
     link_name.set_text("jump-target");
+    let accept = dialog
+        .widget_for_response(gtk::ResponseType::Accept)
+        .unwrap();
+    link_target.set_text("");
+    assert!(
+        !accept.is_sensitive(),
+        "empty link target disables creation"
+    );
+    dialog.response(gtk::ResponseType::Accept);
+    assert!(
+        dialog.is_mapped(),
+        "empty target response keeps dialog open"
+    );
+    assert!(fixture.0.join("jump-target").symlink_metadata().is_err());
     link_target.set_text("nested/target.txt");
+    assert!(accept.is_sensitive(), "valid link target enables creation");
     dialog.response(gtk::ResponseType::Accept);
     until(
         || {

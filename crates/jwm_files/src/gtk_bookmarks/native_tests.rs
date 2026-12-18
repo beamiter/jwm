@@ -315,6 +315,21 @@ fn bookmark_context_actions_rename_and_remove_exact_rows() {
             "bookmark edit dialog",
         );
         let dialog = find_dialog().unwrap();
+        let accept = dialog
+            .widget_for_response(gtk::ResponseType::Accept)
+            .unwrap();
+        let cancel = dialog
+            .widget_for_response(gtk::ResponseType::Cancel)
+            .unwrap();
+        assert!(accept.is_sensitive());
+        assert!(cancel.is_sensitive());
+        if !rename {
+            assert_eq!(
+                dialog.default_widget().as_ref(),
+                Some(&cancel),
+                "bookmark removal defaults to cancel"
+            );
+        }
         if rename {
             let entry = widgets(dialog.upcast_ref())
                 .into_iter()
