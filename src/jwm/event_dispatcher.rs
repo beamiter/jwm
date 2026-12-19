@@ -17036,7 +17036,52 @@ mod tests {
     }
 
     #[test]
-    fn master_resize_letter_width_works_from_master_and_stack_focus() {
+    fn master_resize_alt_h_l_adjust_tile_split_independently_of_focus() {
+        use crate::backend::common_define::keys;
+        use crate::core::layout::LayoutEnum;
+
+        let (mut jwm, mut backend, mon, clients) = master_resize_scene(LayoutEnum::TILE, 5);
+        jwm.key_bindings = crate::config::Config::default().get_keys();
+        let floating = clients[4];
+        jwm.state.clients[floating].state.is_floating = true;
+        jwm.arrange(&mut backend, Some(mon));
+
+        for &selected in &clients {
+            jwm.state.monitors[mon].set_selected_client_for_current_tag(Some(selected));
+            for (keysym, delta) in [(keys::KEY_h, -0.025), (keys::KEY_l, 0.025)] {
+                let before: Vec<_> = clients.iter().map(|&k| live_rect(&jwm, k)).collect();
+                let mfact = jwm.state.monitors[mon].layout.m_fact;
+                jwm.handle_event(
+                    &mut backend,
+                    BackendEvent::WmKeyboardShortcut {
+                        keysym,
+                        mods: Mods::ALT,
+                    },
+                )
+                .unwrap();
+
+                let monitor = &jwm.state.monitors[mon];
+                assert_eq!(monitor.layout.m_fact, mfact + delta);
+                assert!(monitor.layout_resizes.is_empty());
+                assert_eq!(jwm.get_selected_client_key(), Some(selected));
+                assert_eq!(live_rect(&jwm, floating), before[4]);
+                for (i, &key) in clients[..4].iter().enumerate() {
+                    let after = live_rect(&jwm, key);
+                    let master = i < monitor.layout.n_master as usize;
+                    let grows = master == (delta > 0.0);
+                    assert!(if grows {
+                        after.w > before[i].w
+                    } else {
+                        after.w < before[i].w
+                    });
+                    assert_eq!((after.y, after.h), (before[i].y, before[i].h));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn master_resize_arrow_width_works_from_master_and_stack_focus() {
         use crate::backend::common_define::keys;
         use crate::core::layout::LayoutEnum;
         for layout in [
@@ -17048,7 +17093,7 @@ mod tests {
             LayoutEnum::THREE_COL,
         ] {
             for selected in 0..4 {
-                for (sym, delta) in [(keys::KEY_h, -0.025), (keys::KEY_l, 0.025)] {
+                for (sym, delta) in [(keys::KEY_Left, -0.025), (keys::KEY_Right, 0.025)] {
                     let (mut jwm, mut backend, mon, clients) =
                         master_resize_scene(layout.clone(), 4);
                     jwm.key_bindings = crate::config::Config::default().get_keys();
@@ -17075,7 +17120,7 @@ mod tests {
                         &mut backend,
                         BackendEvent::WmKeyboardShortcut {
                             keysym: sym,
-                            mods: Mods::ALT,
+                            mods: Mods::ALT | Mods::CONTROL,
                         },
                     )
                     .unwrap();
@@ -17100,7 +17145,7 @@ mod tests {
     }
 
     #[test]
-    fn master_resize_letter_width_preserves_singleton_equal_rank_and_floating_behavior() {
+    fn master_resize_arrow_width_preserves_singleton_equal_rank_and_floating_behavior() {
         use crate::backend::common_define::keys;
         use crate::core::layout::LayoutEnum;
         for layout in LayoutEnum::all() {
@@ -17117,8 +17162,8 @@ mod tests {
                     jwm.handle_event(
                         &mut backend,
                         BackendEvent::WmKeyboardShortcut {
-                            keysym: keys::KEY_h,
-                            mods: Mods::ALT,
+                            keysym: keys::KEY_Left,
+                            mods: Mods::ALT | Mods::CONTROL,
                         },
                     )
                     .unwrap();
@@ -17228,8 +17273,8 @@ mod tests {
         jwm.handle_event(
             &mut backend,
             BackendEvent::WmKeyboardShortcut {
-                keysym: keys::KEY_h,
-                mods: Mods::ALT,
+                keysym: keys::KEY_Left,
+                mods: Mods::ALT | Mods::CONTROL,
             },
         )
         .unwrap();
@@ -17252,13 +17297,13 @@ mod tests {
         for selected in [Some(clients[0]), Some(clients[1]), Some(other_key), None] {
             jwm.state.monitors[mon].set_selected_client_for_current_tag(selected);
             let contexts = jwm.state.monitors[mon].layout_resizes.clone();
-            for mods in [Mods::ALT, Mods::ALT | Mods::SHIFT] {
+            for (keysym, mods) in [
+                (keys::KEY_Left, Mods::ALT | Mods::CONTROL),
+                (keys::KEY_h, Mods::ALT | Mods::SHIFT),
+            ] {
                 jwm.handle_event(
                     &mut backend,
-                    BackendEvent::WmKeyboardShortcut {
-                        keysym: keys::KEY_h,
-                        mods,
-                    },
+                    BackendEvent::WmKeyboardShortcut { keysym, mods },
                 )
                 .unwrap();
             }
@@ -17365,13 +17410,11 @@ mod tests {
     }
 
     #[test]
-    fn master_resize_letter_shortcuts_dispatch_physical_axes_without_changing_focus() {
+    fn master_resize_physical_shortcuts_preserve_focus_and_factors() {
         use crate::backend::common_define::keys;
         use crate::core::layout::LayoutEnum;
         for count in [1, 4] {
             for (sym, mods, horizontal, increase) in [
-                (keys::KEY_h, Mods::ALT, true, false),
-                (keys::KEY_l, Mods::ALT, true, true),
                 (keys::KEY_h, Mods::ALT | Mods::SHIFT, false, true),
                 (keys::KEY_l, Mods::ALT | Mods::SHIFT, false, false),
                 (keys::KEY_Left, Mods::ALT | Mods::CONTROL, true, false),

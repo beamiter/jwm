@@ -69,6 +69,9 @@ monorepo use independent Semantic Versions.
 
 ### Window navigation and workspaces
 
+- Restore Alt+H/L to narrow or widen the master area with `setmfact`.
+  Alt+Ctrl+Left/Right still resizes the focused window. Existing key lists
+  keep their [configured bindings](docs/layout-resizing.md#existing-configuration-files).
 - Switching screens or workspaces cancels an open layout preview. A late
   wheel event can no longer apply the preview to another workspace.
 - Scroll over Alt+Tab to select a window even on a short list. A window

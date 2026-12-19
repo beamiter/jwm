@@ -3100,13 +3100,13 @@ impl Config {
             KeyConfig {
                 modifier: vec!["Mod1".to_string()],
                 key: "h".to_string(),
-                function: "resize_horizontal".to_string(),
+                function: "setmfact".to_string(),
                 argument: ArgumentConfig::Float(-0.025),
             },
             KeyConfig {
                 modifier: vec!["Mod1".to_string()],
                 key: "l".to_string(),
-                function: "resize_horizontal".to_string(),
+                function: "setmfact".to_string(),
                 argument: ArgumentConfig::Float(0.025),
             },
             KeyConfig {
@@ -12654,7 +12654,7 @@ argument = ["duplicate"]
         assert!(!cfg.motion_enabled());
     }
     #[test]
-    fn physical_resize_defaults_are_unique_bindable_and_keep_legacy_actions() {
+    fn resize_defaults_are_unique_and_bindable() {
         let config = Config::default();
         for (key, function) in [
             ("Left", "resize_horizontal"),
@@ -12685,8 +12685,8 @@ argument = ["duplicate"]
         assert!(config.parse_function("setmfact").is_some());
         assert!(config.parse_function("setcfact").is_some());
         for (key, function, shift) in [
-            ("h", "resize_horizontal", false),
-            ("l", "resize_horizontal", false),
+            ("h", "setmfact", false),
+            ("l", "setmfact", false),
             ("h", "resize_vertical", true),
             ("l", "resize_vertical", true),
         ] {
@@ -12698,7 +12698,7 @@ argument = ["duplicate"]
         }
     }
     #[test]
-    fn resize_letter_aliases_compile_exact_axes_signs_and_preserve_focus_keys() {
+    fn resize_bindings_compile_master_factor_and_height_steps_and_preserve_focus_keys() {
         use crate::backend::common_define::keys;
         use crate::jwm::{Jwm, WMArgEnum, WMFuncType};
         let config = Config::default();
@@ -12707,13 +12707,13 @@ argument = ["duplicate"]
             (
                 keys::KEY_h,
                 Mods::ALT,
-                Jwm::resize_horizontal as WMFuncType,
+                Jwm::setmfact as WMFuncType,
                 WMArgEnum::Float(-0.025),
             ),
             (
                 keys::KEY_l,
                 Mods::ALT,
-                Jwm::resize_horizontal as WMFuncType,
+                Jwm::setmfact as WMFuncType,
                 WMArgEnum::Float(0.025),
             ),
             (

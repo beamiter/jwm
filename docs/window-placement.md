@@ -89,7 +89,7 @@ the limit leaves existing pins intact.
 ## Dropdown terminal size
 
 The terminal opened with **Alt+Shift+N** remembers its size after keyboard
-resizing (`Alt+H/L`, `Alt+Shift+H/L`, `Alt+Ctrl+arrows`, or custom bindings
+resizing (`Alt+Shift+H/L`, `Alt+Ctrl+arrows`, or custom bindings
 for `resize_horizontal` / `resize_vertical`) or a completed pointer resize.
 Hiding and showing it, closing and launching it again, and restarting JWM
 keep that size. Sizes are saved independently for each named scratchpad

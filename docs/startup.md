@@ -102,10 +102,10 @@ updated, so the compatibility migration never hides on-disk ambiguity.
 
 ## Keyboard defaults and upgrades
 
-Alt remains the primary modifier. J/K focus, H/L resizing, tag numbers,
-Alt+Tab, terminal launch, and close-window bindings retain their existing
-meaning. The physical-arrow resize family is the consistent width/height
-control; the existing Shift+H/L signs remain compatible with previous files.
+Alt remains the primary modifier. Alt+H/L adjusts the master split with
+`setmfact`. Use Alt+Ctrl+Left/Right to resize the focused window horizontally.
+Alt+Shift+H/L still grows or shrinks its height. See the
+[binding examples](layout-resizing.md#existing-configuration-files) for existing configurations.
 
 | Action | Generated default | Previous default |
 | --- | --- | --- |
