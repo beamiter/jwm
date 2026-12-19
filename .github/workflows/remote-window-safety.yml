@@ -53,6 +53,9 @@ jobs:
           cargo test --locked --no-default-features --features remote-x11 --lib resize_owner_lifetime_ends_at_disconnect_or_read_half_close
           cargo test --locked --no-default-features --features remote-x11,backend-x11rb,backend-xcb --lib resize_history_fence
           cargo build --locked --no-default-features --features remote-x11,backend-x11rb --bin jwm --bin jwm-remote
+      - name: Phone HTTPS pairing, view-only isolation and touch input on private X11
+        timeout-minutes: 2
+        run: python3 -B scripts/test-remote-phone.py target/debug/jwm-remote
       - name: Owned X11 viewer recovery and clipboard restriction
         timeout-minutes: 3
         run: python3 -B scripts/test-remote-recovery-window.py target/debug/jwm-remote --scenario all
