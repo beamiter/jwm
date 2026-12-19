@@ -18,11 +18,25 @@ use xbar_core::components::Interaction;
 use xbar_core::shell_palette::ShellPalette;
 use zeroize::{Zeroize, Zeroizing};
 
+#[path = "jwm_remote_phone_window.rs"]
+mod phone_window;
+pub use phone_window::PhoneWindow;
+
 const PAD: usize = 28;
 const ROW: usize = 62;
 const TOP: usize = 132;
 const FOOT: usize = 62;
 const MAX_INPUT: usize = 2048;
+
+pub fn monitor_choice(monitor: &jwm::remote::x11_capture::ActiveMonitor) -> String {
+    format!(
+        "Only {}  |  {} × {}{}",
+        monitor.name,
+        monitor.size.0,
+        monitor.size.1,
+        if monitor.primary { "  ·  Primary" } else { "" }
+    )
+}
 
 pub fn choose(title: &str, rows: &[String]) -> RemoteResult<Option<usize>> {
     choose_at(title, rows, 0)
@@ -156,6 +170,8 @@ enum Mode<'a> {
     },
     Confirm(&'a str, &'a str),
     Notice(&'a str),
+    // Has its own non-blocking event loop alongside the phone session.
+    Phone,
 }
 enum Answer {
     Cancelled,
@@ -170,6 +186,7 @@ struct Dialog<'a> {
     window: u32,
     gc: u32,
     wm_delete: u32,
+    monitor: (i16, i16, u16, u16),
     width: usize,
     height: usize,
     depth: u8,
@@ -221,10 +238,18 @@ impl<'a> Dialog<'a> {
         }
         let width = usize::from(monitor.2)
             .saturating_sub(48)
-            .clamp(320, 1040)
+            .clamp(
+                320,
+                if matches!(mode, Mode::Phone) {
+                    760
+                } else {
+                    1040
+                },
+            )
             .min(usize::from(monitor.2));
         let preferred_height = match mode {
             Mode::Choose(_) => 690,
+            Mode::Phone => 424,
             Mode::Input { message, .. } => {
                 (280 + message.lines().count().min(12) * 25).clamp(330, 600)
             }
@@ -297,21 +322,27 @@ impl<'a> Dialog<'a> {
             &[wm_delete],
         )?;
         conn.map_window(window)?.check()?;
-        conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)?
-            .check()?;
-        let keyboard_grab = conn
-            .grab_keyboard(
-                false,
-                window,
-                x11rb::CURRENT_TIME,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-            )?
-            .reply()?
-            .status
-            == GrabStatus::SUCCESS;
-        if !keyboard_grab {
-            return Err(io::Error::other("remote surface could not acquire the keyboard").into());
+        // A persistent sharing indicator must never intercept desktop input.
+        let keyboard_grab = !matches!(mode, Mode::Phone);
+        if keyboard_grab {
+            conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)?
+                .check()?;
+            if conn
+                .grab_keyboard(
+                    false,
+                    window,
+                    x11rb::CURRENT_TIME,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?
+                .reply()?
+                .status
+                != GrabStatus::SUCCESS
+            {
+                return Err(
+                    io::Error::other("remote surface could not acquire the keyboard").into(),
+                );
+            }
         }
         let min_keycode = conn.setup().min_keycode;
         let count = conn.setup().max_keycode - min_keycode + 1;
@@ -361,6 +392,7 @@ impl<'a> Dialog<'a> {
             window,
             gc,
             wm_delete,
+            monitor,
             width,
             height,
             depth,
@@ -540,6 +572,15 @@ impl<'a> Dialog<'a> {
                     }
                     if event.state.contains(KeyButMask::CONTROL)
                         && !event.state.intersects(KeyButMask::MOD1 | KeyButMask::MOD4)
+                        && base == u32::from(b'u')
+                        && matches!(self.mode, Mode::Input { secret: false, .. })
+                    {
+                        self.typed.clear();
+                        self.draw(qualities)?;
+                        continue;
+                    }
+                    if event.state.contains(KeyButMask::CONTROL)
+                        && !event.state.intersects(KeyButMask::MOD1 | KeyButMask::MOD4)
                         && let Some(&(index, _, _)) = self
                             .shortcuts
                             .iter()
@@ -553,6 +594,7 @@ impl<'a> Dialog<'a> {
                     match symbol {
                         0xff1b => return Ok(Answer::Cancelled),
                         0xff0d | 0xff8d => match self.mode {
+                            Mode::Phone => {}
                             Mode::Choose(_) => {
                                 if let Some(choice) = self.matches.get(self.selected) {
                                     return Ok(Answer::Choice(*choice));
@@ -643,6 +685,7 @@ impl<'a> Dialog<'a> {
             self.width - PAD * 2,
         );
         match self.mode {
+            Mode::Phone => return Err(invalid("phone sharing requires the session loop").into()),
             Mode::Choose(rows) => {
                 for (index, label, left) in self.shortcut_buttons() {
                     let style = self.palette.button(

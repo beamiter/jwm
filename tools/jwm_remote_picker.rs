@@ -259,6 +259,8 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             "Add connection…".to_owned(),
             "Refresh reachability".to_owned(),
         ]);
+        let phone = rows.len();
+        rows.push("Share with phone…  |  Use trusted Wi-Fi or an Internet relay".to_owned());
         let restore = rows.len();
         rows.push(
             "Restore connections…  |  Set up this computer from an encrypted backup".to_owned(),
@@ -317,6 +319,14 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
         };
         if index == add {
             add_connection(&directory)?;
+        } else if index == phone {
+            let result = super::phone::share_dialog();
+            if !super::phone::can_return_to_hub() {
+                return Ok(());
+            }
+            if let Err(error) = result {
+                picker_ui::notice("Phone sharing failed", &error.to_string())?;
+            }
         } else if index == restore || Some(index) == backup {
             let result = if index == restore {
                 super::backup::restore_dialog(&directory)

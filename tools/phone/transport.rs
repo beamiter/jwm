@@ -15,11 +15,46 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
+
+// The Hub can launch many consecutive sessions in one process. Install a
+// single set of signal actions and preserve normal termination between them.
+static OUTSIDE_SHARE: AtomicBool = AtomicBool::new(true);
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn exit_requested() -> bool {
+    EXIT_REQUESTED.load(Ordering::Acquire)
+}
+
+struct ShareSignals;
+
+impl ShareSignals {
+    fn install() -> io::Result<Self> {
+        static INSTALLED: OnceLock<io::Result<()>> = OnceLock::new();
+        let result = INSTALLED.get_or_init(|| {
+            for signal in [SIGINT, SIGTERM, SIGHUP] {
+                flag::register_conditional_default(signal, &OUTSIDE_SHARE)?;
+                flag::register(signal, &EXIT_REQUESTED)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            return Err(io::Error::new(error.kind(), error.to_string()));
+        }
+        OUTSIDE_SHARE.store(false, Ordering::SeqCst);
+        Ok(Self)
+    }
+}
+
+impl Drop for ShareSignals {
+    fn drop(&mut self) {
+        OUTSIDE_SHARE.store(true, Ordering::SeqCst);
+    }
+}
 
 struct Exchange {
     request: Request,
@@ -79,11 +114,9 @@ pub(super) fn serve(
     if let Incoming::Local(listener) = &incoming {
         listener.set_nonblocking(true)?;
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    for signal in [SIGINT, SIGTERM, SIGHUP] {
-        flag::register(signal, stop.clone())?;
-    }
-    let failure = std::sync::OnceLock::new();
+    let _signals = ShareSignals::install()?;
+    let stop = AtomicBool::new(false);
+    let failure = OnceLock::new();
     std::thread::scope(|scope| {
         // Each worker owns at most one request. The relay limits simultaneous
         // pending registrations from the same source address to four.
@@ -129,10 +162,10 @@ fn dispatch(
     session: &mut Session,
     stop: &AtomicBool,
 ) -> RemoteResult<()> {
-    while !stop.load(Ordering::Relaxed) && session.active()? {
+    while !stop.load(Ordering::Relaxed) && !exit_requested() && session.active()? {
         match receive.recv_timeout(Duration::from_millis(100)) {
             Ok(Exchange { request, reply }) => {
-                if stop.load(Ordering::Relaxed) || !session.active()? {
+                if stop.load(Ordering::Relaxed) || exit_requested() || !session.active()? {
                     break;
                 }
                 let response = session.handle(request)?;
@@ -232,12 +265,13 @@ fn exchange(
         let request = match request {
             Ok(request) => request,
             Err(status) => {
-                http::respond(&mut stream, status, "text/plain", &[], false)?;
+                http::respond(&mut stream, status, "text/plain", &[], false, None)?;
                 break;
             }
         };
         let keep = reuse && number < MAX_REQUESTS && request.keep_alive;
         let reply;
+        let mut frame_id = None;
         let (status, mime, body): (u16, &str, &[u8]) = if request.method == "GET" {
             match request.path.as_str() {
                 "/" => (
@@ -264,10 +298,13 @@ fn exchange(
             match &reply {
                 Reply::Status(status) => (*status, "text/plain", &[]),
                 Reply::Json(data) => (200, "application/json", data),
-                Reply::Jpeg(data) => (200, "image/jpeg", data),
+                Reply::Jpeg(id, data) => {
+                    frame_id = Some(*id);
+                    (200, "image/jpeg", data)
+                }
             }
         };
-        if !http::respond(&mut stream, status, mime, body, keep)? {
+        if !http::respond(&mut stream, status, mime, body, keep, frame_id)? {
             break;
         }
     }

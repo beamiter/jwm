@@ -127,15 +127,7 @@ pub(crate) fn choose() -> RemoteResult<()> {
         "All displays  |  Switch between screens or see the whole desktop".to_owned(),
         "Whole desktop  |  One combined view only".to_owned(),
     ];
-    rows.extend(monitors.iter().map(|m| {
-        format!(
-            "Only {}  |  {} × {}{}",
-            m.name,
-            m.size.0,
-            m.size.1,
-            if m.primary { "  ·  Primary" } else { "" }
-        )
-    }));
+    rows.extend(monitors.iter().map(picker_ui::monitor_choice));
     let Some(choice) = picker_ui::choose("Shared displays", &rows)? else {
         return Ok(());
     };

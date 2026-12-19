@@ -3,9 +3,10 @@
 mod http;
 mod lock;
 mod session;
+mod setup;
 mod transport;
 
-use super::RelayArgs;
+use super::{RelayArgs, picker_ui::PhoneWindow};
 use clap::Args;
 use jwm::remote::relay::{Endpoint, PhoneRelay};
 use jwm::remote::{RemoteResult, phone_desktop::PhoneDesktop};
@@ -13,6 +14,7 @@ use nix::net::if_::InterfaceFlags;
 use qrcode::{QrCode, render::unicode::Dense1x2};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject};
+pub(super) use setup::share_dialog;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
@@ -25,11 +27,20 @@ use transport::Incoming;
 
 const DEFAULT_PORT: u16 = 48222;
 
-#[derive(Debug, Args)]
+// Hub dialogs grab the keyboard. Do not show a notice over a lock screen
+// or reopen the picker after a termination request.
+pub(super) fn can_return_to_hub() -> bool {
+    !transport::exit_requested() && lock::LockGuard::detect().is_ok()
+}
+
+#[derive(Debug, Args, Default)]
 #[command(
     after_help = "On a trusted Wi-Fi network: jwm-remote phone --allow-lan --allow-input\nVia a phone-enabled relay: jwm-remote phone --relay home@relay.example.org --relay-key-file relay.key --allow-input\nScan the address, verify the certificate and enter the PIN shown here. Ctrl+C stops sharing.\nA monitor limits the picture and pointer. Keyboard input goes to the focused X11 window."
 )]
 pub(super) struct PhoneArgs {
+    /// Show the QR, PIN and Stop button in an X11 window instead of the terminal.
+    #[arg(long)]
+    gui: bool,
     /// One local IPv4 address and port. Defaults to 127.0.0.1:48222 or a single private LAN address with --allow-lan.
     #[arg(long, value_name = "IP:PORT", conflicts_with = "relay")]
     listen: Option<SocketAddrV4>,
@@ -68,13 +79,7 @@ fn address(args: &PhoneArgs) -> RemoteResult<SocketAddrV4> {
     if !args.allow_lan {
         return Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, DEFAULT_PORT));
     }
-    let mut private: Vec<_> = nix::ifaddrs::getifaddrs()?
-        .filter(|iface| iface.flags.contains(InterfaceFlags::IFF_UP))
-        .filter_map(|iface| Some(iface.address?.as_sockaddr_in()?.ip()))
-        .filter(Ipv4Addr::is_private)
-        .collect();
-    private.sort_unstable();
-    private.dedup();
+    let private = lan_addresses()?;
     match private.as_slice() {
         [ip] => Ok(SocketAddrV4::new(*ip, DEFAULT_PORT)),
         [] => Err("no active private IPv4 interface for phone sharing".into()),
@@ -83,6 +88,17 @@ fn address(args: &PhoneArgs) -> RemoteResult<SocketAddrV4> {
         )
         .into()),
     }
+}
+
+fn lan_addresses() -> RemoteResult<Vec<Ipv4Addr>> {
+    let mut private: Vec<_> = nix::ifaddrs::getifaddrs()?
+        .filter(|iface| iface.flags.contains(InterfaceFlags::IFF_UP))
+        .filter_map(|iface| Some(iface.address?.as_sockaddr_in()?.ip()))
+        .filter(Ipv4Addr::is_private)
+        .collect();
+    private.sort_unstable();
+    private.dedup();
+    Ok(private)
 }
 
 // Use a canonical browser host for certificate generation, QR and same-origin
@@ -193,8 +209,6 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
         let (config, fingerprint) = server_config(&args, &host)?;
         let relay = PhoneRelay::connect(target, &key_file)?;
         let authority = authority(&host, relay.port());
-        // Registration can span several round trips. The desktop may have locked.
-        guard.check()?;
         (
             Incoming::Relay(Box::new(relay)),
             config,
@@ -216,9 +230,37 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
             addr.ip().is_loopback(),
         )
     };
+    // Capture setup or relay registration may have taken several round trips.
+    // Verify again before revealing the invitation or changing keyboard focus.
+    guard.check()?;
     let url = format!("https://{authority}/");
     let pin = format!("{:08}", rand::random_range(0..100_000_000u32));
+    let relayed = matches!(incoming, Incoming::Relay(_));
+    let window = if args.gui {
+        // No PIN, QR or certificate material in the Hub's inherited logs.
+        Some(PhoneWindow::new(
+            &url,
+            &pin,
+            &fingerprint,
+            args.allow_input,
+            relayed,
+            loopback,
+        )?)
+    } else {
+        announce(&args, loopback, &url, &fingerprint, &pin)?;
+        None
+    };
+    let session = session::Session::new(pin, args.allow_input, desktop, guard, window, relayed);
+    transport::serve(incoming, config, &authority, session)
+}
 
+fn announce(
+    args: &PhoneArgs,
+    loopback: bool,
+    url: &str,
+    fingerprint: &str,
+    pin: &str,
+) -> RemoteResult<()> {
     eprintln!(
         "JWM Remote • {} • Ctrl+C to stop",
         if args.allow_input {
@@ -243,8 +285,7 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
     eprintln!("Certificate SHA-256: {fingerprint}");
     eprintln!("One phone • pair within 2 minutes • 5 attempts • session up to 30 minutes");
     eprintln!("PIN: {pin}");
-    let session = session::Session::new(pin, args.allow_input, desktop, guard);
-    transport::serve(incoming, config, &authority, session)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -253,16 +294,7 @@ mod tests {
 
     #[test]
     fn phone_only_shares_an_explicit_private_address_after_opt_in() {
-        let mut args = PhoneArgs {
-            listen: None,
-            allow_lan: false,
-            relay: RelayArgs::default(),
-            public_host: None,
-            allow_input: false,
-            monitor: None,
-            cert: None,
-            tls_key: None,
-        };
+        let mut args = PhoneArgs::default();
         assert_eq!(address(&args).unwrap().to_string(), "127.0.0.1:48222");
         args.listen = Some("192.168.1.2:0".parse().unwrap());
         assert!(address(&args).is_err());

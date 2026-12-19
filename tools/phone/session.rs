@@ -1,6 +1,6 @@
 //! Own the X11 connections on one thread. A stalled TLS client must never
 //! prevent an automatic button release or extend the lifetime of a grant.
-use super::{http::Request, lock::LockGuard};
+use super::{PhoneWindow, http::Request, lock::LockGuard};
 use jwm::remote::{
     RemoteResult,
     key::generate_session_key,
@@ -10,6 +10,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 const PAIR_WINDOW: Duration = Duration::from_secs(120);
 const SESSION_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -20,7 +21,46 @@ const LOCK_POLL: Duration = Duration::from_millis(250);
 pub(super) enum Reply {
     Status(u16),
     Json(Vec<u8>),
-    Jpeg(Arc<Vec<u8>>),
+    Jpeg(u32, Arc<Vec<u8>>),
+}
+
+#[derive(Default)]
+struct FrameCache {
+    id: u32,
+    last_sent: Option<Instant>,
+    jpeg: Option<Arc<Vec<u8>>>,
+}
+
+impl FrameCache {
+    fn reply(&mut self, now: Instant, jpeg: Option<Vec<u8>>, confirmed: Option<u32>) -> Reply {
+        let changed = if let Some(image) = jpeg
+            && self.jpeg.as_deref() != Some(&image)
+        {
+            // The session is capped at 30 minutes and capture at ~13 Hz.
+            self.id += 1;
+            self.jpeg = Some(Arc::new(image));
+            true
+        } else {
+            false
+        };
+        let Some(current) = &self.jpeg else {
+            return Reply::Status(204);
+        };
+        // New phones acknowledge only a decoded image. A missed response,
+        // tab resume or explicit retry can recover the latest JPEG at once.
+        // Keep the periodic resend for clients without frame confirmations.
+        let resend = match confirmed {
+            Some(id) => id != self.id,
+            None => self
+                .last_sent
+                .is_none_or(|sent| now.duration_since(sent) >= Duration::from_secs(3)),
+        };
+        if !changed && !resend {
+            return Reply::Status(204);
+        }
+        self.last_sent = Some(now);
+        Reply::Jpeg(self.id, current.clone())
+    }
 }
 
 #[derive(Deserialize)]
@@ -31,12 +71,12 @@ struct Pair {
 
 enum Grant {
     Waiting {
-        pin: String,
+        pin: Zeroizing<String>,
         attempts: u8,
         until: Instant,
     },
     Paired {
-        token: String,
+        token: Zeroizing<String>,
         last: Instant,
         until: Instant,
     },
@@ -46,7 +86,7 @@ enum Grant {
 impl Grant {
     fn new(pin: String, now: Instant) -> Self {
         Self::Waiting {
-            pin,
+            pin: Zeroizing::new(pin),
             attempts: 5,
             until: now + PAIR_WINDOW,
         }
@@ -58,6 +98,24 @@ impl Grant {
             Self::Paired { last, until, .. } => now >= *until || now.duration_since(*last) >= IDLE,
             Self::Closed => true,
         }
+    }
+
+    // The indicator follows the authorization deadline. Redrawing it never
+    // counts as activity or extends the invitation.
+    fn progress(&self, now: Instant) -> (bool, u64, u8) {
+        let (paired, deadline, attempts) = match self {
+            Self::Waiting {
+                until, attempts, ..
+            } => (false, *until, *attempts),
+            Self::Paired { until, .. } => (true, *until, 0),
+            Self::Closed => return (false, 0, 0),
+        };
+        let left = deadline.saturating_duration_since(now);
+        (
+            paired,
+            left.as_secs() + u64::from(left.subsec_nanos() != 0),
+            attempts,
+        )
     }
 
     fn pair(&mut self, supplied: &str, now: Instant) -> Result<&str, u16> {
@@ -76,7 +134,7 @@ impl Grant {
             return Err(401);
         }
         *self = Self::Paired {
-            token: generate_session_key().1,
+            token: Zeroizing::new(generate_session_key().1),
             last: now,
             until: now + SESSION_LIMIT,
         };
@@ -103,12 +161,14 @@ impl Grant {
 pub(super) struct Session {
     grant: Grant,
     allow_input: bool,
+    relayed: bool,
+    window: Option<PhoneWindow>,
     desktop: PhoneDesktop,
     guard: LockGuard,
     last_lock_check: Instant,
     last_input: Option<Instant>,
     last_capture: Option<Instant>,
-    cached: Option<(Instant, Arc<Vec<u8>>)>,
+    cached: FrameCache,
 }
 
 impl Session {
@@ -117,17 +177,21 @@ impl Session {
         allow_input: bool,
         desktop: PhoneDesktop,
         guard: LockGuard,
+        window: Option<PhoneWindow>,
+        relayed: bool,
     ) -> Self {
         let now = Instant::now();
         Self {
             grant: Grant::new(pin, now),
             allow_input,
+            window,
+            relayed,
             desktop,
             guard,
             last_lock_check: now,
             last_input: None,
             last_capture: None,
-            cached: None,
+            cached: FrameCache::default(),
         }
     }
 
@@ -145,6 +209,12 @@ impl Session {
         }
         if now.duration_since(self.last_lock_check) >= LOCK_POLL {
             self.check_lock()?;
+        }
+        // All capture and XTEST requests go through this check on the same
+        // thread. Closing the window takes precedence over queued requests.
+        if let Some(window) = &mut self.window {
+            let (paired, seconds, attempts) = self.grant.progress(now);
+            return window.poll(paired, seconds, attempts);
         }
         Ok(true)
     }
@@ -165,8 +235,20 @@ impl Session {
                 Ok(token) => token,
                 Err(code) => return Ok(Reply::Status(code)),
             };
-            eprintln!("Phone paired. Ctrl+C stops sharing.");
-            let info = serde_json::json!({"token":token, "allow_input": self.allow_input});
+            let info = serde_json::json!({
+                "token": token, "allow_input": self.allow_input, "relayed": self.relayed,
+                "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
+            });
+            // A lock could have appeared since the last periodic check.
+            // Do not hand out the bearer or restore focus over a lock screen.
+            self.check_lock()?;
+            // Retire the invitation before the browser can fetch any pixels.
+            if self.window.is_none() {
+                eprintln!("Phone paired. Ctrl+C stops sharing.");
+            } else if !self.active()? {
+                self.grant = Grant::Closed;
+                return Ok(Reply::Status(409));
+            }
             return Ok(Reply::Json(serde_json::to_vec(&info)?));
         }
         if !self.grant.authorize(request.bearer.as_deref(), now) {
@@ -178,7 +260,7 @@ impl Session {
                 self.desktop.release()?;
                 Ok(Reply::Status(204))
             }
-            "/frame" => self.frame(now),
+            "/frame" => self.frame(now, request.frame_id),
             "/input" if !self.allow_input => Ok(Reply::Status(403)),
             "/input" => {
                 let Ok(input) = serde_json::from_slice::<PhoneInput>(&request.body) else {
@@ -196,7 +278,7 @@ impl Session {
         }
     }
 
-    fn frame(&mut self, now: Instant) -> RemoteResult<Reply> {
+    fn frame(&mut self, now: Instant, confirmed: Option<u32>) -> RemoteResult<Reply> {
         if self
             .last_capture
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(75))
@@ -205,26 +287,63 @@ impl Session {
         }
         self.check_lock()?;
         self.last_capture = Some(now);
-        if let Some(jpeg) = self.desktop.frame()? {
-            let frame = Arc::new(jpeg);
-            self.cached = Some((now, frame.clone()));
-            return Ok(Reply::Jpeg(frame));
-        }
-        // The phone may have lost the response to a changed frame. Reuse
-        // the JPEG periodically without another encoding pass.
-        if let Some((sent, frame)) = &mut self.cached
-            && now.duration_since(*sent) >= Duration::from_secs(3)
-        {
-            *sent = now;
-            return Ok(Reply::Jpeg(frame.clone()));
-        }
-        Ok(Reply::Status(204))
+        Ok(self.cached.reply(now, self.desktop.frame()?, confirmed))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_confirmed_images_can_skip_the_periodic_resend() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(4);
+        let mut cache = FrameCache::default();
+        assert!(matches!(
+            cache.reply(now, None, Some(0)),
+            Reply::Status(204)
+        ));
+        let Reply::Jpeg(1, first) = cache.reply(now, Some(vec![1]), Some(0)) else {
+            panic!("initial JPEG missing");
+        };
+        assert!(matches!(cache.reply(now, None, None), Reply::Status(204)));
+        assert!(matches!(
+            cache.reply(later, Some(vec![1]), Some(1)),
+            Reply::Status(204)
+        ));
+        assert!(matches!(cache.reply(later, None, None), Reply::Jpeg(1, _)));
+        let Reply::Jpeg(1, resent) = cache.reply(later, None, Some(0)) else {
+            panic!("resumed phone did not receive a full image");
+        };
+        assert!(Arc::ptr_eq(&first, &resent));
+        assert!(matches!(
+            cache.reply(later, Some(vec![2]), Some(1)),
+            Reply::Jpeg(2, _)
+        ));
+        assert!(matches!(
+            cache.reply(later, None, Some(1)),
+            Reply::Jpeg(2, _)
+        ));
+        assert!(matches!(
+            cache.reply(later, None, Some(2)),
+            Reply::Status(204)
+        ));
+    }
+
+    #[test]
+    fn panel_tracks_the_real_invitation_and_does_not_renew_the_session() {
+        let now = Instant::now();
+        let mut grant = Grant::new("00123456".into(), now);
+        assert_eq!(grant.progress(now), (false, 120, 5));
+        assert_eq!(grant.pair("00123457", now), Err(401));
+        let last_second = now + PAIR_WINDOW - Duration::from_millis(20);
+        assert_eq!(grant.progress(last_second), (false, 1, 4));
+        grant.pair("00123456", last_second).unwrap();
+        assert_eq!(grant.progress(last_second), (true, 1800, 0));
+        assert_eq!(grant.progress(last_second + IDLE), (true, 1710, 0));
+        assert!(grant.expired(last_second + IDLE));
+    }
 
     #[test]
     fn pairing_is_single_use_and_failures_do_not_keep_it_alive() {

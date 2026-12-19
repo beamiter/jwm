@@ -10,6 +10,8 @@ pub(super) struct Request {
     pub(super) method: String,
     pub(super) path: String,
     pub(super) bearer: Option<String>,
+    // Last JPEG actually decoded by this phone. Zero requests a full image.
+    pub(super) frame_id: Option<u32>,
     pub(super) body: Vec<u8>,
     pub(super) keep_alive: bool,
 }
@@ -123,6 +125,22 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
         }
         _ => return Err(400),
     };
+    let frame_id = match header("X-JWM-Frame") {
+        None => None,
+        Some(bytes)
+            if path == "/frame"
+                && (1..=10).contains(&bytes.len())
+                && bytes.iter().all(u8::is_ascii_digit) =>
+        {
+            Some(
+                std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(400u16)?,
+            )
+        }
+        _ => return Err(400),
+    };
     if length > MAX_BODY {
         return Err(413);
     }
@@ -135,6 +153,7 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
         method: method.into(),
         path: path.into(),
         bearer,
+        frame_id,
         body,
         // HTTP/1.1 defaults to persistence. Honor close, including lists
         // containing it, and conservatively close on unknown extensions.
@@ -150,6 +169,7 @@ pub(super) fn respond(
     content_type: &str,
     body: &[u8],
     allow_reuse: bool,
+    frame_id: Option<u32>,
 ) -> io::Result<bool> {
     let reuse = allow_reuse && matches!(status, 200 | 204);
     let connection = if reuse { "keep-alive" } else { "close" };
@@ -178,8 +198,11 @@ pub(super) fn respond(
     let content = if status == 204 {
         String::new()
     } else {
+        let revision = frame_id
+            .map(|id| format!("X-JWM-Frame: {id}\r\n"))
+            .unwrap_or_default();
         format!(
-            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+            "Content-Type: {content_type}\r\n{revision}Content-Length: {}\r\n",
             body.len()
         )
     };
@@ -218,6 +241,21 @@ mod tests {
 
     fn parse(raw: &str) -> Result<Request, u16> {
         read_request(&mut raw.as_bytes(), AUTHORITY)
+    }
+
+    #[test]
+    fn frame_confirmation_is_bounded_and_specific_to_the_image_request() {
+        for invalid in ["", "+2", "-1", "4294967296", "00000000000", "1,2"] {
+            let header = format!("X-JWM-Frame: {invalid}\r\n");
+            assert_eq!(parse(&post("/frame", &header, "")).err(), Some(400));
+        }
+        let header = "X-JWM-Frame: 17\r\n";
+        assert_eq!(
+            parse(&post("/frame", header, "")).unwrap().frame_id,
+            Some(17)
+        );
+        assert_eq!(parse(&post("/frame", "", "")).unwrap().frame_id, None);
+        assert_eq!(parse(&post("/disconnect", header, "")).err(), Some(400));
     }
 
     #[test]
@@ -356,7 +394,7 @@ mod tests {
         assert!(!parse(&post("/disconnect", "", "")).unwrap().keep_alive);
         for status in [400, 401, 403, 422, 429, 500] {
             let mut data = Vec::new();
-            assert!(!respond(&mut data, status, "text/plain", &[], true).unwrap());
+            assert!(!respond(&mut data, status, "text/plain", &[], true, None).unwrap());
             assert!(
                 String::from_utf8(data)
                     .unwrap()
@@ -368,14 +406,19 @@ mod tests {
     #[test]
     fn responses_deny_caching_embedding_and_extra_content() {
         let mut data = Vec::new();
-        assert!(!respond(&mut data, 200, "image/jpeg", b"jpg", false).unwrap());
+        assert!(!respond(&mut data, 200, "image/jpeg", b"jpg", false, Some(17)).unwrap());
+        assert!(
+            std::str::from_utf8(&data)
+                .unwrap()
+                .contains("\r\nX-JWM-Frame: 17\r\n")
+        );
         let output = String::from_utf8(data).unwrap();
         assert!(output.contains("Connection: close\r\n"));
         assert!(output.contains("Cache-Control: no-store\r\n"));
         assert!(output.contains("frame-ancestors 'none'"));
         assert!(output.ends_with("Content-Length: 3\r\n\r\njpg"));
         let mut empty = Vec::new();
-        assert!(respond(&mut empty, 204, "application/json", b"ignored", true).unwrap());
+        assert!(respond(&mut empty, 204, "application/json", b"ignored", true, None).unwrap());
         let output = String::from_utf8(empty).unwrap();
         assert!(output.contains("Connection: keep-alive\r\n"));
         assert!(!output.contains("Content-Length"));
