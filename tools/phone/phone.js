@@ -8,11 +8,18 @@
   const typing = byId("typing");
   const keyboard = byId("keyboard");
   const status = byId("status");
+  const info = byId("session-info");
+  const saveData = byId("save-data");
+  const recovery = byId("recovery");
+  const retry = byId("retry");
   let session = null;
 
   async function post(path, owner, data) {
     const headers = { "Content-Type": "application/json" };
     if (owner) headers.Authorization = "Bearer " + owner.token;
+    // Confirm only an image we decoded. Zero requests a full image after
+    // reconnect, visibility changes or a missing revision.
+    if (path === "/frame") headers["X-JWM-Frame"] = (owner.ready && owner.frameId) || "0";
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
@@ -23,7 +30,12 @@
         keepalive: path === "/disconnect" || data?.type === "release",
       });
       if (response.status !== 200) return { code: response.status };
-      return { code: 200, data: path === "/frame" ? await response.blob() : await response.json() };
+      if (path === "/frame") {
+        const id = response.headers.get("X-JWM-Frame");
+        const frameId = /^[0-9]{1,10}$/.test(id) && Number(id) <= 0xffffffff ? id : null;
+        return { code: 200, data: await response.blob(), frameId };
+      }
+      return { code: 200, data: await response.json() };
     } finally {
       clearTimeout(timer);
     }
@@ -36,6 +48,7 @@
 
   function notice(message) {
     const owner = session;
+    if (!owner.ready) return;
     clearTimeout(owner.noticeTimer);
     status.textContent = message;
     owner.noticeTimer = setTimeout(() => {
@@ -59,6 +72,8 @@
     session = null;
     clearTimeout(owner.timer);
     clearTimeout(owner.noticeTimer);
+    clearTimeout(owner.clock);
+    info.close();
     resetGesture();
     setZoom(false);
     zoom.disabled = true;
@@ -74,8 +89,34 @@
     session.control = allowed;
     document.body.dataset.mode = allowed ? "control" : "view";
     byId("mode").textContent = allowed ? "可控制" : "仅查看";
+    byId("access").textContent = byId("mode").textContent;
     byId("controls").hidden = !allowed;
     if (!allowed) typing.blur();
+  }
+
+  // The server enforces the actual deadline. Never store the grant or timer.
+  function countdown() {
+    if (!session || !info.open) return;
+    const seconds = Math.max(0, Math.ceil((session.until - Date.now()) / 1000));
+    const two = n => String(n).padStart(2, "0");
+    byId("remaining").textContent = two(Math.floor(seconds / 60)) + ":" + two(seconds % 60);
+    if (seconds) session.clock = setTimeout(countdown, 1000);
+  }
+
+  byId("details").addEventListener("click", () => {
+    if (!session) return;
+    interrupt();
+    typing.blur();
+    info.showModal();
+    countdown();
+  });
+  byId("close-info").addEventListener("click", () => info.close());
+  info.addEventListener("close", () => clearTimeout(session?.clock));
+
+  function ready(value) {
+    session.ready = value;
+    zoom.disabled = !value;
+    for (const button of document.querySelectorAll("#controls button")) button.disabled = !value;
   }
 
   document.body.dataset.state = "pairing";
@@ -105,8 +146,15 @@
         button.disabled = false;
         return;
       }
-      session = { token: data.token, queue: [], failures: 0 };
+      session = {
+        token: data.token, queue: [], failures: 0, generation: 0,
+        until: Date.now() + data.session_seconds * 1000,
+      };
+      byId("route").textContent = data.relayed ? "公网中继" : "直连";
+      byId("idle-hint").textContent = `${data.idle_seconds} 秒未收到手机请求将自动断开。`;
+      saveData.checked = false;
       permissions(data.allow_input === true);
+      ready(false);
       byId("pair").hidden = true;
       byId("remote").hidden = false;
       state("connecting", "正在连接");
@@ -119,13 +167,13 @@
     }
   });
 
-  async function display(owner, blob) {
+  async function display(owner, blob, current) {
     const image = new Image();
     const url = URL.createObjectURL(blob);
     try {
       image.src = url;
       await image.decode();
-      if (session !== owner) return;
+      if (!current()) return;
       const resized = owner.width !== image.width || owner.height !== image.height;
       if (owner.url && resized) interrupt();
       screen.src = url;
@@ -133,6 +181,7 @@
       owner.url = url;
       owner.width = image.width;
       owner.height = image.height;
+      if (resized) byId("resolution").textContent = `${image.width} × ${image.height}`;
       if (resized && zoomed) panBy(0, 0);
     } finally {
       if (owner.url !== url) URL.revokeObjectURL(url);
@@ -143,33 +192,53 @@
   async function poll(owner) {
     if (owner.polling || document.hidden || session !== owner) return;
     owner.polling = true;
-    let delay = 110;
+    retry.disabled = true;
+    const generation = owner.generation;
+    const current = () => session === owner && generation === owner.generation && !document.hidden;
+    let backoff;
     try {
-      const { code, data } = await post("/frame", owner);
-      if (session !== owner) return;
+      const { code, data, frameId } = await post("/frame", owner);
+      if (!current()) return;
       if (code === 401) return end("连接已过期，请在电脑上重新开启连接");
-      if (code === 200) await display(owner, data);
+      if (code === 200) await display(owner, data, current);
       else if (code !== 204) throw new Error();
-      if (session !== owner || document.hidden) return;
+      if (!current()) return;
+      if (code === 200) owner.frameId = frameId;
       owner.failures = 0;
-      if (!owner.ready && owner.url) {
-        owner.ready = true;
-        zoom.disabled = false;
+      // A 204 cannot tell us whether a frame was lost. Wait for a new image
+      // before allowing gestures against a previously interrupted desktop.
+      if (!owner.ready && code === 200) {
+        ready(true);
+        recovery.hidden = true;
         state("connected", "已连接");
+      } else if (!owner.ready && !recovery.hidden) {
+        byId("recovery-message").textContent = "网络已恢复，正在等待最新画面";
       }
     } catch {
-      if (session !== owner) return;
+      if (!current()) return;
       pause();
       if (++owner.failures >= 12) return end("连接已中断，请检查电脑端服务", true);
       state("retrying", "正在重连");
-      delay = Math.min(3000, 400 * owner.failures);
+      recovery.hidden = false;
+      byId("recovery-message").textContent = "画面已暂停，正在自动重连…";
+      backoff = Math.min(3000, 400 * owner.failures);
     } finally {
       owner.polling = false;
+      retry.disabled = false;
+      const delay = backoff ?? (saveData.checked ? 500 : 110);
       if (session === owner && !document.hidden) owner.timer = setTimeout(() => poll(owner), delay);
     }
   }
 
-  const canControl = () => session?.ready && session.control && !document.hidden;
+  function retryNow() {
+    if (!session || recovery.hidden || session.polling || document.hidden) return;
+    clearTimeout(session.timer);
+    poll(session);
+  }
+  retry.addEventListener("click", retryNow);
+  window.addEventListener("online", retryNow);
+
+  const canControl = () => session?.ready && session.control && !document.hidden && !info.open;
 
   // Preserve edge ordering even on a slow connection. Only adjacent motion can merge.
   function send(action) {
@@ -223,7 +292,8 @@
   }
 
   function pause() {
-    session.ready = false;
+    session.generation++;
+    ready(false);
     interrupt();
     typing.blur();
   }

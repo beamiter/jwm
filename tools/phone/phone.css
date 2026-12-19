@@ -136,7 +136,7 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 #pair-error, noscript { color: var(--danger); font-size: .9rem; overflow-wrap: anywhere; }
 #pair-error:not(:empty) { margin-top: .75rem; }
 [aria-busy="true"] #pair-error, [data-state="ended"] #pair-error { color: var(--dim); }
-#connect, #keyboard {
+#connect, #keyboard, #retry {
   background: var(--accent);
   color: var(--on-accent);
   border-color: transparent;
@@ -188,8 +188,10 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 [data-state="connected"] #status::before { background: var(--accent); }
 #mode { color: var(--accent); background: var(--soft); padding: .2rem .45rem; border-radius: .5rem; font-size: .75rem; }
 #mode:empty { display: none; }
-#mode, #zoom, #disconnect { flex: none; }
-#zoom { width: 44px; margin-left: auto; background: transparent; border: 0; }
+#mode, #details, #zoom, #disconnect { flex: none; }
+#details, #zoom, #close-info { width: 44px; background: transparent; border: 0; }
+#details { margin-left: auto; }
+#details, #close-info { color: var(--dim); }
 #zoom[aria-pressed="true"] { background: var(--soft); color: var(--accent); }
 #zoom[aria-pressed="true"] .plus { display: none; }
 #disconnect { background: transparent; color: var(--danger); border: 0; }
@@ -211,6 +213,83 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 }
 #screen:not([src]) { visibility: hidden; }
 [data-mode="view"]:not([data-zoomed]) #screen { touch-action: pinch-zoom; }
+
+#recovery {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: .75rem;
+  background: rgb(8 17 23 / 85%);
+  color: white;
+  font-size: .9rem;
+  text-align: center;
+}
+#retry { padding-inline: 1rem; }
+#session-info {
+  --sheet-width: 24rem;
+  width: min(var(--sheet-width), 100% - 2rem - env(safe-area-inset-left) - env(safe-area-inset-right));
+  max-width: none;
+  max-height: calc(100vh - 2rem);
+  max-height: calc(100dvh - 2rem - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  padding: 0 1.25rem 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: 1.25rem;
+  background: var(--surface);
+  color: var(--ink);
+  overscroll-behavior: contain;
+}
+#session-info::backdrop { background: rgb(8 17 23 / 62%); }
+#session-info header, #session-info label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+#session-info header {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  padding-block: .5rem;
+  margin-right: -.5rem;
+}
+#info-title { margin: 0; font-size: 1.2rem; }
+#session-info dl {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: .875rem;
+  margin: .25rem 0 .625rem;
+  padding: .875rem;
+  border-radius: .875rem;
+  background: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+#session-info dt { color: var(--dim); font-size: .8rem; }
+#session-info dd { margin: .125rem 0 0; font-size: .95rem; font-weight: 650; }
+#session-info p, #save-hint { color: var(--dim); font-size: .85rem; line-height: 1.65; }
+#session-info label {
+  cursor: pointer;
+  padding-block: .875rem;
+  margin-block: .875rem;
+  border-block: 1px solid var(--line);
+  font-weight: 600;
+}
+#save-hint { display: block; font-weight: 400; margin-top: .2rem; }
+#save-data { flex: none; width: 1.4rem; height: 1.4rem; accent-color: var(--accent); }
+#session-info h3 { margin: 0 0 .35rem; font-size: 1rem; }
+[data-mode="view"] #control-help, [data-mode="control"] #view-help { display: none; }
+@media (min-width: 34rem) and (max-height: 30rem) {
+  #session-info[open] {
+    --sheet-width: 42rem;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    column-gap: 1.25rem;
+  }
+  #session-info header { grid-column: 1 / -1; }
+  #session-info label { margin-top: 0; padding-top: .25rem; border-top: 0; }
+}
 
 .view-hint, .zoom-hint, [data-zoomed] .fit-hint { display: none; }
 [data-zoomed] .zoom-hint { display: inline; }
@@ -258,7 +337,11 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
   #controls { padding-block: .3rem; }
   .keys button { min-height: 44px; }
 }
-@media (max-width: 22rem), (max-height: 28rem) {
+@media (max-width: 24rem), (max-height: 28rem) {
   .keys { gap: .25rem; }
   .logo { display: none; }
+  .toolbar { gap: .25rem; padding-inline: .5rem; }
+}
+@media (max-width: 19rem) {
+  #disconnect .icon { display: none; }
 }

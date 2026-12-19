@@ -72,7 +72,7 @@
         </svg>
         <form id="pair-form" novalidate>
           <h1 id="pair-title">连接到电脑</h1>
-          <label for="pin">输入电脑终端上显示的 8 位配对码</label>
+          <label for="pin">输入电脑上显示的 8 位配对码</label>
           <input id="pin" type="text" inputmode="numeric" autocomplete="one-time-code"
                  autocorrect="off" spellcheck="false" enterkeyhint="go"
                  pattern="[0-9]{8}" maxlength="8" placeholder="••••••••"
@@ -93,6 +93,13 @@
         <svg class="logo" aria-label="JWM Remote" role="img" viewBox="0 0 32 32"><use href="#mark"/></svg>
         <span id="status" role="status">正在连接</span>
         <span id="mode"></span>
+        <button id="details" type="button" aria-label="会话详情" title="会话详情"
+                aria-controls="session-info" aria-haspopup="dialog">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M12 7.5v.1M10.5 11h1.5v5h1.5"/>
+          </svg>
+        </button>
         <button id="zoom" type="button" aria-pressed="false" aria-label="放大画面" title="放大画面" disabled>
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
             <circle cx="10" cy="10" r="7"/>
@@ -109,6 +116,15 @@
       </header>
       <div id="stage">
         <img id="screen" alt="远程电脑桌面" draggable="false">
+        <div id="recovery" hidden>
+          <p id="recovery-message"></p>
+          <button type="button" id="retry">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+              <path d="M20 11a8 8 0 1 0-1 5M20 5v6h-6"/>
+            </svg>
+            立即重试
+          </button>
+        </div>
       </div>
       <p class="view-hint">
         <span class="fit-hint">旋转手机可横屏查看，双指捏合可缩放。</span>
@@ -152,6 +168,34 @@
         <input id="typing" type="text" aria-label="向电脑输入英文、数字和符号" tabindex="-1"
                autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
       </div>
+      <dialog id="session-info" aria-labelledby="info-title">
+        <header>
+          <h2 id="info-title">会话详情</h2>
+          <button id="close-info" type="button" aria-label="关闭会话详情" autofocus>
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+              <path d="M6 6l12 12M6 18 18 6"/>
+            </svg>
+          </button>
+        </header>
+        <div>
+          <dl>
+            <div><dt>连接方式</dt><dd id="route"></dd></div>
+            <div><dt>操作权限</dt><dd id="access"></dd></div>
+            <div><dt>画面尺寸</dt><dd id="resolution">等待画面</dd></div>
+            <div><dt>剩余时间</dt><dd id="remaining" role="timer"></dd></div>
+          </dl>
+          <p id="idle-hint"></p>
+        </div>
+        <div>
+          <label for="save-data">
+            <span>省流量模式<small id="save-hint">降低画面刷新频率，仅本次有效</small></span>
+            <input type="checkbox" id="save-data" aria-describedby="save-hint" autocomplete="off">
+          </label>
+          <h3>手势提示</h3>
+          <p id="view-help">轻点放大镜放大画面，再用单指平移。仅查看时，触摸不会操作电脑。</p>
+          <p id="control-help">轻点左键，长按右键，单指拖动。双指上下滑动可滚动内容，放大后双指平移画面。</p>
+        </div>
+      </dialog>
     </section>
   </main>
 </body>
