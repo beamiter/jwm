@@ -1,0 +1,43 @@
+name: X11 default master split under stack focus
+on:
+  push:
+    branches: [diag/x11-master-split-native-dec20]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install compiler and private X11 dependencies
+        timeout-minutes: 10
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev xvfb xauth \
+            libudev-dev libinput-dev libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xcompmgr dbus-x11 x11-utils x11-xserver-utils xdotool python3-xlib xterm python3-pil
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Exercise the actual Alt+H/L keys on private X11 windows
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "159e093ba864b77ca51989536885017b8616cee3"
+          /usr/bin/python3 -m py_compile 'scripts/diag-x11-master-split.py'
+          cargo build --locked --no-default-features --features backend-x11rb --bin jwm
+          evidence="$RUNNER_TEMP/x11-master-split"
+          mkdir -p "$evidence"
+          timeout 60s xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' dbus-run-session -- \
+            /usr/bin/python3 'scripts/diag-x11-master-split.py' target/debug/jwm "$evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: x11-master-split
+          path: ${{ runner.temp }}/x11-master-split
+          if-no-files-found: warn
