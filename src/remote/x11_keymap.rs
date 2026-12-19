@@ -15,7 +15,8 @@
 //! thing on both. A keycode unbound on either side cannot type a wrong
 //! character -- the viewer's keyboard does not produce it, or the host ignores
 //! it. So each side describes every keycode separately, and only keycodes both
-//! have bound are compared. Modifier maps are compared exactly.
+//! have bound are compared. Physical modifier assignments must agree, too.
+//! Two stock XKB PC maps differ only in their synthetic modifier keys.
 
 use super::RemoteResult;
 use sha2::{Digest, Sha256};
@@ -23,6 +24,7 @@ use std::fmt;
 use std::io;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt as _;
+use xkbcommon::xkb::keysyms::{KEY_Alt_L, KEY_ISO_Level5_Shift, KEY_Mode_switch};
 
 const KEY_DOMAIN: &[u8] = b"jwm-remote/v2/x11-core-key";
 const MODIFIER_DOMAIN: &[u8] = b"jwm-remote/v2/x11-modifiers";
@@ -42,6 +44,32 @@ const MIN_SHARED_KEYCODES: usize = 32;
 /// Differing keycodes named in a diagnostic before the rest are counted.
 const SHOWN_DIFFERING_KEYCODES: usize = 8;
 const UNBOUND: [u8; KEY_DIGEST_LEN] = [0; KEY_DIGEST_LEN];
+
+// XKB's pc symbols use two fake keys for virtual-to-real modifier mapping.
+// In xkeyboard-config 2.35, <MDSW> is in Mod5 and <ALT> is unassigned.
+// In 2.41, <LVL5> is in Mod3 and <ALT> in Mod1. Match the complete maps,
+// including both physical Alt keys. Never infer a layout from a keycode alone.
+const PC_VIRTUAL_KEYS: [u8; 2] = [203, 204];
+const MODE_SWITCH_MAP: [[u8; 4]; 8] = [
+    [50, 62, 0, 0],
+    [66, 0, 0, 0],
+    [37, 105, 0, 0],
+    [64, 108, 205, 0],
+    [77, 0, 0, 0],
+    [0; 4],
+    [133, 134, 206, 207],
+    [92, 203, 0, 0],
+];
+const LEVEL_FIVE_MAP: [[u8; 4]; 8] = [
+    [50, 62, 0, 0],
+    [66, 0, 0, 0],
+    [37, 105, 0, 0],
+    [64, 108, 204, 205],
+    [77, 0, 0, 0],
+    [203, 0, 0, 0],
+    [133, 134, 206, 207],
+    [92, 0, 0, 0],
+];
 
 /// One side's keymap, as compared during negotiation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,15 +220,53 @@ impl KeymapTable {
         })
     }
 
+    fn other_pc_modifiers(&self) -> Option<[u8; MODIFIER_DIGEST_LEN]> {
+        if self.key(204) != Some(key_digest(&[NO_SYMBOL, KEY_Alt_L])) {
+            return None;
+        }
+        let (expected, other) = match self.key(203)? {
+            key if key == key_digest(&[KEY_Mode_switch]) => (MODE_SWITCH_MAP, LEVEL_FIVE_MAP),
+            key if key == key_digest(&[KEY_ISO_Level5_Shift]) => (LEVEL_FIVE_MAP, MODE_SWITCH_MAP),
+            _ => return None,
+        };
+        (self.modifiers == modifier_digest(4, expected.as_flattened()))
+            .then(|| modifier_digest(4, other.as_flattened()))
+    }
+
+    /// Older hosts require an exact modifier digest. Offer the same physical
+    /// keys in their convention, excluding the two virtual slots entirely.
+    /// Keep the original table for local MappingNotify checks.
+    pub(super) fn alternate_pc_offer(&self) -> Option<Self> {
+        let modifiers = self.other_pc_modifiers()?;
+        let mut offer = self.clone();
+        offer.modifiers = modifiers;
+        for code in PC_VIRTUAL_KEYS {
+            offer.keys[usize::from(code - self.min_keycode)] = UNBOUND;
+        }
+        Some(offer)
+    }
+
+    pub(super) fn forwards_key(&self, code: u8) -> bool {
+        self.key(code).is_some()
+            && !(PC_VIRTUAL_KEYS.contains(&code) && self.other_pc_modifiers().is_some())
+    }
+
     /// Whether keycodes from one map mean the same on the other.
     #[must_use]
     pub fn compare(&self, other: &Self) -> KeymapMatch {
-        if self.modifiers != other.modifiers {
+        let different_modifiers = self.modifiers != other.modifiers;
+        if different_modifiers
+            && !(self.other_pc_modifiers() == Some(other.modifiers)
+                && other.other_pc_modifiers() == Some(self.modifiers))
+        {
             return KeymapMatch::ModifiersDiffer;
         }
         let mut shared = 0;
         let mut differing = Vec::new();
         for keycode in MIN_X11_KEYCODE..=u8::MAX {
+            if different_modifiers && PC_VIRTUAL_KEYS.contains(&keycode) {
+                continue;
+            }
             let (Some(mine), Some(theirs)) = (self.key(keycode), other.key(keycode)) else {
                 continue;
             };
@@ -421,6 +487,76 @@ mod tests {
         moved[1] = 66;
         let host = KeymapTable::from_core(8, 248, 7, &keysyms, 2, &moved);
         assert_eq!(viewer.compare(&host), KeymapMatch::ModifiersDiffer);
+    }
+
+    fn pc_table(level_five: bool) -> KeymapTable {
+        let mut keys = us_like(7);
+        let (symbol, map) = if level_five {
+            (KEY_ISO_Level5_Shift, LEVEL_FIVE_MAP)
+        } else {
+            (KEY_Mode_switch, MODE_SWITCH_MAP)
+        };
+        rebind(&mut keys, 7, 203, &[symbol, NO_SYMBOL, symbol]);
+        rebind(
+            &mut keys,
+            7,
+            204,
+            &[NO_SYMBOL, KEY_Alt_L, NO_SYMBOL, KEY_Alt_L],
+        );
+        KeymapTable::from_core(8, 248, 7, &keys, 4, map.as_flattened())
+    }
+
+    #[test]
+    fn pc_virtual_modifier_changes_preserve_physical_input_in_both_directions() {
+        for level_five in [false, true] {
+            let viewer = pc_table(level_five);
+            let host = pc_table(!level_five);
+            assert_ne!(viewer.modifiers, host.modifiers);
+            assert_eq!(viewer.compare(&host), KeymapMatch::Compatible);
+            assert!(!host.still_covers(&viewer), "local map changes stay strict");
+
+            let mut wire = Vec::new();
+            viewer.alternate_pc_offer().unwrap().encode_into(&mut wire);
+            let offer = KeymapTable::decode(&wire).unwrap();
+            assert_eq!(offer.modifiers, host.modifiers);
+            assert_eq!(offer.compare(&host), KeymapMatch::Compatible);
+            assert!(viewer.still_covers(&pc_table(level_five)));
+            for code in MIN_X11_KEYCODE..=u8::MAX {
+                if matches!(code, 203 | 204) {
+                    assert!(!viewer.forwards_key(code));
+                    assert!(!offer.forwards_key(code));
+                    assert_eq!(offer.key(code), None);
+                } else {
+                    assert_eq!(offer.key(code), viewer.key(code));
+                    assert_eq!(viewer.forwards_key(code), viewer.key(code).is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pc_compatibility_rejects_real_remaps_and_custom_virtual_slots() {
+        let viewer = pc_table(true);
+        let offer = viewer.alternate_pc_offer().unwrap();
+        let mut host = pc_table(false);
+        host.keys.swap(29 - 8, 52 - 8);
+        for map in [&viewer, &offer] {
+            assert_eq!(map.compare(&host), KeymapMatch::KeysDiffer(vec![29, 52]));
+        }
+        let mut moved = MODE_SWITCH_MAP;
+        moved[2][0] = 66;
+        host.modifiers = modifier_digest(4, moved.as_flattened());
+        assert!(host.alternate_pc_offer().is_none());
+        assert_eq!(viewer.compare(&host), KeymapMatch::ModifiersDiffer);
+        assert_eq!(offer.compare(&host), KeymapMatch::ModifiersDiffer);
+        for code in [203, 204] {
+            let mut custom = pc_table(false);
+            custom.keys[code - 8] = key_digest(&[SHIFT_L]);
+            assert!(custom.alternate_pc_offer().is_none());
+            assert_eq!(viewer.compare(&custom), KeymapMatch::ModifiersDiffer);
+            assert!(custom.forwards_key(code as u8));
+        }
+        assert!(KeymapTable::empty().alternate_pc_offer().is_none());
     }
 
     #[test]

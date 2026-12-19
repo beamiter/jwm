@@ -1220,8 +1220,22 @@ two levels of the first two groups — and the host compares it key by key with
 its own map. A keycode bound on both machines must produce the same symbols.
 A keycode bound on only one side is ignored: the viewer's keyboard cannot
 produce it, or the host has nothing on it, so it cannot type a wrong
-character. Modifier maps must match exactly, and at least 32 keycodes must be
-bound on both sides.
+character. At least 32 keycodes must be bound on both sides.
+
+Physical modifier assignments must match exactly. Two stock PC maps, as
+shipped in xkeyboard-config 2.35 and 2.41, differ in how XKB represents
+virtual modifiers at keycodes 203 and 204. JWM recognizes this pair by the
+complete modifier maps and the symbols in both slots. It never forwards
+those synthetic keys on these maps. Remapped letters or physical modifiers
+still disable the keyboard.
+
+An older host checks the original modifier map byte for byte. If the first
+connection is pointer-only, close the viewer and connect again. For a known
+PC map the viewer tries the other convention on that next connection, with
+both synthetic keys omitted. It remembers the choice per destination in
+`$XDG_STATE_HOME/jwm/remote-peers/x11-pc-compat.json` and clears it if that
+check also fails. This does not reconnect automatically, change the desktop
+layout or edit the saved profile.
 
 The earlier whole-map digest failed on real desktops with identical layouts.
 Tools that type text through XTEST bind spare keycodes to the characters they

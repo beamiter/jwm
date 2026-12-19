@@ -1227,6 +1227,16 @@ fn run_client_session(
     } else {
         KeymapTable::empty()
     };
+    // Older hosts have no way to report which modifier map they use. Only
+    // try the equivalent PC convention on a subsequent explicit connection.
+    // The local guard below always uses the real, unmodified viewer map.
+    let pc_peer = OUTBOUND_HISTORY_TARGET
+        .with_borrow(Clone::clone)
+        .and_then(|target| keymap.alternate_pc_offer().map(|offer| (target, offer)));
+    let alternate = pc_peer
+        .as_ref()
+        .filter(|(target, _)| super::peer_history::use_alternate_pc_map(target))
+        .map(|(_, offer)| offer);
     let (mut initial_viewport, request_cursor_plane) = match options.viewer_backend {
         ViewerBackend::X11 => (
             match options.x11_parent_window {
@@ -1318,7 +1328,7 @@ fn run_client_session(
                 options.clipboard_file_limit,
                 options.clipboard_mode,
                 options.clipboard_direction,
-                &keymap,
+                alternate.unwrap_or(&keymap),
                 viewport_policy.initial(initial_viewport),
                 request_cursor_plane,
                 options.frame_limits,
@@ -1353,6 +1363,17 @@ fn run_client_session(
             "jwm-remote: X11 keymaps differ; pointer works but keyboard is disabled \
              (the host terminal names the keys that differ)"
         );
+        if let Some((target, _)) = &pc_peer {
+            match super::peer_history::remember_alternate_pc_map(target, alternate.is_none()) {
+                Ok(()) if alternate.is_none() => eprintln!(
+                    "jwm-remote: reconnect to check the other XKB PC virtual modifier convention"
+                ),
+                Ok(()) => {}
+                Err(error) => {
+                    eprintln!("jwm-remote: could not save X11 keyboard preference: {error}")
+                }
+            }
+        }
     }
 
     // Its own X connection and thread, so a slow selection owner on either

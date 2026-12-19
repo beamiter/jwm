@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_PEERS: usize = 128;
 const MAX_BYTES: usize = 64 * 1024;
+const ALTERNATE_PC_MAPS: &str = "x11-pc-compat.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundPeer {
@@ -175,6 +176,10 @@ impl Directory {
             },
         );
         peers.truncate(MAX_PEERS);
+        self.write_entries(name, peers)
+    }
+
+    fn write_entries(&self, name: &str, peers: Vec<Entry>) -> io::Result<()> {
         let mut history = History { version: 1, peers };
         let mut bytes = serde_json::to_vec(&history).map_err(io::Error::other)?;
         while name == "displays.json" && bytes.len() > MAX_BYTES && history.peers.len() > 1 {
@@ -274,6 +279,22 @@ pub(super) fn last_display(target: &str) -> Option<String> {
         .into_iter()
         .find(|peer| peer.target == target)?
         .display
+}
+
+// Keep this independent of saved profiles and outbound.json so older
+// installations can still read both. Membership is a wire-format hint only.
+pub(super) fn use_alternate_pc_map(target: &str) -> bool {
+    recent(ALTERNATE_PC_MAPS).is_ok_and(|peers| peers.iter().any(|entry| entry.target == target))
+}
+
+pub(super) fn remember_alternate_pc_map(target: &str, alternate: bool) -> io::Result<()> {
+    if alternate {
+        return record(ALTERNATE_PC_MAPS, target.to_owned());
+    }
+    let directory = Directory::open(&history_path()?, false)?;
+    let mut peers = directory.read(ALTERNATE_PC_MAPS)?;
+    peers.retain(|entry| entry.target != target);
+    directory.write_entries(ALTERNATE_PC_MAPS, peers)
 }
 
 pub(super) fn remember_display(target: &str, label: &str) -> io::Result<()> {

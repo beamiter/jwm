@@ -7444,12 +7444,22 @@ fn receive_input_scoped(
             }
             match kind {
                 MessageKind::InputBatch => {
-                    let (source_epoch, geometry_epoch, events) = decode_source_input(&payload)?;
+                    let (source_epoch, geometry_epoch, mut events) = decode_source_input(&payload)?;
                     let Some(injector) = injector.as_mut() else {
                         return Err(
                             invalid_data("input was not negotiated for this session").into()
                         );
                     };
+                    // Older viewers can still send synthetic modifier keys.
+                    // Never pass those or unoffered spare keys through XTEST.
+                    if let Some(map) = &verified_keymap {
+                        events.retain(|event| match event {
+                            super::x11_input::InputEvent::Key { keycode, .. } => {
+                                map.forwards_key(*keycode)
+                            }
+                            _ => true,
+                        });
+                    }
                     let mut apply = |admission| -> RemoteResult<()> {
                         match admission {
                             SourceInputAdmission::Stale => Ok(()),

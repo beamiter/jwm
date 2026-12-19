@@ -2191,10 +2191,14 @@ impl Viewer {
                         && self.grabbed
                         && self.is_escape(event.detail)
                         && escape_modifiers_match(event.state);
-                    match self
-                        .keyboard
-                        .press(event.detail, escape, self.forward_keyboard)
-                    {
+                    // Scoped Wayland input has its own full XKB guard. For
+                    // core X11, only track keys the viewer can actually send.
+                    let forward = self.forward_keyboard
+                        && self
+                            .verified_keymap
+                            .as_ref()
+                            .is_none_or(|map| map.forwards_key(event.detail));
+                    match self.keyboard.press(event.detail, escape, forward) {
                         KeyPressAction::ReleaseGrab => {
                             self.user_released_grab = true;
                             self.seamless_suspended = true;
@@ -7741,8 +7745,9 @@ mod tests {
             "modifier_mapping",
             "pointer_mapping",
         ] {
+            // Start outside the centered viewer even on a 1280x800 display.
             driver
-                .warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 700, 500)
+                .warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 1, 1)
                 .unwrap()
                 .check()
                 .unwrap();
@@ -8200,8 +8205,9 @@ mod tests {
             xproto::WindowClass::INPUT_OUTPUT,
             xproto::WindowClass::INPUT_ONLY,
         ] {
+            // The first entry must be the one we queue below.
             driver
-                .warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 700, 500)
+                .warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 1, 1)
                 .unwrap()
                 .check()
                 .unwrap();

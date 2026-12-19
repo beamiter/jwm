@@ -178,6 +178,6 @@ python3 -B scripts/test-remote-relay.py target/remote-relay/jwm-remote \
 - **服务启动失败**。在服务器执行 `sudo journalctl -u jwm-remote-relay -n 50 --no-pager`。检查文件属主、权限和 `ldd /usr/local/libexec/jwm-remote-relay` 是否缺少运行库。
 - **端口可达但无法配对**。确认被控端已注册、两端路由完全相同、三处的中继密钥一致、两处的桌面密钥一致且与中继密钥不同。每个设备标识同时只接待一个控制端。
 - **高延迟下配对后连不上桌面**。配对后桌面认证和能力协商需要多次往返。请把两端的 `jwm-remote` 都更新到支持中继桌面协商 8 秒时限的版本。直连仍为 5 秒。若画面或输入持续延迟，优先选择到两端往返延迟都较低的中继。
-- **鼠标可用，键盘不可用**。如果看到 `X11 keymaps differ`，请查看被控端日志列出的键码。即使两端布局名称相同，不同版本的 XKB 数据也可能让同一键码对应不同符号。对齐两端的键盘映射后重新连接，详见 [键盘映射检查](remote-control.md#keyboard-layouts)。
+- **鼠标可用，键盘不可用**。如果看到 `X11 keymaps differ`，请关闭窗口后再连接一次。新版被控端能识别 XKB 2.35 和 2.41 默认 PC 映射中虚拟键 203、204 的差异。连接旧版被控端时，控制端会在下次连接时尝试另一种映射，并按目标记住选择。若仍然只能使用鼠标，请查看被控端日志中列出的键码，核对实际按键和修饰键的映射。详见[键盘映射检查](remote-control.md#keyboard-layouts)。
 - **升级服务端**。只重新上传程序、服务文件和安装脚本，执行 `sudo bash ./install-remote-relay.sh`。安装脚本会保留已安装的密钥，重启服务会中断现有会话。
 - **停用中继**。执行 `sudo systemctl disable --now jwm-remote-relay`，并撤销安全组和防火墙中为中继添加的规则。

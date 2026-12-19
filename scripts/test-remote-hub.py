@@ -17,6 +17,19 @@ helpers = runpy.run_path(str(Path(__file__).with_name('test-remote-relay.py')))
 launch, stop, wait_for = (helpers[key] for key in ('launch', 'stop', 'wait_for'))
 
 
+def pc_modifiers(server, level_five):
+    # Stock PC virtual keys in xkeyboard-config 2.35 and 2.41. Keep physical
+    # bindings identical, regardless of which version the CI image ships.
+    server.change_keyboard_mapping(203, [(0xfe11 if level_five else 0xff7e, 0), (0, 0xffe9)])
+    modifiers = [[50, 62], [66], [37, 105], [64, 108, 205], [77], [],
+                 [133, 134, 206, 207], [92]]
+    if level_five:
+        modifiers[3].append(204)
+    modifiers[5 if level_five else 7].append(203)
+    assert server.set_modifier_mapping(modifiers) == X.MappingSuccess
+    server.sync()
+
+
 def run(binary, work, screenshots, jwm):
     env = {k: v for k, v in os.environ.items()
            if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'WAYLAND_SOCKET')
@@ -30,6 +43,10 @@ def run(binary, work, screenshots, jwm):
         stack.callback(stop, viewer_x)
         screen = xdisplay.Display(env['DISPLAY'])
         stack.callback(screen.close)
+        desktop = xdisplay.Display(source)
+        stack.callback(desktop.close)
+        pc_modifiers(desktop, level_five=False)
+        pc_modifiers(screen, level_five=True)
 
         def cmd(*args):
             return subprocess.run(args, env=env, capture_output=True, check=True,
@@ -242,7 +259,34 @@ def run(binary, work, screenshots, jwm):
         wait_for('control', lambda: 'connected; keyboard + pointer; clipboard ' in log('control'),
                  picker, host)
         assert 'clipboard off' not in log('control')
+        # Exercise the actual grab and XTEST edges, not just the mode label.
+        viewer = send('search', '--onlyvisible', '--name', 'JWM Remote')
+        send('windowfocus', '--sync', viewer, 'mousemove', '--window', viewer,
+             '320', '200', 'click', '1')
+
+        def held(code):
+            return bool(desktop.query_keymap()[code // 8] & (1 << (code % 8)))
+
+        send('keydown', 'Shift_L', 'keydown', 'a')
+        wait_for('remote Shift+A', lambda: held(50) and held(38), picker, host)
+        send('keyup', 'a', 'keyup', 'Shift_L')
+        wait_for('remote key releases', lambda: not held(38) and not held(50), picker, host)
         close_viewer()
+        # A real remap must fail with either modifier convention. Only the
+        # next explicit connection tries the alternate, then clears the hint.
+        hints = work / 'state/jwm/remote-peers/x11-pc-compat.json'
+        assert not hints.exists()
+        desktop.change_keyboard_mapping(29, desktop.get_keyboard_mapping(52, 1))
+        desktop.sync()
+        for registration, name, targets in [(3, 'remap', [f'relay:Desk@{endpoint}']),
+                                            (4, 'remap-again', [])]:
+            wait_for('host ready', lambda: log('host').count('registered at relay') >= registration, host)
+            picker = start(name, 'pick')
+            dialog()
+            send('key', 'Return')
+            wait_for('keyboard disabled', lambda: 'connected; pointer only;' in log(name), picker, host)
+            assert [p['target'] for p in json.loads(hints.read_text())['peers']] == targets
+            close_viewer()
         assert cmd(binary, 'profile', 'show', 'studio') == original
         # A misleading profile name and a shared TCP endpoint must not turn
         # a direct route into a relay route. Only open Options, never connect.
