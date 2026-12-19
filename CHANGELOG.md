@@ -5,6 +5,15 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Remote Control Hub
+
+- Preserve user-added shortcuts such as **Super+R** when an installer
+  upgrade replaces the configuration template. The X11 hub uses that
+  shortcut only when it is free.
+- Show the current picture quality even on small displays. If another
+  process is reading saved connections, the hub briefly retries the lock
+  and checks for edits before saving a new preset.
+
 ### Phone remote control
 
 - Share an X11 desktop or a single monitor with one phone browser on a
@@ -61,6 +70,10 @@ monorepo use independent Semantic Versions.
 
 ### Display changes and session restore
 
+- When swapping monitors, keep the floating position of a minimized tile
+  and leave room for borders when a window exits fullscreen.
+- Keep the current tile order when a session has no usable order for that
+  monitor. Restoring a valid order leaves bars, docks and scratchpads in place.
 - Keep monitor IDs stable when a display disconnects. Reposition floating
   windows when an output moves or shrinks, and recover off-screen windows
   when a display returns.
@@ -70,6 +83,10 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- In **Alt+Ctrl+V**, press **Ctrl+P** or right-click to pin text and
+  screenshots for this session. New copies keep the selected item in view.
+- In **Alt+F11**, press **Ctrl+F** or `/` to find notifications by sender,
+  title or message. New arrivals follow the active filter.
 - Search clipboard history across line breaks and tabs, or by the size and
   dimensions shown in image previews. Pasting keeps the original contents.
 - Keep the selected notification action by key when a sender reorders its
@@ -83,6 +100,8 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- Find a specific open window by combining title, class and instance in
+  **Alt+R**. Try `/class:firefox title:report` or `窗口：类名：Firefox 标题：项目`.
 - Search by words in any order, use `apps:` or `应用：` to limit results to
   applications, and find translated desktop names and generic names. Changing
   the display language preserves launch history.

@@ -606,7 +606,9 @@ The default modifier is Alt (`Mod1`). Useful built-in bindings include:
 | Binding | Action |
 | --- | --- |
 | Alt+Shift+Return | Launch terminal |
-| Alt+R | Application launcher (type `/` for open windows) |
+| Alt+R | [Search apps and windows](docs/launcher.md). Type `/` for windows or narrow the list with `/class:firefox title:report` |
+| Alt+F11 | [Notification history](docs/notifications.md). Press Ctrl+F or `/` to search senders and messages |
+| Alt+Control+V | [Clipboard history](docs/clipboard.md). Press Ctrl+P or right-click to pin text or a screenshot for this session |
 | Alt+Shift+R | Restart JWM; X11 preserves live windows’ tags, output placement, and [per-tag layouts](docs/restart-state.md) |
 | Alt+Control+Escape | Lock screen |
 | Alt+Shift+Escape | Session menu; logging out requires confirmation |
