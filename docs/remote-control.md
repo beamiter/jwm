@@ -72,6 +72,32 @@ Run one foreground session on the JWM X11 desktop. Both X11RB and XCB
 use the same capture and XTEST paths. The browser page is embedded in
 `jwm-remote` with the `remote-x11` feature and needs no external assets.
 
+### Share from the desktop
+
+1. Open [Remote Control](#remote-control-hub) and select **Share with phone…**.
+   Type `phone` to find it in a long list.
+2. Choose **Trusted Wi-Fi** if both devices are on the same private network.
+   If **Computer address** appears, select the IPv4 address reachable from
+   the phone. For mobile data, choose **Internet relay** after
+   [setting up the server](#phone-relay). Enter the phone ID and server
+   (for example, `home@relay.example.org:48221`), the absolute path to the
+   local relay key, and the DNS name or IPv4 address the phone will use.
+   A bare ID uses the default relay in `relay.toml`. Check that the ID
+   matches the server's `--phone-id`. **Ctrl+U** clears a prefilled field.
+3. With multiple monitors, select one screen in **Phone display** or choose
+   **Whole desktop** to include them all. The Hub selects a lone monitor
+   automatically. The selection limits the picture and pointer. Keyboard
+   input still reaches the focused window, even on a different screen.
+4. Choose **View only** (default) or **Allow control** for this session.
+   **Esc** cancels setup.
+5. [Pair the phone](#pair-the-phone). After pairing, a status strip replaces
+   the QR code and PIN. Click **Stop sharing** at any time.
+
+For a trusted certificate or a custom address, use the commands below and add
+`--gui` to show the pairing details in the window only. The flag leaves
+the network and permissions unchanged. By itself, `jwm-remote phone --gui`
+is loopback-only.
+
 ### Phone on a trusted LAN
 
 ```bash
@@ -107,8 +133,9 @@ connects outbound. It opens no local listener and never falls back to LAN.
      --phone-listen 0.0.0.0:8443 --phone-id home
    ```
 
-3. On the X11 desktop, use the matching case-sensitive ID and the relay's
-   registration address. Omit `--allow-input` for view-only access.
+3. On the X11 desktop, [use the Hub](#share-from-the-desktop) or run the
+   following with the matching case-sensitive ID and the relay's registration
+   address. Omit `--allow-input` for view-only access.
 
    ```bash
    jwm-remote phone --relay home@relay.example.org:48221 \
@@ -128,15 +155,18 @@ passes TLS traffic through to the desktop. Keep the certificate and private key 
 the desktop and use a direct TCP port without HTTP proxying or TLS
 termination. A relay can observe connection metadata and interrupt traffic.
 
-If no QR code appears, check the relay version, ID, key and registration
+If registration fails, check the relay version, ID, key and registration
 port. If the phone cannot open the URL, check the public DNS record and
 the browser port while sharing is active. Leave the desktop router closed
 to incoming connections.
 
 ### Pair the phone
 
-1. Scan the terminal QR code or enter the printed HTTPS URL. Only the
-   address is encoded. Protect the separate PIN and any terminal logs.
+[Desktop pairing window](images/remote-phone-hub.png) (expired test session)
+
+1. Scan the QR code in the pairing window or terminal, or enter the displayed
+   HTTPS URL. Only the address is encoded. Keep the PIN and any terminal logs
+   private.
 2. Verify the server before entering the PIN. For a temporary self-signed
    certificate, compare its entire SHA-256 fingerprint in the browser's
    certificate details with the one on the desktop. Stop if verification
@@ -153,10 +183,22 @@ to incoming connections.
    supports printable ASCII available in the host's first keyboard group
    and navigation keys. Keyboard events reach the focused X11 window even
    on another monitor. The monitor bounds apply to the image and pointer.
-5. Tap **断开** or press **Ctrl+C** on the host. Restart the command to
-   pair again after a reload. The server expires after 90 seconds without
-   authenticated requests or 30 minutes after pairing. A four-second input
-   timeout releases a held drag even while frames are still being requested.
+5. To end the session, tap **断开** on the phone, click **Stop sharing** on
+   the desktop or press **Ctrl+C** in the terminal. Reloading the page
+   discards the token. Start a new session to pair again.
+
+Tap the information icon for **会话详情** (session details). It shows the
+connection type, permissions, image size and time left. Turn on
+**省流量模式** to request frames less often for this session. Image resolution
+and input permissions stay the same. The browser confirms each successfully
+decoded image. A static desktop needs only a small status response until
+something changes. A retry requests the full image again.
+
+During a brief interruption the page retries automatically. Tap **立即重试**
+to retry sooner. Input stays paused until a fresh image arrives. Sharing
+ends after 90 seconds without authenticated requests or 30 minutes after
+pairing. A four-second input timeout releases a held drag even while frames
+are still being requested.
 
 The browser receives JPEG snapshots up to 1280 × 960. There is no clipboard,
 file transfer, audio, or Wayland desktop access in this mode. Detection of
@@ -169,11 +211,18 @@ To check pairing, permissions, changed frames and XTEST events on isolated
 Xvfb displays, run `python3 -B scripts/test-remote-phone.py target/debug/jwm-remote`
 with Xvfb, x11-utils, xmessage and xdotool available.
 
+Run `python3 -B scripts/test-remote-phone-hub.py target/debug/jwm-remote`
+to exercise the graphical setup and shutdown on a private X11 display.
+
 Run `python3 -B scripts/test-remote-phone-relay.py target/debug/jwm-remote`
 to check the relay locally. Add `--netns` to place the desktop and phone on
 disjoint networks with only the relay connected to both. This option
 requires Python 3.12+, Linux user and network namespaces, iproute2 and
-util-linux. Neither test contacts a public server.
+util-linux. These tests use local servers only.
+
+With Playwright and Chromium installed, run
+`node scripts/test-remote-phone-browser.cjs` to check touch layouts,
+data saving and recovery against a simulated desktop.
 
 ## Internet relay
 
@@ -2806,6 +2855,7 @@ still require separate acceptance evidence.
 
 ## Remote Control Hub
 
+Choose [**Share with phone…**](#share-from-the-desktop) to pair a browser.
 See [Multiple displays](#multiple-displays-over-a-relay) to share or switch screens.
 
 Press **Alt+R**, type **Remote Control** and open the application. You can also

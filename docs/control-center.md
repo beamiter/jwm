@@ -41,8 +41,9 @@ or middle-click.
 
 Remote Control opens its own JWM panel on the active X11 monitor. It is also
 available from launcher settings search (`settings: remote` or `settings: 远控`).
-`Esc` closes the Remote Control panel. To share with a phone browser, use
-[phone sharing over Wi-Fi or a private Internet relay](remote-control.md#phone-browser).
+`Esc` closes the Remote Control panel. Choose
+[**Share with phone…**](remote-control.md#phone-browser) for a trusted
+Wi-Fi network or a self-hosted relay. Each session defaults to viewing only.
 
 `Up`/`Down` and `Tab`/`Shift+Tab` move between selectable rows,
 `Page Up`/`Page Down` move through a long page, `Home`/`End` jump to its edges,

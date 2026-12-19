@@ -13,6 +13,13 @@ monorepo use independent Semantic Versions.
 - Connect over mobile data or another Wi-Fi network using a
   [self-hosted phone relay](docs/remote-control.md#phone-relay). The desktop
   connects outbound and handles TLS directly with the phone.
+- Choose **Remote Control → Share with phone…** to select a monitor, grant
+  permissions, pair by QR code and stop sharing. The same pairing window is
+  available with `jwm-remote phone --gui --allow-lan` on a trusted LAN.
+- Check the connection and time left on the phone, reduce data usage
+  with slower screen updates, or retry a dropped connection. Unchanged
+  images are no longer resent once confirmed. Input pauses until the
+  browser receives a fresh image after a connection loss.
 
 ### Desktop clock
 

@@ -491,23 +491,31 @@ report to a public issue.
 
 ## Control JWM from a phone
 
-On the X11 desktop, run the following on a trusted LAN.
+On the X11 desktop, open **Remote Control → Share with phone…**. Choose
+**Trusted Wi-Fi** on the same network or **Internet relay** for mobile data.
+The relay needs a [phone port](docs/remote-control.md#phone-relay). On a
+multi-monitor desktop, choose one screen or the whole desktop. Select
+**View only** (default) or **Allow control** for this session.
+
+Scan the QR code with the phone browser. Verify the HTTPS certificate
+before entering the eight-digit PIN. Stop sharing from the desktop or tap
+**断开** on the phone.
+
+This terminal command starts a controllable session on a trusted LAN.
 
 ```bash
 jwm-remote phone --allow-lan --allow-input
 ```
 
-For mobile data or a different Wi-Fi network, [enable the phone port on
-your relay](docs/remote-control.md#phone-relay), then run this on the X11
-desktop with your relay's address, ID and private access key.
+For a configured relay, supply your own phone ID, address and relay key path.
 
 ```bash
 jwm-remote phone --relay home@relay.example.org:48221 --relay-key-file relay.key --allow-input
 ```
 
-Scan the desktop terminal QR code, verify the HTTPS certificate and
-enter the eight-digit PIN. Keep the relay key off the phone. Omit
-`--allow-input` for viewing only. Press **Ctrl+C** to stop.
+Add `--gui` to either command for a pairing window. Omit `--allow-input`
+for viewing only. Keep the relay key off the phone. Press **Ctrl+C** in
+the terminal to stop.
 [Pairing and gestures](docs/remote-control.md#phone-browser)
 · [手机遥控指南](docs/remote-phone.zh-CN.md)
 
