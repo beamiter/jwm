@@ -1351,6 +1351,8 @@ fn open_window_for_tabs(
     reveal: Option<RevealRequest>,
     mut transfer: Option<tab_transfer::Transfer>,
 ) {
+    let trace_open_started = Instant::now();
+    let mut trace_open_marks = [std::time::Duration::ZERO; 17];
     let mut reveal = reveal;
     if device_release::is_preparing(&initial_tabs.active().path) {
         if let Some(transfer) = transfer.take() {
@@ -1429,6 +1431,7 @@ fn open_window_for_tabs(
         });
         (worker, id)
     });
+    trace_open_marks[0] = trace_open_started.elapsed();
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("JWM Files")
@@ -1468,6 +1471,7 @@ fn open_window_for_tabs(
         drop_strip.append(label);
     }
 
+    trace_open_marks[1] = trace_open_started.elapsed();
     let locations = Rc::new(place_locations(home, special));
     let places = browser_chrome::places(&locations);
     let model = row_model::FileRowModel::new();
@@ -1698,6 +1702,7 @@ fn open_window_for_tabs(
     primary_overlay.set_child(Some(&views));
     let empty_folder = empty_folder::EmptyFolder::new(&primary_overlay, &hidden);
     comparison_split.set_start_child(Some(&primary_overlay));
+    trace_open_marks[2] = trace_open_started.elapsed();
     let remote_view = remote_view::RemoteView::new();
     remote_view.set_details(initial_view.details);
     details_action.connect_state_notify({
@@ -1916,6 +1921,7 @@ fn open_window_for_tabs(
     layout.append(&footer);
     window.set_child(Some(&layout));
     gtk::prelude::GtkWindowExt::set_focus(&window, Some(&views));
+    trace_open_marks[3] = trace_open_started.elapsed();
     let (worker, initial_scan) = match initial_worker {
         Ok(started) => started,
         Err(e) => {
@@ -1929,10 +1935,12 @@ fn open_window_for_tabs(
             return;
         }
     };
+    trace_open_marks[4] = trace_open_started.elapsed();
     let listing_preview = Rc::new(listing_preview::ListingPreview::new(
         &list, &grid, &selection,
     ));
     listing_preview.install_home_key(&window);
+    trace_open_marks[5] = trace_open_started.elapsed();
     let state = Rc::new(RefCell::new(Browser {
         worker,
         empty_folder,
@@ -1965,6 +1973,7 @@ fn open_window_for_tabs(
         reload_due: None,
         dialog_open: false,
     }));
+    trace_open_marks[6] = trace_open_started.elapsed();
     let knowledge = knowledge_ui::View::install(
         &window,
         &modes,
@@ -1977,6 +1986,7 @@ fn open_window_for_tabs(
             selection: &selection,
         },
     );
+    trace_open_marks[7] = trace_open_started.elapsed();
     tabs.set_knowledge(knowledge.clone());
     app.set_accels_for_action("win.toggle-knowledge", &["<Alt>k"]);
     selection_summary::install(&summary, &state, &selection, &model, &status);
@@ -2009,7 +2019,9 @@ fn open_window_for_tabs(
         &copy_status,
         open_report_destination.clone(),
     );
+    trace_open_marks[8] = trace_open_started.elapsed();
     let queue_panel = transfer_queue::Panel::new(&header, &state, &window, open_report_destination);
+    trace_open_marks[9] = trace_open_started.elapsed();
     row_drag_view.replace(Rc::downgrade(&state));
     folder_context::install(
         &views,
@@ -2021,10 +2033,12 @@ fn open_window_for_tabs(
     );
     tabs.sync(&state.borrow().tabs);
     tabs.switcher.install(app, &window, &state);
+    trace_open_marks[10] = trace_open_started.elapsed();
     let mounts = volumes::install({
         let (state, address, status) = (state.clone(), address.clone(), status.clone());
         move |mount| start_scan(&state, mount, &address, &status)
     });
+    trace_open_marks[11] = trace_open_started.elapsed();
     sidebar.append(&mounts);
     gtk_bookmarks::install_actions(&window, &state, &status);
     let order_action = primary_list::install_order(&window, {
@@ -2293,6 +2307,7 @@ fn open_window_for_tabs(
             None,
         );
     }
+    trace_open_marks[12] = trace_open_started.elapsed();
     let breadcrumb = breadcrumb::Breadcrumb::with_new_tab(
         {
             let (state, address, status) = (state.clone(), address.clone(), status.clone());
@@ -2590,6 +2605,7 @@ fn open_window_for_tabs(
             focus_current_view(&weak_views);
         });
     }
+    trace_open_marks[13] = trace_open_started.elapsed();
     let address_keys = gtk::EventControllerKey::new();
     address_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
@@ -3348,6 +3364,7 @@ fn open_window_for_tabs(
         address.set_text(&native_path::path_text(&initial).0);
         status.set_text("正在读取目录…");
     }
+    trace_open_marks[14] = trace_open_started.elapsed();
     let weak_window = window.downgrade();
     let weak_primary = views.downgrade();
     let hidden_on_commit = hidden.downgrade();
@@ -4453,8 +4470,21 @@ fn open_window_for_tabs(
             }
         }
     });
+    trace_open_marks[15] = trace_open_started.elapsed();
     if !receiving_transfer {
         window.present();
+    }
+    trace_open_marks[16] = trace_open_started.elapsed();
+    if std::env::var_os("JWM_FILE_OPEN_STAGE_TRACE").is_some() {
+        let names = ["scan_submitted","shell_and_toolbar","list_grid_and_sidebar","window_layout","worker_and_transfer","listing_preview","browser_state_constructor","knowledge_view","knowledge_actions_and_report","transfer_queue","folder_context_and_tabs","volume_actions","action_group","breadcrumbs_and_workspace","editor_and_file_actions","wire_listing","present"];
+        let mut previous = std::time::Duration::ZERO;
+        let mut fields = String::new();
+        for (name, mark) in names.into_iter().zip(trace_open_marks) {
+            use std::fmt::Write as _;
+            let _ = write!(&mut fields, " {name}_ms={:.3}", (mark - previous).as_secs_f64() * 1000.0);
+            previous = mark;
+        }
+        eprintln!("files-open-stages{fields}");
     }
 }
 

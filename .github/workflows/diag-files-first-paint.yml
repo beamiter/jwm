@@ -1,0 +1,64 @@
+name: Files release ordered state-initialization stages
+on:
+  push:
+    branches: [diag/files-first-paint-stock-dec20]
+permissions:
+  contents: read
+jobs:
+  first-paint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [x11, wayland]
+    env:
+      CARGO_TERM_COLOR: 'always'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install GTK and private display dependencies
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus-x11 xdotool python3-pil weston
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Build Files with timing-only instrumentation
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = "159e093ba864b77ca51989536885017b8616cee3"
+          test "$(git diff --name-only HEAD^1 HEAD | wc -l)" -eq 2
+          git log -1 --format='Diagnostic %H; parents %P; tree %T'
+          rustc -V
+          pkg-config --modversion gtk4
+          findmnt -n -o FSTYPE -T "${TMPDIR:-/tmp}"
+          cargo test --locked --release --no-run
+      - name: Capture correct release frames and open-window stages
+        working-directory: crates/jwm_files
+        env:
+          JWM_FILE_FRESH_WINDOW_ENTRIES: '100000'
+          JWM_FILE_OPEN_STAGE_TRACE: '1'
+          JWM_FILE_FRESH_WINDOW_SAMPLES: '12'
+          JWM_FILE_LIST_TRACE: '1'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/files-stock-wayland.log"
+          # Preserve the existing compositor/portal/assertion harness; only run the optimized binary.
+          if [[ '${{ matrix.backend }}' == wayland ]]; then
+            grep -F 'timeout 150s cargo test --locked bench_ui::fresh_window_benchmark' tests/wayland-smoke.sh
+            sed 's/timeout 150s cargo test --locked bench_ui::fresh_window_benchmark/timeout 150s cargo test --locked --release bench_ui::fresh_window_benchmark/' tests/wayland-smoke.sh |
+              env -u GDK_DEBUG -u GDK_DISABLE -u DISPLAY bash -s -- --fresh-benchmark 2>&1 | tee "$log"
+          else
+            env -u GDK_DEBUG -u GDK_DISABLE GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+              cargo test --locked --release bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture 2>&1 | tee "$log"
+          fi
+          test "$(grep -c '^files-open-stages' "$log")" -eq 12
+          test "$(grep -c "entries=$JWM_FILE_FRESH_WINDOW_ENTRIES first_correct_paint_ms=" "$log")" -eq 12
+          test "$(grep -c "entries=$JWM_FILE_FRESH_WINDOW_ENTRIES committed_paint_ms=" "$log")" -eq 12
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-100k-state-stages-${{ matrix.backend }}
+          path: ${{ runner.temp }}/files-stock-wayland.log
+          if-no-files-found: warn
