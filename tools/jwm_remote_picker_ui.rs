@@ -22,6 +22,17 @@ use zeroize::{Zeroize, Zeroizing};
 mod phone_window;
 pub use phone_window::PhoneWindow;
 
+#[path = "jwm_remote_hub.rs"]
+mod hub;
+use crate::checks::Computer;
+use hub::{Hit, Hub};
+
+pub enum Selection {
+    Open(usize),
+    View(usize),
+    Options(usize),
+}
+
 const PAD: usize = 28;
 const ROW: usize = 62;
 const TOP: usize = 132;
@@ -69,16 +80,21 @@ fn choices<'a>(title: &'a str, rows: &'a [String], selected: usize) -> RemoteRes
 /// retaining the current filter, scroll position and keyboard focus.
 pub fn choose_computer(
     rows: &[String],
+    computers: Vec<Computer>,
     qualities: &mut [StreamQuality],
     restore: usize,
     backup: Option<usize>,
     mut save: impl FnMut(usize, StreamQuality) -> RemoteResult<()>,
-) -> RemoteResult<Option<usize>> {
+) -> RemoteResult<Option<Selection>> {
     let mut dialog = choices("Remote Control", rows, 0)?;
+    let add = computers.len();
+    dialog.hub = Some(Hub::new(computers));
+    dialog.filter();
     dialog.shortcuts.push((restore, b'r', "Restore   Ctrl+R"));
     if let Some(backup) = backup {
         dialog.shortcuts.push((backup, b'b', "Back up   Ctrl+B"));
     }
+    dialog.shortcuts.push((add, b'n', "+ Add   Ctrl+N"));
     loop {
         match dialog.run(qualities)? {
             Answer::Quality(index, step) => {
@@ -96,7 +112,9 @@ pub fn choose_computer(
                     }
                 }
             }
-            Answer::Choice(index) => return Ok(Some(index)),
+            Answer::Choice(index) => return Ok(Some(Selection::Open(index))),
+            Answer::View(index) => return Ok(Some(Selection::View(index))),
+            Answer::Options(index) => return Ok(Some(Selection::Options(index))),
             _ => return Ok(None),
         }
     }
@@ -177,6 +195,8 @@ enum Answer {
     Cancelled,
     Choice(usize),
     Quality(usize, isize),
+    Options(usize),
+    View(usize),
     Text(Zeroizing<String>),
     Confirmed,
 }
@@ -206,11 +226,12 @@ struct Dialog<'a> {
     level_three_mask: u16,
     font: String,
     palette: ShellPalette,
-    keyboard_grab: bool,
     quality_error: Option<String>,
     // Pinned actions target the same searchable rows as keyboard navigation.
     shortcuts: Vec<(usize, u8, &'static str)>,
-    pressed: Option<usize>,
+    pressed: Option<Hit>,
+    hover: Option<Hit>,
+    hub: Option<Hub>,
 }
 
 impl<'a> Dialog<'a> {
@@ -248,8 +269,8 @@ impl<'a> Dialog<'a> {
             )
             .min(usize::from(monitor.2));
         let preferred_height = match mode {
-            Mode::Choose(_) => 690,
             Mode::Phone => 424,
+            Mode::Choose(rows) => (TOP + rows.len().clamp(3, 8) * ROW + FOOT).min(690),
             Mode::Input { message, .. } => {
                 (280 + message.lines().count().min(12) * 25).clamp(330, 600)
             }
@@ -293,6 +314,8 @@ impl<'a> Dialog<'a> {
                     | EventMask::KEY_PRESS
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION
+                    | EventMask::LEAVE_WINDOW
                     | EventMask::STRUCTURE_NOTIFY,
             ),
         )?
@@ -322,27 +345,34 @@ impl<'a> Dialog<'a> {
             &[wm_delete],
         )?;
         conn.map_window(window)?.check()?;
-        // A persistent sharing indicator must never intercept desktop input.
-        let keyboard_grab = !matches!(mode, Mode::Phone);
-        if keyboard_grab {
+        // The persistent phone sharing indicator must not intercept desktop input.
+        if !matches!(mode, Mode::Phone) {
+            // A launcher may still own the passive grab until the user lets go of
+            // the shortcut. Wait briefly without accepting any prompt input.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(850);
+            loop {
+                let status = conn
+                    .grab_keyboard(
+                        false,
+                        window,
+                        x11rb::CURRENT_TIME,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )?
+                    .reply()?
+                    .status;
+                if status == GrabStatus::SUCCESS {
+                    break;
+                }
+                if status != GrabStatus::ALREADY_GRABBED || std::time::Instant::now() >= deadline {
+                    return Err(
+                        io::Error::other("remote surface could not acquire the keyboard").into(),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
             conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)?
                 .check()?;
-            if conn
-                .grab_keyboard(
-                    false,
-                    window,
-                    x11rb::CURRENT_TIME,
-                    GrabMode::ASYNC,
-                    GrabMode::ASYNC,
-                )?
-                .reply()?
-                .status
-                != GrabStatus::SUCCESS
-            {
-                return Err(
-                    io::Error::other("remote surface could not acquire the keyboard").into(),
-                );
-            }
         }
         let min_keycode = conn.setup().min_keycode;
         let count = conn.setup().max_keycode - min_keycode + 1;
@@ -412,23 +442,30 @@ impl<'a> Dialog<'a> {
             level_three_mask,
             font: config.system_ui_font().to_owned(),
             palette,
-            keyboard_grab,
             quality_error: None,
             shortcuts: Vec::new(),
             pressed: None,
+            hover: None,
+            hub: None,
         })
     }
 
-    fn visible(&self) -> usize {
-        ((self.height - TOP - FOOT) / ROW).max(1)
-    }
     fn filter(&mut self) {
         if let Mode::Choose(rows) = self.mode {
+            self.pressed = None;
+            self.hover = None;
             let query = self.typed.to_lowercase();
             self.matches = rows
                 .iter()
                 .enumerate()
-                .filter_map(|(index, row)| row.to_lowercase().contains(&query).then_some(index))
+                .filter_map(|(index, row)| {
+                    let matched = if query.is_empty() {
+                        self.hub.as_ref().is_none_or(|hub| hub.includes(index))
+                    } else {
+                        row.to_lowercase().contains(&query)
+                    };
+                    matched.then_some(index)
+                })
                 .collect();
             self.selected = 0;
             self.first = 0;
@@ -452,6 +489,7 @@ impl<'a> Dialog<'a> {
     fn shortcut_buttons(&self) -> impl Iterator<Item = (usize, &'static str, usize)> + '_ {
         self.shortcuts
             .iter()
+            .filter(|_| self.height >= 355)
             .enumerate()
             .filter_map(|(i, &(index, _, label))| {
                 let left = self.width.checked_sub(PAD + 148 + i * 156)?;
@@ -459,80 +497,60 @@ impl<'a> Dialog<'a> {
             })
     }
 
-    fn shortcut_at(&self, x: i16, y: i16) -> Option<usize> {
-        let x = usize::try_from(x).ok()?;
-        self.shortcut_buttons().find_map(|(index, _, left)| {
-            ((16..56).contains(&y) && (left..left + 148).contains(&x)).then_some(index)
-        })
+    fn accept_answer(&mut self) -> Answer {
+        if matches!(self.mode, Mode::Input { .. }) {
+            Answer::Text(std::mem::take(&mut self.typed))
+        } else {
+            Answer::Confirmed
+        }
     }
 
     fn run(&mut self, qualities: &[StreamQuality]) -> RemoteResult<Answer> {
         self.draw(qualities)?;
         loop {
-            let event = self.conn.wait_for_event()?;
+            let event = self.next_event(qualities)?;
             match event {
                 Event::Expose(event) if event.count == 0 => self.draw(qualities)?,
                 Event::ClientMessage(event) if event.data.as_data32()[0] == self.wm_delete => {
                     return Ok(Answer::Cancelled);
                 }
                 Event::DestroyNotify(_) => return Ok(Answer::Cancelled),
+                Event::MotionNotify(event) if matches!(self.mode, Mode::Choose(_)) => {
+                    let hover = self.hit(event.event_x, event.event_y);
+                    if hover != self.hover {
+                        self.hover = hover;
+                        self.draw(qualities)?;
+                    }
+                }
+                Event::LeaveNotify(_) if self.hover.take().is_some() => self.draw(qualities)?,
                 Event::ButtonRelease(event) if event.detail == 1 => {
-                    if let Some(index) = self.pressed.take() {
-                        if self.shortcut_at(event.event_x, event.event_y) == Some(index) {
-                            return Ok(Answer::Choice(index));
+                    if let Some(hit) = self.pressed.take() {
+                        if self.hit(event.event_x, event.event_y) == Some(hit)
+                            && let Some(answer) =
+                                self.release(hit, event.time, event.event_x, event.event_y)
+                        {
+                            return Ok(answer);
                         }
                         self.draw(qualities)?;
                     }
                 }
                 Event::ButtonPress(event) => {
-                    if event.detail == 1 {
-                        self.pressed = self.shortcut_at(event.event_x, event.event_y);
-                    }
-                    let y = usize::try_from(event.event_y).unwrap_or(0);
-                    if matches!(self.mode, Mode::Choose(_)) {
-                        match event.detail {
-                            4 => self.move_selection(-1),
-                            5 => self.move_selection(1),
-                            1 if y >= TOP && y < self.height - FOOT => {
-                                let visible = (y - TOP) / ROW;
-                                if visible >= self.visible() {
-                                    continue;
-                                }
-                                let index = self.first + visible;
-                                if let Some(&choice) = self.matches.get(index) {
-                                    let x = usize::try_from(event.event_x).unwrap_or(0);
-                                    let (left, right) = self.quality_bounds();
-                                    if choice < qualities.len() && (left..right).contains(&x) {
-                                        if !(8..ROW - 14).contains(&((y - TOP) % ROW)) {
-                                            continue;
-                                        }
-                                        self.selected = index;
-                                        let step = if x < (left + right) / 2 { -1 } else { 1 };
-                                        return Ok(Answer::Quality(choice, step));
-                                    }
-                                    return Ok(Answer::Choice(choice));
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else if event.detail == 1 && y >= self.height - FOOT {
-                        if matches!(self.mode, Mode::Notice(_)) {
-                            return Ok(Answer::Confirmed);
-                        }
-                        if usize::try_from(event.event_x).unwrap_or(0) < self.width / 2 {
-                            return Ok(Answer::Cancelled);
-                        }
-                        if matches!(self.mode, Mode::Confirm(..)) {
-                            return Ok(Answer::Confirmed);
-                        }
-                        return Ok(Answer::Text(std::mem::replace(
-                            &mut self.typed,
-                            Zeroizing::new(String::new()),
-                        )));
+                    self.pressed = None;
+                    match event.detail {
+                        4 if matches!(self.mode, Mode::Choose(_)) => self.move_selection(-1),
+                        5 if matches!(self.mode, Mode::Choose(_)) => self.move_selection(1),
+                        1 => self.pressed = self.hit(event.event_x, event.event_y),
+                        _ => continue,
                     }
                     self.draw(qualities)?;
                 }
                 Event::KeyPress(event) => {
+                    if let Some(hub) = &mut self.hub {
+                        hub.last_click = None;
+                    }
+                    self.quality_error = None;
+                    self.pressed = None;
+                    self.hover = None;
                     let code = usize::from(event.detail.saturating_sub(self.min_keycode));
                     let offset = code * self.keysyms_per_keycode;
                     let shift = event.state.contains(KeyButMask::SHIFT);
@@ -573,9 +591,11 @@ impl<'a> Dialog<'a> {
                     if event.state.contains(KeyButMask::CONTROL)
                         && !event.state.intersects(KeyButMask::MOD1 | KeyButMask::MOD4)
                         && base == u32::from(b'u')
-                        && matches!(self.mode, Mode::Input { secret: false, .. })
+                        && (self.hub.is_some()
+                            || matches!(self.mode, Mode::Input { secret: false, .. }))
                     {
                         self.typed.clear();
+                        self.filter();
                         self.draw(qualities)?;
                         continue;
                     }
@@ -592,7 +612,26 @@ impl<'a> Dialog<'a> {
                     let accepts_text = !matches!(self.mode, Mode::Confirm(..) | Mode::Notice(_))
                         && !event.state.intersects(shortcuts);
                     match symbol {
+                        0xff1b if self.hub.is_some() && !self.typed.is_empty() => {
+                            self.activate(Hit::Clear);
+                        }
                         0xff1b => return Ok(Answer::Cancelled),
+                        0xffc2 if self.hub.is_some() => {
+                            self.activate(Hit::Check);
+                        }
+                        0xffbf if self.hub.is_some() => {
+                            if let Some(index) = self.selected_saved() {
+                                return Ok(Answer::Options(index));
+                            }
+                        }
+                        0xff09 | 0xfe20 if self.hub.is_some() => self.next_group(shift),
+                        0xff0d | 0xff8d
+                            if self.hub.is_some() && event.state.contains(KeyButMask::CONTROL) =>
+                        {
+                            if let Some(index) = self.selected_saved() {
+                                return Ok(Answer::View(index));
+                            }
+                        }
                         0xff0d | 0xff8d => match self.mode {
                             Mode::Phone => {}
                             Mode::Choose(_) => {
@@ -600,15 +639,8 @@ impl<'a> Dialog<'a> {
                                     return Ok(Answer::Choice(*choice));
                                 }
                             }
-                            Mode::Notice(_) => return Ok(Answer::Confirmed),
-                            Mode::Confirm(..) if self.accept => return Ok(Answer::Confirmed),
-                            Mode::Confirm(..) => return Ok(Answer::Cancelled),
-                            Mode::Input { .. } => {
-                                return Ok(Answer::Text(std::mem::replace(
-                                    &mut self.typed,
-                                    Zeroizing::new(String::new()),
-                                )));
-                            }
+                            Mode::Confirm(..) if !self.accept => return Ok(Answer::Cancelled),
+                            _ => return Ok(self.accept_answer()),
                         },
                         0xff51 | 0xff53 if !qualities.is_empty() => {
                             if let Some(&index) = self.matches.get(self.selected)
@@ -668,17 +700,20 @@ impl<'a> Dialog<'a> {
         }
     }
 
-    fn quality_bounds(&self) -> (usize, usize) {
-        let right = self.width - PAD;
-        (right - (self.width / 3).min(190), right)
-    }
-
     fn draw(&self, qualities: &[StreamQuality]) -> RemoteResult<()> {
         let mut canvas = Canvas::new(self.width, self.height, self.palette.panel, &self.font);
         canvas.rect(0, 0, self.width, 4, self.palette.accent);
         canvas.text(
-            PAD,
-            23,
+            if self.hub.is_some() && self.width < 600 {
+                12
+            } else {
+                PAD
+            },
+            if self.hub.is_some() && self.height < 355 {
+                7
+            } else {
+                23
+            },
             self.title,
             25.0,
             self.palette.ink,
@@ -686,132 +721,7 @@ impl<'a> Dialog<'a> {
         );
         match self.mode {
             Mode::Phone => return Err(invalid("phone sharing requires the session loop").into()),
-            Mode::Choose(rows) => {
-                for (index, label, left) in self.shortcut_buttons() {
-                    let style = self.palette.button(
-                        false,
-                        Interaction::resolve(true, false, self.pressed == Some(index)),
-                    );
-                    canvas.rect(left, 16, 148, 40, style.rim);
-                    canvas.rect(
-                        left + 1,
-                        17,
-                        146,
-                        38,
-                        Canvas::wash(self.palette.field, style.wash),
-                    );
-                    canvas.text(left + 12, 27, label, 15.0, style.ink, 132);
-                }
-                canvas.rect(PAD, 76, self.width - PAD * 2, 40, self.palette.field);
-                let query = if self.typed.is_empty() {
-                    "Search"
-                } else {
-                    &self.typed
-                };
-                canvas.text(
-                    PAD + 12,
-                    85,
-                    query,
-                    16.0,
-                    self.palette.muted_ink,
-                    self.width - PAD * 2 - 24,
-                );
-                let (left, right) = self.quality_bounds();
-                if !qualities.is_empty() {
-                    canvas.text(
-                        left + 6,
-                        TOP - 16,
-                        "Image quality",
-                        12.0,
-                        self.palette.muted_ink,
-                        right - left,
-                    );
-                }
-                for (visible, index) in self
-                    .matches
-                    .iter()
-                    .skip(self.first)
-                    .take(self.visible())
-                    .enumerate()
-                {
-                    let y = TOP + visible * ROW;
-                    let selected = self.first + visible == self.selected;
-                    if selected {
-                        canvas.rect(
-                            PAD - 7,
-                            y,
-                            self.width - PAD * 2 + 14,
-                            ROW - 6,
-                            self.palette.selection,
-                        );
-                    }
-                    let ink = if selected {
-                        [1.0, 1.0, 1.0, 1.0]
-                    } else {
-                        self.palette.ink
-                    };
-                    let row_right = if let Some(quality) = qualities.get(*index) {
-                        let label = match quality {
-                            StreamQuality::Auto => "Auto",
-                            StreamQuality::Economy => "720p",
-                            StreamQuality::Balanced => "1080p",
-                            StreamQuality::High => "1440p",
-                            StreamQuality::Native => "Native",
-                        };
-                        canvas.rect(left, y + 8, right - left, ROW - 22, self.palette.field);
-                        canvas.text(left + 6, y + 17, "‹", 18.0, self.palette.ink, 14);
-                        canvas.text(
-                            left + 25,
-                            y + 18,
-                            label,
-                            15.0,
-                            self.palette.ink,
-                            right - left - 42,
-                        );
-                        canvas.text(right - 15, y + 17, "›", 18.0, self.palette.ink, 14);
-                        left
-                    } else {
-                        self.width - PAD
-                    };
-                    let mut fields = rows[*index].split("  |  ");
-                    canvas.text(
-                        PAD + 8,
-                        y + 7,
-                        fields.next().unwrap_or_default(),
-                        17.0,
-                        ink,
-                        row_right - PAD - 16,
-                    );
-                    let detail = fields.collect::<Vec<_>>().join(" · ");
-                    if !detail.is_empty() {
-                        canvas.text(PAD + 8, y + 31, &detail, 13.0, ink, row_right - PAD - 16);
-                    }
-                }
-                if self.matches.is_empty() {
-                    canvas.text(
-                        PAD,
-                        TOP + 24,
-                        "No matches",
-                        16.0,
-                        self.palette.muted_ink,
-                        self.width - PAD * 2,
-                    );
-                }
-                canvas.text(
-                    PAD,
-                    self.height - 36,
-                    self.quality_error
-                        .as_deref()
-                        .unwrap_or(if qualities.is_empty() {
-                            "↑ ↓  Navigate    Enter  Select    Esc  Close"
-                        } else {
-                            "← →  Quality    Enter  Open    Esc  Close"
-                        }),
-                    13.0,
-                    self.palette.muted_ink,
-                    self.width - PAD * 2,
-                );
-            }
+            Mode::Choose(_) => self.draw_choices(&mut canvas, qualities),
             Mode::Input {
                 message, secret, ..
             } => {
@@ -982,7 +892,7 @@ impl<'a> Dialog<'a> {
 impl Drop for Dialog<'_> {
     fn drop(&mut self) {
         self.typed.zeroize();
-        if self.keyboard_grab {
+        if !matches!(self.mode, Mode::Phone) {
             let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
         }
         let _ = self.conn.destroy_window(self.window);

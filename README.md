@@ -533,9 +533,13 @@ jwm-remote ssh user@desktop --grab-input --monitor DP-0
 Click the viewer to take control; press **Ctrl+Super+F12** (Super is the Win
 key) to release the local keyboard and pointer.
 
-Press **Alt+R** and open **Remote Control**. Set a computer’s **Image quality**
-with the row arrows, then press **Enter** to connect. The Shell Hub opens the same list of saved and recently seen
-computers with their TCP reachability. See [binding it to Super+R](docs/remote-control.md#remote-control-hub).
+Press **Super+R** on JWM X11 or open **Remote Control** from the launcher.
+Existing shortcuts take priority. Type to search, then press **Enter** to
+connect or **Ctrl+Enter** for one view-only session with clipboard sharing
+off. **F5** checks which saved relay IDs are online. Use **F2** to manage
+a saved connection and **Left/Right** to adjust its image quality.
+See the [Remote Control Hub guide](docs/remote-control.md#remote-control-hub).
+
 For [multiple monitors](docs/remote-control.md#multiple-displays-over-a-relay),
 choose **Shared displays → All displays** on the host. In the viewer, use
 **Displays** at the top center or press **Super+Shift+R** to switch.

@@ -40,6 +40,8 @@ use std::path::{Path, PathBuf};
 mod askpass;
 #[path = "jwm_remote_backup.rs"]
 mod backup;
+#[path = "jwm_remote_checks.rs"]
+mod checks;
 #[path = "jwm_remote_session.rs"]
 mod managed_session;
 #[path = "phone/mod.rs"]

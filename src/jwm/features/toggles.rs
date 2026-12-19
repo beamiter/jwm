@@ -1466,6 +1466,18 @@ impl Jwm {
         launcher
     }
 
+    pub(crate) fn remote_control(
+        &mut self,
+        backend: &mut dyn Backend,
+        _arg: &WMArgEnum,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.open_shell_hub_route(
+            backend,
+            crate::jwm::features::ShellHubRoute::RemoteControl,
+            false,
+        )
+    }
+
     /// Open a shell page with the current keyboard and pointer grabs.
     pub(crate) fn open_shell_hub_route(
         &mut self,

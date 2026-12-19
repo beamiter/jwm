@@ -1,0 +1,619 @@
+//! Interaction and layout of the native X11 computer chooser. All network
+//! updates are applied on this thread without moving the selected rows.
+use super::{Answer, Canvas, Dialog, FOOT, Interaction, Mode, PAD, ROW, StreamQuality, TOP};
+use crate::checks::{Checks, Computer};
+use jwm::remote::RemoteResult;
+use nix::poll::{PollFd, PollFlags, poll};
+use std::os::fd::AsFd;
+use x11rb::connection::Connection;
+use x11rb::protocol::Event;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Hit {
+    Open(usize),
+    Select(usize),
+    Quality(usize, isize),
+    View(usize),
+    Options(usize),
+    Group(usize),
+    Clear,
+    Check,
+    Accept,
+    Cancel,
+}
+
+pub(super) struct Hub {
+    computers: Vec<Computer>,
+    checks: Checks,
+    group: usize,
+    counts: [usize; 2],
+    pub(super) last_click: Option<(usize, u32, i16, i16)>,
+}
+
+impl Hub {
+    pub(super) fn new(computers: Vec<Computer>) -> Self {
+        let saved = computers.iter().filter(|c| c.saved).count();
+        let counts = [saved, computers.len() - saved];
+        let group = if saved > 0 {
+            0
+        } else if !computers.is_empty() {
+            1
+        } else {
+            2
+        };
+        Self {
+            checks: Checks::new(&computers),
+            computers,
+            group,
+            counts,
+            last_click: None,
+        }
+    }
+
+    pub(super) fn includes(&self, index: usize) -> bool {
+        self.computers
+            .get(index)
+            .map_or(self.group == 2, |computer| {
+                self.group == usize::from(!computer.saved)
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Rect(usize, usize, usize, usize);
+
+impl Rect {
+    fn contains(self, x: usize, y: usize) -> bool {
+        (self.0..self.0 + self.2).contains(&x) && (self.1..self.1 + self.3).contains(&y)
+    }
+}
+
+struct Layout {
+    width: usize,
+    height: usize,
+    top: usize,
+    row: usize,
+    foot: usize,
+    pad: usize,
+}
+
+impl Layout {
+    fn new(width: usize, height: usize, hub: bool) -> Self {
+        let compact = height < 355;
+        let (top, row, foot) = match (hub, compact) {
+            (false, true) => (TOP, 54, 46),
+            (false, false) => (TOP, ROW, FOOT),
+            (true, true) => (133, 54, 46),
+            (true, false) => (190, 68, 66),
+        };
+        Self {
+            width,
+            height,
+            top,
+            row,
+            foot,
+            pad: if hub && width < 600 { 12 } else { PAD },
+        }
+    }
+    fn visible(&self) -> usize {
+        ((self.height - self.top - self.foot) / self.row).max(1)
+    }
+    fn check(&self) -> Rect {
+        let width = if self.width < 490 { 88 } else { 166 };
+        Rect(
+            self.width - self.pad - width,
+            self.top - 106 + if self.top < 150 { 22 } else { 0 },
+            width,
+            if self.top < 150 { 33 } else { 40 },
+        )
+    }
+    fn search(&self) -> Rect {
+        let Rect(left, y, _, height) = self.check();
+        Rect(self.pad, y, left - self.pad - 10, height)
+    }
+    fn clear(&self) -> Rect {
+        let Rect(x, y, w, h) = self.search();
+        Rect(x + w - 30, y, 30, h)
+    }
+    fn group(&self, index: usize) -> Rect {
+        let width = ((self.width - 2 * self.pad - 12) / 3).min(146);
+        let h = if self.top < 150 { 29 } else { 36 };
+        Rect(self.pad + index * (width + 6), self.top - h - 10, width, h)
+    }
+    fn quality(&self, y: usize) -> Option<Rect> {
+        (self.width >= 530).then(|| {
+            let width = if self.width < 760 { 115 } else { 142 };
+            Rect(
+                self.width - self.pad - width - 8,
+                y + (self.row - 42) / 2,
+                width,
+                36,
+            )
+        })
+    }
+    fn footer(&self, from_right: usize) -> Rect {
+        let wide = self.width >= 610;
+        let right = self.width - self.pad;
+        let width = if wide { 140 } else { 90 };
+        let h = if self.foot < 50 { 32 } else { 38 };
+        Rect(
+            right - width - from_right * (width + 8),
+            self.height - (self.foot + h) / 2,
+            width,
+            h,
+        )
+    }
+}
+
+impl Dialog<'_> {
+    fn layout(&self) -> Layout {
+        Layout::new(self.width, self.height, self.hub.is_some())
+    }
+
+    pub(super) fn visible(&self) -> usize {
+        self.layout().visible()
+    }
+
+    pub(super) fn selected_saved(&self) -> Option<usize> {
+        let index = *self.matches.get(self.selected)?;
+        self.hub
+            .as_ref()?
+            .computers
+            .get(index)?
+            .saved
+            .then_some(index)
+    }
+
+    pub(super) fn next_event(&mut self, qualities: &[StreamQuality]) -> RemoteResult<Event> {
+        while let Some(hub) = self.hub.as_mut() {
+            let dirty = hub.checks.update();
+            let pending = hub.checks.pending();
+            if dirty {
+                self.draw(qualities)?;
+            }
+            if !pending {
+                break;
+            }
+            if let Some(event) = self.conn.poll_for_event()? {
+                return Ok(event);
+            }
+            let mut fds = [PollFd::new(self.conn.stream().as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, 50u16) {
+                Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(self.conn.wait_for_event()?)
+    }
+
+    pub(super) fn hit(&self, x: i16, y: i16) -> Option<Hit> {
+        let (x, y) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
+        let l = self.layout();
+        if !matches!(self.mode, Mode::Choose(_)) {
+            let top = self.height - FOOT + 4;
+            if matches!(self.mode, Mode::Notice(_)) {
+                return Rect(PAD, top, self.width - PAD * 2, 38)
+                    .contains(x, y)
+                    .then_some(Hit::Accept);
+            }
+            let width = self.width / 2 - PAD - 8;
+            if Rect(PAD, top, width, 38).contains(x, y) {
+                return Some(Hit::Cancel);
+            }
+            return Rect(self.width / 2 + 8, top, width, 38)
+                .contains(x, y)
+                .then_some(Hit::Accept);
+        }
+        if self.hub.is_some() {
+            for (index, _, left) in self.shortcut_buttons() {
+                if Rect(left, 16, 148, 40).contains(x, y) {
+                    return Some(Hit::Open(index));
+                }
+            }
+            if l.check().contains(x, y) {
+                return Some(Hit::Check);
+            }
+            if !self.typed.is_empty() && l.clear().contains(x, y) {
+                return Some(Hit::Clear);
+            }
+            for index in 0..3 {
+                if l.group(index).contains(x, y) {
+                    return Some(Hit::Group(index));
+                }
+            }
+            if let Some(index) = self.selected_saved() {
+                if l.footer(0).contains(x, y) {
+                    return Some(Hit::Open(index));
+                }
+                if l.footer(2).contains(x, y) {
+                    return Some(Hit::Options(index));
+                }
+                if l.footer(1).contains(x, y) {
+                    return Some(Hit::View(index));
+                }
+            }
+        }
+        if !(l.pad..self.width - l.pad).contains(&x) || y < l.top || y >= self.height - l.foot {
+            return None;
+        }
+        let slot = (y - l.top) / l.row;
+        if slot >= l.visible() || (y - l.top) % l.row >= l.row - 6 {
+            return None;
+        }
+        let index = *self.matches.get(self.first + slot)?;
+        if let Some(hub) = &self.hub
+            && index < hub.computers.len()
+            && let Some(rect) = l.quality(l.top + slot * l.row)
+            && (rect.0..rect.0 + rect.2).contains(&x)
+        {
+            return rect.contains(x, y).then_some(Hit::Quality(
+                index,
+                if x < rect.0 + rect.2 / 2 { -1 } else { 1 },
+            ));
+        }
+        Some(self.row_hit(index))
+    }
+
+    fn row_hit(&self, index: usize) -> Hit {
+        if self
+            .hub
+            .as_ref()
+            .and_then(|h| h.computers.get(index))
+            .is_some_and(|c| c.saved)
+        {
+            Hit::Select(index)
+        } else {
+            Hit::Open(index)
+        }
+    }
+
+    pub(super) fn release(&mut self, hit: Hit, time: u32, x: i16, y: i16) -> Option<Answer> {
+        if let Some(hub) = &mut self.hub {
+            let previous = hub.last_click.take();
+            if let Hit::Select(index) = hit {
+                if previous.is_some_and(|(i, then, px, py)| {
+                    i == index
+                        && time.wrapping_sub(then) <= 400
+                        && x.abs_diff(px) <= 5
+                        && y.abs_diff(py) <= 5
+                }) {
+                    return Some(Answer::Choice(index));
+                }
+                hub.last_click = Some((index, time, x, y));
+            }
+        }
+        self.activate(hit)
+    }
+
+    pub(super) fn activate(&mut self, hit: Hit) -> Option<Answer> {
+        self.pressed = None;
+        self.quality_error = None;
+        match hit {
+            Hit::Cancel => return Some(Answer::Cancelled),
+            Hit::Accept => return Some(self.accept_answer()),
+            Hit::Open(index) => return Some(Answer::Choice(index)),
+            Hit::Options(index) => return Some(Answer::Options(index)),
+            Hit::View(index) => return Some(Answer::View(index)),
+            Hit::Select(index) | Hit::Quality(index, _) => {
+                self.selected = self.matches.iter().position(|&i| i == index)?;
+                if let Hit::Quality(_, step) = hit {
+                    return Some(Answer::Quality(index, step));
+                }
+            }
+            Hit::Check => {
+                let hub = self.hub.as_mut()?;
+                hub.checks.refresh(&hub.computers, true);
+            }
+            Hit::Group(_) | Hit::Clear => {
+                if let Hit::Group(group) = hit {
+                    self.hub.as_mut()?.group = group;
+                }
+                self.typed.clear();
+                self.filter();
+            }
+        }
+        None
+    }
+
+    pub(super) fn next_group(&mut self, reverse: bool) {
+        if let Some(hub) = &self.hub {
+            self.activate(Hit::Group((hub.group + if reverse { 2 } else { 1 }) % 3));
+        }
+    }
+
+    fn button(&self, c: &mut Canvas<'_>, rect: Rect, hit: Hit, label: &str, selected: bool) {
+        let Rect(x, y, w, h) = rect;
+        let style = self.palette.button(
+            selected,
+            Interaction::resolve(true, self.hover == Some(hit), self.pressed == Some(hit)),
+        );
+        let base = if selected {
+            style.top
+        } else {
+            self.palette.field
+        };
+        c.rect(x, y, w, h, Canvas::wash(base, style.wash));
+        c.text(x + 10, y + (h - 18) / 2, label, 16., style.ink, w - 16);
+    }
+
+    pub(super) fn draw_choices(&self, c: &mut Canvas<'_>, qualities: &[StreamQuality]) {
+        let Mode::Choose(rows) = self.mode else {
+            return;
+        };
+        let l = self.layout();
+        let p = self.palette;
+        let wide = self.width >= 610;
+        let compact = l.row == 54;
+        let search = if let Some(hub) = &self.hub {
+            for (index, label, left) in self.shortcut_buttons() {
+                self.button(c, Rect(left, 16, 148, 40), Hit::Open(index), label, false);
+            }
+            let checking = hub.checks.checking_relays();
+            let label = match (self.width >= 490, checking) {
+                (true, true) => "Checking…",
+                (true, false) => "Check status   F5",
+                (false, true) => "Wait…",
+                (false, false) => "Check  F5",
+            };
+            self.button(c, l.check(), Hit::Check, label, false);
+            let labels = [
+                format!("Saved   {}", hub.counts[0]),
+                format!("Recent   {}", hub.counts[1]),
+                "Tools".to_string(),
+            ];
+            for (i, label) in labels.iter().enumerate() {
+                self.button(
+                    c,
+                    l.group(i),
+                    Hit::Group(i),
+                    label,
+                    self.typed.is_empty() && hub.group == i,
+                );
+            }
+            if self.width >= 800 {
+                let info = if !self.typed.is_empty() {
+                    format!("{} results", self.matches.len())
+                } else if hub.group == 2 {
+                    "Connection tools".into()
+                } else {
+                    "← →   Image quality".into()
+                };
+                c.text(
+                    self.width - l.pad - 148,
+                    l.top - 38,
+                    &info,
+                    13.,
+                    p.muted_ink,
+                    148,
+                );
+            }
+            l.search()
+        } else {
+            Rect(PAD, 76, self.width - PAD * 2, 40)
+        };
+        let Rect(sx, sy, sw, sh) = search;
+        c.rect(sx, sy, sw, sh, p.field);
+        let hint = if self.hub.is_some() && self.width >= 560 {
+            "Search computers and tools"
+        } else {
+            "Search"
+        };
+        let query = if let Some(error) = &self.quality_error {
+            error
+        } else if self.typed.is_empty() {
+            hint
+        } else {
+            &self.typed
+        };
+        c.text(
+            sx + 12,
+            sy + (sh - 20) / 2,
+            query,
+            16.,
+            if self.typed.is_empty() {
+                p.muted_ink
+            } else {
+                p.ink
+            },
+            sw - 44,
+        );
+        if self.hub.is_some() && !self.typed.is_empty() {
+            c.text(l.clear().0 + 6, sy + (sh - 20) / 2, "×", 18., p.ink, 20);
+        }
+        for (slot, &index) in self
+            .matches
+            .iter()
+            .skip(self.first)
+            .take(self.visible())
+            .enumerate()
+        {
+            let y = l.top + slot * l.row;
+            let selected = self.first + slot == self.selected;
+            let active = self.row_hit(index);
+            let style = p.button(
+                selected,
+                Interaction::resolve(
+                    true,
+                    self.hover == Some(active),
+                    self.pressed == Some(active),
+                ),
+            );
+            if selected || style.wash.is_some() {
+                c.rect(
+                    l.pad,
+                    y,
+                    self.width - l.pad * 2,
+                    l.row - 6,
+                    Canvas::wash(if selected { style.top } else { p.panel }, style.wash),
+                );
+            }
+            let ink = style.ink;
+            let subdued = if selected { ink } else { p.muted_ink };
+            let x = l.pad + 12;
+            let mut right = self.width - l.pad - 10;
+            let mut fields = rows[index].split("  |  ");
+            let mut name = fields.next().unwrap_or_default();
+            let mut detail = fields.collect::<Vec<_>>().join(" · ");
+            if let Some(hub) = self.hub.as_ref()
+                && let Some(computer) = hub.computers.get(index)
+            {
+                name = &computer.name;
+                if let Some(rect) = l.quality(y) {
+                    let label = match qualities[index] {
+                        StreamQuality::Auto => "Auto",
+                        StreamQuality::Economy => "720p",
+                        StreamQuality::Balanced => "1080p",
+                        StreamQuality::High => "1440p",
+                        StreamQuality::Native => "Native",
+                    };
+                    let Rect(qx, qy, qw, qh) = rect;
+                    let focused = matches!(self.hover, Some(Hit::Quality(i, _)) if i == index);
+                    c.rect(
+                        qx,
+                        qy,
+                        qw,
+                        qh,
+                        Canvas::wash(p.field, focused.then_some(p.hover)),
+                    );
+                    c.text(qx + 9, qy + 6, "‹", 18., p.ink, 14);
+                    c.text(qx + 28, qy + 8, label, 15., p.ink, qw - 46);
+                    c.text(qx + qw - 17, qy + 6, "›", 18., p.ink, 14);
+                    right = qx - 12;
+                }
+                let (status, latency) = hub.checks.label(index, computer.is_relay);
+                let mut status = status.to_string();
+                if let Some(ms) = latency {
+                    if computer.is_relay && status == "Online" {
+                        status.push_str(&format!(" · relay {ms} ms"));
+                    } else {
+                        status.push_str(&format!(" · {ms} ms"));
+                    }
+                }
+                if self.width >= 660 {
+                    let status_x = right - 195;
+                    c.text(status_x, y + (l.row - 26) / 2, &status, 16., ink, 195);
+                    right = status_x - 14;
+                    detail = computer.detail.clone();
+                } else {
+                    detail = format!("{status} · {}", computer.detail);
+                }
+            }
+            let offset = if compact { 3 } else { 7 };
+            c.text(
+                x,
+                y + offset,
+                name,
+                if compact { 17. } else { 20. },
+                ink,
+                right - x,
+            );
+            if !detail.is_empty() {
+                let (dy, size) = if compact { (23, 14.) } else { (26, 16.) };
+                c.text(x, y + offset + dy, &detail, size, subdued, right - x);
+            }
+        }
+        if self.matches.is_empty() {
+            let msg = if !self.typed.is_empty() {
+                "No matches"
+            } else if self.hub.as_ref().is_some_and(|h| h.group == 0) {
+                "No saved connections · open Tools to add one"
+            } else {
+                "No recent computers"
+            };
+            c.text(
+                l.pad + 8,
+                l.top + 14,
+                msg,
+                15.,
+                p.muted_ink,
+                self.width - l.pad * 2 - 16,
+            );
+        }
+        let y = self.height - l.foot / 2 - 9;
+        let mut footer = "↑ ↓  Navigate    Enter  Select    Esc  Close";
+        let mut limit = self.width - l.pad;
+        if let Some(index) = self.selected_saved() {
+            self.button(
+                c,
+                l.footer(0),
+                Hit::Open(index),
+                if wide { "Connect   ↵" } else { "Connect" },
+                true,
+            );
+            self.button(
+                c,
+                l.footer(1),
+                Hit::View(index),
+                if wide {
+                    "View only  Ctrl+↵"
+                } else {
+                    "View only"
+                },
+                false,
+            );
+            self.button(
+                c,
+                l.footer(2),
+                Hit::Options(index),
+                if wide { "Options   F2" } else { "Options" },
+                false,
+            );
+            footer = if self.width >= 880 {
+                "Double-click to connect     Tab  Switch list     Esc  Close"
+            } else if self.width >= 720 {
+                "Tab  Switch list     Esc  Close"
+            } else if self.width >= 472 {
+                "Esc  Close"
+            } else {
+                ""
+            };
+            limit = l.footer(2).0 - 6;
+        } else if self.hub.is_some() {
+            footer = if wide {
+                "Enter  Open     Tab  Switch list     Esc  Close"
+            } else {
+                "Enter  Open    Tab  Next    Esc  Close"
+            };
+        }
+        c.text(
+            l.pad,
+            y,
+            footer,
+            15.,
+            p.muted_ink,
+            limit.saturating_sub(l.pad),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_and_full_size_controls_fit_without_overlapping() {
+        for width in [320, 420, 529, 530, 609, 610, 700, 1040] {
+            for height in [240, 354, 355, 416, 690] {
+                let l = Layout::new(width, height, true);
+                let mut controls = vec![l.search(), l.check()];
+                for i in 0..3 {
+                    controls.extend([l.group(i), l.footer(i)]);
+                }
+                for row in 0..l.visible() {
+                    controls.push(Rect(
+                        l.pad,
+                        l.top + row * l.row,
+                        width - l.pad * 2,
+                        l.row - 6,
+                    ));
+                }
+                for (i, &Rect(x, y, w, h)) in controls.iter().enumerate() {
+                    assert!(x + w <= width && y + h <= height);
+                    for &Rect(a, b, u, v) in &controls[..i] {
+                        assert!(x >= a + u || a >= x + w || y >= b + v || b >= y + h);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -82,6 +82,9 @@ jobs:
       - name: Private relay pairing, desktop authentication and input
         timeout-minutes: 2
         run: python3 -B scripts/test-remote-relay.py target/debug/jwm-remote
+      - name: Remote Control hub and temporary view-only permissions
+        timeout-minutes: 2
+        run: /usr/bin/python3 -B scripts/test-remote-hub.py target/debug/jwm-remote --jwm target/debug/jwm
       - name: Sequential viewer lifecycle tests on one owned X server
         run: |
           # Do not reset the server between independent client lifetimes.

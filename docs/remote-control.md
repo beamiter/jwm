@@ -427,7 +427,16 @@ python3 -B scripts/test-remote-relay.py target/release/jwm-remote
 python3 -B scripts/test-remote-relay.py target/release/jwm-remote --nat
 ```
 
-The optional `--nat` run puts each desktop at `10.22.0.2` behind a separate
+To exercise the graphical hub, install `python3-xlib` and `xrandr` as well.
+The following test uses disposable profiles, a loopback relay and two private
+X servers. It checks shortcut handoff, connection management, recovery from
+an offline host, view-only permissions and normal control after the preview.
+
+```sh
+python3 -B scripts/test-remote-hub.py target/release/jwm-remote --jwm target/release/jwm
+```
+
+The optional `--nat` run of `test-remote-relay.py` puts each desktop at `10.22.0.2` behind a separate
 router in temporary Linux network namespaces. Both routers allow outbound
 TCP only to the test relay. The test starts with an 80 ms simulated
 round-trip delay, then pairs a new viewer at 1,800 ms RTT to exercise slow
@@ -2858,17 +2867,36 @@ still require separate acceptance evidence.
 Choose [**Share with phone…**](#share-from-the-desktop) to pair a browser.
 See [Multiple displays](#multiple-displays-over-a-relay) to share or switch screens.
 
-Press **Alt+R**, type **Remote Control** and open the application. You can also
-open it from JWM's Shell Hub (`Alt+F10`, then `R`) or run
-`jwm-remote pick` in an X11 graphical session. Search or select a saved or recently
-seen destination. Use [Back up or Restore](#move-to-another-controller)
-to move existing relay connections. Choose **Add connection…** to save a LAN endpoint, Internet relay or SSH
-destination, and use `jwm-remote profile remove NAME` to remove a saved profile.
-For LAN, the selected host must already be listening and you need its shared key.
-For **Internet relay**, enter `ID@HOST[:PORT]`, then the absolute paths to the
-relay and desktop key files. The desktop key field also accepts a blank value
-for the default key. The probe checks only the relay's TCP port. It never uses
-the keys or consumes a waiting desktop registration.
+On JWM X11, press **Super+R** to open **Remote Control**. JWM keeps
+existing bindings and chord leaders, including shortcuts to a particular
+viewer or to the hub. You can also use the launcher (**Alt+R**), the Shell
+Hub (**Alt+F10**, then **R**) or run `jwm-remote pick`.
+
+**Saved** holds your connections. **Recent** shows other destinations from
+history. **Tools** includes setup, transfer and display settings when available.
+Use **Tab** or **Shift+Tab** to change lists. Typing searches all three lists.
+**Esc** clears a search, then closes the hub. **Ctrl+U** clears search or a
+non-secret text field.
+
+| Action | How to use it |
+| --- | --- |
+| Connect | Select a saved computer and press **Enter**, click **Connect** or double-click its row. If the connection fails, dismiss the error to try again. |
+| View once | **Ctrl+Enter** or **View only** disables input, input grabs and clipboard sharing for this session. Saved permissions stay unchanged. |
+| Manage | **F2** or **Options** shows details, renames the local entry or removes it from Saved. Removal requires confirmation and leaves keys, history and the host intact. |
+| Add | **Ctrl+N** opens connection setup. |
+| Move computers | Use [Back up and Restore](#move-to-another-controller) with **Ctrl+B** and **Ctrl+R**. |
+
+When the controller already has a default relay and per-device keys,
+**Add** lists unsaved local IDs under **My relay**. Choose an ID, check the
+suggested name and press **Enter**. You can also enter just the ID under
+**Internet relay**. This uses the local relay key and the matching
+`remote/hosts/ID.key`. A bare ID cannot recover a missing key. Restore a
+trusted backup on a new controller.
+
+For a custom relay, enter `ID@HOST[:PORT]` and the absolute paths to the
+relay and desktop key files. Leave the desktop key field blank to use the
+default desktop key. For LAN, the host must already be listening and you
+need its shared key. SSH accepts a login or alias.
 
 For X11 connections configured to grab input, click the remote image to take
 control when the host allows it. Move out of the image to return input to your
@@ -2882,8 +2910,8 @@ quality** column or highlight the computer and press **Left/Right**. Each step
 updates the displayed preset. Saved connections remember it immediately.
 Recently seen computers use the displayed choice for this launch. Press
 **Enter** to connect. Reconnect an existing session to use a new setting.
-**Image quality…** also edits saved connections. New connections start on High,
-and existing profiles without a preset start on Auto.
+**Image quality…** also edits saved connections. Manual connections start on
+High. Local device IDs and existing profiles without a preset start on Auto.
 
 | Image quality | Requested stream size | SSH hardware video target | SSH adaptive JPEG quality |
 | --- | --- | --- | --- |
@@ -2905,22 +2933,39 @@ password or key passphrase, JWM shows a temporary graphical prompt. Review the
 host fingerprint before accepting an unfamiliar key. OpenSSH applies its usual
 host key policy and uses your existing SSH configuration and agent.
 
-To open the Remote Control Hub from `Super+R`, replace any existing `Mod4+r` entry in
-your X11 configuration and run `jwm-tool msg reload_config`:
+### Check status
+
+The list opens immediately and checks known TCP endpoints in the background,
+without loading keys or changing row order. **Relay reachable** describes
+the server. **Check status** (**F5**) repeats the TCP checks and uses each
+saved relay access key to check the corresponding ID. The check uses the
+same handshake as `doctor --relay`. It briefly registers a free ID and
+releases it without opening a desktop or consuming a waiting host.
+
+- **Online** means the ID was registered at the time of the check. The host
+  may be busy. A latency shown for a relay measures the TCP connection to
+  the server. Desktop authentication happens when you connect.
+- **Offline** means the ID was free. **Unverified** means the check was
+  inconclusive. **Check relay key** indicates a key or authentication problem.
+- LAN, SSH and unsaved destinations get TCP checks only. Proxy or dynamic
+  SSH configurations may remain unchecked. `jwm-remote pick --list` also
+  performs only TCP checks.
+
+### Older X11 installations
+
+If your version of JWM lacks the default shortcut, add this binding to
+`config_x11.toml` when **Super+R** is free, then run
+`jwm-tool msg reload_config`. Use a different key if you already assigned it.
 
 ```toml
 [[keybindings.keys]]
 modifier = ["Mod4"]
 key = "r"
 function = "spawn"
-argument = ["/usr/local/bin/jwm-remote", "--notify", "pick"]
+argument = ["jwm-remote", "--notify", "pick"]
 ```
 
-Opening the picker checks known TCP endpoints in parallel. **Refresh
-reachability** repeats the check, and `jwm-remote pick --list` prints the
-same results without a dialog. A reachable port still requires desktop or
-SSH authentication. SSH configurations that need a proxy or dynamic match
-are shown as unchecked. Selecting an entry starts the connection.
+### Connection history
 
 Successful outgoing sessions move their target to the top after the viewer
 presents a frame. A running JWM host remembers the source IP of incoming

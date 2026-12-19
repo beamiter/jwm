@@ -178,9 +178,12 @@ impl Endpoint {
 }
 
 fn load_relay_key(path: &Path) -> RemoteResult<Zeroizing<Vec<u8>>> {
-    load_key_file(path)
-        .map(Zeroizing::new)
-        .map_err(|error| io::Error::other(format!("cannot load --relay-key-file: {error}")).into())
+    load_key_file(path).map(Zeroizing::new).map_err(|error| {
+        let kind = error
+            .downcast_ref::<io::Error>()
+            .map_or(io::ErrorKind::Other, io::Error::kind);
+        io::Error::new(kind, format!("cannot load --relay-key-file: {error}")).into()
+    })
 }
 
 pub(super) struct Access<'a> {

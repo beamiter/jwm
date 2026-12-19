@@ -4063,6 +4063,32 @@ impl Config {
         self.available_fallback_keys([Self::default_desktop_shell_mode_key()])
     }
 
+    /// The hub needs X11. Leave existing direct viewers, user launchers and
+    /// chord leaders in charge of their shortcuts, including on upgrade.
+    pub fn remote_control_fallback_keys(&self) -> Vec<KeyConfig> {
+        if !cfg!(feature = "remote-x11") || get_backend_family() != BackendFamily::X11 {
+            return Vec::new();
+        }
+        let opens_hub = |key: &KeyConfig| {
+            key.function == "spawn"
+                && matches!(&key.argument, ArgumentConfig::StringVec(argv)
+                if argv.first().and_then(|path| std::path::Path::new(path).file_name())
+                    .is_some_and(|name| name == "jwm-remote") && argv.iter().any(|arg| arg == "pick"))
+        };
+        if self.key_configs().iter().any(opens_hub)
+            || (self.compile_chord().is_some()
+                && self.chord_config().bindings.iter().any(opens_hub))
+        {
+            return Vec::new();
+        }
+        self.available_fallback_keys([KeyConfig {
+            modifier: vec!["Mod4".into()],
+            key: "r".into(),
+            function: "remote_control".into(),
+            argument: ArgumentConfig::Int(0),
+        }])
+    }
+
     fn available_fallback_keys(
         &self,
         defaults: impl IntoIterator<Item = KeyConfig>,
@@ -4339,7 +4365,11 @@ impl Config {
                 keys.push(binding);
             }
         }
-        for fallback in self.desktop_shell_mode_fallback_keys() {
+        for fallback in self
+            .desktop_shell_mode_fallback_keys()
+            .into_iter()
+            .chain(self.remote_control_fallback_keys())
+        {
             if let Some(binding) = self.convert_key_config(&fallback) {
                 keys.push(binding);
             }
@@ -4471,6 +4501,7 @@ impl Config {
             "eva_toggle" => Some(Jwm::eva_toggle),
             "eva_wake_toggle" => Some(Jwm::eva_wake_toggle),
             "app_launcher" => Some(Jwm::app_launcher),
+            "remote_control" => Some(Jwm::remote_control),
             "monitor_layout" => Some(Jwm::monitor_layout),
             "lock_screen" => Some(Jwm::lock_screen),
             "lock_monitor" => Some(Jwm::lock_monitor),
@@ -8632,6 +8663,55 @@ mod tests {
                 .any(|issue| issue.message.contains("unreachable")),
             "{diagnostics}"
         );
+    }
+
+    #[cfg(feature = "remote-x11")]
+    #[test]
+    fn remote_control_fallback_keeps_explicit_bindings_and_leaders() {
+        let mut config = Config::default();
+        let fallback = config.remote_control_fallback_keys().pop().unwrap();
+        assert_eq!(fallback.modifier, ["Mod4"]);
+        assert_eq!(fallback.key, "r");
+        let has_hub = |cfg: &Config| {
+            cfg.get_keys()
+                .iter()
+                .filter(|key| {
+                    key.func_opt.is_some_and(|action| {
+                        std::ptr::fn_addr_eq(
+                            action,
+                            crate::jwm::Jwm::remote_control as crate::jwm::types::WMFuncType,
+                        )
+                    })
+                })
+                .count()
+        };
+        assert_eq!(has_hub(&config), 1);
+        let mut custom = fallback.clone();
+        custom.modifier = vec!["Super".into(), "CapsLock".into()];
+        custom.function = "spawn".into();
+        custom.argument = ArgumentConfig::StringVec(vec![
+            "jwm-remote".into(),
+            "connect".into(),
+            "--toggle".into(),
+        ]);
+        config.inner.keybindings.keys.push(custom.clone());
+        assert_eq!(has_hub(&config), 0);
+        config.inner.keybindings.keys.pop();
+        custom.key = "F9".into();
+        custom.argument = ArgumentConfig::StringVec(vec![
+            "/usr/local/bin/jwm-remote".into(),
+            "--notify".into(),
+            "pick".into(),
+        ]);
+        config.inner.keybindings.keys.push(custom);
+        assert_eq!(has_hub(&config), 0);
+        config.inner.keybindings.keys.pop();
+        config.inner.keybindings.chord.leader_modifier = fallback.modifier.clone();
+        config.inner.keybindings.chord.leader_key = fallback.key.clone();
+        assert_eq!(has_hub(&config), 0);
+        config.inner.keybindings.chord.leader_key = "F9".into();
+        config.inner.keybindings.chord.bindings = vec![fallback];
+        assert_eq!(has_hub(&config), 0);
     }
 
     #[test]

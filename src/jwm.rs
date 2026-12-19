@@ -2720,6 +2720,7 @@ impl Jwm {
         key_configs.extend(cfg.media_player_fallback_keys());
         key_configs.extend(cfg.monitor_swap_fallback_keys());
         key_configs.extend(cfg.desktop_shell_mode_fallback_keys());
+        key_configs.extend(cfg.remote_control_fallback_keys());
         let lines = keybinding_viewer_lines(
             &key_configs,
             cfg.tags_length(),

@@ -293,6 +293,33 @@ impl Store {
         result
     }
 
+    /// Rename only the profile file, under the same private directory lock.
+    /// No new copy, no change to permissions, and no replacement of a peer.
+    pub fn rename(&self, name: &str, new_name: &str) -> io::Result<()> {
+        self.load(name)?;
+        validate_name(new_name)?;
+        if name == new_name {
+            return Ok(());
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            use nix::fcntl::{RenameFlags, renameat2};
+            renameat2(
+                &self.directory,
+                format!("{name}.json").as_str(),
+                &self.directory,
+                format!("{new_name}.json").as_str(),
+                RenameFlags::RENAME_NOREPLACE,
+            )?;
+            self.directory.sync_all()
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic profile rename is unavailable",
+        ))
+    }
+
     pub fn remove(&self, name: &str) -> io::Result<()> {
         self.load(name)?;
         fs::remove_file(self.path(name)?)?;
@@ -399,6 +426,26 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(Store::init(&path).is_err());
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn rename_is_atomic_and_never_replaces_a_profile() {
+        let temp = Temp::new();
+        let store = Store::init(&temp.0).unwrap();
+        store.save("one", &sample(), false).unwrap();
+        let mut other = sample();
+        other.viewer.view_only = !other.viewer.view_only;
+        store.save("two", &other, false).unwrap();
+        assert!(store.rename("one", "../other").is_err());
+        assert_eq!(
+            store.rename("one", "two").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(store.load("two").unwrap(), other);
+        store.rename("one", "desk").unwrap();
+        assert_eq!(store.load("desk").unwrap(), sample());
+        assert_eq!(store.list().unwrap(), ["desk", "two"]);
     }
 
     #[test]

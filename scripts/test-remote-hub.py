@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Exercise the native connection hub against a private relay and two owned Xvfb servers."""
+import argparse
+import json
+import os
+import re
+import runpy
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+from Xlib import X, display as xdisplay, protocol
+
+helpers = runpy.run_path(str(Path(__file__).with_name('test-remote-relay.py')))
+launch, stop, wait_for = (helpers[key] for key in ('launch', 'stop', 'wait_for'))
+
+
+def run(binary, work, screenshots, jwm):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'WAYLAND_SOCKET')
+           and not k.startswith('JWM_REMOTE_')}
+    env.update(HOME=str(work), XDG_RUNTIME_DIR=str(work), XDG_STATE_HOME=str(work / 'state'),
+               XDG_CACHE_HOME=str(work / 'cache'), XDG_CONFIG_HOME=str(work / 'config'))
+    with ExitStack() as stack:
+        source_x, source = launch()
+        stack.callback(stop, source_x)
+        viewer_x, env['DISPLAY'] = launch()
+        stack.callback(stop, viewer_x)
+        screen = xdisplay.Display(env['DISPLAY'])
+        stack.callback(screen.close)
+
+        def cmd(*args):
+            return subprocess.run(args, env=env, capture_output=True, check=True,
+                                  text=True, timeout=15).stdout.strip()
+
+        def send(*args):
+            return cmd('xdotool', *args)
+
+        def start(name, *args, on=env['DISPLAY']):
+            log_file = stack.enter_context((work / name).open('wb'))
+            process = subprocess.Popen([binary, *args], env=env | {'DISPLAY': on},
+                                       stdin=subprocess.DEVNULL, stderr=log_file)
+            stack.callback(stop, process)
+            return process
+
+        def log(name):
+            return (work / name).read_text(errors='replace')
+
+        def dialog(title='Remote Control'):
+            def focused():
+                try:
+                    win = send('getwindowfocus', '-f')
+                    return win if send('getwindowname', win) == title else None
+                except subprocess.CalledProcessError:
+                    return None
+            return wait_for(title, focused, picker)
+
+        def snapshot(window, name):
+            if screenshots:
+                time.sleep(.12)
+                cmd('import', '-window', window, str(screenshots / f'{name}.png'))
+
+        def close_viewer():
+            def visible():
+                try:
+                    return send('search', '--onlyvisible', '--name', 'JWM Remote')
+                except subprocess.CalledProcessError:
+                    return None
+            win = wait_for('visible viewer', visible, picker)
+            viewer = screen.create_resource_object('window', int(win))
+            viewer.send_event(protocol.event.ClientMessage(
+                window=viewer, client_type=screen.intern_atom('WM_PROTOCOLS'),
+                data=(32, [screen.intern_atom('WM_DELETE_WINDOW'), 0, 0, 0, 0])))
+            screen.sync()
+            assert picker.wait(timeout=12) == 0
+
+        config = work / 'config/jwm'
+        if jwm:
+            cmd(jwm, '--gen-config')
+            template = config / 'config_x11.toml'
+            template.write_text(re.sub(r'^ui_theme = ".*"$', 'ui_theme = "glass-dark"',
+                                       template.read_text(), count=1, flags=re.MULTILINE))
+
+        keys = config / 'remote'
+        keys.mkdir(mode=0o700, parents=True)
+        (keys / 'hosts').mkdir(mode=0o700)
+        desk, access = keys / 'hosts/Desk.key', keys / 'relay.key'
+        for path in (desk, access, keys / 'hosts/Laptop.key'):
+            cmd(binary, 'keygen', '--output', path)
+        relay = start('relay', 'relay', '--listen', '127.0.0.1:0', '--relay-key-file', access)
+        endpoint = wait_for('listener', lambda: re.search(r'relay listening on (\S+)', log('relay')), relay)[1]
+        setup = keys / 'relay.toml'
+        setup.write_text(f'address = "{endpoint}"\n')
+        setup.chmod(0o600)
+        route = ['--relay', f'Desk@{endpoint}', '--key-file', desk, '--relay-key-file', access]
+        host = start('host', 'host', '--capture-source', 'root', '--allow-input',
+                     '--allow-clipboard', *route, on=source)
+        wait_for('registration', lambda: 'registered at relay' in log('host'), host)
+        cmd(binary, 'profile', 'init')
+        cmd(binary, 'profile', 'save', 'studio', '--', 'connect', '--grab-input', '--clipboard', *route)
+        original = cmd(binary, 'profile', 'show', 'studio')
+        # Reproduce a still-held launcher shortcut. The new window must wait
+        # for the initiating grab to be released, including on an older WM.
+        assert screen.screen().root.grab_keyboard(
+            False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime) == X.GrabSuccess
+        picker = start('hub', 'pick')
+        wait_for('mapped hub', lambda: any(w.get_wm_name() == 'Remote Control'
+                 for w in screen.screen().root.query_tree().children), picker)
+        time.sleep(.15)
+        screen.ungrab_keyboard(X.CurrentTime)
+        screen.sync()
+        win = dialog()
+        # The first known ID is already saved under another name. Only Laptop is offered.
+        send('key', 'ctrl+n')
+        snapshot(dialog('Connection type'), 'add')
+        send('key', 'Return')
+        dialog('Name this connection')
+        send('key', 'Return')
+        win = dialog()
+        added = json.loads(cmd(binary, 'profile', 'show', 'Laptop'))
+        assert added['connection']['target'] == f'Laptop@{endpoint}'
+        assert not added['viewer']['clipboard']
+        send('key', 'F5')
+        time.sleep(.6)
+        snapshot(win, 'status')
+        assert log('host').count('registered at relay') == 1 and 'connected;' not in log('hub')
+        # Single click selects a different computer without connecting.
+        h = screen.create_resource_object('window', int(win)).get_geometry().height
+        send('mousemove', '--window', win, '110', '282', 'click', '1',
+             'mousemove', '--window', win, '600', str(h - 33), 'click', '1')
+        dialog('Options · Laptop')
+        send('key', 'Escape')
+        win = dialog()
+        # A failed Connect returns to a usable list. Change quality in place
+        # and ensure changes apply to the selected computer only.
+        def preset_saved():
+            try:
+                return 'quality' in json.loads(cmd(binary, 'profile', 'show', 'Laptop'))['viewer']
+            except subprocess.CalledProcessError:
+                return False  # The writer can still hold the exclusive profile lock.
+
+        send('key', 'Down', 'Right')
+        wait_for('saved preset', preset_saved, picker)
+        assert cmd(binary, 'profile', 'show', 'studio') == original
+        send('mousemove', '--window', win, '930', str(h - 33), 'click', '1')
+        snapshot(dialog('Connection failed'), 'offline')
+        send('key', 'Return')
+        win = dialog()
+        send('key', 'Tab', 'Tab')
+        snapshot(win, 'tools')
+        send('type', 'laptop')
+        send('key', 'F2')
+        dialog('Options · Laptop')
+        send('key', 'Down', 'Return')
+        dialog('Rename connection')
+        send('key', 'ctrl+u')
+        send('type', 'travel')
+        send('key', 'Return')
+        dialog()
+        assert cmd(binary, 'profile', 'list').splitlines() == ['studio', 'travel']
+        for remove in (False, True):
+            send('type', 'travel')
+            send('key', 'F2')
+            dialog('Options · travel')
+            send('key', 'End', 'Return')
+            confirm = dialog('Remove saved connection?')
+            send('mousemove', '--window', confirm, '790', '255', 'mousedown', '1',
+                 'mousemove', '--window', confirm, '60', '50', 'mouseup', '1')
+            dialog('Remove saved connection?')
+            if remove:
+                send('key', 'Tab')
+            send('key', 'Return')
+            dialog()
+            assert ('travel' in cmd(binary, 'profile', 'list')) != remove
+            assert (keys / 'hosts/Laptop.key').is_file()
+        # Reject a stale choice even when the new target has the same name.
+        cmd(binary, 'profile', 'remove', 'studio')
+        cmd(binary, 'profile', 'save', 'studio', '--', 'connect', '--view-only', *route)
+        send('key', 'Return')
+        dialog('Remote Control needs attention')
+        send('key', 'Return')
+        dialog()
+        cmd(binary, 'profile', 'remove', 'studio')
+        cmd(binary, 'profile', 'save', 'studio', '--', 'connect', '--grab-input', '--clipboard', *route)
+        send('key', 'Escape')
+        assert picker.wait(timeout=10) == 0
+        picker = start('preview', 'pick')
+        dialog()
+        send('type', 'absent')
+        send('key', 'Escape', 'ctrl+Return')
+        wait_for('preview', lambda: 'connected; view-only; clipboard off' in log('preview'), picker, host)
+        close_viewer()
+        # A normal connection immediately afterwards retains the original permissions.
+        wait_for('second registration', lambda: log('host').count('registered at relay') >= 2, host)
+        picker = start('control', 'pick')
+        win = dialog()
+        send('mousemove', '--window', win, '110', '210', 'click', '--repeat', '2', '--delay', '100', '1')
+        wait_for('control', lambda: 'connected; keyboard + pointer; clipboard ' in log('control'),
+                 picker, host)
+        assert 'clipboard off' not in log('control')
+        close_viewer()
+        assert cmd(binary, 'profile', 'show', 'studio') == original
+        # The smallest supported monitor still has a reachable row and footer.
+        cmd('xrandr', '--setmonitor', 'SMALL', '320/86x240/64+0+0', 'screen')
+        send('mousemove', '100', '100')
+        picker = start('small', 'pick')
+        win = dialog()
+        geometry = screen.create_resource_object('window', int(win)).get_geometry()
+        assert (geometry.width, geometry.height) == (320, 240)
+        snapshot(win, 'compact')
+        send('key', 'F2')
+        dialog('Options · studio')
+        send('key', 'Escape')
+        dialog()
+        send('key', 'Escape')
+        assert picker.wait(timeout=10) == 0
+        print('Quick add, status, search, safe edits, view-only connection and small screen passed.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('--screenshots', type=Path)
+    parser.add_argument('--jwm', type=Path, help='generate a complete dark JWM config fixture')
+    args = parser.parse_args()
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='jwm-remote-hub-') as name:
+        run(args.binary.resolve(), Path(name), args.screenshots, args.jwm)
