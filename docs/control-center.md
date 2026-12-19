@@ -35,13 +35,14 @@ Calendar → Wallpaper → Theme → Remote Control. Theme opens the searchable
 [Appearance settings](ui-theme.md#appearance-settings). Try `motion`,
 `font 18` or `密度`. Press `Space` to preview a choice, or `Shift+Space`
 when filtering. `Enter` on a named theme saves it immediately. Other presets
-can be previewed together, then saved with `Ctrl+S`, kept for the session
+can be previewed together, then saved with **Save all**, kept for the session
 or reverted with `Esc`. The other Shell rows open with `Enter`, left-click
 or middle-click.
 
 Remote Control opens its own JWM panel on the active X11 monitor. It is also
 available from launcher settings search (`settings: remote` or `settings: 远控`).
-`Esc` closes the Remote Control panel.
+`Esc` closes the Remote Control panel. To share with a phone browser, use
+[phone sharing over Wi-Fi or a private Internet relay](remote-control.md#phone-browser).
 
 `Up`/`Down` and `Tab`/`Shift+Tab` move between selectable rows,
 `Page Up`/`Page Down` move through a long page, `Home`/`End` jump to its edges,
