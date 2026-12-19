@@ -453,6 +453,12 @@ and XIDs are not used to resolve this ambiguity. Existing snapshot files
 need no conversion, but duplicate identities no longer restore by
 occurrence. This does not change X11 managed restart handoff.
 
+When a snapshot has no usable order for a monitor, your current tile
+order survives, including a master window you moved to the front after
+saving. Windows that change monitors or switch between tiled and floating
+still join their destination group. With a valid order, JWM fills only
+application slots and leaves bars, docks and scratchpads in place.
+
 Session snapshots (v5+) store an output connector / `stable_key` on each
 client entry and each monitor order list, alongside the numeric
 `monitor_num`. `restore_session` resolves the connector through `output_map`

@@ -2126,6 +2126,7 @@ impl Jwm {
                     .map(|area| clamp_floating_rect(floating, area))
             });
             if let Some(c) = self.state.clients.get_mut(*key) {
+                let changed_group = c.state.is_floating != restore.is_floating;
                 c.state.tags = restored_tags;
                 c.state.is_floating = restore.is_floating;
                 c.state.is_drag_floating = restore.is_floating && plan.is_drag_floating;
@@ -2155,8 +2156,13 @@ impl Jwm {
                     c.geometry.floating_h = h;
                     floats.push((*key, (x, y, w, h)));
                 }
+                // Regrouping removes a client and appends it to its group.
+                // Doing this for every match would replay creation order even
+                // if no valid monitor order exists to override it below.
+                if changed_group {
+                    self.reorder_client_in_monitor_groups(*key);
+                }
             }
-            self.reorder_client_in_monitor_groups(*key);
             if let Err(error) = self.setclienttagprop(backend, *key) {
                 log::warn!("session restore could not update client metadata: {error}");
             }
@@ -2425,9 +2431,9 @@ impl Jwm {
         ambiguous: &HashSet<ClientKey>,
     ) -> Option<Vec<ClientKey>> {
         let mut current = Vec::new();
-        let mut held = Vec::new();
+        let mut slots = Vec::new();
         let config = CONFIG.load();
-        for &key in keys {
+        for (slot, &key) in keys.iter().enumerate() {
             let c = self.state.clients.get(key)?;
             if ambiguous.contains(&key) {
                 return None;
@@ -2438,16 +2444,16 @@ impl Jwm {
                     .values()
                     .any(|&scratchpad| scratchpad == key)
             {
-                held.push(key);
-            } else {
-                current.push((
-                    key,
-                    SessionWindowIdentity {
-                        class: c.class.clone(),
-                        instance: c.instance.clone(),
-                    },
-                ));
+                continue;
             }
+            slots.push(slot);
+            current.push((
+                key,
+                SessionWindowIdentity {
+                    class: c.class.clone(),
+                    instance: c.instance.clone(),
+                },
+            ));
         }
         // A stale order list must not claim a live window independently of
         // the placement plan, nor assign a unique survivor two saved slots.
@@ -2461,9 +2467,15 @@ impl Jwm {
             }
         }
         let mut order = plan_order_restore(&saved.clients, &current);
-        order.extend(held);
         order.sort_by_key(|key| self.state.clients[*key].state.is_floating);
-        Some(order)
+        // The list already has tiled clients before floating ones. Replay
+        // only into application slots so scratchpads, bars and other surfaces
+        // omitted from the snapshot keep their place within each group.
+        let mut result = keys.to_vec();
+        for (slot, key) in slots.into_iter().zip(order) {
+            result[slot] = key;
+        }
+        Some(result)
     }
 }
 
@@ -4295,7 +4307,9 @@ mod tests {
             });
             let mut snapshot = capture_snapshot(&jwm.state, "status-bar");
             snapshot.clients[1].tags = 2;
-            snapshot.monitor_orders[0].clients = vec![identity("B", "B"), identity("A", "A")];
+            // The user swapped tiles after capture. Skipping the saved
+            // order must preserve this live order, not creation order.
+            jwm.state.monitor_clients[mon].reverse();
             if stale_order {
                 snapshot.monitor_orders[0].clients.push(identity("b", "b"));
             } else {
@@ -4309,13 +4323,65 @@ mod tests {
                 receipt["ambiguous_windows_skipped"],
                 usize::from(!stale_order)
             );
-            assert_eq!(jwm.state.monitor_clients[mon].as_slice(), keys);
+            assert_eq!(
+                jwm.state.monitor_clients[mon].as_slice(),
+                [keys[1], keys[0]]
+            );
             assert_eq!(jwm.state.clients[keys[0]].state.tags, 1);
             assert_eq!(
                 jwm.state.clients[keys[1]].state.tags, 2,
                 "unambiguous placement still applied"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_without_order_keeps_the_live_master_and_only_regroups_changed_clients() {
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mon = jwm.state.monitor_order[0];
+        let a = insert_session_client(&mut jwm, mon, 0x51, "A", "a", 1);
+        let b = insert_session_client(&mut jwm, mon, 0x52, "B", "b", 1);
+        let c = insert_session_client(&mut jwm, mon, 0x53, "C", "c", 1);
+        let mut snapshot = capture_snapshot(&jwm.state, "status-bar");
+        snapshot.recorded_version = 2;
+        snapshot.monitor_orders.clear();
+        jwm.state.monitor_clients[mon].reverse();
+        assert_eq!(jwm.apply_session_snapshot(&mut backend, &snapshot), 3);
+        assert_eq!(jwm.state.monitor_clients[mon].as_slice(), [c, b, a]);
+
+        snapshot.clients[1].is_floating = true;
+        assert_eq!(jwm.apply_session_snapshot(&mut backend, &snapshot), 3);
+        assert!(jwm.state.clients[b].state.is_floating);
+        assert_eq!(jwm.state.monitor_clients[mon].as_slice(), [c, a, b]);
+    }
+
+    #[test]
+    fn valid_session_order_leaves_excluded_surfaces_in_their_live_slots() {
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mon = jwm.state.monitor_order[0];
+        let a = insert_session_client(&mut jwm, mon, 0x51, "A", "a", 1);
+        let dock = insert_session_client(&mut jwm, mon, 0x52, "Dock", "dock", 1);
+        jwm.state.clients[dock].state.is_dock = true;
+        let b = insert_session_client(&mut jwm, mon, 0x53, "B", "b", 1);
+        let scratch = insert_session_client(&mut jwm, mon, 0x54, "Term", "term", 1);
+        jwm.scratchpads.insert("term".into(), scratch);
+        jwm.state.clients[scratch].state.is_floating = true;
+        let editor = insert_session_client(&mut jwm, mon, 0x55, "Editor", "editor", 1);
+        jwm.state.clients[editor].state.is_floating = true;
+        jwm.reorder_client_in_monitor_groups(editor);
+        let snapshot =
+            capture_snapshot_excluding(&jwm.state, "status-bar", &HashSet::from([scratch]));
+        let new = insert_session_client(&mut jwm, mon, 0x56, "New", "new", 1);
+        jwm.state.monitor_clients[mon].swap(0, 2);
+        let receipt = jwm.eva_restore_frozen_snapshot(&mut backend, &snapshot);
+        assert_eq!(receipt["order_verified"], true, "{receipt}");
+        assert_eq!(receipt["matched_windows"], 3);
+        assert_eq!(
+            jwm.state.monitor_clients[mon].as_slice(),
+            [a, dock, b, new, scratch, editor]
+        );
     }
 
     #[test]
