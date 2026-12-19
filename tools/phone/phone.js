@@ -5,6 +5,7 @@
   const screen = byId("screen");
   const stage = byId("stage");
   const zoom = byId("zoom");
+  const magnification = byId("magnification");
   const typing = byId("typing");
   const keyboard = byId("keyboard");
   const status = byId("status");
@@ -75,7 +76,7 @@
     clearTimeout(owner.clock);
     info.close();
     resetGesture();
-    setZoom(false);
+    setZoom(1);
     zoom.disabled = true;
     owner.queue.length = 0;
     typing.blur();
@@ -182,7 +183,7 @@
       owner.width = image.width;
       owner.height = image.height;
       if (resized) byId("resolution").textContent = `${image.width} × ${image.height}`;
-      if (resized && zoomed) panBy(0, 0);
+      if (resized && factor > 1) setZoom(factor, panX, panY);
     } finally {
       if (owner.url !== url) URL.revokeObjectURL(url);
     }
@@ -277,6 +278,7 @@
   let gesture;
   function resetGesture() {
     clearTimeout(gesture?.hold);
+    if (gesture?.frame != null) cancelAnimationFrame(gesture.frame);
     fingers.clear();
     gesture = null;
   }
@@ -298,36 +300,42 @@
     typing.blur();
   }
 
-  // Clamp against the visible JPEG, not the letterbox. Transforming the
-  // gesture surface itself keeps the same hit test at either magnification.
-  let zoomed = false;
+  // Clamp against the visible JPEG, not its letterbox. The image and the
+  // hit-test surface share one transform, including fractional magnification.
+  let factor = 1;
   let panX = 0, panY = 0;
-  function panBy(dx, dy) {
-    const factor = 2.5;
-    const { width, height } = stage.getBoundingClientRect();
-    const scale = factor * Math.min(width / session.width, height / session.height);
-    const maxX = Math.max(0, (session.width * scale - width) / 2);
-    const maxY = Math.max(0, (session.height * scale - height) / 2);
-    panX = Math.max(-maxX, Math.min(maxX, panX + dx));
-    panY = Math.max(-maxY, Math.min(maxY, panY + dy));
-    screen.style.transform = `translate(${panX}px, ${panY}px) scale(${factor})`;
-  }
-
-  function setZoom(enabled) {
-    zoomed = enabled;
-    panX = panY = 0;
-    document.body.toggleAttribute("data-zoomed", enabled);
-    zoom.setAttribute("aria-pressed", String(enabled));
-    zoom.title = enabled ? "还原画面" : "放大画面";
-    if (enabled) panBy(0, 0);
-    else screen.style.transform = "";
+  function setZoom(next, x = 0, y = 0) {
+    const enabled = next > 1;
+    if (enabled) {
+      const { width, height } = stage.getBoundingClientRect();
+      const scale = next * Math.min(width / session.width, height / session.height);
+      const maxX = Math.max(0, (session.width * scale - width) / 2);
+      const maxY = Math.max(0, (session.height * scale - height) / 2);
+      panX = Math.max(-maxX, Math.min(maxX, x));
+      panY = Math.max(-maxY, Math.min(maxY, y));
+      screen.style.transform = `translate(${panX}px, ${panY}px) scale(${next})`;
+    } else {
+      panX = panY = 0;
+      screen.style.transform = "";
+    }
+    if (enabled !== (factor > 1)) {
+      document.body.toggleAttribute("data-zoomed", enabled);
+      zoom.setAttribute("aria-pressed", String(enabled));
+      zoom.title = enabled ? "还原画面" : "放大画面";
+    }
+    if (Math.round(next * 100) !== Math.round(factor * 100)) {
+      const percent = `${Math.round(next * 100)}%`;
+      magnification.textContent = percent;
+      zoom.setAttribute("aria-label", enabled ? `${percent}，还原画面` : zoom.title);
+    }
+    factor = next;
   }
 
   zoom.addEventListener("click", () => {
-    if (!session?.url) return;
+    if (!session?.ready || !session.url) return;
     if (gesture) interrupt();
-    setZoom(!zoomed);
-    if (zoomed) notice(session.control ? "双指平移" : "单指平移");
+    setZoom(factor > 1 ? 1 : 2.5);
+    if (factor > 1) notice(session.control ? "双指平移" : "单指平移");
     else if (session.ready) status.textContent = "已连接";
   });
 
@@ -342,23 +350,61 @@
     return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
   }
 
-  function center() {
-    const [a, b = a] = fingers.values();
-    return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 };
+  function pair() {
+    const [a, b] = fingers.values();
+    return {
+      x: (a.clientX + b.clientX) / 2,
+      y: (a.clientY + b.clientY) / 2,
+      distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+    };
+  }
+
+  // Both pointers can move in one display tick. Sample them together so
+  // a parallel swipe cannot become a pinch between the two move events.
+  function updatePair() {
+    const g = gesture;
+    g.frame = null;
+    const now = pair();
+    const span = now.distance - g.distance;
+    if (g.mode === "pair") {
+      // Allow small changes in finger spacing during a parallel swipe.
+      const drift = Math.hypot(now.x - g.x, now.y - g.y);
+      if (Math.abs(span) >= Math.max(8, drift * .3)) g.mode = "pinch";
+      else if (g.scroll && Math.abs(g.y - now.y) >= 28) g.mode = "scroll";
+    }
+    if (g.mode === "scroll") {
+      const dy = Math.max(-5, Math.min(5, Math.trunc((g.y - now.y) / 28)));
+      if (dy) {
+        g.y -= dy * 28;
+        send({ type: "scroll", dy, ...g.scroll });
+      }
+      return;
+    }
+    // Keep the desktop point under the original midpoint attached to the
+    // moving midpoint, even when scaling and panning in one gesture.
+    const requested = g.mode === "pinch" ? g.factor * now.distance / Math.max(1, g.distance) : g.factor;
+    // Snap to fit before the button would display an ambiguous "100%".
+    const scale = Math.round(requested * 100) <= 100 ? 1 : Math.min(5, requested);
+    if (scale > 1 || factor > 1) {
+      setZoom(scale, now.x - g.cx - g.anchorX * scale, now.y - g.cy - g.anchorY * scale);
+    }
   }
 
   screen.addEventListener("contextmenu", event => event.preventDefault());
   screen.addEventListener("pointerdown", event => {
-    if (!session?.ready || document.hidden || event.button !== 0) return;
-    if (!session.control && !zoomed) return;
+    if (!session?.ready || document.hidden || info.open || event.button !== 0) return;
+    // After a cancelled pinch, a replacement finger is not a fresh tap.
+    if (!fingers.size && !event.isPrimary) return;
     const start = point(event);
-    if (!start && !zoomed) return;
     event.preventDefault();
     screen.setPointerCapture(event.pointerId);
     fingers.set(event.pointerId, event);
     if (fingers.size === 1) {
       if (!session.control || !start) {
-        gesture = { mode: session.control ? "wait" : "pan", ...center() };
+        gesture = {
+          mode: session.control ? "wait" : "pan",
+          x: event.clientX - panX, y: event.clientY - panY,
+        };
         return;
       }
       gesture = { start, first: event, mode: "tap" };
@@ -370,25 +416,28 @@
       clearTimeout(gesture.hold);
       if (gesture.mode === "drag") send({ type: "release" });
       if (fingers.size !== 2) return interrupt();
-      gesture = { mode: zoomed ? "pan" : "scroll", ...center(), start };
+      const rect = stage.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+      const initial = pair();
+      const scroll = factor === 1 && gesture.mode === "tap" && start
+        && point({ clientX: initial.x, clientY: initial.y });
+      gesture = {
+        mode: "pair", ...initial, factor, cx, cy, scroll,
+        anchorX: (initial.x - cx - panX) / factor,
+        anchorY: (initial.y - cy - panY) / factor,
+      };
     }
   });
 
   screen.addEventListener("pointermove", event => {
     if (!fingers.has(event.pointerId)) return;
     fingers.set(event.pointerId, event);
-    if (gesture.mode === "pan") {
-      const { x, y } = center();
-      panBy(x - gesture.x, y - gesture.y);
-      gesture = { mode: "pan", x, y };
+    if (fingers.size === 2) {
+      gesture.frame ??= requestAnimationFrame(updatePair);
       return;
     }
-    if (gesture.mode === "scroll") {
-      const dy = Math.max(-5, Math.min(5, Math.trunc((gesture.y - center().y) / 28)));
-      if (dy) {
-        gesture.y -= dy * 28;
-        send({ type: "scroll", dy, ...gesture.start });
-      }
+    if (gesture.mode === "pan") {
+      if (factor > 1) setZoom(factor, event.clientX - gesture.x, event.clientY - gesture.y);
       return;
     }
     if (gesture.mode === "tap") {
@@ -403,6 +452,11 @@
 
   screen.addEventListener("pointerup", event => {
     if (!fingers.has(event.pointerId)) return;
+    if (gesture.frame != null) {
+      cancelAnimationFrame(gesture.frame);
+      updatePair();
+    }
+    if (!gesture) return;
     const action = gesture.mode;
     const start = gesture.start;
     resetGesture();
@@ -463,9 +517,9 @@
   window.addEventListener("blur", interrupt);
   window.addEventListener("resize", () => { if (gesture) interrupt(); });
   new ResizeObserver(() => {
-    if (!zoomed) return;
+    if (factor === 1) return;
     if (gesture) interrupt();
-    panBy(0, 0);
+    setZoom(factor, panX, panY);
   }).observe(stage);
   document.addEventListener("visibilitychange", () => {
     if (!session) return;

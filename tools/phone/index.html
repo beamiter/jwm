@@ -103,9 +103,9 @@
         <button id="zoom" type="button" aria-pressed="false" aria-label="放大画面" title="放大画面" disabled>
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
             <circle cx="10" cy="10" r="7"/>
-            <path d="m15 15 6 6M7 10h6"/>
-            <path class="plus" d="M10 7v6"/>
+            <path d="m15 15 6 6M7 10h6M10 7v6"/>
           </svg>
+          <span id="magnification" aria-hidden="true">100%</span>
         </button>
         <button id="disconnect" type="button">
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
@@ -128,10 +128,10 @@
       </div>
       <p class="view-hint">
         <span class="fit-hint">旋转手机可横屏查看，双指捏合可缩放。</span>
-        <span class="zoom-hint">单指拖动可平移，轻点放大镜还原画面。</span>
+        <span class="zoom-hint">单指拖动可平移，轻点倍率还原画面。</span>
       </p>
       <div id="controls" hidden>
-        <p class="gestures">轻点左键 · 长按右键 · 单指拖动 · <span class="fit-hint">双指滚动</span><span class="zoom-hint">双指平移</span></p>
+        <p class="gestures">轻点左键 · 长按右键 · 单指拖动 · <span class="fit-hint">双指滚动或缩放</span><span class="zoom-hint">双指平移或缩放</span></p>
         <div class="keys" role="group" aria-label="远程快捷键">
           <button type="button" data-key="Escape">Esc</button>
           <button type="button" data-key="Tab">Tab</button>
@@ -192,8 +192,8 @@
             <input type="checkbox" id="save-data" aria-describedby="save-hint" autocomplete="off">
           </label>
           <h3>手势提示</h3>
-          <p id="view-help">轻点放大镜放大画面，再用单指平移。仅查看时，触摸不会操作电脑。</p>
-          <p id="control-help">轻点左键，长按右键，单指拖动。双指上下滑动可滚动内容，放大后双指平移画面。</p>
+          <p id="view-help">双指捏合缩放，单指拖动平移。轻点顶部倍率还原画面。仅查看时，触摸不会操作电脑。</p>
+          <p id="control-help">轻点左键，长按右键，单指拖动。双指捏合缩放，轻点顶部倍率还原。双指上下滑动可滚动电脑内容，放大后双指平移画面。</p>
         </div>
       </dialog>
     </section>
