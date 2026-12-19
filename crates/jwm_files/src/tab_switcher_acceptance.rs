@@ -691,3 +691,101 @@ fn native_tab_strip_reveals_active_tab_without_stealing_focus() {
         "GTK4 tab strip: rapid switching discarded stale reveals and manual scrolling did not reload or recenter the view"
     );
 }
+
+
+#[test]
+#[ignore = "requires the private nested Wayland and real offline Fcitx diagnostic"]
+fn diagonal_native_fcitx_tab_switcher_commit_never_activates_a_tab() {
+    assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("wayland"));
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    let receipt = runtime.join("files-pinyin-acceptance");
+    assert!(receipt.is_dir());
+    gtk::init().unwrap();
+    let fixture = Fixture(runtime.join("files-tab-ime-fixture"));
+    fs::create_dir(&fixture.0).unwrap();
+    let alpha = fixture.0.join("Alpha");
+    let cjk = fixture.0.join("你好");
+    let beta = fixture.0.join("Beta");
+    for dir in [&alpha, &cjk, &beta] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("marker"), b"isolated tab witness").unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.TabImeAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let clipboard = copy_ui::CopyBuffer::default();
+    crate::open_window(&app, &alpha, &fixture.0, &[], &clipboard);
+    let window = app.active_window().unwrap();
+    at(&window, &alpha);
+    for path in [&cjk, &beta] {
+        action(&window, "win.new-tab", None);
+        visit(&window, path);
+    }
+    let cjk_id = tab_buttons(&window)[1].action_target_value().unwrap().get::<u64>().unwrap();
+    let origin_id = active_id(&window);
+    assert_ne!(cjk_id, origin_id);
+    window.set_title(Some("JWM Files · Tab IME Probe"));
+    let mark = |name: &str| fs::write(receipt.join(name), b"").unwrap();
+    let go = |name: &str| until(|| receipt.join(name).is_file(), name);
+    mark("ready");
+    go("native-parent-focused");
+    until(|| window.is_active(), "Wayland parent activation before focus snapshot");
+    let button = named::<gtk::MenuButton>(&window, "jwm-files-tab-switcher-button");
+    let bounds = button.compute_bounds(&window).expect("mapped native menu button geometry");
+    assert!(bounds.width() > 8.0 && bounds.height() > 8.0);
+    let center = format!("{} {}",
+        (bounds.x() + bounds.width() / 2.0).round() as i32,
+        (bounds.y() + bounds.height() / 2.0).round() as i32);
+    fs::write(receipt.join("switcher-button-center"), center).unwrap();
+    mark("origin-captured");
+    until(|| named::<gtk::MenuButton>(&window, "jwm-files-tab-switcher-button")
+        .popover().is_some_and(|popup| popup.is_visible()), "physical pointer opens the tab switcher");
+    let (popup, entry, list, _) = controls(&window);
+    until(|| popup.is_visible() && list.selected_row().is_some(), "tab switcher ready");
+    let composing = std::rc::Rc::new(std::cell::Cell::new(false));
+    entry.delegate().and_downcast::<gtk::Text>().unwrap().connect_preedit_changed({
+        let composing = composing.clone();
+        move |_, preedit| composing.set(!preedit.is_empty())
+    });
+    let focused_entry = || {
+        gtk::prelude::GtkWindowExt::focus(&window)
+            .is_some_and(|focus| focus == entry.clone().upcast::<gtk::Widget>()
+                || focus.is_ancestor(&entry))
+    };
+    let initial = list.selected_row().unwrap().index();
+    mark("switcher-visible");
+    until(|| list.selected_row().is_some_and(|row| row.index()!=initial), "first native Down selected another row");
+    assert!(focused_entry());
+    let selected = list.selected_row().unwrap().index();
+    mark("down");
+    until(|| composing.get(), "real GTK preedit reached tab entry");
+    assert_eq!(entry.text(), "");
+    assert_eq!(list.selected_row().unwrap().index(), selected);
+    assert_eq!(active_id(&window), origin_id);
+    mark("preedit");
+    go("first-escape");
+    until(|| !composing.get(), "first Escape clears preedit");
+    assert!(popup.is_visible() && focused_entry());
+    assert_eq!(active_id(&window), origin_id);
+    assert_eq!(list.selected_row().unwrap().index(), selected);
+    mark("escape-retained");
+    until(|| !popup.is_visible(), "second Escape closes switcher");
+    until(|| window.is_active() && !focused_entry(), "parent window regained native focus");
+    // A pointer click is allowed to focus the button, not the previous widget.
+    // Exact prior-widget restoration is a separate keyboard-opening test.
+    assert_eq!(active_id(&window), origin_id);
+    mark("escape-closed");
+    until(|| popup.is_visible() && focused_entry(), "physical pointer reopened the tab switcher");
+    mark("reopened");
+    until(|| entry.text()=="你好" && !composing.get(), "exact composed Chinese text");
+    until(|| rows(&list).len()==1 && row_text(&rows(&list)[0]).contains("你好"), "one correct Chinese tab");
+    assert!(popup.is_visible() && focused_entry());
+    assert_eq!(active_id(&window), origin_id);
+    mark("committed");
+    until(|| active_id(&window)==cjk_id && !popup.is_visible(), "separate Enter activates exact tab");
+    at(&window, &cjk);
+    window.close();
+    println!("files-tab-pinyin-pointer-v1 down_focus=true escape_cancel_only=true parent_focus=true exact_commit_no_activation=true explicit_single_tab=true");
+}
