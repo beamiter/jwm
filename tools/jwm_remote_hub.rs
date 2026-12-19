@@ -3,6 +3,7 @@
 use super::{Answer, Canvas, Dialog, FOOT, Interaction, Mode, PAD, ROW, StreamQuality, TOP};
 use crate::checks::{Checks, Computer};
 use jwm::remote::RemoteResult;
+use jwm::remote::peer_probe::ProbeTarget;
 use nix::poll::{PollFd, PollFlags, poll};
 use std::os::fd::AsFd;
 use x11rb::connection::Connection;
@@ -40,6 +41,12 @@ enum Term<'a> {
     Online,
     Offline,
     Unknown,
+    Relay,
+    Lan,
+    Ssh,
+    Saved,
+    Recent,
+    Tools,
 }
 
 impl<'a> Term<'a> {
@@ -48,16 +55,32 @@ impl<'a> Term<'a> {
             Some(("is" | "状态", "online" | "在线")) => Self::Online,
             Some(("is" | "状态", "offline" | "离线")) => Self::Offline,
             Some(("is" | "状态", "unknown" | "未知")) => Self::Unknown,
+            Some(("via" | "方式", "relay" | "中继")) => Self::Relay,
+            Some(("via" | "方式", "lan" | "局域网")) => Self::Lan,
+            Some(("via" | "方式", "ssh")) => Self::Ssh,
+            Some(("in" | "分组", "saved" | "已保存")) => Self::Saved,
+            Some(("in" | "分组", "recent" | "最近")) => Self::Recent,
+            Some(("in" | "分组", "tools" | "工具")) => Self::Tools,
             _ => Self::Word(word),
         }
     }
 
-    fn matches(self, text: &str, online: Option<bool>) -> bool {
+    fn matches(self, text: &str, computer: Option<&Computer>, online: Option<bool>) -> bool {
         match self {
             Self::Word(word) => text.contains(word),
-            Self::Online => online == Some(true),
-            Self::Offline => online == Some(false),
-            Self::Unknown => online.is_none(),
+            Self::Online => computer.is_some_and(|c| c.saved) && online == Some(true),
+            Self::Offline => computer.is_some_and(|c| c.saved) && online == Some(false),
+            Self::Unknown => computer.is_some_and(|c| c.saved) && online.is_none(),
+            // Recent relay routes lack saved credentials and use a Direct
+            // reachability probe too. The target's relay flag is authoritative.
+            Self::Relay => computer.is_some_and(|c| c.is_relay),
+            Self::Lan => {
+                computer.is_some_and(|c| !c.is_relay && matches!(c.probe, ProbeTarget::Direct(_)))
+            }
+            Self::Ssh => computer.is_some_and(|c| matches!(c.probe, ProbeTarget::Ssh(_))),
+            Self::Saved => computer.is_some_and(|c| c.saved),
+            Self::Recent => computer.is_some_and(|c| !c.saved),
+            Self::Tools => computer.is_none(),
         }
     }
 }
@@ -94,19 +117,20 @@ impl Hub {
 
     fn matches(&mut self, rows: &[String], query: &str) -> Vec<usize> {
         let terms: Vec<_> = query.split_whitespace().map(Term::parse).collect();
-        self.status_filter = terms.iter().any(|t| !matches!(t, Term::Word(_)));
+        self.status_filter = terms
+            .iter()
+            .any(|t| matches!(t, Term::Online | Term::Offline | Term::Unknown));
         (0..rows.len())
             .filter(|&index| {
                 if terms.is_empty() {
                     return self.includes(index);
                 }
                 let computer = self.computers.get(index);
-                if self.status_filter && !computer.is_some_and(|c| c.saved) {
-                    return false;
-                }
                 let online = computer.and_then(|_| self.checks.online(index));
                 let row = rows[index].to_lowercase();
-                terms.iter().all(|term| term.matches(&row, online))
+                terms
+                    .iter()
+                    .all(|term| term.matches(&row, computer, online))
             })
             .collect()
     }
@@ -495,34 +519,26 @@ impl Dialog<'_> {
         };
         let Rect(sx, sy, sw, sh) = search;
         c.rect(sx, sy, sw, sh, p.field);
-        let hint = if self.hub.is_some() && self.width >= 800 {
-            "Search computers and tools   ·   is:online   is:offline   is:unknown"
-        } else if self.hub.is_some() && self.width >= 560 {
-            "Search   ·   is:online   is:offline"
-        } else if self.hub.is_some() && self.width >= 360 {
-            "Search   ·   is:online"
-        } else {
-            "Search"
+        let hint = match (self.hub.is_some(), sw) {
+            (true, 740..) => {
+                "Search  ·  is:online  is:offline  is:unknown  ·  via:relay  via:ssh  via:lan  ·  in:saved"
+            }
+            (true, 540..) => "Search  ·  is:online  is:offline  is:unknown  ·  via:relay  in:saved",
+            (true, 380..) => "Search  ·  is:online  via:relay  in:saved",
+            (true, 248..) => "Search  ·  is:online  via:ssh",
+            (true, _) => "Search  ·  via:relay",
+            _ => "Search",
         };
-        let query = if let Some(error) = &self.quality_error {
-            error
+        let (x, y, width) = (sx + 12, sy + (sh - 20) / 2, sw - 44);
+        if let Some(error) = &self.quality_error {
+            c.text(x, y, error, 16., p.ink, width);
         } else if self.typed.is_empty() {
-            hint
+            c.text(x, y, hint, 16., p.muted_ink, width);
+        } else if self.hub.is_some() {
+            c.search_text(x, y, &self.typed, 16., p.ink, width);
         } else {
-            &self.typed
-        };
-        c.text(
-            sx + 12,
-            sy + (sh - 20) / 2,
-            query,
-            16.,
-            if self.typed.is_empty() {
-                p.muted_ink
-            } else {
-                p.ink
-            },
-            sw - 44,
-        );
+            c.text(x, y, &self.typed, 16., p.ink, width);
+        }
         if self.hub.is_some() && !self.typed.is_empty() {
             c.text(l.clear().0 + 6, sy + (sh - 20) / 2, "×", 18., p.ink, 20);
         }
@@ -710,17 +726,58 @@ impl Dialog<'_> {
 mod tests {
     use super::*;
 
+    fn computer(saved: bool, is_relay: bool, probe: ProbeTarget) -> Computer {
+        Computer {
+            name: "SSH LAN Relay".into(),
+            detail: "studio".into(),
+            saved,
+            is_relay,
+            probe,
+            relay: None,
+        }
+    }
+
+    #[test]
+    fn route_and_group_filters_use_identity_even_for_recent_or_misleading_names() {
+        let relay = computer(false, true, ProbeTarget::Direct("localhost:1234".into()));
+        let lan = computer(true, false, ProbeTarget::Direct("localhost:1234".into()));
+        let ssh = computer(true, false, ProbeTarget::Ssh("localhost".into()));
+        let matches = |query: &str, target: Option<&Computer>| {
+            query
+                .to_lowercase()
+                .split_whitespace()
+                .map(Term::parse)
+                .all(|term| term.matches("ssh lan relay studio", target, None))
+        };
+        assert!(matches("IN:recent via:relay studio", Some(&relay)));
+        assert!(!matches("via:lan", Some(&relay)));
+        assert!(!matches("is:unknown", Some(&relay)));
+        assert!(matches("分组：已保存 方式：局域网 is:unknown", Some(&lan)));
+        assert!(!matches("via:ssh", Some(&lan)));
+        assert!(matches("via:ssh in:saved", Some(&ssh)));
+        assert!(!matches("via:relay", Some(&ssh)));
+        assert!(matches("in:tools relay", None));
+        assert!(!matches("in:tools", Some(&relay)));
+        assert!(!matches("via:relay", None));
+        assert!(!matches("is:unknown", None));
+        assert_eq!(Term::parse("via:other"), Term::Word("via:other"));
+    }
+
     #[test]
     fn status_search_matches_only_confirmed_states_and_combines_words() {
+        let relay = computer(true, true, ProbeTarget::Direct("localhost:1234".into()));
         let example = "studio desk   |   relay · clipboard on · desk@localhost";
         let matches = |query: &str, online| {
             query
                 .to_lowercase()
                 .split_whitespace()
                 .map(Term::parse)
-                .all(|term| term.matches(example, online))
+                .all(|term| term.matches(example, Some(&relay), online))
         };
-        assert!(matches("CLIPBOARD   is:online Studio", Some(true)));
+        assert!(matches(
+            "CLIPBOARD   is:online Studio via:relay in:saved",
+            Some(true)
+        ));
         assert!(matches("状态：在线 desk relay", Some(true)));
         assert!(matches("is:离线 desk", Some(false)));
         assert!(matches("状态：未知", None));

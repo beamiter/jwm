@@ -77,7 +77,7 @@ def run(binary, work, screenshots, jwm):
                     assert title == f'Options · {name}', title
                     return True
                 return False
-            wait_for('filtered options', open_when_ready, picker, host)
+            wait_for(f'filtered options for {name}', open_when_ready, picker, host)
             dialog(f'Options · {name}')
             send('key', 'Escape')
             return dialog()
@@ -148,7 +148,7 @@ def run(binary, work, screenshots, jwm):
         assert log('host').count('registered at relay') == 1 and 'connected;' not in log('hub')
         # Saved names and details can match in any order. Only the actual
         # registered desktop is online, although both relay routes respond.
-        send('type', 'CLIPBOARD is:online studio')
+        send('type', 'CLIP via:relay is:online stu')
         filtered_options('studio')
         # Reopening starts with no registration data. Keep the filter live
         # while F5 completes, and verify the target before making any edits.
@@ -244,6 +244,23 @@ def run(binary, work, screenshots, jwm):
         assert 'clipboard off' not in log('control')
         close_viewer()
         assert cmd(binary, 'profile', 'show', 'studio') == original
+        # A misleading profile name and a shared TCP endpoint must not turn
+        # a direct route into a relay route. Only open Options, never connect.
+        cmd(binary, 'profile', 'save', 'relay-box', '--', 'connect', endpoint,
+            '--key-file', desk, '--view-only')
+        picker = start('routes', 'pick')
+        dialog()
+        send('type', 'in:tools')
+        send('key', 'F2', 'ctrl+u')
+        send('type', 'via:LAN in:saved')
+        filtered_options('relay-box')
+        send('type', 'in:recent')
+        send('key', 'F2', 'Escape')
+        send('type', 'via:relay')
+        filtered_options('studio')
+        send('key', 'Escape')
+        assert picker.wait(timeout=10) == 0
+        cmd(binary, 'profile', 'remove', 'relay-box')
         # The smallest supported monitor still has a reachable row and footer.
         cmd('xrandr', '--setmonitor', 'SMALL', '320/86x240/64+0+0', 'screen')
         send('mousemove', '100', '100')
@@ -251,6 +268,9 @@ def run(binary, work, screenshots, jwm):
         win = dialog()
         geometry = screen.create_resource_object('window', int(win)).get_geometry()
         assert (geometry.width, geometry.height) == (320, 240)
+        # The last token of a long query stays visible next to the clear button.
+        send('type', '--delay', '65' if screenshots else '12', 'via:relay is:unknown in:saved studio')
+        snapshot(win, 'compact-filter')
         # Even when arrows do not fit, the preset stays editable and visible.
         send('key', 'Right', 'F2')
         dialog('Options · studio')

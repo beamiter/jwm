@@ -1,6 +1,6 @@
 //! CPU-painted native controls shared by the X11 connection hub and viewer.
 use super::RemoteResult;
-use crate::backend::compositor_font::render_ui_text_to_rgba;
+use crate::backend::compositor_font::{fit_ui_text_tail, render_ui_text_to_rgba};
 use x11rb::connection::Connection;
 use x11rb::image::Image;
 use x11rb::protocol::xproto::{Gcontext, Window};
@@ -67,6 +67,22 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+    }
+
+    /// Show the end of a word-based query when the field fills up.
+    /// Use the shell's font-aware fitter, leaving the actual query intact.
+    pub fn search_text(
+        &mut self,
+        x: usize,
+        y: usize,
+        query: &str,
+        size: f32,
+        color: Color,
+        max_width: usize,
+    ) {
+        let width = max_width.min(self.width.saturating_sub(x));
+        let text = fit_ui_text_tail(query, self.font, size, width as u32);
+        self.text(x, y, &text, size, color, width);
     }
 
     pub fn upload(

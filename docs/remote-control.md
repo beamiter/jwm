@@ -189,12 +189,25 @@ to incoming connections.
    the desktop or press **Ctrl+C** in the terminal. Reloading the page
    discards the token. Start a new session to pair again.
 
-Tap the information icon for **会话详情** (session details). It shows the
-connection type, permissions, image size and time left. Turn on
-**省流量模式** to request frames less often for this session. Image resolution
-and input permissions stay the same. The browser confirms each successfully
-decoded image. A static desktop needs only a small status response until
-something changes. A retry requests the full image again.
+For small targets, open **会话详情** (session details) and turn on
+**精细触控板** in control mode. Slide one finger anywhere on the picture
+to move the crosshair. Tap or hold to left- or right-click there. Turn it
+off to drag a window directly.
+
+Tap **更多** to reach Home, End, Page Up, Page Down, Delete and five
+shortcuts on the desktop. **返回** restores the usual keys. The focused
+application interprets Ctrl+A, Ctrl+C, Ctrl+V, Ctrl+Z and Ctrl+F. In a
+terminal Ctrl+C can interrupt a command. Copy and paste use the desktop
+clipboard only.
+
+Session details show the route, permissions, resolution, time left, most
+recent frame request duration and total JPEG bytes received. The duration
+includes desktop processing and transfer. The byte counter excludes
+protocol overhead. The browser confirms each successfully decoded image.
+After ten unchanged confirmations it waits 350 ms between requests instead
+of 110 ms. A new image or acknowledged input restores active polling.
+**省流量模式** keeps a 500 ms interval even during input. A retry requests
+the full image again.
 
 During a brief interruption the page retries automatically. Tap **立即重试**
 to retry sooner. Input stays paused until a fresh image arrives. Sharing
@@ -202,7 +215,7 @@ ends after 90 seconds without authenticated requests or 30 minutes after
 pairing. A four-second input timeout releases a held drag even while frames
 are still being requested.
 
-The browser receives JPEG snapshots up to 1280 × 960. There is no clipboard,
+The browser receives JPEG snapshots up to 1280 × 960. There is no clipboard sync,
 file transfer, audio, or Wayland desktop access in this mode. Detection of
 the built-in JWM lock screen or monitor unlock prompt stops the session.
 Losing a previously observed JWM IPC connection also ends sharing. Stop
@@ -2887,6 +2900,14 @@ without a verified result, including LAN and SSH. The equivalent filters
 are `状态：在线`, `状态：离线` and `状态：未知`. Typing a filter sends no new
 network requests. If a status update removes the highlighted computer,
 choose another row before connecting.
+
+Add a connection method or list to narrow a search. For example,
+`in:saved via:relay is:online` lists saved, online relay computers.
+Use `via:lan`, `via:ssh` or `via:relay` for direct, SSH or relay routes.
+Use `in:saved`, `in:recent` or `in:tools` for the three lists. Chinese
+forms include `方式：中继`, `方式：局域网`, `方式：SSH`, `分组：已保存`,
+`分组：最近` and `分组：工具`. The route comes from the connection
+settings even if the display name mentions another method.
 
 | Action | How to use it |
 | --- | --- |
