@@ -503,7 +503,9 @@ before entering the eight-digit PIN. Stop sharing from the desktop or tap
 
 Pinch to zoom from 1× to 5×. In control mode, use two fingers to pan
 while zoomed in. Tap the percentage to return to 1× and scroll with
-two fingers.
+two fingers. Turn on **精细触控板** in session details to aim with a
+crosshair, or tap **更多** for navigation and editing shortcuts. Copy
+and paste use the remote computer's clipboard.
 
 This terminal command starts a controllable session on a trusted LAN.
 
@@ -543,7 +545,8 @@ connect or **Ctrl+Enter** for one view-only session with clipboard sharing
 off. **F5** checks which saved relay IDs are online. Use **F2** to manage
 a saved connection and **Left/Right** to adjust its image quality.
 Combine search terms with `is:online`, `is:offline` or `is:unknown` to
-filter saved computers by the last relay check.
+filter saved computers by the last relay check. Try `in:saved via:relay`
+to find saved relay connections or `in:tools phone` to start phone sharing.
 See the [Remote Control Hub guide](docs/remote-control.md#remote-control-hub).
 
 For [multiple monitors](docs/remote-control.md#multiple-displays-over-a-relay),
@@ -613,8 +616,8 @@ The default modifier is Alt (`Mod1`). Useful built-in bindings include:
 | --- | --- |
 | Alt+Shift+Return | Launch terminal |
 | Alt+R | [Search apps and windows](docs/launcher.md). Type `/` for windows or try `/screen:other tag:3 is:minimized` |
-| Alt+F11 | [Notification history](docs/notifications.md). Press Ctrl+F or `/` to search senders and messages |
-| Alt+Control+V | [Clipboard history](docs/clipboard.md). Ctrl+P pins a copy for this session. Ctrl+Shift+Delete offers to clear unpinned entries |
+| Alt+F11 | [Notification history](docs/notifications.md). Press Ctrl+F or `/` and try `app:mail has:actions` |
+| Alt+Control+V | [Clipboard history](docs/clipboard.md). Ctrl+P pins a copy. Find pinned screenshots with `is:pinned type:image`. Ctrl+Shift+Delete offers to clear unpinned entries |
 | Alt+Shift+R | Restart JWM; X11 preserves live windows’ tags, output placement, and [per-tag layouts](docs/restart-state.md) |
 | Alt+Control+Escape | Lock screen |
 | Alt+Shift+Escape | Session menu; logging out requires confirmation |

@@ -7,6 +7,8 @@ monorepo use independent Semantic Versions.
 
 ### Remote Control Hub
 
+- Filter computers by route and list. Try `in:saved via:relay is:online`
+  or `in:recent via:ssh`. Small search boxes keep the end of the query visible.
 - Press **F5** to check saved relay IDs, then combine search words with
   `is:online`, `is:offline` or `is:unknown`. If the highlighted computer
   leaves the results, choose a new one before connecting.
@@ -19,6 +21,11 @@ monorepo use independent Semantic Versions.
 
 ### Phone remote control
 
+- Aim with a crosshair by turning on **精细触控板** in session details.
+  Tap **更多** for navigation, select all, copy, paste, undo and find.
+  These shortcuts act on the focused desktop application.
+- Check frame request time and total image bytes in session details.
+  Quiet desktops poll less frequently and resume on input or a new image.
 - Pinch to zoom up to 5× around your fingertips. Tap the percentage to
   fit the desktop again. An unchanged desktop skips JPEG encoding even
   when the X server cannot report which pixels changed.
@@ -54,6 +61,8 @@ monorepo use independent Semantic Versions.
 
 ### Files
 
+- Combine tab names and paths with state filters in **Ctrl+Shift+L**.
+  Try `is:pinned is:remote` to find pinned SFTP or Docker tabs.
 - Run `jwm-files-default launch-status` to compare the running Files and
   FileManager1 executables with the copy on PATH. The check follows symlinks
   and can reveal a process still using a replaced executable after an upgrade.
@@ -91,6 +100,9 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- Find a pinned screenshot with `is:pinned type:image` in the clipboard
+  picker, or search notifications with `app:mail has:actions`. A click
+  on a row awaiting a live refresh shows the updated list first.
 - In **Alt+Ctrl+V**, press **Ctrl+P** or right-click to pin text and
   screenshots for this session. New copies keep the selected item in view.
   Use **Ctrl+Shift+Delete** to review how many copies will be cleared
