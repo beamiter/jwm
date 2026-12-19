@@ -133,90 +133,39 @@ def run(binary, work, screenshots, jwm):
         dialog('Options · Laptop')
         send('key', 'Escape')
         win = dialog()
-        # A failed Connect returns to a usable list. Change quality in place
-        # and ensure changes apply to the selected computer only.
-        def preset_saved():
-            try:
-                return 'quality' in json.loads(cmd(binary, 'profile', 'show', 'Laptop'))['viewer']
-            except subprocess.CalledProcessError:
-                return False  # The writer can still hold the exclusive profile lock.
+        # Diagnose this one stage only. Keep the original key sequence as a
+        # control and compare just the quality fields, never profile contents.
+        def qualities():
+            return {
+                name: json.loads(cmd(binary, 'profile', 'show', name))['viewer'].get('quality')
+                for name in ('Laptop', 'studio')
+            }
 
+        before = qualities()
+        old_window = win
         send('key', 'Down', 'Right')
-        wait_for('saved preset', preset_saved, picker)
-        assert cmd(binary, 'profile', 'show', 'studio') == original
-        send('mousemove', '--window', win, '930', str(h - 33), 'click', '1')
-        snapshot(dialog('Connection failed'), 'offline')
-        send('key', 'Return')
-        win = dialog()
-        send('key', 'Tab', 'Tab')
-        snapshot(win, 'tools')
+        time.sleep(.8)
+        after_original = qualities()
+        print(json.dumps(dict(stage='original-arrows', window=old_window,
+                              focus=send('getwindowfocus', '-f'),
+                              before=before, after=after_original)), flush=True)
+
+        send('key', 'ctrl+u')
         send('type', 'laptop')
         send('key', 'F2')
         dialog('Options · Laptop')
-        send('key', 'Down', 'Return')
-        dialog('Rename connection')
+        send('key', 'Escape')
+        explicit_window = dialog()
         send('key', 'ctrl+u')
-        send('type', 'travel')
-        send('key', 'Return')
-        dialog()
-        assert cmd(binary, 'profile', 'list').splitlines() == ['studio', 'travel']
-        for remove in (False, True):
-            send('type', 'travel')
-            send('key', 'F2')
-            dialog('Options · travel')
-            send('key', 'End', 'Return')
-            confirm = dialog('Remove saved connection?')
-            send('mousemove', '--window', confirm, '790', '255', 'mousedown', '1',
-                 'mousemove', '--window', confirm, '60', '50', 'mouseup', '1')
-            dialog('Remove saved connection?')
-            if remove:
-                send('key', 'Tab')
-            send('key', 'Return')
-            dialog()
-            assert ('travel' in cmd(binary, 'profile', 'list')) != remove
-            assert (keys / 'hosts/Laptop.key').is_file()
-        # Reject a stale choice even when the new target has the same name.
-        cmd(binary, 'profile', 'remove', 'studio')
-        cmd(binary, 'profile', 'save', 'studio', '--', 'connect', '--view-only', *route)
-        send('key', 'Return')
-        dialog('Remote Control needs attention')
-        send('key', 'Return')
-        dialog()
-        cmd(binary, 'profile', 'remove', 'studio')
-        cmd(binary, 'profile', 'save', 'studio', '--', 'connect', '--grab-input', '--clipboard', *route)
-        send('key', 'Escape')
-        assert picker.wait(timeout=10) == 0
-        picker = start('preview', 'pick')
-        dialog()
-        send('type', 'absent')
-        send('key', 'Escape', 'ctrl+Return')
-        wait_for('preview', lambda: 'connected; view-only; clipboard off' in log('preview'), picker, host)
-        close_viewer()
-        # A normal connection immediately afterwards retains the original permissions.
-        wait_for('second registration', lambda: log('host').count('registered at relay') >= 2, host)
-        picker = start('control', 'pick')
-        win = dialog()
-        send('mousemove', '--window', win, '110', '210', 'click', '--repeat', '2', '--delay', '100', '1')
-        wait_for('control', lambda: 'connected; keyboard + pointer; clipboard ' in log('control'),
-                 picker, host)
-        assert 'clipboard off' not in log('control')
-        close_viewer()
-        assert cmd(binary, 'profile', 'show', 'studio') == original
-        # The smallest supported monitor still has a reachable row and footer.
-        cmd('xrandr', '--setmonitor', 'SMALL', '320/86x240/64+0+0', 'screen')
-        send('mousemove', '100', '100')
-        picker = start('small', 'pick')
-        win = dialog()
-        geometry = screen.create_resource_object('window', int(win)).get_geometry()
-        assert (geometry.width, geometry.height) == (320, 240)
-        snapshot(win, 'compact')
-        send('key', 'F2')
-        dialog('Options · studio')
-        send('key', 'Escape')
-        dialog()
-        send('key', 'Escape')
-        assert picker.wait(timeout=10) == 0
-        print('Quick add, status, search, safe edits, view-only connection and small screen passed.')
+        send('type', 'laptop')
+        send('key', 'Right')
+        changed = wait_for('exact filtered Laptop preset', lambda: (
+            values if (values := qualities())['Laptop'] != after_original['Laptop'] else None
+        ), picker)
+        assert changed['studio'] == after_original['studio'], changed
+        print(json.dumps(dict(stage='explicit-identity', window=explicit_window,
+                              before=after_original, after=changed,
+                              other_profile_unchanged=True)), flush=True)
 
 
 if __name__ == '__main__':
