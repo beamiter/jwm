@@ -267,9 +267,33 @@ def run(binary, work, screenshots, jwm):
         def held(code):
             return bool(desktop.query_keymap()[code // 8] & (1 << (code % 8)))
 
+        def active_codes(connection):
+            mask = connection.query_keymap()
+            return [code for code in range(8, 256) if mask[code // 8] & (1 << (code % 8))]
+
+        snapshots = []
+        def shot(stage):
+            vmask, hmask = active_codes(screen), active_codes(desktop)
+            entry = dict(stage=stage, viewer=vmask, host=hmask,
+                         viewer_focus=send('getwindowfocus','-f'),
+                         intended=viewer,
+                         target_processes_live=picker.poll() is None and host.poll() is None)
+            if not snapshots or snapshots[-1] != entry:
+                snapshots.append(entry)
+            return entry
+
+        shot('before')
         send('keydown', 'Shift_L', 'keydown', 'a')
-        wait_for('remote Shift+A', lambda: held(50) and held(38), picker, host)
-        send('keyup', 'a', 'keyup', 'Shift_L')
+        try:
+            def delivered():
+                state = shot('press')
+                return 50 in state['host'] and 38 in state['host']
+            wait_for('remote Shift+A', delivered, picker, host)
+        finally:
+            shot('before-release')
+            send('keyup', 'a', 'keyup', 'Shift_L')
+            shot('released')
+            print(json.dumps(dict(probe='stock-xkb-edge-state', samples=snapshots)), flush=True)
         wait_for('remote key releases', lambda: not held(38) and not held(50), picker, host)
         close_viewer()
         # A real remap must fail with either modifier convention. Only the
