@@ -66,6 +66,16 @@ impl Checks {
         self.relay.is_some()
     }
 
+    /// Only an authenticated registration check establishes whether a
+    /// desktop is online. TCP reachability describes the server alone.
+    pub fn online(&self, index: usize) -> Option<bool> {
+        match self.status[index].registration {
+            Some(Registration::Online) => Some(true),
+            Some(Registration::Offline) => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn refresh(&mut self, computers: &[Computer], authenticated: bool) {
         if self.relay.is_some() || computers.is_empty() {
             return;
@@ -246,11 +256,14 @@ mod tests {
         settle(&mut checks);
         assert!(checks.status.iter().all(|s| s.registration.is_none()));
         assert_eq!(checks.label(0, true).0, "Relay reachable");
+        assert_eq!(checks.online(0), None);
         checks.refresh(&computers, true);
         settle(&mut checks);
         assert_eq!(checks.label(0, true).0, "Check relay key");
         assert_eq!(checks.label(1, true).0, "Check relay key");
         assert_eq!(checks.label(2, true).0, "Unverified");
+        assert_eq!(checks.online(0), None);
+        assert_eq!(checks.online(2), None);
     }
 
     #[test]
@@ -270,5 +283,6 @@ mod tests {
         assert!(checks.update());
         assert!(!checks.pending());
         assert_eq!(checks.label(0, true), ("Unverified", None));
+        assert_eq!(checks.online(0), None);
     }
 }

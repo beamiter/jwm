@@ -178,8 +178,10 @@ to incoming connections.
    end the invitation. One successful pairing consumes it. The page keeps
    its session token in memory and sends it over TLS 1.3 on each request.
 4. Tap to click, hold to right-click, drag to move a selection or window,
-   and scroll with two fingers. Use the magnifier to zoom, then pan with
-   two fingers in control mode or one in view-only mode. The keyboard
+   and swipe with two fingers to scroll at the original scale. Pinch to
+   zoom from 1× to 5× around the midpoint of your fingers, or tap the
+   magnifier for 2.5×. Pan with two fingers in control mode or one in
+   view-only mode. Tap the percentage to restore the original view. The keyboard
    supports printable ASCII available in the host's first keyboard group
    and navigation keys. Keyboard events reach the focused X11 window even
    on another monitor. The monitor bounds apply to the image and pointer.
@@ -2877,6 +2879,14 @@ history. **Tools** includes setup, transfer and display settings when available.
 Use **Tab** or **Shift+Tab** to change lists. Typing searches all three lists.
 **Esc** clears a search, then closes the hub. **Ctrl+U** clears search or a
 non-secret text field.
+
+Search words can appear in any order. Press **F5** to [check relay
+status](#check-status), then try `studio is:online` to find a saved
+connection. Use `is:offline` for free relay IDs or `is:unknown` for entries
+without a verified result, including LAN and SSH. The equivalent filters
+are `状态：在线`, `状态：离线` and `状态：未知`. Typing a filter sends no new
+network requests. If a status update removes the highlighted computer,
+choose another row before connecting.
 
 | Action | How to use it |
 | --- | --- |

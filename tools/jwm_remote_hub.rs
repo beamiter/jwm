@@ -1,5 +1,5 @@
 //! Interaction and layout of the native X11 computer chooser. All network
-//! updates are applied on this thread without moving the selected rows.
+//! updates are applied on this thread without retargeting a selection.
 use super::{Answer, Canvas, Dialog, FOOT, Interaction, Mode, PAD, ROW, StreamQuality, TOP};
 use crate::checks::{Checks, Computer};
 use jwm::remote::RemoteResult;
@@ -27,7 +27,39 @@ pub(super) struct Hub {
     checks: Checks,
     group: usize,
     counts: [usize; 2],
+    // Checks arrive asynchronously. A disappearing row may return on the
+    // same refresh, but another computer must never inherit its selection.
+    waiting_for: Option<usize>,
+    status_filter: bool,
     pub(super) last_click: Option<(usize, u32, i16, i16)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Term<'a> {
+    Word(&'a str),
+    Online,
+    Offline,
+    Unknown,
+}
+
+impl<'a> Term<'a> {
+    fn parse(word: &'a str) -> Self {
+        match word.split_once([':', '：']) {
+            Some(("is" | "状态", "online" | "在线")) => Self::Online,
+            Some(("is" | "状态", "offline" | "离线")) => Self::Offline,
+            Some(("is" | "状态", "unknown" | "未知")) => Self::Unknown,
+            _ => Self::Word(word),
+        }
+    }
+
+    fn matches(self, text: &str, online: Option<bool>) -> bool {
+        match self {
+            Self::Word(word) => text.contains(word),
+            Self::Online => online == Some(true),
+            Self::Offline => online == Some(false),
+            Self::Unknown => online.is_none(),
+        }
+    }
 }
 
 impl Hub {
@@ -46,17 +78,58 @@ impl Hub {
             computers,
             group,
             counts,
+            waiting_for: None,
+            status_filter: false,
             last_click: None,
         }
     }
 
-    pub(super) fn includes(&self, index: usize) -> bool {
+    fn includes(&self, index: usize) -> bool {
         self.computers
             .get(index)
             .map_or(self.group == 2, |computer| {
                 self.group == usize::from(!computer.saved)
             })
     }
+
+    fn matches(&mut self, rows: &[String], query: &str) -> Vec<usize> {
+        let terms: Vec<_> = query.split_whitespace().map(Term::parse).collect();
+        self.status_filter = terms.iter().any(|t| !matches!(t, Term::Word(_)));
+        (0..rows.len())
+            .filter(|&index| {
+                if terms.is_empty() {
+                    return self.includes(index);
+                }
+                let computer = self.computers.get(index);
+                if self.status_filter && !computer.is_some_and(|c| c.saved) {
+                    return false;
+                }
+                let online = computer.and_then(|_| self.checks.online(index));
+                let row = rows[index].to_lowercase();
+                terms.iter().all(|term| term.matches(&row, online))
+            })
+            .collect()
+    }
+}
+
+fn selection_after_filter(
+    previous: Option<usize>,
+    waiting: &mut Option<usize>,
+    matches: &[usize],
+    background: bool,
+) -> usize {
+    let pending = waiting.take();
+    if let Some(index) = previous.or(pending) {
+        if let Some(position) = matches.iter().position(|&i| i == index) {
+            return position;
+        }
+        if background {
+            *waiting = Some(index);
+            // All actions resolve through matches.get(selected).
+            return matches.len();
+        }
+    }
+    0
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +219,33 @@ impl Layout {
 }
 
 impl Dialog<'_> {
+    pub(super) fn filter_hub(&mut self, background: bool) {
+        let (Some(hub), Mode::Choose(rows)) = (&mut self.hub, &self.mode) else {
+            return;
+        };
+        if background && !hub.status_filter {
+            return;
+        }
+        let next = hub.matches(rows, &self.typed.to_lowercase());
+        if background && next == self.matches {
+            return;
+        }
+        self.pressed = None;
+        self.hover = None;
+        hub.last_click = None;
+        self.selected = selection_after_filter(
+            self.matches.get(self.selected).copied(),
+            &mut hub.waiting_for,
+            &next,
+            background,
+        );
+        self.matches = next;
+        self.first = 0;
+        if self.selected < self.matches.len() {
+            self.move_selection(0);
+        }
+    }
+
     fn layout(&self) -> Layout {
         Layout::new(self.width, self.height, self.hub.is_some())
     }
@@ -169,6 +269,7 @@ impl Dialog<'_> {
             let dirty = hub.checks.update();
             let pending = hub.checks.pending();
             if dirty {
+                self.filter_hub(true);
                 self.draw(qualities)?;
             }
             if !pending {
@@ -303,6 +404,7 @@ impl Dialog<'_> {
             Hit::Check => {
                 let hub = self.hub.as_mut()?;
                 hub.checks.refresh(&hub.computers, true);
+                self.filter_hub(true);
             }
             Hit::Group(_) | Hit::Clear => {
                 if let Hit::Group(group) = hit {
@@ -393,8 +495,12 @@ impl Dialog<'_> {
         };
         let Rect(sx, sy, sw, sh) = search;
         c.rect(sx, sy, sw, sh, p.field);
-        let hint = if self.hub.is_some() && self.width >= 560 {
-            "Search computers and tools"
+        let hint = if self.hub.is_some() && self.width >= 800 {
+            "Search computers and tools   ·   is:online   is:offline   is:unknown"
+        } else if self.hub.is_some() && self.width >= 560 {
+            "Search   ·   is:online   is:offline"
+        } else if self.hub.is_some() && self.width >= 360 {
+            "Search   ·   is:online"
         } else {
             "Search"
         };
@@ -517,7 +623,15 @@ impl Dialog<'_> {
             }
         }
         if self.matches.is_empty() {
-            let msg = if !self.typed.is_empty() {
+            let msg = if let Some(hub) = &self.hub
+                && hub.status_filter
+            {
+                if hub.checks.checking_relays() {
+                    "Checking saved relay IDs…"
+                } else {
+                    "No matches · F5 checks saved relay IDs"
+                }
+            } else if !self.typed.is_empty() {
                 "No matches"
             } else if self.hub.as_ref().is_some_and(|h| h.group == 0) {
                 "No saved connections · open Tools to add one"
@@ -572,6 +686,8 @@ impl Dialog<'_> {
                 ""
             };
             limit = l.footer(2).0 - 6;
+        } else if !self.matches.is_empty() && self.selected >= self.matches.len() {
+            footer = "↑ ↓  Choose a computer    Esc  Clear";
         } else if self.hub.is_some() {
             footer = if wide {
                 "Enter  Open     Tab  Switch list     Esc  Close"
@@ -593,6 +709,60 @@ impl Dialog<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_search_matches_only_confirmed_states_and_combines_words() {
+        let example = "studio desk   |   relay · clipboard on · desk@localhost";
+        let matches = |query: &str, online| {
+            query
+                .to_lowercase()
+                .split_whitespace()
+                .map(Term::parse)
+                .all(|term| term.matches(example, online))
+        };
+        assert!(matches("CLIPBOARD   is:online Studio", Some(true)));
+        assert!(matches("状态：在线 desk relay", Some(true)));
+        assert!(matches("is:离线 desk", Some(false)));
+        assert!(matches("状态：未知", None));
+        assert!(!matches("is:offline", None));
+        assert!(!matches("is:online", None));
+        assert!(!matches("is:unknown", Some(false)));
+        assert!(!matches("is:online is:offline", Some(true)));
+        assert!(!matches("is:online laptop", Some(true)));
+        assert_eq!(Term::parse("desk:4922"), Term::Word("desk:4922"));
+    }
+
+    #[test]
+    fn async_status_filter_never_hands_a_disappearing_target_to_another_computer() {
+        let mut waiting = None;
+        // Entering a filter before the first F5 check has not selected a
+        // matching row yet. Allow the first result to take focus.
+        assert_eq!(selection_after_filter(Some(3), &mut waiting, &[], false), 0);
+        assert_eq!(selection_after_filter(None, &mut waiting, &[7], true), 0);
+        let mut previous = Some(7);
+        for (rows, expected) in [
+            (&[2, 7, 8][..], Some(7)),
+            (&[7, 8], Some(7)),
+            (&[], None),
+            (&[8], None),
+            (&[3, 7, 8], Some(7)),
+            (&[3, 8], None),
+        ] {
+            let selected = selection_after_filter(previous, &mut waiting, rows, true);
+            previous = rows.get(selected).copied();
+            assert_eq!(previous, expected);
+        }
+        // A deliberate selection wins even if the previously held row returns.
+        assert_eq!(
+            selection_after_filter(Some(8), &mut waiting, &[3, 7, 8], true),
+            2
+        );
+        assert_eq!(waiting, None);
+        assert_eq!(
+            selection_after_filter(Some(8), &mut waiting, &[3], false),
+            0
+        );
+    }
 
     #[test]
     fn compact_and_full_size_controls_fit_without_overlapping() {

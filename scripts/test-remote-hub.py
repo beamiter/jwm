@@ -62,6 +62,26 @@ def run(binary, work, screenshots, jwm):
                 time.sleep(.12)
                 cmd('import', '-window', window, str(screenshots / f'{name}.png'))
 
+        def filtered_options(name):
+            # F5 can complete after the query. F2 has no effect until a
+            # saved row is present. Verify which computer was targeted.
+            def open_when_ready():
+                try:
+                    title = send('getwindowname', send('getwindowfocus', '-f'))
+                except subprocess.CalledProcessError:
+                    return False
+                if title == 'Remote Control':
+                    send('key', 'F2')
+                    return False
+                if title.startswith('Options · '):
+                    assert title == f'Options · {name}', title
+                    return True
+                return False
+            wait_for('filtered options', open_when_ready, picker, host)
+            dialog(f'Options · {name}')
+            send('key', 'Escape')
+            return dialog()
+
         def close_viewer():
             def visible():
                 try:
@@ -125,6 +145,19 @@ def run(binary, work, screenshots, jwm):
         send('key', 'F5')
         time.sleep(.6)
         snapshot(win, 'status')
+        assert log('host').count('registered at relay') == 1 and 'connected;' not in log('hub')
+        # Saved names and details can match in any order. Only the actual
+        # registered desktop is online, although both relay routes respond.
+        send('type', 'CLIPBOARD is:online studio')
+        filtered_options('studio')
+        # Reopening starts with no registration data. Keep the filter live
+        # while F5 completes, and verify the target before making any edits.
+        send('type', 'is:offline relay')
+        send('key', 'F5')
+        filtered_options('Laptop')
+        send('type', 'is:unknown laptop')
+        win = filtered_options('Laptop')
+        assert cmd(binary, 'profile', 'show', 'studio') == original
         assert log('host').count('registered at relay') == 1 and 'connected;' not in log('hub')
         # Single click selects a different computer without connecting.
         h = screen.create_resource_object('window', int(win)).get_geometry().height

@@ -452,6 +452,10 @@ impl<'a> Dialog<'a> {
 
     fn filter(&mut self) {
         if let Mode::Choose(rows) = self.mode {
+            if self.hub.is_some() {
+                self.filter_hub(false);
+                return;
+            }
             self.pressed = None;
             self.hover = None;
             let query = self.typed.to_lowercase();
@@ -459,11 +463,7 @@ impl<'a> Dialog<'a> {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, row)| {
-                    let matched = if query.is_empty() {
-                        self.hub.as_ref().is_none_or(|hub| hub.includes(index))
-                    } else {
-                        row.to_lowercase().contains(&query)
-                    };
+                    let matched = query.is_empty() || row.to_lowercase().contains(&query);
                     matched.then_some(index)
                 })
                 .collect();
@@ -475,10 +475,15 @@ impl<'a> Dialog<'a> {
         if self.matches.is_empty() {
             return;
         }
-        self.selected = self
-            .selected
-            .saturating_add_signed(delta)
-            .min(self.matches.len() - 1);
+        self.selected = if self.selected >= self.matches.len() {
+            // After the selected computer leaves the filtered list, resume
+            // at the first row for Down and at the last row for Up.
+            if delta < 0 { self.matches.len() - 1 } else { 0 }
+        } else {
+            self.selected
+                .saturating_add_signed(delta)
+                .min(self.matches.len() - 1)
+        };
         if self.selected < self.first {
             self.first = self.selected;
         }
@@ -669,10 +674,12 @@ impl<'a> Dialog<'a> {
                                 self.message_offset.saturating_add(self.message_layout().2)
                         }
                         0xff50 if matches!(self.mode, Mode::Choose(_)) => {
-                            self.move_selection(-(self.matches.len() as isize))
+                            self.selected = 0;
+                            self.move_selection(0);
                         }
                         0xff57 if matches!(self.mode, Mode::Choose(_)) => {
-                            self.move_selection(self.matches.len() as isize)
+                            self.selected = self.matches.len().saturating_sub(1);
+                            self.move_selection(0);
                         }
                         0xff09 | 0xff51 | 0xff53 if matches!(self.mode, Mode::Confirm(..)) => {
                             self.accept = !self.accept
