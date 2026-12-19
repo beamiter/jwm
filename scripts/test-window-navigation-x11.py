@@ -155,8 +155,10 @@ def run_case(binary, backend, work, children):
                          for w in query("get_windows")), instance)
     wait(lambda: len(tabs()) == 7, "launcher candidates")
     targets = {w["instance"]: w["id"] for w in query("get_windows")}
-    for text, target in [("windows: class:xmessage title:report instance:work", "workbox"),
-                         ("/instance:personal title:report", "personal")]:
+    for text, target in [
+        ("windows: class:xmessage title:report instance:work", "workbox"),
+        ("/screen:current tag:1 is:visible class:xmessage instance:personal", "personal"),
+    ]:
         require(selected() != targets[target], f"{target} unexpectedly already focused")
         xdo("key", "alt+r")
         wait(lambda: panel() == "launcher", "window search")
@@ -164,6 +166,38 @@ def run_case(binary, backend, work, children):
         xdo("key", "Return")
         wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target}")
         require(len(tabs()) == 7, "launcher opened a duplicate window")
+
+    # Rename a window after a query with no matches. Enter must follow
+    # the new match without a keypress to refresh the results.
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "live window search")
+    xdo("type", "--clearmodifiers", "--delay", 30, "/title:revised")
+    # The IPC ID is independent of the XID. Resolve the real X window by instance.
+    xdo("search", "--classname", "^workbox$", "set_window", "--name", "Revised", "%1")
+    wait(lambda: any(w["id"] == targets["workbox"] and w["name"] == "Revised"
+                     for w in query("get_windows")), "live title update")
+    xdo("key", "Return")
+    wait(lambda: not panel() and selected() == targets["workbox"], "focus renamed window")
+
+    # A workspace change can turn an empty filter into a match without
+    # changing any client properties. Keep the launcher open throughout.
+    workbox = targets["workbox"]
+    original_tags = next(w["tags"] for w in query("get_windows") if w["id"] == workbox)
+    original_view = query("get_monitors")[0]["active_tags"]
+    FIXTURE.command(ipc, "tag", {"tag": 1})
+    wait(lambda: workbox in tabs(), "visible workbox before view change")
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "live visibility search")
+    xdo("type", "--clearmodifiers", "--delay", 30, "/is:hidden instance:workbox")
+    FIXTURE.command(ipc, "view", {"tag": 2})
+    wait(lambda: workbox not in tabs() and panel() == "launcher", "workbox hidden on tag 2")
+    xdo("key", "Return")
+    wait(lambda: not panel() and selected() == workbox and workbox in tabs(),
+         "focus newly hidden window")
+    FIXTURE.command(ipc, "tag", {"tag": original_tags})
+    FIXTURE.command(ipc, "view", {"tag": original_view})
+    wait(lambda: len(tabs()) == 7 and query("get_monitors")[0]["active_tags"] == original_view,
+         "restored combined view")
 
 
 def main():

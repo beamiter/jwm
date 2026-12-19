@@ -36,7 +36,7 @@ impl Jwm {
             WMArgEnum::Int(i) => *i,
             _ => 1,
         };
-        if self.step_layout_picker(backend, delta)? {
+        if self.step_layout_picker(backend, delta) {
             return Ok(());
         }
         // Opening on a step of 0 is "show me where I am"; any other step also
@@ -58,7 +58,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         delta: i32,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        if self.step_layout_picker(backend, delta)? {
+        if self.step_layout_picker(backend, delta) {
             return Ok(true);
         }
         if !self.layout_picker_enabled(backend) {
@@ -161,17 +161,16 @@ impl Jwm {
         }
     }
 
-    /// Step an already-open picker. Returns false when none is open.
-    fn step_layout_picker(
-        &mut self,
-        backend: &mut dyn Backend,
-        delta: i32,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
+    /// A step belongs to the picker that received it. Only an event that
+    /// started without a picker may open a new one or cycle silently.
+    fn step_layout_picker(&mut self, backend: &mut dyn Backend, delta: i32) -> bool {
         if self.dismiss_stale_layout_picker(backend) {
-            return Ok(false);
+            // Focus or the workspace can change before the next frame tick.
+            // Consume the old strip's input without stepping the new owner.
+            return true;
         }
         let Some(picker) = self.features.system_ui.layout_picker_mut() else {
-            return Ok(false);
+            return false;
         };
         let target = if delta == 0 {
             picker.touch();
@@ -181,7 +180,7 @@ impl Jwm {
         };
         self.apply_picked_layout(backend, target);
         self.sync_system_ui(backend);
-        Ok(true)
+        true
     }
 
     /// Home / End on an open picker. Returns false when none is open.

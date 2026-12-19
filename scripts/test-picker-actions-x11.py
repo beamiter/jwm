@@ -108,6 +108,19 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: copies()[0]["pinned"], "pin survived copy")
     key("ctrl+alt+v")
     wait(lambda: panel() == "clipboard_picker", "reopened clipboard")
+    # A filtered cleanup must still drop *all* unpinned entries, keeping
+    # the hidden pin, the current clipboard and the open panel intact.
+    type_text("other text")
+    key("ctrl+shift+Delete")
+    key("Escape")
+    assert panel() == "clipboard_picker"
+    assert len(copies()) == 3
+    key("ctrl+shift+Delete")
+    key("Return")
+    wait(lambda: len(copies()) == 1 and copies()[0]["pinned"], "clear unpinned")
+    assert panel() == "clipboard_picker"
+    assert run("xclip", "-selection", "clipboard", "-out") == original.encode()
+    key("ctrl+u")
     key("ctrl+p")
     wait(lambda: not copies()[0]["pinned"], "unpin")
     key("Escape")

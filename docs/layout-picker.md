@@ -39,6 +39,9 @@ opened, so `lastlayout` still returns to the same earlier layout after cancel.
 This also holds when browsing already returned to the opening layout. The
 restore belongs to the opening monitor and tag; a newer independent layout or
 history change wins, and another monitor or tag is never overwritten.
+If you switch monitors or tags while browsing, JWM cancels the old strip.
+A wheel or key step that reaches it during the switch cannot change the
+destination layout. Press `Alt+Space` again to browse on the new desktop.
 
 ## Four ways to commit
 

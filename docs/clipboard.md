@@ -13,7 +13,8 @@ recent copies. Choose an entry to put it back on the clipboard.
 | `Enter` / keypad `Enter` / left click | copy the entry back |
 | `Ctrl+P` / right click on a row | pin or unpin a copy for this session |
 | `Delete` / middle click | forget the selected (or pointed) entry |
-| `Ctrl+Delete`, then `Enter` | confirm clearing the whole history, including filtered-out entries |
+| `Ctrl+Shift+Delete`, then `Enter` | clear unpinned copies across the whole history and keep pins |
+| `Ctrl+Delete`, then `Enter` | clear the whole history, including pins and filtered-out entries |
 | `Esc` or `Alt+Ctrl+V` | close — the key that opened the list also dismisses it |
 
 ## Keep a copy handy
@@ -27,6 +28,12 @@ Pins last until you unpin, forget, clear history or exit JWM. Automatic
 eviction skips pins. JWM reserves one slot and enough space for a maximum
 size screenshot, so you can keep copying. If a pin would exhaust that
 reserve, unpin another item first. The normal count and memory limits apply.
+
+Use **Ctrl+Shift+Delete** to tidy up. The question shows how many unpinned
+copies will be removed and how many pins will remain. Both counts include
+copies outside your current search. If everything is pinned or nothing is
+pinned, the shortcut leaves history alone. After confirmation the picker
+keeps your filter and the system clipboard stays unchanged.
 
 ## Pointer
 
@@ -54,8 +61,8 @@ size, such as `1.2M`. Both `x` and `×` work in dimensions.
 Printable characters always belong to the filter: typing `cd documents` cannot
 delete entries or close the picker. The former bare `c` / `d` actions now use
 `Ctrl+Delete` / `Delete`, and Space is search text. Holding Delete removes only
-one entry per physical press. Clear-all opens a visible question with the full
-history count; `Esc` or clicking outside cancels the question and preserves the
+one entry per physical press. Both bulk actions ask for confirmation.
+`Esc` or clicking outside cancels the question and preserves the
 query and selection. A second Escape follows the usual close / return-to-Hub
 path. If the history changes while the question is open, the confirmation is
 cancelled so newly copied entries are never cleared by an older confirmation.

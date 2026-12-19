@@ -1905,6 +1905,19 @@ impl Jwm {
             let (x, y) = self.last_mouse_root;
             let hit = backend.compositor_system_ui_hit_test(x, y);
             use crate::backend::api::SystemUiHitTarget;
+            // A live update can move a different window or even an app into
+            // the painted row before the next frame. Publish the new list
+            // and require a fresh click before activating anything from it.
+            if self.system_ui_dirty
+                && self.features.system_ui.is_launcher()
+                && (matches!((detail, hit), (1 | 2, SystemUiHitTarget::Item(..)))
+                    || (detail == 1
+                        && hit == SystemUiHitTarget::Preview
+                        && self.features.system_ui.is_restore_preview()))
+            {
+                self.sync_system_ui(backend);
+                return PointerPressDisposition::Consumed;
+            }
             if self.features.system_ui.set_preview_focus(None) {
                 self.sync_system_ui(backend);
             }
@@ -4337,6 +4350,92 @@ mod tests {
         capture_press(&mut jwm, &mut backend, 10., 10.);
         capture_release(&mut jwm, &mut backend, 10., 10.);
         assert_eq!(jwm.features.system_ui.search_query(), Some(""));
+    }
+
+    #[test]
+    fn launcher_repaints_reranked_windows_before_accepting_a_row_click() {
+        use crate::core::models::WMClient;
+        use crate::jwm::features::SystemUiState;
+
+        for detail in [1, 2] {
+            let (mut jwm, left, right) = jwm_with_two_monitors();
+            let mut backend = RenderSpyBackend::new();
+            for (id, monitor) in [(1, left), (2, right)] {
+                let mut client = WMClient::new(WindowId::from_raw(id));
+                client.mon = Some(monitor);
+                client.state.tags = 1;
+                client.name = format!("Report {id}");
+                let key = jwm.insert_client(client);
+                jwm.attach_to_monitor(key, monitor);
+            }
+            jwm.features.system_ui = SystemUiState::open_launcher(
+                Default::default(),
+                jwm.launcher_window_snapshot(),
+                false,
+            );
+            for ch in "/title:report".chars() {
+                jwm.features.system_ui.push_char(ch);
+            }
+            jwm.sync_system_ui(&mut backend);
+            let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+            assert!(overlay.items[0].contains("Report 1"));
+
+            // The backend returns "Test Window": only Report 2 still matches.
+            jwm.handle_event(
+                &mut backend,
+                BackendEvent::PropertyChanged {
+                    window: WindowId::from_raw(1),
+                    kind: PropertyKind::Title,
+                },
+            )
+            .unwrap();
+            assert!(jwm.system_ui_dirty);
+            backend.system_ui_hit = SystemUiHitTarget::Item(0, 0.0);
+            let click = |time| BackendEvent::ButtonPress {
+                target: HitTarget::Background { output: None },
+                state: 0,
+                detail,
+                time,
+                root_x: 100.,
+                root_y: 100.,
+            };
+            jwm.handle_event(&mut backend, click(1000)).unwrap();
+            assert!(!jwm.system_ui_dirty);
+            assert_eq!(jwm.state.sel_mon, Some(left));
+            assert_eq!(jwm.features.system_ui.selected_window(), None);
+            let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+            assert!(overlay.items[0].contains("Report 2"));
+
+            jwm.handle_event(&mut backend, click(1200)).unwrap();
+            assert!(!jwm.features.system_ui.is_active());
+            assert_eq!(jwm.state.sel_mon, Some(right));
+        }
+    }
+
+    #[test]
+    fn dirty_restore_preview_blocks_activation_but_allows_scrim_dismissal() {
+        use crate::jwm::features::SystemUiState;
+
+        let (mut jwm, target, window) = jwm_with_hidden_activation_target();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.system_ui = SystemUiState::open_restore_preview(
+            jwm.launcher_window_snapshot(),
+            vec![(window.raw(), target)],
+        );
+        jwm.sync_system_ui(&mut backend);
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(window.raw()));
+        jwm.mark_system_ui_dirty();
+        backend.system_ui_hit = SystemUiHitTarget::Preview;
+        capture_press(&mut jwm, &mut backend, 100., 100.);
+        assert!(!jwm.system_ui_dirty);
+        assert!(jwm.features.system_ui.is_restore_preview());
+        assert!(jwm.state.clients[target].state.is_hidden);
+
+        jwm.mark_system_ui_dirty();
+        backend.system_ui_hit = SystemUiHitTarget::Outside;
+        capture_press(&mut jwm, &mut backend, 1., 1.);
+        assert!(!jwm.features.system_ui.is_active());
+        assert!(jwm.state.clients[target].state.is_hidden);
     }
 
     #[test]
@@ -11904,6 +12003,56 @@ mod tests {
         assert!(jwm.features.system_ui.layout_picker().is_none());
         assert_eq!(*jwm.state.monitors[left].lt, LayoutEnum::TILE);
         assert_eq!(*jwm.state.monitors[right].lt, LayoutEnum::MONOCLE);
+    }
+
+    #[test]
+    fn layout_picker_wheel_before_the_next_tick_cannot_step_a_different_monitor() {
+        let (mut jwm, left, right) = jwm_with_two_monitors();
+        let mut backend = RenderSpyBackend::new();
+        let original = current_layout(&jwm);
+        jwm.layout_picker(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        assert_ne!(current_layout(&jwm), original);
+        jwm.focusmon(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        assert_eq!(jwm.state.sel_mon, Some(right));
+        let destination = jwm.state.monitors[right].clone();
+
+        // The wheel press reaches the old strip before the frame tick.
+        <Jwm as WMController>::on_button_press(
+            &mut jwm,
+            &mut backend,
+            HitTarget::Background { output: None },
+            0,
+            5,
+            0,
+        );
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(*jwm.state.monitors[left].lt, original);
+        assert_eq!(jwm.state.monitors[right], destination);
+
+        // A fresh cycle on the destination still works normally.
+        jwm.cyclelayout(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        assert_eq!(&current_layout(&jwm), destination.lt.cycle_next());
+        assert_eq!(*jwm.state.monitors[left].lt, original);
+    }
+
+    #[test]
+    fn layout_picker_cycle_after_a_tag_switch_only_cancels_the_old_preview() {
+        use crate::core::layout::LayoutEnum;
+        let (mut jwm, mut backend, monitor) = picker_with_tile_and_grid_history();
+        jwm.layout_picker(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        jwm.view(&mut backend, &WMArgEnum::UInt(2)).unwrap();
+        let destination = current_layout(&jwm);
+        let previous = jwm.state.monitors[monitor].prev_lt.clone();
+
+        jwm.cyclelayout(&mut backend, &WMArgEnum::Int(-1)).unwrap();
+        assert!(!jwm.features.system_ui.is_active());
+        let mon = &jwm.state.monitors[monitor];
+        assert_eq!(*mon.lt, destination);
+        assert_eq!(mon.prev_lt, previous);
+        let pertag = mon.pertag.as_ref().unwrap();
+        assert_eq!(pertag.cur_tag, 2);
+        assert_eq!(*pertag.lts[1], LayoutEnum::TILE);
+        assert_eq!(*pertag.prev_lts[1], LayoutEnum::GRID);
     }
 
     fn picker_with_tile_and_grid_history() -> (Jwm, RenderSpyBackend, crate::jwm::MonitorKey) {

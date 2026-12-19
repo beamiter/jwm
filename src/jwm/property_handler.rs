@@ -175,6 +175,7 @@ impl Jwm {
                 self.broadcast_monitor_bar_ipc(backend, mk);
             }
         }
+        self.refresh_launcher_window_location(client_key);
         // Dedicated title topic for lightweight subscribers; full WindowInfo
         // on window/state so get_windows polls are not required after a rename.
         self.broadcast_ipc_event(
@@ -351,6 +352,7 @@ impl Jwm {
             return Ok(());
         }
 
+        self.refresh_launcher_window_location(client_key);
         // A selected client's title icon and a hidden client's Dock identity
         // both derive from this field. Toolkits may publish WM_CLASS after
         // mapping, so refresh either projection immediately rather than

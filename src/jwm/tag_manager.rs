@@ -431,6 +431,67 @@ mod tests {
     }
 
     #[test]
+    fn launcher_filters_follow_monitor_focus_tag_views_and_minimize_events() {
+        use crate::jwm::features::SystemUiState;
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, 0, 0, 1920, 1080),
+            output(2, 1920, 0, 1920, 1080),
+        ]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let mut add = |id, monitor, tags, title: &str| {
+            let mut client = WMClient::new(WindowId::from_raw(id));
+            client.mon = Some(monitor);
+            client.name = title.into();
+            client.state.tags = tags;
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+            key
+        };
+        add(0x61, left, 1, "Left");
+        add(0x62, right, 1, "Right");
+        let next = add(0x63, right, 2, "Work");
+        jwm.features.system_ui =
+            SystemUiState::open_launcher(Default::default(), jwm.launcher_window_snapshot(), false);
+        for ch in "/screen:current is:visible".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(0x61));
+        jwm.focusmon(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        let rows = jwm.features.system_ui.overlay_parts();
+        assert_eq!(rows.items.len(), 1);
+        assert!(rows.items[0].contains("Right"));
+        assert_eq!(
+            rows.selected, None,
+            "do not retarget Enter to another monitor"
+        );
+        jwm.features.system_ui.move_selection(1);
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(0x62));
+        jwm.view(&mut backend, &WMArgEnum::UInt(2)).unwrap();
+        let rows = jwm.features.system_ui.overlay_parts();
+        assert_eq!(rows.items.len(), 1);
+        assert!(rows.items[0].contains("Work"));
+        assert_eq!(rows.selected, None);
+        jwm.features.system_ui.move_selection(1);
+        assert_eq!(jwm.features.system_ui.selected_window(), Some(0x63));
+        jwm.state.clients[next].state.is_hidden = true;
+        jwm.broadcast_monitor_bar_ipc(&backend, right);
+        assert!(jwm.features.system_ui.selected_window().is_none());
+        assert!(
+            !jwm.features
+                .system_ui
+                .overlay_parts()
+                .items
+                .iter()
+                .any(|s| s.contains("Work"))
+        );
+    }
+
+    #[test]
     fn an_open_launcher_tracks_window_moves_without_losing_its_selection() {
         use crate::jwm::features::SystemUiState;
         use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};

@@ -7251,6 +7251,9 @@ impl Jwm {
     /// `monitor` / `monitor/bar` / `bar` / `*` see F11 and togglebar without
     /// polling (`bar` stores as `monitor/bar`).
     pub(crate) fn broadcast_monitor_bar_ipc(&mut self, backend: &dyn Backend, mk: MonitorKey) {
+        // The launcher's screen and visibility filters follow the same
+        // occupancy transitions even with no external bar subscribers.
+        self.refresh_launcher_locations();
         self.broadcast_ipc_event("monitor/bar", self.query_show_bar_for_monitor(backend, mk));
     }
 

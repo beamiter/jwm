@@ -6,6 +6,7 @@ pub use launcher_results::LauncherInline;
 use launcher_results::RefreshSource;
 
 use crate::core::models::ClientKey;
+use crate::jwm::features::clipboard::ClipboardClearScope;
 use crate::jwm::features::connectivity::BackgroundJob;
 use crate::jwm::features::launcher::{LauncherRow, QueryMode, WindowEntry};
 use crate::jwm::features::shell_hub::ShellHubRoute;
@@ -283,8 +284,8 @@ pub enum SystemUiState {
         list_scroll: Option<f64>,
         query: String,
         entries: Arc<[LaunchEntry]>,
-        /// Windows present when the panel opened, with locations refreshed
-        /// when an existing window is moved between tags or monitors.
+        /// Windows present on open. Property and location updates retain
+        /// the snapshot's order and the association with each ClientKey.
         windows: Vec<crate::jwm::features::launcher::WindowEntry>,
         sessions: Vec<crate::jwm::features::launcher::AgentEntry>,
         scenes: Vec<super::workscenes::Workscene>,
@@ -436,9 +437,13 @@ pub enum PromptKind {
         device: String,
         service: Option<String>,
     },
-    /// Clear the entire clipboard history, including entries outside the
-    /// current filter. A history refresh cancels this snapshot's question.
-    ClearClipboard { count: usize },
+    /// Counts include entries outside the filter. A history refresh
+    /// cancels the question, even if the counts did not change.
+    ClearClipboard {
+        scope: ClipboardClearScope,
+        count: usize,
+        pinned: usize,
+    },
 }
 
 impl PromptKind {
@@ -492,7 +497,7 @@ impl PromptKind {
                 device: device.clone(),
                 service: service.clone(),
             },
-            Self::ClearClipboard { count } => Self::ClearClipboard { count: *count },
+            Self::ClearClipboard { .. } => self.clone(),
         }
     }
 
@@ -582,6 +587,10 @@ impl ListKind {
                 }
                 PromptKind::Display { .. } => "Esc  cancel pairing",
                 PromptKind::Authorize { .. } => "y/Enter  allow    n  refuse    Esc  close window",
+                PromptKind::ClearClipboard {
+                    scope: ClipboardClearScope::Unpinned,
+                    ..
+                } => "Enter  clear unpinned only    Esc / click outside  cancel",
                 PromptKind::ClearClipboard { .. } => {
                     "Enter  clear all history    Esc / click outside  cancel"
                 }
@@ -595,7 +604,7 @@ impl ListKind {
                 "Esc end search   \u{f060}/\u{f061} select   Enter activate   Del dismiss   Ctrl+U clear filter"
             }
             Self::Clipboard => {
-                "type  filter   Enter copy   Ctrl+P pin/unpin   Del forget   Ctrl+Del clear all   Esc close"
+                "type  filter  Enter copy  Ctrl+P pin  Del forget  Ctrl+Shift+Del keep pins  Ctrl+Del clear all  Esc"
             }
             Self::Wifi => {
                 "Click/Enter  join    \u{f062}/\u{f063}  select    d / middle-click  forget    Esc  close"
@@ -1782,6 +1791,65 @@ impl SystemUiState {
         }))
     }
 
+    /// Keep a live snapshot for the next edit even when this query only
+    /// shows applications or a command. Return whether the panel needs paint.
+    pub(super) fn update_launcher_window(&mut self, index: usize, updated: WindowEntry) -> bool {
+        self.update_launcher_windows([(index, updated)])
+    }
+
+    pub(super) fn update_launcher_windows(
+        &mut self,
+        changes: impl IntoIterator<Item = (usize, WindowEntry)>,
+    ) -> bool {
+        let Self::Launcher {
+            windows,
+            query,
+            inline,
+            restore_targets,
+            matches,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let mode = if restore_targets.is_some() {
+            QueryMode::Restore(query.trim().to_lowercase())
+        } else {
+            super::launcher::parse_query(query)
+        };
+        let mut repaint = false;
+        let mut rerank = false;
+        for (index, updated) in changes {
+            let Some(current) = windows.get_mut(index) else {
+                continue;
+            };
+            if current.id != updated.id
+                || current.client_key != updated.client_key
+                || (restore_targets.is_some() && !updated.minimized)
+                || *current == updated
+            {
+                continue;
+            }
+            let old = std::mem::replace(current, updated);
+            if inline.is_some() || rerank {
+                continue;
+            }
+            rerank = match &mode {
+                QueryMode::Restore(needle) | QueryMode::Windows(needle) => !needle.is_empty(),
+                QueryMode::Search(needle) if !needle.is_empty() => {
+                    super::launcher::mixed_window_score_changed(needle, &old, current)
+                }
+                _ => false,
+            };
+            repaint |= matches.contains(&LauncherRow::Window(index));
+        }
+        if !rerank {
+            return repaint;
+        }
+        self.refresh_launcher_matches(RefreshSource::Windows);
+        true
+    }
+
     /// Swap in the worker's immutable catalog. A refresh on a different
     /// provider only updates the backing store for the next query edit.
     pub fn set_launcher_entries(&mut self, new_entries: Arc<[LaunchEntry]>) -> bool {
@@ -2654,9 +2722,12 @@ impl SystemUiState {
         self.is_list(ListKind::Clipboard)
     }
 
-    /// Ask before clearing the whole history. The count describes the live
-    /// history, not just the rows that happen to match the filter.
-    pub fn request_clipboard_clear(&mut self, count: usize) -> bool {
+    /// Count the entire live history, including filtered-out copies.
+    pub fn request_clipboard_clear(
+        &mut self,
+        history: &crate::jwm::features::ClipboardHistory,
+        scope: ClipboardClearScope,
+    ) -> bool {
         let Self::ListPanel {
             kind: ListKind::Clipboard,
             prompt,
@@ -2666,23 +2737,44 @@ impl SystemUiState {
         else {
             return false;
         };
-        if count == 0 || prompt.is_some() {
+        if history.is_empty() || prompt.is_some() {
             return false;
         }
+        let count = history.len();
+        let pinned = history.pinned_count();
+        if scope == ClipboardClearScope::Unpinned {
+            // Never turn the preserve-pins shortcut into a full clear.
+            if pinned == 0 {
+                *message = "No pins to keep. Ctrl+Del clears all history.".into();
+                return false;
+            }
+            if pinned == count {
+                *message = "All copies are pinned.".into();
+                return false;
+            }
+        }
         message.clear();
-        *prompt = Some(PromptKind::ClearClipboard { count });
+        *prompt = Some(PromptKind::ClearClipboard {
+            count,
+            pinned,
+            scope,
+        });
         true
     }
 
     pub fn clipboard_clear_pending(&self) -> bool {
-        matches!(
-            self,
+        self.clipboard_clear_scope().is_some()
+    }
+
+    pub(crate) fn clipboard_clear_scope(&self) -> Option<ClipboardClearScope> {
+        match self {
             Self::ListPanel {
                 kind: ListKind::Clipboard,
-                prompt: Some(PromptKind::ClearClipboard { .. }),
+                prompt: Some(PromptKind::ClearClipboard { scope, .. }),
                 ..
-            }
-        )
+            } => Some(*scope),
+            _ => None,
+        }
     }
 
     /// Return to the same query and selection without losing any history.
@@ -5933,7 +6025,7 @@ impl SystemUiState {
                     hint: if restore_targets.is_some() {
                         "Click/Enter  restore    ↑/↓  select    Esc  cancel".into()
                     } else if matches!(mode, Some(QueryMode::Windows(_))) {
-                        "Enter  focus    title:  class:  instance:    Esc  close".into()
+                        "Enter focus   title: class: instance: tag: screen: is:   Esc close".into()
                     } else {
                         "Enter  open    /  windows    >  command    Esc  close"
                             .into()
@@ -6161,10 +6253,19 @@ impl SystemUiState {
                                 None => format!("\u{f293}  Allow '{device}' to pair?"),
                             });
                         }
-                        PromptKind::ClearClipboard { count } => {
-                            items.push(format!(
-                                "\u{f071}  Clear all {count} history entries?"
-                            ));
+                        PromptKind::ClearClipboard { count, pinned, scope } => {
+                            items.push(match scope {
+                                ClipboardClearScope::Unpinned => format!(
+                                    "\u{f071}  Clear all {} unpinned across history? Keep {pinned} pinned.",
+                                    count - pinned
+                                ),
+                                ClipboardClearScope::All if *pinned > 0 => format!(
+                                    "\u{f071}  Clear all {count} history entries, including {pinned} pinned?"
+                                ),
+                                ClipboardClearScope::All => format!(
+                                    "\u{f071}  Clear all {count} history entries?"
+                                ),
+                            });
                         }
                     }
                     if let Some(icons) = &mut icons {
@@ -8134,7 +8235,7 @@ mod tests {
         let before = panel.overlay_parts();
         assert_eq!(before.scroll.as_ref().unwrap().total, 20);
         assert_eq!(before.scroll.as_ref().unwrap().visible, 14);
-        assert!(panel.request_clipboard_clear(history.len()));
+        assert!(panel.request_clipboard_clear(&history, ClipboardClearScope::All));
 
         for position in [0.0, 0.5, 1.0] {
             assert!(!panel.seek_scroll(position));
@@ -9210,6 +9311,13 @@ mod tests {
         assert_eq!(panel.overlay_parts().query.as_deref(), Some(""));
         assert!(panel.overlay_parts().hint.contains("type  filter"));
         assert!(panel.overlay_parts().hint.contains("Ctrl+P"));
+        assert!(
+            panel
+                .overlay_parts()
+                .hint
+                .contains("Ctrl+Shift+Del keep pins")
+        );
+        assert!(panel.overlay_parts().hint.contains("Ctrl+Del clear all"));
         // A Wi-Fi picker without a passphrase prompt has no query bar.
         assert_eq!(SystemUiState::wifi_picker("").overlay_parts().query, None);
 
@@ -12387,6 +12495,7 @@ Keywords=action-only;
             class: class.into(),
             instance: class.to_lowercase(),
             tag: Some(0),
+            tag_mask: 1,
             monitor: 0,
             visible: true,
             on_selected_monitor: true,
@@ -12433,6 +12542,68 @@ Keywords=action-only;
         }
         assert!(state.computed_result().is_none());
         assert!(state.selected_launch().is_none());
+    }
+
+    #[test]
+    fn live_window_filters_hold_identity_when_properties_change() {
+        let mut first = test_window("Report 1", "Editor");
+        let mut second = test_window("Report 2", "Editor");
+        second.id = 75;
+        let mut state = launcher_with_windows(&[], &[first.clone(), second.clone()], "");
+        for ch in "/title:report class:editor instance:edit".chars() {
+            state.push_char(ch);
+        }
+        state.move_selection(1);
+        assert_eq!(state.selected_window(), Some(second.id));
+        first.class = "Browser".into();
+        assert!(state.update_launcher_window(0, first.clone()));
+        assert_eq!(state.selected_window(), Some(second.id));
+        assert_eq!(state.overlay_parts().selected, Some(0));
+        second.title = "Report 2 — saved".into();
+        assert!(state.update_launcher_window(1, second.clone()));
+        assert!(state.overlay_parts().items[0].contains("saved"));
+        assert!(!state.update_launcher_window(1, first.clone()));
+        first.class = "Editor".into();
+        assert!(state.update_launcher_window(0, first));
+        assert_eq!(state.overlay_parts().selected, Some(1));
+        second.instance = "other".into();
+        assert!(state.update_launcher_window(1, second.clone()));
+        assert_eq!(state.overlay_parts().items.len(), 1);
+        assert_eq!(state.selected_window(), None);
+        second.instance = "editor".into();
+        assert!(state.update_launcher_window(1, second));
+        assert_eq!(state.overlay_parts().selected, None);
+        state.move_selection(1);
+        assert!(state.selected_window().is_some());
+    }
+
+    #[test]
+    fn live_window_updates_can_enter_restore_and_mixed_search_without_stealing_selection() {
+        let mut keys = slotmap::SlotMap::<crate::core::models::ClientKey, ()>::with_key();
+        let key = keys.insert(());
+        let mut window = test_window("Notes", "Editor");
+        window.minimized = true;
+        window.client_key = Some(key);
+        let mut restore =
+            SystemUiState::open_restore_preview(vec![window.clone()], vec![(window.id, key)]);
+        let mut mixed =
+            launcher_with_windows(&[("report", false)], std::slice::from_ref(&window), "");
+        for ch in "report".chars() {
+            restore.push_char(ch);
+            mixed.push_char(ch);
+        }
+        assert_eq!(restore.restore_preview_target(), Some(None));
+        assert!(mixed.selected_launch().is_some());
+        window.title = "Report".into();
+        assert!(restore.update_launcher_window(0, window.clone()));
+        assert_eq!(restore.restore_preview_target(), Some(Some(key)));
+        assert!(mixed.update_launcher_window(0, window.clone()));
+        assert!(mixed.overlay_parts().items[0].contains("Report"));
+        assert!(mixed.selected_launch().is_some());
+        window.client_key = Some(keys.insert(()));
+        window.title = "Reused".into();
+        assert!(!restore.update_launcher_window(0, window));
+        assert_eq!(restore.restore_preview_target(), Some(Some(key)));
     }
 
     #[test]

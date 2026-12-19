@@ -331,9 +331,8 @@ impl Jwm {
         self.remote_resize_grants.retain_live(|_| false);
         self.features.monitor_lock.lock(target, rect);
 
-        // Expose, the tag overview and the window switcher all take a
-        // snapshot. Drop the affected UI instead of retaining previews or
-        // window titles from the newly locked output.
+        // Retire any snapshots that can still expose previews or window
+        // titles from the newly locked output.
         self.leave_modes_showing_locked_windows(backend);
 
         // A panel drawn on the monitor going dark would end up under the
@@ -472,6 +471,19 @@ impl Jwm {
     fn leave_modes_showing_locked_windows(&mut self, backend: &mut dyn Backend) {
         // Both the switcher and the tags grid include other outputs.
         self.cancel_window_switcher(backend);
+        // A launcher query can reveal rows that were filtered out when the
+        // lock arrived. Check both the cached destination and the owner of
+        // a minimized scratchpad, which may be on a different output.
+        if let super::system_ui::SystemUiState::Launcher { windows, .. } = &self.features.system_ui
+            && windows.iter().any(|window| {
+                self.monitor_is_locked(window.monitor)
+                    || window
+                        .client_key
+                        .is_some_and(|key| self.client_is_on_locked_monitor(key))
+            })
+        {
+            self.close_system_ui(backend);
+        }
         if self.features.system_ui.is_tags_overview() {
             self.cancel_tags_overview(backend);
         }
@@ -936,6 +948,33 @@ mod tests {
             Some(1),
             "the shade still goes up"
         );
+    }
+
+    #[test]
+    fn locking_an_output_retires_only_launchers_with_affected_snapshots() {
+        use crate::jwm::features::SystemUiState;
+
+        for restore in [false, true] {
+            for output in [0, 1] {
+                let mut backend = LockSpyBackend::new();
+                let mut jwm = jwm_on_two_monitors(&mut backend);
+                jwm.state.sel_mon = Some(jwm.state.monitor_order[0]);
+                let key = client_on(&mut jwm, 0x729, output);
+                jwm.state.clients[key].state.is_hidden = restore;
+                jwm.attach_to_monitor(key, jwm.state.monitor_order[output]);
+                let windows = jwm.launcher_window_snapshot();
+                assert_eq!(windows.len(), 1);
+                jwm.features.system_ui = if restore {
+                    SystemUiState::open_restore_preview(windows, vec![(0x729, key)])
+                } else {
+                    SystemUiState::open_launcher(Default::default(), windows, false)
+                };
+                // A filter must not keep a hidden title available for later.
+                jwm.features.system_ui.push_char('z');
+                jwm.lock_monitor(&mut backend, &WMArgEnum::Int(1)).unwrap();
+                assert_eq!(jwm.features.system_ui.is_active(), output == 0);
+            }
+        }
     }
 
     #[test]

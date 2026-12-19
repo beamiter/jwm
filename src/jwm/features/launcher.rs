@@ -436,6 +436,8 @@ pub struct WindowEntry {
     /// Zero-based tag index; `None` for a sticky window, which is on all of
     /// them.
     pub tag: Option<usize>,
+    /// Every matching workspace, including all configured tags for a sticky window.
+    pub(crate) tag_mask: u32,
     /// The monitor that revealing this window would land on.
     pub monitor: i32,
     /// Showing on its own monitor: on one of that monitor's active tags, and
@@ -739,26 +741,49 @@ enum WindowFilter<'a> {
     Title(&'a str),
     Class(&'a str),
     Instance(&'a str),
+    Tag(u32),
+    Screen(i32),
+    OnSelectedScreen(bool),
+    Visible(bool),
+    Minimized,
+    Sticky,
+    Invalid,
 }
 
 impl<'a> WindowFilter<'a> {
     fn parse(term: &'a str) -> Option<Self> {
         let (key, value) = term.split_once([':', '：'])?;
-        match key {
-            "title" | "标题" => Some(Self::Title(value)),
-            "class" | "类名" => Some(Self::Class(value)),
-            "instance" | "实例" => Some(Self::Instance(value)),
-            _ => None,
-        }
-    }
-
-    fn matches(&self, [title, class, instance]: &[String; 3]) -> bool {
-        let (field, value) = match *self {
-            Self::Title(value) => (title, value),
-            Self::Class(value) => (class, value),
-            Self::Instance(value) => (instance, value),
+        let number = || {
+            if value.bytes().all(|b| b.is_ascii_digit()) {
+                value.parse::<u32>().ok()
+            } else {
+                None
+            }
         };
-        !value.is_empty() && field.contains(value)
+        Some(match key {
+            "title" | "标题" => Self::Title(value),
+            "class" | "类名" => Self::Class(value),
+            "instance" | "实例" => Self::Instance(value),
+            "tag" | "标签" | "工作区" => match number() {
+                Some(n @ 1..=31) => Self::Tag(1 << (n - 1)),
+                _ => Self::Invalid,
+            },
+            "screen" | "屏幕" => match value {
+                "current" | "当前" => Self::OnSelectedScreen(true),
+                "other" | "其他" => Self::OnSelectedScreen(false),
+                _ => number()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .map_or(Self::Invalid, Self::Screen),
+            },
+            "is" | "状态" => match value {
+                "visible" | "可见" => Self::Visible(true),
+                "hidden" | "隐藏" => Self::Visible(false),
+                "minimized" | "minimised" | "最小化" => Self::Minimized,
+                "sticky" | "粘滞" | "黏滞" => Self::Sticky,
+                _ => Self::Invalid,
+            },
+            _ => return None,
+        })
     }
 }
 
@@ -878,11 +903,31 @@ impl<'a> SearchQuery<'a> {
         entry: &WindowEntry,
         filters: &[WindowFilter<'_>],
     ) -> Option<MatchScore> {
-        let fields = [&entry.title, &entry.class, &entry.instance].map(|s| s.to_lowercase());
-        if !filters.iter().all(|filter| filter.matches(&fields)) {
+        // Location-only searches do not need to allocate or fold window titles.
+        let cached = std::cell::OnceCell::new();
+        let fields = || {
+            cached.get_or_init(|| {
+                [&entry.title, &entry.class, &entry.instance].map(|s| s.to_lowercase())
+            })
+        };
+        if !filters.iter().all(|filter| match *filter {
+            WindowFilter::Title(s) => !s.is_empty() && fields()[0].contains(s),
+            WindowFilter::Class(s) => !s.is_empty() && fields()[1].contains(s),
+            WindowFilter::Instance(s) => !s.is_empty() && fields()[2].contains(s),
+            WindowFilter::Tag(bit) => entry.tag_mask & bit != 0,
+            WindowFilter::Screen(n) => entry.monitor == n,
+            WindowFilter::OnSelectedScreen(here) => entry.on_selected_monitor == here,
+            WindowFilter::Visible(visible) => entry.visible == visible,
+            WindowFilter::Minimized => entry.minimized,
+            WindowFilter::Sticky => entry.tag.is_none() && entry.tag_mask != 0,
+            WindowFilter::Invalid => false,
+        }) {
             return None;
         }
-        self.score(fields.iter().map(String::as_str), &[])
+        if self.phrase.is_empty() {
+            return Some(MatchScore::Subsequence(0));
+        }
+        self.score(fields().iter().map(String::as_str), &[])
     }
 
     fn app_score(&self, entry: &AppCandidate<'_>) -> Option<MatchScore> {
@@ -1415,14 +1460,25 @@ impl Parser {
 // The window manager's half
 // -------------------------------------------------------------------------
 
+/// A terminal can update its title several times a second. In a mixed
+/// application search, only a change in score can affect the merged ranking.
+pub(super) fn mixed_window_score_changed(
+    needle: &str,
+    before: &WindowEntry,
+    after: &WindowEntry,
+) -> bool {
+    let query = SearchQuery::new(needle);
+    query.window_score(before, &[]) != query.window_score(after, &[])
+}
+
 impl crate::jwm::Jwm {
     /// Flatten the open windows for the launcher, most-recently-focused first
     /// on the monitor the user is looking at.
     ///
-    /// Membership and ordering are captured on open. Tag and monitor moves
-    /// can update a listed window's location without reranking the results.
+    /// Capture membership and MRU order on open. Property changes keep
+    /// these identities in place while updating the displayed matches.
     pub(crate) fn launcher_window_snapshot(&self) -> Vec<WindowEntry> {
-        let tag_count = crate::config::CONFIG.load().tags_length();
+        let tag_mask = crate::config::CONFIG.load().tagmask();
         let mut ordered: Vec<MonitorKey> = Vec::new();
         // The monitor in front of the user first, so its windows rank ahead
         // of the ones on the other screen.
@@ -1443,7 +1499,7 @@ impl crate::jwm::Jwm {
             entries.extend(
                 stack
                     .iter()
-                    .filter_map(|&key| self.launcher_window_entry(key, tag_count)),
+                    .filter_map(|&key| self.launcher_window_entry(key, tag_mask, None)),
             );
         }
         entries
@@ -1452,7 +1508,8 @@ impl crate::jwm::Jwm {
     fn launcher_window_entry(
         &self,
         client_key: ClientKey,
-        tag_count: usize,
+        all_tags: u32,
+        previous_location: Option<&WindowEntry>,
     ) -> Option<WindowEntry> {
         let client = self.state.clients.get(client_key)?;
         let monitor_key = client.mon?;
@@ -1467,11 +1524,13 @@ impl crate::jwm::Jwm {
         {
             return None;
         }
-        let tag = if client.state.is_sticky {
-            None
+        let tag_mask = if client.state.is_sticky {
+            all_tags
         } else {
-            (0..tag_count).find(|index| client.state.tags & (1 << index) != 0)
+            client.state.tags & all_tags
         };
+        let tag =
+            (!client.state.is_sticky && tag_mask != 0).then(|| tag_mask.trailing_zeros() as usize);
         // A minimized scratchpad opens on the current monitor rather than
         // its saved Dock placement. The source still determines ordering.
         let reveal_destination =
@@ -1483,6 +1542,21 @@ impl crate::jwm::Jwm {
             };
         let (reveal_monitor, reveal_monitor_num) =
             reveal_destination.unwrap_or((monitor_key, monitor.num));
+        let visible = !client.state.is_hidden
+            && (client.state.is_sticky || client.state.tags & monitor.get_active_tags() != 0);
+        let on_selected_monitor = Some(reveal_monitor) == self.state.sel_mon;
+        // A bar update can accompany a title change. Only copy strings for
+        // actual location changes here. Property events handle the title.
+        if previous_location.is_some_and(|old| {
+            old.tag == tag
+                && old.tag_mask == tag_mask
+                && old.monitor == reveal_monitor_num
+                && old.visible == visible
+                && old.on_selected_monitor == on_selected_monitor
+                && old.minimized == client.state.is_hidden
+        }) {
+            return None;
+        }
         Some(WindowEntry {
             id: client.win.raw(),
             client_key: Some(client_key),
@@ -1490,23 +1564,20 @@ impl crate::jwm::Jwm {
             class: client.class.clone(),
             instance: client.instance.clone(),
             tag,
+            tag_mask,
             monitor: reveal_monitor_num,
-            visible: !client.state.is_hidden
-                && (client.state.is_sticky || client.state.tags & monitor.get_active_tags() != 0),
-            on_selected_monitor: Some(reveal_monitor) == self.state.sel_mon,
+            visible,
+            on_selected_monitor,
             minimized: client.state.is_hidden,
         })
     }
 
+    /// Re-read a single candidate on retag, move, title or class events.
+    /// Only a matching client generation may refresh the original row.
     pub(crate) fn refresh_launcher_window_location(&mut self, client_key: ClientKey) {
         use super::system_ui::SystemUiState;
 
-        let SystemUiState::Launcher {
-            windows,
-            restore_targets: None,
-            ..
-        } = &self.features.system_ui
-        else {
+        let SystemUiState::Launcher { windows, .. } = &self.features.system_ui else {
             return;
         };
         let Some(index) = windows
@@ -1515,36 +1586,36 @@ impl crate::jwm::Jwm {
         else {
             return;
         };
-        let tag_count = crate::config::CONFIG.load().tags_length();
-        let Some(location) = self.launcher_window_entry(client_key, tag_count) else {
+        let tag_mask = crate::config::CONFIG.load().tagmask();
+        let Some(updated) = self.launcher_window_entry(client_key, tag_mask, None) else {
             return;
         };
-        let SystemUiState::Launcher { windows, .. } = &mut self.features.system_ui else {
+        if self
+            .features
+            .system_ui
+            .update_launcher_window(index, updated)
+        {
+            self.mark_system_ui_dirty();
+        }
+    }
+
+    /// A view or monitor switch can change several matches at once. Update
+    /// the snapshot in place and rank once, preserving the highlighted ID.
+    pub(crate) fn refresh_launcher_locations(&mut self) {
+        let super::system_ui::SystemUiState::Launcher { windows, .. } = &self.features.system_ui
+        else {
             return;
         };
-        let window = &mut windows[index];
-        let previous = (
-            window.tag,
-            window.monitor,
-            window.visible,
-            window.on_selected_monitor,
-            window.minimized,
-        );
-        let updated = (
-            location.tag,
-            location.monitor,
-            location.visible,
-            location.on_selected_monitor,
-            location.minimized,
-        );
-        if previous != updated {
-            (
-                window.tag,
-                window.monitor,
-                window.visible,
-                window.on_selected_monitor,
-                window.minimized,
-            ) = updated;
+        let mask = crate::config::CONFIG.load().tagmask();
+        let changes: Vec<_> = windows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, old)| {
+                let updated = self.launcher_window_entry(old.client_key?, mask, Some(old))?;
+                Some((index, updated))
+            })
+            .collect();
+        if !changes.is_empty() && self.features.system_ui.update_launcher_windows(changes) {
             self.mark_system_ui_dirty();
         }
     }
@@ -2023,6 +2094,7 @@ mod tests {
             class: class.into(),
             instance: class.to_lowercase(),
             tag: Some(0),
+            tag_mask: 1,
             monitor: 0,
             visible: true,
             on_selected_monitor: true,
@@ -2288,6 +2360,76 @@ mod tests {
                 rank_rows(&parse_query(query), &apps, &windows).is_empty(),
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn window_location_filters_match_all_tags_and_the_reveal_screen() {
+        let windows = [
+            WindowEntry {
+                tag_mask: 0b101,
+                ..window(1, "Work", "Editor")
+            },
+            WindowEntry {
+                monitor: 4,
+                on_selected_monitor: false,
+                tag: Some(2),
+                tag_mask: 0b100,
+                visible: false,
+                minimized: true,
+                ..window(2, "Work", "Browser")
+            },
+            WindowEntry {
+                tag: None,
+                tag_mask: 0b111,
+                ..window(3, "Notes", "Sticky")
+            },
+            WindowEntry {
+                visible: false,
+                tag_mask: 0b010,
+                tag: Some(1),
+                ..window(4, "Off tag", "Browser")
+            },
+        ];
+        let results = |q| rank_rows(&parse_query(q), &[], &windows);
+        use LauncherRow::Window;
+        assert_eq!(results("/tag:3"), [Window(0), Window(1), Window(2)]);
+        assert_eq!(results("/tag:1 tag:3 is:visible"), [Window(0), Window(2)]);
+        assert_eq!(
+            results("窗口：屏幕：其他 工作区：3 状态：最小化"),
+            [Window(1)]
+        );
+        assert_eq!(
+            results("/screen:4 is:minimized class:brow work"),
+            [Window(1)]
+        );
+        assert_eq!(results("/is:hidden"), [Window(1), Window(3)]);
+        assert_eq!(results("/screen:current is:hidden"), [Window(3)]);
+        assert_eq!(results("/screen:0 is:sticky"), [Window(2)]);
+        assert_eq!(results("窗口:屏幕:当前 标签:3 标题:Work"), [Window(0)]);
+        for q in [
+            "/tag:0",
+            "/tag:32",
+            "/tag:999999999999999",
+            "/tag:4",
+            "/screen:-1",
+            "/screen:",
+            "/is:no",
+            "/is:minimized is:visible",
+        ] {
+            assert!(results(q).is_empty(), "{q}");
+        }
+    }
+
+    #[test]
+    fn window_location_shortcuts_are_literal_outside_window_search() {
+        let windows = [window(1, "screen:4", "Editor")];
+        assert!(rank_rows(&parse_query("/screen:4"), &[], &windows).is_empty());
+        for mode in [
+            parse_query("screen:4"),
+            QueryMode::Restore("screen:4".into()),
+        ] {
+            assert_eq!(rank_rows(&mode, &[], &windows), [LauncherRow::Window(0)]);
         }
     }
 

@@ -119,6 +119,8 @@ pub(super) enum RefreshSource<'a> {
     Edit,
     Catalog(&'a [LaunchEntry]),
     Sessions(&'a [AgentEntry]),
+    // Existing row indices remain stable when an entry changes in place.
+    Windows,
 }
 
 impl SystemUiState {
@@ -168,7 +170,8 @@ impl SystemUiState {
         };
         // A background refresh must not turn a highlighted search result
         // into an implicit command just because a program appeared.
-        if editing || (previous.is_none() && !inactive) {
+        if editing || (previous.is_none() && !inactive && !matches!(source, RefreshSource::Windows))
+        {
             let was_command = inline.is_some();
             *inline = LauncherInline::resolve(&mode, query, entries, *indexing);
             if was_command && !editing && inline.is_none() {

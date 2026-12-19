@@ -26,6 +26,7 @@ searches the complete catalog, and `apps:` lists both sources.
 | `apps: studio visual` or `应用：studio visual` | Applications only, even if the first word names an executable |
 | `/github firefox`, `windows: github firefox` or `窗口：github firefox` | Open windows matching both terms |
 | `/class:firefox title:项目` or `窗口：类名：Firefox 标题：项目` | Firefox windows with 项目 in the title |
+| `/screen:other tag:3 is:minimized` or `窗口：屏幕：其他 工作区：3 状态：最小化` | Minimized windows on workspace 3 that would open on another screen |
 | `settings: remote desktop` or `设置：远控` | Shell Hub controls |
 | `settings: motion` or `设置：字体 18` | [Appearance](ui-theme.md#appearance-settings) with the filter already applied |
 | `sessions: project` or `会话：project` | Registered agent sessions |
@@ -256,6 +257,29 @@ case-insensitive substrings and can be combined or repeated. For example,
 A field with no value has no results. Other words use the usual ranking.
 The separate restore picker and ordinary application searches treat these
 prefixes as text.
+
+### Find a window by location or state
+
+Use these filters with the text fields above. For instance,
+`/screen:current is:visible class:editor` finds editors already showing
+on the current display. Every condition must match.
+
+| Filter | Meaning |
+| --- | --- |
+| `screen:0`, `screen:current`, `screen:other` | Destination screen by JWM monitor number, selected screen or any other screen. Chinese forms include `屏幕：0`, `屏幕：当前` and `屏幕：其他`. |
+| `tag:3`, `标签：3`, `工作区：3` | One-based workspace number. A window on more than one tag matches each of them. Sticky windows match every configured tag. |
+| `is:visible`, `状态：可见` | Showing on an active tag of its own screen, including another screen. |
+| `is:hidden`, `状态：隐藏` | Minimized or on an inactive tag. |
+| `is:minimized`, `状态：最小化` | Minimized windows only. |
+| `is:sticky`, `状态：粘滞` | Windows set to appear on every tag. |
+
+The launcher takes its window list when it opens. Existing rows update
+when a window changes title, class, instance, workspace, screen or visibility.
+Switching screens also updates `screen:current` and `screen:other`.
+If the highlighted window stops matching, choose a result again before
+pressing Enter. A click during a pending refresh shows the updated list
+first. Locking a screen closes any launcher or restore panel containing
+its windows, even when a search hides those rows.
 
 ### How the two kinds are ordered
 

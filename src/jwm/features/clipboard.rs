@@ -90,6 +90,13 @@ struct StoredCopy {
     payload: ClipboardEntry,
 }
 
+/// Clearing always applies to the full history, independent of the picker filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardClearScope {
+    All,
+    Unpinned,
+}
+
 /// Bounded clipboard history, newest first, even when the picker groups pins.
 #[derive(Debug, Default)]
 pub struct ClipboardHistory {
@@ -252,6 +259,16 @@ impl ClipboardHistory {
         let count = self.entries.len();
         self.entries.clear();
         count
+    }
+
+    pub(super) fn pinned_count(&self) -> usize {
+        self.entries.iter().filter(|entry| entry.pinned).count()
+    }
+
+    fn clear_unpinned(&mut self) -> usize {
+        let before = self.len();
+        self.entries.retain(|entry| entry.pinned);
+        before - self.len()
     }
 
     #[must_use]
@@ -582,12 +599,29 @@ impl crate::jwm::Jwm {
 
     /// Drop the whole history.
     pub(crate) fn clear_clipboard_history(&mut self) -> usize {
-        let cleared = self.features.clipboard.clear();
+        self.clear_clipboard_with_scope(ClipboardClearScope::All)
+    }
+
+    pub(crate) fn clear_clipboard_with_scope(&mut self, scope: ClipboardClearScope) -> usize {
+        let cleared = match scope {
+            ClipboardClearScope::All => self.features.clipboard.clear(),
+            ClipboardClearScope::Unpinned => self.features.clipboard.clear_unpinned(),
+        };
+        if cleared > 0 && self.features.system_ui.is_clipboard_picker() {
+            // The old scroll anchor may be among the removed entries.
+            self.features.system_ui.resume_keyboard_viewport();
+        }
         self.refresh_open_clipboard_picker();
         if cleared > 0 {
+            let remaining = self.features.clipboard.len();
+            if scope == ClipboardClearScope::Unpinned {
+                self.features.system_ui.set_clipboard_message(format!(
+                    "Cleared {cleared} unpinned · Kept {remaining} pinned"
+                ));
+            }
             self.broadcast_ipc_event(
                 "clipboard/changed",
-                serde_json::json!({ "count": 0, "cleared": cleared }),
+                serde_json::json!({ "count": remaining, "cleared": cleared }),
             );
             self.refresh_open_control_center();
         }
@@ -716,6 +750,35 @@ mod tests {
         assert!(history.record("item 0", 1));
         assert!(!history.entries[0].pinned);
         assert_ne!(history.entries[0].id, id);
+    }
+
+    #[test]
+    fn clearing_unpinned_preserves_text_and_image_identity_order_and_payloads() {
+        let mut history = ClipboardHistory::new();
+        let png = sample_png(100, 90, 10);
+        history.record("old unpinned", 1);
+        history.record_png(&png, 2);
+        history.toggle_pin(0).unwrap();
+        history.record("middle unpinned", 3);
+        history.record("keep", 4);
+        history.toggle_pin(0).unwrap();
+        history.record("new unpinned", 5);
+        let ids: Vec<_> = history
+            .entries
+            .iter()
+            .filter(|e| e.pinned)
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(history.clear_unpinned(), 3);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.pinned_count(), 2);
+        assert!(history.entries.iter().map(|e| e.id).eq(ids));
+        assert!(
+            matches!(history.get(0), Some(ClipboardEntry::Text { text, .. }) if text == "keep")
+        );
+        assert!(matches!(history.get(1), Some(ClipboardEntry::Png { bytes, .. }) if bytes == &png));
+        assert_eq!(history.clear_unpinned(), 0);
+        assert_eq!(history.clear(), 2);
     }
 
     #[test]

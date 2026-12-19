@@ -171,6 +171,7 @@ pub(crate) fn switcher_row(entry: &SwitcherEntry) -> String {
         class: entry.class.clone(),
         instance: String::new(),
         tag: None,
+        tag_mask: 0,
         monitor: entry.monitor,
         visible: !entry.minimized,
         on_selected_monitor: entry.on_selected_monitor,

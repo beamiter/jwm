@@ -18,6 +18,7 @@ use crate::core::maximize::{
 };
 use crate::core::models::ClientKey;
 use crate::core::types::Rect;
+use crate::jwm::features::clipboard::ClipboardClearScope;
 use crate::jwm::features::expose_plan;
 use crate::jwm::features::screenshot::{
     ScreenshotAnnotation, ScreenshotTool, ToolbarCommand, marker_ink,
@@ -3360,7 +3361,7 @@ impl Jwm {
                 self.sync_system_ui(backend);
                 return Ok(());
             }
-            if self.features.system_ui.clipboard_clear_pending() {
+            if let Some(scope) = self.features.system_ui.clipboard_clear_scope() {
                 // This question owns input until answered; an auto-repeat or
                 // a second Ctrl+Delete cannot confirm a destructive action.
                 if keysym == keys::KEY_Escape {
@@ -3368,7 +3369,7 @@ impl Jwm {
                     self.sync_system_ui(backend);
                 } else if keysym == keys::KEY_Return && clean_state.is_empty() && !repeat {
                     self.features.system_ui.cancel_clipboard_clear();
-                    self.clear_clipboard_history();
+                    self.clear_clipboard_with_scope(scope);
                     self.sync_system_ui(backend);
                 }
                 return Ok(());
@@ -3560,11 +3561,19 @@ impl Jwm {
                     if !repeat {
                         self.toggle_clipboard_pin(backend);
                     }
-                } else if keysym == keys::KEY_Delete && clean_state == Mods::CONTROL {
+                } else if keysym == keys::KEY_Delete
+                    && (clean_state == Mods::CONTROL
+                        || clean_state == (Mods::CONTROL | Mods::SHIFT))
+                {
                     if !repeat {
+                        let scope = if clean_state.contains(Mods::SHIFT) {
+                            ClipboardClearScope::Unpinned
+                        } else {
+                            ClipboardClearScope::All
+                        };
                         self.features
                             .system_ui
-                            .request_clipboard_clear(self.features.clipboard.len());
+                            .request_clipboard_clear(&self.features.clipboard, scope);
                     }
                     self.sync_system_ui(backend);
                 } else if keysym == keys::KEY_Delete && plain {
@@ -5341,7 +5350,7 @@ impl Jwm {
 #[cfg(test)]
 mod tests {
     use super::eva_doctor_argv;
-    use super::{LockEscape, choose_system_ui_viewport, lock_escape};
+    use super::{ClipboardClearScope, LockEscape, choose_system_ui_viewport, lock_escape};
     use crate::Jwm;
     use crate::backend::api::{
         Backend, BackendDiagnostics, Capabilities, CloseResult, ColorAllocator,
@@ -6979,7 +6988,11 @@ mod tests {
             .unwrap();
         assert_eq!(jwm.features.system_ui.clipboard_query(), Some("cd "));
         assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(1));
-        assert!(jwm.features.system_ui.request_clipboard_clear(3));
+        assert!(
+            jwm.features
+                .system_ui
+                .request_clipboard_clear(&jwm.features.clipboard, ClipboardClearScope::All)
+        );
         input.select(keys::KEY_u);
         jwm.on_key_press_internal(&mut backend, 1, Mods::CONTROL.bits())
             .unwrap();
@@ -7076,6 +7089,99 @@ mod tests {
             Some(crate::jwm::features::ClipboardEntry::Text { text, .. }) if text == "cd documents"
         ));
         assert_eq!(jwm.features.system_ui.clipboard_query(), Some("cd "));
+    }
+
+    #[test]
+    fn clipboard_keep_pins_confirms_the_full_scope_and_preserves_the_filter() {
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        let mut press = |jwm: &mut Jwm, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, mods, repeat);
+        };
+        let keep = Mods::CONTROL | Mods::SHIFT;
+        press(&mut jwm, keys::KEY_c, Mods::empty(), false);
+        press(&mut jwm, keys::KEY_p, Mods::CONTROL, false);
+        let selected = jwm.features.system_ui.selected_clipboard().unwrap();
+        let pinned = jwm.features.clipboard.get(selected).unwrap().clone();
+        press(&mut jwm, keys::KEY_Delete, keep, true);
+        assert!(!jwm.features.system_ui.clipboard_clear_pending());
+        press(&mut jwm, keys::KEY_Delete, keep, false);
+        let parts = jwm.features.system_ui.overlay_parts();
+        assert!(
+            parts
+                .items
+                .iter()
+                .any(|s| s.contains("2 unpinned") && s.contains("Keep 1 pinned"))
+        );
+        assert!(parts.hint.contains("clear unpinned only"));
+        assert!(parts.selected.is_none());
+        // The second shortcut cannot change the armed scope.
+        press(&mut jwm, keys::KEY_Delete, Mods::CONTROL, false);
+        press(&mut jwm, keys::KEY_Return, Mods::SHIFT, false);
+        press(&mut jwm, keys::KEY_Return, Mods::empty(), true);
+        assert_eq!(jwm.features.clipboard.len(), 3);
+        press(&mut jwm, keys::KEY_Return, Mods::empty(), false);
+        assert_eq!(jwm.features.clipboard.len(), 1);
+        assert_eq!(jwm.features.clipboard.get(0), Some(&pinned));
+        assert!(
+            jwm.features
+                .system_ui
+                .overlay_parts()
+                .items
+                .iter()
+                .any(|s| s.contains("Cleared 2 unpinned · Kept 1 pinned"))
+        );
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(0));
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("c"));
+        assert!(jwm.features.system_ui.is_clipboard_picker());
+        press(&mut jwm, keys::KEY_Delete, keep, false);
+        assert!(!jwm.features.system_ui.clipboard_clear_pending());
+        assert_eq!(jwm.features.clipboard.len(), 1);
+        press(&mut jwm, keys::KEY_Delete, Mods::CONTROL, false);
+        assert!(
+            jwm.features
+                .system_ui
+                .overlay_parts()
+                .items
+                .iter()
+                .any(|s| s.contains("including 1 pinned"))
+        );
+        press(&mut jwm, keys::KEY_Return, Mods::empty(), false);
+        assert!(jwm.features.clipboard.is_empty());
+    }
+
+    #[test]
+    fn clipboard_keep_pins_cancels_after_a_hidden_copy_arrives() {
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_p,
+            Mods::CONTROL,
+            false,
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_z,
+            Mods::empty(),
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), None);
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Delete,
+            Mods::CONTROL | Mods::SHIFT,
+            false,
+        );
+        assert!(jwm.features.system_ui.clipboard_clear_pending());
+        assert!(jwm.features.clipboard.record("incoming", 4));
+        jwm.on_clipboard_history_changed();
+        assert!(!jwm.features.system_ui.clipboard_clear_pending());
+        assert_eq!(jwm.features.clipboard.len(), 4);
     }
 
     #[test]
@@ -7954,6 +8060,7 @@ mod tests {
                 class: "app".into(),
                 instance: "app".into(),
                 tag: Some(0),
+                tag_mask: 1,
                 monitor: 0,
                 visible: false,
                 on_selected_monitor: true,
