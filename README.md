@@ -57,8 +57,9 @@ not a new tiling paradigm and not a feature-count race.
 - Authenticated JWM-to-JWM remote viewing and XTEST control over SSH, a
   trusted LAN or a [self-hosted Internet relay](docs/remote-control.md#internet-relay)
   through `jwm-remote` (x11rb and xcb sessions).
-- [Phone browser remote](docs/remote-control.md#phone-browser) for a trusted
-  Wi-Fi network, with a one-time PIN and optional touch and keyboard control.
+- [Phone browser remote](docs/remote-control.md#phone-browser) over a trusted
+  LAN or your own [Internet relay](docs/remote-control.md#phone-relay),
+  with a one-time PIN and optional touch and keyboard control.
 - Read-only startup health checks, semantic configuration diagnostics, and
   privacy-aware support bundles.
 
@@ -496,9 +497,18 @@ On the X11 desktop, run the following on a trusted LAN.
 jwm-remote phone --allow-lan --allow-input
 ```
 
-Scan the terminal QR code with a phone, verify the HTTPS certificate and
-enter the eight-digit PIN. Omit `--allow-input` for viewing only. Press
-**Ctrl+C** to stop. [Pairing and gestures](docs/remote-control.md#phone-browser)
+For mobile data or a different Wi-Fi network, [enable the phone port on
+your relay](docs/remote-control.md#phone-relay), then run this on the X11
+desktop with your relay's address, ID and private access key.
+
+```bash
+jwm-remote phone --relay home@relay.example.org:48221 --relay-key-file relay.key --allow-input
+```
+
+Scan the desktop terminal QR code, verify the HTTPS certificate and
+enter the eight-digit PIN. Keep the relay key off the phone. Omit
+`--allow-input` for viewing only. Press **Ctrl+C** to stop.
+[Pairing and gestures](docs/remote-control.md#phone-browser)
 · [手机遥控指南](docs/remote-phone.zh-CN.md)
 
 ## Remote control between JWM X11 sessions

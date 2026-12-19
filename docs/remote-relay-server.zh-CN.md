@@ -4,6 +4,8 @@
 
 下面用 **Ubuntu Server 24.04 x86_64**，公网 IPv4 示例为 `203.0.113.10`，登录账号为 `ubuntu`。请替换成自己的地址和账号。中继直接使用 TCP，不需要域名、Nginx 或图形界面。
 
+使用手机控制电脑时，可在同一个中继服务上[启用手机入口](#手机公网中继)。只部署手机共享时，按下方第 1、2 步安装中继，跳过 `desktop.key` 的生成和分发，再启用手机入口。
+
 ## 控制端换机
 
 已有一台电脑能通过中继连接其他桌面时，只需要备份一次。旧控制端和新控制端都要安装带备份功能的 JWM。中继服务器和被控端不用升级或重启。
@@ -102,6 +104,27 @@ ss -lnt | grep ':48221'
 预期依次看到 `enabled`、`active`、`0.0.0.0:48221`。上传目录里的临时密钥副本在安装成功后删除。
 
 在云厂商安全组为中继放行入站 **TCP 48221**，保留原来的 SSH 管理规则。两端出口 IP 固定时，建议把来源限制为这两个 IP。执行 `sudo ufw status`，若 UFW 已启用，也需放行此端口，例如 `sudo ufw allow 48221/tcp`，或按来源 IP 添加规则。参见 [Ubuntu 防火墙说明](https://ubuntu.com/server/docs/how-to/security/firewalls/)。
+
+## 手机公网中继
+
+升级服务器和被控电脑的 `jwm-remote`，在服务器上用 `/usr/local/libexec/jwm-remote-relay relay --help` 确认已有 `--phone-listen`。手机入口默认关闭。如需启用，运行 `sudo systemctl edit jwm-remote-relay`，为上面的标准服务添加以下配置。已有自定义监听地址或密钥路径时保留原值。
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/libexec/jwm-remote-relay relay --listen 0.0.0.0:48221 --relay-key-file /etc/jwm-relay/relay.key --phone-listen 0.0.0.0:8443 --phone-id home
+```
+
+重启会断开现有连接。选择合适的时间运行 `sudo systemctl restart jwm-remote-relay`。在云安全组和主机防火墙中为手机放行入站 TCP 8443，电脑仍使用 TCP 48221。每个中继进程有一个手机入口，与桌面连接标识分开管理。请勿在 8443 端口上配置 HTTP 代理或终止 TLS。
+
+在被控电脑的 X11 会话中运行
+
+```bash
+jwm-remote phone --relay home@203.0.113.10:48221 \
+  --relay-key-file "$HOME/.config/jwm/remote/relay.key" --allow-input
+```
+
+只读时省略 `--allow-input`。保持电脑共享运行，用手机打开终端显示的 HTTPS 地址，按[手机配对指南](remote-phone.zh-CN.md#开始配对)核验证书并输入 8 位配对码。证书和私钥留在电脑上。手机无需密钥文件。若要关闭手机入口，移除上述覆盖配置，重启服务并收回 8443 的入站规则。
 
 ## 3. 在两台电脑上连接
 

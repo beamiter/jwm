@@ -7,9 +7,12 @@ monorepo use independent Semantic Versions.
 
 ### Phone remote control
 
-- Share an X11 desktop or a single monitor with one phone browser on the
-  same trusted network. Pair with a short-lived PIN over HTTPS. Viewing is
-  the default, with touch gestures and keyboard input available on request.
+- Share an X11 desktop or a single monitor with one phone browser on a
+  trusted LAN. Pair with a short-lived PIN over HTTPS. Viewing is the
+  default, with touch gestures and keyboard input available on request.
+- Connect over mobile data or another Wi-Fi network using a
+  [self-hosted phone relay](docs/remote-control.md#phone-relay). The desktop
+  connects outbound and handles TLS directly with the phone.
 
 ### Desktop clock
 

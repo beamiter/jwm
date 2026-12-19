@@ -3,8 +3,9 @@
 Use [SSH](#quickest-over-ssh) when you can log in to the desktop, a
 [private Internet relay](#internet-relay) when both desktops can only
 connect outbound, or a [direct LAN connection](#first-lan-connection)
-when the viewer can reach the host. For a phone on the same trusted network,
-see [Phone browser](#phone-browser) · [手机遥控指南](remote-phone.zh-CN.md).
+when the viewer can reach the host. For a phone, choose a
+[trusted LAN](#phone-browser) or a [phone relay](#phone-relay) ·
+[手机遥控指南](remote-phone.zh-CN.md).
 
 ## Third-party remote desktop shortcuts
 
@@ -71,6 +72,8 @@ Run one foreground session on the JWM X11 desktop. Both X11RB and XCB
 use the same capture and XTEST paths. The browser page is embedded in
 `jwm-remote` with the `remote-x11` feature and needs no external assets.
 
+### Phone on a trusted LAN
+
 ```bash
 jwm-remote phone --allow-lan                       # view only
 jwm-remote phone --allow-lan --allow-input         # touch and keyboard
@@ -78,19 +81,69 @@ jwm-remote phone --allow-lan --allow-input         # touch and keyboard
 jwm-remote phone --allow-lan --allow-input --listen 192.168.1.50:48222 --monitor DP-0
 ```
 
-Use a trusted private network. The listener defaults to loopback. With
-`--allow-lan` it selects a single private IPv4 address, or lists the choices
-when several are available. Wildcard and public binds are rejected. Keep
-the port off the public Internet. The desktop relay does not serve browsers.
+The direct listener defaults to loopback. With `--allow-lan` it selects a
+single private IPv4 address or lists the choices when several are available.
+Wildcard and public binds are rejected. Keep this port off the public
+Internet. Continue with [pairing](#pair-the-phone).
+
+### Phone relay
+
+Use this mode for mobile data or a different Wi-Fi network. Update the
+server and desktop to builds with phone relay support. The desktop only
+connects outbound. It opens no local listener and never falls back to LAN.
+
+1. Generate `relay.key` once with `jwm-remote keygen --output relay.key`, or
+   reuse your existing relay key. Transfer it securely between the desktop
+   and server, mode `0600`, owned by each account running the helper.
+   Anyone with this key can claim an idle phone ID. Share it only with
+   trusted operators. The phone needs neither this file nor `desktop.key`.
+2. On the server, allow inbound TCP 48221 from the desktop and TCP 8443
+   from the phone in both the cloud firewall and the host firewall. Run
+   one relay process as an unprivileged user. For an existing systemd
+   service, [update its command](remote-relay-server.zh-CN.md#手机公网中继).
+
+   ```bash
+   jwm-remote relay --listen 0.0.0.0:48221 --relay-key-file relay.key \
+     --phone-listen 0.0.0.0:8443 --phone-id home
+   ```
+
+3. On the X11 desktop, use the matching case-sensitive ID and the relay's
+   registration address. Omit `--allow-input` for view-only access.
+
+   ```bash
+   jwm-remote phone --relay home@relay.example.org:48221 \
+     --relay-key-file relay.key --allow-input
+   ```
+
+The desktop learns the browser port during authenticated registration.
+The example displays `https://relay.example.org:8443/`. If the phone needs
+a different DNS name or IPv4 address for that relay, add
+`--public-host phone.example.org` to the **desktop** command. Supply just
+the hostname or address, without a scheme, port or path.
+
+The relay provides one optional phone port for one sharing session at a
+time. Its ID is independent of desktop viewer IDs. The browser port opens
+when the desktop registers and closes when the session ends. The relay
+passes TLS traffic through to the desktop. Keep the certificate and private key on
+the desktop and use a direct TCP port without HTTP proxying or TLS
+termination. A relay can observe connection metadata and interrupt traffic.
+
+If no QR code appears, check the relay version, ID, key and registration
+port. If the phone cannot open the URL, check the public DNS record and
+the browser port while sharing is active. Leave the desktop router closed
+to incoming connections.
+
+### Pair the phone
 
 1. Scan the terminal QR code or enter the printed HTTPS URL. Only the
    address is encoded. Protect the separate PIN and any terminal logs.
 2. Verify the server before entering the PIN. For a temporary self-signed
-   certificate, compare its SHA-256 fingerprint in the browser's certificate
-   details with the one in the terminal. Stop if verification is unavailable
-   or the values differ. Alternatively, use `--cert chain.pem --tls-key key.pem`
-   with a phone-trusted certificate covering the listening IP and an
-   owner-only PEM key.
+   certificate, compare its entire SHA-256 fingerprint in the browser's
+   certificate details with the one on the desktop. Stop if verification
+   is unavailable or the values differ. Alternatively, add
+   `--cert chain.pem --tls-key key.pem` to the desktop command. Use a
+   phone-trusted certificate covering the DNS name or IP in the displayed
+   URL and an owner-only PEM key.
 3. Enter the eight-digit PIN within two minutes. Five incorrect guesses
    end the invitation. One successful pairing consumes it. The page keeps
    its session token in memory and sends it over TLS 1.3 on each request.
@@ -116,7 +169,16 @@ To check pairing, permissions, changed frames and XTEST events on isolated
 Xvfb displays, run `python3 -B scripts/test-remote-phone.py target/debug/jwm-remote`
 with Xvfb, x11-utils, xmessage and xdotool available.
 
+Run `python3 -B scripts/test-remote-phone-relay.py target/debug/jwm-remote`
+to check the relay locally. Add `--netns` to place the desktop and phone on
+disjoint networks with only the relay connected to both. This option
+requires Python 3.12+, Linux user and network namespaces, iproute2 and
+util-linux. Neither test contacts a public server.
+
 ## Internet relay
+
+For browser access, use the [phone relay](#phone-relay) setup above.
+The steps below connect two JWM desktops.
 
 When the computers are on different networks, both can make outbound TCP
 connections to a server you operate. This works even if neither desktop
@@ -778,9 +840,9 @@ transport loss, automatic reconnect, and cancellation during backoff.
 
 ## Security boundary
 
-The [phone browser](#phone-browser) uses a separate opt-in TLS listener
-and a single-use PIN. The following desktop protocol applies to connections
-between JWM peers.
+The [phone browser](#phone-browser) uses TLS 1.3 to the desktop and a
+single-use PIN, both on the LAN and over the [phone relay](#phone-relay).
+The following desktop protocol applies to connections between JWM peers.
 
 Desktop sharing requires an explicit `jwm-remote host`. The host listens
 only on `127.0.0.1` by default. A non-loopback desktop listener requires the explicit
