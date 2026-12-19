@@ -24,7 +24,8 @@ searches the complete catalog, and `apps:` lists both sources.
 | Query | Results |
 | --- | --- |
 | `apps: studio visual` or `应用：studio visual` | Applications only, even if the first word names an executable |
-| `/github firefox` | Windows with both terms, for example a GitHub title and Firefox class |
+| `/github firefox`, `windows: github firefox` or `窗口：github firefox` | Open windows matching both terms |
+| `/class:firefox title:项目` or `窗口：类名：Firefox 标题：项目` | Firefox windows with 项目 in the title |
 | `settings: remote desktop` or `设置：远控` | Shell Hub controls |
 | `settings: motion` or `设置：字体 18` | [Appearance](ui-theme.md#appearance-settings) with the filter already applied |
 | `sessions: project` or `会话：project` | Registered agent sessions |
@@ -240,10 +241,21 @@ the [Alt+Tab window switcher](window-switcher.md):
 ```
 /            every window
 /git         windows matching "git" by title, class or instance
+/class:firefox title:git   Firefox windows with "git" in the title
+/instance:work report     work instances also matching "report"
 ```
 
 The prefix cannot collide with the calculator, because no expression starts
 with an operator: `/1+1` filters windows and does not compute 2.
+
+Inside `/`, `windows:` or `窗口：` searches, use `title:` (`标题：`),
+`class:` (`类名：`) or `instance:` (`实例：`) to narrow a search to one
+field. Attach one word directly to each prefix. These filters match
+case-insensitive substrings and can be combined or repeated. For example,
+`/title:build title:linux` requires both words in the same title.
+A field with no value has no results. Other words use the usual ranking.
+The separate restore picker and ordinary application searches treat these
+prefixes as text.
 
 ### How the two kinds are ordered
 
@@ -320,3 +332,9 @@ Run `cargo bench --locked --bench wm_benchmark -- 'Launcher ranking'` to
 measure the ranker with 4,096 synthetic applications, both with and without
 localized aliases. The benchmark excludes directory discovery, painting,
 window snapshots and input delivery.
+
+To check window filters and focus on both X11 backends, build `jwm` with
+`backend-x11rb` and `backend-xcb` enabled and run
+`python3 scripts/test-window-navigation-x11.py`. This uses private Xvfb
+displays and opens two windows with the same title to verify that an
+instance filter focuses the intended one.

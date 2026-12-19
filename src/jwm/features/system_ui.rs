@@ -19,6 +19,14 @@ use crate::jwm::features::shell_hub::ShellHubRoute;
 /// any query the single-line panels can display usefully.
 const MAX_SHELL_QUERY_CHARS: usize = 256;
 
+fn delete_last_query_word(query: &mut String) {
+    let keep = query
+        .trim_end()
+        .trim_end_matches(|ch: char| !ch.is_whitespace())
+        .len();
+    query.truncate(keep);
+}
+
 fn push_shell_query(query: &mut String, ch: char) -> bool {
     if query.chars().count() >= MAX_SHELL_QUERY_CHARS {
         return false;
@@ -502,6 +510,7 @@ impl PromptKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListKind {
     Notifications,
+    NotificationSearch,
     Clipboard,
     Wifi,
     Bluetooth,
@@ -526,10 +535,23 @@ pub enum ListKind {
     WindowSwitcher,
 }
 
+pub(crate) enum NotificationEdit {
+    Search,
+    Cancel,
+    Type(char),
+    Backspace,
+    DeleteWord,
+    Clear,
+}
+
 impl ListKind {
+    fn notifications(self) -> bool {
+        matches!(self, Self::Notifications | Self::NotificationSearch)
+    }
+
     fn title(self) -> &'static str {
         match self {
-            Self::Notifications => "!  NOTIFICATIONS",
+            Self::Notifications | Self::NotificationSearch => "!  NOTIFICATIONS",
             Self::Clipboard => "\u{f0ea}  CLIPBOARD",
             Self::Wifi => "\u{f1eb}  WI-FI",
             Self::Bluetooth => "\u{f293}  BLUETOOTH",
@@ -566,9 +588,14 @@ impl ListKind {
             };
         }
         match self {
-            Self::Notifications => "Esc close  d dismiss  c clear  Click/Enter  Left/Right  1-6",
+            Self::Notifications => {
+                "Esc close  / search  d dismiss  c clear  Click/Enter  Left/Right  1-6"
+            }
+            Self::NotificationSearch => {
+                "Esc end search   \u{f060}/\u{f061} select   Enter activate   Del dismiss   Ctrl+U clear filter"
+            }
             Self::Clipboard => {
-                "type  filter    Click/Enter  copy    Del  forget    Ctrl+Del  clear all    Esc  close"
+                "type  filter   Enter copy   Ctrl+P pin/unpin   Del forget   Ctrl+Del clear all   Esc close"
             }
             Self::Wifi => {
                 "Click/Enter  join    \u{f062}/\u{f063}  select    d / middle-click  forget    Esc  close"
@@ -600,7 +627,7 @@ impl ListKind {
     /// the one list users scroll rather than pick from.
     fn window(self) -> usize {
         match self {
-            Self::Notifications | Self::Clipboard => 14,
+            Self::Notifications | Self::NotificationSearch | Self::Clipboard => 14,
             Self::Appearance { visible_rows, .. } => visible_rows.max(1),
             Self::Theme => {
                 let cfg = crate::config::CONFIG.load();
@@ -1564,7 +1591,7 @@ impl SystemUiState {
             } => "monitor_lock",
             Self::ControlCenter { .. } => "control_center",
             Self::ListPanel { kind, .. } => match kind {
-                ListKind::Notifications => "notification_center",
+                ListKind::Notifications | ListKind::NotificationSearch => "notification_center",
                 ListKind::Clipboard => "clipboard_picker",
                 ListKind::Wifi => "wifi_picker",
                 ListKind::Bluetooth => "bluetooth_picker",
@@ -2146,7 +2173,12 @@ impl SystemUiState {
         (kind == wanted).then(|| rows.get(selected)).flatten()
     }
 
-    fn selected_row_mut(&mut self, wanted: ListKind) -> Option<&mut ListRow> {
+    fn selected_notification_row(&self) -> Option<&ListRow> {
+        let (kind, rows, selected) = self.list_panel()?;
+        kind.notifications().then(|| rows.get(selected)).flatten()
+    }
+
+    fn selected_notification_row_mut(&mut self) -> Option<&mut ListRow> {
         let Self::ListPanel {
             kind,
             rows,
@@ -2156,7 +2188,7 @@ impl SystemUiState {
         else {
             return None;
         };
-        if *kind != wanted {
+        if !kind.notifications() {
             return None;
         }
         rows.get_mut(*selected)
@@ -2222,9 +2254,26 @@ impl SystemUiState {
         center: &crate::jwm::features::NotificationCenter,
         now_unix_ms: u64,
     ) -> Self {
+        Self::notification_rows(center, now_unix_ms, None)
+    }
+
+    fn notification_rows(
+        center: &crate::jwm::features::NotificationCenter,
+        now_unix_ms: u64,
+        search: Option<String>,
+    ) -> Self {
+        let kind = if search.is_some() {
+            ListKind::NotificationSearch
+        } else {
+            ListKind::Notifications
+        };
+        let query = search.unwrap_or_default();
+        let normalized = query.to_lowercase();
+        let words: Vec<_> = normalized.split_whitespace().collect();
         let mut row_icons: Vec<Option<String>> = Vec::new();
         let rows = center
             .recent()
+            .filter(|record| super::notifications::matches_search(record, &words))
             .map(|record| {
                 row_icons.push(notification_row_icon(&record.app));
                 ListRow {
@@ -2242,20 +2291,61 @@ impl SystemUiState {
             .collect();
         Self::ListPanel {
             list_scroll: None,
-            kind: ListKind::Notifications,
+            kind,
             rows,
             row_icons,
             source_rows: None,
             selected: 0,
             message: String::new(),
             prompt: None,
-            query: String::new(),
+            query,
             empty: "No notifications".to_string(),
         }
     }
 
     pub fn is_notification_center(&self) -> bool {
-        self.is_list(ListKind::Notifications)
+        matches!(self, Self::ListPanel { kind, .. } if kind.notifications())
+    }
+
+    pub(crate) fn searching_notifications(&self) -> bool {
+        self.is_list(ListKind::NotificationSearch)
+    }
+
+    /// Search is explicit so single-key actions still work in normal mode.
+    /// Only the live history can supply rows, including when the filter widens.
+    pub(crate) fn edit_notification_query(
+        &mut self,
+        center: &crate::jwm::features::NotificationCenter,
+        edit: NotificationEdit,
+    ) {
+        let Self::ListPanel { kind, query, .. } = self else {
+            return;
+        };
+        match edit {
+            NotificationEdit::Search if *kind == ListKind::Notifications => {
+                *kind = ListKind::NotificationSearch;
+            }
+            _ if *kind != ListKind::NotificationSearch => return,
+            NotificationEdit::Cancel => {
+                *kind = ListKind::Notifications;
+                query.clear();
+            }
+            NotificationEdit::Type(ch) => {
+                if ch.is_control() || !push_shell_query(query, ch) {
+                    return;
+                }
+            }
+            NotificationEdit::Backspace => {
+                if query.pop().is_none() {
+                    return;
+                }
+            }
+            NotificationEdit::DeleteWord => delete_last_query_word(query),
+            NotificationEdit::Clear => query.clear(),
+            NotificationEdit::Search => return,
+        }
+        self.resume_keyboard_viewport();
+        self.refresh_notification_center(center, super::notifications::now_unix_ms());
     }
 
     pub fn refresh_notification_center(
@@ -2267,7 +2357,8 @@ impl SystemUiState {
             return;
         }
         let viewport = self.list_viewport_anchor();
-        let mut next = Self::notification_center(center, now_unix_ms);
+        let mut next =
+            Self::notification_rows(center, now_unix_ms, self.search_query().map(str::to_owned));
         if let Some(ListRow {
             data:
                 RowData::Notification {
@@ -2276,7 +2367,7 @@ impl SystemUiState {
                     cursor,
                 },
             ..
-        }) = self.selected_row(ListKind::Notifications)
+        }) = self.selected_notification_row()
             && let Some(record) = center.get(*id)
         {
             let index = crate::jwm::features::notifications::refreshed_action_index(
@@ -2293,7 +2384,7 @@ impl SystemUiState {
     /// The selected notification: its identifier and the action under its
     /// cursor, if it offered any.
     pub fn selected_notification(&self) -> Option<(u32, Option<String>)> {
-        match &self.selected_row(ListKind::Notifications)?.data {
+        match &self.selected_notification_row()?.data {
             RowData::Notification {
                 id,
                 actions,
@@ -2306,7 +2397,7 @@ impl SystemUiState {
     /// Step the selected row's action cursor, wrapping. Does nothing on a row
     /// with fewer than two actions — there is nowhere to move.
     pub fn move_notification_action(&mut self, delta: isize) {
-        let Some(row) = self.selected_row_mut(ListKind::Notifications) else {
+        let Some(row) = self.selected_notification_row_mut() else {
             return;
         };
         let RowData::Notification {
@@ -2328,7 +2419,7 @@ impl SystemUiState {
     /// whether the cursor moved; when it did, the strip redraws to show the
     /// mark's new home.
     pub fn hover_notification_action(&mut self, index: usize) -> bool {
-        let Some(row) = self.selected_row_mut(ListKind::Notifications) else {
+        let Some(row) = self.selected_notification_row_mut() else {
             return false;
         };
         let RowData::Notification {
@@ -2347,7 +2438,7 @@ impl SystemUiState {
     /// The action a digit key names on the selected row, if the row offers
     /// that many. A digit beyond the offered count names nothing.
     pub fn notification_action_at(&self, index: usize) -> Option<(u32, String)> {
-        match &self.selected_row(ListKind::Notifications)?.data {
+        match &self.selected_notification_row()?.data {
             RowData::Notification { id, actions, .. } => {
                 Some((*id, actions.get(index)?.key.clone()))
             }
@@ -2358,7 +2449,7 @@ impl SystemUiState {
     /// Which notification is selected and where its action cursor sits, so a
     /// rebuild can put the user back where they were.
     pub fn selected_notification_cursor(&self) -> Option<(u32, usize)> {
-        match &self.selected_row(ListKind::Notifications)?.data {
+        match &self.selected_notification_row()?.data {
             RowData::Notification { id, cursor, .. } => Some((*id, *cursor)),
             _ => None,
         }
@@ -2377,7 +2468,7 @@ impl SystemUiState {
         else {
             return;
         };
-        if *kind != ListKind::Notifications {
+        if !kind.notifications() {
             return;
         }
         let Some(index) = rows.iter().position(
@@ -2399,7 +2490,7 @@ impl SystemUiState {
 
     /// The strip drawn under the selected row, when it has buttons to show.
     fn selected_action_strip(&self) -> Option<String> {
-        match &self.selected_row(ListKind::Notifications)?.data {
+        match &self.selected_notification_row()?.data {
             RowData::Notification {
                 actions, cursor, ..
             } if !actions.is_empty() => Some(crate::jwm::features::notifications::action_strip(
@@ -2427,7 +2518,7 @@ impl SystemUiState {
         else {
             return;
         };
-        if *kind != ListKind::Notifications {
+        if !kind.notifications() {
             return;
         }
         let Some(index) = rows.iter().position(
@@ -2460,7 +2551,7 @@ impl SystemUiState {
             list_scroll,
             ..
         } = self
-            && *kind == ListKind::Notifications
+            && kind.notifications()
         {
             rows.clear();
             row_icons.clear();
@@ -2486,7 +2577,7 @@ impl SystemUiState {
         let needle = crate::jwm::features::clipboard::normalize_query(query);
         let mut rows = Vec::new();
         let mut row_icons = Vec::new();
-        for (index, entry) in history.entries().enumerate().filter(|(_, entry)| {
+        for (index, id, pinned, entry) in history.picker_entries().filter(|(_, _, _, entry)| {
             crate::jwm::features::clipboard::matches_normalized_query(entry, &needle)
         }) {
             let icon = match entry {
@@ -2499,8 +2590,8 @@ impl SystemUiState {
             };
             row_icons.push(icon);
             rows.push(ListRow {
-                key: index.to_string(),
-                text: crate::jwm::features::clipboard::picker_row(entry, index),
+                key: id.to_string(),
+                text: crate::jwm::features::clipboard::picker_row_with_pin(entry, index, pinned),
                 data: RowData::Clipboard { index },
             });
         }
@@ -2508,7 +2599,7 @@ impl SystemUiState {
     }
 
     /// Rebuild the open clipboard picker's rows and icons from `history`,
-    /// holding the selection on the same history index when it still matches.
+    /// keeping the selected copy across new arrivals, pinning and recopying.
     fn rebuild_clipboard_rows(&mut self, history: &crate::jwm::features::ClipboardHistory) {
         let viewport = self.list_viewport_anchor();
         let Self::ListPanel {
@@ -2541,7 +2632,7 @@ impl SystemUiState {
         self.restore_list_viewport_anchor(viewport);
     }
 
-    /// Build the clipboard picker from the live history, newest first. The
+    /// Build the clipboard picker with pins first, newest in each group. The
     /// filter starts empty on every open, like the launcher's query.
     pub fn clipboard_picker(history: &crate::jwm::features::ClipboardHistory) -> Self {
         let (rows, row_icons) = Self::clipboard_rows(history, "");
@@ -2671,6 +2762,7 @@ impl SystemUiState {
             | Self::ListPanel {
                 kind:
                     ListKind::Appearance { .. }
+                    | ListKind::NotificationSearch
                     | ListKind::Clipboard
                     | ListKind::Wallpaper
                     | ListKind::Music
@@ -2700,6 +2792,10 @@ impl SystemUiState {
                 ..
             } => "Search clipboard history",
             Self::ListPanel {
+                kind: ListKind::NotificationSearch,
+                ..
+            } => "Search sender, title or message",
+            Self::ListPanel {
                 kind: ListKind::Wallpaper,
                 ..
             } => "Search wallpapers",
@@ -2724,17 +2820,13 @@ impl SystemUiState {
     /// Delete the last whitespace-delimited word and any trailing spaces.
     /// Refilter just once, even when the word contains many Unicode scalars.
     pub(crate) fn delete_search_word(&mut self, history: &crate::jwm::features::ClipboardHistory) {
-        let Some(query) = self.search_query().filter(|query| !query.is_empty()) else {
+        if !self.has_search_query() || self.searching_notifications() {
             return;
-        };
-        let keep = query
-            .trim_end()
-            .trim_end_matches(|ch: char| !ch.is_whitespace())
-            .len();
+        }
         match self {
             Self::Launcher { query, .. }
             | Self::Info { query, .. }
-            | Self::ListPanel { query, .. } => query.truncate(keep),
+            | Self::ListPanel { query, .. } => delete_last_query_word(query),
             _ => return,
         }
         if self.is_clipboard_picker() {
@@ -2790,9 +2882,7 @@ impl SystemUiState {
     /// Rebuild the open clipboard picker after the history changed,
     /// reapplying the filter the user has typed.
     ///
-    /// Rows are keyed by position rather than content, so the selection stays
-    /// where the user put it instead of chasing an entry that just moved to
-    /// the top.
+    /// A copy keeps its session-local key even if its history index changes.
     pub fn refresh_clipboard(&mut self, history: &crate::jwm::features::ClipboardHistory) {
         if !self.is_clipboard_picker() {
             return;
@@ -4766,7 +4856,7 @@ impl SystemUiState {
         })
     }
 
-    fn resume_keyboard_viewport(&mut self) {
+    pub(super) fn resume_keyboard_viewport(&mut self) {
         match self {
             Self::Info {
                 list_scroll,
@@ -4896,7 +4986,7 @@ impl SystemUiState {
                     return None;
                 }
                 let virtual_row = slice.first.checked_add(visual_row)?;
-                let has_action_strip = *kind == ListKind::Notifications
+                let has_action_strip = kind.notifications()
                     && matches!(
                         rows.get(*selected).map(|row| &row.data),
                         Some(RowData::Notification { actions, .. }) if !actions.is_empty()
@@ -4942,7 +5032,7 @@ impl SystemUiState {
         else {
             return None;
         };
-        if *kind != ListKind::Notifications || prompt.is_some() || rows.is_empty() {
+        if !kind.notifications() || prompt.is_some() || rows.is_empty() {
             return None;
         }
         if !matches!(
@@ -4978,7 +5068,7 @@ impl SystemUiState {
             id,
             actions,
             cursor,
-        } = &self.selected_row(ListKind::Notifications)?.data
+        } = &self.selected_notification_row()?.data
         else {
             return None;
         };
@@ -5760,16 +5850,14 @@ impl SystemUiState {
                 if let Some(response) = inline {
                     return response.parts(query);
                 }
-                let (title, empty) = if restore_targets.is_some() {
-                    ("\u{f2d0}  RESTORE MINIMIZED WINDOW", "  No matching minimized windows")
-                } else {
-                    match super::launcher::parse_query(query) {
-                        QueryMode::Windows(_) => ("\u{f2d0}  WINDOWS", "  No matching windows"),
-                        QueryMode::Sessions(_) => ("AGENT SESSIONS", "  No matching agent sessions"),
-                        QueryMode::Settings(_) => ("SETTINGS", "  No matching settings"),
-                        QueryMode::Scenes(_) => ("WORK SCENES", "  No matching work scenes"),
-                        _ => ("\u{f135}  APPLICATIONS", if *indexing { "  Indexing applications…" } else { "  No matching applications" }),
-                    }
+                let mode = restore_targets.is_none().then(|| super::launcher::parse_query(query));
+                let (title, empty) = match mode {
+                    None => ("\u{f2d0}  RESTORE MINIMIZED WINDOW", "  No matching minimized windows"),
+                    Some(QueryMode::Windows(_)) => ("\u{f2d0}  WINDOWS", "  No matching windows"),
+                    Some(QueryMode::Sessions(_)) => ("AGENT SESSIONS", "  No matching agent sessions"),
+                    Some(QueryMode::Settings(_)) => ("SETTINGS", "  No matching settings"),
+                    Some(QueryMode::Scenes(_)) => ("WORK SCENES", "  No matching work scenes"),
+                    _ => ("\u{f135}  APPLICATIONS", if *indexing { "  Indexing applications…" } else { "  No matching applications" }),
                 };
                 let slice = self.pointer_list_slice().expect("launcher list");
                 let start = slice.first;
@@ -5844,6 +5932,8 @@ impl SystemUiState {
                     // two modes never compete for the same query.
                     hint: if restore_targets.is_some() {
                         "Click/Enter  restore    ↑/↓  select    Esc  cancel".into()
+                    } else if matches!(mode, Some(QueryMode::Windows(_))) {
+                        "Enter  focus    title:  class:  instance:    Esc  close".into()
                     } else {
                         "Enter  open    /  windows    >  command    Esc  close"
                             .into()
@@ -5983,6 +6073,8 @@ impl SystemUiState {
                         "No matching media files"
                     } else if !message.is_empty() {
                         message.as_str()
+                    } else if !query.trim().is_empty() && *kind == ListKind::NotificationSearch {
+                        "No matching notifications"
                     } else if !query.is_empty() && *kind == ListKind::Clipboard {
                         "No matching entries"
                     } else {
@@ -6096,7 +6188,7 @@ impl SystemUiState {
                 let forget_armed =
                     prompt.is_none() && rows.iter().any(|row| row.data.forget_armed());
                 OverlayParts {
-                    title: if matches!(kind, ListKind::Wallpaper | ListKind::Music | ListKind::Video) {
+                    title: if matches!(kind, ListKind::NotificationSearch | ListKind::Wallpaper | ListKind::Music | ListKind::Video) {
                         let position = if rows.is_empty() { 0 } else { selected + 1 };
                         format!("{}  ·  {position}/{}", kind.title(), rows.len())
                     } else {
@@ -6104,7 +6196,7 @@ impl SystemUiState {
                     },
                     // Searchable pickers share the launcher's query bar and
                     // caret. Other kinds never collect a query.
-                    query: (self.is_appearance_picker() || matches!(kind, ListKind::Clipboard | ListKind::Wallpaper | ListKind::Music | ListKind::Video))
+                    query: (self.is_appearance_picker() || matches!(kind, ListKind::NotificationSearch | ListKind::Clipboard | ListKind::Wallpaper | ListKind::Music | ListKind::Video))
                         .then(|| query.clone()),
                     selected: if prompt.is_none() { slice.selected(*selected) } else { None },
                     items,
@@ -6130,18 +6222,20 @@ impl SystemUiState {
                             format!("{} KiB of paths", MAX_REQUEST_BYTES / 1024)
                         };
                         format!("Ctrl+Enter  {limit} max · Filter or press Enter for one file")
-                    } else if matches!(kind, ListKind::Notifications)
-                        && prompt.is_none()
-                        && rows.is_empty()
-                    {
-                        "Esc  close".to_string()
-                    } else if matches!(kind, ListKind::Notifications)
-                        && prompt.is_none()
-                        && !rows.get(*selected).is_some_and(|row| {
-                            matches!(&row.data, RowData::Notification { actions, .. } if !actions.is_empty())
-                        })
-                    {
-                        "Esc close   d/Enter dismiss   c clear".to_string()
+                    } else if kind.notifications() && prompt.is_none() {
+                        let searching = *kind == ListKind::NotificationSearch;
+                        match rows.get(*selected).map(|row| &row.data) {
+                            None if searching => "Esc end search   Ctrl+U clear filter",
+                            None => "Esc  close",
+                            Some(RowData::Notification { actions, .. }) if actions.is_empty() => {
+                                if searching {
+                                    "Esc end search   Enter/Del dismiss   Ctrl+U clear filter"
+                                } else {
+                                    "Esc close   / search   d/Enter dismiss   c clear"
+                                }
+                            }
+                            _ => kind.hint(None),
+                        }.to_string()
                     } else {
                         kind.hint(prompt.as_ref()).to_string()
                     },
@@ -8955,8 +9049,9 @@ mod tests {
         let SystemUiState::ListPanel { rows, .. } = &panel else {
             panic!("the clipboard picker is a list panel");
         };
-        let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
-        assert_eq!(keys, ["0", "2"], "the gap in numbering shows a filter");
+        assert!(matches!(rows[0].data, RowData::Clipboard { index: 0 }));
+        assert!(matches!(rows[1].data, RowData::Clipboard { index: 2 }));
+        assert_ne!(rows[0].key, rows[1].key);
         assert!(rows[0].text.contains(" 1"), "history position, not row");
         assert!(rows[1].text.contains(" 3"));
 
@@ -8976,8 +9071,9 @@ mod tests {
         let SystemUiState::ListPanel { rows, .. } = &panel else {
             panic!("the clipboard picker is a list panel");
         };
-        let positions: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
-        assert_eq!(positions, ["0", "2"]);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0].data, RowData::Clipboard { index: 0 }));
+        assert!(matches!(rows[1].data, RowData::Clipboard { index: 2 }));
     }
 
     #[test]
@@ -9113,7 +9209,8 @@ mod tests {
         // the same in words.
         assert_eq!(panel.overlay_parts().query.as_deref(), Some(""));
         assert!(panel.overlay_parts().hint.contains("type  filter"));
-        // Other list panels collect no query and draw no bar.
+        assert!(panel.overlay_parts().hint.contains("Ctrl+P"));
+        // A Wi-Fi picker without a passphrase prompt has no query bar.
         assert_eq!(SystemUiState::wifi_picker("").overlay_parts().query, None);
 
         panel.push_clipboard_query('a', &history);
@@ -9762,7 +9859,10 @@ mod tests {
             false,
         );
         let simple = SystemUiState::notification_center(&center, 3_000).overlay_parts();
-        assert_eq!(simple.hint, "Esc close   d/Enter dismiss   c clear");
+        assert_eq!(
+            simple.hint,
+            "Esc close   / search   d/Enter dismiss   c clear"
+        );
     }
 
     fn center_with_actions() -> crate::jwm::features::NotificationCenter {
@@ -9797,6 +9897,80 @@ mod tests {
             false,
         );
         center
+    }
+
+    #[test]
+    fn notification_search_hint_explains_what_enter_will_do() {
+        let center = center_with_actions();
+        let mut panel = SystemUiState::notification_center(&center, 2_000);
+        panel.edit_notification_query(&center, NotificationEdit::Search);
+        let hint = panel.overlay_parts().hint;
+        assert!(hint.contains("\u{f060}/\u{f061} select"));
+        assert!(hint.contains("Enter activate"));
+        assert!(!hint.contains("1-6"));
+        panel.move_selection(1);
+        assert_eq!(
+            panel.overlay_parts().hint,
+            "Esc end search   Enter/Del dismiss   Ctrl+U clear filter"
+        );
+        panel.edit_notification_query(&center, NotificationEdit::Type('z'));
+        assert_eq!(
+            panel.overlay_parts().hint,
+            "Esc end search   Ctrl+U clear filter"
+        );
+    }
+
+    #[test]
+    fn notification_search_reapplies_terms_and_keeps_actions_attached_to_their_row() {
+        use crate::jwm::features::notifications::{NotificationRequest, parse_action_args};
+
+        let mut center = center_with_actions();
+        let mut item = NotificationRequest {
+            app: "JWM Mail".into(),
+            summary: "Progress".into(),
+            body: "构建完成".into(),
+            actions: parse_action_args(
+                &serde_json::json!({"actions": ["a", "Open", "b", "Later"]}),
+            ),
+            ..Default::default()
+        };
+        let id = center.push(&item, 4_000, true);
+        let mut panel = SystemUiState::notification_center(&center, 4_000);
+        panel.move_notification_action(1);
+        panel.edit_notification_query(&center, NotificationEdit::Search);
+        for ch in "完成 MAIL progress".chars() {
+            panel.edit_notification_query(&center, NotificationEdit::Type(ch));
+        }
+        let overlay = panel.overlay_parts();
+        assert_eq!(overlay.query.as_deref(), Some("完成 MAIL progress"));
+        assert!(overlay.title.contains("1/1"));
+        assert_eq!(panel.visible_row_target(0), Some(0));
+        assert_eq!(panel.visible_row_target(1), None);
+        assert_eq!(panel.notification_strip_visible_row(), Some(1));
+        assert_eq!(panel.selected_notification(), Some((id, Some("b".into()))));
+
+        // Matching traffic may move the row. Reordered action keys must not
+        // cause Return to dispatch the button now occupying the old slot.
+        let other = center.push(&item, 5_000, false);
+        item.replaces_id = id;
+        item.actions.reverse();
+        center.push(&item, 5_000, true);
+        panel.refresh_notification_center(&center, 5_000);
+        assert_eq!(panel.selected_notification_cursor(), Some((id, 0)));
+        assert_eq!(panel.notification_strip_visible_row(), Some(2));
+        assert_eq!(panel.selected_notification(), Some((id, Some("b".into()))));
+
+        center.close(other);
+        panel.remove_notification(other);
+        item.body = "Pending".into();
+        center.push(&item, 6_000, true);
+        panel.refresh_notification_center(&center, 6_000);
+        assert!(panel.overlay_parts().items[0].contains("No matching notifications"));
+        assert_eq!(panel.notification_strip_visible_row(), None);
+        assert_eq!(panel.selected_notification(), None);
+        panel.edit_notification_query(&center, NotificationEdit::Cancel);
+        assert_eq!(panel.search_query(), None);
+        assert_eq!(panel.selected_notification_cursor(), Some((id, 0)));
     }
 
     #[test]
@@ -12259,6 +12433,42 @@ Keywords=action-only;
         }
         assert!(state.computed_result().is_none());
         assert!(state.selected_launch().is_none());
+    }
+
+    #[test]
+    fn launcher_window_filters_update_click_and_focus_targets_but_restore_keeps_literal_text() {
+        let mut first = test_window("class:editor", "Browser");
+        let mut second = test_window("项目", "Editor");
+        second.id = 91;
+        let mut state =
+            launcher_with_windows(&[("editor", false)], &[first.clone(), second.clone()], "");
+        for ch in "窗口：class:editor 标题：项目".chars() {
+            state.push_char(ch);
+        }
+        let parts = state.overlay_parts();
+        assert!(parts.hint.contains("instance:"));
+        assert!(parts.items[0].contains("项目"));
+        assert_eq!(state.selected_window(), Some(second.id));
+        assert_eq!(state.visible_row_target(0), Some(0));
+        assert_eq!(state.visible_row_target(1), None);
+        assert!(state.launcher_command().is_none());
+        state.push_char('x');
+        assert_eq!(state.visible_row_target(0), None);
+        assert_eq!(state.selected_window(), None);
+
+        let mut keys = slotmap::SlotMap::<crate::core::models::ClientKey, ()>::with_key();
+        let expected = keys.insert(());
+        first.minimized = true;
+        second.minimized = true;
+        let mut state = SystemUiState::open_restore_preview(
+            vec![first, second],
+            vec![(42, expected), (91, keys.insert(()))],
+        );
+        for ch in "class:editor".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.restore_preview_target(), Some(Some(expected)));
+        assert!(!state.overlay_parts().hint.contains("instance:"));
     }
 
     #[test]

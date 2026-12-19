@@ -697,8 +697,10 @@ pub enum QueryMode {
     Answer(f64),
     /// Explicit application search, including names that resemble expressions.
     Apps(String),
-    /// A leading slash: open windows only, matched on the rest.
+    /// A leading slash or named window scope, optionally with field filters.
     Windows(String),
+    /// The minimized-window picker treats its entire query as ordinary text.
+    Restore(String),
     /// Explicit provider filter; existing slash and command prefixes stay intact.
     Settings(String),
     Sessions(String),
@@ -715,6 +717,7 @@ pub fn parse_query(query: &str) -> QueryMode {
         let needle = || rest.trim().to_lowercase();
         match prefix.to_ascii_lowercase().as_str() {
             "apps" | "app" | "应用" => return QueryMode::Apps(needle()),
+            "windows" | "window" | "窗口" => return QueryMode::Windows(needle()),
             "scenes" | "scene" | "场景" => return QueryMode::Scenes(needle()),
             "sessions" | "session" | "agent" | "会话" => return QueryMode::Sessions(needle()),
             "settings" | "setting" | "设置" => return QueryMode::Settings(needle()),
@@ -727,6 +730,60 @@ pub fn parse_query(query: &str) -> QueryMode {
     match query.trim_start().strip_prefix(WINDOWS_PREFIX) {
         Some(rest) => QueryMode::Windows(rest.trim().to_lowercase()),
         None => QueryMode::Search(query.trim().to_lowercase()),
+    }
+}
+
+/// A restriction applies only to its own field. A title containing the
+/// browser name must not be enough to satisfy a class filter.
+enum WindowFilter<'a> {
+    Title(&'a str),
+    Class(&'a str),
+    Instance(&'a str),
+}
+
+impl<'a> WindowFilter<'a> {
+    fn parse(term: &'a str) -> Option<Self> {
+        let (key, value) = term.split_once([':', '：'])?;
+        match key {
+            "title" | "标题" => Some(Self::Title(value)),
+            "class" | "类名" => Some(Self::Class(value)),
+            "instance" | "实例" => Some(Self::Instance(value)),
+            _ => None,
+        }
+    }
+
+    fn matches(&self, [title, class, instance]: &[String; 3]) -> bool {
+        let (field, value) = match *self {
+            Self::Title(value) => (title, value),
+            Self::Class(value) => (class, value),
+            Self::Instance(value) => (instance, value),
+        };
+        !value.is_empty() && field.contains(value)
+    }
+}
+
+/// Parse explicit window filters once, before the MRU cutoff. Preserve
+/// spacing (and thus phrase ranking) when there are no field filters.
+fn window_filters(needle: &str) -> (std::borrow::Cow<'_, str>, Vec<WindowFilter<'_>>) {
+    let mut filters = Vec::new();
+    if !needle.contains([':', '：']) {
+        return (needle.into(), filters);
+    }
+    let mut text = String::new();
+    for term in needle.split_whitespace() {
+        if let Some(filter) = WindowFilter::parse(term) {
+            filters.push(filter);
+        } else {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(term);
+        }
+    }
+    if filters.is_empty() {
+        (needle.into(), filters)
+    } else {
+        (text.into(), filters)
     }
 }
 
@@ -816,8 +873,15 @@ impl<'a> SearchQuery<'a> {
         Some(MatchScore::Words(Reverse(position)))
     }
 
-    fn window_score(&self, entry: &WindowEntry) -> Option<MatchScore> {
+    fn window_score(
+        &self,
+        entry: &WindowEntry,
+        filters: &[WindowFilter<'_>],
+    ) -> Option<MatchScore> {
         let fields = [&entry.title, &entry.class, &entry.instance].map(|s| s.to_lowercase());
+        if !filters.iter().all(|filter| filter.matches(&fields)) {
+            return None;
+        }
         self.score(fields.iter().map(String::as_str), &[])
     }
 
@@ -876,22 +940,31 @@ pub fn rank_rows(
         QueryMode::Answer(_) | QueryMode::Scenes(_) | QueryMode::Sessions(_) => return Vec::new(),
         QueryMode::Apps(needle) => (needle.as_str(), true, false),
         // A bare slash asks for the caller's exact MRU order.
-        QueryMode::Windows(needle) if needle.is_empty() => {
+        QueryMode::Windows(needle) | QueryMode::Restore(needle) if needle.is_empty() => {
             return (0..windows.len().min(MAX_RESULTS))
                 .map(LauncherRow::Window)
                 .collect();
         }
-        QueryMode::Windows(needle) => (needle.as_str(), false, true),
+        QueryMode::Windows(needle) | QueryMode::Restore(needle) => (needle.as_str(), false, true),
         QueryMode::Settings(needle) => (needle.as_str(), false, false),
         QueryMode::Search(needle) => (needle.as_str(), true, !needle.is_empty()),
     };
 
-    let query = SearchQuery::new(needle);
+    let (text, filters) = if matches!(mode, QueryMode::Windows(_)) {
+        window_filters(needle)
+    } else {
+        (needle.into(), Vec::new())
+    };
+    let query = SearchQuery::new(&text);
     let mut ranked_windows: Vec<_> = if want_windows {
         windows
             .iter()
             .enumerate()
-            .filter_map(|(index, entry)| query.window_score(entry).map(|score| (index, score)))
+            .filter_map(|(index, entry)| {
+                query
+                    .window_score(entry, &filters)
+                    .map(|score| (index, score))
+            })
             .collect()
     } else {
         Vec::new()
@@ -2168,15 +2241,78 @@ mod tests {
     fn a_window_matches_by_class_and_never_across_two_fields() {
         let entry = window(1, "GitHub", "firefox");
         assert!(
-            SearchQuery::new("firefox").window_score(&entry).is_some(),
+            SearchQuery::new("firefox")
+                .window_score(&entry, &[])
+                .is_some(),
             "class"
         );
         assert!(
-            SearchQuery::new("github").window_score(&entry).is_some(),
+            SearchQuery::new("github")
+                .window_score(&entry, &[])
+                .is_some(),
             "title"
         );
         // Concatenating the fields into one haystack would invent this match.
-        assert!(SearchQuery::new("foxgithub").window_score(&entry).is_none());
+        assert!(
+            SearchQuery::new("foxgithub")
+                .window_score(&entry, &[])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn named_window_scopes_combine_fields_and_text_without_matching_other_providers() {
+        let mut target = window(2, "项目 README · Docs", "Firefox");
+        target.instance = "WorkProfile".into();
+        let windows = [
+            window(1, "Firefox WorkProfile 项目 README · Docs", "Editor"),
+            target,
+            window(3, "项目 README · Docs", "Firefox"),
+        ];
+        let apps = [app("firefox", "firefox", 30)];
+        for prefix in ["/", "windows:", "Window：", "窗口："] {
+            let mode = parse_query(&format!(
+                "{prefix} docs 类名：FireFox 实例:WORK 标题：项目 README"
+            ));
+            assert_eq!(rank_rows(&mode, &apps, &windows), [LauncherRow::Window(1)]);
+            assert_eq!(parse_query(prefix), QueryMode::Windows(String::new()));
+        }
+        for query in [
+            "/title:firefox class:firefox",
+            "/title:readme instance:work title:editor",
+            "/class:ffx",
+            "/class:",
+            "/class:firefox title:",
+        ] {
+            assert!(
+                rank_rows(&parse_query(query), &apps, &windows).is_empty(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_constraints_precede_the_cutoff_and_keep_mru_order() {
+        let mut windows = vec![window(1, "post", "Editor"); MAX_RESULTS];
+        windows.extend([
+            window(2, "https://jwm", "browser"),
+            window(3, "jwm", "Browser"),
+        ]);
+        assert_eq!(
+            rank_rows(&parse_query("/CLASS:browser"), &[], &windows),
+            [
+                LauncherRow::Window(MAX_RESULTS),
+                LauncherRow::Window(MAX_RESULTS + 1)
+            ]
+        );
+        assert_eq!(
+            rank_rows(
+                &parse_query("windows:class:browser https://jwm"),
+                &[],
+                &windows
+            ),
+            [LauncherRow::Window(MAX_RESULTS)]
+        );
     }
 
     #[test]

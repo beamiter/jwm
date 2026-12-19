@@ -1,7 +1,7 @@
 # Clipboard history
 
-`Alt+Ctrl+V` (`clipboard_picker`) lists what was copied, newest first, and
-puts the entry you choose back on the clipboard.
+`Alt+Ctrl+V` (`clipboard_picker`) lists pinned copies first, followed by
+recent copies. Choose an entry to put it back on the clipboard.
 
 | Key | Action |
 | --- | --- |
@@ -11,9 +11,22 @@ puts the entry you choose back on the clipboard.
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
 | `Ctrl+U` | clear the filter and show the full history |
 | `Enter` / keypad `Enter` / left click | copy the entry back |
+| `Ctrl+P` / right click on a row | pin or unpin a copy for this session |
 | `Delete` / middle click | forget the selected (or pointed) entry |
 | `Ctrl+Delete`, then `Enter` | confirm clearing the whole history, including filtered-out entries |
 | `Esc` or `Alt+Ctrl+V` | close — the key that opened the list also dismisses it |
+
+## Keep a copy handy
+
+Pin text or a screenshot with **Ctrl+P**. Pinned rows appear first, newest
+first within each group. Filtering still searches both groups. New copies
+and recopying an older entry keep the highlight on the same item while it
+remains available. Pinning alone leaves the system clipboard unchanged.
+
+Pins last until you unpin, forget, clear history or exit JWM. Automatic
+eviction skips pins. JWM reserves one slot and enough space for a maximum
+size screenshot, so you can keep copying. If a pin would exhaust that
+reserve, unpin another item first. The normal count and memory limits apply.
 
 ## Pointer
 
@@ -63,10 +76,12 @@ Copying something already in the history moves it back to the top instead of
 adding a duplicate — the list is "what I might paste next", so recency is the
 useful order. Text and PNG share one newest-first list; identical PNG bytes
 are reordered the same way. The history retains at most 50 entries and 32 MiB
-of combined text/encoded PNG payloads, evicting the oldest copies first when
+of combined text/encoded PNG payloads, evicting the oldest unpinned copies first when
 either limit would be exceeded. Recopying an existing entry moves it to the
 front without charging its bytes twice. This is a history payload budget, not
 a limit on separate backend clipboard offers or decoded thumbnail memory.
+The `get_clipboard` query reports `pinned` on each entry. Its indices stay
+in copy order so existing scripts can continue to use them.
 
 ## Privacy
 

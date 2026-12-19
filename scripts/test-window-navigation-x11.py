@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check workspace, tab and switcher actions on isolated X11RB and XCB sessions.
+"""Check workspace, tab, switcher and launcher actions in private X11 sessions.
 
 Build jwm first. Requires Xvfb with GLX, dbus-run-session, xmessage and xdotool.
 Each test owns its display, runtime directory, session bus and all test windows.
@@ -146,6 +146,25 @@ def run_case(binary, backend, work, children):
     wait(lambda: not query("get_effects")["expose"], "Expose selection")
     require(selected() == a, "End did not select the last Expose cell")
 
+    # The two reports share a title and class. The newest work instance
+    # also says "report" in its instance, but not in its title.
+    for instance, title in [("workbox", "Report"), ("personal", "Report"), ("workreport", "Memo")]:
+        children.spawn(["xmessage", "-name", instance, "-title", title, instance],
+                       env, work / instance)
+        wait(lambda: any(w["instance"] == instance and w["name"] == title
+                         for w in query("get_windows")), instance)
+    wait(lambda: len(tabs()) == 7, "launcher candidates")
+    targets = {w["instance"]: w["id"] for w in query("get_windows")}
+    for text, target in [("windows: class:xmessage title:report instance:work", "workbox"),
+                         ("/instance:personal title:report", "personal")]:
+        require(selected() != targets[target], f"{target} unexpectedly already focused")
+        xdo("key", "alt+r")
+        wait(lambda: panel() == "launcher", "window search")
+        xdo("type", "--clearmodifiers", "--delay", 30, text)
+        xdo("key", "Return")
+        wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target}")
+        require(len(tabs()) == 7, "launcher opened a duplicate window")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -156,7 +175,7 @@ def main():
             children = FIXTURE.Children()
             try:
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
-                print(f"PASS {backend} focus, tabs, workspace overview, switcher and Expose")
+                print(f"PASS {backend} focus, tabs, workspace overview, switcher, Expose and launcher")
             except Exception:
                 log = Path(tmp) / "jwm.log"
                 if log.exists():

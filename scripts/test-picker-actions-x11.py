@@ -91,9 +91,27 @@ mv "$HOME/args.tmp" "$HOME/args"
     key("ctrl+alt+v")
     wait(lambda: panel() == "clipboard_picker", "clipboard")
     type_text("project notes")
+    key("ctrl+p")
+
+    def copies():
+        return FIXTURE.query(ipc, "get_clipboard")["entries"]
+
+    # The pin changes picker order without changing the active clipboard.
+    # A newer matching copy must not steal the highlighted item's Enter.
+    wait(lambda: copies()[1]["pinned"], "pin filtered copy")
+    assert copies()[0]["preview"] == "Other text"
+    FIXTURE.command(ipc, "clipboard_record", {"text": "Project notes from another window"})
+    wait(lambda: len(copies()) == 3 and copies()[2]["pinned"], "new matching copy")
     key("Return")
     wait(lambda: not panel(), "clipboard selection")
     assert run("xclip", "-selection", "clipboard", "-out") == original.encode()
+    wait(lambda: copies()[0]["pinned"], "pin survived copy")
+    key("ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "reopened clipboard")
+    key("ctrl+p")
+    wait(lambda: not copies()[0]["pinned"], "unpin")
+    key("Escape")
+    wait(lambda: not panel(), "close clipboard")
 
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
@@ -102,12 +120,20 @@ mv "$HOME/args.tmp" "$HOME/args"
         with client.makefile("rb") as events:
             assert json.loads(events.readline())["success"]
             notice = FIXTURE.command(ipc, "notify", {
-                "title": "Update", "actions": ["later", "Later", "restart", "Restart"]
+                "app": "Build", "title": "Update", "body": "CD 1",
+                "actions": ["later", "Later", "restart", "Restart"]
             })["data"]["id"]
+            FIXTURE.command(ipc, "notify", {"title": "Other"})
             key("alt+F11")
             wait(lambda: panel() == "notification_center", "notification center")
+            key("slash")
+            # Search text includes legacy command keys. None may invoke a
+            # chip, dismiss a row or clear history while editing the filter.
+            type_text("cd 1 build update")
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
+                 "match sender, body and title")
             FIXTURE.command(ipc, "notify", {
-                "title": "Updated", "replaces_id": notice,
+                "app": "Build", "title": "Updated", "body": "CD 1", "replaces_id": notice,
                 "actions": ["restart", "Restart", "later", "Remind tomorrow"]
             })
             key("Return")
@@ -118,6 +144,8 @@ mv "$HOME/args.tmp" "$HOME/args"
                     break
             else:
                 raise AssertionError("missing notification action")
+    key("Escape")
+    wait(lambda: panel() == "notification_center", "leave notification search")
     if panel():
         key("Escape")
     key("ctrl+alt+shift+m")

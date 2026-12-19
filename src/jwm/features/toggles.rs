@@ -2461,6 +2461,23 @@ impl Jwm {
         }
     }
 
+    /// Pinning affects history retention and the picker, never the live selection owner.
+    pub(crate) fn toggle_clipboard_pin(&mut self, backend: &mut dyn Backend) {
+        let Some(index) = self.features.system_ui.selected_clipboard() else {
+            return;
+        };
+        match self.features.clipboard.toggle_pin(index) {
+            Ok(_) => {
+                // Pinning can move a scrolled row to the opposite end of the
+                // list. Keep it visible for the next copy or delete action.
+                self.features.system_ui.resume_keyboard_viewport();
+                self.on_clipboard_history_changed();
+            }
+            Err(message) => self.features.system_ui.set_clipboard_message(message),
+        }
+        self.sync_system_ui(backend);
+    }
+
     /// Forget the selected entry — keyboard Delete and middle-click
     /// on a row share this path. One shot, no arm; never clear-all.
     pub(crate) fn forget_selected_clipboard(&mut self, backend: &mut dyn Backend) {
@@ -2468,9 +2485,7 @@ impl Jwm {
             return;
         };
         if self.features.clipboard.remove(index) {
-            self.features
-                .system_ui
-                .refresh_clipboard(&self.features.clipboard);
+            self.on_clipboard_history_changed();
             self.sync_system_ui(backend);
         }
     }

@@ -98,6 +98,20 @@ switcher's window rows use. App names are free-form sender strings rather
 than desktop ids, so misses are common; they are also safe, leaving the row
 text-only exactly as before.
 
+Press `/` or `Ctrl+F` to search by sender, title and message. For example,
+`backup completed` finds a message saying “Completed” from “Backup”.
+Terms match in any order, ignoring case. New and updated notifications
+are checked against the current filter. Use `Up` and `Down` to select a
+result, then `Left` and `Right` to choose an action. `Enter` invokes that
+action. **If the selected notification has no actions, `Enter` dismisses
+it.** With no matches, `Enter` and `Delete` do nothing.
+
+While searching, letters, digits and spaces enter text. In particular,
+`1`–`6` enter digits even when action buttons are numbered. `Backspace` edits
+the filter, `Ctrl+W` or `Ctrl+Backspace` removes the last word, and
+`Ctrl+U` clears the filter. `Delete` still dismisses the selected result.
+Press `Esc` once to return to the full history and its shortcuts below.
+
 | Key | Action |
 | --- | --- |
 | `Up` / `Down` | move between notifications |

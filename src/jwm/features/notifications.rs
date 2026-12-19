@@ -698,6 +698,23 @@ pub fn urgency_icon(urgency: u8) -> &'static str {
     }
 }
 
+/// Match whitespace-separated terms across user-visible fields, in any order.
+/// Ignore changing age labels and opaque action identifiers. The history caps
+/// both the number of records and the length of each field.
+pub(super) fn matches_search(record: &NotificationRecord, words: &[&str]) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let fields = [
+        record.app.to_lowercase(),
+        record.summary.to_lowercase(),
+        record.body.to_lowercase(),
+    ];
+    words
+        .iter()
+        .all(|word| fields.iter().any(|field| field.contains(word)))
+}
+
 /// One notification-center row: icon, app/summary, body preview, and age.
 #[must_use]
 pub fn panel_row(record: &NotificationRecord, now_unix_ms: u64) -> String {

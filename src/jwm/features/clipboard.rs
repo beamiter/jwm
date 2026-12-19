@@ -81,10 +81,20 @@ impl ClipboardEntry {
     }
 }
 
-/// Bounded clipboard history, newest first.
+// A recopy moves the same item, including its pin. Session-local identity
+// never uses clipboard data or a wall clock (copies can share a timestamp).
+#[derive(Debug)]
+struct StoredCopy {
+    id: u64,
+    pinned: bool,
+    payload: ClipboardEntry,
+}
+
+/// Bounded clipboard history, newest first, even when the picker groups pins.
 #[derive(Debug, Default)]
 pub struct ClipboardHistory {
-    entries: VecDeque<ClipboardEntry>,
+    entries: VecDeque<StoredCopy>,
+    next_id: u64,
 }
 
 impl ClipboardHistory {
@@ -102,14 +112,14 @@ impl ClipboardHistory {
         if text.len() > MAX_TEXT_BYTES || text.trim().is_empty() {
             return false;
         }
-        if let Some(index) = self.entries.iter().position(|entry| match entry {
+        if let Some(index) = self.entries.iter().position(|entry| match &entry.payload {
             ClipboardEntry::Text { text: existing, .. } => existing == text,
             ClipboardEntry::Png { .. } => false,
         }) {
             return self.reorder_existing(index, now_unix_ms);
         }
         self.make_room_for(text.len());
-        self.entries.push_front(ClipboardEntry::Text {
+        self.insert(ClipboardEntry::Text {
             text: text.to_string(),
             captured_unix_ms: now_unix_ms,
         });
@@ -126,7 +136,7 @@ impl ClipboardHistory {
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_HISTORY_BYTES {
             return false;
         }
-        if let Some(index) = self.entries.iter().position(|entry| match entry {
+        if let Some(index) = self.entries.iter().position(|entry| match &entry.payload {
             ClipboardEntry::Png {
                 bytes: existing, ..
             } => existing.as_slice() == bytes,
@@ -136,7 +146,7 @@ impl ClipboardHistory {
         }
         self.make_room_for(bytes.len());
         let (width, height) = png_dimensions(bytes);
-        self.entries.push_front(ClipboardEntry::Png {
+        self.insert(ClipboardEntry::Png {
             bytes: bytes.to_vec(),
             width,
             height,
@@ -145,18 +155,27 @@ impl ClipboardHistory {
         true
     }
 
+    fn insert(&mut self, payload: ClipboardEntry) {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.entries.push_front(StoredCopy {
+            id: self.next_id,
+            pinned: false,
+            payload,
+        });
+    }
+
     fn reorder_existing(&mut self, index: usize, now_unix_ms: u64) -> bool {
         if index == 0 {
             // Already the most recent: nothing to reorder.
             if let Some(entry) = self.entries.front_mut() {
-                entry.set_captured_unix_ms(now_unix_ms);
+                entry.payload.set_captured_unix_ms(now_unix_ms);
             }
             return false;
         }
         let Some(mut entry) = self.entries.remove(index) else {
             return false;
         };
-        entry.set_captured_unix_ms(now_unix_ms);
+        entry.payload.set_captured_unix_ms(now_unix_ms);
         self.entries.push_front(entry);
         true
     }
@@ -164,28 +183,63 @@ impl ClipboardHistory {
     fn make_room_for(&mut self, incoming_bytes: usize) {
         // Scan at most 50 lengths, not payload contents. Computing this avoids
         // a second accounting state that remove/clear/recopy could desynchronize.
-        let mut retained_bytes: usize =
-            self.entries.iter().map(ClipboardEntry::payload_bytes).sum();
+        let mut retained_bytes: usize = self.entries().map(ClipboardEntry::payload_bytes).sum();
         // Evict before cloning the new payload, bounding transient history
         // allocation too. Per-entry limits are smaller than the total budget.
         while self.entries.len() >= MAX_ENTRIES
             || retained_bytes + incoming_bytes > MAX_HISTORY_BYTES
         {
-            let Some(oldest) = self.entries.pop_back() else {
-                break;
-            };
-            retained_bytes -= oldest.payload_bytes();
+            // Pin admission always leaves space for one maximum-size copy.
+            let index = self
+                .entries
+                .iter()
+                .rposition(|entry| !entry.pinned)
+                .expect("clipboard pins reserve space for a new copy");
+            retained_bytes -= self.entries.remove(index).unwrap().payload.payload_bytes();
         }
     }
 
-    /// Newest first — the order the picker lists them.
+    /// Newest first. IPC and actions always use these indices.
     pub fn entries(&self) -> impl Iterator<Item = &ClipboardEntry> {
-        self.entries.iter()
+        self.entries.iter().map(|copy| &copy.payload)
     }
 
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&ClipboardEntry> {
-        self.entries.get(index)
+        self.entries.get(index).map(|copy| &copy.payload)
+    }
+
+    pub(crate) fn picker_entries(
+        &self,
+    ) -> impl Iterator<Item = (usize, u64, bool, &ClipboardEntry)> {
+        [true, false].into_iter().flat_map(|pinned| {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, copy)| {
+                    (copy.pinned == pinned).then_some((index, copy.id, pinned, &copy.payload))
+                })
+        })
+    }
+
+    pub(crate) fn toggle_pin(&mut self, index: usize) -> Result<bool, &'static str> {
+        let copy = self.entries.get(index).ok_or("Copy no longer available")?;
+        if !copy.pinned {
+            let mut count = 1;
+            let mut bytes = copy.payload.payload_bytes();
+            for pinned in self.entries.iter().filter(|item| item.pinned) {
+                count += 1;
+                bytes += pinned.payload.payload_bytes();
+            }
+            if count >= MAX_ENTRIES
+                || bytes + MAX_IMAGE_HISTORY_BYTES.max(MAX_TEXT_BYTES) > MAX_HISTORY_BYTES
+            {
+                return Err("Unpin another item to leave room for new copies");
+            }
+        }
+        let pinned = !copy.pinned;
+        self.entries[index].pinned = pinned;
+        Ok(pinned)
     }
 
     /// Drop one entry, returning whether it existed.
@@ -314,6 +368,12 @@ pub fn png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
 /// glyph never show side by side.
 #[must_use]
 pub fn picker_row(entry: &ClipboardEntry, index: usize) -> String {
+    picker_row_with_pin(entry, index, false)
+}
+
+pub(super) fn picker_row_with_pin(entry: &ClipboardEntry, index: usize, pinned: bool) -> String {
+    // Leave the type glyph first for the shared icon and thumbnail renderer.
+    let marker = if pinned { " Pinned" } else { "" };
     match entry {
         ClipboardEntry::Text { text, .. } => {
             let lines = text.lines().count();
@@ -322,7 +382,12 @@ pub fn picker_row(entry: &ClipboardEntry, index: usize) -> String {
             } else {
                 format!("{}c", text.chars().count())
             };
-            format!("\u{f0ea} {:>2}  {:<6} {}", index + 1, shape, preview(text))
+            format!(
+                "\u{f0ea}{marker} {:>2}  {:<6} {}",
+                index + 1,
+                shape,
+                preview(text)
+            )
         }
         ClipboardEntry::Png {
             bytes,
@@ -333,7 +398,7 @@ pub fn picker_row(entry: &ClipboardEntry, index: usize) -> String {
             // FA4 `file-image-o` stays below the 0xf600 FA5 floor the glyph
             // pin test enforces.
             format!(
-                "\u{f1c5} {:>2}  {}",
+                "\u{f1c5}{marker} {:>2}  {}",
                 index + 1,
                 png_preview_label(bytes.len(), *width, *height)
             )
@@ -475,10 +540,17 @@ impl crate::jwm::Jwm {
         changed
     }
 
-    fn on_clipboard_history_changed(&mut self) {
-        self.features
-            .system_ui
-            .refresh_clipboard(&self.features.clipboard);
+    fn refresh_open_clipboard_picker(&mut self) {
+        if self.features.system_ui.is_clipboard_picker() {
+            self.features
+                .system_ui
+                .refresh_clipboard(&self.features.clipboard);
+            self.mark_system_ui_dirty();
+        }
+    }
+
+    pub(crate) fn on_clipboard_history_changed(&mut self) {
+        self.refresh_open_clipboard_picker();
         self.broadcast_ipc_event(
             "clipboard/changed",
             serde_json::json!({ "count": self.features.clipboard.len() }),
@@ -511,9 +583,7 @@ impl crate::jwm::Jwm {
     /// Drop the whole history.
     pub(crate) fn clear_clipboard_history(&mut self) -> usize {
         let cleared = self.features.clipboard.clear();
-        self.features
-            .system_ui
-            .refresh_clipboard(&self.features.clipboard);
+        self.refresh_open_clipboard_picker();
         if cleared > 0 {
             self.broadcast_ipc_event(
                 "clipboard/changed",
@@ -533,15 +603,17 @@ impl crate::jwm::Jwm {
         let items: Vec<serde_json::Value> = self
             .features
             .clipboard
-            .entries()
+            .entries
+            .iter()
             .enumerate()
-            .map(|(index, entry)| match entry {
+            .map(|(index, copy)| match &copy.payload {
                 ClipboardEntry::Text {
                     text,
                     captured_unix_ms,
                 } => serde_json::json!({
                     "index": index,
                     "kind": "text",
+                    "pinned": copy.pinned,
                     "preview": preview(text),
                     "chars": text.chars().count(),
                     "captured_unix_ms": captured_unix_ms,
@@ -555,6 +627,7 @@ impl crate::jwm::Jwm {
                     let mut item = serde_json::json!({
                         "index": index,
                         "kind": "png",
+                        "pinned": copy.pinned,
                         "preview": png_preview_label(bytes.len(), *width, *height),
                         "bytes": bytes.len(),
                         "captured_unix_ms": captured_unix_ms,
@@ -613,6 +686,60 @@ mod tests {
         bytes.extend_from_slice(&(!crc).to_be_bytes());
         bytes.resize(33 + pad, 0);
         bytes
+    }
+
+    #[test]
+    fn pin_survives_recopies_and_evicts_the_oldest_unpinned_copy() {
+        let mut history = ClipboardHistory::new();
+        for i in 0..MAX_ENTRIES {
+            assert!(history.record(&format!("item {i}"), 1));
+        }
+        assert!(history.toggle_pin(MAX_ENTRIES - 1).unwrap());
+        let id = history.picker_entries().next().unwrap().1;
+        assert!(history.record("incoming", 1));
+        assert_eq!(history.len(), MAX_ENTRIES);
+        assert!(
+            history
+                .entries()
+                .all(|e| !matches!(e, ClipboardEntry::Text { text, .. } if text == "item 1"))
+        );
+        assert!(history.record("item 0", 2));
+        let (position, after, pinned, _) = history.picker_entries().next().unwrap();
+        assert_eq!((position, after, pinned), (0, id, true));
+        assert!(!history.toggle_pin(0).unwrap());
+        for index in 0..MAX_ENTRIES - 1 {
+            assert!(history.toggle_pin(index).unwrap());
+        }
+        assert!(history.toggle_pin(MAX_ENTRIES - 1).is_err());
+        assert!(history.record("room for new copies", 3));
+        assert_eq!(history.clear(), MAX_ENTRIES);
+        assert!(history.record("item 0", 1));
+        assert!(!history.entries[0].pinned);
+        assert_ne!(history.entries[0].id, id);
+    }
+
+    #[test]
+    fn image_pins_leave_room_for_one_maximum_size_copy() {
+        let mut history = ClipboardHistory::new();
+        let count = MAX_HISTORY_BYTES / MAX_IMAGE_HISTORY_BYTES;
+        for i in 0..count {
+            assert!(history.record_png(
+                &sample_png(i as u32 + 1, 1, MAX_IMAGE_HISTORY_BYTES - 33),
+                i as u64
+            ));
+            assert_eq!(history.toggle_pin(0).is_ok(), i + 1 < count);
+        }
+        assert!(history.record_png(&sample_png(90, 1, MAX_IMAGE_HISTORY_BYTES - 33), 99));
+        assert_eq!(history.len(), count);
+        assert_eq!(
+            history
+                .entries()
+                .map(ClipboardEntry::payload_bytes)
+                .sum::<usize>(),
+            MAX_HISTORY_BYTES
+        );
+        assert_eq!(history.get(0).unwrap().captured_unix_ms(), 99);
+        assert!(history.entries.iter().skip(1).all(|copy| copy.pinned));
     }
 
     #[test]

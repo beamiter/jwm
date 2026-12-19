@@ -643,7 +643,12 @@ impl Jwm {
 
     pub(crate) fn clear_system_ui_query(&mut self) {
         self.system_ui_query_replace = false;
-        if self.features.system_ui.is_clipboard_picker() {
+        if self.features.system_ui.searching_notifications() {
+            self.features.system_ui.edit_notification_query(
+                &self.features.notifications,
+                crate::jwm::features::system_ui::NotificationEdit::Clear,
+            );
+        } else if self.features.system_ui.is_clipboard_picker() {
             self.features
                 .system_ui
                 .clear_clipboard_query(&self.features.clipboard);
@@ -1987,6 +1992,55 @@ impl Jwm {
         Ok(())
     }
 
+    /// Search owns printable characters (including c, d, Space and digits).
+    /// Navigation and action buttons still use the normal list paths.
+    fn edit_notification_search(&mut self, keysym: u32, mods: Mods, repeat: bool) -> bool {
+        use crate::jwm::features::system_ui::NotificationEdit;
+
+        let edit = if !self.features.system_ui.searching_notifications() {
+            if !(keysym == keys::KEY_slash && mods.is_empty()
+                || keysym == keys::KEY_f && mods == Mods::CONTROL)
+            {
+                return false;
+            }
+            NotificationEdit::Search
+        } else if keysym == keys::KEY_Escape {
+            NotificationEdit::Cancel
+        } else if mods == Mods::CONTROL
+            && matches!(keysym, keys::KEY_BackSpace | keys::KEY_w | keys::KEY_u)
+        {
+            if self.system_ui_query_replace || keysym == keys::KEY_u {
+                NotificationEdit::Clear
+            } else {
+                NotificationEdit::DeleteWord
+            }
+        } else if keysym == keys::KEY_BackSpace {
+            if !mods.is_empty() {
+                return true;
+            }
+            if self.system_ui_query_replace {
+                NotificationEdit::Clear
+            } else {
+                NotificationEdit::Backspace
+            }
+        } else if matches!(keysym, keys::KEY_Return | keys::KEY_Delete) {
+            return repeat || !mods.is_empty();
+        } else if let Some(ch) = Self::system_ui_char(keysym, mods) {
+            if mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) {
+                return true;
+            }
+            self.consume_system_ui_query_replace();
+            NotificationEdit::Type(ch)
+        } else {
+            return false;
+        };
+        self.system_ui_query_replace = false;
+        self.features
+            .system_ui
+            .edit_notification_query(&self.features.notifications, edit);
+        true
+    }
+
     fn handle_notification_center_key(&mut self, backend: &mut dyn Backend, keysym: u32) {
         use crate::jwm::features::notifications::CloseReason;
 
@@ -3300,6 +3354,12 @@ impl Jwm {
             } else {
                 keysym
             };
+            if self.features.system_ui.is_notification_center()
+                && self.edit_notification_search(keysym, clean_state, repeat)
+            {
+                self.sync_system_ui(backend);
+                return Ok(());
+            }
             if self.features.system_ui.clipboard_clear_pending() {
                 // This question owns input until answered; an auto-repeat or
                 // a second Ctrl+Delete cannot confirm a destructive action.
@@ -3495,6 +3555,10 @@ impl Jwm {
                 if keysym == keys::KEY_Return && plain {
                     if !repeat {
                         self.copy_selected_clipboard(backend);
+                    }
+                } else if keysym == keys::KEY_p && clean_state == Mods::CONTROL {
+                    if !repeat {
+                        self.toggle_clipboard_pin(backend);
                     }
                 } else if keysym == keys::KEY_Delete && clean_state == Mods::CONTROL {
                     if !repeat {
@@ -6754,6 +6818,56 @@ mod tests {
     }
 
     #[test]
+    fn notification_search_treats_shortcut_characters_as_text_until_escape() {
+        use crate::jwm::features::{SystemUiState, notifications::NotificationRequest};
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let id = jwm.features.notifications.push(
+            &NotificationRequest {
+                summary: "CD 1".into(),
+                ..Default::default()
+            },
+            1_000,
+            false,
+        );
+        jwm.features.system_ui =
+            SystemUiState::notification_center(&jwm.features.notifications, 1_000);
+        let mut press = |jwm: &mut Jwm, key, mods| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, mods, false);
+        };
+        for key in [
+            keys::KEY_slash,
+            keys::KEY_c,
+            keys::KEY_d,
+            keys::KEY_space,
+            keys::KEY_1,
+        ] {
+            press(&mut jwm, key, Mods::empty());
+        }
+        assert_eq!(jwm.features.system_ui.search_query(), Some("cd 1"));
+        assert_eq!(
+            jwm.features.system_ui.selected_notification(),
+            Some((id, None))
+        );
+        press(&mut jwm, keys::KEY_w, Mods::CONTROL);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("cd "));
+        jwm.arm_system_ui_query_replace();
+        press(&mut jwm, keys::KEY_d, Mods::empty());
+        assert_eq!(jwm.features.system_ui.search_query(), Some("d"));
+        press(&mut jwm, keys::KEY_u, Mods::CONTROL);
+        press(&mut jwm, keys::KEY_BackSpace, Mods::empty());
+        assert_eq!(jwm.features.system_ui.search_query(), Some(""));
+        press(&mut jwm, keys::KEY_Escape, Mods::empty());
+        assert!(jwm.features.system_ui.is_notification_center());
+        assert_eq!(jwm.features.system_ui.search_query(), None);
+        press(&mut jwm, keys::KEY_f, Mods::CONTROL);
+        assert_eq!(jwm.features.system_ui.search_query(), Some(""));
+        press(&mut jwm, keys::KEY_Escape, Mods::empty());
+        assert!(jwm.features.notifications.get(id).is_some());
+        press(&mut jwm, keys::KEY_d, Mods::empty());
+        assert!(jwm.features.notifications.get(id).is_none());
+    }
+
+    #[test]
     fn search_shortcuts_repeat_by_word_and_respect_query_selection() {
         let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
         jwm.features.system_ui = repeat_test_launcher();
@@ -6806,6 +6920,49 @@ mod tests {
         jwm.on_key_press_internal(&mut backend, 1, Mods::CONTROL.bits())
             .unwrap();
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn clipboard_pin_follows_the_copy_across_filtering_recopies_and_new_arrivals() {
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        for key in [keys::KEY_c, keys::KEY_d, keys::KEY_Down] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);
+        }
+        for repeat in [false, true] {
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_p,
+                Mods::CONTROL,
+                repeat,
+            );
+        }
+        let snapshot = jwm.clipboard_json();
+        assert_eq!(snapshot["entries"][2]["pinned"], true);
+        assert_eq!(snapshot["entries"][0]["preview"], "other text");
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(2));
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("cd"));
+        jwm.features.clipboard.record("cd today", 1);
+        jwm.features
+            .system_ui
+            .refresh_clipboard(&jwm.features.clipboard);
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(3));
+        jwm.features.clipboard.record("cd documents", 1);
+        jwm.features
+            .system_ui
+            .refresh_clipboard(&jwm.features.clipboard);
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(0));
+        assert_eq!(jwm.clipboard_json()["entries"][0]["pinned"], true);
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_p,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(jwm.clipboard_json()["entries"][0]["pinned"], false);
     }
 
     #[test]

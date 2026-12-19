@@ -1993,6 +1993,16 @@ impl Jwm {
                     }
                     SystemUiHitTarget::Panel | SystemUiHitTarget::Unavailable => {}
                 },
+                // Right-click pins or unpins a copy without offering it.
+                3 if self.features.system_ui.is_clipboard_picker()
+                    && !self.features.system_ui.clipboard_clear_pending() =>
+                {
+                    if let SystemUiHitTarget::Item(row, _) = hit
+                        && self.features.system_ui.select_visible_row(row).is_some()
+                    {
+                        self.toggle_clipboard_pin(backend);
+                    }
+                }
                 // List-picker middle-click forget / dismiss / apply. Clipboard
                 // and the notification center are one-shot (the twin of `d` /
                 // Delete, no arm). Wi-Fi / Bluetooth keep the two-press armed
@@ -4412,6 +4422,66 @@ mod tests {
             jwm.features.system_ui.is_locked(),
             "the lock screen must ignore scrim clicks"
         );
+    }
+
+    #[test]
+    fn clipboard_arrivals_and_clear_repaint_the_open_picker_on_the_next_frame() {
+        use crate::jwm::features::system_ui::SystemUiState;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.clipboard.record("first", 1);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        jwm.features.clipboard.record("second", 2);
+        jwm.on_clipboard_history_changed();
+        assert!(jwm.system_ui_dirty);
+        jwm.flush_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert!(overlay.items[0].contains("second"));
+        assert_eq!(overlay.selected, Some(1));
+        assert!(!jwm.system_ui_dirty);
+
+        assert_eq!(jwm.clear_clipboard_history(), 2);
+        assert!(jwm.system_ui_dirty);
+        jwm.flush_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert_eq!(overlay.selected, None);
+        assert!(
+            overlay
+                .items
+                .iter()
+                .all(|row| !row.contains("first") && !row.contains("second"))
+        );
+    }
+
+    #[test]
+    fn right_click_pins_the_pointed_copy_without_changing_the_clipboard() {
+        use crate::jwm::features::system_ui::SystemUiState;
+
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        for i in 0..30 {
+            jwm.features.clipboard.record(&format!("copy {i}"), 1);
+        }
+        jwm.features.clipboard.record("latest", 1);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        assert_eq!(jwm.features.system_ui.scroll_list(6.0), Some(true));
+        for (row, pinned) in [(2, true), (0, false)] {
+            backend.system_ui_hit = SystemUiHitTarget::Item(row, 0.0);
+            <Jwm as WMController>::on_button_press(
+                &mut jwm,
+                &mut backend,
+                HitTarget::Background { output: None },
+                0,
+                3,
+                0,
+            );
+            let snapshot = jwm.clipboard_json();
+            assert_eq!(snapshot["entries"][0]["preview"], "latest");
+            assert_eq!(snapshot["entries"][8]["pinned"], pinned);
+            assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(8));
+            let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+            assert!(overlay.items[overlay.selected.unwrap()].contains("copy 22"));
+        }
     }
 
     #[test]

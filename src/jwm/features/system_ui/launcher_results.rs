@@ -162,7 +162,7 @@ impl SystemUiState {
         let editing = matches!(source, RefreshSource::Edit);
         *selected = 0;
         let mode = if restore_targets.is_some() {
-            launcher::QueryMode::Windows(query.trim().to_lowercase())
+            launcher::QueryMode::Restore(query.trim().to_lowercase())
         } else {
             launcher::parse_query(query)
         };
