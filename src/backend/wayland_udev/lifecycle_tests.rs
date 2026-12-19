@@ -1037,13 +1037,23 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
     }
 
     let read_state_atoms = || {
-        conn.get_property(false, first, net_wm_state, AtomEnum::ATOM, 0, u32::MAX)
+        let reply = conn
+            .get_property(false, first, net_wm_state, AtomEnum::ATOM, 0, u32::MAX)
             .expect("query _NET_WM_STATE")
             .reply()
-            .expect("read _NET_WM_STATE")
-            .value32()
-            .expect("32-bit state atoms")
-            .collect::<Vec<_>>()
+            .expect("read _NET_WM_STATE");
+        // The observer can reach Xvfb before Smithay's first write. A missing
+        // property has format zero and cannot confirm either addition or removal.
+        if reply.type_ == Atom::from(AtomEnum::NONE) {
+            return None;
+        }
+        assert_eq!(reply.type_, Atom::from(AtomEnum::ATOM));
+        Some(
+            reply
+                .value32()
+                .expect("32-bit state atoms")
+                .collect::<Vec<_>>(),
+        )
     };
     for (flag, atom) in [(NetWmState::Above, above), (NetWmState::Below, below)] {
         state
@@ -1054,18 +1064,18 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
         // this separate observer connection does not order the server's
         // handling of that write. Wait for the real property, not a delay.
         pump_xwm(&mut event_loop, &mut state, |_| {
-            read_state_atoms().contains(&atom)
+            read_state_atoms().is_some_and(|atoms| atoms.contains(&atom))
         });
-        assert!(read_state_atoms().contains(&atom));
+        assert!(read_state_atoms().expect("published state").contains(&atom));
 
         state
             .set_x11_net_state(first_win, flag, false)
             .expect("remove X11 state property");
         assert!(!state.has_x11_net_state(first_win, flag));
         pump_xwm(&mut event_loop, &mut state, |_| {
-            !read_state_atoms().contains(&atom)
+            read_state_atoms().is_some_and(|atoms| !atoms.contains(&atom))
         });
-        assert!(!read_state_atoms().contains(&atom));
+        assert!(!read_state_atoms().expect("published state").contains(&atom));
     }
 
     let first_frame = state.x11_surfaces[&first_win]
@@ -1153,10 +1163,10 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
         .expect("publish XWayland maximize");
     assert!(state.x11_surfaces[&first_win].is_maximized());
     pump_xwm(&mut event_loop, &mut state, |_| {
-        let atoms = read_state_atoms();
-        atoms.contains(&maximized_horz) && atoms.contains(&maximized_vert)
+        read_state_atoms()
+            .is_some_and(|atoms| atoms.contains(&maximized_horz) && atoms.contains(&maximized_vert))
     });
-    let atoms = read_state_atoms();
+    let atoms = read_state_atoms().expect("published maximize state");
     assert!(atoms.contains(&maximized_horz) && atoms.contains(&maximized_vert));
 
     // `Geometry` has no `PartialEq`; compare its fields.
