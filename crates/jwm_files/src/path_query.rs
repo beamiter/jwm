@@ -10,8 +10,11 @@ impl PathQuery {
     /// Invalid or remote explicit file URIs match nothing. Valid local URIs
     /// are decoded losslessly and use the same casefolded substring matching.
     pub(super) fn new(query: &str) -> Self {
-        let terms = query
-            .split_whitespace()
+        Self::from_terms(query.split_whitespace())
+    }
+
+    pub(super) fn from_terms<'a>(terms: impl Iterator<Item = &'a str>) -> Self {
+        let terms = terms
             .map(|term| {
                 let display = if term.starts_with("file://") {
                     let path = crate::native_path::local_file_uri(
@@ -55,5 +58,12 @@ mod tests {
         assert!(!query.matches(&["first field"]));
         assert!(!query.matches(&[]));
         assert!(PathQuery::new(" ").matches(&[]));
+    }
+
+    #[test]
+    fn ordinary_path_search_keeps_tab_filters_literal() {
+        let query = PathQuery::new("is:remote");
+        assert!(query.matches(&["/work/is:remote"]));
+        assert!(!query.matches(&["sftp://example.org/work"]));
     }
 }

@@ -16,6 +16,30 @@ pub(super) struct Entry {
     pub(super) label: String,
     pub(super) path: String,
     pub(super) pinned: bool,
+    remote: bool,
+}
+
+enum TabFilter {
+    Pinned(bool),
+    Remote(bool),
+    Current,
+}
+
+impl TabFilter {
+    fn parse(term: &str) -> Option<Self> {
+        let (key, value) = term.split_once([':', '：'])?;
+        if !key.eq_ignore_ascii_case("is") && key != "状态" {
+            return None;
+        }
+        match value.to_ascii_lowercase().as_str() {
+            "pinned" | "固定" => Some(Self::Pinned(true)),
+            "unpinned" | "未固定" => Some(Self::Pinned(false)),
+            "remote" | "远程" => Some(Self::Remote(true)),
+            "local" | "本地" => Some(Self::Remote(false)),
+            "current" | "当前" => Some(Self::Current),
+            _ => None,
+        }
+    }
 }
 
 impl Presentation {
@@ -31,16 +55,20 @@ impl Presentation {
         }));
         let entries = labels
             .into_iter()
-            .map(
+            .filter_map(
                 |crate::tab_strip::TabLabel {
                      id,
                      title,
                      location,
-                 }| Entry {
-                    id,
-                    label: title,
-                    path: location,
-                    pinned: tabs.tab(id).is_some_and(|tab| tab.pinned),
+                 }| {
+                    let tab = tabs.tab(id)?;
+                    Some(Entry {
+                        id,
+                        label: title,
+                        path: location,
+                        pinned: tab.pinned,
+                        remote: tab.remote.is_some(),
+                    })
                 },
             )
             .collect();
@@ -50,13 +78,31 @@ impl Presentation {
         }
     }
 
-    /// Every whitespace-delimited term must match this entry's displayed
-    /// label or full path. The returned order and identity are unchanged.
-    /// A local URI is decoded losslessly and uses the same substring filter.
+    /// Apply state filters to the same snapshot as the path and label.
+    /// A leading "-- " keeps names such as "is:pinned" searchable.
     pub(super) fn filtered(&self, query: &str) -> Vec<&Entry> {
-        let query = PathQuery::new(query);
+        let mut filters = Vec::new();
+        let query = if let Some(literal) = query.trim_start().strip_prefix("-- ") {
+            PathQuery::new(literal)
+        } else {
+            PathQuery::from_terms(query.split_whitespace().filter(|term| {
+                if let Some(filter) = TabFilter::parse(term) {
+                    filters.push(filter);
+                    false
+                } else {
+                    true
+                }
+            }))
+        };
         self.entries
             .iter()
+            .filter(|entry| {
+                filters.iter().all(|filter| match filter {
+                    TabFilter::Pinned(pinned) => entry.pinned == *pinned,
+                    TabFilter::Remote(remote) => entry.remote == *remote,
+                    TabFilter::Current => entry.id == self.active,
+                })
+            })
             .filter(|entry| query.matches(&[&entry.label, &entry.path]))
             .collect()
     }
@@ -173,5 +219,38 @@ mod tests {
         assert_eq!(data.filtered("école")[0].id, data.entries[2].id);
         assert!(data.filtered("strasse école").is_empty());
         assert_eq!(data.filtered("\t  ").len(), 3);
+    }
+
+    #[test]
+    fn tab_filters_use_live_metadata_and_distinguish_tabs_with_identical_paths() {
+        let data = presentation(
+            [
+                "/work/is:remote",
+                "/work/shared",
+                "sftp://example.org/work/shared",
+                "docker://test/work/shared",
+                "/work/shared",
+            ]
+            .map(PathBuf::from)
+            .into(),
+            3,
+            4,
+        );
+        let indices = |text: &str| {
+            data.filtered(text)
+                .iter()
+                .map(|entry| data.entries.iter().position(|e| e.id == entry.id).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices("IS:PINNED work is:remote"), [2]);
+        assert_eq!(indices("状态：远程 状态:未固定 shared"), [3]);
+        assert_eq!(indices("状态：本地 shared"), [1, 4]);
+        assert_eq!(indices("is:current is:unpinned"), [4]);
+        assert_eq!(indices("file:///work/shared 状态：当前"), [4]);
+        assert_eq!(indices("状态：固定 is：local"), [0, 1]);
+        assert!(indices("is:local is:remote").is_empty());
+        assert!(indices("is:unpinned is:pinned").is_empty());
+        assert!(indices("is:local file://example.org/work").is_empty());
+        assert_eq!(indices("-- is:remote"), [0]);
     }
 }

@@ -211,7 +211,10 @@ impl Inner {
         popup.set_widget_name("jwm-files-tab-switcher-popup");
         let entry = gtk::Entry::new();
         entry.set_widget_name("jwm-files-tab-switcher-entry");
-        entry.set_placeholder_text(Some("查找标签页…"));
+        entry.set_placeholder_text(Some("查找标签页 · is:pinned  is:remote"));
+        entry.set_tooltip_text(Some(
+            "按名称、路径或状态查找，可组合多个条件。\n状态：固定 / 未固定 / 当前 / 本地 / 远程\n用 -- is:pinned 查找含有 is:pinned 的路径。",
+        ));
         entry.set_hexpand(true);
         let list = gtk::ListBox::new();
         list.set_widget_name("jwm-files-tab-switcher-list");

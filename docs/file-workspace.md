@@ -2257,6 +2257,13 @@ current window. Type parts of its folder name or full path. The list shows
 the full path and marks the current and pinned tabs. Use **↑/↓** to choose,
 **Enter** to switch, or **Esc** to dismiss the list.
 
+Combine folder names or paths with `is:pinned`, `is:unpinned`, `is:current`,
+`is:local` or `is:remote`. For example, `is:pinned is:remote report`
+finds pinned SFTP or Docker tabs whose name or path contains “report”.
+Chinese forms include `状态：固定`, `状态：未固定`, `状态：当前`,
+`状态：本地` and `状态：远程`. To search for a folder whose name
+contains the literal text `is:pinned`, type `-- is:pinned`.
+
 Right-click a tab or press **Menu** or **Shift+F10** while it is focused to
 close that tab, the other tabs, or the tabs to its right. Use the reopen
 command repeatedly to restore a closed group from left to right.

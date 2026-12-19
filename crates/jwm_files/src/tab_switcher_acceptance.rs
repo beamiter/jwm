@@ -260,7 +260,18 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
             .iter()
             .any(|row| row_text(row).contains("RawParent%�") && row_text(row).contains("当前"))
     );
-    entry.set_text("bEtApArEnT SHARED");
+    entry.set_text("is:pinned 状态：本地 shared");
+    until(
+        || rows(&list).len() == 1 && row_text(&rows(&list)[0]).contains("AlphaParent"),
+        "pin and location filters intersected with the folder name",
+    );
+    entry.set_text("is:remote");
+    until(|| rows(&list).is_empty(), "these tabs are all local");
+    entry.emit_activate();
+    settle();
+    assert!(popup.is_visible());
+    assert_eq!(active_id(&window), ids[3]);
+    entry.set_text("bEtApArEnT is:unpinned SHARED");
     until(
         || rows(&list).len() == 1 && row_text(&rows(&list)[0]).contains("BetaParent"),
         "case-insensitive terms distinguished identical basenames",
@@ -286,7 +297,7 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
         popup, first_popup,
         "opening the real button reuses its popup"
     );
-    entry.set_text(r"\x80 shared");
+    entry.set_text(r"\x80 shared 状态：未固定");
     until(
         || rows(&list).len() == 1 && row_text(&rows(&list)[0]).contains(r"RawParent%\x80"),
         "the escaped raw path differed from its UTF-8 lookalike",
