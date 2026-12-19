@@ -63,6 +63,7 @@ const QUOTE_TAG: &str = "jwm-knowledge-quote";
 #[derive(Clone, Default)]
 pub(super) struct TabState {
     pub(super) active: bool,
+    pub(super) browse_only_launch: bool,
     space: Option<SpaceId>,
     collection: Option<CollectionId>,
     inbox: bool,
@@ -1061,6 +1062,7 @@ impl View {
                 self.update(|tab| tab.incoming_excerpt = None);
                 self.open_incoming_excerpt(id);
             } else if state.intake.is_none()
+                && !state.browse_only_launch
                 && state.synced_location.as_ref() != Some(&target.synced_location())
             {
                 self.open_current_location(state, target);
@@ -1196,6 +1198,8 @@ impl View {
             }
             let tab = browser.tabs.active_mut();
             tab.knowledge.active = active;
+            // A deliberate mode switch is distinct from a bare desktop launch.
+            tab.knowledge.browse_only_launch = false;
             if let Some(intake) = intake {
                 // Explicit intake already determines the active source.
                 // Returning to this tab must restore its reader, not run a
