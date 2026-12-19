@@ -458,14 +458,15 @@ impl Dialog<'_> {
                 && let Some(computer) = hub.computers.get(index)
             {
                 name = &computer.name;
-                if let Some(rect) = l.quality(y) {
-                    let label = match qualities[index] {
-                        StreamQuality::Auto => "Auto",
-                        StreamQuality::Economy => "720p",
-                        StreamQuality::Balanced => "1080p",
-                        StreamQuality::High => "1440p",
-                        StreamQuality::Native => "Native",
-                    };
+                let label = match qualities[index] {
+                    StreamQuality::Auto => "Auto",
+                    StreamQuality::Economy => "720p",
+                    StreamQuality::Balanced => "1080p",
+                    StreamQuality::High => "1440p",
+                    StreamQuality::Native => "Native",
+                };
+                let column = l.quality(y);
+                if let Some(rect) = column {
                     let Rect(qx, qy, qw, qh) = rect;
                     let focused = matches!(self.hover, Some(Hit::Quality(i, _)) if i == index);
                     c.rect(
@@ -494,6 +495,9 @@ impl Dialog<'_> {
                     c.text(status_x, y + (l.row - 26) / 2, &status, 16., ink, 195);
                     right = status_x - 14;
                     detail = computer.detail.clone();
+                } else if column.is_none() {
+                    // Left/Right still edits the preset when the arrows do not fit.
+                    detail = format!("{label} · {status} · {}", computer.detail);
                 } else {
                     detail = format!("{status} · {}", computer.detail);
                 }

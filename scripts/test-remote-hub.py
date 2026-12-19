@@ -133,17 +133,26 @@ def run(binary, work, screenshots, jwm):
         dialog('Options · Laptop')
         send('key', 'Escape')
         win = dialog()
-        # A failed Connect returns to a usable list. Change quality in place
-        # and ensure changes apply to the selected computer only.
-        def preset_saved():
-            try:
-                return 'quality' in json.loads(cmd(binary, 'profile', 'show', 'Laptop'))['viewer']
-            except subprocess.CalledProcessError:
-                return False  # The writer can still hold the exclusive profile lock.
 
+        # F2 runs on the same event loop after the edit. Polling "profile show"
+        # here instead would take the exclusive directory lock away from the writer.
+        def check_preset(quality):
+            send('key', 'F2')
+            dialog('Options · Laptop')
+            expected = added | {'viewer': added['viewer'] | {'quality': quality}}
+            assert json.loads(cmd(binary, 'profile', 'show', 'Laptop')) == expected
+            assert cmd(binary, 'profile', 'show', 'studio') == original
+            send('key', 'Escape')
+            return dialog()
+
+        # Exercise both keyboard navigation and an arrow on an unselected row.
+        assert 'quality' not in added['viewer']
         send('key', 'Down', 'Right')
-        wait_for('saved preset', preset_saved, picker)
-        assert cmd(binary, 'profile', 'show', 'studio') == original
+        win = check_preset('economy')
+        send('mousemove', '--window', win, '985', '282', 'click', '1')
+        win = check_preset('balanced')
+        # A failed Connect returns to a usable list.
+        send('key', 'Down')
         send('mousemove', '--window', win, '930', str(h - 33), 'click', '1')
         snapshot(dialog('Connection failed'), 'offline')
         send('key', 'Return')
@@ -209,11 +218,14 @@ def run(binary, work, screenshots, jwm):
         win = dialog()
         geometry = screen.create_resource_object('window', int(win)).get_geometry()
         assert (geometry.width, geometry.height) == (320, 240)
-        snapshot(win, 'compact')
-        send('key', 'F2')
+        # Even when arrows do not fit, the preset stays editable and visible.
+        send('key', 'Right', 'F2')
         dialog('Options · studio')
+        expected = json.loads(original)
+        expected['viewer']['quality'] = 'economy'
+        assert json.loads(cmd(binary, 'profile', 'show', 'studio')) == expected
         send('key', 'Escape')
-        dialog()
+        snapshot(dialog(), 'compact')
         send('key', 'Escape')
         assert picker.wait(timeout=10) == 0
         print('Quick add, status, search, safe edits, view-only connection and small screen passed.')

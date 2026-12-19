@@ -446,10 +446,24 @@ fn view_once(profile: &Profile) -> Profile {
     temporary
 }
 
+// Even a short-lived "profile show" reader owns the exclusive directory
+// lock. Retry only acquisition, never an action that may already have run.
+fn open_for_action(directory: &Path) -> io::Result<Store> {
+    for delay in [2, 4, 8, 16, 32] {
+        match Store::open(directory) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    Store::open(directory)
+}
+
 // Recheck permissions and destination after the dialog, holding the lock
 // only while reading or updating disk, never across a session.
 fn unchanged_profile(directory: &Path, name: &str, original: &Profile) -> RemoteResult<Store> {
-    let store = Store::open(directory)?;
+    let store = open_for_action(directory)?;
     if validated_profile(store.load(name)?)? != *original {
         return Err(
             profile_error("This connection changed. Review it again before continuing.").into(),
@@ -811,6 +825,35 @@ fn add_connection(directory: &Path, entries: &[Candidate]) -> RemoteResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_changes_cannot_bypass_a_busy_store_or_overwrite_a_newer_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("profiles");
+        let store = Store::init(&directory).unwrap();
+        let original = profile_from_command(
+            Cli::try_parse_from(["jwm-remote", "connect", "localhost"])
+                .unwrap()
+                .command,
+        )
+        .unwrap();
+        store.save("desk", &original, false).unwrap();
+        let save = || save_quality(&directory, "desk", &original, StreamQuality::Economy);
+        let busy = save().unwrap_err();
+        assert_eq!(
+            busy.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let newer = view_once(&original);
+        assert_ne!(newer, original);
+        store.save("desk", &newer, true).unwrap();
+        drop(store);
+        assert!(save().is_err());
+        assert_eq!(
+            Store::open(&directory).unwrap().load("desk").unwrap(),
+            newer
+        );
+    }
 
     #[test]
     fn one_shot_preview_reduces_permissions_without_editing_saved_settings() {
