@@ -8,9 +8,11 @@ use crate::remote::protocol::relay_server_handshake;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, TcpListener};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
+
+mod phone;
 
 const MAX_HOSTS: usize = 32;
 const MAX_PENDING: usize = 16;
@@ -55,6 +57,22 @@ impl Drop for Registration<'_> {
 }
 
 pub fn run_relay(listen: &str, key_file: &Path) -> RemoteResult<()> {
+    run(listen, key_file, None)
+}
+
+/// Also accept browser TLS on a dedicated port while the configured phone
+/// host is registered. The public browser never enters the desktop registry.
+pub fn run_relay_with_phone(
+    listen: &str,
+    key_file: &Path,
+    phone_listen: SocketAddr,
+    phone_id: &str,
+) -> RemoteResult<()> {
+    let port = phone::Port::new(phone_listen, phone_id)?;
+    run(listen, key_file, Some(&port))
+}
+
+fn run(listen: &str, key_file: &Path, phone: Option<&phone::Port>) -> RemoteResult<()> {
     let key = load_relay_key(key_file)?;
     let listener = bind_listener(listen).map_err(|error| {
         io::Error::new(error.kind(), format!("cannot bind relay {listen}: {error}"))
@@ -63,10 +81,22 @@ pub fn run_relay(listen: &str, key_file: &Path) -> RemoteResult<()> {
     signal_hook::flag::register(SIGINT, Arc::clone(&shutdown))?;
     signal_hook::flag::register(SIGTERM, Arc::clone(&shutdown))?;
     eprintln!("jwm-remote: relay listening on {}", listener.local_addr()?);
-    serve(listener, &key, &shutdown)
+    match phone {
+        None => serve(listener, &key, &shutdown),
+        Some(port) => serve_with_phone(listener, &key, &shutdown, Some(port)),
+    }
 }
 
 pub(super) fn serve(listener: TcpListener, key: &[u8], shutdown: &AtomicBool) -> RemoteResult<()> {
+    serve_with_phone(listener, key, shutdown, None)
+}
+
+fn serve_with_phone(
+    listener: TcpListener,
+    key: &[u8],
+    shutdown: &AtomicBool,
+    phone: Option<&phone::Port>,
+) -> RemoteResult<()> {
     listener.set_nonblocking(true)?;
     let rooms = Rooms::default();
     thread::scope(|scope| {
@@ -106,7 +136,7 @@ pub(super) fn serve(listener: TcpListener, key: &[u8], shutdown: &AtomicBool) ->
                 .name("jwm-remote-relay".into())
                 .spawn_scoped(scope, move || {
                     // Invalid handshakes and scanners must not fill a public server's logs.
-                    let _ = handle(&connection, key, rooms, shutdown);
+                    let _ = handle(&connection, key, rooms, shutdown, phone);
                 });
             if let Err(error) = spawned {
                 eprintln!("jwm-remote: cannot start relay worker: {error}");
@@ -125,22 +155,35 @@ fn handle(
     key: &[u8],
     rooms: &Rooms,
     shutdown: &AtomicBool,
+    phone: Option<&phone::Port>,
 ) -> RemoteResult<()> {
     let mut stream = connection.socket.try_clone()?;
     configure(&stream)?;
     let deadline = TcpStreamDeadline::arm(&stream, SETUP_TIMEOUT)?;
     let keys = relay_server_handshake(&mut stream, key)?;
     let mut peer = Control::new(stream, keys.into_server())?;
+    if phone.is_some() {
+        // A role byte, 16-byte session tag and 48-byte ID can reach the
+        // second padding bucket. Only the first message needs this bound.
+        peer.reader.set_max_payload_len(256);
+    }
     let (kind, request) = peer.reader.read_message()?;
-    let Some((&role, id)) = request.split_first() else {
+    peer.reader.set_max_payload_len(64);
+    let Some((&role, body)) = request.split_first() else {
         return Err(invalid_response().into());
     };
-    let id = std::str::from_utf8(id)?;
-    if kind != MessageKind::Hello || !valid_id(id) {
+    if kind != MessageKind::Hello {
         return Err(invalid_response().into());
     }
     drop(deadline);
     connection.pending.store(false, Ordering::Release);
+    if role == PHONE {
+        return phone::register(phone, peer, body, shutdown);
+    }
+    let id = std::str::from_utf8(body)?;
+    if !valid_id(id) {
+        return Err(invalid_response().into());
+    }
     match role {
         HOST => host(peer, id, rooms, shutdown),
         VIEWER => {
@@ -188,12 +231,7 @@ fn host(mut host: Control, id: &str, rooms: &Rooms, shutdown: &AtomicBool) -> Re
             return Ok(());
         }
         if heartbeat.elapsed() >= KEEPALIVE {
-            let _deadline = TcpStreamDeadline::arm(host.socket(), SETUP_TIMEOUT)?;
-            host.send(MessageKind::Heartbeat, &[])?;
-            let (kind, body) = host.reader.read_message()?;
-            if kind != MessageKind::Heartbeat || !body.is_empty() {
-                return Err(invalid_response().into());
-            }
+            ping(&mut host)?;
             heartbeat = Instant::now();
         }
     };
@@ -201,6 +239,16 @@ fn host(mut host: Control, id: &str, rooms: &Rooms, shutdown: &AtomicBool) -> Re
     viewer.send(MessageKind::HelloAck, PAIRED)?;
     host.send(MessageKind::HelloAck, PAIRED)?;
     forward(host.into_stream()?, viewer.into_stream()?, shutdown)?;
+    Ok(())
+}
+
+fn ping(host: &mut Control) -> RemoteResult<()> {
+    let _deadline = TcpStreamDeadline::arm(host.socket(), SETUP_TIMEOUT)?;
+    host.send(MessageKind::Heartbeat, &[])?;
+    let (kind, body) = host.reader.read_message()?;
+    if kind != MessageKind::Heartbeat || !body.is_empty() {
+        return Err(invalid_response().into());
+    }
     Ok(())
 }
 

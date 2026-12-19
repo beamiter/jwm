@@ -15,7 +15,7 @@ use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
 use jwm::remote::quality::StreamQuality;
-use jwm::remote::relay::{Endpoint, run_relay};
+use jwm::remote::relay::{Endpoint, run_relay, run_relay_with_phone};
 use jwm::remote::relay_setup::{
     RelayRoute, Role, current_remote_dir, default_desktop_key, relay_key_path,
 };
@@ -55,9 +55,9 @@ const DEFAULT_JPEG_QUALITY_FLOOR: u8 = 40;
 /// Default `--clipboard-file-limit`; matches `clipboard_sync::DEFAULT_FILE_LIMIT`.
 const DEFAULT_CLIPBOARD_FILE_LIMIT: &str = "2G";
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 struct RelayArgs {
-    /// Connect out to a private relay. Use the same ID on both desktops.
+    /// Connect out to a private relay. Match the viewer ID or the relay server’s --phone-id.
     ///
     /// A bare ID uses the default relay in $XDG_CONFIG_HOME/jwm/remote/relay.toml
     /// (written by enroll or invite --relay).
@@ -85,15 +85,15 @@ impl RelayArgs {
         resolve_key_path(None)
     }
 
-    fn endpoint(self, direct: Option<String>) -> RemoteResult<Endpoint> {
-        let Some(route) = self.relay else {
+    fn endpoint(&self, direct: Option<String>) -> RemoteResult<Endpoint> {
+        let Some(route) = &self.relay else {
             return direct
                 .map(Endpoint::Direct)
                 .ok_or_else(|| profile_error("provide a host address or --relay").into());
         };
         let target = route.resolve(current_remote_dir)?;
-        let key_file = match self.relay_key_file {
-            Some(path) => path,
+        let key_file = match &self.relay_key_file {
+            Some(path) => path.clone(),
             None => relay_key_path(&current_remote_dir()?),
         };
         Ok(Endpoint::Relay { target, key_file })
@@ -249,6 +249,12 @@ enum Command {
         /// Required private relay access key file, created with keygen --output.
         #[arg(long, value_name = "PATH")]
         relay_key_file: PathBuf,
+        /// Dedicated HTTPS address for a registered phone host, e.g. 0.0.0.0:8443.
+        #[arg(long, requires = "phone_id", value_name = "IP:PORT")]
+        phone_listen: Option<std::net::SocketAddr>,
+        /// Permit one phone host with this routing ID. Requires --phone-listen.
+        #[arg(long, requires = "phone_listen", value_name = "ID")]
+        phone_id: Option<String>,
     },
     /// Start a viewer controlled by versioned JSON lines on standard input and output.
     Session(managed_session::SessionArgs),
@@ -1639,7 +1645,13 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
         Command::Relay {
             listen,
             relay_key_file,
-        } => run_relay(&listen, &relay_key_file),
+            phone_listen,
+            phone_id,
+        } => match (phone_listen, phone_id) {
+            (None, None) => run_relay(&listen, &relay_key_file),
+            (Some(addr), Some(id)) => run_relay_with_phone(&listen, &relay_key_file, addr, &id),
+            _ => Err("use --phone-listen and --phone-id together".into()),
+        },
         Command::Pick(args) => picker::run_picker(args),
         Command::Session(args) => managed_session::run(args),
         Command::ClipboardStaging { action } => {

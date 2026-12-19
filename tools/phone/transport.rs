@@ -4,7 +4,7 @@ use super::{
     http::{self, Request},
     session::{Reply, Session},
 };
-use jwm::remote::RemoteResult;
+use jwm::remote::{RemoteResult, relay::PhoneRelay};
 use nix::poll::{PollFd, PollFlags, poll};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use signal_hook::{
@@ -26,52 +26,90 @@ struct Exchange {
     reply: mpsc::Sender<Reply>,
 }
 
+pub(super) enum Incoming {
+    Local(TcpListener),
+    Relay(Box<PhoneRelay>),
+}
+
+impl Incoming {
+    fn accept(&self, stop: &AtomicBool) -> RemoteResult<Option<TcpStream>> {
+        let socket = match self {
+            Self::Relay(relay) => return relay.accept(stop),
+            Self::Local(socket) => socket,
+        };
+        let mut fds = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
+        while !stop.load(Ordering::Relaxed) {
+            match poll(&mut fds, 200u16) {
+                Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                Ok(_) => {}
+                Err(error) => return Err(error.into()),
+            }
+            match socket.accept() {
+                Ok((stream, peer)) => {
+                    if peer.ip().is_loopback()
+                        || matches!(peer.ip(), std::net::IpAddr::V4(ip) if ip.is_private())
+                    {
+                        return Ok(Some(stream));
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub(super) fn serve(
-    listener: TcpListener,
+    incoming: Incoming,
     config: Arc<ServerConfig>,
     authority: &str,
     mut session: Session,
 ) -> RemoteResult<()> {
-    listener.set_nonblocking(true)?;
+    let relayed = matches!(incoming, Incoming::Relay(_));
+    if let Incoming::Local(listener) = &incoming {
+        listener.set_nonblocking(true)?;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM, SIGHUP] {
         flag::register(signal, stop.clone())?;
     }
+    let failure = std::sync::OnceLock::new();
     std::thread::scope(|scope| {
-        // Workers wait for their own replies, bounding the queue as well
-        // as the number of simultaneous connections and in-flight frames.
+        // Each worker owns at most one request. The relay limits simultaneous
+        // pending registrations from the same source address to four.
         let (send, receive) = mpsc::channel();
-        for _ in 0..6 {
-            let (socket, config, send, stop) = (&listener, &config, send.clone(), &stop);
+        let workers = if relayed { 4 } else { 6 };
+        for _ in 0..workers {
+            let (source, config, send, stop) = (&incoming, &config, send.clone(), &stop);
+            let failure = &failure;
             scope.spawn(move || {
-                let mut fds = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
                 while !stop.load(Ordering::Relaxed) {
-                    match poll(&mut fds, 200u16) {
-                        Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-                        Ok(_) => {}
-                        Err(_) => break,
-                    }
-                    match socket.accept() {
-                        Ok((stream, peer)) => {
-                            if peer.ip().is_loopback()
-                                || matches!(peer.ip(), std::net::IpAddr::V4(ip) if ip.is_private())
-                            {
-                                // Client errors have no effect on other clients. In particular,
-                                // never log incoming bytes, bearer tokens, or pairing attempts.
-                                let _ = exchange(stream, config.clone(), authority, &send);
+                    match source.accept(stop) {
+                        Ok(Some(stream)) => {
+                            // A broken browser connection must not revoke another
+                            // request. Never log bytes containing credentials.
+                            let _ =
+                                exchange(stream, config.clone(), authority, &send, relayed, stop);
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            // Loss of the authorized route closes the entire grant.
+                            // There is no fallback to another network or a local bind.
+                            if !stop.swap(true, Ordering::AcqRel) {
+                                let _ = failure.set(error);
                             }
+                            break;
                         }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock
-                                    | io::ErrorKind::Interrupted
-                                    | io::ErrorKind::ConnectionAborted
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(_) => break,
                     }
                 }
             });
@@ -82,7 +120,8 @@ pub(super) fn serve(
         drop(receive);
         drop(session); // release any held buttons before waiting for TLS shutdown
         result
-    })
+    })?;
+    failure.into_inner().map_or(Ok(()), Err)
 }
 
 fn dispatch(
@@ -111,31 +150,53 @@ fn dispatch(
 
 // A per-read timeout alone would allow a partial request to occupy a worker
 // indefinitely. Bound the complete handshake and request, then the response.
-struct Socket(TcpStream, Instant);
+const IO_LIMIT: Duration = Duration::from_secs(4);
+const MAX_REQUESTS: usize = 128;
 
-impl Socket {
+struct Socket<'a> {
+    stream: TcpStream,
+    deadline: Instant,
+    stop: &'a AtomicBool,
+}
+
+impl Socket<'_> {
     fn remaining(&self) -> io::Result<Duration> {
-        self.1
+        self.deadline
             .checked_duration_since(Instant::now())
             .filter(|t| !t.is_zero())
             .ok_or(io::ErrorKind::TimedOut.into())
     }
 }
 
-impl Read for Socket {
+impl Read for Socket<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.set_read_timeout(Some(self.remaining()?))?;
-        self.0.read(buf)
+        // An idle browser must not delay a local stop until its next request.
+        while !self.stop.load(Ordering::Relaxed) {
+            let wait = self.remaining()?.min(Duration::from_millis(200));
+            self.stream.set_read_timeout(Some(wait))?;
+            match self.stream.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
+        Err(io::ErrorKind::ConnectionAborted.into())
     }
 }
 
-impl Write for Socket {
+impl Write for Socket<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.set_write_timeout(Some(self.remaining()?))?;
-        self.0.write(buf)
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.stream.flush()
     }
 }
 
@@ -144,35 +205,70 @@ fn exchange(
     config: Arc<ServerConfig>,
     authority: &str,
     send: &mpsc::Sender<Exchange>,
+    reuse: bool,
+    stop: &AtomicBool,
 ) -> RemoteResult<()> {
+    use std::io::BufRead;
+
     socket.set_nonblocking(false)?;
     socket.set_nodelay(true)?;
+    // StreamOwned implements BufRead. Keep the same TLS buffer throughout
+    // the exchange, including bytes already read from the next request.
     let mut stream = StreamOwned::new(
         ServerConnection::new(config)?,
-        Socket(socket, Instant::now() + Duration::from_secs(4)),
+        Socket {
+            stream: socket,
+            deadline: Instant::now() + IO_LIMIT,
+            stop,
+        },
     );
-    let request = http::read_request(&mut stream, authority);
-    stream.sock.1 = Instant::now() + Duration::from_secs(4);
-    match request {
-        Err(status) => http::respond(&mut stream, status, "text/plain", &[])?,
-        Ok(request) if request.method == "GET" => {
-            let (mime, asset): (&str, &[u8]) = match request.path.as_str() {
-                "/" => ("text/html; charset=utf-8", include_bytes!("index.html")),
-                "/phone.css" => ("text/css; charset=utf-8", include_bytes!("phone.css")),
-                "/phone.js" => ("text/javascript; charset=utf-8", include_bytes!("phone.js")),
-                _ => return Err("unrecognized phone asset".into()),
-            };
-            http::respond(&mut stream, 200, mime, asset)?;
+    for number in 1..=MAX_REQUESTS {
+        stream.sock.deadline = Instant::now() + IO_LIMIT;
+        if stop.load(Ordering::Relaxed) || stream.fill_buf()?.is_empty() {
+            break;
         }
-        Ok(request) => {
-            let (reply, received) = mpsc::channel();
-            send.send(Exchange { request, reply })
-                .map_err(|_| "phone sharing ended")?;
-            match received.recv()? {
-                Reply::Status(status) => http::respond(&mut stream, status, "text/plain", &[])?,
-                Reply::Json(data) => http::respond(&mut stream, 200, "application/json", &data)?,
-                Reply::Jpeg(data) => http::respond(&mut stream, 200, "image/jpeg", &data)?,
+        let request = http::read_request(&mut stream, authority);
+        stream.sock.deadline = Instant::now() + IO_LIMIT;
+        let request = match request {
+            Ok(request) => request,
+            Err(status) => {
+                http::respond(&mut stream, status, "text/plain", &[], false)?;
+                break;
             }
+        };
+        let keep = reuse && number < MAX_REQUESTS && request.keep_alive;
+        let reply;
+        let (status, mime, body): (u16, &str, &[u8]) = if request.method == "GET" {
+            match request.path.as_str() {
+                "/" => (
+                    200,
+                    "text/html; charset=utf-8",
+                    include_bytes!("index.html"),
+                ),
+                "/phone.css" => (200, "text/css; charset=utf-8", include_bytes!("phone.css")),
+                "/phone.js" => (
+                    200,
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("phone.js"),
+                ),
+                _ => return Err("unrecognized phone asset".into()),
+            }
+        } else {
+            let (sender, received) = mpsc::channel();
+            send.send(Exchange {
+                request,
+                reply: sender,
+            })
+            .map_err(|_| "phone sharing ended")?;
+            reply = received.recv()?;
+            match &reply {
+                Reply::Status(status) => (*status, "text/plain", &[]),
+                Reply::Json(data) => (200, "application/json", data),
+                Reply::Jpeg(data) => (200, "image/jpeg", data),
+            }
+        };
+        if !http::respond(&mut stream, status, mime, body, keep)? {
+            break;
         }
     }
     stream.conn.send_close_notify();

@@ -5,7 +5,9 @@ mod lock;
 mod session;
 mod transport;
 
+use super::RelayArgs;
 use clap::Args;
+use jwm::remote::relay::{Endpoint, PhoneRelay};
 use jwm::remote::{RemoteResult, phone_desktop::PhoneDesktop};
 use nix::net::if_::InterfaceFlags;
 use qrcode::{QrCode, render::unicode::Dense1x2};
@@ -19,20 +21,27 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use transport::Incoming;
 
 const DEFAULT_PORT: u16 = 48222;
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "On a trusted Wi-Fi network: jwm-remote phone --allow-lan --allow-input\nScan the address, verify the certificate and enter the PIN shown here. Ctrl+C stops sharing.\nA monitor limits the picture and pointer. Keyboard input goes to the focused X11 window."
+    after_help = "On a trusted Wi-Fi network: jwm-remote phone --allow-lan --allow-input\nVia a phone-enabled relay: jwm-remote phone --relay home@relay.example.org --relay-key-file relay.key --allow-input\nScan the address, verify the certificate and enter the PIN shown here. Ctrl+C stops sharing.\nA monitor limits the picture and pointer. Keyboard input goes to the focused X11 window."
 )]
 pub(super) struct PhoneArgs {
     /// One local IPv4 address and port. Defaults to 127.0.0.1:48222 or a single private LAN address with --allow-lan.
-    #[arg(long, value_name = "IP:PORT")]
+    #[arg(long, value_name = "IP:PORT", conflicts_with = "relay")]
     listen: Option<SocketAddrV4>,
     /// Share on a private network. Never binds a wildcard or public address.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "relay")]
     allow_lan: bool,
+    #[command(flatten)]
+    relay: RelayArgs,
+    /// Public DNS name or IPv4 for the phone's HTTPS URL and certificate.
+    /// Defaults to the relay host. The server supplies the port.
+    #[arg(long, requires = "relay", value_name = "HOST", value_parser = public_host)]
+    public_host: Option<String>,
     /// Grant pointer and keyboard control. Omit for view-only.
     #[arg(long)]
     allow_input: bool,
@@ -76,7 +85,50 @@ fn address(args: &PhoneArgs) -> RemoteResult<SocketAddrV4> {
     }
 }
 
-fn server_config(args: &PhoneArgs, ip: Ipv4Addr) -> RemoteResult<(Arc<ServerConfig>, String)> {
+// Use a canonical browser host for certificate generation, QR and same-origin
+// validation. Never interpolate arbitrary routing strings into the HTTPS URL.
+fn public_host(value: &str) -> Result<String, String> {
+    if let Ok(ip) = value.parse::<Ipv4Addr>()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+    {
+        return Ok(ip.to_string());
+    }
+    let valid_label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let last = value.rsplit('.').next().unwrap_or_default();
+    if value.len() > 253
+        || !value.split('.').all(valid_label)
+        || last.bytes().all(|b| b.is_ascii_digit())
+        || last
+            .to_ascii_lowercase()
+            .strip_prefix("0x")
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(
+            "use --public-host with a DNS name or IPv4 address, without scheme, port or path"
+                .into(),
+        );
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn authority(host: &str, port: u16) -> String {
+    if port == 443 {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn server_config(args: &PhoneArgs, host: &str) -> RemoteResult<(Arc<ServerConfig>, String)> {
     let (chain, key) = match (&args.cert, &args.tls_key) {
         (Some(cert), Some(key)) => {
             let key = std::fs::File::open(key)?;
@@ -90,7 +142,7 @@ fn server_config(args: &PhoneArgs, ip: Ipv4Addr) -> RemoteResult<(Arc<ServerConf
         (None, None) => {
             let signing_key = rcgen::KeyPair::generate()?;
             let now = SystemTime::now();
-            let mut params = rcgen::CertificateParams::new(vec![ip.to_string()])?;
+            let mut params = rcgen::CertificateParams::new(vec![host.to_owned()])?;
             params
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, "JWM Remote");
@@ -122,16 +174,47 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
     {
         return Err("phone sharing requires an X11 session, not Xwayland".into());
     }
-    let addr = address(&args)?;
-    let (config, fingerprint) = server_config(&args, *addr.ip())?;
-    let guard = lock::LockGuard::detect()?;
+    let mut guard = lock::LockGuard::detect()?;
     let desktop = PhoneDesktop::connect(None, args.monitor.as_deref(), args.allow_input)?;
-    let listener = TcpListener::bind(addr)?;
-    let local = listener.local_addr()?;
-    let authority = if local.port() == 443 {
-        local.ip().to_string()
+    let (incoming, config, fingerprint, authority, loopback) = if args.relay.relay.is_some() {
+        let Endpoint::Relay { target, key_file } = args.relay.endpoint(None)? else {
+            return Err("missing phone relay target".into());
+        };
+        let host = match &args.public_host {
+            Some(name) => name.clone(),
+            None => public_host(
+                target
+                    .address()
+                    .rsplit_once(':')
+                    .ok_or("missing relay port")?
+                    .0,
+            )?,
+        };
+        let (config, fingerprint) = server_config(&args, &host)?;
+        let relay = PhoneRelay::connect(target, &key_file)?;
+        let authority = authority(&host, relay.port());
+        // Registration can span several round trips. The desktop may have locked.
+        guard.check()?;
+        (
+            Incoming::Relay(Box::new(relay)),
+            config,
+            fingerprint,
+            authority,
+            false,
+        )
     } else {
-        local.to_string()
+        let addr = address(&args)?;
+        let host = addr.ip().to_string();
+        let (config, fingerprint) = server_config(&args, &host)?;
+        let listener = TcpListener::bind(addr)?;
+        let port = listener.local_addr()?.port();
+        (
+            Incoming::Local(listener),
+            config,
+            fingerprint,
+            authority(&host, port),
+            addr.ip().is_loopback(),
+        )
     };
     let url = format!("https://{authority}/");
     let pin = format!("{:08}", rand::random_range(0..100_000_000u32));
@@ -144,7 +227,7 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
             "view only"
         }
     );
-    if local.ip().is_loopback() {
+    if loopback {
         eprintln!("Local only. To connect from Wi-Fi, restart with --allow-lan.");
     } else if io::stderr().is_terminal() {
         // Only the public address appears in the QR. Keep the PIN separate.
@@ -161,7 +244,7 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
     eprintln!("One phone • pair within 2 minutes • 5 attempts • session up to 30 minutes");
     eprintln!("PIN: {pin}");
     let session = session::Session::new(pin, args.allow_input, desktop, guard);
-    transport::serve(listener, config, &authority, session)
+    transport::serve(incoming, config, &authority, session)
 }
 
 #[cfg(test)]
@@ -173,6 +256,8 @@ mod tests {
         let mut args = PhoneArgs {
             listen: None,
             allow_lan: false,
+            relay: RelayArgs::default(),
+            public_host: None,
             allow_input: false,
             monitor: None,
             cert: None,
@@ -186,6 +271,55 @@ mod tests {
         for ip in ["0.0.0.0:48222", "224.0.0.1:443", "203.0.113.1:80"] {
             args.listen = Some(ip.parse().unwrap());
             assert!(address(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn browser_url_uses_canonical_host_and_authenticated_port() {
+        assert_eq!(public_host("PC.Example.org").unwrap(), "pc.example.org");
+        assert_eq!(public_host("203.0.113.5").unwrap(), "203.0.113.5");
+        assert_eq!(authority("host.example", 443), "host.example");
+        assert_eq!(authority("host.example", 8443), "host.example:8443");
+        for invalid in [
+            "",
+            "https://host",
+            "bad/id",
+            "host:8443",
+            "host?query",
+            "host#pin",
+            "guest@host",
+            r"bad\host",
+            "-bad",
+            "a..b",
+            "[::1]",
+            "127.1",
+            "0x7f000001",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "bad\nname",
+        ] {
+            assert!(public_host(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn relay_and_direct_modes_are_disjoint() {
+        use crate::Cli;
+        use clap::Parser;
+        for args in [
+            "phone --relay lab@relay.example.org --listen 127.0.0.1:0",
+            "phone --relay lab@relay.example.org --allow-lan",
+            "phone --public-host mobile.example.org",
+            "phone --relay-key-file test.key",
+            "relay --relay-key-file test.key --phone-id lab",
+            "relay --relay-key-file test.key --phone-listen 127.0.0.1:0",
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("jwm-remote").chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
         }
     }
 }

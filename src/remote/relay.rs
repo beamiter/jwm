@@ -23,8 +23,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+mod phone_host;
 mod server;
-pub use server::run_relay;
+pub use phone_host::PhoneRelay;
+pub use server::{run_relay, run_relay_with_phone};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 // After pairing, the desktop handshake through HelloAck takes about 3.5
@@ -36,6 +38,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_MS: u16 = 200;
 const HOST: u8 = b'H';
 const VIEWER: u8 = b'V';
+const PHONE: u8 = b'P';
 const WAITING: &[u8] = b"waiting";
 const PAIRED: &[u8] = b"paired";
 const OFFLINE: &[u8] = b"offline";
@@ -289,45 +292,13 @@ impl Access<'_> {
             "jwm-remote: registered at relay {}; waiting for a viewer",
             self.target
         );
-        let mut last_message = Instant::now();
-        while !shutdown.load(Ordering::Acquire) {
-            if !readable(control.socket(), POLL_MS)? {
-                if last_message.elapsed() > KEEPALIVE + SETUP_TIMEOUT {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "relay heartbeat timed out",
-                    )
-                    .into());
-                }
-                continue;
-            }
-            let _deadline = TcpStreamDeadline::arm(control.socket(), SETUP_TIMEOUT)?;
-            let (kind, body) = control.reader.read_message()?;
-            match (kind, body.as_slice()) {
-                (MessageKind::Heartbeat, []) => control.send(MessageKind::Heartbeat, &[])?,
-                (MessageKind::HelloAck, PAIRED) => return control.into_stream().map(Some),
-                _ => return Err(invalid_response().into()),
-            }
-            last_message = Instant::now();
-        }
-        Ok(None)
+        control.wait_for_pairing(shutdown)
     }
 
-    fn register(&self, mut stream: TcpStream, role: u8) -> RemoteResult<Control> {
-        configure(&stream)?;
-        let _deadline = TcpStreamDeadline::arm(&stream, SETUP_TIMEOUT)?;
-        let keys = relay_client_handshake(&mut stream, &self.key).map_err(|error| {
-            let kind = match error {
-                ProtocolError::Io(ref io) => io.kind(),
-                _ => io::ErrorKind::PermissionDenied,
-            };
-            io::Error::new(kind, format!("relay authentication failed; check the relay address and --relay-key-file: {error}"))
-        })?;
-        let mut control = Control::new(stream, keys.into_client())?;
+    fn register(&self, stream: TcpStream, role: u8) -> RemoteResult<Control> {
         let mut request = vec![role];
         request.extend_from_slice(self.target.id().as_bytes());
-        control.send(MessageKind::Hello, &request)?;
-        Ok(control)
+        Control::register(stream, &self.key, &request)
     }
 }
 
@@ -394,9 +365,49 @@ struct Control {
 }
 
 impl Control {
+    fn register(mut stream: TcpStream, key: &[u8], request: &[u8]) -> RemoteResult<Self> {
+        configure(&stream)?;
+        let _deadline = TcpStreamDeadline::arm(&stream, SETUP_TIMEOUT)?;
+        let keys = relay_client_handshake(&mut stream, key).map_err(|error| {
+            let kind = match error {
+                ProtocolError::Io(ref io) => io.kind(),
+                _ => io::ErrorKind::PermissionDenied,
+            };
+            io::Error::new(kind, format!("relay authentication failed; check the relay address and --relay-key-file: {error}"))
+        })?;
+        let mut control = Self::new(stream, keys.into_client())?;
+        control.send(MessageKind::Hello, request)?;
+        Ok(control)
+    }
+
+    fn wait_for_pairing(mut self, shutdown: &AtomicBool) -> RemoteResult<Option<TcpStream>> {
+        let mut last_message = Instant::now();
+        while !shutdown.load(Ordering::Acquire) {
+            if !readable(self.socket(), POLL_MS)? {
+                if last_message.elapsed() > KEEPALIVE + SETUP_TIMEOUT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "relay heartbeat timed out",
+                    )
+                    .into());
+                }
+                continue;
+            }
+            let _deadline = TcpStreamDeadline::arm(self.socket(), SETUP_TIMEOUT)?;
+            let (kind, body) = self.reader.read_message()?;
+            match (kind, body.as_slice()) {
+                (MessageKind::Heartbeat, []) => self.send(MessageKind::Heartbeat, &[])?,
+                (MessageKind::HelloAck, PAIRED) => return self.into_stream().map(Some),
+                _ => return Err(invalid_response().into()),
+            }
+            last_message = Instant::now();
+        }
+        Ok(None)
+    }
+
     fn new(stream: TcpStream, (rx, tx): ([u8; MAC_LEN], [u8; MAC_LEN])) -> io::Result<Self> {
         let mut reader = SessionReader::new(stream.try_clone()?, rx);
-        // All relay records, including the longest ID, fit the first padding bucket.
+        // Desktop records and phone replies fit the first padding bucket.
         reader.set_max_payload_len(64);
         Ok(Self {
             reader,

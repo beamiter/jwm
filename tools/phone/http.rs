@@ -1,6 +1,6 @@
-//! One bounded HTTP/1.1 exchange per phone TLS connection. The authority is
+//! Bounded HTTP/1.1 requests on phone TLS connections. The authority is
 //! supplied by the listener and is never inferred from client headers.
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 const MAX_HEADERS: u64 = 8192;
 const MAX_BODY: usize = 1024;
@@ -11,10 +11,12 @@ pub(super) struct Request {
     pub(super) path: String,
     pub(super) bearer: Option<String>,
     pub(super) body: Vec<u8>,
+    pub(super) keep_alive: bool,
 }
 
-pub(super) fn read_request(stream: &mut impl Read, authority: &str) -> Result<Request, u16> {
-    let mut stream = BufReader::new(stream);
+// The caller owns a single buffered reader for the connection. A new one for
+// each request could discard the start of the next request after read-ahead.
+pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result<Request, u16> {
     let mut head = Vec::new();
     let mut bounded = stream.by_ref().take(MAX_HEADERS);
     loop {
@@ -134,15 +136,23 @@ pub(super) fn read_request(stream: &mut impl Read, authority: &str) -> Result<Re
         path: path.into(),
         bearer,
         body,
+        // HTTP/1.1 defaults to persistence. Honor close, including lists
+        // containing it, and conservatively close on unknown extensions.
+        keep_alive: path != "/disconnect"
+            && header("Connection").is_none_or(|value| value.eq_ignore_ascii_case(b"keep-alive")),
     })
 }
 
+/// Returns whether another request can be served on this connection.
 pub(super) fn respond(
     stream: &mut impl Write,
     status: u16,
     content_type: &str,
     body: &[u8],
-) -> io::Result<()> {
+    allow_reuse: bool,
+) -> io::Result<bool> {
+    let reuse = allow_reuse && matches!(status, 200 | 204);
+    let connection = if reuse { "keep-alive" } else { "close" };
     let reason = match status {
         200 => "OK",
         204 => "No Content",
@@ -175,7 +185,7 @@ pub(super) fn respond(
     };
     let headers = format!(
         "HTTP/1.1 {status} {reason}\r\n\
-         Connection: close\r\n\
+         Connection: {connection}\r\n\
          Cache-Control: no-store\r\n\
          Referrer-Policy: same-origin\r\n\
          X-Content-Type-Options: nosniff\r\n\
@@ -189,7 +199,8 @@ pub(super) fn respond(
     if status != 204 {
         stream.write_all(body)?;
     }
-    stream.flush()
+    stream.flush()?;
+    Ok(reuse)
 }
 
 #[cfg(test)]
@@ -266,7 +277,7 @@ mod tests {
             "Content-Length: 1024\r\nSec-Fetch-Site: same-origin\r\n",
             &body,
         );
-        let mut fragmented = Fragmented(raw.as_bytes());
+        let mut fragmented = io::BufReader::new(Fragmented(raw.as_bytes()));
         let request = read_request(&mut fragmented, AUTHORITY).unwrap();
         assert_eq!(request.body, body.as_bytes());
     }
@@ -316,16 +327,57 @@ mod tests {
     }
 
     #[test]
+    fn buffered_requests_remain_framed_and_never_inherit_auth_or_origin() {
+        let mut wire = post(
+            "/input",
+            "Connection: Keep-Alive\r\nAuthorization: Bearer session\r\nContent-Length: 2\r\n",
+            "{}",
+        );
+        wire += &post("/frame", "", "");
+        wire += &post("/frame", "", "").replace("Origin:", "X-Other:");
+        let mut reader = io::BufReader::new(wire.as_bytes());
+        let first = read_request(&mut reader, AUTHORITY).unwrap();
+        assert!(first.keep_alive);
+        assert_eq!(first.body, b"{}");
+        assert_eq!(first.bearer.as_deref(), Some("session"));
+        let second = read_request(&mut reader, AUTHORITY).unwrap();
+        assert!(second.keep_alive);
+        assert_eq!(second.path, "/frame");
+        assert!(second.bearer.is_none());
+        assert_eq!(read_request(&mut reader, AUTHORITY).err(), Some(403));
+    }
+
+    #[test]
+    fn client_close_disconnect_and_errors_end_reuse() {
+        for value in ["close", "CLOSE", "keep-alive, close", "close, keep-alive"] {
+            let header = format!("Connection: {value}\r\n");
+            assert!(!parse(&post("/frame", &header, "")).unwrap().keep_alive);
+        }
+        assert!(!parse(&post("/disconnect", "", "")).unwrap().keep_alive);
+        for status in [400, 401, 403, 422, 429, 500] {
+            let mut data = Vec::new();
+            assert!(!respond(&mut data, status, "text/plain", &[], true).unwrap());
+            assert!(
+                String::from_utf8(data)
+                    .unwrap()
+                    .contains("Connection: close\r\n")
+            );
+        }
+    }
+
+    #[test]
     fn responses_deny_caching_embedding_and_extra_content() {
         let mut data = Vec::new();
-        respond(&mut data, 200, "image/jpeg", b"jpg").unwrap();
+        assert!(!respond(&mut data, 200, "image/jpeg", b"jpg", false).unwrap());
         let output = String::from_utf8(data).unwrap();
+        assert!(output.contains("Connection: close\r\n"));
         assert!(output.contains("Cache-Control: no-store\r\n"));
         assert!(output.contains("frame-ancestors 'none'"));
         assert!(output.ends_with("Content-Length: 3\r\n\r\njpg"));
         let mut empty = Vec::new();
-        respond(&mut empty, 204, "application/json", b"ignored").unwrap();
+        assert!(respond(&mut empty, 204, "application/json", b"ignored", true).unwrap());
         let output = String::from_utf8(empty).unwrap();
+        assert!(output.contains("Connection: keep-alive\r\n"));
         assert!(!output.contains("Content-Length"));
         assert!(output.ends_with("\r\n\r\n"));
     }

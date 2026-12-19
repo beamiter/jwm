@@ -1,0 +1,112 @@
+//! A phone host opens outbound browser slots on one explicitly configured
+//! relay. Registration is authenticated before a QR code or PIN is shown.
+//! After PAIRED, the phone and host negotiate their own TLS connection.
+use super::*;
+use crate::remote::client::{CONNECT_TIMEOUT, connect_with_timeout};
+use std::sync::Mutex;
+
+pub struct PhoneRelay {
+    target: RelayTarget,
+    key: Zeroizing<Vec<u8>>,
+    registration: Vec<u8>,
+    port: u16,
+    first: Mutex<Option<Control>>,
+}
+
+impl PhoneRelay {
+    /// Reserve one slot synchronously. Each subsequent browser connection
+    /// must join the same registration and use the same public HTTPS port.
+    pub fn connect(target: RelayTarget, key_file: &Path) -> RemoteResult<Self> {
+        let key = load_relay_key(key_file)?;
+        let mut registration = vec![PHONE];
+        // Group this process's slots, even if another authorized host later
+        // requests the same name. The tag is independent of browser credentials.
+        registration.extend_from_slice(&rand::random::<[u8; 16]>());
+        registration.extend_from_slice(target.id().as_bytes());
+        let (first, port) = register(&target, &key, &registration)?;
+        Ok(Self {
+            target,
+            key,
+            registration,
+            port,
+            first: Mutex::new(Some(first)),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Wait for a single browser. Control never reads ahead into TLS bytes.
+    pub fn accept(&self, shutdown: &AtomicBool) -> RemoteResult<Option<TcpStream>> {
+        let first = self.first.lock().unwrap().take();
+        let slot = match first {
+            Some(first) => first,
+            None => {
+                let (slot, port) = register(&self.target, &self.key, &self.registration)?;
+                if port != self.port {
+                    return Err("relay phone port changed, restart phone sharing".into());
+                }
+                slot
+            }
+        };
+        slot.wait_for_pairing(shutdown)
+    }
+}
+
+fn register(target: &RelayTarget, key: &[u8], request: &[u8]) -> RemoteResult<(Control, u16)> {
+    let socket = connect_with_timeout(target.address(), CONNECT_TIMEOUT)?;
+    let mut control = Control::register(socket, key, request)?;
+    let _deadline = TcpStreamDeadline::arm(control.socket(), SETUP_TIMEOUT)?;
+    let (kind, body) = control.reader.read_message().map_err(|error| {
+        io::Error::other(format!(
+            "phone registration failed, check the relay version and --phone-listen: {error}"
+        ))
+    })?;
+    let port = phone_port(kind, &body)?;
+    Ok((control, port))
+}
+
+fn phone_port(kind: MessageKind, reply: &[u8]) -> RemoteResult<u16> {
+    if kind != MessageKind::HelloAck {
+        return Err(invalid_response().into());
+    }
+    match reply {
+        OFFLINE => Err("phone relay disabled or --phone-id does not match".into()),
+        DUPLICATE => Err("another desktop is already using this phone relay".into()),
+        BUSY => {
+            Err("cannot bind relay browser port, check --phone-listen and port permissions".into())
+        }
+        FULL => Err("phone relay is at capacity".into()),
+        _ => reply
+            .strip_prefix(WAITING)
+            .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+            .map(u16::from_be_bytes)
+            .filter(|port| *port != 0)
+            .ok_or_else(|| invalid_response().into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_phone_port_can_authorize_the_browser_address() {
+        for malformed in [
+            WAITING,
+            PAIRED,
+            OFFLINE,
+            BUSY,
+            FULL,
+            DUPLICATE,
+            b"waiting\0\0",
+            b"waiting\0\x01x",
+        ] {
+            assert!(phone_port(MessageKind::HelloAck, malformed).is_err());
+        }
+        let reply = b"waiting\x01\xbb";
+        assert!(phone_port(MessageKind::Heartbeat, reply).is_err());
+        assert_eq!(phone_port(MessageKind::HelloAck, reply).unwrap(), 443);
+    }
+}
