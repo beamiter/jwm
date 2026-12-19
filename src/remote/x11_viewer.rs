@@ -778,6 +778,7 @@ pub struct Viewer {
     wayland_keymap: Option<super::keyboard_keymap::KeyboardKeymap>,
     verified_keymap: Option<super::x11_keymap::KeymapTable>,
     grabbed: bool,
+    geometry_reacquire_required: bool,
     escape_keycodes: Vec<u8>,
     escape_keysym: u32,
     toggle_keycodes: Option<Vec<u8>>,
@@ -1419,6 +1420,7 @@ impl Viewer {
             closed: false,
             user_close_requested: false,
             user_released_grab: false,
+            geometry_reacquire_required: false,
             user_restricted_clipboard: false,
             close_reported: false,
         })
@@ -2434,8 +2436,11 @@ impl Viewer {
     }
 
     pub(crate) fn source_presented(&mut self, geometry_epoch: u64) {
+        let geometry_hint_ready =
+            self.geometry_reacquire_required && self.presented_geometry.is_none();
         self.presented_geometry = Some(geometry_epoch);
-        let title_changed = self.source_switching || self.switching_label.is_some();
+        let title_changed =
+            geometry_hint_ready || self.source_switching || self.switching_label.is_some();
         self.source_switching = false;
         if let Some(label) = self.switching_label.take() {
             self.source_label = Some(label);
@@ -2455,16 +2460,23 @@ impl Viewer {
         {
             return Ok(false);
         }
+        let was_click_control =
+            self.grabbed && self.seamless_input == Some(SeamlessInput::Click);
         self.release_local_grab()?;
         reset_input_geometry(
             &mut self.keyboard,
             &mut self.held_buttons,
             &mut self.presented_geometry,
         );
+        if was_click_control {
+            self.geometry_reacquire_required = true;
+            self.update_title();
+        }
         Ok(true)
     }
 
     pub(crate) fn invalidate_source(&mut self, label: String) -> RemoteResult<()> {
+        self.geometry_reacquire_required = false;
         self.release_local_grab()?;
         self.seamless_suspended = true;
         self.keyboard = ViewerKeyboardState::default();
@@ -3069,6 +3081,21 @@ impl Viewer {
             }
             _ => {}
         }
+        if self.geometry_reacquire_required
+            && !self.grabbed
+            && !self.disconnected
+            && !self.source_switching
+            && self.seamless_input == Some(SeamlessInput::Click)
+        {
+            title = title.replace(
+                "; input released - click to control",
+                if self.presented_geometry.is_some() {
+                    "; input released - remote view changed; click image to control"
+                } else {
+                    "; input released - updating remote view"
+                },
+            );
+        }
         if let Some(status) = self.pointer_status {
             title.push_str("; ");
             title.push_str(status);
@@ -3326,6 +3353,7 @@ impl Viewer {
         }
 
         self.grabbed = true;
+        self.geometry_reacquire_required = false;
         self.update_title();
         self.conn.flush()?;
         Ok(true)
