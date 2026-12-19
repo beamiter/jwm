@@ -14,7 +14,7 @@ use super::x11_input::{InputArea, InputEvent, InputInjector};
 use image::codecs::jpeg::JpegEncoder;
 use serde::Deserialize;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt as _, Window};
+use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, Window};
 use x11rb::rust_connection::RustConnection;
 use xkbcommon::xkb::keysyms;
 
@@ -196,13 +196,36 @@ impl Control {
     }
 
     fn keystroke(&self, key: &str) -> RemoteResult<Vec<InputEvent>> {
-        let sym = keysym(key).ok_or("unsupported phone key")?;
+        let shortcut = control_shortcut(key);
+        let sym = shortcut
+            .or_else(|| keysym(key))
+            .ok_or("unsupported phone key")?;
         let setup = self.metadata.setup();
         let min = setup.min_keycode;
         let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
         let mapping = self.metadata.get_keyboard_mapping(min, count)?.reply()?;
-        key_events(sym, min, mapping.keysyms_per_keycode, &mapping.keysyms)
-            .ok_or_else(|| "key unavailable in the host keyboard map".into())
+        let width = mapping.keysyms_per_keycode;
+        let symbols = &mapping.keysyms;
+        let events = if shortcut.is_some() {
+            // Do not combine a shortcut with an existing local chord or
+            // release Control while the desktop user is holding it.
+            let modifiers = self.metadata.get_modifier_mapping()?.reply()?;
+            let held = self.metadata.query_pointer(self.root)?.reply()?.mask;
+            if held.intersects(
+                KeyButMask::SHIFT
+                    | KeyButMask::CONTROL
+                    | KeyButMask::MOD1
+                    | KeyButMask::MOD3
+                    | KeyButMask::MOD4
+                    | KeyButMask::MOD5,
+            ) {
+                return Err("host keyboard modifiers are active".into());
+            }
+            control_events(sym, min, width, symbols, &modifiers.keycodes)
+        } else {
+            key_events(sym, min, width, symbols)
+        };
+        events.ok_or_else(|| "key unavailable in the host keyboard map".into())
     }
 }
 
@@ -276,6 +299,59 @@ fn keysym(key: &str) -> Option<u32> {
     })
 }
 
+// Only these complete shortcuts are accepted. Control is never exposed as
+// a separate key and the desktop keeps its own clipboard.
+fn control_shortcut(key: &str) -> Option<u32> {
+    Some(match key {
+        "Ctrl+A" => keysyms::KEY_a,
+        "Ctrl+C" => keysyms::KEY_c,
+        "Ctrl+V" => keysyms::KEY_v,
+        "Ctrl+Z" => keysyms::KEY_z,
+        "Ctrl+F" => keysyms::KEY_f,
+        _ => return None,
+    })
+}
+
+fn chord(modifier: u8, code: u8) -> Vec<InputEvent> {
+    let key = |keycode, pressed| InputEvent::Key { keycode, pressed };
+    vec![
+        key(modifier, true),
+        key(code, true),
+        key(code, false),
+        key(modifier, false),
+    ]
+}
+
+fn control_events(
+    sym: u32,
+    min: u8,
+    width: u8,
+    symbols: &[u32],
+    modifiers: &[u8],
+) -> Option<Vec<InputEvent>> {
+    // Core modifier mapping has eight equal rows. Only accept a base-level
+    // Control key assigned to the Control row and a non-modifier letter.
+    let per = modifiers.len() / 8;
+    if width == 0 || per == 0 || per * 8 != modifiers.len() {
+        return None;
+    }
+    let mut control = None;
+    let mut letter = None;
+    for (index, row) in symbols.chunks_exact(usize::from(width)).enumerate() {
+        let code = min.checked_add(u8::try_from(index).ok()?)?;
+        if row[0] == sym && !modifiers.contains(&code) {
+            letter.get_or_insert(code);
+        } else if matches!(row[0], keysyms::KEY_Control_L | keysyms::KEY_Control_R)
+            && modifiers[2 * per..3 * per].contains(&code)
+            && !modifiers[..2 * per].contains(&code)
+            && !modifiers[3 * per..].contains(&code)
+        {
+            control.get_or_insert(code);
+        }
+    }
+    Some(chord(control?, letter?))
+}
+
 /// Only use the base and Shift levels of the first core group. Never replace
 /// a host keymap entry to synthesize unsupported text.
 fn key_events(sym: u32, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<InputEvent>> {
@@ -294,12 +370,7 @@ fn key_events(sym: u32, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<Input
     }
     let code = find(sym, 1)?;
     let shift = find(keysyms::KEY_Shift_L, 0).or_else(|| find(keysyms::KEY_Shift_R, 0))?;
-    Some(vec![
-        key(shift, true),
-        key(code, true),
-        key(code, false),
-        key(shift, false),
-    ])
+    Some(chord(shift, code))
 }
 
 #[cfg(test)]
@@ -490,6 +561,65 @@ mod tests {
         for dy in [i8::MIN, -6, 0, 6, i8::MAX] {
             assert!(scroll(dy).is_err());
         }
+    }
+
+    #[test]
+    fn phone_shortcuts_are_one_balanced_chord_or_nothing() {
+        use keysyms::*;
+        let key = |keycode, pressed| Key { keycode, pressed };
+        let mods = [0, 0, 25, 0, 0, 0, 0, 0];
+        let map = [
+            KEY_a,
+            KEY_A,
+            KEY_Control_R,
+            0,
+            KEY_c,
+            KEY_C,
+            KEY_v,
+            KEY_V,
+            KEY_z,
+            KEY_Z,
+            KEY_f,
+            KEY_F,
+        ];
+        for (name, code) in [
+            ("Ctrl+A", 24),
+            ("Ctrl+C", 26),
+            ("Ctrl+V", 27),
+            ("Ctrl+Z", 28),
+            ("Ctrl+F", 29),
+        ] {
+            let sym = control_shortcut(name).unwrap();
+            assert_eq!(
+                control_events(sym, 24, 2, &map, &mods).unwrap(),
+                [
+                    key(25, true),
+                    key(code, true),
+                    key(code, false),
+                    key(25, false)
+                ]
+            );
+        }
+        for invalid in [
+            "Ctrl",
+            "Control_L",
+            "Ctrl+X",
+            "Ctrl+c",
+            "Ctrl+Shift+C",
+            "Ctrl+C ",
+            "Ctrl+V\n",
+        ] {
+            assert!(control_shortcut(invalid).is_none() && keysym(invalid).is_none());
+        }
+        for unavailable in [
+            [0; 8],
+            [0, 0, 25, 24, 0, 0, 0, 0],
+            [0, 0, 25, 25, 0, 0, 0, 0],
+        ] {
+            assert!(control_events(KEY_a, 24, 2, &map, &unavailable).is_none());
+        }
+        assert!(control_events(KEY_A, 24, 2, &map, &mods).is_none());
+        assert!(control_events(KEY_a, 24, 0, &map, &mods).is_none());
     }
 
     #[test]

@@ -186,6 +186,140 @@ async function checkGestures(page, host, control) {
   await client.detach();
 }
 
+async function checkShortcutKeys(page, host, control) {
+  assert.equal(await page.isVisible('#more-keys'), control);
+  if (!control) return;
+  const expected = ['Home', 'End', 'PageUp', 'PageDown', 'Delete',
+    'Ctrl+A', 'Ctrl+C', 'Ctrl+V', 'Ctrl+Z', 'Ctrl+F'];
+  const start = host.inputs.length;
+  await page.setViewportSize({ width: 320, height: 568 });
+  const height = (await page.locator('#stage').boundingBox()).height;
+  await page.tap('#more-keys');
+  assert.equal(await page.getAttribute('#more-keys', 'aria-expanded'), 'true');
+  assert.equal(await page.isVisible('#basic-keys'), false);
+  assert.equal((await page.locator('#stage').boundingBox()).height, height);
+  async function checkFit() {
+    await checkLayout(page);
+    const keys = await page.locator('#controls button:visible').evaluateAll(buttons =>
+      buttons.filter(button => {
+        const box = button.getBoundingClientRect();
+        // Measure the layout target, independent of transient :active scaling.
+        return button.offsetWidth < 44 || button.offsetHeight < 44 || box.bottom > innerHeight
+          || button.scrollWidth > button.clientWidth;
+      }).map(button => button.textContent));
+    assert.deepEqual(keys, [], 'Shortcut buttons must fit and keep touch targets');
+  }
+  await checkFit();
+  for (const key of expected) {
+    await Promise.all([page.waitForResponse('**/input'), page.tap(`[data-key="${key}"]`)]);
+  }
+  await page.setViewportSize({ width: 568, height: 320 });
+  await checkFit();
+  await page.tap('#more-keys');
+  assert.equal(await page.isVisible('#extra-keys'), false);
+  await checkFit();
+  assert.deepEqual(host.inputs.slice(start), expected.map(key => ({ type: 'key', key })));
+}
+
+async function checkTrackpad(page, host, control) {
+  const toggle = async () => {
+    await page.tap('#details');
+    assert.equal(await page.isVisible('#trackpad'), control);
+    if (control) await page.tap('#trackpad');
+    await page.tap('#close-info');
+  };
+  const initial = host.inputs.length;
+  await toggle();
+  assert.equal(await page.isVisible('#aim'), control);
+  if (!control) return;
+  assert.equal(await page.innerText('#mode'), '触控板');
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, points = []) => client.send('Input.dispatchTouchEvent', {
+    type, touchPoints: points.map(([x, y], id) => ({ x, y, id })),
+  });
+  const input = async action => {
+    const [response] = await Promise.all([page.waitForResponse('**/input'), action()]);
+    return response.request().postDataJSON();
+  };
+  const stage = await page.locator('#stage').boundingBox();
+  const cx = stage.x + stage.width / 2, cy = stage.y + stage.height / 2;
+  const width = stage.height * 1.6;
+  // Slide in the letterbox. Neither lifting nor holding after movement
+  // should click. A fresh tap anywhere uses the target, not the finger.
+  const x = stage.x + 8;
+  await touch('touchStart', [[x, cy]]);
+  const motion = await input(() => touch('touchMove', [[x + 40, cy - 20]]));
+  await page.clock.runFor(600);
+  await touch('touchEnd');
+  assert.equal(motion.type, 'move');
+  assert(Math.abs(motion.x - (.5 + 40 / width)) < .005);
+  assert(Math.abs(motion.y - (.5 - 20 / stage.height)) < .005);
+  const aim = () => page.locator('#aim').boundingBox();
+  const target = await aim();
+  assert(Math.abs(target.x + target.width / 2 - cx - 40) < 1);
+  assert.deepEqual(await input(() => page.touchscreen.tap(x, cy)), { ...motion, type: 'tap' });
+  await touch('touchStart', [[cx, cy]]);
+  assert.deepEqual(await input(() => page.clock.runFor(600)), { ...motion, type: 'right' });
+  await touch('touchEnd');
+  await touch('touchStart', [[cx - 40, cy], [cx + 40, cy]]);
+  const scroll = await input(async () => {
+    await touch('touchMove', [[cx - 40, cy - 32], [cx + 40, cy - 32]]);
+    await touch('touchEnd');
+  });
+  assert.deepEqual(scroll, { ...motion, type: 'scroll', dy: 1 });
+  await page.tap('#zoom');
+  const zoomed = await aim();
+  assert(Math.abs(zoomed.x + zoomed.width / 2 - cx - 100) < 1);
+  assert.equal(zoomed.width, target.width);
+  await page.tap('#zoom');
+
+  await touch('touchStart', [[cx, cy]]);
+  host.frame = 'offline';
+  await page.clock.fastForward(500); // Lose the frame before the 550 ms hold.
+  await page.locator('body[data-state=retrying]').waitFor();
+  assert.equal(await page.isVisible('#aim'), false);
+  host.frame = 'image';
+  await page.clock.fastForward(1000);
+  await page.locator('#aim').waitFor();
+  await touch('touchEnd');
+  assert.deepEqual(host.inputs.slice(initial).map(a => a.type), ['move', 'tap', 'right', 'scroll']);
+  // The pointer can reach the last desktop column at fit. When magnified,
+  // the next click must remain inside the visible crop.
+  await touch('touchStart', [[x, cy]]);
+  const edge = await input(() => touch('touchMove', [[cx, cy]]));
+  await touch('touchEnd');
+  assert.equal(edge.x, 1);
+  const pinch = span => [[cx - span, cy], [cx + span, cy]];
+  await touch('touchStart', pinch(40));
+  await touch('touchMove', pinch(100));
+  await touch('touchEnd');
+  assert.equal(await page.innerText('#magnification'), '250%');
+  const cropped = await input(() => page.touchscreen.tap(x, cy));
+  assert.equal(cropped.type, 'tap');
+  assert(Math.abs(cropped.x - (.5 + stage.width / (5 * width))) < .005);
+  await touch('touchStart', pinch(100));
+  await touch('touchMove', pinch(40));
+  await touch('touchEnd');
+  await toggle();
+  assert.equal(await page.isVisible('#aim'), false);
+  const direct = await input(() => page.touchscreen.tap(cx, cy));
+  assert.equal(direct.type, 'tap');
+  assert(Math.abs(direct.x - .5) < .005);
+  await client.detach();
+
+  // Revocation must remove both the cursor and its session-only switch.
+  await toggle();
+  await page.route('**/input', route => route.fulfill({ status: 403 }), { times: 1 });
+  await input(() => page.touchscreen.tap(cx, cy));
+  await page.locator('body[data-mode=view]').waitFor();
+  assert.equal(await page.isVisible('#aim'), false);
+  assert.equal(await page.isVisible('#more-keys'), false);
+  await page.tap('#details');
+  assert.equal(await page.isVisible('#trackpad'), false);
+  assert.equal(await page.isDisabled('#trackpad'), true);
+  await page.tap('#close-info');
+}
+
 async function checkRecovery(page, host) {
   // Queue a second tap behind an in-flight tap. Losing the picture must
   // discard that queued action even if the first request eventually succeeds.
@@ -207,6 +341,7 @@ async function checkRecovery(page, host) {
   assert.equal(response.status(), 204);
   await page.locator('#retry:enabled').waitFor();
   assert.equal(await page.isDisabled('[data-key=Enter]'), true);
+  assert.equal(await page.isDisabled('[data-key="Ctrl+V"]'), true);
   assert.notEqual(await page.getAttribute('body', 'data-state'), 'connected',
     'An unchanged response must not authorize control over a stale image');
   host.frame = 'image';
@@ -240,6 +375,53 @@ async function checkConfirmations(page, host) {
   await poll('image', '44');
   await page.locator('body[data-state=connected]').waitFor();
   assert.deepEqual(host.confirmations, ['42', '42', '0', '0', '43', '0']);
+}
+
+async function checkQuietDesktop(page, host) {
+  // The mocked clock is paused. Every step below must result in exactly
+  // one completed request, including after an idle or data-saving period.
+  async function advance(ms) {
+    const before = host.confirmations.length;
+    await Promise.all([page.waitForResponse('**/frame'), page.clock.fastForward(ms)]);
+    await page.locator('#retry:enabled').waitFor({ state: 'attached' });
+    assert.equal(host.confirmations.length, before + 1);
+  }
+  async function transferred() {
+    await page.tap('#details');
+    const total = await page.innerText('#frame-bytes');
+    assert.match(total, /^[1-9]\d*\.\d KiB$/);
+    assert.match(await page.innerText('#frame-time'), /^\d+ ms$/);
+    await page.tap('#close-info');
+    return parseFloat(total);
+  }
+  const initial = await transferred();
+  for (let i = 0; i < 10; i++) await advance(110);
+  const idle = host.confirmations.length;
+  await page.clock.fastForward(349);
+  assert.equal(host.confirmations.length, idle, 'Idle page kept polling at full speed');
+  await advance(1);
+  assert.equal(await transferred(), initial, 'An empty response counted as an image');
+  await Promise.all([page.waitForResponse('**/input'), page.tap('[data-key=Enter]')]);
+  // A successful keypress should wake the next frame, even mid-idle.
+  host.frame = 'image';
+  host.revision = '45';
+  await advance(110);
+  await advance(110);
+  assert.equal(host.confirmations.at(-1), '45');
+  assert((await transferred()) > initial, 'New image missing in the data counter');
+  await page.tap('#details');
+  await page.tap('#save-data');
+  await page.tap('#close-info');
+  await advance(110);
+  const saving = host.confirmations.length;
+  await Promise.all([page.waitForResponse('**/input'), page.tap('[data-key=Enter]')]);
+  await page.clock.fastForward(499);
+  assert.equal(host.confirmations.length, saving, 'Input overrode data-saving mode');
+  await advance(1);
+  await page.tap('#details');
+  await page.tap('#save-data');
+  await page.tap('#close-info');
+  await advance(110);
 }
 
 async function exercise(browser, control) {
@@ -301,10 +483,13 @@ async function exercise(browser, control) {
   if (control) {
     await checkRecovery(page, host);
     await checkConfirmations(page, host);
+    await checkQuietDesktop(page, host);
   } else {
     await page.tap('#screen');
   }
   await checkGestures(page, host, control);
+  await checkShortcutKeys(page, host, control);
+  await checkTrackpad(page, host, control);
   await Promise.all([page.waitForResponse('**/disconnect'), page.tap('#disconnect')]);
   await page.locator('body[data-state=ended]').waitFor();
   assert.equal(host.disconnects, 1);

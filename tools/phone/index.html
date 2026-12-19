@@ -116,6 +116,7 @@
       </header>
       <div id="stage">
         <img id="screen" alt="远程电脑桌面" draggable="false">
+        <span id="aim" aria-hidden="true" hidden></span>
         <div id="recovery" hidden>
           <p id="recovery-message"></p>
           <button type="button" id="retry">
@@ -131,8 +132,9 @@
         <span class="zoom-hint">单指拖动可平移，轻点倍率还原画面。</span>
       </p>
       <div id="controls" hidden>
-        <p class="gestures">轻点左键 · 长按右键 · 单指拖动 · <span class="fit-hint">双指滚动或缩放</span><span class="zoom-hint">双指平移或缩放</span></p>
-        <div class="keys" role="group" aria-label="远程快捷键">
+        <p class="gestures" id="gesture-hint"><span id="finger-hint">轻点左键 · 长按右键 · 单指拖动</span> · <span class="fit-hint">双指滚动或缩放</span><span class="zoom-hint">双指平移或缩放</span></p>
+        <p class="gestures" id="shortcut-hint" hidden>按键发送到电脑当前窗口 · 使用电脑剪贴板</p>
+        <div class="keys" id="basic-keys" role="group" aria-label="远程快捷键">
           <button type="button" data-key="Escape">Esc</button>
           <button type="button" data-key="Tab">Tab</button>
           <button type="button" data-key="Backspace" aria-label="退格">
@@ -165,6 +167,19 @@
           </button>
           <button type="button" data-key="Space">空格</button>
         </div>
+        <div class="keys" id="extra-keys" role="group" aria-label="电脑导航和编辑快捷键" hidden>
+          <button type="button" data-key="Home">行首<small>Home</small></button>
+          <button type="button" data-key="End">行尾<small>End</small></button>
+          <button type="button" data-key="PageUp">上页<small>PgUp</small></button>
+          <button type="button" data-key="PageDown">下页<small>PgDn</small></button>
+          <button type="button" data-key="Delete">删除<small>Del</small></button>
+          <button type="button" data-key="Ctrl+A">全选<small>Ctrl+A</small></button>
+          <button type="button" data-key="Ctrl+C">复制<small>Ctrl+C</small></button>
+          <button type="button" data-key="Ctrl+V">粘贴<small>Ctrl+V</small></button>
+          <button type="button" data-key="Ctrl+Z">撤销<small>Ctrl+Z</small></button>
+          <button type="button" data-key="Ctrl+F">查找<small>Ctrl+F</small></button>
+        </div>
+        <button type="button" id="more-keys" aria-controls="extra-keys" aria-expanded="false">更多</button>
         <input id="typing" type="text" aria-label="向电脑输入英文、数字和符号" tabindex="-1"
                autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
       </div>
@@ -183,10 +198,16 @@
             <div><dt>操作权限</dt><dd id="access"></dd></div>
             <div><dt>画面尺寸</dt><dd id="resolution">等待画面</dd></div>
             <div><dt>剩余时间</dt><dd id="remaining" role="timer"></dd></div>
+            <div><dt>画面请求耗时</dt><dd id="frame-time">—</dd></div>
+            <div><dt>累计图像数据</dt><dd id="frame-bytes">0 B</dd></div>
           </dl>
           <p id="idle-hint"></p>
         </div>
         <div>
+          <label for="trackpad" hidden>
+            <span>精细触控板<small id="trackpad-hint">滑动瞄准，轻点左键，长按右键</small></span>
+            <input type="checkbox" id="trackpad" aria-describedby="trackpad-hint" autocomplete="off" disabled>
+          </label>
           <label for="save-data">
             <span>省流量模式<small id="save-hint">降低画面刷新频率，仅本次有效</small></span>
             <input type="checkbox" id="save-data" aria-describedby="save-hint" autocomplete="off">
@@ -194,6 +215,7 @@
           <h3>手势提示</h3>
           <p id="view-help">双指捏合缩放，单指拖动平移。轻点顶部倍率还原画面。仅查看时，触摸不会操作电脑。</p>
           <p id="control-help">轻点左键，长按右键，单指拖动。双指捏合缩放，轻点顶部倍率还原。双指上下滑动可滚动电脑内容，放大后双指平移画面。</p>
+          <p id="trackpad-help" hidden>在画面任意位置滑动，轻点或长按都作用于准星。双指捏合缩放，上下滑动滚动内容，放大后双指平移。关闭触控板即可直接拖动窗口。</p>
         </div>
       </dialog>
     </section>

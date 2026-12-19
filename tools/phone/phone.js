@@ -6,6 +6,9 @@
   const stage = byId("stage");
   const zoom = byId("zoom");
   const magnification = byId("magnification");
+  const trackpad = byId("trackpad");
+  const aim = byId("aim");
+  let cursor = null;
   const typing = byId("typing");
   const keyboard = byId("keyboard");
   const status = byId("status");
@@ -76,6 +79,7 @@
     clearTimeout(owner.clock);
     info.close();
     resetGesture();
+    setTrackpad(false);
     setZoom(1);
     zoom.disabled = true;
     owner.queue.length = 0;
@@ -89,10 +93,19 @@
   function permissions(allowed) {
     session.control = allowed;
     document.body.dataset.mode = allowed ? "control" : "view";
-    byId("mode").textContent = allowed ? "可控制" : "仅查看";
-    byId("access").textContent = byId("mode").textContent;
+    byId("access").textContent = allowed ? "可控制" : "仅查看";
+    trackpad.closest("label").hidden = !allowed;
+    trackpad.disabled = !allowed || !session.ready;
+    setTrackpad(false);
     byId("controls").hidden = !allowed;
     if (!allowed) typing.blur();
+  }
+
+  function imageSize(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + " KiB";
+    if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + " MiB";
+    return (bytes / 1024 ** 3).toFixed(2) + " GiB";
   }
 
   // The server enforces the actual deadline. Never store the grant or timer.
@@ -101,6 +114,8 @@
     const seconds = Math.max(0, Math.ceil((session.until - Date.now()) / 1000));
     const two = n => String(n).padStart(2, "0");
     byId("remaining").textContent = two(Math.floor(seconds / 60)) + ":" + two(seconds % 60);
+    byId("frame-time").textContent = session.ready ? session.requestMs + " ms" : "—";
+    byId("frame-bytes").textContent = imageSize(session.imageBytes);
     if (seconds) session.clock = setTimeout(countdown, 1000);
   }
 
@@ -117,6 +132,9 @@
   function ready(value) {
     session.ready = value;
     zoom.disabled = !value;
+    trackpad.disabled = !value || !session.control;
+    aim.hidden = !value || !cursor;
+    if (value && cursor) moveAim();
     for (const button of document.querySelectorAll("#controls button")) button.disabled = !value;
   }
 
@@ -149,6 +167,7 @@
       }
       session = {
         token: data.token, queue: [], failures: 0, generation: 0,
+        imageBytes: 0, unchanged: 0,
         until: Date.now() + data.session_seconds * 1000,
       };
       byId("route").textContent = data.relayed ? "公网中继" : "直连";
@@ -184,10 +203,33 @@
       owner.height = image.height;
       if (resized) byId("resolution").textContent = `${image.width} × ${image.height}`;
       if (resized && factor > 1) setZoom(factor, panX, panY);
+      else if (resized && cursor) moveAim();
     } finally {
       if (owner.url !== url) URL.revokeObjectURL(url);
     }
   }
+
+  // After a run of unchanged images, give quiet desktops longer between
+  // requests. An acknowledged input wakes the timer without overlapping
+  // another request, postponing a closer deadline or bypassing data saving.
+  const activeDelay = 110;
+  function schedule(owner, delay) {
+    clearTimeout(owner.timer);
+    owner.due = performance.now() + delay;
+    owner.timer = setTimeout(() => poll(owner), delay);
+  }
+
+  function wake(owner) {
+    if (!owner.ready || document.hidden) return;
+    owner.unchanged = 0;
+    if (!saveData.checked && !owner.polling && owner.due > performance.now() + activeDelay) {
+      schedule(owner, activeDelay);
+    }
+  }
+
+  saveData.addEventListener("change", () => {
+    if (session && !saveData.checked) wake(session);
+  });
 
   // Only one frame request or decode at a time. Never replay input on reconnect.
   async function poll(owner) {
@@ -198,13 +240,18 @@
     const current = () => session === owner && generation === owner.generation && !document.hidden;
     let backoff;
     try {
+      const start = performance.now();
       const { code, data, frameId } = await post("/frame", owner);
       if (!current()) return;
       if (code === 401) return end("连接已过期，请在电脑上重新开启连接");
-      if (code === 200) await display(owner, data, current);
-      else if (code !== 204) throw new Error();
+      owner.requestMs = Math.round(performance.now() - start);
+      if (code === 200) {
+        owner.imageBytes += data.size;
+        await display(owner, data, current);
+      } else if (code !== 204) throw new Error();
       if (!current()) return;
       if (code === 200) owner.frameId = frameId;
+      owner.unchanged = code === 204 && owner.ready && owner.frameId ? owner.unchanged + 1 : 0;
       owner.failures = 0;
       // A 204 cannot tell us whether a frame was lost. Wait for a new image
       // before allowing gestures against a previously interrupted desktop.
@@ -226,8 +273,8 @@
     } finally {
       owner.polling = false;
       retry.disabled = false;
-      const delay = backoff ?? (saveData.checked ? 500 : 110);
-      if (session === owner && !document.hidden) owner.timer = setTimeout(() => poll(owner), delay);
+      const delay = saveData.checked ? 500 : owner.unchanged >= 10 ? 350 : activeDelay;
+      if (session === owner && !document.hidden) schedule(owner, backoff ?? delay);
     }
   }
 
@@ -265,6 +312,7 @@
       if (session !== owner) return;
       if (code === 401) return end("连接已过期，请在电脑上重新开启连接");
       if (action.type === "release" || (code === 204 && action.type === "up")) owner.held = false;
+      if (code === 204 && action.type !== "release") wake(owner);
       if (code !== 204) {
         interrupt();
         if (code === 403) permissions(false);
@@ -295,6 +343,7 @@
 
   function pause() {
     session.generation++;
+    session.unchanged = 0;
     ready(false);
     interrupt();
     typing.blur();
@@ -329,6 +378,7 @@
       zoom.setAttribute("aria-label", enabled ? `${percent}，还原画面` : zoom.title);
     }
     factor = next;
+    if (cursor) moveAim();
   }
 
   zoom.addEventListener("click", () => {
@@ -339,16 +389,61 @@
     else if (session.ready) status.textContent = "已连接";
   });
 
-  // Map the actual contained JPEG, excluding the letterbox around it.
-  function point(event, clamp = false) {
+  // Both input modes target the contained JPEG, excluding the letterbox.
+  function imageBounds() {
     const rect = screen.getBoundingClientRect();
     const scale = Math.min(rect.width / session.width, rect.height / session.height);
-    if (!scale) return null;
-    const x = (event.clientX - rect.left - rect.width / 2) / (session.width * scale) + 0.5;
-    const y = (event.clientY - rect.top - rect.height / 2) / (session.height * scale) + 0.5;
+    const width = session.width * scale, height = session.height * scale;
+    return {
+      width, height,
+      left: rect.left + (rect.width - width) / 2,
+      top: rect.top + (rect.height - height) / 2,
+    };
+  }
+
+  function point(event, clamp = false) {
+    const image = imageBounds();
+    if (!image.width || !image.height) return null;
+    const x = (event.clientX - image.left) / image.width;
+    const y = (event.clientY - image.top) / image.height;
     if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
     return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
   }
+
+  // Store the target in desktop coordinates. Zoom, pan and rotation keep
+  // it on the visible image without moving the host pointer on their own.
+  function moveAim(dx = 0, dy = 0) {
+    const image = imageBounds();
+    if (!image.width || !image.height) return;
+    const view = stage.getBoundingClientRect();
+    const axis = (fraction, offset, extent, limit, delta) => {
+      const pixel = fraction == null ? limit / 2 : offset + fraction * extent + delta;
+      const clamped = Math.max(0, Math.min(limit, pixel));
+      return Math.max(0, Math.min(1, (clamped - offset) / extent));
+    };
+    const left = image.left - view.left, top = image.top - view.top;
+    const x = axis(cursor?.x, left, image.width, view.width, dx);
+    const y = axis(cursor?.y, top, image.height, view.height, dy);
+    cursor = { x, y };
+    aim.style.transform = `translate(-50%, -50%) translate(${left + x * image.width}px, ${top + y * image.height}px)`;
+  }
+
+  function setTrackpad(enabled) {
+    cursor = null;
+    if (enabled) moveAim();
+    trackpad.checked = Boolean(cursor);
+    aim.hidden = !cursor;
+    byId("mode").textContent = cursor ? "触控板" : byId("access").textContent;
+    byId("control-help").hidden = Boolean(cursor);
+    byId("trackpad-help").hidden = !cursor;
+    byId("finger-hint").textContent = cursor
+      ? "滑动瞄准 · 轻点左键 · 长按右键"
+      : "轻点左键 · 长按右键 · 单指拖动";
+  }
+  trackpad.addEventListener("change", () => {
+    interrupt();
+    setTrackpad(trackpad.checked && session?.control && session.ready && !document.hidden);
+  });
 
   function pair() {
     const [a, b] = fingers.values();
@@ -395,7 +490,7 @@
     if (!session?.ready || document.hidden || info.open || event.button !== 0) return;
     // After a cancelled pinch, a replacement finger is not a fresh tap.
     if (!fingers.size && !event.isPrimary) return;
-    const start = point(event);
+    const start = cursor || point(event);
     event.preventDefault();
     screen.setPointerCapture(event.pointerId);
     fingers.set(event.pointerId, event);
@@ -407,7 +502,7 @@
         };
         return;
       }
-      gesture = { start, first: event, mode: "tap" };
+      gesture = { start, last: event, mode: "tap" };
       gesture.hold = setTimeout(() => {
         gesture.mode = "done";
         send({ type: "right", ...start });
@@ -420,7 +515,7 @@
       const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
       const initial = pair();
       const scroll = factor === 1 && gesture.mode === "tap" && start
-        && point({ clientX: initial.x, clientY: initial.y });
+        && (cursor || point({ clientX: initial.x, clientY: initial.y }));
       gesture = {
         mode: "pair", ...initial, factor, cx, cy, scroll,
         anchorX: (initial.x - cx - panX) / factor,
@@ -441,11 +536,17 @@
       return;
     }
     if (gesture.mode === "tap") {
-      const { clientX, clientY } = gesture.first;
-      if (Math.hypot(clientX - event.clientX, clientY - event.clientY) < 8) return;
+      const { clientX, clientY } = gesture.last;
+      if (Math.hypot(clientX - event.clientX, clientY - event.clientY) < (cursor ? 4 : 8)) return;
       clearTimeout(gesture.hold);
-      gesture.mode = "drag";
-      send({ type: "down", ...gesture.start });
+      gesture.mode = cursor ? "move" : "drag";
+      if (!cursor) send({ type: "down", ...gesture.start });
+    }
+    if (gesture?.mode === "move") {
+      const previous = gesture.last;
+      gesture.last = event;
+      moveAim(event.clientX - previous.clientX, event.clientY - previous.clientY);
+      send({ type: "move", ...cursor });
     }
     if (gesture?.mode === "drag") send({ type: "move", ...point(event, true) });
   });
@@ -460,7 +561,7 @@
     const action = gesture.mode;
     const start = gesture.start;
     resetGesture();
-    if (action === "tap" && point(event)) send({ type: "tap", ...start });
+    if (action === "tap" && (cursor || point(event))) send({ type: "tap", ...start });
     if (action === "drag") send({ type: "up", ...point(event, true) });
   });
 
@@ -470,6 +571,18 @@
     });
   }
 
+  const moreKeys = byId("more-keys");
+  moreKeys.addEventListener("click", () => {
+    if (!canControl()) return;
+    typing.blur();
+    const extra = byId("extra-keys").hidden;
+    byId("basic-keys").hidden = extra;
+    byId("extra-keys").hidden = !extra;
+    byId("shortcut-hint").hidden = !extra;
+    byId("gesture-hint").hidden = extra;
+    moreKeys.textContent = extra ? "返回" : "更多";
+    moreKeys.setAttribute("aria-expanded", String(extra));
+  });
   const key = value => send({ type: "key", key: value });
   for (const button of document.querySelectorAll("[data-key]")) {
     button.addEventListener("click", () => key(button.dataset.key));
@@ -493,7 +606,8 @@
   });
   typing.addEventListener("keydown", event => {
     if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (["Enter", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) {
+    if (["Enter", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+      "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
       event.preventDefault();
       key(event.key);
     }
@@ -517,9 +631,10 @@
   window.addEventListener("blur", interrupt);
   window.addEventListener("resize", () => { if (gesture) interrupt(); });
   new ResizeObserver(() => {
-    if (factor === 1) return;
+    if (factor === 1 && !cursor) return;
     if (gesture) interrupt();
-    setZoom(factor, panX, panY);
+    if (factor > 1) setZoom(factor, panX, panY);
+    else moveAim();
   }).observe(stage);
   document.addEventListener("visibilitychange", () => {
     if (!session) return;

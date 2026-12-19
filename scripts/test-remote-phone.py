@@ -130,6 +130,8 @@ def run(binary, work, control):
         request('/input', 403, tap, token=token, source='https://example.invalid')
         if not control:
             request('/input', 403, tap, token=token)
+            request('/input', 403, {'type': 'key', 'key': 'Ctrl+V'}, token=token)
+            require(b'KeyPress' not in events.read_bytes(), 'view-only shortcut reached X11')
         require(xdo('getmouselocation', '--shell') == baseline and b'ButtonPress' not in events.read_bytes(),
                 'a rejected request moved or clicked the pointer')
 
@@ -158,6 +160,14 @@ def run(binary, work, control):
             request('/input', 400, {'type': 'tap', 'x': .5}, token=token)
             request('/input', 422, tap | {'x': 1.01}, token=token)
             request('/input', 422, tap | {'type': 'scroll', 'dy': 6}, token=token)
+            for key in ('Control_L', 'Ctrl+X', 'Ctrl+Shift+V'):
+                request('/input', 422, {'type': 'key', 'key': key}, token=token)
+            require(not observed(rb'KeyPress'), 'invalid shortcut reached X11')
+            xdo('keydown', 'Shift_L')
+            try:
+                request('/input', 422, {'type': 'key', 'key': 'Ctrl+C'}, token=token)
+            finally:
+                xdo('keyup', 'Shift_L')
             require(xdo('getmouselocation', '--shell') == baseline, 'invalid input reached X11')
             request('/input', 204, tap, token=token)
             width, height = map(int, xdo('getdisplaygeometry').split())
@@ -166,7 +176,8 @@ def run(binary, work, control):
                     and abs(int(position['Y']) - height * tap['y']) <= 1, 'wrong tap coordinates')
             send('right', x=.5, y=.5)
             send('scroll', x=.5, y=.5, dy=1)
-            for key in ('Enter', 'A', 'a'):
+            for key in ('Ctrl+A', 'Ctrl+C', 'Ctrl+V', 'Ctrl+Z', 'Ctrl+F',
+                        'Home', 'End', 'PageUp', 'PageDown', 'Delete', 'Enter', 'A', 'a'):
                 send('key', key=key)
             send('down', x=.1, y=.1)
             send('move', x=.9, y=.9)
@@ -179,6 +190,14 @@ def run(binary, work, control):
                 require(observed(rb'KeyPress .* ' + key + rb'\)'), 'wrong Shift state for ASCII input')
             for event in (b'KeyPress', b'KeyRelease'):
                 require(observed(event + rb' .* Return\)'), 'missing Enter event')
+                for letter in b'acvzf':
+                    require(observed(event + rb' .*state 0x4, .* ' + bytes([letter]) + rb'\)'),
+                            'shortcut missing Control state')
+                require(len(re.findall(event + rb' .* Control_[LR]\)', events.read_bytes())) == 5,
+                        'Control press/release count mismatch')
+                for name in (b'Home', b'End', b'Prior', b'Next', b'Delete'):
+                    require(observed(event + rb' .*state 0x0, .* ' + name + rb'\)'),
+                            'missing navigation key or stuck modifier')
 
             # Simulate losing the phone mid-drag without sending release or
             # another input. The host must end the gesture on its own timer.
